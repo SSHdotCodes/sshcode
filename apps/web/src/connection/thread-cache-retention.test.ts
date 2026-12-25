@@ -136,6 +136,21 @@ describe("web thread snapshot retention", () => {
     expect(memory.values.has(key("other", other))).toBe(true);
   });
 
+  it("still knows what was read last after a deleted chat is taken out", async () => {
+    const memory = memoryBackend();
+    const cache = makeThreadCacheRetention({ ...memory, locks: browserLocks(), maxBytes: 750 });
+    await cache.save(environment, write("a-read-last"));
+    await cache.save(environment, write("b-forgotten"));
+    await cache.save(environment, write("deleted"));
+    await cache.touch(environment, ThreadId.make("a-read-last"));
+    await cache.remove(environment, ThreadId.make("deleted"));
+    expect([...memory.values.keys()].filter((name) => name.includes("deleted"))).toEqual([]);
+    await cache.save(environment, write("next"));
+    await cache.save(environment, write("last"));
+    expect(memory.values.has(key("a-read-last"))).toBe(true);
+    expect(memory.values.has(key("b-forgotten"))).toBe(false);
+  });
+
   it("protects open threads across tabs until their scopes release the browser lock", async () => {
     const memory = memoryBackend();
     const locks = browserLocks();

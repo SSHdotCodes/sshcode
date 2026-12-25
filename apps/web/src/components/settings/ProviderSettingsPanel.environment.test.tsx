@@ -4,11 +4,15 @@ import {
   EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
+  SharedKeyId,
   type ServerProvider,
   type UnifiedSettings,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { toastManager } from "../ui/toast";
 import { visitElements } from "../../test/reactElementTree";
 import { reactHookHarness as hooks } from "../../test/reactHookHarness";
 
@@ -66,6 +70,8 @@ vi.mock("./settingsLayout", async (importOriginal) => {
   };
 });
 
+const confirm = vi.hoisted(() => vi.fn());
+vi.mock("../../confirmDialog", () => ({ requestConfirmDialog: confirm }));
 vi.mock("./SettingsScopeSentence", () => ({ SettingsScopeSentence: () => null }));
 vi.mock("react/compiler-runtime", async () => {
   const { reactHookHarness } = await import("../../test/reactHookHarness");
@@ -357,6 +363,23 @@ describe("EnvironmentProviderSettings routing", () => {
     });
   });
 
+  it("says so when the providers could not be checked", async () => {
+    commands.refresh.mockResolvedValue(
+      AsyncResult.failure(Cause.fail(new Error("The computer did not answer."))),
+    );
+    const toast = vi.spyOn(toastManager, "add").mockReturnValue("");
+    const refreshButton = visitElements(renderPanel(), isRefreshButton);
+    (refreshButton?.props.onClick as () => void)();
+    await flushPromises();
+
+    expect(toast).toHaveBeenCalledExactlyOnceWith({
+      type: "error",
+      title: "Could not check the providers",
+      description: "The computer did not answer.",
+    });
+    toast.mockRestore();
+  });
+
   it("opens the requested provider instance instead of the first provider", () => {
     settingsState.value = {
       ...DEFAULT_UNIFIED_SETTINGS,
@@ -549,6 +572,84 @@ describe("EnvironmentProviderSettings routing", () => {
     expect(resetMutation).toEqual({ operation: "remove", instanceId: codexId });
     // Removing the instance is the whole reset; shared preferences stay untouched.
     expect(resetPatch ?? {}).toEqual({});
+  });
+
+  it("asks before a reset takes saved keys away", async () => {
+    settingsState.value = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: {
+        [codexId]: {
+          driver: ProviderDriverKind.make("codex"),
+          environment: [{ name: "OPENAI_API_KEY", value: "", sensitive: true }],
+        },
+      },
+    };
+    const card = visitElements(
+      renderPanel(),
+      (element) => element.props.instanceId === codexId && element.props.mode === "editor",
+    );
+    const reset = visitElements(
+      card?.props.headerAction,
+      (element) => typeof element.props.onClick === "function",
+    )?.props.onClick as () => void;
+
+    confirm.mockResolvedValueOnce(false);
+    reset();
+    await flushPromises();
+    expect(confirm.mock.lastCall?.[0]).toBe("Reset Codex?\nIts saved keys are removed too.");
+    expect(settingsState.mutateProviderInstance).not.toHaveBeenCalled();
+
+    confirm.mockResolvedValueOnce(true);
+    reset();
+    await flushPromises();
+    expect(settingsState.mutateProviderInstance.mock.lastCall?.[0]).toEqual({
+      operation: "remove",
+      instanceId: codexId,
+    });
+  });
+
+  it.each([
+    [
+      "a password in the provider's own settings",
+      "opencode",
+      { serverPassword: "saved" },
+      [],
+      true,
+    ],
+    [
+      "a shared key, which stays",
+      "codex",
+      {},
+      [{ name: "OPENAI_API_KEY", value: "", sensitive: true, sharedKey: SharedKeyId.make("work") }],
+      false,
+    ],
+  ])("a reset knows %s", async (_what, driver, config, environment, asks) => {
+    const instanceId = ProviderInstanceId.make(driver);
+    settingsState.value = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: {
+        [instanceId]: {
+          driver: ProviderDriverKind.make(driver),
+          enabled: true,
+          config,
+          environment,
+        },
+      },
+    };
+    const card = visitElements(
+      renderPanel({ targetInstanceId: instanceId }),
+      (element) => element.props.instanceId === instanceId && element.props.mode === "editor",
+    );
+    const reset = visitElements(
+      card?.props.headerAction,
+      (element) => typeof element.props.onClick === "function",
+    )?.props.onClick as () => void;
+    confirm.mockClear();
+    confirm.mockResolvedValueOnce(false);
+    reset();
+    await flushPromises();
+    expect(confirm).toHaveBeenCalledTimes(asks ? 1 : 0);
+    expect(settingsState.mutateProviderInstance).toHaveBeenCalledTimes(asks ? 0 : 1);
   });
 
   it("updates one provider instance without sending a stale whole map", async () => {

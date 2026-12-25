@@ -8,10 +8,12 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as ServerSettings from "../serverSettings.ts";
@@ -139,6 +141,30 @@ describe("BackgroundPolicy", () => {
     }).pipe(Effect.provide(layerFor(nominalHostPower))),
   );
 
+  it.effect("keeps two windows of one browser apart, also when one of them closes", () =>
+    Effect.gen(function* () {
+      const policy = yield* BackgroundPolicy.BackgroundPolicy;
+      const sessionId = AuthSessionId.make("session-1");
+      const watched = { type: "vcs-status", cwd: "/repo" } as const;
+      const reportWatched = yield* policy.openRpcClient(sessionId);
+      const hiddenWindow = yield* Scope.make();
+      const reportHidden = yield* policy
+        .openRpcClient(sessionId)
+        .pipe(Effect.provideService(Scope.Scope, hiddenWindow));
+
+      yield* reportWatched(makeReport({ scopes: [watched] }));
+      yield* reportHidden(
+        makeReport({ visible: false, focused: false, recentlyInteracted: false, scopes: [] }),
+      );
+      assert.equal((yield* policy.snapshot).leases.length, 2);
+      assert.isTrue(yield* policy.shouldRunScopeWork(watched));
+
+      yield* Scope.close(hiddenWindow, Exit.void);
+      assert.equal((yield* policy.snapshot).leases.length, 1);
+      assert.isTrue(yield* policy.shouldRunScopeWork(watched));
+    }).pipe(Effect.scoped, Effect.provide(layerFor(nominalHostPower))),
+  );
+
   it.effect("serializes lease mutation publications", () =>
     Effect.gen(function* () {
       const firstSnapshotStarted = yield* Deferred.make<void>();
@@ -240,6 +266,22 @@ describe("BackgroundPolicy", () => {
       assert.equal(yield* policy.hasDemand({ type: "vcs-status", cwd: "/repo" }), true);
       assert.equal(yield* policy.shouldRunScopeWork({ type: "vcs-status", cwd: "/repo" }), false);
     }).pipe(Effect.provide(layerFor(constrainedHostPower))),
+  );
+
+  it.effect("looks after its own data without a window, off battery and with time to spare", () =>
+    Effect.gen(function* () {
+      const answers = (power: Partial<HostPowerSnapshot>, spare = true) =>
+        BackgroundPolicy.BackgroundPolicy.use((policy) => policy.shouldRunUnattendedWork).pipe(
+          Effect.provide(layerFor({ ...nominalHostPower, stale: false, ...power })),
+          Effect.provideService(BackgroundPolicy.HasSpareProcessorTime, () => spare),
+        );
+      assert.isTrue(yield* answers({}));
+      assert.isTrue(yield* answers({ onBattery: "false" }));
+      assert.isFalse(yield* answers({}, false));
+      assert.isFalse(yield* answers({ onBattery: "true" }));
+      assert.isFalse(yield* answers({ lowPowerMode: "true" }));
+      assert.isFalse(yield* answers({ suspended: true }));
+    }),
   );
 
   it.effect("host suspension disables scoped and opportunistic work", () =>

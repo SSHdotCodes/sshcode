@@ -174,6 +174,24 @@ it.effect.each(["whole", "streamed"])("sends no DEL byte in a %s response", (kin
   }),
 );
 
+// Codex cannot read half an emoji: the call fails there although the tool did its work.
+it.effect.each(["whole", "streamed"])("sends no half character in a %s response", (kind) =>
+  Effect.gen(function* () {
+    const answer = (cut: string) =>
+      JSON.stringify({ text: `whole \u{1F600} é, typed \\ud83d, cut ${cut}` });
+    const json = answer("\u{1F600}".slice(0, 1));
+    const normalized = McpHttpServer.normalizeMcpHttpResponse(
+      kind === "whole"
+        ? HttpServerResponse.text(json, { contentType: "application/json" })
+        : HttpServerResponse.stream(Stream.succeed(new TextEncoder().encode(json)), {
+            contentType: "application/json",
+          }),
+    );
+    const sent = yield* Effect.promise(() => HttpServerResponse.toWeb(normalized).text());
+    expect(sent).toBe(answer("\uFFFD").replace("\uFFFD", "\\ufffd"));
+  }),
+);
+
 it.effect.each([{}, { includeImage: false }])(
   "returns bounded structural preview snapshot failures %#",
   (input) =>
@@ -499,12 +517,19 @@ it.effect("reports a tagged error when the screenshot cannot be saved", () =>
 
       const snapshot = yield* callSnapshot({ save: true });
 
+      // The agent learns what failed and what still works.
+      const message = expect.stringMatching(
+        /^(?:Preview snapshot failed: )?Could not save the screenshot to .+\.png\. Without `save` you still get the picture\.$/,
+      );
       expect(snapshot.isError).toBe(true);
-      expect(snapshot.content).toEqual([
-        { type: "text", text: "Preview snapshot failed: PreviewScreenshotSaveError." },
-      ]);
+      expect(snapshot.content).toEqual([{ type: "text", text: message }]);
       expect(snapshot.structuredContent).toEqual({
-        error: { _tag: "PreviewScreenshotSaveError", operation: "snapshot", failureCount: 1 },
+        error: {
+          _tag: "PreviewScreenshotSaveError",
+          operation: "snapshot",
+          failureCount: 1,
+          message,
+        },
       });
     }),
   ).pipe(Effect.provide(layerTest)),
@@ -1391,6 +1416,70 @@ it.effect("asks for an object, not JSON text, when a word arrives for one", () =
         _tag: "InvalidParams",
         message: expect.stringMatching(/Expected object\s+at \["target"\]/),
       });
+    }),
+  ),
+);
+
+it.effect("tells an agent which arguments did nothing, and finds the result by what it sent", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const list = Tool.make("list", {
+        description: "Test tool",
+        parameters: Schema.Struct({
+          limit: Schema.optional(Schema.Int),
+          mode: Schema.optional(Schema.Literals(["all", "fail"])),
+        }),
+        success: Schema.Struct({ limit: Schema.Int }),
+        failure: OrchestratorMcpFailure,
+        failureMode: "return",
+      });
+      const toolkit = Toolkit.make(list);
+      const ctx = yield* Layer.build(
+        McpHttpServer.toolkitRegistration(
+          toolkit,
+          McpToolAccess.toLayer(toolkit, {
+            list: McpToolAccess.reads(({ limit, mode }) =>
+              mode === "fail"
+                ? Effect.fail(
+                    new OrchestratorMcpFailure({ code: "invalid_request", message: "No list." }),
+                  )
+                : Effect.succeed({ limit: limit ?? 0 }),
+            ),
+          }),
+        ).pipe(
+          Layer.provideMerge(McpServer.McpServer.layer),
+          Layer.provideMerge(McpProviderSessions.layer),
+          Layer.provide(ServerSettings.layerTest({})),
+        ),
+      );
+      const server = yield* McpServer.McpServer.pipe(Effect.provide(ctx));
+      const sessions = yield* McpProviderSessions.McpProviderSessions.pipe(Effect.provide(ctx));
+      const call = (sent: Record<string, unknown>) =>
+        server
+          .callTool({ name: "list", arguments: sent })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+      const note = "Not an argument: status. list takes limit, mode.";
+
+      const plain = yield* call({ limit: 3 });
+      expect(plain.structuredContent).toEqual({ limit: 3 });
+      expect(plain.content).toHaveLength(1);
+
+      const sent = { limit: "3", status: "running" };
+      const told = yield* call(sent);
+      expect(told.structuredContent).toEqual({ limit: 3, _note: note });
+      expect(told.content.at(-1)).toMatchObject({ type: "text", text: note });
+      expect(yield* sessions.takeToolResult(threadId, "list", sent)).toMatchObject({ limit: 3 });
+
+      const failed = yield* call({ mode: "fail", status: "running" });
+      expect(failed.isError).toBe(true);
+      expect(failed.content.at(-1)).toMatchObject({ type: "text", text: note });
+
+      const refused = yield* call({ limit: "many", status: "running" }).pipe(Effect.flip);
+      expect(refused.message).toContain('at ["limit"]');
+      expect(refused.message).toContain(note);
     }),
   ),
 );

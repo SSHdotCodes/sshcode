@@ -847,6 +847,7 @@ export function buildThreadListV2Items(input: {
         about,
         literal: match?.literal === true || matchesContext(thread.title),
         matchStrength: match?.matchStrength ?? (about ? 1 + titleStrength(thread.title) : 0),
+        closeness: match?.closeness,
         activityAt: resolveThreadSearchActivityAt(thread),
       });
     }

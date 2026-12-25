@@ -1,3 +1,5 @@
+import { lazyChunk } from "~/lib/lazyWithPreload";
+import { signedOutByRun } from "@t3tools/client-runtime/providerHealth";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -10,13 +12,14 @@ import type {
   ProviderInstanceId,
   ServerProvider,
 } from "@t3tools/contracts";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import { CopyIcon } from "lucide-react";
 
 import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
 import { ensureLocalApi } from "../../localApi";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
+import { useOwnerActionsRefused } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -25,7 +28,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { SettingsRow } from "./settingsLayout";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 
-const ProviderAuthTerminal = lazy(() => import("./ProviderAuthTerminal"));
+const ProviderAuthTerminal = lazyChunk(() => import("./ProviderAuthTerminal"));
 
 /** All actions target the provider's environment, even when the browser is on another device. */
 export function ProviderAuthenticationSection({
@@ -58,6 +61,11 @@ export function ProviderAuthenticationSection({
   const terminalSending = useRef(false);
   const openedOnboardingFlow = useRef<string | null>(null);
   const autoOpenedUrl = useRef<string | null>(null);
+  const ownerActionsRefused = useOwnerActionsRefused(environmentId);
+  const queryError =
+    query.error !== null && ownerActionsRefused
+      ? `Sign in from the SSHCode desktop app, or with this provider's own command in a terminal on ${environmentLabel}.`
+      : query.error;
   const auth = query.data;
   const interaction = auth?.interaction;
   const active =
@@ -65,10 +73,13 @@ export function ProviderAuthenticationSection({
   const signedIn =
     provider.auth.status === "authenticated" ||
     (provider.auth.status === "unknown" && auth?.phase === "succeeded");
+  const signedOut = signedOutByRun(provider) !== null;
   const muse = provider.driver === "muse";
   const canSignIn = muse
-    ? provider.setup?.canAuthenticate === true && !signedIn
+    ? provider.setup?.canAuthenticate === true && (!signedIn || signedOut)
     : provider.setup?.canAuthenticate !== false;
+  // It works now, so chats can be running on it. Starting a sign-in stops them.
+  const works = signedIn && !signedOut;
   const isDiscovering =
     provider.driver === "acpRegistry" &&
     !active &&
@@ -115,21 +126,23 @@ export function ProviderAuthenticationSection({
               : localAntigravitySignIn && auth?.message
                 ? auth.message
                 : "Finish signing in with your browser."
-    : signedIn
-      ? "Signed in."
-      : readyWithoutAccount
-        ? "Ready."
-        : isDiscovering
-          ? "Discovering sign-in methods…"
-          : needsExternalSetup
-            ? "No in-app sign-in advertised. Follow the provider's docs to finish setup."
-            : usesCredentials
-              ? `Connect on ${environmentLabel} to load models.`
-              : signInUnchecked
-                ? "Sign-in not checked yet. Checks on first chat, or sign in below."
-                : muse && !canSignIn
-                  ? "Muse is installed."
-                  : `Sign in on ${environmentLabel}.`;
+    : signedOut
+      ? "Signed out. Sign in again."
+      : signedIn
+        ? "Signed in."
+        : readyWithoutAccount
+          ? "Ready."
+          : isDiscovering
+            ? "Looking up how to sign in…"
+            : needsExternalSetup
+              ? "You can't sign in from here. Follow the provider's docs to finish setup."
+              : usesCredentials
+                ? `Connect on ${environmentLabel} to load models.`
+                : signInUnchecked
+                  ? "Sign-in not checked yet. Checks on first chat, or sign in below."
+                  : muse && !canSignIn
+                    ? "Muse is installed."
+                    : `Sign in on ${environmentLabel}.`;
   const statusMessage = auth?.phase === "failed" ? auth.message : null;
   const disabled = readOnly || pending || query.error !== null || isDiscovering;
   const draftId = `${auth?.flowId ?? ""}:${interaction?.id ?? ""}`;
@@ -231,7 +244,7 @@ export function ProviderAuthenticationSection({
       description={
         signedIn && !active && provider.auth.email?.trim() ? (
           <span>
-            Signed in as{" "}
+            {signedOut ? "Signed out of" : "Signed in as"}{" "}
             <RedactedSensitiveText
               key={provider.auth.email}
               value={provider.auth.email}
@@ -349,26 +362,33 @@ export function ProviderAuthenticationSection({
                 size="sm"
                 variant="outline"
                 disabled={disabled || !provider.enabled || !provider.installed || !auth}
-                onClick={() =>
-                  void run(() =>
-                    start({
-                      environmentId,
-                      input: {
-                        instanceId,
-                        ...(methodId && auth?.methods?.some((method) => method.id === methodId)
-                          ? { methodId }
-                          : {}),
-                      },
-                    }),
-                  )
-                }
+                onClick={() => {
+                  const signInNow = () =>
+                    void run(() =>
+                      start({
+                        environmentId,
+                        input: {
+                          instanceId,
+                          ...(methodId && auth?.methods?.some((method) => method.id === methodId)
+                            ? { methodId }
+                            : {}),
+                        },
+                      }),
+                    );
+                  if (!works) return signInNow();
+                  void ensureLocalApi()
+                    .dialogs.confirm(
+                      `Start a new sign-in for ${provider.displayName ?? provider.driver} on ${environmentLabel}? This stops running chats that share this sign-in. Chat history is kept.`,
+                    )
+                    .then((confirmed) => {
+                      if (confirmed) signInNow();
+                    });
+                }}
               >
-                {signedIn
+                {works
                   ? "Change account"
                   : auth?.phase === "failed" || auth?.phase === "cancelled"
-                    ? usesCredentials
-                      ? "Retry connection"
-                      : "Retry sign-in"
+                    ? "Try again"
                     : usesCredentials
                       ? "Connect"
                       : "Sign in"}
@@ -555,7 +575,7 @@ export function ProviderAuthenticationSection({
           ) : null}
           {error || query.error ? (
             <p role="alert" className="py-2 text-xs text-destructive">
-              {error ?? query.error}
+              {error ?? queryError}
             </p>
           ) : null}
         </>

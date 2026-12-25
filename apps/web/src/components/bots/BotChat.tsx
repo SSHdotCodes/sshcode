@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { isFinishedOnceTask } from "@t3tools/client-runtime/scheduled-message";
 import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -398,7 +399,7 @@ function BotMemorySection(props: {
   );
 }
 
-function BotMemoryRow(props: {
+export function BotMemoryRow(props: {
   readonly environmentId: EnvironmentId;
   readonly bot: Bot;
   readonly entry: BotMemoryEntry;
@@ -446,6 +447,8 @@ function BotMemoryRow(props: {
           disabled={busy}
           onChange={(event) => setEditing(event.target.value)}
           onKeyDown={(event) => {
+            // Enter and Escape also confirm or drop a word being composed.
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
             if (event.key === "Escape") setEditing(null);
             if (event.key === "Enter" && !event.shiftKey) {
               event.preventDefault();
@@ -551,7 +554,11 @@ function BotWatchRow(props: {
   readonly onUnwatch: () => void;
 }) {
   const shell = useLinkedThreadShell(scopeThreadRef(props.environmentId, props.threadId));
-  const title = shell?.title.trim() || "A chat that's gone";
+  const title = usePrivacyLabel()(
+    "Chat",
+    props.threadId,
+    shell?.title.trim() || "A chat that's gone",
+  );
   return (
     <li className={cn("flex items-center rounded-lg py-1", THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS)}>
       <div className="min-w-0 flex-1">
@@ -638,7 +645,7 @@ function BotRoutinesSection(props: {
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-medium text-foreground/80">{task.title}</p>
                 <p className="truncate text-2xs text-muted-foreground">
-                  {scheduleLabel(task.schedule, timestampFormat)}
+                  {scheduleLabel(task.schedule, timestampFormat, task.nextRunAt)}
                   {task.enabled && task.nextRunAt !== null
                     ? ` · next ${relativeLabel(task.nextRunAt, nowMs)}`
                     : task.enabled

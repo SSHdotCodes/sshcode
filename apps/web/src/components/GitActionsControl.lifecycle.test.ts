@@ -1,5 +1,12 @@
 // @vitest-environment jsdom
-import { AuthSourceControlWriteScope, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthSourceControlWriteScope,
+  EnvironmentId,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -8,7 +15,28 @@ const state = vi.hoisted(() => ({
     scope: { environmentId: string | null; cwd: string | null };
     input: { threadId?: string; action: string };
   }[],
-  toasts: [] as { type?: string; description?: string; actionProps?: { onClick: () => void } }[],
+  toasts: [] as {
+    type?: string;
+    title?: string;
+    description?: string;
+    actionProps?: { onClick: () => void };
+  }[],
+  closedToasts: [] as string[],
+  fails: false,
+  files: [] as string[],
+  /** Of every file. */
+  insertions: 1,
+  branchChanges: undefined as object | undefined,
+  published: true,
+  isDefaultRef: false,
+  /** "checking" until the computer has said which hosts are signed in. */
+  hosts: "ready" as "ready" | "checking" | "signed-out",
+  opened: [] as unknown[],
+  hasChanges: true,
+  createdRefs: [] as unknown[],
+  createRef: async (request: unknown): Promise<unknown> => request,
+  threadBranches: [] as unknown[],
+  publish: async (): Promise<unknown> => undefined,
   scopes: new Set<string>(),
   primaryScopes: new Set<string>(),
 }));
@@ -29,31 +57,71 @@ vi.mock("~/state/session", () => ({
 }));
 vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: (command: unknown) => command }));
 vi.mock("~/state/server", () => ({ serverEnvironment: { configValueAtom: () => null } }));
-vi.mock("~/state/sourceControl", () => ({ sourceControlEnvironment: { discovery: () => null } }));
+vi.mock("~/state/sourceControl", () => ({
+  sourceControlEnvironment: { discovery: () => "hosts" },
+}));
 vi.mock("~/state/vcs", () => ({
-  vcsEnvironment: { status: () => null },
+  vcsEnvironment: {
+    status: () => null,
+    listRefs: () => null,
+    createRef: (request: unknown) => state.createRef(request),
+  },
   vcsActionManager: { stateAtom: () => "vcs-state" },
 }));
 vi.mock("~/state/threads", () => ({
-  threadEnvironment: { updateMetadata: async () => AsyncResult.success(undefined) },
+  threadEnvironment: {
+    updateMetadata: async (request: { input: { branch: string } }) => {
+      state.threadBranches.push(request.input.branch);
+      return AsyncResult.success(undefined);
+    },
+  },
 }));
 vi.mock("~/state/query", () => ({
-  useEnvironmentQuery: () => ({
-    data: {
-      sourceControlProviders: [],
-      isRepo: true,
-      refName: "main",
-      isDefaultRef: false,
-      hasPrimaryRemote: true,
-      hasWorkingTreeChanges: true,
-      workingTree: {
-        files: [{ path: "file.ts", status: "modified", insertions: 1, deletions: 0 }],
-      },
-    },
+  useEnvironmentQuery: (atom: unknown) => ({
+    isPending: atom === "hosts" && state.hosts === "checking",
+    data:
+      atom === "hosts" && state.hosts === "checking"
+        ? null
+        : {
+            sourceControlProviders: [
+              {
+                kind: "github",
+                label: "GitHub",
+                status: "available",
+                auth: {
+                  status: state.hosts === "signed-out" ? "unauthenticated" : "authenticated",
+                  account: Option.some("me"),
+                  host: Option.none(),
+                  detail: Option.none(),
+                },
+              },
+            ],
+            isRepo: true,
+            refName: "main",
+            isDefaultRef: state.isDefaultRef,
+            hasPrimaryRemote: state.published,
+            hasWorkingTreeChanges: state.hasChanges,
+            hasUpstream: true,
+            aheadCount: 2,
+            behindCount: 0,
+            refs: [{ name: "feature/update", isRemote: false }],
+            workingTree: {
+              files: state.files.map((path) => ({
+                path,
+                insertions: state.insertions,
+                deletions: 0,
+              })),
+              insertions: state.insertions * state.files.length,
+              deletions: 0,
+            },
+            branchChanges: state.branchChanges,
+          },
     error: null,
   }),
 }));
-vi.mock("@tanstack/react-router", () => ({ useNavigate: () => () => {} }));
+vi.mock("@tanstack/react-router", () => ({
+  useNavigate: () => (target: unknown) => state.opened.push(target),
+}));
 vi.mock("~/composerDraftStore", () => ({
   useComposerDraftStore: (
     select: (store: {
@@ -72,10 +140,15 @@ vi.mock("~/lib/sourceControlActions", () => ({
   useSourceControlActionRunning: () => false,
   useVcsInitAction: () => ({}),
   useVcsPullAction: () => ({}),
-  useSourceControlPublishRepositoryAction: () => ({}),
+  useSourceControlPublishRepositoryAction: () => ({
+    isAllowed: true,
+    isPending: false,
+    run: state.publish,
+  }),
   useGitStackedAction: (scope: { environmentId: string | null; cwd: string | null }) => ({
     run: async (input: { featureBranch?: boolean; threadId?: string; action: string }) => {
       state.actions.push({ scope, input });
+      if (state.fails) return AsyncResult.failure(Cause.fail(new Error("The hook said no.")));
       return {
         _tag: "Success",
         value: {
@@ -107,10 +180,10 @@ vi.mock("~/components/ui/toast", () => ({
       actionProps?: { onClick: () => void };
     }) => {
       state.toasts.push(input);
-      return "toast";
+      return `toast-${state.toasts.length}`;
     },
     update: () => {},
-    close: () => {},
+    close: (id: string) => state.closedToasts.push(id),
   },
 }));
 vi.mock("~/components/ui/dialog", () => ({
@@ -125,6 +198,7 @@ vi.mock("~/components/ui/dialog", () => ({
 vi.mock("~/components/ui/group", () => ({ Group: "Group", GroupSeparator: "GroupSeparator" }));
 vi.mock("~/components/ui/menu", () => ({
   Menu: "Menu",
+  MenuDisabledItem: "MenuDisabledItem",
   MenuItem: "MenuItem",
   MenuItemLabel: "MenuItemLabel",
   MenuPopup: "MenuPopup",
@@ -192,6 +266,24 @@ beforeEach(() => {
   state.primaryScopes = new Set([AuthSourceControlWriteScope]);
   state.actions = [];
   state.toasts = [];
+  state.closedToasts = [];
+  state.fails = false;
+  state.files = ["file.ts"];
+  state.insertions = 1;
+  state.branchChanges = undefined;
+  state.published = true;
+  state.isDefaultRef = false;
+  state.hosts = "ready";
+  state.opened = [];
+  state.hasChanges = true;
+  state.createdRefs = [];
+  state.threadBranches = [];
+  state.createRef = async (request) => {
+    state.createdRefs.push(request);
+    return AsyncResult.success({
+      refName: (request as { input: { refName: string } }).input.refName,
+    });
+  };
 });
 
 afterEach(async () => {
@@ -199,6 +291,12 @@ afterEach(async () => {
     for (const renderer of renderers.splice(0)) renderer.unmount();
   });
 });
+
+const words = (renderer: ReturnType<typeof create>) =>
+  renderer.root
+    .findAll((node) => typeof node.type === "string")
+    .map((node) => node.children.filter((child) => typeof child === "string").join(""))
+    .filter((text) => text !== "");
 
 describe("Git action targets across thread navigation", () => {
   it("runs a retained PR toast in the thread that produced it", async () => {
@@ -231,5 +329,367 @@ describe("Git action targets across thread navigation", () => {
       await clickQuickAction(renderer);
       expect(state.actions.at(-1)).toMatchObject({ scope: { cwd }, input: { threadId: thread } });
     }
+  });
+});
+
+describe("what a failed action said", () => {
+  it("goes once an action in the same folder works, not before and not elsewhere", async () => {
+    const renderer = await renderActions("first", "/failing");
+    state.fails = true;
+    await clickQuickAction(renderer);
+    await clickQuickAction(renderer);
+    expect(state.toasts.map((toast) => toast.type)).toEqual(["error", "error"]);
+
+    state.fails = false;
+    await clickQuickAction(await renderActions("second", "/other"));
+    expect(state.closedToasts).toEqual([]);
+
+    await clickQuickAction(renderer);
+    expect(state.closedToasts).toEqual(["toast-1", "toast-2"]);
+  });
+});
+
+describe("the commit dialog", () => {
+  const openDialog = async (renderer: ReturnType<typeof create>) => {
+    const item = renderer.root
+      .findAll((node) => (node.type as unknown) === "MenuItem")
+      .find((node) => node.findAll((part) => part.props.children === "Commit").length > 0);
+    await act(async () => item!.props.onClick());
+  };
+  const isOpen = (renderer: ReturnType<typeof create>) =>
+    renderer.root
+      .findAll((node) => (node.type as unknown) === "Dialog")
+      .some((dialog) => dialog.props.open);
+  const field = (renderer: ReturnType<typeof create>) =>
+    renderer.root.find((node) => (node.type as unknown) === "Textarea");
+  const type = (renderer: ReturnType<typeof create>, value: string) =>
+    act(async () => field(renderer).props.onChange({ target: { value } }));
+  const press = (renderer: ReturnType<typeof create>, label: string) =>
+    act(async () =>
+      renderer.root
+        .findAllByType("button")
+        .find((button) => button.props.children === label)!
+        .props.onClick(),
+    );
+
+  it("still has the message after a hook refused the commit", async () => {
+    const renderer = await renderActions("first", "/first");
+    await openDialog(renderer);
+    await type(renderer, "Fix the login");
+    state.fails = true;
+    await press(renderer, "Commit");
+    expect(state.actions).toMatchObject([{ input: { commitMessage: "Fix the login" } }]);
+    expect(isOpen(renderer)).toBe(false);
+    await openDialog(renderer);
+    expect(field(renderer).props.value).toBe("Fix the login");
+
+    state.fails = false;
+    await press(renderer, "Commit");
+    await openDialog(renderer);
+    expect(field(renderer).props.value).toBe("");
+  });
+
+  it("still has the message after the details it sits in were closed", async () => {
+    const renderer = await renderActions("first", "/first");
+    await openDialog(renderer);
+    await type(renderer, "Fix the login");
+    state.fails = true;
+    await press(renderer, "Commit");
+    await act(async () => renderer.unmount());
+    const again = await renderActions("first", "/first");
+    await openDialog(again);
+    expect(field(again).props.value).toBe("Fix the login");
+    await press(again, "Cancel");
+  });
+
+  it("closes when another chat comes to the front, and offers it no message of the first", async () => {
+    const renderer = await renderActions("first", "/first");
+    await openDialog(renderer);
+    await type(renderer, "Fix the login");
+    await act(async () => {
+      renderer.update(createElement(MemoGitActionsControl, props("second", "/second")));
+    });
+    expect(isOpen(renderer)).toBe(false);
+    await openDialog(renderer);
+    expect(field(renderer).props.value).toBe("");
+  });
+
+  it("does not commit a file that an agent makes after some were chosen", async () => {
+    state.files = ["a.ts", "b.ts"];
+    const renderer = await renderActions("first", "/first");
+    const tick = (path: string) =>
+      act(async () =>
+        renderer.root
+          .find(
+            (node) => (node.type as unknown) === "Checkbox" && node.props["aria-label"] === path,
+          )
+          .props.onCheckedChange(),
+      );
+    await openDialog(renderer);
+    await press(renderer, "Edit");
+    await tick("b.ts");
+    state.files = ["a.ts", "b.ts", "c.ts"];
+    await type(renderer, "Only a");
+    await press(renderer, "Commit");
+    expect(state.actions.at(-1)?.input).toMatchObject({ filePaths: ["a.ts"] });
+
+    // With every file wanted, the new one is as well.
+    await openDialog(renderer);
+    await press(renderer, "Commit");
+    expect(state.actions.at(-1)?.input).not.toHaveProperty("filePaths");
+
+    await openDialog(renderer);
+    await press(renderer, "Edit");
+    await tick("All files");
+    await tick("c.ts");
+    await press(renderer, "Commit");
+    expect(state.actions.at(-1)?.input).toMatchObject({ filePaths: ["c.ts"] });
+  });
+
+  it("still leaves out the files that were left out when a hook refused the commit", async () => {
+    state.files = ["a.ts", "b.ts"];
+    const renderer = await renderActions("first", "/first");
+    await openDialog(renderer);
+    await press(renderer, "Edit");
+    await act(async () =>
+      renderer.root
+        .find(
+          (node) => (node.type as unknown) === "Checkbox" && node.props["aria-label"] === "b.ts",
+        )
+        .props.onCheckedChange(),
+    );
+    state.fails = true;
+    await press(renderer, "Commit");
+    await openDialog(renderer);
+    expect(words(renderer)).toContain("Excluded");
+    state.fails = false;
+    await press(renderer, "Commit");
+    expect(state.actions.map(({ input }) => input)).toEqual([
+      expect.objectContaining({ filePaths: ["a.ts"] }),
+      expect.objectContaining({ filePaths: ["a.ts"] }),
+    ]);
+
+    // Committed, the choice has done its work; so it has once its files are gone.
+    await openDialog(renderer);
+    expect(words(renderer)).not.toContain("Excluded");
+    await press(renderer, "Cancel");
+  });
+
+  it("shows no +0 / -0 for a file that only has another name or mode", async () => {
+    state.files = ["run.sh", "new-name.ts"];
+    const renderer = await renderActions("first", "/first");
+    await openDialog(renderer);
+    expect(words(renderer)).toContain("+1");
+    state.insertions = 0;
+    await type(renderer, "Rename");
+    expect(words(renderer)).toContain("new-name.ts");
+    expect(words(renderer).filter((text) => /^[+-]\d/.test(text))).toEqual([]);
+  });
+});
+
+describe("the Changes row", () => {
+  it("counts files that changed without a changed line instead of saying None", async () => {
+    state.insertions = 0;
+    let renderer!: ReturnType<typeof create>;
+    const show = (branchChanges: object | undefined) =>
+      act(async () => {
+        state.branchChanges = branchChanges;
+        const key = JSON.stringify(branchChanges);
+        const element = createElement(GitActionsControl, {
+          ...props("first", "/first"),
+          displayMode: "panel",
+          onOpenChanges: () => {},
+          key,
+        });
+        if (renderer) renderer.update(element);
+        else renderer = create(element);
+        renderers[0] = renderer;
+      });
+    const lines = { baseRef: "main", insertions: 0, deletions: 0 };
+    // An older server does not count them, but it lists the ones that are not committed.
+    await show(lines);
+    expect(words(renderer)).toContain("1 file");
+    await show({ ...lines, files: 3 });
+    expect(words(renderer)).toContain("3 files");
+    await show({ ...lines, files: 0 });
+    expect(words(renderer)).toContain("None");
+  });
+});
+
+describe("the publish dialog", () => {
+  it("says that a repository was published also when the dialog was closed meanwhile", async () => {
+    state.published = false;
+    let finish!: (result: unknown) => void;
+    state.publish = () => new Promise((resolve) => (finish = resolve));
+    const renderer = await renderActions("first", "/first");
+    const labelled = (text: string) =>
+      renderer.root
+        .findAll((node) => node.props.onClick !== undefined)
+        .find((node) => node.findAll((part) => part.props.children === text).length > 0)!;
+    const openDialog = () =>
+      renderer.root
+        .findAll((node) => (node.type as unknown) === "Dialog")
+        .find((dialog) => dialog.props.open);
+    const publish = async () => {
+      await act(async () => labelled("Publish repository…").props.onClick());
+      await act(async () => labelled("Next").props.onClick());
+      await act(async () =>
+        renderer.root
+          .find((node) => node.props.id === "publish-repository-path")
+          .props.onChange({ target: { value: "me/repo" } }),
+      );
+      await act(async () => labelled("Publish").props.onClick());
+    };
+    const published = AsyncResult.success({
+      status: "pushed",
+      branch: "main",
+      remoteName: "origin",
+      repository: { nameWithOwner: "me/repo", url: "https://github.com/me/repo" },
+    });
+
+    await publish();
+    await act(async () => openDialog()!.props.onOpenChange(false));
+    await act(async () => finish(published));
+    expect(state.toasts).toMatchObject([
+      { type: "success", title: "Repository published", description: "me/repo" },
+    ]);
+
+    // Open, the dialog says it itself.
+    await publish();
+    await act(async () => finish(published));
+    expect(state.toasts).toHaveLength(1);
+    expect(labelled("Done")).toBeDefined();
+
+    // While it fades out it still says so, instead of going back to its first step.
+    await act(async () => labelled("Done").props.onClick());
+    expect(openDialog()).toBeUndefined();
+    expect(words(renderer)).toContain("Repository published");
+    await act(async () => labelled("Publish repository…").props.onClick());
+    expect(words(renderer)).not.toContain("Repository published");
+    expect(labelled("Next")).toBeDefined();
+  });
+
+  it("starts at private again after a public one was cancelled", async () => {
+    state.published = false;
+    const renderer = await renderActions("first", "/first");
+    const find = (prop: string, value: string) =>
+      renderer.root.findAll((node) => node.props[prop] === value)[0]!;
+    const setOpen = (open: boolean) =>
+      act(async () => {
+        renderer.root
+          .findAll((node) => (node.type as unknown) === "Dialog")
+          .find((dialog) => dialog.findAllByProps({ id: "publish-repository-path" }).length > 0)!
+          .props.onOpenChange(open);
+      });
+    const visibility = () => find("aria-labelledby", "publish-visibility-cards-label").props;
+
+    await setOpen(true);
+    await act(async () => visibility().onValueChange("public"));
+    expect(visibility().value).toBe("public");
+    await setOpen(false);
+    await setOpen(true);
+    expect(visibility().value).toBe("private");
+  });
+});
+
+describe("a host that is not signed in", () => {
+  const openPublish = (renderer: ReturnType<typeof create>) =>
+    act(async () =>
+      renderer.root
+        .findAll((node) => (node.type as unknown) === "MenuItem")
+        .find(
+          (node) => node.findAll((part) => part.props.children === "Publish repository…").length,
+        )!
+        .props.onClick(),
+    );
+
+  it("opens the settings of the computer the folder is on", async () => {
+    state.published = false;
+    state.hosts = "signed-out";
+    const renderer = await renderActions("first", "/first");
+    await openPublish(renderer);
+    const setup = renderer.root
+      .findAll((node) => (node.type as unknown) === "TooltipTrigger")
+      .map((node) => node.props.render)
+      .find((element) => element?.props.children === "Setup Required")!;
+    await act(async () => setup.props.onClick({ preventDefault() {}, stopPropagation() {} }));
+    expect(state.opened).toEqual([
+      { to: "/settings/source-control", search: { machine: "environment" } },
+    ]);
+  });
+
+  it("does not ask to set up a host while it still asks which are signed in", async () => {
+    state.published = false;
+    state.hosts = "checking";
+    const renderer = await renderActions("first", "/first");
+    await openPublish(renderer);
+    expect(words(renderer)).toContain("Checking…");
+    expect(words(renderer)).not.toContain("Setup Required");
+  });
+});
+
+describe("commits already made on the default branch", () => {
+  const toFeatureBranch = async (renderer: ReturnType<typeof create>) => {
+    await clickQuickAction(renderer);
+    const button = renderer.root
+      .findAllByType("button")
+      .find((node) =>
+        words({ root: node } as never).includes("Check out feature branch & continue"),
+      );
+    expect(button).toBeDefined();
+    await act(async () => button!.props.onClick({}));
+  };
+  beforeEach(() => {
+    state.scopes = new Set([AuthSourceControlWriteScope, AuthOrchestrationOperateScope]);
+    state.isDefaultRef = true;
+  });
+
+  it("go to a new branch, which the server only makes itself when there is something to commit", async () => {
+    state.hasChanges = false;
+    const renderer = await renderActions("thread", "/repo");
+    await toFeatureBranch(renderer);
+
+    expect(state.createdRefs).toEqual([
+      {
+        environmentId: "environment",
+        input: { cwd: "/repo", refName: "feature/update-2", switchRef: true },
+      },
+    ]);
+    expect(state.threadBranches).toEqual(["feature/update-2"]);
+    expect(state.actions.map(({ input }) => input)).toEqual([
+      expect.not.objectContaining({ featureBranch: true }),
+    ]);
+  });
+
+  it("stay where they are, with the reason, when the branch cannot be made", async () => {
+    state.hasChanges = false;
+    state.createRef = async () => AsyncResult.failure(Cause.fail(new Error("Disk full.")));
+    await toFeatureBranch(await renderActions("thread", "/repo"));
+
+    expect(state.actions).toEqual([]);
+    expect(state.toasts).toEqual([
+      expect.objectContaining({ type: "error", title: "Could not make the branch" }),
+    ]);
+  });
+
+  it("leave the branch to the server when files are committed with them", async () => {
+    await toFeatureBranch(await renderActions("thread", "/repo"));
+
+    expect(state.createdRefs).toEqual([]);
+    expect(state.actions.map(({ input }) => input)).toEqual([
+      expect.objectContaining({ featureBranch: true }),
+    ]);
+  });
+
+  it("keeps its question on screen while it fades out", async () => {
+    const renderer = await renderActions("thread", "/repo");
+    await clickQuickAction(renderer);
+    const title = () => words(renderer).filter((text) => /default branch\?$/.test(text));
+    expect(title()).toEqual(["Commit & push to default branch?"]);
+    const abort = renderer.root
+      .findAllByType("button")
+      .find((node) => words({ root: node } as never).includes("Abort"))!;
+    await act(async () => abort.props.onClick());
+    expect(title()).toEqual(["Commit & push to default branch?"]);
   });
 });

@@ -47,6 +47,17 @@ const SAMPLE_DICTIONARY_TEXT = [
   "any 650000000",
   "have 1500000000",
   "ans 2348913",
+  "we 1500000000",
+  "should 800000000",
+  "way 600000000",
+  "better 280000000",
+  "use 700000000",
+  "build 90000000",
+  "fast 120000000",
+  "check 250000000",
+  "looked 60000000",
+  "behind 90000000",
+  "shelf 13000000",
   "don't 300000",
   "can't 300000",
   "you're 300000",
@@ -251,6 +262,46 @@ describe("createAutocorrectEngine", () => {
     // Learning a word permanently protects it (case-insensitive).
     engine.learnWord("Swiycjed");
     expect(await engine.correct(findWord("i swiycjed it", "swiycjed"))).toBeNull();
+  });
+
+  it("leaves words alone among another language's words, until English is around them again", async () => {
+    const withDamage = new Map(dictionary);
+    withDamage.set("grade", 30_000_000);
+    withDamage.set("fence", 20_000_000);
+    const engine = createAutocorrectEngine({ dictionary: withDamage, scorer: null });
+    const german = "ich mache das gerade fertig ";
+    expect(await engine.correct(findWord(german, "gerade"))).toBeNull();
+    // "que" and "la" are frequent on English web pages, but no sign of English.
+    withDamage.set("que", 19_386_477);
+    withDamage.set("la", 157_960_401);
+    withDamage.set("niche", 9_000_000);
+    const web = createAutocorrectEngine({ dictionary: new Map(withDamage), scorer: null });
+    expect(await web.correct(findWord("quiero que la noche ", "noche"))).toBeNull();
+    expect(await web.correct(findWord("quiero que la noche done ", "noche"))).toBeNull();
+    // A finished English half before it, and one other word: still English.
+    const english = "it is back in the shelf gerade ";
+    expect((await engine.correct(findWord(english, "gerade")))?.replacement).toBe("grade");
+    // Nor do names make a sentence foreign.
+    const names = "it is Björn gerade Müller ";
+    expect((await engine.correct(findWord(names, "gerade")))?.replacement).toBe("grade");
+    // The user's own words say nothing about the language around them either.
+    engine.setPersonalWords(new Map([["agy", 5]]));
+    expect((await engine.correct(findWord("agy gerade ", "gerade")))?.replacement).toBe("grade");
+    // Nor does the word still being typed.
+    expect((await engine.correct(findWord("gerade wi", "gerade")))?.replacement).toBe("grade");
+  });
+
+  it("never takes the plain end or start of an accented word for a word", async () => {
+    const withFence = new Map(dictionary);
+    withFence.set("fence", 20_000_000);
+    const engine = createAutocorrectEngine({ dictionary: withFence, scorer: null });
+    const text = "back to the différence ";
+    const wordStart = text.indexOf("rence");
+    expect(
+      await engine.correct({ text: text.replace("é", " "), wordStart, wordEnd: wordStart + 5 }),
+    ).not.toBeNull();
+    expect(await engine.correct({ text, wordStart, wordEnd: wordStart + 5 })).toBeNull();
+    expect(engine.needsCheck?.({ text, wordStart, wordEnd: wordStart + 5 })).toBe(false);
   });
 
   it("runs strictly in dictionary-only mode (scorer: null)", async () => {

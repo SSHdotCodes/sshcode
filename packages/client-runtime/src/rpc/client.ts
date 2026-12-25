@@ -264,7 +264,7 @@ export const requestGuarded = Effect.fn("EnvironmentRpc.request")(function* <
                   Effect.fail(
                     new EnvironmentRpcUnavailableError({
                       environmentId: supervisor.target.environmentId,
-                      message: "Waiting for network. The send has not been acknowledged.",
+                      message: `${supervisor.target.label} did not answer in time.`,
                     }),
                   ),
                 ),
@@ -298,6 +298,75 @@ export function runStreamGuarded<TTag extends EnvironmentStreamCommandRpcTag>(
   ).pipe(
     Stream.withSpan("EnvironmentRpc.runStream", {
       attributes: { "rpc.method": tag },
+    }),
+  );
+}
+
+/** How long a dropped git action waits for the connection to come back. */
+const GIT_ACTION_RESUME_WAIT = "10 minutes";
+/** A closing connection fails its calls just before it reports itself closed. */
+const CLOSED_SESSION_SETTLE = "1 second";
+
+/**
+ * Runs a git action and, when the connection drops while it runs, follows it again on the next
+ * one: the server finishes it either way. A server without `gitActionResume` stops the action
+ * with its client, so there the drop is reported as it is.
+ */
+export function runGitActionGuarded(input: EnvironmentRpcInput<"git.runStackedAction">) {
+  type Failure =
+    | EnvironmentRpcStreamFailure<"git.runStackedAction">
+    | EnvironmentRpcUnavailableError
+    | EnvironmentAuthorizationError;
+  type ActionStream = Stream.Stream<
+    EnvironmentRpcStreamValue<"git.runStackedAction">,
+    Failure,
+    EnvironmentSupervisor.EnvironmentSupervisor
+  >;
+  const nextSession = Effect.fnUntraced(function* (
+    lost: RpcSession,
+    cause: Cause.Cause<Failure>,
+  ): Effect.fn.Return<RpcSession, Failure, EnvironmentSupervisor.EnvironmentSupervisor> {
+    const mayBeDropped =
+      Cause.hasInterruptsOnly(cause) ||
+      cause.reasons.some((reason) => Cause.isFailReason(reason) && isRpcClientError(reason.error));
+    // An action can also end this way on a live connection, where no other one is coming.
+    const dropped =
+      mayBeDropped &&
+      Option.isSome(
+        yield* lost.closed.pipe(Effect.ignore, Effect.timeoutOption(CLOSED_SESSION_SETTLE)),
+      );
+    if (!dropped) return yield* Effect.failCause(cause);
+    const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+    const next = yield* SubscriptionRef.changes(supervisor.session).pipe(
+      Stream.filter((session) => Option.isSome(session) && session.value !== lost),
+      Stream.runHead,
+      Effect.map(Option.flatten),
+      Effect.timeoutOption(GIT_ACTION_RESUME_WAIT),
+      Effect.map(Option.flatten),
+    );
+    if (Option.isNone(next)) return yield* Effect.failCause(cause);
+    const resumes = yield* next.value.initialConfig.pipe(
+      Effect.map((config) => config.environment.capabilities.gitActionResume === true),
+      Effect.orElseSucceed(() => false),
+    );
+    return resumes ? next.value : yield* Effect.failCause(cause);
+  });
+  const follow = (session: RpcSession, resume: boolean): ActionStream =>
+    session.client[WS_METHODS.gitRunStackedAction](
+      resume ? { ...input, resume: true } : input,
+    ).pipe(
+      Stream.catchCause((cause) =>
+        Stream.unwrap(nextSession(session, cause).pipe(Effect.map((next) => follow(next, true)))),
+      ),
+    );
+  return Stream.unwrap(
+    authorizeRequest(WS_METHODS.gitRunStackedAction, input).pipe(
+      Effect.andThen(currentSession()),
+      Effect.map((session) => follow(session, false)),
+    ),
+  ).pipe(
+    Stream.withSpan("EnvironmentRpc.runStream", {
+      attributes: { "rpc.method": WS_METHODS.gitRunStackedAction },
     }),
   );
 }
@@ -632,6 +701,20 @@ export function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTa
                         : Effect.void,
                     ),
                     Stream.catchCause((cause) => {
+                      const retryAfter = (base: Duration.Input) => {
+                        const delay = subscriptionRetryDelay(base, expectedFailureRetries);
+                        expectedFailureRetries += 1;
+                        return Stream.fromEffect(Effect.sleep(delay)).pipe(
+                          Stream.drain,
+                          Stream.concat(subscribeToSession()),
+                        );
+                      };
+                      // Whoever reads this stream was not interrupted, or this would not run: the
+                      // server or a closing connection cut it off. Passed on, it would end the
+                      // subscription for good, also for every later session.
+                      if (cause.reasons.length > 0 && Cause.hasInterruptsOnly(cause)) {
+                        return retryAfter("250 millis");
+                      }
                       const hasOnlyExpectedFailures =
                         cause.reasons.length > 0 &&
                         cause.reasons.every((reason) => reason._tag === "Fail");
@@ -666,16 +749,8 @@ export function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTa
                         ) {
                           return handled;
                         }
-                        const retryDelay = subscriptionRetryDelay(
-                          options.retryExpectedFailureAfter,
-                          expectedFailureRetries,
-                        );
-                        expectedFailureRetries += 1;
                         return handled.pipe(
-                          Stream.concat(
-                            Stream.fromEffect(Effect.sleep(retryDelay)).pipe(Stream.drain),
-                          ),
-                          Stream.concat(subscribeToSession()),
+                          Stream.concat(retryAfter(options.retryExpectedFailureAfter)),
                         );
                       }
                       return Stream.failCause(cause);

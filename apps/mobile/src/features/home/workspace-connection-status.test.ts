@@ -165,7 +165,7 @@ describe("partially connected workspace title", () => {
         machine("error"),
       ]),
     ).toEqual({
-      label: "1 of 3 machines connected",
+      label: "1 of 3 computers connected",
       showsProgress: false,
       hasDetails: true,
       symbol: "laptopcomputer",
@@ -178,7 +178,7 @@ describe("partially connected workspace title", () => {
         machine("connected"),
         machine("connecting"),
       ])?.label,
-    ).toBe("2 of 3 machines connected");
+    ).toBe("2 of 3 computers connected");
   });
   it("excludes switched-off machines", () => {
     expect(
@@ -187,7 +187,7 @@ describe("partially connected workspace title", () => {
         machine("reconnecting"),
         machine("offline", false),
       ])?.label,
-    ).toBe("1 of 2 machines connected");
+    ).toBe("1 of 2 computers connected");
     expect(
       workspaceConnectionStatusPresentation(workspaceState(), [
         machine("connected"),

@@ -33,6 +33,8 @@ interface Interpreter {
   readonly inline: (flag: string) => boolean;
   /** Options that consume the next argument. */
   readonly valueOptions?: ReadonlySet<string>;
+  /** Bundled short flags whose last one consumes the next argument, as in `bash -euo pipefail`. */
+  readonly valueBundle?: RegExp;
   /** Options after which the script comes from a file or module instead. */
   readonly scriptFileOptions?: ReadonlySet<string>;
   /** "always" for SQL shells, which read statements from stdin next to their database argument. */
@@ -57,12 +59,14 @@ const SHELL: Interpreter = {
   language: "shellscript",
   inline: (flag) => /^-[a-zA-Z]*c[a-zA-Z]*$/u.test(flag),
   valueOptions: new Set(["-o", "-O", "--rcfile", "--init-file"]),
+  valueBundle: /^-[a-zA-Z]+[oO]$/u,
   stdin: "without-script-file",
 };
 
 const PYTHON: Interpreter = {
   language: "python",
-  inline: flagIn("-c"),
+  // Bundles like -Ic and -uc; -W, -X and -m take the rest of the word as their value.
+  inline: (flag) => /^-[bBdEhiIOPqsSuvVx]*c$/u.test(flag),
   valueOptions: new Set(["-W", "-X"]),
   scriptFileOptions: new Set(["-m"]),
   stdin: "without-script-file",
@@ -99,7 +103,7 @@ const INTERPRETERS: Record<string, Interpreter> = {
   fish: { language: "fish", inline: flagIn("-c", "--command"), stdin: "without-script-file" },
   node: {
     language: "javascript",
-    inline: flagIn("-e", "--eval", "-p", "--print"),
+    inline: flagIn("-e", "--eval", "-p", "--print", "-pe"),
     valueOptions: new Set(["-r", "--require", "--import", "--loader", "-C", "--conditions"]),
     stdin: "without-script-file",
   },
@@ -114,7 +118,7 @@ const INTERPRETERS: Record<string, Interpreter> = {
   },
   ruby: {
     language: "ruby",
-    inline: flagIn("-e"),
+    inline: (flag) => /^-[aclnpsSvwW]*e$/u.test(flag),
     valueOptions: new Set(["-r", "-I", "-C"]),
     stdin: "without-script-file",
   },
@@ -142,7 +146,8 @@ const INTERPRETERS: Record<string, Interpreter> = {
   },
   psql: {
     ...SQL_SHELL,
-    inline: flagIn("-c", "--command"),
+    // Bundles like -tAc and -Atqc.
+    inline: (flag) => flag === "--command" || /^-[aAbeEHlnqsStwWxXz01]*c$/u.test(flag),
     scriptFileOptions: new Set(["-f", "--file"]),
   },
   mysql: { ...SQL_SHELL, inline: flagIn("-e", "--execute") },
@@ -396,7 +401,12 @@ function interpreterArgs(
         if (value === undefined) index += 1;
         continue;
       }
-      if (value === undefined && interpreter.valueOptions?.has(flag)) index += 1;
+      if (
+        value === undefined &&
+        (interpreter.valueOptions?.has(flag) || interpreter.valueBundle?.test(flag))
+      ) {
+        index += 1;
+      }
       continue;
     }
     positionals.push(arg);

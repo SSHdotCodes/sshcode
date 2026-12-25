@@ -179,6 +179,81 @@ describe("GitCafeSourceControlProvider", () => {
     },
   );
 
+  it.effect("finds a branch's own pull request behind a fork's branch of the same name", () => {
+    const pull = (number: number, sourceRepo: { owner: string; name: string } | null) => ({
+      number,
+      title: `Change ${number}`,
+      state: "open",
+      draft: false,
+      sourceBranch: "patch-1",
+      targetBranch: "main",
+      headOid: null,
+      updatedAt: null,
+      sourceRepo,
+      closedAt: null,
+      mergedAt: null,
+    });
+    const pulls = [pull(8, { owner: "fork", name: "project" }), pull(7, null)];
+    const client = HttpClient.make((request) =>
+      Effect.sync(() => {
+        const number = /\/pulls\/(\d+)$/u.exec(request.url)?.[1];
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(
+            encodeJson(
+              number === undefined
+                ? { items: pulls, next: null }
+                : pulls.find((row) => row.number === Number(number)),
+            ),
+          ),
+        );
+      }),
+    );
+    return Effect.gen(function* () {
+      const provider = yield* GitCafeSourceControlProvider.make;
+      // What the caller asks about a branch, and its own default for a host that names nothing.
+      const headSelectors = ["patch-1"];
+      const probe = provider.headBranchProbe?.({ headSelectors, state: "open" }) ?? {
+        headSelectors,
+        limit: 1,
+      };
+      const found = yield* Effect.forEach(probe.headSelectors, (headSelector) =>
+        provider.listChangeRequests({
+          cwd: "/repo",
+          context: {
+            provider: {
+              kind: SourceControlProviderKind.make("gitcafe"),
+              name: "GitCafe",
+              baseUrl: "https://git.cafe",
+            },
+            remoteName: "origin",
+            remoteUrl: "https://git.cafe/team/project.git",
+          },
+          headSelector,
+          state: "open",
+          limit: probe.limit,
+        }),
+      );
+      assert.deepStrictEqual(
+        found.flat().map((row) => [row.number, row.headRepositoryNameWithOwner]),
+        [
+          [8, "fork/project"],
+          [7, "team/project"],
+        ],
+      );
+    }).pipe(
+      Effect.provide(
+        GitCafeApi.layer.pipe(
+          Layer.provideMerge(GitCafeCredentials.layer),
+          Layer.provideMerge(TestSourceControlHost.layer()),
+          Layer.provide(Layer.succeed(HostProcess.Environment, { CAFE_TOKEN: "env-token" })),
+          Layer.provide(Layer.succeed(HostProcess.WorkingDirectory, "/server")),
+          Layer.provide(Layer.succeed(HttpClient.HttpClient, client)),
+        ),
+      ),
+    );
+  });
+
   it.effect.each([
     ["no context", undefined, "https://git.cafe/fork/project.git"],
     ["an HTTPS remote", "https://git.cafe/team/project.git", "https://git.cafe/fork/project.git"],

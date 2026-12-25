@@ -15,7 +15,12 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 
-import { parseConfiguredRemoteUrls } from "../git/remoteRefs.ts";
+import {
+  parseConfiguredRemoteUrls,
+  parseRemoteFetchUrls,
+  rawUserinfo,
+  redactRemoteUrl,
+} from "../git/remoteRefs.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { mayBeInGitWorkTree } from "../vcs/gitWorkTreeHint.ts";
 
@@ -52,22 +57,6 @@ export class RepositoryIdentityResolver extends Context.Service<
   }
 >()("t3/project/RepositoryIdentityResolver") {}
 
-function parseRemoteFetchUrls(stdout: string): Map<string, string> {
-  const remotes = new Map<string, string>();
-  for (const line of stdout.split("\n")) {
-    const trimmed = line.trim();
-    if (trimmed.length === 0) continue;
-    const match = /^(\S+)\s+(\S+)\s+\((fetch|push)\)$/.exec(trimmed);
-    if (!match) continue;
-    const [, remoteName = "", remoteUrl = "", direction = ""] = match;
-    if (direction !== "fetch" || remoteName.length === 0 || remoteUrl.length === 0) {
-      continue;
-    }
-    remotes.set(remoteName, remoteUrl);
-  }
-  return remotes;
-}
-
 function pickPrimaryRemote(
   remotes: ReadonlyMap<string, string>,
 ): { readonly remoteName: string; readonly remoteUrl: string } | null {
@@ -98,26 +87,45 @@ function buildRepositoryOrigin(
   return { canonicalKey: originKey, ...(displayName ? { displayName } : {}) };
 }
 
+/** Strips embedded credentials from remote URLs before deriving keys or sending them to clients. */
+function redactRemoteUrlForIdentity(remoteUrl: string): string {
+  if (/^https?:/i.test(remoteUrl)) return redactRemoteUrl(remoteUrl);
+  // An SSH address keeps its `git@` login, which is not a secret, while stripping any `:password`
+  // and any query/fragment token on scheme-bearing URLs.
+  const withoutQueryOrHash = /^[a-z][a-z0-9+.-]*:\/\//i.test(remoteUrl)
+    ? remoteUrl.split(/[?#]/)[0]!
+    : remoteUrl;
+  const userinfo = rawUserinfo(remoteUrl);
+  if (userinfo === undefined) return withoutQueryOrHash;
+  const colon = userinfo.indexOf(":");
+  if (colon === -1) return withoutQueryOrHash;
+  const user = userinfo.slice(0, colon);
+  return remoteUrl.replace(`${userinfo}@`, user.length > 0 ? `${user}@` : "").split(/[?#]/)[0]!;
+}
+
 function buildRepositoryIdentity(input: {
   readonly remoteName: string;
   readonly remoteUrl: string;
   readonly originUrl: string | undefined;
   readonly rootPath: string;
 }): RepositoryIdentity {
-  const canonicalKey = normalizeGitRemoteUrl(input.remoteUrl);
-  const sourceControlProvider = detectSourceControlProviderFromGitRemoteUrl(input.remoteUrl);
+  const safeRemoteUrl = redactRemoteUrlForIdentity(input.remoteUrl);
+  const safeOriginUrl =
+    input.originUrl === undefined ? undefined : redactRemoteUrlForIdentity(input.originUrl);
+  const canonicalKey = normalizeGitRemoteUrl(safeRemoteUrl);
+  const sourceControlProvider = detectSourceControlProviderFromGitRemoteUrl(safeRemoteUrl);
   const repositoryPath = repositoryPathOf(canonicalKey);
   const repositoryPathSegments = repositoryPath.split("/").filter((segment) => segment.length > 0);
   const [owner] = repositoryPathSegments;
   const repositoryName = repositoryPathSegments.at(-1);
-  const origin = buildRepositoryOrigin(input.originUrl, canonicalKey);
+  const origin = buildRepositoryOrigin(safeOriginUrl, canonicalKey);
 
   return {
     canonicalKey,
     locator: {
       source: "git-remote",
       remoteName: input.remoteName,
-      remoteUrl: input.remoteUrl,
+      remoteUrl: safeRemoteUrl,
     },
     rootPath: input.rootPath,
     ...(repositoryPath ? { displayName: repositoryPath } : {}),

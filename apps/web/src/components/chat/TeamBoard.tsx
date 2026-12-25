@@ -10,7 +10,6 @@ import {
   parseTeamBoardDraft,
   sameTeamBoardRow,
   TEAM_BOARD_FILTERS,
-  TEAM_BOARD_MESSAGE_MAX,
   teamBoardAuthorKey,
   teamBoardDraftError,
   teamBoardAddressee,
@@ -30,8 +29,6 @@ import {
   teamBoardOverlapLabel,
   type TeamBoardFilter,
   type TeamBoardKindTone,
-  teamBoardPill,
-  teamBoardPillLabel,
   type TeamBoardRow,
   teamBoardRows,
 } from "@t3tools/client-runtime/state/team-board";
@@ -63,6 +60,7 @@ import {
 import {
   createContext,
   type KeyboardEvent,
+  type MouseEvent,
   memo,
   use,
   useCallback,
@@ -72,26 +70,21 @@ import {
 } from "react";
 
 import { useKeptText } from "~/hooks/useKeptText";
-import { cn, randomUUID } from "~/lib/utils";
-import {
-  showTeamBoardPill,
-  teamBoardEnvironment,
-  teamBoardOpenAtom,
-  type TeamBoardView,
-} from "../../state/teamBoard";
+import { useKeptWhileClosing } from "~/hooks/useKeptWhileClosing";
+import { cn } from "~/lib/utils";
+import { teamBoardEnvironment, teamBoardOpenAtom } from "../../state/teamBoard";
 import { useServerConfig } from "../../state/entities";
+import { useSendOnce } from "../../state/sendOnce";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { Dialog, DialogPopup, DialogTitle } from "../ui/dialog";
 import { Menu, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "../ui/menu";
-import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { MiddleTruncate } from "../ui/middle-truncate";
 import { Spinner } from "../ui/spinner";
 import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
 import { ScrollArea } from "../ui/scroll-area";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { ComposerBanner } from "./ComposerBanner";
 import { SubagentAvatar } from "./SubagentCard";
 
 type Subagents = ReadonlyArray<TeamBoardMember>;
@@ -126,117 +119,21 @@ function useAuthorLine(author: TeamBoardPost["author"], drivers: Drivers) {
   return { ...teamBoardAuthorLine(author, info, modelLabel), info, provider };
 }
 
-/** "Team board · 6 posts · 1 overlap" above the lead's composer, beside live progress. */
-export function TeamBoardPill(props: { readonly threadRef: ScopedThreadRef }) {
-  const ref = props.threadRef;
-  const summary = useAtomValue(teamBoardEnvironment.summaryAtom(ref));
-  const seen = useAtomValue(teamBoardEnvironment.seenAtom(ref));
-  const key = threadKey(ref);
-  const openAtom = teamBoardOpenAtom(key);
-  const open = useAtomValue(openAtom);
-  const setOpen = useAtomSet(openAtom);
-  // The pill moves between the dock's start and end; the popover stays over the chat column.
-  const [column, setColumn] = useState<Element | null>(null);
-  const pill = teamBoardPill(summary, seen);
-  const shown = pill !== null;
-  useEffect(() => (shown ? showTeamBoardPill(key) : undefined), [shown, key]);
-  if (pill === null) return null;
-  const label = teamBoardPillLabel(pill);
-  const popoverOpen = open?.from === "pill";
-  return (
-    <Popover
-      open={popoverOpen}
-      onOpenChange={(next) =>
-        setOpen(next ? { view: { kind: "live", taskId: null }, from: "pill" } : null)
-      }
-    >
-      <ComposerBanner.Root
-        density="comfortable"
-        width="content"
-        data-composer-shoulder-tab
-        data-team-board-pill="true"
-        ref={(element: HTMLDivElement | null) =>
-          setColumn(element?.closest("[data-chat-canvas]") ?? null)
-        }
-      >
-        <PopoverTrigger
-          render={<ComposerBanner.Row render={<button type="button" />} />}
-          aria-label={["Team board", label.posts, label.overlaps, pill.unread ? "new posts" : null]
-            .filter(Boolean)
-            .join(", ")}
-          className={cn(
-            "transition-colors duration-200",
-            popoverOpen ? "text-foreground" : "text-muted-foreground hover:text-foreground",
-          )}
-        >
-          <ComposerBanner.Icon>
-            <span className="relative inline-flex">
-              <MessagesSquareIcon />
-              {pill.unread ? (
-                <span
-                  aria-hidden
-                  data-team-board-unread="true"
-                  className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-primary ring-2 ring-background"
-                />
-              ) : null}
-            </span>
-          </ComposerBanner.Icon>
-          <ComposerBanner.Content>
-            <span className="whitespace-nowrap">
-              <span className="text-foreground">Team board</span>
-              <span aria-hidden className="text-muted-foreground/60">
-                {" · "}
-              </span>
-              <span className="tabular-nums">{label.posts}</span>
-              {label.overlaps ? (
-                <>
-                  <span aria-hidden className="text-muted-foreground/60">
-                    {" · "}
-                  </span>
-                  <span className="text-warning-foreground tabular-nums">{label.overlaps}</span>
-                </>
-              ) : null}
-            </span>
-          </ComposerBanner.Content>
-        </PopoverTrigger>
-      </ComposerBanner.Root>
-      <PopoverPopup
-        side="top"
-        align="end"
-        sideOffset={8}
-        {...(column ? { collisionBoundary: column } : {})}
-        padding="none"
-        className="w-[420px] max-w-[calc(100vw-2rem)]"
-      >
-        {popoverOpen && open.view.kind === "live" ? (
-          <TeamBoardPanel
-            threadRef={ref}
-            push={null}
-            taskId={open.view.taskId}
-            onTaskChange={(taskId) => setOpen({ view: { kind: "live", taskId }, from: "pill" })}
-          />
-        ) : null}
-      </PopoverPopup>
-    </Popover>
-  );
-}
-
-/** The header menu's past pushes, and the live board for cards when no pill shows. */
+/** The live board, which board notes in the chat open, and the header menu's past pushes. */
 export function TeamBoardDialog(props: { readonly threadRef: ScopedThreadRef }) {
   const openAtom = teamBoardOpenAtom(threadKey(props.threadRef));
   const open = useAtomValue(openAtom);
   const setOpen = useAtomSet(openAtom);
-  const shown = open?.from === "elsewhere";
-  const show = (view: TeamBoardView) => setOpen({ view, from: "elsewhere" });
-  const view = shown ? open.view : null;
+  // The board stays drawn while its dialog fades out.
+  const view = useKeptWhileClosing(open !== null, open);
   return (
-    <Dialog open={shown} onOpenChange={(next) => (next ? null : setOpen(null))}>
+    <Dialog open={open !== null} onOpenChange={(next) => (next ? null : setOpen(null))}>
       <DialogPopup showCloseButton={false} className="w-[420px] max-w-[calc(100vw-2rem)]">
         <DialogTitle className="sr-only">Team board</DialogTitle>
         {view?.kind === "history" ? (
           <TeamBoardHistoryPanel
             threadRef={props.threadRef}
-            onOpenPush={(push) => show({ kind: "push", push, taskId: null })}
+            onOpenPush={(push) => setOpen({ kind: "push", push, taskId: null })}
             onClose={() => setOpen(null)}
           />
         ) : view?.kind === "push" ? (
@@ -244,8 +141,8 @@ export function TeamBoardDialog(props: { readonly threadRef: ScopedThreadRef }) 
             threadRef={props.threadRef}
             push={view.push}
             taskId={view.taskId}
-            onTaskChange={(taskId) => show({ ...view, taskId })}
-            onBack={() => show({ kind: "history" })}
+            onTaskChange={(taskId) => setOpen({ ...view, taskId })}
+            onBack={() => setOpen({ kind: "history" })}
             onClose={() => setOpen(null)}
           />
         ) : view?.kind === "live" ? (
@@ -253,7 +150,7 @@ export function TeamBoardDialog(props: { readonly threadRef: ScopedThreadRef }) 
             threadRef={props.threadRef}
             push={null}
             taskId={view.taskId}
-            onTaskChange={(taskId) => show({ kind: "live", taskId })}
+            onTaskChange={(taskId) => setOpen({ kind: "live", taskId })}
             onClose={() => setOpen(null)}
           />
         ) : null}
@@ -437,17 +334,21 @@ function TeamBoardPanel(props: {
   useEffect(() => {
     if (latestPostId !== undefined) setSeen({ latestPostId, repo });
   }, [latestPostId, repo, setSeen]);
-  const agent =
-    props.taskId === null ? null : (subagents.find((entry) => entry.id === props.taskId) ?? null);
+  const roster = teamBoardRoster(subagents, details);
+  // Another repository may not have the picked member. Without its chip nothing could undo the pick.
+  const taskId =
+    details === null || roster.some((chip) => chip.member.id === props.taskId)
+      ? props.taskId
+      : null;
+  const agent = taskId === null ? null : (subagents.find((entry) => entry.id === taskId) ?? null);
   const agentName =
-    props.taskId === null
+    taskId === null
       ? null
       : agent?.title?.trim() ||
-        details?.posts?.find((post) => post.author.taskId === props.taskId)?.author.name ||
+        details?.posts?.find((post) => post.author.taskId === taskId)?.author.name ||
         "Subagent";
   const canPost = useAtomValue(teamBoardEnvironment.permissionAtom(ref.environmentId));
   const writable = live && details?.active === true;
-  const roster = teamBoardRoster(subagents, details);
   const holds = useAtomValue(teamBoardEnvironment.holdsAtom(ref));
   return (
     <BoardPeople value={people}>
@@ -467,7 +368,7 @@ function TeamBoardPanel(props: {
               Team board
             </span>
           )}
-          {props.push === null && details !== null && !details.active ? (
+          {props.push === null && details?.active === false && details.problem === undefined ? (
             <span className="shrink-0 text-2xs text-muted-foreground">Ended · read-only</span>
           ) : null}
           <span className="flex-1" />
@@ -490,9 +391,10 @@ function TeamBoardPanel(props: {
         </div>
         {props.push !== null ? <PushMetadata push={props.push} /> : null}
         <RosterRow
-          holds={holds}
+          // Files held now say nothing about a push that ended.
+          {...(live ? { holds } : {})}
           roster={roster}
-          selected={props.taskId}
+          selected={taskId}
           drivers={drivers}
           onSelect={props.onTaskChange}
         />
@@ -501,19 +403,21 @@ function TeamBoardPanel(props: {
             <Spinner size="sm" tone="muted" />
             Loading the board…
           </div>
+        ) : details.problem !== undefined ? (
+          <p className="px-3 py-6 text-center text-xs text-muted-foreground">{details.problem}</p>
         ) : tab === "posts" ? (
           <PostsTab
             snapshot={details}
             filter={filter}
             onFilterChange={setFilter}
-            taskId={props.taskId}
+            taskId={taskId}
             agentName={agentName}
             drivers={drivers}
             onReply={writable && canPost ? setReplyTo : null}
           />
         ) : (
           <FilesTab
-            files={teamBoardFiles(details.files ?? [], props.taskId)}
+            files={teamBoardFiles(details.files ?? [], taskId)}
             agentName={agentName}
             drivers={drivers}
           />
@@ -690,38 +594,47 @@ function PostRow(props: {
   const conflict = post.conflict;
   const line = useAuthorLine(post.author, props.drivers);
   const open = onOpen === null || line.open === null ? null : () => onOpen(line.open!);
+  const openFromRow = (event: MouseEvent<HTMLDivElement>) => {
+    // Marking words to copy them ends in a click too.
+    const selection = window.getSelection();
+    if (selection?.isCollapsed === false && event.currentTarget.contains(selection.anchorNode))
+      return;
+    open?.();
+  };
   return (
     <div
       data-team-board-kind={post.kind}
       data-team-board-conflict={conflict ? "true" : undefined}
-      {...(open === null
-        ? {}
-        : {
-            role: "button",
-            tabIndex: 0,
-            "aria-label": `Open ${line.name}`,
-            onClick: open,
-            onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => {
-              if (event.target !== event.currentTarget) return;
-              if (event.key === "Enter" || event.key === " ") {
-                event.preventDefault();
-                open();
-              }
-            },
-          })}
+      // The author's name is the button for the keyboard and screen readers.
+      onClick={open === null ? undefined : openFromRow}
       className={cn(
         "group/team-post flex gap-2 py-2",
         props.nested ? "pr-3 pl-3" : "px-3",
         conflict && "bg-warning/8",
         open !== null &&
-          "cursor-pointer hover:bg-accent/40 focus-visible:bg-accent/40 focus-visible:outline-none active:bg-accent/60",
+          "cursor-pointer hover:bg-accent/40 has-[[data-team-board-open]:focus-visible]:bg-accent/40 active:bg-accent/60",
       )}
     >
       <AuthorAvatar author={post.author} drivers={props.drivers} />
       <div className="min-w-0 flex-1 space-y-1">
         <div className="flex min-w-0 items-start gap-1.5">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
-            <AuthorName author={post.author} drivers={props.drivers} />
+            {open === null ? (
+              <AuthorName author={post.author} drivers={props.drivers} />
+            ) : (
+              <button
+                type="button"
+                data-team-board-open="true"
+                aria-label={`Open ${line.name}`}
+                className="min-w-0 cursor-pointer outline-none"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  open();
+                }}
+              >
+                <AuthorName author={post.author} drivers={props.drivers} />
+              </button>
+            )}
             <span className="flex min-w-0 max-w-full items-center gap-1.5">
               <Addressee post={post} drivers={props.drivers} />
               {kind ? (
@@ -758,7 +671,9 @@ function PostRow(props: {
             {formatTeamBoardTime(post.at)}
           </time>
         </div>
-        <p className="text-sm leading-snug break-words text-foreground">{post.text}</p>
+        <p className="text-sm leading-snug break-words whitespace-pre-wrap text-foreground">
+          {post.text}
+        </p>
         {conflict ? (
           <p className="text-xs text-warning-foreground">{teamBoardOverlapLabel(conflict)}</p>
         ) : null}
@@ -783,6 +698,7 @@ function fileChipLabel(file: string) {
 function FileChip(props: { readonly label: string; readonly path: string }) {
   return (
     <span
+      role="img"
       aria-label={props.path}
       className="max-w-full truncate rounded-sm bg-muted px-1.5 py-px font-mono text-2xs text-muted-foreground"
     >
@@ -950,6 +866,7 @@ function Addressee(props: { readonly post: TeamBoardPost; readonly drivers: Driv
       <TooltipTrigger
         render={
           <span
+            role="img"
             aria-label={`to ${name}`}
             className="flex min-w-0 items-center gap-1 text-2xs text-muted-foreground"
           />
@@ -1045,25 +962,28 @@ function TeamBoardComposer(props: {
     label: "message the team",
     reportFailure: false,
   });
+  const { sendOnce, edited } = useSendOnce();
   const parsed = parseTeamBoardDraft(draft);
   const lengthError = teamBoardDraftError(draft);
-  const disabled = !props.canPost || pending;
-  const canSend = !disabled && parsed.text.length > 0 && lengthError === null;
+  const canSend = props.canPost && !pending && parsed.text.length > 0 && lengthError === null;
   const send = async () => {
     if (!canSend) return;
     setPending(true);
     setError(null);
-    const result = await post({
-      environmentId: props.threadRef.environmentId,
-      input: {
-        threadId: props.threadRef.threadId,
-        text: parsed.text,
-        ...(props.repo === null ? {} : { repo: props.repo }),
-        ...(props.replyTo ? { replyTo: props.replyTo.id } : {}),
-        ...(parsed.decision ? { decision: true } : {}),
-        clientRequestId: randomUUID(),
-      },
-    });
+    const message = {
+      threadId: props.threadRef.threadId,
+      text: parsed.text,
+      ...(props.repo === null ? {} : { repo: props.repo }),
+      ...(props.replyTo ? { replyTo: props.replyTo.id } : {}),
+      ...(parsed.decision ? { decision: true } : {}),
+    };
+    // Sent again after a lost answer, it is the same post.
+    const result = await sendOnce([message], (clientRequestId) =>
+      post({
+        environmentId: props.threadRef.environmentId,
+        input: { ...message, clientRequestId },
+      }),
+    );
     setPending(false);
     if (result._tag === "Success") {
       setDraft("");
@@ -1102,17 +1022,19 @@ function TeamBoardComposer(props: {
           aria-label="Message the team"
           rows={1}
           value={draft}
-          disabled={disabled}
-          maxLength={TEAM_BOARD_MESSAGE_MAX + 40}
+          disabled={!props.canPost}
+          // Not disabled: that would take the keyboard away from the next message.
+          readOnly={pending}
           placeholder={
             props.canPost ? "Message the team" : "This connection can't post to the team"
           }
           onChange={(event) => {
+            edited();
             setDraft(event.target.value);
             setError(null);
           }}
           onKeyDown={onKeyDown}
-          className="field-sizing-content max-h-28 min-h-8 min-w-0 flex-1 resize-none rounded-lg border border-input bg-background px-2.5 py-1.5 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring disabled:opacity-60"
+          className="field-sizing-content max-h-28 min-h-8 min-w-0 flex-1 resize-none rounded-lg border border-input bg-background px-2.5 py-1.5 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring read-only:opacity-60 disabled:opacity-60"
         />
         <Button
           size="icon-sm"

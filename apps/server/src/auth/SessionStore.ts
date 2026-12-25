@@ -427,6 +427,10 @@ export class SessionStore extends Context.Service<
       sessionId: AuthSessionId,
       proofKeyThumbprint?: string,
     ) => Effect.Effect<void, SessionCredentialVerificationError>;
+    readonly isSessionActive: (
+      sessionId: AuthSessionId,
+      proofKeyThumbprint?: string,
+    ) => Effect.Effect<boolean>;
     readonly revoke: (
       sessionId: AuthSessionId,
     ) => Effect.Effect<boolean, SessionCredentialInternalError>;
@@ -455,6 +459,8 @@ const DEFAULT_SESSION_TTL = Duration.days(30);
  */
 const SANDBOX_SESSION_TTL = Duration.days(1);
 const DEFAULT_WEBSOCKET_TOKEN_TTL = Duration.minutes(5);
+/** `auth session revoke` runs in its own process, so an open connection looks for it itself. */
+const REVOCATION_CHECK_MS = 30_000;
 
 const SessionClaims = Schema.Struct({
   v: Schema.Literals([1, 2]),
@@ -527,6 +533,11 @@ export const make = Effect.gen(function* () {
   const changesPubSub = yield* PubSub.unbounded<SessionCredentialChange>();
   // Only authenticated issuance can extend an already authenticated socket.
   const latestSessionByProofKey = new Map<string, AuthSessionId>();
+  const proofKeyBySessionId = new Map<AuthSessionId, string>();
+  const sessionsByProofKey = new Map<
+    string,
+    Array<{ readonly sessionId: AuthSessionId; readonly issuedAt: number }>
+  >();
   const cookieInput = {
     mode: serverConfig.mode,
     port: serverConfig.port,
@@ -774,6 +785,27 @@ export const make = Effect.gen(function* () {
         issuedAt,
         expiresAt,
       } satisfies AuthSessions.CreateAuthSessionInput;
+      const fromDesktop = grant !== undefined && PairingGrantStore.isDesktopBootstrapGrant(grant);
+      const currentPolicy = policy();
+      if (!fromDesktop && currentPolicy.enforced) {
+        if (E2eRequire.refusesSubject(currentPolicy, claims.sub, claims.jkt)) {
+          return yield* new SessionCredentialIssueError({
+            sessionId,
+            cause: new Error("Refused while this Mac requires end-to-end encryption."),
+          });
+        }
+        // Allow-listed durably before the credential leaves (A-E7a.2), and before the session it
+        // replaces ends: a login that can't be saved leaves that one signed in.
+        yield* requireService!
+          .recordSession({
+            id: sessionId,
+            kind: claims.method,
+            label: client.label ?? claims.sub,
+            issuedAt: DateTime.formatIso(issuedAt),
+            expiresAt: DateTime.formatIso(expiresAt),
+          })
+          .pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ sessionId, cause })));
+      }
       const replacedSessionIds = yield* (
         input?.replaceSessionId !== undefined || input?.replaceActiveForSubjectAndMethod
           ? authSessions.createReplacingActive({
@@ -785,27 +817,15 @@ export const make = Effect.gen(function* () {
             })
           : authSessions.create(sessionRecord).pipe(Effect.as([] as ReadonlyArray<AuthSessionId>))
       ).pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ sessionId, cause })));
-      if (grant !== undefined && PairingGrantStore.isDesktopBootstrapGrant(grant)) {
-        desktopIssued.add(sessionId);
-      } else if (policy().enforced) {
-        // Allow-listed durably before the credential leaves (A-E7a.2).
-        yield* requireService!
-          .recordSession({
-            id: sessionId,
-            kind: claims.method,
-            label: client.label ?? claims.sub,
-            issuedAt: DateTime.formatIso(issuedAt),
-            expiresAt: DateTime.formatIso(expiresAt),
-          })
-          .pipe(
-            Effect.tapError(() =>
-              authSessions.revoke({ sessionId, revokedAt: issuedAt }).pipe(Effect.ignore),
-            ),
-            Effect.mapError((cause) => new SessionCredentialIssueError({ sessionId, cause })),
-          );
-      }
+      if (fromDesktop) desktopIssued.add(sessionId);
       if (claims.method === "dpop-access-token" && claims.jkt) {
         latestSessionByProofKey.set(claims.jkt, sessionId);
+        proofKeyBySessionId.set(sessionId, claims.jkt);
+        const list = sessionsByProofKey.get(claims.jkt) ?? [];
+        list.push({ sessionId, issuedAt: issuedAt.epochMilliseconds });
+        // Enough renewals for weeks of one connection.
+        if (list.length > 1024) proofKeyBySessionId.delete(list.shift()!.sessionId);
+        sessionsByProofKey.set(claims.jkt, list);
       }
       if (replacedSessionIds.length > 0) {
         yield* Ref.update(connectedSessionsRef, (current) => {
@@ -1165,6 +1185,16 @@ export const make = Effect.gen(function* () {
     "SessionStore.revokeAllExcept",
   )(function* (sessionId) {
     const revokedAt = yield* DateTime.now;
+    // Expired sessions are revoked too, but the count is of those the owner sees in the list.
+    const listed = yield* authSessions
+      .listActive({
+        now: revokedAt,
+        connectedSessionIds: Array.from((yield* Ref.get(connectedSessionsRef)).keys()),
+      })
+      .pipe(
+        Effect.map((rows) => new Set(rows.map((row) => row.sessionId))),
+        Effect.orElseSucceed(() => undefined),
+      );
     const revokedSessionIds = yield* authSessions
       .revokeAllExcept({
         currentSessionId: sessionId,
@@ -1192,7 +1222,9 @@ export const make = Effect.gen(function* () {
         },
       );
     }
-    return revokedSessionIds.length;
+    return listed
+      ? revokedSessionIds.filter((revokedSessionId) => listed.has(revokedSessionId)).length
+      : revokedSessionIds.length;
   });
 
   const awaitInvalidation = Effect.fn(function* (
@@ -1221,15 +1253,35 @@ export const make = Effect.gen(function* () {
           }
         });
         let current = original.value;
+        let routineCheck = false;
         while (true) {
           // Removal also reports expired sockets disconnecting; persisted revocation decides.
-          const rows = yield* Effect.forEach(chain, readRow);
-          if (rows.some((row) => Option.isNone(row) || row.value.revokedAt !== null)) return;
+          // A routine check that can't read (a busy database) leaves it to the next one.
+          const reading = Effect.forEach(chain, readRow);
+          const rows = yield* routineCheck
+            ? reading.pipe(Effect.asSome, Effect.orElseSucceed(Option.none))
+            : Effect.asSome(reading);
+          if (
+            Option.isSome(rows) &&
+            rows.value.some((row) => Option.isNone(row) || row.value.revokedAt !== null)
+          ) {
+            return;
+          }
           const now = yield* DateTime.now;
           const remaining = current.expiresAt.epochMilliseconds - now.epochMilliseconds;
           if (remaining > 0) {
-            yield* Effect.raceFirst(nextRemoval, Effect.sleep(Duration.millis(remaining)));
+            routineCheck = yield* Effect.raceFirst(
+              Effect.as(nextRemoval, false),
+              Effect.sleep(Duration.millis(Math.min(remaining, REVOCATION_CHECK_MS))).pipe(
+                Effect.as(remaining > REVOCATION_CHECK_MS),
+              ),
+            );
             continue;
+          }
+          // Extending onto a renewal requires confirming the chain is still unrevoked.
+          if (Option.isNone(rows)) {
+            const verified = yield* reading;
+            if (verified.some((row) => Option.isNone(row) || row.value.revokedAt !== null)) return;
           }
           const successorId =
             proofKeyThumbprint === undefined || original.value.method !== "dpop-access-token"
@@ -1255,6 +1307,77 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  const isSessionActive: SessionStore["Service"]["isSessionActive"] = (
+    sessionId,
+    proofKeyThumbprint,
+  ) =>
+    Effect.gen(function* () {
+      const asked = yield* authSessions.getById({ sessionId });
+      if (Option.isNone(asked) || asked.value.revokedAt !== null) return false;
+      const observedAt = yield* DateTime.now;
+      const expired = (row: { readonly expiresAt: DateTime.Utc }) =>
+        row.expiresAt.epochMilliseconds <= observedAt.epochMilliseconds;
+      const current = policy();
+      let row = asked.value;
+      if (expired(row)) {
+        // A socket lives on through its key's continuous, unrevoked renewals (`awaitInvalidation`):
+        // verify the same chain here, bound to the original session's own proof key and rights.
+        if (
+          proofKeyThumbprint === undefined ||
+          row.method !== "dpop-access-token" ||
+          proofKeyBySessionId.get(sessionId) !== proofKeyThumbprint
+        )
+          return false;
+        if (
+          current.enforced &&
+          !desktopIssued.has(row.sessionId) &&
+          current.notValidBefore !== null &&
+          row.issuedAt.epochMilliseconds < current.notValidBefore
+        )
+          return false;
+        const issued = sessionsByProofKey.get(proofKeyThumbprint);
+        if (issued === undefined) return false;
+        const visited = new Set<AuthSessionId>([sessionId]);
+        while (expired(row)) {
+          const cutoff = row.expiresAt.epochMilliseconds;
+          let nextId: AuthSessionId | undefined;
+          for (let index = issued.length - 1; index >= 0; index -= 1) {
+            const candidate = issued[index]!;
+            if (candidate.issuedAt <= cutoff) {
+              nextId = candidate.sessionId;
+              break;
+            }
+          }
+          if (nextId === undefined || visited.has(nextId)) return false;
+          visited.add(nextId);
+          const renewed = yield* authSessions.getById({ sessionId: nextId });
+          if (
+            Option.isNone(renewed) ||
+            renewed.value.revokedAt !== null ||
+            renewed.value.subject !== asked.value.subject ||
+            renewed.value.issuedAt.epochMilliseconds > cutoff ||
+            !asked.value.scopes.every((scope) => renewed.value.scopes.includes(scope)) ||
+            !renewed.value.scopes.every((scope) => asked.value.scopes.includes(scope))
+          )
+            return false;
+          row = renewed.value;
+        }
+      }
+      if (current.enforced && devAuth !== undefined && row.sessionId === devAuth.sessionId)
+        return false;
+      return E2eRequire.allowsSession(
+        current,
+        {
+          id: row.sessionId,
+          subject: row.subject,
+          issuedAt: row.issuedAt.epochMilliseconds,
+          desktopIssued: desktopIssued.has(row.sessionId),
+          proofKeyThumbprint,
+        },
+        observedAt.epochMilliseconds,
+      );
+    }).pipe(Effect.orElseSucceed(() => false));
+
   return SessionStore.of({
     cookieName,
     legacyCookieName,
@@ -1264,6 +1387,7 @@ export const make = Effect.gen(function* () {
     verifyWebSocketToken,
     listActive,
     awaitInvalidation,
+    isSessionActive,
     get streamChanges() {
       return Stream.fromPubSub(changesPubSub);
     },

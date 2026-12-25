@@ -31,7 +31,7 @@ import * as ServerConfig from "../config.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
-import { isHandoffSourceRun } from "./ContextHandoffService.ts";
+import { conversationRuns } from "./ContextHandoffService.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 
@@ -285,7 +285,7 @@ export const layer: Layer.Layer<
                 return provider === undefined
                   ? null
                   : (activeProviderFailure(provider, now, model) ??
-                      rememberedAccountFailure(provider));
+                      rememberedAccountFailure(provider, model));
               }),
               Effect.orElseSucceed(() => null),
             );
@@ -327,9 +327,10 @@ export const layer: Layer.Layer<
           .getThreadRecords(input.threadId, ["providerThreads", "runs"])
           .pipe(Effect.option);
         if (Option.isNone(records)) return undefined;
-        const sourceRun: OrchestrationV2Run | undefined = records.value.runs.findLast(
+        const sourceRun: OrchestrationV2Run | undefined = conversationRuns(
+          records.value.runs,
+        ).findLast(
           (run) =>
-            isHandoffSourceRun(run) &&
             run.providerInstanceId !== input.targetInstanceId &&
             (input.providerSessionId === undefined ||
               records.value.providerThreads.some(

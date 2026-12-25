@@ -94,3 +94,19 @@ it.effect("gives nothing for other links or posts X will not show", () =>
     expect(fetch).toHaveBeenCalledTimes(calls);
   }),
 );
+
+it.effect("asks again for a post while X can't be reached", () =>
+  Effect.gen(function* () {
+    let online = false;
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => {
+      if (!online) throw new TypeError("fetch failed");
+      return json({ ...xPlain, id_str: "880004", text: "back again" });
+    });
+    const url = "https://x.com/someone/status/880004";
+    expect(yield* preview(fetch, url).pipe(Effect.flip)).toMatchObject({
+      _tag: "XPostUnreachableError",
+    });
+    online = true;
+    expect(yield* preview(fetch, url)).toMatchObject({ text: "back again" });
+  }),
+);

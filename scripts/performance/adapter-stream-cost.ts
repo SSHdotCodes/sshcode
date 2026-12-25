@@ -7,8 +7,11 @@
 //   node --expose-gc scripts/performance/adapter-stream-cost.ts --provider acp|claude|codex
 //     [--agents 20] [--steps 400] [--interval-ms 20] [--directive "toolChunkBytes=8192 …"]
 //     [--memory] [--profile-out /tmp/x.cpuprofile] [--events-out /tmp/x.json] [--out /tmp/x.json]
+//     [--growth-turns 120 [--snapshot-prefix /tmp/x]]
 //
-// `--memory` measures the heap one running agent holds instead of the CPU. Compare two builds by
+// `--memory` measures the heap one running agent holds instead of the CPU. `--growth-turns` runs
+// that many turns of `--steps` one after the other in every session and prints what a session
+// holds after each quarter: a steady rise is a leak. Compare two builds by
 // running them alternately: other work on the machine moves the numbers.
 import * as NodeFS from "node:fs";
 import * as NodeInspectorPromises from "node:inspector/promises";
@@ -16,6 +19,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodePerfHooks from "node:perf_hooks";
 import * as NodeUtil from "node:util";
+import * as NodeV8 from "node:v8";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Console from "effect/Console";
@@ -80,6 +84,8 @@ const { values: cli } = NodeUtil.parseArgs({
     "warm-steps": { type: "string", default: "500" },
     directive: { type: "string", default: "" },
     memory: { type: "boolean", default: false },
+    "growth-turns": { type: "string", default: "0" },
+    "snapshot-prefix": { type: "string" },
     "profile-out": { type: "string" },
     "events-out": { type: "string" },
     out: { type: "string" },
@@ -88,6 +94,7 @@ const { values: cli } = NodeUtil.parseArgs({
 const AGENTS = Number(cli.agents);
 const STEPS = Number(cli.steps);
 const INTERVAL_MS = Number(cli["interval-ms"]);
+const GROWTH_TURNS = Number(cli["growth-turns"]);
 const agentScript = (name: string) => NodePath.join(import.meta.dirname, name);
 
 // The agents must not see the caller's accounts, and nothing here may write to a real home.
@@ -139,7 +146,9 @@ const store = Effect.fnUntraced(function* (
     if (event.payload.status !== "waiting" && event.payload.status !== "completed")
       yield* Console.error(`run ${event.payload.id} ended as ${event.payload.status}`);
     const done = settled.get(event.payload.id);
-    if (done !== undefined) yield* Deferred.succeed(done, undefined);
+    if (done === undefined) continue;
+    settled.delete(event.payload.id);
+    yield* Deferred.succeed(done, undefined);
   }
   return stored;
 });
@@ -422,6 +431,24 @@ const program = Effect.gen(function* () {
   yield* finish(yield* turn(1, Number(cli["warm-steps"]), 4));
   yield* Effect.sleep("500 millis");
   eventCounts.clear();
+  if (GROWTH_TURNS > 0) {
+    const quarter = Math.max(1, Math.round(GROWTH_TURNS / 4));
+    const started = yield* heapMb;
+    for (let ordinal = 1; ordinal <= quarter * 4; ordinal += 1) {
+      yield* finish(yield* turn(ordinal + 1, STEPS, INTERVAL_MS));
+      if (ordinal % quarter !== 0) continue;
+      yield* Effect.sleep("300 millis");
+      yield* Console.log(
+        `${cli.provider} after ${ordinal} turns: ${((((yield* heapMb) - started) * 1024) / AGENTS).toFixed(0)} KB more per session`,
+      );
+      const prefix = cli["snapshot-prefix"];
+      if (prefix !== undefined && (ordinal === quarter || ordinal === quarter * 4))
+        NodeV8.writeHeapSnapshot(
+          `${prefix}-${ordinal === quarter ? "first" : "last"}.heapsnapshot`,
+        );
+    }
+    return;
+  }
   if (cli["events-out"] !== undefined) recording = [];
   const heapIdle = cli.memory ? yield* heapMb : 0;
 
@@ -494,7 +521,7 @@ const program = Effect.gen(function* () {
 });
 
 // A turn that never settles must not leave agents running.
-const deadlineMs = 30_000 + STEPS * INTERVAL_MS * 3;
+const deadlineMs = 30_000 + STEPS * INTERVAL_MS * 3 + GROWTH_TURNS * 2_000;
 setTimeout(() => {
   console.error(`Gave up after ${deadlineMs} ms.`);
   process.exit(1);

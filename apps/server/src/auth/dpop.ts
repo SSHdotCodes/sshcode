@@ -156,7 +156,9 @@ export const recordDpopReplayMarker = (
       if (existingKey?.length !== key.length || !Number.isFinite(expiresAt))
         return yield* replayed();
       if (expiry === undefined) {
-        yield* store.set(name, new TextEncoder().encode(`${existingKey}:${expiresAt}`));
+        yield* store.set(name, new TextEncoder().encode(`${existingKey}:${expiresAt}`), {
+          durable: true,
+        });
       }
       if (now >= expiresAt) {
         if (vacant === undefined) {
@@ -167,7 +169,7 @@ export const recordDpopReplayMarker = (
     }
     if (vacant === undefined) return yield* replayed();
     const value = new TextEncoder().encode(`${key}:${now + DPOP_REPLAY_RETENTION_MS}`);
-    yield* replace ? store.set(vacant, value) : store.create(vacant, value);
+    yield* replace ? store.set(vacant, value, { durable: true }) : store.create(vacant, value);
   }).pipe((task) => withDpopReplayLock(store, task));
 
 /** Verifies and spends a proof; what it says beside its key comes back with the thumbprint. */

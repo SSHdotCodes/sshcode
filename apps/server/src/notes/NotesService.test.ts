@@ -8,6 +8,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
@@ -68,6 +69,33 @@ describe("NotesService", () => {
         yield* restored.mutate({ type: "clearDone" });
         expect((yield* snapshot(yield* openService)).items.map((item) => item.id)).toEqual([b]);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("keeps the notes when the disk fails their first read", () =>
+    Effect.gen(function* () {
+      yield* (yield* openService).mutate({ type: "add", id: NoteId.make("mac"), text: "Milk" });
+      const fs = yield* FileSystem.FileSystem;
+      let reads = 0;
+      const restored = yield* openService.pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          readFileString: (path, encoding) =>
+            Effect.suspend(() =>
+              ++reads === 1
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "Unknown",
+                      module: "FileSystem",
+                      method: "readFile",
+                      pathOrDescriptor: path,
+                    }),
+                  )
+                : fs.readFileString(path, encoding),
+            ),
+        }),
+      );
+      expect((yield* snapshot(restored)).items.map((item) => item.text)).toEqual(["Milk"]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.effect("sets corrupt storage aside and starts empty rather than blocking startup", () =>

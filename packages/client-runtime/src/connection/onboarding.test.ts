@@ -52,6 +52,7 @@ import {
   prepareSshRegistration,
 } from "./onboarding.ts";
 import * as EnvironmentRegistry from "./registry.ts";
+import { connectionRoutes, editableRoute, routeHttpBaseUrl } from "./routes.ts";
 import * as ConnectionProfileStore from "./profileStore.ts";
 import * as ConnectionWakeups from "./wakeups.ts";
 
@@ -175,6 +176,7 @@ function layerPairingOnboarding(
   /** An E2E client given to the onboarding layer alone, as an app's runtime builds it. */
   layerE2e?: Layer.Layer<E2eClient.E2eClient>,
   calls: Array<{ readonly url: string; readonly init: RequestInit }> = [],
+  credentials: ReadonlyMap<string, BearerConnectionCredential> = new Map(),
 ) {
   const dependencies = Layer.mergeAll(
     layerClientPresentation,
@@ -189,7 +191,9 @@ function layerPairingOnboarding(
     }),
     Layer.mock(Persistence.EnvironmentCacheStore)({}),
     Layer.mock(ConnectionProfileStore.ConnectionProfileStore)({}),
-    Layer.mock(ConnectionCredentialStore.ConnectionCredentialStore)({}),
+    Layer.mock(ConnectionCredentialStore.ConnectionCredentialStore)({
+      get: (connectionId) => Effect.succeed(Option.fromUndefinedOr(credentials.get(connectionId))),
+    }),
     Layer.mock(ClientCapabilities.SshEnvironmentGateway)({}),
     Layer.succeed(
       Connectivity.Connectivity,
@@ -568,7 +572,7 @@ describe("connection onboarding", () => {
       expect(error).toMatchObject({
         _tag: "ConnectionBlockedError",
         reason: "configuration",
-        message: "Enter a backend URL.",
+        message: "Enter the address of the computer.",
       });
       expect(calls).toEqual([]);
     }),
@@ -619,6 +623,56 @@ describe("connection onboarding", () => {
       });
     }),
   );
+
+  it.effect("edits the address the user paired, not one the computer reported since", () => {
+    const paired = `bearer:${PAIRED_ENVIRONMENT_ID}:http://100.65.180.100:3773`;
+    const learned = `learned:${PAIRED_ENVIRONMENT_ID}:http://192.168.1.20:3773@${paired}`;
+    const token = new BearerConnectionCredential({ token: "bearer-token" });
+    const registration = (connectionId: string, host: string) =>
+      new BearerConnectionRegistration({
+        target: new BearerConnectionTarget({
+          environmentId: PAIRED_ENVIRONMENT_ID,
+          connectionId,
+          label: "Old label",
+        }),
+        profile: new BearerConnectionProfile({
+          connectionId,
+          environmentId: PAIRED_ENVIRONMENT_ID,
+          label: "Old label",
+          httpBaseUrl: `http://${host}/`,
+          wsBaseUrl: `ws://${host}/`,
+          ...(connectionId === learned ? { learned: true, learnedOn: "trusted-session" } : {}),
+        }),
+        credential: token,
+      });
+    return Effect.gen(function* () {
+      const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+      const onboarding = yield* Onboarding.ConnectionOnboarding;
+      const entry = SubscriptionRef.get(registry.entries).pipe(
+        Effect.map((entries) => entries.get(PAIRED_ENVIRONMENT_ID)!),
+      );
+      yield* registry.register(registration(paired, "100.65.180.100:3773"));
+      // The home address goes ahead of the Tailscale one it borrows its sign-in from.
+      yield* registry.register(registration(learned, "192.168.1.20:3773"));
+      const form = editableRoute(yield* entry);
+      expect(form && routeHttpBaseUrl(form)).toBe("http://100.65.180.100:3773/");
+
+      yield* onboarding.updateBearer({
+        environmentId: PAIRED_ENVIRONMENT_ID,
+        label: "Studio",
+        httpBaseUrl: "http://100.65.180.101:3773/",
+      });
+
+      const saved = yield* entry;
+      expect(saved.target.label).toBe("Studio");
+      expect(connectionRoutes(saved).map(routeHttpBaseUrl)).toEqual([
+        "http://192.168.1.20:3773/",
+        "http://100.65.180.101:3773/",
+      ]);
+    }).pipe(
+      Effect.provide(layerPairingOnboarding(undefined, undefined, [], new Map([[paired, token]]))),
+    );
+  });
 
   it.effect("prepares an SSH registration from the provisioned platform environment", () =>
     Effect.gen(function* () {

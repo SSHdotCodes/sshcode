@@ -56,6 +56,7 @@ import {
   buildReviewSubmission,
   buildReviewerRequest,
   buildSetFilesViewedGraphQlMutation,
+  decodeSetFilesViewedHeadSha,
   decodeActorAvatarsJson,
   decodePullRequestActivityJson,
   decodePullRequestCheckContextsJson,
@@ -384,6 +385,25 @@ interface GitHubPullRequestListPage {
   readonly endCursor: string | null;
 }
 
+/** Pages of up to a hundred until `rows` have arrived or GitHub has no more. */
+const collectPullRequests = <Page extends GitHubPullRequestListPage>(
+  rows: number,
+  page: (after: string | null, rows: number) => Effect.Effect<Page, GitHubPullRequestApiError>,
+) =>
+  Effect.gen(function* () {
+    const countRows = (pages: ReadonlyArray<Page>) =>
+      pages.reduce((total, read) => total + read.rawCount, 0);
+    const { pages, truncated } = yield* readGraphQlPages(
+      (after, pages: ReadonlyArray<Page>) => page(after, rows - countRows(pages)),
+      {
+        nextCursor: (read) => read.endCursor,
+        until: (pages) => countRows(pages) >= rows,
+      },
+    );
+    // `truncated` also covers a cursor GitHub repeated before `rows` arrived.
+    return { pages, rawCount: countRows(pages), truncated };
+  });
+
 /** A search-free fallback may scan older rows for local filters, but never the whole repository. */
 const PULL_REQUEST_FALLBACK_MAX_ROWS = 1_000;
 
@@ -666,6 +686,8 @@ export class GitHubPullRequestApi extends Context.Service<
     /**
      * Clears files, or puts them back, as one request. GitHub takes a single path per mutation,
      * so a burst is batched with aliases into one document rather than one subprocess per press.
+     * It takes no commit either: a mark counts for the newest version of the file, and the answer
+     * is the head commit that was, or null where GitHub did not say.
      */
     readonly setPullRequestFilesViewed: (input: {
       readonly cwd: string;
@@ -673,7 +695,7 @@ export class GitHubPullRequestApi extends Context.Service<
       readonly host: string;
       readonly number: number;
       readonly files: ReadonlyArray<{ readonly path: string; readonly viewed: boolean }>;
-    }) => Effect.Effect<void, GitHubPullRequestApiError>;
+    }) => Effect.Effect<string | null, GitHubPullRequestApiError>;
 
     readonly listReviewThreadComments: (input: {
       readonly cwd: string;
@@ -758,6 +780,7 @@ export class GitHubPullRequestApi extends Context.Service<
       readonly expectedStackHeads?: ReadonlyArray<PullRequestStackHead>;
       readonly removeAgentCreditsOnMerge?: boolean;
       readonly mergeMethod?: PullRequestMergeMethod;
+      readonly expectedHeadSha?: string;
       readonly updateMethod?: PullRequestUpdateMethod;
     }) => Effect.Effect<void, GitHubPullRequestApiError>;
 
@@ -775,6 +798,7 @@ export class GitHubPullRequestApi extends Context.Service<
       readonly host: string;
       readonly number: number;
       readonly verdict: PullRequestReviewVerdict;
+      readonly headSha?: string;
       readonly body: string;
       readonly comments: ReadonlyArray<PullRequestReviewCommentDraft>;
     }) => Effect.Effect<void, GitHubPullRequestApiError>;
@@ -913,7 +937,9 @@ function filterQualifiers(
     ...(filters.excludedLabels ?? []).map((label) => `-label:${qualifierValue(label)}`),
     ...(filters.author === undefined
       ? []
-      : [`author:${qualifierValue(resolvePullRequestAuthorFilter(filters.author, viewer))}`]),
+      : APP_AUTHOR.test(filters.author.trim())
+        ? [`author:${filters.author.trim()}`]
+        : [`author:${qualifierValue(resolvePullRequestAuthorFilter(filters.author, viewer))}`]),
     ...(filters.draft === undefined ? [] : [`draft:${filters.draft === "only"}`]),
     ...(filters.review === undefined ? [] : [`review:${REVIEW_QUALIFIERS[filters.review]}`]),
     ...(filters.checks === undefined
@@ -977,6 +1003,8 @@ function matchesUnsortedListing(
 /** What a repository selector may hold before it goes into a search as itself. */
 const SEARCH_REPOSITORY = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const SEARCH_OWNER = /^[A-Za-z0-9._-]+$/;
+/** An app's account as GitHub's search names it, such as `app/dependabot`. */
+const APP_AUTHOR = /^app\/[A-Za-z0-9-]+$/i;
 const decodeViewerOrganizations = Schema.decodeUnknownResult(
   Schema.fromJsonString(Schema.Array(Schema.Struct({ login: Schema.String }))),
 );
@@ -1049,6 +1077,12 @@ const decodeRevisionRefs = Schema.decodeUnknownOption(
   ),
 );
 
+const decodeMergeBase = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({ merge_base_commit: Schema.Struct({ sha: Schema.String }) }),
+  ),
+);
+
 const decodeMergeMessageResponse = Schema.decodeUnknownResult(
   Schema.fromJsonString(
     Schema.Struct({
@@ -1080,6 +1114,28 @@ query PullRequestActionState($owner: String!, $name: String!, $number: Int!, $he
     }
   }
 }`;
+
+const MERGE_QUEUE_STATE_GRAPHQL_QUERY = `
+query PullRequestMergeQueueState($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { id isInMergeQueue } }
+}`;
+
+const decodeMergeQueueStateResponse = Schema.decodeUnknownResult(
+  Schema.fromJsonString(
+    Schema.Struct({
+      data: Schema.Struct({
+        repository: Schema.Struct({
+          pullRequest: Schema.Struct({ id: Schema.String, isInMergeQueue: Schema.Boolean }),
+        }),
+      }),
+    }),
+  ),
+);
+const decodeMergeQueueState = (raw: string) =>
+  Result.map(
+    decodeMergeQueueStateResponse(raw),
+    (response) => response.data.repository.pullRequest,
+  );
 
 const decodeActionStateResponse = Schema.decodeUnknownResult(
   Schema.fromJsonString(
@@ -1167,6 +1223,9 @@ const DELETE_BRANCH_GRAPHQL_MUTATION = `mutation($input: UpdateRefsInput!) {
 }`;
 const DISABLE_AUTO_MERGE_GRAPHQL_MUTATION = `mutation($pullRequestId: ID!) {
   disablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId }) { clientMutationId }
+}`;
+const DEQUEUE_GRAPHQL_MUTATION = `mutation($pullRequestId: ID!) {
+  dequeuePullRequest(input: { id: $pullRequestId }) { clientMutationId }
 }`;
 const UPDATE_BRANCH_GRAPHQL_MUTATION = `mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!, $updateMethod: PullRequestBranchUpdateMethod!) {
   updatePullRequestBranch(input: { pullRequestId: $pullRequestId, expectedHeadOid: $expectedHeadOid, updateMethod: $updateMethod }) { clientMutationId }
@@ -1499,6 +1558,40 @@ export const make = Effect.gen(function* () {
       );
   };
 
+  /**
+   * The commit a pull request's diff starts from: where its branch left the base branch. The `base`
+   * a pull request names can be newer, and a file read there puts other lines in place of the
+   * removed ones. A comparison GitHub cannot make leaves that `base`.
+   *
+   * GitHub lists the changed files on the first page only, so the second one stays small.
+   */
+  const readMergeBase = (input: {
+    readonly host: string;
+    readonly owner: string;
+    readonly name: string;
+    readonly base: string;
+    readonly head: string;
+  }) =>
+    api
+      .rest({
+        host: input.host,
+        operation: "getPullRequestDiffFileContents",
+        path: `repos/${input.owner}/${input.name}/compare/${input.base}...${input.head}?per_page=1&page=2`,
+        timeout: DIFF_TIMEOUT,
+      })
+      .pipe(
+        Effect.map((response) =>
+          Option.match(decodeMergeBase(response.body), {
+            onNone: () => input.base,
+            onSome: ({ merge_base_commit: { sha } }) => (isCommitSha(sha) ? sha : input.base),
+          }),
+        ),
+        Effect.catchTags({
+          GitHubApiNotFoundError: () => Effect.succeed(input.base),
+          GitHubApiResponseError: () => Effect.succeed(input.base),
+        }),
+      );
+
   const getPullRequestDiffFileContents: GitHubPullRequestApi["Service"]["getPullRequestDiffFileContents"] =
     (input) =>
       Effect.gen(function* () {
@@ -1569,11 +1662,17 @@ export const make = Effect.gen(function* () {
               ),
             );
 
+        const readOldFile = Effect.gen(function* () {
+          const base = baseRef ?? "";
+          const revision =
+            input.commit === undefined
+              ? yield* readMergeBase({ host: input.host, owner, name, base, head: headRef })
+              : base;
+          return yield* readFile(revision, input.oldPath);
+        });
         const [oldContents, newContents] = yield* Effect.all(
           [
-            input.changeType === "new"
-              ? Effect.succeed("")
-              : readFile(baseRef ?? "", input.oldPath),
+            input.changeType === "new" ? Effect.succeed("") : readOldFile,
             input.changeType === "deleted" ? Effect.succeed("") : readFile(headRef, input.newPath),
           ],
           { concurrency: 2 },
@@ -2007,37 +2106,11 @@ export const make = Effect.gen(function* () {
           }),
         );
       }
-      /** Pages of up to a hundred until `rows` have arrived or GitHub has no more. */
-      const collect = (
-        rows: number,
-        page: (
-          after: string | null,
-          rows: number,
-        ) => Effect.Effect<GitHubPullRequestListPage, GitHubPullRequestApiError>,
-      ) =>
-        Effect.gen(function* () {
-          const countRows = (pages: ReadonlyArray<GitHubPullRequestListPage>) =>
-            pages.reduce((total, read) => total + read.rawCount, 0);
-          const { pages, truncated } = yield* readGraphQlPages(
-            (after, pages: ReadonlyArray<GitHubPullRequestListPage>) =>
-              page(after, rows - countRows(pages)),
-            {
-              nextCursor: (read) => read.endCursor,
-              until: (pages) => countRows(pages) >= rows,
-            },
-          );
-          // `truncated` also covers a cursor GitHub repeated before `rows` arrived.
-          return {
-            items: pages.flatMap((read) => read.items),
-            rawCount: countRows(pages),
-            truncated,
-          };
-        });
       const read = (
         continues: boolean,
         requestedRows = input.limit + 1,
       ): Effect.Effect<GitHubPullRequestListBatch, GitHubPullRequestApiError> =>
-        collect(requestedRows, (after, rows) =>
+        collectPullRequests(requestedRows, (after, rows) =>
           continues
             ? graphqlRead({
                 cwd: input.cwd,
@@ -2057,7 +2130,8 @@ export const make = Effect.gen(function* () {
                 decode: decodePullRequestListJson,
               }),
         ).pipe(
-          Effect.flatMap(({ items: rawItems, rawCount, truncated: cutShort }) => {
+          Effect.flatMap(({ pages, rawCount, truncated: cutShort }) => {
+            const rawItems = pages.flatMap((read) => read.items);
             const items = continues
               ? rawItems
               : rawItems.filter((item) => matchesUnsortedListing(item, input));
@@ -2196,19 +2270,25 @@ export const make = Effect.gen(function* () {
       }
       // One extra row reveals that the host has more than the slice shows, the way the
       // per-repository read does — up to GitHub's own ceiling on a search page, past which
-      // `hasNextPage` is what says there is more.
-      const rows = Math.min(input.limit + 1, PULL_REQUEST_SEARCH_MAX_ROWS);
-      return graphqlRead({
-        cwd: input.cwd,
-        host: input.host,
-        operation: "searchPullRequests",
-        variables: { q: query, after: null },
-        query: pullRequestSearchGraphQlQuery(rows, input.host === "github.com"),
-        decode: decodePullRequestSearchJson,
-      }).pipe(
-        Effect.map((batch) => ({
-          items: batch.items.slice(0, input.limit),
-          truncated: batch.rawCount > input.limit || batch.hasNextPage,
+      // `hasNextPage` is what says there is more. A slice carried on asks for more than a page
+      // only to get past a page of rows it already has.
+      const rows =
+        input.cursor === undefined
+          ? Math.min(input.limit + 1, PULL_REQUEST_SEARCH_MAX_ROWS)
+          : input.limit + 1;
+      return collectPullRequests(rows, (after, wanted) =>
+        graphqlRead({
+          cwd: input.cwd,
+          host: input.host,
+          operation: "searchPullRequests",
+          variables: { q: query, after },
+          query: pullRequestSearchGraphQlQuery(wanted, input.host === "github.com"),
+          decode: decodePullRequestSearchJson,
+        }),
+      ).pipe(
+        Effect.map(({ pages, rawCount }) => ({
+          items: pages.flatMap((page) => page.items).slice(0, input.limit),
+          truncated: rawCount > input.limit || pages.at(-1)!.hasNextPage,
         })),
       );
     },
@@ -2301,11 +2381,14 @@ export const make = Effect.gen(function* () {
         let author: PullRequestActor | null = null;
         let commits: ReadonlyArray<PullRequestCommit> = [];
         const remarks: PullRequestComment[] = [];
-        let commentsAfter: string | null = null;
-        let reviewsAfter: string | null = null;
+        let totalCount = 0;
+        let readCount = 0;
+        let commentsBefore: string | null = null;
+        let reviewsBefore: string | null = null;
         let withComments = true;
         let withReviews = true;
-        // Both remark lists page on their own; a page asks only for the ones with more to give.
+        // Both remark lists page back from their newest on their own; a page asks only for the
+        // ones with more to give.
         for (let page = 0; page < REVIEW_THREAD_PAGES && (withComments || withReviews); page++) {
           const read: GitHubPullRequestActivityPage = yield* graphqlRead({
             cwd: input.cwd,
@@ -2317,9 +2400,9 @@ export const make = Effect.gen(function* () {
               number: input.number,
               head: page === 0,
               withComments,
-              commentsAfter,
+              commentsBefore,
               withReviews,
-              reviewsAfter,
+              reviewsBefore,
             },
             query: PULL_REQUEST_ACTIVITY_GRAPHQL_QUERY,
             decode: decodePullRequestActivityJson,
@@ -2327,18 +2410,21 @@ export const make = Effect.gen(function* () {
           if (page === 0) {
             author = read.author ?? null;
             commits = read.commits ?? [];
+            totalCount = read.totalCount;
           }
           remarks.push(...read.remarks);
-          commentsAfter = read.nextCommentsCursor;
-          reviewsAfter = read.nextReviewsCursor;
-          withComments = withComments && commentsAfter !== null;
-          withReviews = withReviews && reviewsAfter !== null;
+          readCount += read.readCount;
+          commentsBefore = read.olderCommentsCursor;
+          reviewsBefore = read.olderReviewsCursor;
+          withComments = withComments && commentsBefore !== null;
+          withReviews = withReviews && reviewsBefore !== null;
         }
         return {
           author,
           comments: remarks.toSorted((left, right) =>
             left.createdAt.localeCompare(right.createdAt),
           ),
+          unreadCount: withComments || withReviews ? Math.max(1, totalCount - readCount) : 0,
           commits,
         } satisfies GitHubPullRequestActivity;
       }),
@@ -2763,6 +2849,15 @@ export const make = Effect.gen(function* () {
                 }),
               );
             }
+            // The approval is for the commit the reader saw, not for one the fork pushed since.
+            if (input.expectedHeadSha !== undefined && detail.headSha !== input.expectedHeadSha) {
+              return Effect.fail(
+                new GitHubWorkflowApprovalHeadChangedError({
+                  cwd: input.cwd,
+                  number: input.number,
+                }),
+              );
+            }
             const expectedHeadSha = detail.headSha;
             const expectedHeadBranch = detail.headBranch;
             const expectedHeadRepositoryOwner = detail.headRepositoryOwner;
@@ -2830,6 +2925,30 @@ export const make = Effect.gen(function* () {
         );
       }
       const action = input.action;
+      // A pull request already in the merge queue has no auto-merge left to switch off.
+      if (action === "disable-auto-merge" && input.host === "github.com") {
+        const { owner, name } = parseRepositorySelector(input.repository);
+        return graphqlRead({
+          cwd: input.cwd,
+          host: input.host,
+          operation: "runPullRequestAction",
+          allowReserve: true,
+          query: MERGE_QUEUE_STATE_GRAPHQL_QUERY,
+          variables: { owner, name, number: input.number },
+          decode: decodeMergeQueueState,
+        }).pipe(
+          Effect.flatMap((state) =>
+            graphql({
+              host: input.host,
+              operation: "runPullRequestAction",
+              query: state.isInMergeQueue
+                ? DEQUEUE_GRAPHQL_MUTATION
+                : DISABLE_AUTO_MERGE_GRAPHQL_MUTATION,
+              variables: { pullRequestId: state.id },
+            }),
+          ),
+        );
+      }
       if (action in SIMPLE_ACTION_MUTATIONS) {
         return pullRequestNodeId({ ...input, operation: "runPullRequestAction" }).pipe(
           Effect.flatMap((pullRequestId) =>
@@ -2875,8 +2994,18 @@ export const make = Effect.gen(function* () {
             },
           });
         }
+        // A merge queue takes a pull request through auto-merge rather than a direct merge, and
+        // `--auto` on a pull request that is mergeable right now simply merges it, as `gh` does.
+        // GitHub stores the strategy with a standing instruction rather than choosing one at
+        // merge time, so arming still names it.
+        const auto =
+          state.isMergeQueueEnabled === true ||
+          (action === "enable-auto-merge" &&
+            !IMMEDIATELY_MERGEABLE.has(state.mergeStateStatus?.toUpperCase() ?? ""));
         let body: string | undefined;
-        let expectedHead: string | undefined;
+        // A merge that waits is meant to take the commits that still come, so only one that
+        // happens now is held to the commits the reader saw.
+        let expectedHead = auto && action !== "merge" ? undefined : input.expectedHeadSha;
         if (input.removeAgentCreditsOnMerge === true && input.mergeMethod !== "rebase") {
           const message = yield* graphqlRead({
             cwd: input.cwd,
@@ -2897,18 +3026,10 @@ export const make = Effect.gen(function* () {
             const cleaned = removeAgentCredits(message.viewerMergeBodyText);
             if (cleaned !== message.viewerMergeBodyText) {
               body = cleaned;
-              expectedHead = message.headRefOid;
+              expectedHead ??= message.headRefOid;
             }
           }
         }
-        // A merge queue takes a pull request through auto-merge rather than a direct merge, and
-        // `--auto` on a pull request that is mergeable right now simply merges it, as `gh` does.
-        // GitHub stores the strategy with a standing instruction rather than choosing one at
-        // merge time, so arming still names it.
-        const auto =
-          state.isMergeQueueEnabled === true ||
-          (action === "enable-auto-merge" &&
-            !IMMEDIATELY_MERGEABLE.has(state.mergeStateStatus?.toUpperCase() ?? ""));
         yield* graphql({
           host: input.host,
           operation: "runPullRequestAction",
@@ -2949,6 +3070,7 @@ export const make = Effect.gen(function* () {
           path: `repos/${owner}/${name}/pulls/${input.number}/reviews`,
           body: buildReviewSubmission({
             verdict: input.verdict,
+            headSha: input.headSha,
             body: input.body,
             comments: input.comments,
           }),
@@ -2986,13 +3108,19 @@ export const make = Effect.gen(function* () {
     },
 
     setPullRequestFilesViewed: (input) => {
-      if (input.files.length === 0) return Effect.void;
+      if (input.files.length === 0) return Effect.succeed(null);
       return pullRequestNodeId({ ...input, operation: "setPullRequestFilesViewed" }).pipe(
         Effect.flatMap((pullRequestId) => {
           const mutation = buildSetFilesViewedGraphQlMutation(pullRequestId, input.files);
           return mutation === null
-            ? Effect.void
-            : graphql({ host: input.host, operation: "setPullRequestFilesViewed", ...mutation });
+            ? Effect.succeed(null)
+            : api
+                .graphql({
+                  host: input.host,
+                  operation: "setPullRequestFilesViewed",
+                  ...mutation,
+                })
+                .pipe(Effect.map(decodeSetFilesViewedHeadSha));
         }),
       );
     },

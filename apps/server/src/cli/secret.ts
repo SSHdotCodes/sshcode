@@ -213,9 +213,15 @@ const project = Command.make("project", {
         try {
           const { runProjectCommand, localRead } = await import("./projectSecret.ts");
           return await runProjectCommand(input, localRead(platform));
-        } catch {
+        } catch (error) {
           process.stderr.write(
-            `${planCommand(input.command) ? PLAN_SIGN_IN : PROJECT_TICKET_REFUSED}\n`,
+            `${
+              error instanceof Error && error.name === "ProgramStartError"
+                ? error.message
+                : planCommand(input.command)
+                  ? PLAN_SIGN_IN
+                  : PROJECT_TICKET_REFUSED
+            }\n`,
           );
           return 1;
         }

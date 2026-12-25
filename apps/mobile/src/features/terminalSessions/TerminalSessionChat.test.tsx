@@ -14,7 +14,9 @@ const fixture = vi.hoisted(() => ({
   state: null as ClaudeRcState | null,
   listeners: new Set<() => void>(),
   commands: [] as ClaudeRcCommand[],
+  replyIds: 0,
   allowed: true,
+  hideNames: false,
   error: null as string | null,
   goBack: vi.fn(),
   setOptions: vi.fn(),
@@ -35,6 +37,15 @@ vi.mock("@effect/atom-react", () => ({
       : fixture.allowed,
 }));
 vi.mock("../../state/server", () => ({ environmentServerConfigsAtom: "configs" }));
+vi.mock("../../state/use-privacy-mode", async () => {
+  const { privacyLabel } = await import("@t3tools/client-runtime/privacy");
+  return {
+    usePrivacyLabel:
+      () =>
+      (...label: [Parameters<typeof privacyLabel>[1], string, string]) =>
+        privacyLabel(fixture.hideNames, ...label),
+  };
+});
 vi.mock("../../state/environment-labels", () => ({
   useEnvironmentDisplayLabels: () => new Map(),
   useEnvironmentDisplayLabel: () => null,
@@ -155,6 +166,7 @@ vi.mock("../files/FileMarkdownPreview", () => ({
   useMarkdownPreviewStyles: () => ({ nativeTextStyle: {} }),
 }));
 
+vi.mock("../../lib/uuid", () => ({ uuidv4: () => `reply-${++fixture.replyIds}` }));
 vi.mock("../../lib/useUniwindTheme", () => ({
   useUniwindTheme: () => ({ "--color-icon-subtle": "#888" }),
 }));
@@ -223,8 +235,10 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   fixture.commands = [];
+  fixture.replyIds = 0;
   fixture.error = null;
   fixture.allowed = true;
+  fixture.hideNames = false;
   vi.clearAllMocks();
   vi.unstubAllGlobals();
 });
@@ -275,6 +289,14 @@ it("opens as a native screen with a thread-style header, history, live text and 
   ]);
 });
 
+it("hides the session's and the computer's name while names are hidden", async () => {
+  fixture.hideNames = true;
+  await render();
+  const header = JSON.stringify(fixture.setOptions.mock.calls);
+  expect(header).toContain("Terminal session · Computer ");
+  expect(header).not.toMatch(/Review the login|Fixture Mac/);
+});
+
 it("sends text, interrupts, answers permissions and keeps failed drafts", async () => {
   await render();
   act(() => fixture.changeText("hello"));
@@ -284,7 +306,7 @@ it("sends text, interrupts, answers permissions and keeps failed drafts", async 
   await act(async () => button("Allow").click());
   await act(async () => button("Deny").click());
   expect(fixture.commands).toEqual([
-    { action: "send", sessionId: "cse_fixture", text: "hello" },
+    { action: "send", sessionId: "cse_fixture", text: "hello", requestId: "reply-1" },
     { action: "interrupt", sessionId: "cse_fixture" },
     { action: "permission", sessionId: "cse_fixture", requestId: "req_1", allow: true },
     { action: "permission", sessionId: "cse_fixture", requestId: "req_1", allow: false },
@@ -294,6 +316,14 @@ it("sends text, interrupts, answers permissions and keeps failed drafts", async 
   await act(async () => button("Send").click());
   expect(host.querySelector("textarea")?.value).toBe("keep me");
   expect(host.textContent).toContain("offline");
+  // The answer was lost, so the same reply goes again under its id and arrives once.
+  fixture.error = null;
+  await act(async () => button("Send").click());
+  expect(host.querySelector("textarea")?.value).toBe("");
+  expect(fixture.commands.slice(4)).toEqual([
+    { action: "send", sessionId: "cse_fixture", text: "keep me", requestId: "reply-2" },
+    { action: "send", sessionId: "cse_fixture", text: "keep me", requestId: "reply-2" },
+  ]);
 });
 
 it("shows terminal-only notices and disconnected state with a way back", async () => {

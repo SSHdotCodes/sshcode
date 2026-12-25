@@ -1,7 +1,9 @@
-import { afterEach, assert, expect, it, vi } from "@effect/vitest";
+import { afterEach, assert, describe, expect, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { ChildProcessSpawner } from "effect/process";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 
 import * as GitLabCli from "./GitLabCli.ts";
 import * as GitLabPullRequestCli from "./GitLabPullRequestCli.ts";
@@ -408,6 +410,48 @@ layer("GitLabPullRequestCli.layer", (it) => {
         "--yes",
         "--squash",
       ]);
+    }),
+  );
+
+  it.effect("merges only the commit the reader saw, and arms auto-merge for later ones too", () =>
+    Effect.gen(function* () {
+      mockedExecute.mockReturnValue(Effect.succeed(output("")));
+      const cli = yield* GitLabPullRequestCli.GitLabPullRequestCli;
+      const request = {
+        cwd: "/w",
+        repository: "acme/web",
+        number: 7,
+        expectedHeadSha: "abc123",
+      } as const;
+
+      yield* cli.runMergeRequestAction({ ...request, action: "merge" });
+      yield* cli.runMergeRequestAction({ ...request, action: "enable-auto-merge" });
+      // glab refuses the two together: a rebase replaces the commit that `--sha` names.
+      yield* cli.runMergeRequestAction({ ...request, action: "merge", mergeMethod: "rebase" });
+
+      expect(argsOfCall(0).slice(-2)).toEqual(["--sha", "abc123"]);
+      expect(argsOfCall(1)).not.toContain("--sha");
+      expect(argsOfCall(2).at(-1)).toBe("--rebase");
+    }),
+  );
+
+  it.effect("approves only the commit the review was written on", () =>
+    Effect.gen(function* () {
+      mockedExecute.mockReturnValue(Effect.succeed(output("{}")));
+      const cli = yield* GitLabPullRequestCli.GitLabPullRequestCli;
+
+      yield* cli.submitReview({
+        cwd: "/w",
+        repository: "acme/web",
+        number: 7,
+        verdict: "approve",
+        headSha: "abc123",
+        body: "",
+        comments: [],
+      });
+
+      expect(argsOfCall(0)[1]).toContain("/approve");
+      expect(JSON.parse(callAt(0).stdin ?? "")).toEqual({ sha: "abc123" });
     }),
   );
 
@@ -1135,6 +1179,44 @@ layer("GitLabPullRequestCli.layer", (it) => {
     }),
   );
 
+  it.effect("takes back an award that many others were given before", () =>
+    Effect.gen(function* () {
+      const others = Array.from({ length: 100 }, (_, index) => ({
+        id: index + 1,
+        name: "thumbsup",
+        user: { username: `reader-${index}` },
+      }));
+      const own = { id: 501, name: "thumbsup", user: { username: "bilal" } };
+      mockedExecute.mockImplementation(({ args }) => {
+        const path = args[1] ?? "";
+        if (path === "user") return Effect.succeed(output(JSON.stringify({ username: "bilal" })));
+        const params = new URLSearchParams(path.split("?")[1]);
+        // GitLab hands out twenty rows to a request that does not say how many it wants.
+        const perPage = Number(params.get("per_page") ?? 20);
+        const start = (Number(params.get("page") ?? 1) - 1) * perPage;
+        return Effect.succeed(
+          output(JSON.stringify([...others, own].slice(start, start + perPage))),
+        );
+      });
+      const cli = yield* GitLabPullRequestCli.GitLabPullRequestCli;
+
+      yield* cli.setReaction({
+        cwd: "/w",
+        repository: "acme/web",
+        number: 7,
+        content: "thumbs-up",
+        reacted: false,
+      });
+
+      expect(mockedExecute.mock.calls.at(-1)?.[0].args).toEqual([
+        "api",
+        "projects/acme%2Fweb/merge_requests/7/award_emoji/501",
+        "--method",
+        "DELETE",
+      ]);
+    }),
+  );
+
   it.effect("does nothing when the reader has no award of that name to take back", () =>
     Effect.gen(function* () {
       mockedExecute.mockReturnValueOnce(
@@ -1234,9 +1316,10 @@ layer("GitLabPullRequestCli.layer", (it) => {
       });
 
       // GitLab replaces the whole set, so the reviewer already on the merge request has to be
-      // sent back with the new one or the request would take them off it.
+      // sent back with the new one or the request would take them off it. The new one leads: on a
+      // plan with one reviewer GitLab keeps the first and drops the rest without a word.
       expect(argsOfCall(1)).toContain("PUT");
-      expect(JSON.parse(callAt(1).stdin ?? "")).toEqual({ reviewer_ids: [5, 9] });
+      expect(JSON.parse(callAt(1).stdin ?? "")).toEqual({ reviewer_ids: [9, 5] });
     }),
   );
 
@@ -1405,7 +1488,7 @@ layer("GitLabPullRequestCli.layer", (it) => {
       );
       const cli = yield* GitLabPullRequestCli.GitLabPullRequestCli;
 
-      const revisions = yield* cli.getFileRevisions({
+      const { revisions, headSha } = yield* cli.getFileRevisions({
         cwd: "/w",
         repository: "acme/web",
         number: 7,
@@ -1423,6 +1506,7 @@ layer("GitLabPullRequestCli.layer", (it) => {
       expect(body).toMatchObject({
         variables: { fullPath: "acme/web", ref: "head", paths: ["src/a.ts", "src/gone.ts"] },
       });
+      assert.strictEqual(headSha, "head");
     }),
   );
 
@@ -1450,9 +1534,20 @@ layer("GitLabPullRequestCli.layer", (it) => {
       mockedExecute.mockReturnValueOnce(
         Effect.succeed(output(JSON.stringify({ data: { project: null } }))),
       );
+      // Asked whether the project only moved, GitLab does not know it either.
+      mockedExecute.mockReturnValueOnce(
+        Effect.fail(
+          new GitLabCli.GitLabCliCommandError({
+            operation: "execute",
+            command: "glab",
+            cwd: "/w",
+            cause: new Error("glab: 404 Project Not Found"),
+          }),
+        ),
+      );
       const cli = yield* GitLabPullRequestCli.GitLabPullRequestCli;
 
-      const revisions = yield* cli.getFileRevisions({
+      const { revisions } = yield* cli.getFileRevisions({
         cwd: "/w",
         repository: "acme/web",
         number: 7,
@@ -1463,11 +1558,109 @@ layer("GitLabPullRequestCli.layer", (it) => {
     }),
   );
 
+  describe("a project that was renamed or moved", () => {
+    const refused = Effect.fail(
+      new GitLabCli.GitLabCliCommandError({
+        operation: "execute",
+        command: "glab",
+        cwd: "/w",
+        cause: new Error("glab: 405 Method Not Allowed"),
+      }),
+    );
+    /** GitLab as documented: reads of the old path are sent on, writes and GraphQL are not. */
+    const gitlabAfterRename = (writes: Array<string>) =>
+      mockedExecute.mockImplementation(({ args, stdin }) => {
+        const [command, path, ...rest] = args;
+        if (command === "mr") {
+          if (args[args.indexOf("--repo") + 1] !== "acme/site") return refused;
+          writes.push(args.join(" "));
+          return Effect.succeed(output(""));
+        }
+        if (path === "graphql") {
+          const { variables } = JSON.parse(stdin ?? "") as { variables: { fullPath: string } };
+          return Effect.succeed(
+            output(
+              JSON.stringify({
+                data: {
+                  currentUser: { username: "bilal" },
+                  project:
+                    variables.fullPath === "acme/site"
+                      ? {
+                          mergeRequest: {
+                            awardEmoji: {
+                              nodes: [{ name: "thumbsup", user: { username: "bilal" } }],
+                            },
+                          },
+                        }
+                      : null,
+                },
+              }),
+            ),
+          );
+        }
+        if (rest.includes("--method")) {
+          if (!path!.startsWith("projects/acme%2Fsite/")) return refused;
+          writes.push(`${path} ${stdin ?? ""}`);
+          return Effect.succeed(output("{}"));
+        }
+        return Effect.succeed(output(JSON.stringify({ path_with_namespace: "acme/site" })));
+      });
+    const input = { cwd: "/w", repository: "acme/web", number: 7 } as const;
+
+    it.effect("takes a comment, a merge and a review", () =>
+      Effect.gen(function* () {
+        const writes: Array<string> = [];
+        gitlabAfterRename(writes);
+        const cli = yield* GitLabPullRequestCli.GitLabPullRequestCli;
+
+        yield* cli.commentOnMergeRequest({ ...input, body: "Looks good" });
+        yield* cli.runMergeRequestAction({ ...input, action: "merge", expectedHeadSha: "abc1234" });
+        yield* cli.submitReview({ ...input, body: "", comments: [], verdict: "approve" });
+
+        expect(writes).toEqual([
+          'projects/acme%2Fsite/merge_requests/7/notes {"body":"Looks good"}',
+          "mr merge 7 --repo acme/site --auto-merge=false --yes --sha abc1234",
+          "projects/acme%2Fsite/merge_requests/7/approve ",
+        ]);
+      }),
+    );
+
+    it.effect("shows its reactions", () =>
+      Effect.gen(function* () {
+        gitlabAfterRename([]);
+        const cli = yield* GitLabPullRequestCli.GitLabPullRequestCli;
+
+        const { reactions } = yield* cli.listReactions(input);
+
+        expect(reactions.map((reaction) => reaction.content)).toEqual(["thumbs-up"]);
+      }),
+    );
+
+    it.effect("sends nothing twice to a project that kept its path", () =>
+      Effect.gen(function* () {
+        mockedExecute
+          .mockReturnValueOnce(refused)
+          .mockReturnValueOnce(
+            Effect.succeed(output(JSON.stringify({ path_with_namespace: "Acme/web" }))),
+          );
+        const cli = yield* GitLabPullRequestCli.GitLabPullRequestCli;
+
+        const error = yield* Effect.flip(cli.commentOnMergeRequest({ ...input, body: "Hello" }));
+
+        assert.strictEqual(error._tag, "GitLabCliCommandError");
+        expect(mockedExecute.mock.calls.map(([call]) => call.args.includes("--method"))).toEqual([
+          true,
+          false,
+        ]);
+      }),
+    );
+  });
+
   it.effect("asks GitLab nothing when no file is marked", () =>
     Effect.gen(function* () {
       const cli = yield* GitLabPullRequestCli.GitLabPullRequestCli;
 
-      const revisions = yield* cli.getFileRevisions({
+      const { revisions } = yield* cli.getFileRevisions({
         cwd: "/w",
         repository: "acme/web",
         number: 7,
@@ -1520,7 +1713,7 @@ layer("GitLabPullRequestCli.layer", (it) => {
       });
       const cli = yield* GitLabPullRequestCli.GitLabPullRequestCli;
 
-      const revisions = yield* cli.getFileRevisions({
+      const { revisions } = yield* cli.getFileRevisions({
         cwd: "/w",
         repository: "acme/web",
         number: 7,
@@ -1532,5 +1725,47 @@ layer("GitLabPullRequestCli.layer", (it) => {
       // The diff refs, then two batches: a hundred paths and the fifty left over.
       assert.strictEqual(mockedExecute.mock.calls.length, 3);
     }),
+  );
+});
+
+it.effect("reads a page of merge requests with long descriptions", () => {
+  const listed = JSON.stringify(
+    (JSON.parse(mergeRequests(51, 1)) as ReadonlyArray<object>).map((mergeRequest) => ({
+      ...mergeRequest,
+      // What a dependency bot writes: the release notes of everything it updates.
+      description: "- release note\n".repeat(4_000),
+    })),
+  );
+  assert.isAbove(listed.length, 3_000_000);
+  return Effect.gen(function* () {
+    const cli = yield* GitLabPullRequestCli.GitLabPullRequestCli;
+    const batch = yield* cli.listMergeRequests({
+      cwd: "/repo",
+      repository: "acme/web",
+      state: "open",
+      involvement: "all",
+      viewer: "bilal",
+      limit: 50,
+    });
+    assert.strictEqual(batch.items.length, 50);
+    assert.isTrue(batch.truncated);
+  }).pipe(
+    Effect.provide(
+      GitLabPullRequestCli.layer.pipe(
+        Layer.provide(GitLabCli.layer),
+        Layer.provide(Layer.succeed(HostProcess.Environment, {})),
+        Layer.provide(
+          TestSourceControlHost.layer({
+            process: {
+              // The server keeps the first megabyte of a run that asks for no other limit.
+              run: ({ maxOutputBytes = 1_000_000 }) =>
+                Effect.succeed(
+                  output(listed.slice(0, maxOutputBytes), listed.length > maxOutputBytes),
+                ),
+            },
+          }),
+        ),
+      ),
+    ),
   );
 });

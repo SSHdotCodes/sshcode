@@ -1,6 +1,7 @@
 // @effect-diagnostics globalDate:off -- Tests exercise local calendar snooze boundaries.
 import { ThreadId } from "@t3tools/contracts";
 import { TurnId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -170,10 +171,23 @@ describe("threadWokeAt", () => {
 describe("snoozeWakeLabel", () => {
   const now = "2026-06-02T00:00:00.000Z";
 
-  it("formats remaining time coarsely, rounding up", () => {
+  it("formats remaining time coarsely", () => {
     expect(snoozeWakeLabel("2026-06-02T00:30:00.000Z", { now })).toBe("30m");
     expect(snoozeWakeLabel("2026-06-02T01:30:00.000Z", { now })).toBe("2h");
-    expect(snoozeWakeLabel("2026-06-03T02:00:00.000Z", { now })).toBe("2d");
+    // Snoozed in the morning until the next morning, two hours later.
+    expect(snoozeWakeLabel("2026-06-03T02:00:00.000Z", { now })).toBe("1d");
+    expect(snoozeWakeLabel("2026-06-03T21:00:00.000Z", { now })).toBe("2d");
+  });
+
+  it("says the hours just chosen, also with a list clock that is a minute behind", () => {
+    const chosenAt = Date.parse("2026-06-02T00:00:40.000Z");
+    const wakeAfter = (hours: number) =>
+      DateTime.formatIso(DateTime.makeUnsafe(chosenAt + hours * 3_600_000));
+    const aMomentLater = DateTime.formatIso(DateTime.makeUnsafe(chosenAt + 100));
+    for (const clock of [now, aMomentLater]) {
+      expect(snoozeWakeLabel(wakeAfter(1), { now: clock })).toBe("1h");
+      expect(snoozeWakeLabel(wakeAfter(3), { now: clock })).toBe("3h");
+    }
   });
 
   it("never reads zero or negative while still snoozed", () => {

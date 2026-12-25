@@ -94,6 +94,8 @@ describe("formatScopeMachineList", () => {
     expect(formatScopeMachineList(["Mac"])).toBe("Mac");
     expect(formatScopeMachineList(["Mac", "Workstation"])).toBe("Mac and Workstation");
     expect(formatScopeMachineList(["Mac", "Workstation", "Pi"])).toBe("Mac, Workstation and Pi");
-    expect(formatScopeMachineList(["Mac", "Workstation", "Pi", "Laptop"])).toBe("Mac, Workstation and 2 more");
+    expect(formatScopeMachineList(["Mac", "Workstation", "Pi", "Laptop"])).toBe(
+      "Mac, Workstation and 2 more",
+    );
   });
 });

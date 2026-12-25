@@ -118,6 +118,12 @@ describe("V2 assistant streaming", () => {
       rest: "rest",
     });
   });
+  it("goes on after a line that starts with code between ``` marks", () => {
+    expect(splitBufferedAssistantText("```npm i``` installs it.\n\nThen ru")).toEqual({
+      ready: "```npm i``` installs it.\n\n",
+      rest: "Then ru",
+    });
+  });
   it("holds streaming text until the full response completes", () => {
     const running = message("partial");
     const final = message("complete", false);

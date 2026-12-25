@@ -3,6 +3,7 @@ import {
   type ModelSelection,
   type RepositoryIdentity,
   type ServerProvider,
+  type ServerProviderModel,
   type ThreadLinkedPullRequest,
   type ThreadPullRequestLink,
 } from "@t3tools/contracts";
@@ -74,7 +75,10 @@ export function resolvePromptLinkModelSelection(
     Pick<ServerProvider, "instanceId" | "driver" | "enabled" | "availability" | "status"> &
       Partial<Pick<ServerProvider, "auth" | "installed">> & {
         readonly models: ReadonlyArray<
-          SelectableModelOption & { readonly isDefault?: boolean | undefined }
+          SelectableModelOption &
+            Partial<Pick<ServerProviderModel, "unavailableReason">> & {
+              readonly isDefault?: boolean | undefined;
+            }
         >;
       }
   >,
@@ -87,17 +91,21 @@ export function resolvePromptLinkModelSelection(
       provider.enabled &&
       provider.availability !== "unavailable",
   );
-  const instance =
-    usable.find((provider) => provider.status === "ready") ??
-    usable.find((provider) => provider.status === "warning");
+  const ready = [
+    ...usable.filter((provider) => provider.status === "ready"),
+    ...usable.filter((provider) => provider.status === "warning"),
+  ];
+  const offered = (provider: (typeof usable)[number]) =>
+    provider.models.filter((model) => model.unavailableReason === undefined);
+  const requestedOn = (provider: (typeof usable)[number]) =>
+    resolveSelectableModel(provider.driver, request.model, offered(provider));
+  // Another account of the same provider can have a model the first one lacks or was refused.
+  const instance = ready.find((provider) => requestedOn(provider) !== null) ?? ready[0];
   if (instance === undefined) return null;
-  const requested =
-    request.model === null
-      ? null
-      : resolveSelectableModel(instance.driver, request.model, instance.models);
+  const requested = requestedOn(instance);
   const model =
     requested ??
-    (instance.models.find((candidate) => candidate.isDefault) ?? instance.models[0])?.slug;
+    (offered(instance).find((candidate) => candidate.isDefault) ?? offered(instance)[0])?.slug;
   if (model === undefined) return null;
   return {
     selection: { instanceId: instance.instanceId, model },

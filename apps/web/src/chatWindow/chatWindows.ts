@@ -18,6 +18,13 @@ export interface OpenChatWindow {
   readonly focused: boolean;
   /** The browser popup's own name; absent in the desktop app, which keeps track itself. */
   readonly name?: string;
+  /** Where that popup stands. */
+  readonly place?: PopupPlace;
+}
+
+export interface PopupPlace {
+  readonly left: number;
+  readonly top: number;
 }
 
 /** The chats in windows of their own, as the main window knows them. Empty in a chat window. */
@@ -47,11 +54,25 @@ export function isChatWindowFocused(ref: ScopedThreadRef): boolean {
 const POPUP_BOUNDS_KEY = "sshcode:chat-popup-bounds:v1";
 const POPUP_SIZE = { width: 760, height: 860 };
 
-/** How far each further popup is moved, so it does not cover the one before. */
+/** How far the next popup is moved away from one that stands in its place. */
 const POPUP_STEP = 28;
 
-/** A popup's size and place, in the words `window.open` takes. `open` counts the ones open now. */
-export function popupFeatures(saved: string | null, open: number): string {
+/** The place the last popup had, or the nearest one beside it that no open popup stands in. */
+function freePopupPlace(last: PopupPlace, open: ReadonlyArray<PopupPlace>): PopupPlace {
+  const isTaken = (place: PopupPlace) =>
+    open.some(
+      (other) =>
+        Math.abs(other.left - place.left) < POPUP_STEP / 2 &&
+        Math.abs(other.top - place.top) < POPUP_STEP / 2,
+    );
+  let place = last;
+  for (let step = 1; isTaken(place) && step <= open.length; step += 1)
+    place = { left: last.left + step * POPUP_STEP, top: last.top + step * POPUP_STEP };
+  return place;
+}
+
+/** A popup's size and place, in the words `window.open` takes, beside the ones open now. */
+export function popupFeatures(saved: string | null, open: ReadonlyArray<PopupPlace>): string {
   let bounds: Record<string, unknown> = POPUP_SIZE;
   try {
     const parsed: unknown = saved === null ? null : JSON.parse(saved);
@@ -59,13 +80,20 @@ export function popupFeatures(saved: string | null, open: number): string {
   } catch {
     // The usual size, then.
   }
-  const numbers = ["width", "height", "left", "top"].flatMap((name) => {
+  const number = (name: string) => {
     const value = bounds[name];
-    if (typeof value !== "number" || !Number.isFinite(value)) return [];
-    const moved = name === "left" || name === "top" ? open * POPUP_STEP : 0;
-    return [`${name}=${Math.round(value) + moved}`];
-  });
-  return ["popup", ...numbers].join(",");
+    return typeof value === "number" && Number.isFinite(value) ? Math.round(value) : null;
+  };
+  const left = number("left");
+  const top = number("top");
+  const place = left === null || top === null ? { left, top } : freePopupPlace({ left, top }, open);
+  const size = { width: number("width"), height: number("height") };
+  return [
+    "popup",
+    ...Object.entries({ ...size, ...place }).flatMap(([name, value]) =>
+      value === null ? [] : [`${name}=${value}`],
+    ),
+  ].join(",");
 }
 
 /** Remembers where this popup is, for the next one. */
@@ -87,19 +115,25 @@ const chatPath = (ref: ScopedThreadRef) =>
 function openChatPopup(ref: ScopedThreadRef): boolean {
   const { windows } = useChatWindowsStore.getState();
   const open = windows.find(shows(ref));
-  const freshName = open === undefined ? `${CHAT_POPUP_NAME_PREFIX}${randomUUID()}` : undefined;
-  if (freshName !== undefined) registerPendingChatPopup(freshName);
+  const name = open?.name ?? `${CHAT_POPUP_NAME_PREFIX}${randomUUID()}`;
+  if (open === undefined) registerPendingChatPopup(name);
   // Asking for a name that is open returns that popup as it is; any other name opens a blank one.
   const popup = window.open(
     "",
-    open?.name ?? freshName!,
-    popupFeatures(localStorage.getItem(POPUP_BOUNDS_KEY), windows.length),
+    name,
+    popupFeatures(
+      localStorage.getItem(POPUP_BOUNDS_KEY),
+      windows.flatMap((window) => window.place ?? []),
+    ),
   );
   if (popup === null) {
-    if (freshName !== undefined) cancelPendingChatPopup(freshName);
+    if (open === undefined) cancelPendingChatPopup(name);
     return false;
   }
-  if (open === undefined) popup.location.replace(chatPath(ref));
+  // A popup that the browser killed never said that it is gone, so a blank one came in its place.
+  const isGone = open !== undefined && popup.location.href === "about:blank";
+  if (isGone) registerPendingChatPopup(name);
+  if (open === undefined || isGone) popup.location.replace(chatPath(ref));
   popup.focus();
   return true;
 }

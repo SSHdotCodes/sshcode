@@ -49,6 +49,7 @@ import {
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
 import {
   antigravityApprovalOptions,
+  antigravityApprovalPrompt,
   antigravityCommandOutlivesPrompt,
   antigravityPromptFailure,
   antigravityPromptStopFailure,
@@ -63,6 +64,7 @@ import {
   extractAntigravityUserInputQuestion,
   isAntigravityOpenCommand,
   isAntigravityScheduleTool,
+  isAntigravityTimerTool,
   makeAntigravityReadRepair,
   makeAntigravityStoppedTools,
   makeAntigravityUpdateStepsPlans,
@@ -430,9 +432,10 @@ export function makeAntigravityAcpAdapterFlavor(
     postSettleCommandTimeout: "30 minutes",
     foregroundStdinCommand: (tool) =>
       antigravityCommandOutlivesPrompt(tool) ? tool.command : undefined,
-    // A pending `schedule` timer keeps the agent process without holding the run open.
+    // A pending `schedule` timer keeps the agent process without holding the run open. What the
+    // agent writes while a task is open is not shown, so a repeating schedule is not one.
     extractBackgroundTaskId: (toolCall) =>
-      isAntigravityScheduleTool(toolCall) ? toolCall.toolCallId : undefined,
+      isAntigravityTimerTool(toolCall) ? toolCall.toolCallId : undefined,
     isPersistentBackgroundTool: isAntigravityScheduleTool,
     // session/cancel ends the agent's running commands, so only Stop sends it once the prompt
     // has ended. A message sent while a command runs leaves the command alone.
@@ -465,6 +468,7 @@ export function makeAntigravityAcpAdapterFlavor(
         }),
     },
     approvalOptions: antigravityApprovalOptions,
+    approvalPrompt: antigravityApprovalPrompt,
     promptFailure: antigravityPromptFailure,
     promptStopFailure: (input) => Effect.succeed(antigravityPromptStopFailure(input)),
     // A rejected thinking signature or an over-budget image history is resent on every request.

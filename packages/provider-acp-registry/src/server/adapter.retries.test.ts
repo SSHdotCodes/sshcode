@@ -32,11 +32,12 @@ import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
 const decodeSettings = Schema.decodeUnknownEffect(AcpRegistrySettings);
 const SESSION = "local-c0c68b11";
 
-/** Thinks aloud once per prompt, sends `lines`, then answers as soon as `go` exists. */
+/** Notes how long it waits for tool servers, thinks aloud once per prompt, sends `lines`, then answers as soon as `go` exists. */
 const fakeAgent = String.raw`
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const [go, lines] = process.argv.slice(2);
+writeFileSync(go + "-tools-wait", process.env.KIMI_MCP_STARTUP_WAIT_MS ?? "its own");
 const send = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
 const update = (sessionId, sessionUpdate, text) =>
   send({ method: "session/update", params: { sessionId, update: { sessionUpdate, content: { type: "text", text } } } });
@@ -180,6 +181,23 @@ const openTurn = Effect.fnUntraced(function* (input: {
   return { dir, next, nextRetry, answer: fs.writeFileString(go, "") };
 });
 
+// Kimi Code 2.11 waits 2 seconds itself, and never lists tools that come later.
+it.effect("gives Kimi Code, and no other program, longer to connect its tools", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    for (const [agentId, wait] of [
+      ["kimi", "15000"],
+      ["qwen-code", "its own"],
+    ] as const) {
+      const turn = yield* openTurn({ agentId });
+      expect(yield* fs.readFileString(path.join(turn.dir, "go-tools-wait")), agentId).toBe(wait);
+      yield* turn.answer;
+      yield* turn.next((event) => event.type === "turn.terminal");
+    }
+  }).pipe(Effect.scoped, Effect.provide(layerTest)),
+);
+
 describe("retries an ACP agent makes on its own", () => {
   it.effect("shows Qwen Code's retries with their reason, and ends the row with the answer", () =>
     Effect.gen(function* () {
@@ -309,6 +327,97 @@ describe("retries an ACP agent makes on its own", () => {
       });
       yield* turn.answer;
       expect(yield* turn.nextRetry).toMatchObject({ id: first.id, status: "completed" });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("says that the model sent nothing for a minute, and when it answered", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const turn = yield* openTurn({ agentId: "minimax-code" });
+      yield* TestClock.adjust("1 minute");
+      const waiting = yield* turn.nextRetry;
+      expect(waiting).toMatchObject({
+        status: "running",
+        title: "Waiting for the provider",
+        failure: { message: "The provider has sent nothing for over a minute." },
+      });
+      expect(waiting.retry).toBeUndefined();
+      // The first request it tries again takes the same row over.
+      const logs = path.join(turn.dir, ".minimax", "v2", "observability", "logs");
+      yield* fs.makeDirectory(logs, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(logs, "runtime-2026122408.log"),
+        `[08:27:06.094] INFO: [] [llm-retry] ${JSON.stringify({
+          session_id: SESSION,
+          status: "waiting",
+          retry_attempt: 1,
+          reason: "timeout",
+        })}\n`,
+      );
+      yield* TestClock.adjust("4 seconds");
+      expect(yield* turn.nextRetry).toMatchObject({
+        id: waiting.id,
+        status: "running",
+        title: "Provider retry",
+        retry: { attempt: 1 },
+      });
+      yield* turn.answer;
+      expect(yield* turn.nextRetry).toMatchObject({ id: waiting.id, status: "completed" });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("says when a silent model answered after all", () =>
+    Effect.gen(function* () {
+      const turn = yield* openTurn({ agentId: "kimi" });
+      yield* TestClock.adjust("90 seconds");
+      const waiting = yield* turn.nextRetry;
+      yield* turn.answer;
+      expect(yield* turn.nextRetry).toMatchObject({
+        id: waiting.id,
+        status: "completed",
+        title: "Provider answered",
+        failure: { message: "The provider answered after 1m 30s." },
+      });
+      expect(yield* turn.next((event) => event.type === "turn.terminal")).toMatchObject({
+        status: "completed",
+      });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("leaves a turn alone whose own command runs in silence", () =>
+    Effect.gen(function* () {
+      const turn = yield* openTurn({
+        agentId: "minimax-code",
+        sends: [
+          {
+            method: "session/update",
+            params: {
+              sessionId: SESSION,
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: "build",
+                title: "bash",
+                kind: "execute",
+                status: "in_progress",
+                rawInput: { command: "make" },
+              },
+            },
+          },
+        ],
+      });
+      yield* turn.next(
+        (event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "command_execution",
+      );
+      yield* TestClock.adjust("3 hours");
+      yield* turn.answer;
+      const end = yield* turn.next(
+        (event) =>
+          event.type === "turn.terminal" ||
+          (event.type === "turn_item.updated" && event.turnItem.type === "error"),
+      );
+      expect(end).toMatchObject({ type: "turn.terminal", status: "completed" });
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

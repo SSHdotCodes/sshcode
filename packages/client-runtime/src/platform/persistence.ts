@@ -233,6 +233,11 @@ export class BootSyncCursorStore extends Context.Reference<{
 
 export class EnvironmentOwnedDataCleanup extends Context.Reference<{
   readonly clear: (environmentId: EnvironmentId) => Effect.Effect<void>;
+  /** Chats that were deleted, on this device or another: what the app keeps about them can go. */
+  readonly forgetThreads?: (
+    environmentId: EnvironmentId,
+    threadIds: ReadonlyArray<ThreadId>,
+  ) => Effect.Effect<void>;
 }>("@t3tools/client-runtime/platform/persistence/EnvironmentOwnedDataCleanup", {
   defaultValue: () => ({
     clear: () => Effect.void,

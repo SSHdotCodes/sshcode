@@ -1,9 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { PreviewSessionSnapshot, ProjectScript } from "@t3tools/contracts";
-import {
-  getConfiguredPreviewUrls,
-  shouldShowPreviewEmptyState,
-} from "./previewEmptyStateLogic";
+import { getConfiguredPreviewUrls, shouldShowPreviewEmptyState } from "./previewEmptyStateLogic";
 
 function makeSnapshot(navStatus: PreviewSessionSnapshot["navStatus"]): PreviewSessionSnapshot {
   return {

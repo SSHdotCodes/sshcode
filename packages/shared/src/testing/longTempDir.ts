@@ -4,6 +4,7 @@ import * as NodeOS from "node:os";
 import * as HostProcess from "../HostProcess.ts";
 // Every suite lists this file, so the live server's settings are cleared for all of them.
 import "./liveServerEnvironment.ts";
+import "./quietGit.ts";
 
 // GitHub's Windows runners hand out the temp directory by its 8.3 short name
 // (C:\Users\RUNNER~1\...). Anything that canonicalises a path, such as git or

@@ -8,7 +8,13 @@ import { reconcile, type WireKey } from "./ApiKeyLedger.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { ThreadId, projectProviders, MODAL_ID, MODAL_SECRET } from "@t3tools/contracts";
+import {
+  ApiKeyError,
+  ThreadId,
+  projectProviders,
+  MODAL_ID,
+  MODAL_SECRET,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -37,18 +43,25 @@ const binding = {
   target: "https://test.invalid/mcp",
   delivery: "env",
 } as const;
-const withPair = <A, E, R>(run: (mac: Store, remote: Store) => Effect.Effect<A, E, R>) =>
+type Vault = ApiKeyVault.ApiKeyVault["Service"];
+const withPair = <A, E, R>(
+  run: (mac: Store, remote: Store, remoteVault: Vault) => Effect.Effect<A, E, R>,
+) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const make = (machine: Writer) =>
       Effect.gen(function* () {
         const home = yield* fs.makeTempDirectoryScoped({ prefix: "sshcode-fake-keys-" });
         return yield* Effect.gen(function* () {
-          return { store: yield* ApiKeyStore.ApiKeyStore, home };
+          return {
+            store: yield* ApiKeyStore.ApiKeyStore,
+            vault: yield* ApiKeyVault.ApiKeyVault,
+            home,
+          };
         }).pipe(
           Effect.provide(
             ApiKeyStore.layerForDevice(machine).pipe(
-              Layer.provide(Layer.fresh(ApiKeyVault.layerMemory)),
+              Layer.provideMerge(Layer.fresh(ApiKeyVault.layerMemory)),
               Layer.provide(ServerConfig.layerTest(home, home)),
             ),
           ),
@@ -56,7 +69,7 @@ const withPair = <A, E, R>(run: (mac: Store, remote: Store) => Effect.Effect<A, 
       });
     const mac = yield* make("Mac"),
       remote = yield* make("Remote");
-    const answer = yield* run(mac.store, remote.store);
+    const answer = yield* run(mac.store, remote.store, remote.vault);
     for (const { home } of [mac, remote]) {
       const raw = yield* fs
         .readFileString(home + "/userdata/sshcode-api-keys.json")
@@ -540,6 +553,30 @@ it.effect("save once, use while offline, rotate from the peer and retain the con
       assert.isTrue(yield* matches(mac, "private-fixture-two"));
       assert.deepEqual((yield* mac.list())[0]?.connections, [binding]);
       assert.equal((yield* mac.redeem(issued).pipe(Effect.flip)).reason, "unavailable");
+    }),
+  ),
+);
+it.effect("a computer whose vault forgot its values gets them back at the next sync", () =>
+  withPair((mac, remote, remoteVault) =>
+    Effect.gen(function* () {
+      const saved = yield* mac.save(input);
+      yield* sync(mac, remote);
+      yield* remoteVault.remove(saved.id);
+      assert.isFalse(yield* matches(remote, "private-fixture-one"));
+      yield* sync(mac, remote);
+      assert.isTrue(yield* matches(remote, "private-fixture-one"));
+
+      // Also when the key changed in the meantime.
+      yield* remoteVault.remove(saved.id);
+      yield* mac.manage({ action: "connect", id: saved.id, connection: binding });
+      yield* sync(mac, remote);
+      assert.isTrue(yield* matches(remote, "private-fixture-one"));
+
+      // A deleted key does not come back, nor does an old copy of it.
+      const old = yield* mac.peer!.snapshot;
+      yield* remote.remove(saved.id);
+      yield* remote.peer!.receive(old);
+      assert.isUndefined(yield* remoteVault.get(saved.id));
     }),
   ),
 );
@@ -1240,4 +1277,90 @@ it.effect("an API proxy for a custom-named project default is marked and keeps i
       assert.equal(projectTarget((yield* remote.list())[0]!, "Remote"), api.target);
     }),
   ),
+);
+
+it.effect(
+  "expiring a Mac-managed key on Remote also removes its previously retired vault values",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "sshcode-replica-retired-" });
+      let refuseId: string | undefined;
+      const remoteVault = yield* ApiKeyVault.ApiKeyVault.pipe(
+        Effect.provide(Layer.fresh(ApiKeyVault.layerMemory)),
+      );
+      const wrappedVault = ApiKeyVault.ApiKeyVault.of({
+        ...remoteVault,
+        remove: (id) =>
+          id === refuseId
+            ? Effect.fail(new ApiKeyError({ reason: "storage" }))
+            : remoteVault.remove(id),
+      });
+      const remote = yield* ApiKeyStore.ApiKeyStore.pipe(
+        Effect.provide(
+          ApiKeyStore.layerForDevice("Remote").pipe(
+            Layer.provide(Layer.succeed(ApiKeyVault.ApiKeyVault, wrappedVault)),
+            Layer.provide(ServerConfig.layerTest(home, home)),
+          ),
+        ),
+      );
+      const baseItem = {
+        name: "OPENAI_API_KEY",
+        label: "OpenAI",
+        macManaged: true as const,
+        scope: "all" as const,
+        threadId: null,
+        createdAt: 1_000,
+        connections: [],
+      };
+      yield* remote.peer!.receive([
+        {
+          item: {
+            ...baseItem,
+            id: "mac-key-1",
+            expiresAt: 120_000,
+            revision: { Mac: 1, Remote: 0, deleted: false, at: 1_000, by: "Mac" },
+          },
+          value: Redacted.make("private-fixture-1"),
+        },
+      ]);
+      // Rotate to mac-key-2 while removing mac-key-1 fails, leaving mac-key-1 in `retired`.
+      refuseId = "mac-key-1";
+      yield* remote.peer!.receive([
+        {
+          item: {
+            ...baseItem,
+            id: "mac-key-2",
+            expiresAt: 120_000,
+            revision: { Mac: 2, Remote: 0, deleted: false, at: 2_000, by: "Mac" },
+          },
+          value: Redacted.make("private-fixture-2"),
+        },
+      ]);
+      assert.isDefined(yield* remoteVault.get("mac-key-1"));
+      assert.isDefined(yield* remoteVault.get("mac-key-2"));
+
+      // Receive an update that expires mac-key-2 while mac-key-1 is still refusing removal:
+      // receive must fail rather than dropping mac-key-2 and orphaning mac-key-1 forever.
+      yield* TestClock.adjust("60 seconds");
+      const expiredUpdate = [
+        {
+          item: {
+            ...baseItem,
+            id: "mac-key-2",
+            expiresAt: 30_000,
+            revision: { Mac: 3, Remote: 0, deleted: false, at: 3_000, by: "Mac" as const },
+          },
+          value: Redacted.make("private-fixture-2"),
+        },
+      ];
+      const failed = yield* remote.peer!.receive(expiredUpdate).pipe(Effect.flip);
+      assert.equal(failed.reason, "storage");
+
+      // Once removal works again, both the retired key and the expired key are removed.
+      refuseId = undefined;
+      yield* remote.peer!.receive(expiredUpdate);
+      assert.isUndefined(yield* remoteVault.get("mac-key-1"));
+      assert.isUndefined(yield* remoteVault.get("mac-key-2"));
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
 );

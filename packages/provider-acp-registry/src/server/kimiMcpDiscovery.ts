@@ -9,6 +9,18 @@ import { parse, stringify } from "smol-toml";
 
 const TOOL_SELECT_ENV = "KIMI_CODE_EXPERIMENTAL_TOOL_SELECT";
 
+const STARTUP_WAIT_ENV = "KIMI_MCP_STARTUP_WAIT_MS";
+
+/**
+ * Kimi's first turn waits 2 seconds for its tool servers. Tools that arrive later are named to
+ * the model but never listed in that chat, not even after a restart, so on a busy computer
+ * agents had none of SSHCode's. A server that fails ends the wait early.
+ */
+export const withKimiToolsWait = (environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv =>
+  environment[STARTUP_WAIT_ENV] === undefined
+    ? { ...environment, [STARTUP_WAIT_ENV]: "15000" }
+    : environment;
+
 /** The explicit Kimi Code home must be inside the server's real provider-homes
  * directory. Resolve directory links and reject config-file links before writing. */
 const enableManagedKimiMcp = Effect.fn("enableManagedKimiMcp")(function* (

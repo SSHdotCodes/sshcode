@@ -27,6 +27,8 @@ export type Revision = typeof Revision.Type;
 export const StoredKey = Schema.Struct({
   ...ApiKeyMetadata.fields,
   staged: Schema.optional(Schema.Literal(true)),
+  /** Staged for a request card; waits for finalize instead of being dropped at the next sweep. */
+  fromCard: Schema.optional(Schema.Literal(true)),
   revision: Schema.optional(Revision),
   // A committed metadata update can outlive deletion of the previous
   // Keychain entry. Finish that cleanup after a crash.
@@ -51,7 +53,14 @@ export const WireKey = Schema.Struct({
 });
 export type WireKey = typeof WireKey.Type;
 export type Value = Redacted.Redacted<string>;
-export type Change = { readonly item: WireKey; readonly value?: Value };
+export type Change = {
+  readonly item: WireKey;
+  readonly value?: Value;
+  /** This computer's vault has lost the value, so the key stays out of what it sends. */
+  readonly lost?: true;
+};
+/** Vault entry of the key that seals what the two computers send each other. */
+export const wrapId = "sshcode.peer.key.v1";
 export interface Peer {
   readonly machine: Writer;
   readonly index: Effect.Effect<ReadonlyArray<WireKey>, ApiKeyError>;

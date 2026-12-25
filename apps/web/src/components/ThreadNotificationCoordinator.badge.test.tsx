@@ -280,6 +280,37 @@ it("keeps an unknown run silent when the other computer reconnects", async () =>
   expect(TestNotification.sent).toHaveLength(0);
 });
 
+it.each(["hasPendingApprovals", "hasPendingUserInput"] as const)(
+  "alerts for a run it has not seen that still waits on the user after a reconnect (%s)",
+  async (flag) => {
+    const away = async () => {
+      state.shells.set("two", { status: "connecting", snapshot: Option.none() });
+      await render();
+    };
+    const waiting = shell({
+      latestTurn: { turnId: "later", state: "running", completedAt: null },
+      [flag]: true,
+    });
+    // On the first load, what waits is in the lists; nothing happened while the app looked.
+    await away();
+    state.shells.set("two", waiting);
+    await render();
+    expect(TestNotification.sent).toHaveLength(0);
+
+    state.shells.set("two", shell());
+    await render();
+    await away();
+    state.shells.set("two", waiting);
+    await render();
+    expect(TestNotification.sent.map((notification) => notification.tag)).toEqual(["two:thread"]);
+
+    await away();
+    state.shells.set("two", waiting);
+    await render();
+    expect(TestNotification.sent).toHaveLength(1);
+  },
+);
+
 it("removes alerts only from environments that leave the client", async () => {
   await render();
   complete("one");

@@ -270,4 +270,53 @@ describe("layerReactor", () => {
       expect(liveProgressFor(ARCHIVED)).toBeUndefined();
     }).pipe(Effect.scoped),
   );
+
+  it.effect("a new message drops the last task's progress while its folder is prepared", () =>
+    Effect.gen(function* () {
+      const done = yield* Deferred.make<void>();
+      const at = DateTime.makeUnsafe(10 * MINUTE);
+      const run = (id: string, status: string, requestedAt: number) => ({
+        type: "run.updated",
+        threadId: THREAD,
+        occurredAt: at,
+        payload: {
+          id,
+          threadId: THREAD,
+          status,
+          requestedAt: DateTime.makeUnsafe(requestedAt),
+          startedAt: null,
+        },
+      });
+      const events = [
+        run("run-1", "running", MINUTE),
+        {
+          type: "turn-item.updated",
+          threadId: THREAD,
+          occurredAt: at,
+          payload: {
+            type: "todo_list",
+            threadId: THREAD,
+            runId: "run-1",
+            steps: [{ id: "a", text: "Read", status: "completed" }],
+          },
+        },
+        run("run-1", "completed", MINUTE),
+        run("run-2", "preparing", 9 * MINUTE),
+      ] as unknown as ReadonlyArray<OrchestrationV2DomainEvent>;
+      const dependencies = Layer.mergeAll(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          streamDomainEvents: Stream.fromIterable(events).pipe(
+            Stream.ensuring(Deferred.succeed(done, undefined)),
+          ),
+        }),
+        Layer.mock(ServerSettingsService.ServerSettingsService)({
+          getSettings: Effect.succeed({ agentBehavior: { tokens: "high" } } as ServerSettings),
+          subscribeChanges: Effect.succeed(Stream.empty),
+        }),
+      );
+      yield* Layer.build(layerReactor.pipe(Layer.provide(dependencies)));
+      yield* Deferred.await(done);
+      expect(liveProgressFor(THREAD)).toBeUndefined();
+    }).pipe(Effect.scoped),
+  );
 });

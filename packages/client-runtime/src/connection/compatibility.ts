@@ -17,11 +17,11 @@ export function orchestrationProtocolCompatibilityError(
   return serverProtocolVersion > ORCHESTRATION_PROTOCOL_VERSION
     ? new ConnectionBlockedError({
         reason: "unsupported",
-        detail: `This client is not supported by this server. Update your app or use a compatible release to connect to ${descriptor.label}.`,
+        detail: `${descriptor.label} no longer works with this version of SSHCode. Update SSHCode on this device.`,
       })
     : new ConnectionBlockedError({
         reason: "unsupported",
-        detail: `This client requires a newer server. Update SSHCode on ${descriptor.label} to connect.`,
+        detail: `${descriptor.label} has an older SSHCode than this device needs. Update SSHCode on ${descriptor.label}.`,
         ...(canSelfUpdate(descriptor) ? { serverUpdateRequired: true } : {}),
       });
 }

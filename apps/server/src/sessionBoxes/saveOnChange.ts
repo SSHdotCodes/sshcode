@@ -6,6 +6,10 @@ import * as Queue from "effect/Queue";
  * Keeps a small state file up to date: call the returned function after each change. Saves
  * run in the background and coalesce; closing the scope writes a change still waiting. A save
  * that fails (a full disk) is tried again after a minute, so a restart doesn't lose the change.
+ *
+ * Each save writes the whole file, which takes longer with every chat ever made. A change that
+ * happens all the time and that a crash may lose passes `canWait`: it is written with the next
+ * change, or within the minute.
  */
 export const saveOnChange = Effect.fn("saveOnChange")(function* <E>(options: {
   readonly file: string;
@@ -29,11 +33,14 @@ export const saveOnChange = Effect.fn("saveOnChange")(function* <E>(options: {
     Effect.uninterruptible,
   );
   yield* Effect.addFinalizer(() => flush);
-  yield* Effect.suspend(() =>
-    dirty ? Queue.take(saves).pipe(Effect.timeoutOption("1 minute")) : Queue.take(saves),
-  ).pipe(Effect.andThen(flush), Effect.forever, Effect.forkScoped);
-  return () => {
+  yield* Queue.take(saves).pipe(
+    Effect.timeoutOption("1 minute"),
+    Effect.andThen(flush),
+    Effect.forever,
+    Effect.forkScoped,
+  );
+  return (options?: { readonly canWait?: boolean }) => {
     dirty = true;
-    Queue.offerUnsafe(saves, undefined);
+    if (options?.canWait !== true) Queue.offerUnsafe(saves, undefined);
   };
 });

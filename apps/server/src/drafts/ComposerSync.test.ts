@@ -9,6 +9,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Stream from "effect/Stream";
 import * as ServerConfig from "../config.ts";
 import * as ComposerSync from "./ComposerSync.ts";
@@ -64,6 +65,36 @@ describe("paired composers", () => {
         { type: "change", draft: { target: id, text } },
         { type: "change", draft: { target: id, text: "" } },
       ]);
+    }).pipe(Effect.provide(testLayer)),
+  );
+  it.effect("reads the file again after it could not be read once", () =>
+    Effect.gen(function* () {
+      yield* (yield* open).write({ target: id, text: "saved", base: "" });
+      const fs = yield* FileSystem.FileSystem;
+      let failures = 1;
+      const svc = yield* open.pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          readFileString: (path, encoding) =>
+            failures-- > 0
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "Busy",
+                    module: "FileSystem",
+                    method: "readFileString",
+                    description: "EMFILE: too many open files",
+                  }),
+                )
+              : fs.readFileString(path, encoding),
+        }),
+      );
+      expect((yield* snapshot(svc).pipe(Effect.flip)).message).toBe(
+        "Could not open synced drafts.",
+      );
+      expect(yield* snapshot(svc)).toEqual({
+        type: "snapshot",
+        drafts: [{ target: id, text: "saved" }],
+      });
     }).pipe(Effect.provide(testLayer)),
   );
   it.effect("refuses a damaged file instead of broadcasting a clear", () =>

@@ -42,6 +42,7 @@ import {
   updateModelRankingEntry,
   type ModelRankingRow,
 } from "@t3tools/shared/modelRankings";
+import { requestConfirmDialog } from "../../confirmDialog";
 import { randomUUID, cn } from "../../lib/utils";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { subagentRankingsEnvironment, modelRankingsEnvironment } from "../../state/server";
@@ -143,6 +144,19 @@ function ModelRankingsEditor({
   const disabled = !canWrite || saving || !settings;
   const update = (next: ModelRankingCategory) =>
     void save(replaceModelRankingCategory(rankings, next));
+  /** A ranking is made by hand and nothing brings it back. */
+  const confirmLoss = async (message: string) =>
+    (await requestConfirmDialog(message, { variant: "destructive" })) ?? window.confirm(message);
+  const resetCategory = async () => {
+    if (await confirmLoss(`Reset ${category.name}?\nEvery model leaves its tier.`))
+      update(resetModelRankingCategory(category));
+  };
+  const deleteCategory = async () => {
+    if (!(await confirmLoss(`Delete ${category.name}?\nIts tiers and notes are deleted too.`)))
+      return;
+    void save(rankings.filter((item) => item.id !== category.id));
+    setCategoryId("implementation");
+  };
   const position = (row: ModelRankingRow, tier: ModelRankingTier | null, index?: number) =>
     update(positionModelRankingEntry(category, row.entry, tier, index));
   const noteRow = rows.find((row) => row.entry.id === noteId);
@@ -179,7 +193,8 @@ function ModelRankingsEditor({
     <SettingsPageContainer className="gap-4">
       <div id="model-rankings" className="space-y-2 px-3 sm:px-4">
         <p className="max-w-xl text-xs leading-relaxed text-muted-foreground">
-          Agents pick subagents from the highest tier. A model you name in chat always wins.{" "}
+          Agents in every project pick subagents from the highest tier. A model you name in chat
+          always wins.{" "}
           <span role="status" aria-live="polite">
             {saving ? "Saving…" : "Changes save automatically."}
           </span>
@@ -200,7 +215,7 @@ function ModelRankingsEditor({
               disabled={disabled || conflict}
               onClick={() => void save(rankings)}
             >
-              Retry saving
+              Try again
             </Button>
             <Button
               size="sm"
@@ -285,7 +300,7 @@ function ModelRankingsEditor({
               size="xs"
               variant="ghost-muted"
               disabled={disabled || !ordered.length}
-              onClick={() => update(resetModelRankingCategory(category))}
+              onClick={() => void resetCategory()}
             >
               Reset
             </Button>
@@ -294,10 +309,7 @@ function ModelRankingsEditor({
                 size="xs"
                 variant="ghost-muted"
                 disabled={disabled}
-                onClick={() => {
-                  void save(rankings.filter((item) => item.id !== category.id));
-                  setCategoryId("implementation");
-                }}
+                onClick={() => void deleteCategory()}
               >
                 Delete category
               </Button>
@@ -333,6 +345,7 @@ function ModelRankingsEditor({
         >
           <div
             className="rounded-xl border border-border/60 bg-card/45 shadow-xs/5"
+            role="group"
             aria-label={`${category.name} tier list`}
           >
             {ModelRankingTier.literals.map((tier) => (

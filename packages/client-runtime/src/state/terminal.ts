@@ -1,8 +1,10 @@
 import {
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
+  TERMINAL_WRITE_MAX_LENGTH,
   type TerminalSummary,
   WS_METHODS,
 } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import { Atom } from "effect/reactivity";
 
@@ -13,12 +15,25 @@ import {
   createEnvironmentSubscriptionAtomFamily,
 } from "./runtime.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
-import { subscribe, type EnvironmentRpcInput } from "../rpc/client.ts";
+import { requestGuarded, subscribe, type EnvironmentRpcInput } from "../rpc/client.ts";
 import {
   applyTerminalAttachStreamEvent,
   applyTerminalMetadataStreamEvent,
   nextTerminalAttachSeedState,
 } from "./terminalSession.ts";
+
+/** Pieces short enough for one write each, never splitting a character made of two code units. */
+function terminalWritePieces(data: string): ReadonlyArray<string> {
+  const pieces: Array<string> = [];
+  for (let start = 0; start < data.length;) {
+    let end = Math.min(start + TERMINAL_WRITE_MAX_LENGTH, data.length);
+    const last = data.charCodeAt(end - 1);
+    if (end < data.length && last >= 0xd800 && last < 0xdc00) end -= 1;
+    pieces.push(data.slice(start, end));
+    start = end;
+  }
+  return pieces;
+}
 
 export function createTerminalEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
@@ -69,11 +84,14 @@ export function createTerminalEnvironmentAtoms<R, E>(
       idleTtlMs: options?.streamIdleTtlMs ?? 5 * 60_000,
       tag: WS_METHODS.subscribeTerminalEvents,
     }),
+    /** Every terminal of the computer. Without a value until it has said which there are. */
     metadata: createEnvironmentSubscriptionAtomFamily(runtime, {
       label: "environment-data:terminal:metadata",
       subscribe: (_input: null) =>
         subscribe(WS_METHODS.subscribeTerminalMetadata, {}).pipe(
           Stream.scan((): ReadonlyArray<TerminalSummary> => [], applyTerminalMetadataStreamEvent),
+          // The list to start from, which reads as "no terminal is running".
+          Stream.drop(1),
         ),
     }),
     open: createEnvironmentRpcCommand(runtime, {
@@ -85,6 +103,13 @@ export function createTerminalEnvironmentAtoms<R, E>(
     write: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:terminal:write",
       tag: WS_METHODS.terminalWrite,
+      // All pieces of a long paste leave at once, in order, so a key typed next comes after them.
+      execute: ({ data, ...terminal }: EnvironmentRpcInput<typeof WS_METHODS.terminalWrite>) =>
+        Effect.forEach(
+          terminalWritePieces(data),
+          (piece) => requestGuarded(WS_METHODS.terminalWrite, { ...terminal, data: piece }),
+          { concurrency: "unbounded", discard: true },
+        ),
     }),
     resize: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:terminal:resize",

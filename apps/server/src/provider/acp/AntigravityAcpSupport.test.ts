@@ -988,22 +988,26 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
     }),
   );
 
-  it.effect("still rejects images when the native budget is full", () =>
+  it.effect("sends a picture by path when large PDFs already filled the message", () =>
     Effect.gen(function* () {
       const fixture = yield* makeAttachmentFixture();
       const pdf = yield* fixture.write(pdfAttachment, "");
       yield* fixture.fs.truncate(pdf.filePath, 50 * 1024 * 1024);
-      yield* fixture.write(imageAttachment, new Uint8Array([1]));
-      const error = yield* buildAntigravityPrompt({
+      const image = yield* fixture.write(imageAttachment, new Uint8Array([1]));
+      const prompt = yield* buildAntigravityPrompt({
         input: "Inspect both attachments.",
         attachments: [pdfAttachment, imageAttachment],
         attachmentsDir: fixture.attachmentsDir,
         promptCapabilities: { image: true, audio: true, embeddedContext: true },
-      }).pipe(Effect.flip);
-      expect(error).toMatchObject({
-        _tag: "AcpRequestError",
-        errorMessage: expect.stringContaining("'screen.png' is too large"),
       });
+      expect(prompt).toEqual([
+        { type: "text", text: "Inspect both attachments." },
+        { type: "resource_link", uri: pdf.uri, name: "report.pdf", mimeType: "application/pdf" },
+        {
+          type: "text",
+          text: `Use read_file on ${image.filePath} to inspect the original image.`,
+        },
+      ]);
     }),
   );
 

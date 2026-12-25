@@ -471,7 +471,7 @@ export class UsageReadError extends Schema.TaggedError<UsageReadError>()("UsageR
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {
-    return `Usage read failed (${this.reason}): ${this.detail}`;
+    return this.detail;
   }
 }
 

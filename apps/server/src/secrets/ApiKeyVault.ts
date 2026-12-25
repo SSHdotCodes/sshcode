@@ -66,7 +66,9 @@ export const layer = Layer.effect(
         access(() => new AsyncEntry(service, id).setPassword(Redacted.value(value))),
       remove: (id) =>
         access(async () => {
-          await new AsyncEntry(service, id).deleteCredential();
+          const entry = new AsyncEntry(service, id);
+          // The library answers false both when there is no entry and when it could not delete it.
+          if (!(await entry.deleteCredential()) && (await entry.getPassword())) throw new Error();
         }),
     });
   }),

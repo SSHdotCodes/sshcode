@@ -429,7 +429,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
           ? flavor === STEP_CODE_FLAVOR
             ? "Step Code CLI (`step`) was not found in ~/.stepcode/bin or on PATH."
             : "Pi CLI (`pi`) is not installed or not on PATH. Install with `npm install -g --ignore-scripts @earendil-works/pi-coding-agent`."
-          : `Failed to execute ${flavor.label} CLI health check.`,
+          : `${flavor.label} could not be started. Check its path in Settings › Providers.`,
       },
     });
   }
@@ -446,7 +446,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
         status: "error",
         auth: { status: "unknown" },
         refreshing: true,
-        message: `${flavor.label} CLI is installed but timed out while running \`${flavor.command} --version\`.`,
+        message: `${flavor.label} is installed, but \`${flavor.command} --version\` took too long to answer.`,
       },
     });
   }
@@ -464,7 +464,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
         version,
         status: "error",
         auth: { status: "unknown" },
-        message: `${flavor.label} CLI is installed but failed to run.`,
+        message: `${flavor.label} is installed, but it did not start. Run it in a terminal to see why.`,
       },
     });
   }
@@ -542,6 +542,10 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
         ? { operation: failure.value.operation }
         : {}),
     });
+    const brokenExtension =
+      Option.isSome(failure) && failure.value._tag === "PiRpcError"
+        ? failure.value.brokenExtension
+        : undefined;
     return buildServerProvider({
       presentation: providerPresentation(flavor),
       enabled: piSettings.enabled,
@@ -550,9 +554,13 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
       probe: {
         installed: true,
         version,
-        status: auth?.status === "unauthenticated" ? "warning" : "ready",
+        status:
+          auth?.status === "unauthenticated" || brokenExtension !== undefined ? "warning" : "ready",
         auth: auth ?? { status: "unknown" },
-        message: `${flavor.label} is available, but SSHCode could not refresh its models and commands. The live session will retry startup.`,
+        message:
+          brokenExtension === undefined
+            ? `${flavor.label} is available, but SSHCode could not refresh its models and commands. A chat tries again when it starts.`
+            : `${flavor.label} cannot start: ${brokenExtension}.`,
       },
     });
   }

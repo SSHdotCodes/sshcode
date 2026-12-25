@@ -207,7 +207,7 @@ export function GuideExcerpt({
       if (range === null || file === null) return;
       const position = resolveDiffReviewPosition(file, range.end, range.endSide ?? range.side);
       if (position === null) return;
-      setDraft({ range, position });
+      setDraft({ range: rangeWithinDiff(file, range), position });
     },
     [file],
   );
@@ -353,6 +353,20 @@ export function GuideExcerpt({
       )}
     </figure>
   );
+}
+
+/**
+ * The chosen lines the file's diff holds. The bars around an excerpt load more of the file, and a
+ * selection that starts there has lines nobody can comment on or send to an agent.
+ */
+function rangeWithinDiff(file: FileDiffMetadata, range: SelectedLineRange): SelectedLineRange {
+  const holds = (line: number) => resolveDiffReviewPosition(file, line, range.side) !== null;
+  if (holds(range.start)) return range;
+  const endSide = range.endSide ?? range.side;
+  // The two sides count their lines apart, so across them only the last line is certain.
+  let start = range.side === endSide ? range.start : range.end;
+  while (start !== range.end && !holds(start)) start += Math.sign(range.end - start);
+  return { ...range, start, ...(endSide === undefined ? {} : { side: endSide }) };
 }
 
 /** A renamed file's comment carries its old path too, which hosts need to place it. */

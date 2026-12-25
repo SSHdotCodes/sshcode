@@ -89,3 +89,29 @@ it("turns URL-shaped inline code into a link without tagging it as a file", () =
     ],
   });
 });
+
+it("reads bold and italics beside Chinese, Japanese and Korean letters without spaces", () => {
+  const processor = unified()
+    .use(remarkParse)
+    .use(CHAT_MARKDOWN_REMARK_PLUGINS)
+    .use(remarkRehype, { allowDangerousHtml: true })
+    .use(CHAT_MARKDOWN_REHYPE_PLUGINS);
+  const marked = (markdown: string) => {
+    const found: string[] = [];
+    const visit = (node: { tagName?: string; value?: string; children?: unknown[] }): string => {
+      const text =
+        node.value ?? (node.children ?? []).map((child) => visit(child as never)).join("");
+      if (node.tagName === "strong" || node.tagName === "em") found.push(`${node.tagName}:${text}`);
+      return text;
+    };
+    visit(processor.runSync(processor.parse(markdown)) as never);
+    return found;
+  };
+  expect(marked("これは**「重要」**です。")).toEqual(["strong:「重要」"]);
+  expect(marked("中文**注意：**這是*（斜體）*中文")).toEqual(["strong:注意：", "em:（斜體）"]);
+  expect(marked('한국어 **"강조"**를 씁니다')).toEqual(['strong:"강조"']);
+  // Spaces inside the marks and text in other scripts keep CommonMark's reading.
+  expect(marked("中文** 注意：**這是")).toEqual([]);
+  expect(marked("重要**　「注意」**　です")).toEqual([]);
+  expect(marked('2 * 3 * 4, a**"foo"**b, **a:**b')).toEqual([]);
+});

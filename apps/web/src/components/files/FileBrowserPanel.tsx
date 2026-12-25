@@ -87,6 +87,8 @@ function FileSearchField(props: {
   ariaLabel: string;
   name: string;
   onClose: () => void;
+  onOpen: () => void;
+  onStep: (direction: 1 | -1) => void;
   onValueChange: (value: string) => void;
   value: string;
 }) {
@@ -102,14 +104,28 @@ function FileSearchField(props: {
         spellCheck={false}
         onChange={(event) => props.onValueChange(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key !== "Escape") return;
-          props.onClose();
-          event.currentTarget.blur();
+          if (event.nativeEvent.isComposing) return;
+          if (event.key === "Escape") {
+            props.onClose();
+            event.currentTarget.blur();
+          } else if (props.value && event.key === "Enter") {
+            event.preventDefault();
+            props.onOpen();
+          } else if (props.value && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+            event.preventDefault();
+            props.onStep(event.key === "ArrowDown" ? 1 : -1);
+          }
         }}
       />
     </InputGroup>
   );
 }
+
+/** Which file the list was last asked to show. */
+type Reveal = { path: string; revealId: number };
+
+/** The search in each folder's list, for when another tab took the list off the screen. */
+const keptSearches = new Map<string, { query: string; reveal: Reveal | null }>();
 
 // A symlink to its own parent lists itself as an only child without end.
 const MAX_FOLDERS_OPENED_WITH_PARENT = 16;
@@ -138,7 +154,11 @@ export default function FileBrowserPanel({
     isPending,
     loadingDirectories,
   } = useDirectoryEntries(environmentId, cwd);
-  const [query, setQuery] = useState("");
+  const expansionRoot = `${environmentId}:${cwd}`;
+  const [keptSearch] = useState(() => keptSearches.get(expansionRoot));
+  const [query, setQuery] = useState(keptSearch?.query ?? "");
+  // The file shown beside the kept search was revealed before; a reveal would end the search.
+  const keptRevealRef = useRef(keptSearch?.reveal ?? null);
   const [expandAll, setExpandAll] = useState(false);
   const pathSearch = useProjectPathSearch({ environmentId, cwd, query: query.slice(0, 256) }, 200);
   const entries = useMemo(() => {
@@ -168,7 +188,7 @@ export default function FileBrowserPanel({
   const previousTreePathsRef = useRef<readonly string[] | null>(null);
   const syncingSelectionRef = useRef(false);
   const treeSelectionPathRef = useRef<string | null>(null);
-  const handledRevealRef = useRef<{ path: string; revealId: number } | null>(null);
+  const handledRevealRef = useRef<Reveal | null>(null);
 
   // The tree renders rows in shadow DOM and its anchor rect is unreliable, so
   // capture the right-click position ourselves; contextmenu is a composed
@@ -232,7 +252,7 @@ export default function FileBrowserPanel({
         } catch (error) {
           toastManager.add({
             type: "error",
-            title: "Failed to copy mention",
+            title: "Could not copy mention",
             description: error instanceof Error ? error.message : "An error occurred.",
           });
         }
@@ -243,7 +263,7 @@ export default function FileBrowserPanel({
         if (!composer) {
           toastManager.add({
             type: "error",
-            title: "Unable to add to chat",
+            title: "Could not add to chat",
             description: "Open a chat for this project and try again.",
           });
           return;
@@ -252,7 +272,7 @@ export default function FileBrowserPanel({
         if (!inserted) {
           toastManager.add({
             type: "error",
-            title: "Unable to add to chat",
+            title: "Could not add to chat",
             description: "The chat isn't ready to accept input right now.",
           });
         }
@@ -357,8 +377,13 @@ export default function FileBrowserPanel({
     setQuery("");
     search.close();
   };
+  const openMarkedMatch = () => {
+    const path = model.getFocusedPath();
+    // While the list still belongs to the words before the last keys, nothing it marks was meant.
+    if (path && entryKindsRef.current.get(path) === "file" && search.matchingPaths.includes(path))
+      onOpenFile(path);
+  };
   const expandedPathsRef = useRef(new Set<string>());
-  const expansionRoot = `${environmentId}:${cwd}`;
   // Folders expanded when the panel last unmounted; each reopens once lazy loading lists it.
   const [pendingExpandedPaths] = useState(() => new Set(readExpandedDirectories(expansionRoot)));
   // Folders just opened and not listed yet, with how many only-child folders may open below each.
@@ -490,25 +515,32 @@ export default function FileBrowserPanel({
     previousTreePathsRef.current = treePaths;
     if (previousTreePaths === null) {
       model.resetPaths(treePaths);
+      if (query.trim() && !model.isSearchOpen()) model.setSearch(query);
       return;
     }
     const updates = buildFileTreePathUpdates(previousTreePaths, treePaths);
     if (updates.length > 0) model.batch(updates);
-  }, [ready, entryKinds, model, treePaths]);
+  }, [ready, entryKinds, model, query, treePaths]);
 
   useEffect(() => {
     if (expandAll && !query.trim()) setAllDirectoriesExpanded(model, directoryPaths, true);
   }, [directoryPaths, expandAll, model, query]);
 
   useEffect(() => {
-    if (!selectedPath) {
-      handledRevealRef.current = null;
-      return;
-    }
-    const selectedKind = entryKinds.get(selectedPath);
+    const deselectAll = () => {
+      syncingSelectionRef.current = true;
+      for (const path of model.getSelectedPaths()) model.getItem(path)?.deselect();
+      queueMicrotask(() => {
+        syncingSelectionRef.current = false;
+      });
+    };
+    const selectedKind = selectedPath ? entryKinds.get(selectedPath) : undefined;
     // An unloaded entry has no row to reveal yet; folders do, and chat links can
     // point at them.
-    if (selectedKind === undefined) {
+    if (!selectedPath || selectedKind === undefined) {
+      // The tree reports no click on a row it still holds for selected, so the file shown before
+      // could not be opened again.
+      if (handledRevealRef.current !== null) deselectAll();
       handledRevealRef.current = null;
       return;
     }
@@ -541,13 +573,16 @@ export default function FileBrowserPanel({
     }
     treeSelectionPathRef.current = null;
     handledRevealRef.current = revealRequest;
+    const keptReveal = keptRevealRef.current;
+    keptRevealRef.current = null;
 
-    syncingSelectionRef.current = true;
+    deselectAll();
+    if (keptReveal?.path === selectedPath && keptReveal.revealId === selectedPathRevealId) {
+      selectedItem.select();
+      return;
+    }
     setQuery("");
     model.closeSearch();
-    for (const path of model.getSelectedPaths()) {
-      model.getItem(path)?.deselect();
-    }
 
     // Directory rows are registered with a trailing slash (see treePath), so
     // ancestor lookups must use the same form to expand them.
@@ -565,10 +600,16 @@ export default function FileBrowserPanel({
       focus: true,
       offset: "center",
     });
-    queueMicrotask(() => {
-      syncingSelectionRef.current = false;
-    });
   }, [entryKinds, model, selectedPath, selectedPathRevealId]);
+
+  useEffect(() => {
+    if (!query.trim()) {
+      keptSearches.delete(expansionRoot);
+      return;
+    }
+    const reveal = selectedPath ? { path: selectedPath, revealId: selectedPathRevealId } : null;
+    keptSearches.set(expansionRoot, { query, reveal });
+  }, [expansionRoot, query, selectedPath, selectedPathRevealId]);
 
   // Tag tree drags with the composer mention payload. The row is read from
   // the composed event path (the tree's shadow root is open), so this does
@@ -612,6 +653,10 @@ export default function FileBrowserPanel({
           value={search.value}
           onValueChange={handleSearchValueChange}
           onClose={closeSearch}
+          onOpen={openMarkedMatch}
+          onStep={(direction) =>
+            direction === 1 ? search.focusNextMatch() : search.focusPreviousMatch()
+          }
         />
         {directoryPaths.length > 0 ? (
           <Tooltip>
@@ -647,7 +692,7 @@ export default function FileBrowserPanel({
           onClick={handleRefresh}
           className="p-4 text-left text-xs leading-relaxed text-destructive"
         >
-          {error ?? pathSearch.error} Click to retry.
+          {error ?? pathSearch.error} Click to try again.
         </button>
       ) : null}
       {query.trim() && pathSearch.truncated && !pathSearch.isPending ? (

@@ -1,4 +1,9 @@
-import type { ProviderDriverKind, ServerProviderUsageLimits } from "@t3tools/contracts";
+import type {
+  ProviderDriverKind,
+  ServerProvider,
+  ServerProviderUsageLimits,
+} from "@t3tools/contracts";
+import { isUsageWindowLimited } from "@t3tools/shared/usageLimits";
 
 // Two default health checks leave room for an in-flight probe.
 export const USAGE_LIMIT_STALE_AFTER_MS = 10 * 60_000;
@@ -19,6 +24,32 @@ export function isUsageLimitReadingStale(
       (window) => window.resetsAt !== undefined && Date.parse(window.resetsAt) <= now,
     )
   );
+}
+
+/** A plan can be reset early, renewed or upgraded, which a reading this old does not know. */
+const USED_UP_HOLDS_MS = 60 * 60_000;
+
+/**
+ * For a choice between plans: a limit an old reading calls used up counts as nearly used up, so
+ * the plan comes last instead of not at all.
+ */
+export function withoutOldVerdicts(provider: ServerProvider, now: number): ServerProvider {
+  const limits = provider.usageLimits;
+  if (
+    limits === undefined ||
+    now - Date.parse(limits.checkedAt) <= USED_UP_HOLDS_MS ||
+    !limits.windows.some(isUsageWindowLimited)
+  )
+    return provider;
+  return {
+    ...provider,
+    usageLimits: {
+      ...limits,
+      windows: limits.windows.map((window) =>
+        isUsageWindowLimited(window) ? { ...window, limited: false, usedPercent: 99 } : window,
+      ),
+    },
+  };
 }
 
 function usableWindows(limits: ServerProviderUsageLimits, readAt: number, now: number) {

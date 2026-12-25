@@ -142,6 +142,22 @@ describe("VS Code theme import", () => {
     ]);
   });
 
+  it("pairs light and dark files named in another script", () => {
+    const themes = pairVsCodeThemes([
+      parseVsCodeThemeFile({
+        name: "夜空 Light",
+        type: "light",
+        colors: { "editor.background": "#ffffff" },
+      }),
+      parseVsCodeThemeFile({
+        name: "夜空 Dark",
+        type: "dark",
+        colors: { "editor.background": "#1e1e1e" },
+      }),
+    ]);
+    expect(themes.map((theme) => theme.label)).toEqual(["夜空"]);
+  });
+
   it("prefers a visible input background over a transparent border", () => {
     const catppuccin = parseVsCodeThemeFile({
       name: "Catppuccin Mocha",

@@ -16,6 +16,7 @@ import {
   usePullRequestResolution,
 } from "~/lib/sourceControlActions";
 import { cn } from "~/lib/utils";
+import { gitFailureDescription } from "@t3tools/client-runtime/state/vcs";
 import { parsePullRequestReference } from "@t3tools/client-runtime/pull-request-reference";
 import { getSourceControlPresentation } from "~/sourceControlPresentation";
 import { useEnvironmentQuery } from "~/state/query";
@@ -135,7 +136,7 @@ export function PullRequestThreadDialog({
       case "closed":
         return "text-zinc-500 dark:text-zinc-400/80";
       case "open":
-        return "text-emerald-600 dark:text-emerald-300/90";
+        return "text-emerald-700 dark:text-emerald-300/90";
       default:
         return "text-muted-foreground";
     }
@@ -169,12 +170,7 @@ export function PullRequestThreadDialog({
         if (isAtomCommandInterrupted(result)) {
           preparePullRequestThreadAction.resetError();
         } else {
-          const error = squashAtomCommandFailure(result);
-          setPrepareErrorMessage(
-            error instanceof Error
-              ? error.message
-              : `Failed to prepare ${terminology.singular} chat.`,
-          );
+          setPrepareErrorMessage(gitFailureDescription(squashAtomCommandFailure(result)));
         }
         return;
       }
@@ -195,7 +191,6 @@ export function PullRequestThreadDialog({
       parsedReference,
       preparePullRequestThreadAction,
       resolvedPullRequest,
-      terminology.singular,
       threadId,
     ],
   );
@@ -212,11 +207,9 @@ export function PullRequestThreadDialog({
     prepareErrorMessage ??
     (resolvedPullRequest === null && pullRequestResolution.error
       ? pullRequestResolution.error
-      : preparePullRequestThreadAction.error instanceof Error
-        ? preparePullRequestThreadAction.error.message
-        : preparePullRequestThreadAction.error
-          ? `Failed to prepare ${terminology.singular} chat.`
-          : null);
+      : preparePullRequestThreadAction.error
+        ? gitFailureDescription(preparePullRequestThreadAction.error)
+        : null);
 
   return (
     <Dialog
@@ -290,7 +283,11 @@ export function PullRequestThreadDialog({
             </div>
           ) : null}
 
-          {errorMessage ? <p className="text-destructive text-xs">{errorMessage}</p> : null}
+          {errorMessage ? (
+            <p role="alert" className="text-destructive text-xs">
+              {errorMessage}
+            </p>
+          ) : null}
         </DialogPanel>
         <DialogFooter>
           <Button

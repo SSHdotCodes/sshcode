@@ -21,11 +21,11 @@ const isTextGenerationError = Schema.is(TextGenerationError);
 function cursorSdkResultDetail(result: RunResult): string {
   switch (result.status) {
     case "cancelled":
-      return "Cursor SDK request was cancelled.";
+      return "Cursor stopped before it was done. Try again.";
     case "error":
-      return "Cursor SDK request finished with an error.";
+      return "Cursor stopped with an error. Try again.";
     case "finished":
-      return "Cursor SDK returned empty output.";
+      return "Cursor gave an empty answer. Try again.";
   }
 }
 
@@ -66,7 +66,7 @@ export const makeCursorTextGeneration = Effect.fn("makeCursorTextGeneration")(fu
       if (!cursorSettings.enabled) {
         return yield* new TextGenerationError({
           operation,
-          detail: "Cursor is disabled in SSHCode settings.",
+          detail: "Cursor is turned off. Turn it on in Settings › Providers.",
         });
       }
 
@@ -175,7 +175,7 @@ export const makeCursorTextGeneration = Effect.fn("makeCursorTextGeneration")(fu
               Effect.fail(
                 new TextGenerationError({
                   operation,
-                  detail: "Cursor SDK request timed out.",
+                  detail: "Cursor took too long to answer. Try again.",
                 }),
               ),
             onSome: (value) => Effect.succeed(value),
@@ -202,7 +202,7 @@ export const makeCursorTextGeneration = Effect.fn("makeCursorTextGeneration")(fu
           ? cause
           : new TextGenerationError({
               operation,
-              detail: "Cursor SDK text generation failed.",
+              detail: "Cursor could not write this text. Try again.",
               cause,
             }),
       ),

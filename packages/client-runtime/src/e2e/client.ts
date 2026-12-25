@@ -39,6 +39,12 @@ export interface E2ePlatform {
   /** A binary WebSocket for `wss://<host>/api/e2e/ws`, e.g. `wireFromWebSocket(new WebSocket(url))`. */
   readonly openSocket: (url: string) => E2eWireSocket;
   readonly client: E2eClientOptions["client"];
+  /**
+   * Told on every encrypted connection, and when it changes during one, whether the computer
+   * accepts only those. A refused login never says why, so a client that wants to explain one
+   * has to remember this.
+   */
+  readonly onEncryptedOnly?: (environmentId: string, encryptedOnly: boolean) => void;
   readonly textCodec?: StreamTextCodec;
   /** Native inflate, held to the same limits. Defaults to `inflateRpcBounded`. */
   readonly inflateRpc?: E2eClientOptions["inflateRpc"];

@@ -179,6 +179,8 @@ let themeStorageReadFailure: ThemeStorageError | null = null;
  */
 type HarnessClaim = { readonly driver: string; readonly restored?: boolean };
 let harnessClaim: HarnessClaim | null = null;
+/** Every chat view on screen that holds a claim, oldest first. The newest one is `harnessClaim`. */
+const heldHarnessClaims = new Set<HarnessClaim>();
 let harnessThemeSettings: HarnessThemeSettings | null = null;
 let lastDesktopThemeOverride: DesktopTheme | undefined;
 
@@ -460,17 +462,24 @@ function resolveBrowserChromeSurface(): HTMLElement {
   );
 }
 
+/** The body's color by the theme; the one written on it below belongs to the theme before. */
+function readBodyThemeColor(): string | null {
+  document.body.style.backgroundColor = "";
+  return normalizeThemeColor(getComputedStyle(document.body).backgroundColor);
+}
+
 export function syncBrowserChromeTheme() {
   if (typeof document === "undefined" || typeof getComputedStyle === "undefined") return;
   const rootStyles = getComputedStyle(document.documentElement);
   const themeChromeColor = document.documentElement.dataset.themeId
     ? normalizeThemeColor(rootStyles.getPropertyValue("--app-chrome-background"))
     : null;
-  const surfaceColor = normalizeThemeColor(
-    getComputedStyle(resolveBrowserChromeSurface()).backgroundColor,
-  );
-  const fallbackColor = normalizeThemeColor(getComputedStyle(document.body).backgroundColor);
-  const backgroundColor = themeChromeColor ?? surfaceColor ?? fallbackColor;
+  const surface = resolveBrowserChromeSurface();
+  const surfaceColor =
+    surface === document.body
+      ? null
+      : normalizeThemeColor(getComputedStyle(surface).backgroundColor);
+  const backgroundColor = themeChromeColor ?? surfaceColor ?? readBodyThemeColor();
   if (!backgroundColor) return;
 
   document.documentElement.style.backgroundColor = backgroundColor;
@@ -540,10 +549,9 @@ function applyTheme(theme: Theme, { suppressTransitions = false, preservePreview
     // in the middle of a chat switch, and again when the class went before paint.
     // Taking the class away restyles everything once more, so that waits for a quiet moment.
     const suppression = ++transitionSuppression;
+    const root = document.documentElement;
     const restore = () => {
-      if (suppression === transitionSuppression) {
-        document.documentElement.classList.remove("no-transitions");
-      }
+      if (suppression === transitionSuppression) root.classList.remove("no-transitions");
     };
     requestAnimationFrame(() => requestAnimationFrame(() => whenIdle(restore)));
   }
@@ -728,6 +736,7 @@ function handleStorageChange(e: StorageEvent) {
     if (e.key === null) {
       themeStorageReadFailure = null;
       harnessThemeSettings = null;
+      uiMode = null;
     }
     invalidateCustomThemes();
     lastAppliedTheme = null;
@@ -962,16 +971,20 @@ function refreshHarnessTheme() {
  */
 export function claimHarnessTheme(driver: string): () => void {
   const claim: HarnessClaim = { driver };
+  heldHarnessClaims.add(claim);
   harnessClaim = claim;
   refreshHarnessTheme();
   return () => releaseHarnessClaim(claim);
 }
 
+/** Hands the window back to a chat that still holds a claim, else to the user's own theme. */
 function releaseHarnessClaim(claim: HarnessClaim) {
+  heldHarnessClaims.delete(claim);
   if (harnessClaim !== claim) return;
-  harnessClaim = null;
+  const next = [...heldHarnessClaims].at(-1) ?? null;
+  harnessClaim = next;
   queueMicrotask(() => {
-    if (harnessClaim === null) refreshHarnessTheme();
+    if (harnessClaim === next) refreshHarnessTheme();
   });
 }
 

@@ -64,6 +64,46 @@ describe("ApnsDeliveryQueue", () => {
     }).pipe(Effect.provide(layer));
   });
 
+  it.effect("gives a repeated event the same job id, so it rings once", () => {
+    const jobIds: string[] = [];
+    const layer = ApnsDeliveryQueue.layer.pipe(
+      Layer.provide(NodeCryptoLayer.layer),
+      Layer.provide(RelayConfiguration.layer(config)),
+      Layer.provide(
+        Layer.succeed(ApnsDeliveryQueue.ApnsDeliveryQueueSender, {
+          send: (job) => Effect.sync(() => void jobIds.push(job.payload.jobId)),
+        }),
+      ),
+    );
+    return Effect.gen(function* () {
+      const queue = yield* ApnsDeliveryQueue.ApnsDeliveryQueue;
+      const ring = (deviceId: string, updatedAt: string) =>
+        queue.enqueuePushNotification({
+          userId: "user-1",
+          deviceId,
+          token: `token-of-${deviceId}`,
+          notification: {
+            title: "Thread",
+            body: "Input: Project",
+            environmentId: "env-1",
+            threadId: "thread-1",
+            deepLink: "/threads/env-1/thread-1",
+            phase: "waiting_for_input",
+            updatedAt,
+          },
+        });
+      yield* ring("phone", "2026-12-25T01:00:00.000Z");
+      yield* ring("phone", "2026-12-25T01:00:00.000Z");
+      yield* ring("phone", "2026-12-25T02:00:00.000Z");
+      yield* ring("tablet", "2026-12-25T01:00:00.000Z");
+
+      expect(jobIds[1]).toBe(jobIds[0]);
+      expect(new Set(jobIds).size).toBe(3);
+      // `source_job_id` holds 64 characters.
+      expect(Math.max(...jobIds.map((id) => id.length))).toBeLessThanOrEqual(64);
+    }).pipe(Effect.provide(layer));
+  });
+
   it.effect("preserves job identity and the queue sender cause", () => {
     const cause = new Error("queue unavailable");
     const senderCause = new Cloudflare.Queues.SendError({

@@ -1,3 +1,4 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -5,18 +6,24 @@ import {
   ProjectId,
   ProviderInstanceId,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
+import { ThreadManagementProviderInstanceDisabledError } from "./orchestration-v2/ProviderInstancePolicy.ts";
+import * as ThreadLaunch from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
 import { layerMemory as SqlitePersistenceMemory } from "./persistence/Sqlite.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "./config.ts";
+import * as ProjectService from "./project/ProjectService.ts";
+import * as ServerSettings from "./serverSettings.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 
 it("uses the canonical Codex model for auto-bootstrap", () => {
@@ -262,4 +269,67 @@ it.effect("finds the first active, non-subagent bootstrap chat in the project", 
       yield* ServerRuntimeStartup.findBootstrapThreadId(ProjectId.make("missing")),
     );
   }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("starts without a first chat when the start folder's provider is switched off", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("start-folder");
+    const codex = ProviderInstanceId.make("codex");
+    const now = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
+    const config = yield* ServerConfig.ServerConfig;
+    const launched = yield* Ref.make(0);
+    const targets = yield* ServerRuntimeStartup.resolveAutoBootstrapWelcomeTargets.pipe(
+      Effect.provideService(ServerConfig.ServerConfig, {
+        ...config,
+        autoBootstrapProjectFromCwd: true,
+      }),
+      Effect.provide(
+        Layer.mergeAll(
+          SqlitePersistenceMemory,
+          ServerSettings.layerTest(),
+          Layer.mock(ProjectService.ProjectService)({
+            bootstrap: (input) =>
+              Effect.succeed({
+                project: {
+                  id: projectId,
+                  title: input.title,
+                  workspaceRoot: input.workspaceRoot,
+                  repositoryIdentity: null,
+                  defaultModelSelection: null,
+                  scripts: [],
+                  createdAt: DateTime.formatIso(now),
+                  updatedAt: DateTime.formatIso(now),
+                  deletedAt: null,
+                },
+                created: true,
+              } as never),
+          }),
+          Layer.mock(ThreadLaunch.ThreadLaunchService)({
+            launch: () =>
+              Ref.update(launched, (count) => count + 1).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new ThreadManagementProviderInstanceDisabledError({
+                      projectId,
+                      instanceId: codex,
+                    }),
+                  ),
+                ),
+              ),
+          }),
+        ),
+      ),
+    );
+    assert.equal(yield* Ref.get(launched), 1);
+    assert.deepEqual(targets, {});
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-start-folder-" }).pipe(
+          Layer.provide(NodeServices.layer),
+        ),
+        NodeServices.layer,
+      ),
+    ),
+  ),
 );

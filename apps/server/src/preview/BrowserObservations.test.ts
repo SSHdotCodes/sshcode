@@ -43,61 +43,60 @@ it.effect.skipIf(!chromiumExecutable)(
         ),
         (browser) => Effect.promise(() => browser.close()),
       );
-    const page = yield* Effect.promise(() => browser.newPage());
-    const cdp = yield* Effect.promise(() => page.context().newCDPSession(page));
-    yield* Effect.promise(() =>
-      page.setContent(
-        '<button onclick="this.dataset.clicked=1">Save: now</button><input aria-label="Email: work"><input type="checkbox" aria-label="I agree: terms"><div role="grid"><div role="row" aria-label="Overdue invoice 1042"><button>Pay</button></div><div role="row" aria-label="Overdue invoice 2048"><button>Pay</button></div></div>',
-      ),
-    );
-    const snapshot = yield* Effect.promise(() =>
-      ServerBrowserPage.snapshot({
-        page,
-        cdp,
-        renderScale: 1,
-        consoleEntries: [],
-        networkEntries: [],
-        actionTimeline: [],
-        captureScreenshot: false,
-        compact: true,
-      }),
-    );
-    const observations = yield* BrowserObservations.BrowserObservations;
-    const compact = yield* observations.observe("real-browser-test", snapshot, {});
-    const refFor = (role: string, name: string) => {
-      const line = compact.tree!.split("\n").find((line) => line.includes(`${role} "${name}"`));
-      const ref = line?.match(/\[ref=([^\]]+)\]/)?.[1];
-      expect(ref).toBeDefined();
-      return `aria-ref=${ref}`;
-    };
-    yield* Effect.promise(() =>
-      ServerBrowserPage.click(page, { locator: refFor("button", "Save: now") }),
-    );
-    yield* Effect.promise(() =>
-      ServerBrowserPage.type(page, {
-        locator: refFor("textbox", "Email: work"),
-        text: "test@example.test",
-        clear: true,
-      }),
-    );
-    yield* Effect.promise(() =>
-      ServerBrowserPage.click(page, { locator: refFor("checkbox", "I agree: terms") }),
-    );
-    expect(
+      const page = yield* Effect.promise(() => browser.newPage());
+      const cdp = yield* Effect.promise(() => page.context().newCDPSession(page));
       yield* Effect.promise(() =>
-        page.getByRole("button", { name: "Save: now" }).getAttribute("data-clicked"),
-      ),
-    ).toBe("1");
-    expect(yield* Effect.promise(() => page.getByRole("textbox").inputValue())).toBe(
-      "test@example.test",
-    );
-    expect(yield* Effect.promise(() => page.getByRole("checkbox").isChecked())).toBe(true);
-    expect(compact.tree).toContain("Overdue invoice 1042");
-    expect(compact.tree).toContain("Overdue invoice 2048");
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(BrowserObservations.layer.pipe(Layer.provide(NodeCrypto.layer))),
-  ),
+        page.setContent(
+          '<button onclick="this.dataset.clicked=1">Save: now</button><input aria-label="Email: work"><input type="checkbox" aria-label="I agree: terms"><div role="grid"><div role="row" aria-label="Overdue invoice 1042"><button>Pay</button></div><div role="row" aria-label="Overdue invoice 2048"><button>Pay</button></div></div>',
+        ),
+      );
+      const snapshot = yield* Effect.promise(() =>
+        ServerBrowserPage.snapshot({
+          page,
+          cdp,
+          consoleEntries: [],
+          networkEntries: [],
+          actionTimeline: [],
+          captureScreenshot: false,
+          compact: true,
+        }),
+      );
+      const observations = yield* BrowserObservations.BrowserObservations;
+      const compact = yield* observations.observe("real-browser-test", snapshot, {});
+      const refFor = (role: string, name: string) => {
+        const line = compact.tree!.split("\n").find((line) => line.includes(`${role} "${name}"`));
+        const ref = line?.match(/\[ref=([^\]]+)\]/)?.[1];
+        expect(ref).toBeDefined();
+        return `aria-ref=${ref}`;
+      };
+      yield* Effect.promise(() =>
+        ServerBrowserPage.click(page, { locator: refFor("button", "Save: now") }),
+      );
+      yield* Effect.promise(() =>
+        ServerBrowserPage.type(page, {
+          locator: refFor("textbox", "Email: work"),
+          text: "test@example.test",
+          clear: true,
+        }),
+      );
+      yield* Effect.promise(() =>
+        ServerBrowserPage.click(page, { locator: refFor("checkbox", "I agree: terms") }),
+      );
+      expect(
+        yield* Effect.promise(() =>
+          page.getByRole("button", { name: "Save: now" }).getAttribute("data-clicked"),
+        ),
+      ).toBe("1");
+      expect(yield* Effect.promise(() => page.getByRole("textbox").inputValue())).toBe(
+        "test@example.test",
+      );
+      expect(yield* Effect.promise(() => page.getByRole("checkbox").isChecked())).toBe(true);
+      expect(compact.tree).toContain("Overdue invoice 1042");
+      expect(compact.tree).toContain("Overdue invoice 2048");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(BrowserObservations.layer.pipe(Layer.provide(NodeCrypto.layer))),
+    ),
 );
 
 it.effect.skipIf(!chromiumExecutable)(
@@ -110,38 +109,37 @@ it.effect.skipIf(!chromiumExecutable)(
         ),
         (browser) => Effect.promise(() => browser.close()),
       );
-    const page = yield* Effect.promise(() => browser.newPage());
-    const cdp = yield* Effect.promise(() => page.context().newCDPSession(page));
-    const items = Array.from(
-      { length: 60 },
-      (_, i) =>
-        `<tr><td>${i + 1}.</td><td><span><a href="/item/${i}">Story ${i + 1} title</a> <span>(<a href="/from/${i}">example.com</a>)</span></span></td></tr>`,
-    ).join("");
-    yield* Effect.promise(() => page.setContent(`<table>${items}</table>`));
-    const snapshot = yield* Effect.promise(() =>
-      ServerBrowserPage.snapshot({
-        page,
-        cdp,
-        renderScale: 1,
-        consoleEntries: [],
-        networkEntries: [],
-        actionTimeline: [],
-        captureScreenshot: false,
-        compact: true,
-      }),
-    );
-    // The raw tree alone is over the budget; compacted, the whole list fits.
-    expect(String(snapshot.accessibilityTree).length).toBeGreaterThan(20_000);
-    const observations = yield* BrowserObservations.BrowserObservations;
-    const compact = yield* observations.observe("long-page-test", snapshot, {
-      maxChars: 20_000,
-    });
-    expect(compact.tree).toContain('link "Story 60 title"');
-    expect(compact.omitted).toBeUndefined();
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(BrowserObservations.layer.pipe(Layer.provide(NodeCrypto.layer))),
-  ),
+      const page = yield* Effect.promise(() => browser.newPage());
+      const cdp = yield* Effect.promise(() => page.context().newCDPSession(page));
+      const items = Array.from(
+        { length: 60 },
+        (_, i) =>
+          `<tr><td>${i + 1}.</td><td><span><a href="/item/${i}">Story ${i + 1} title</a> <span>(<a href="/from/${i}">example.com</a>)</span></span></td></tr>`,
+      ).join("");
+      yield* Effect.promise(() => page.setContent(`<table>${items}</table>`));
+      const snapshot = yield* Effect.promise(() =>
+        ServerBrowserPage.snapshot({
+          page,
+          cdp,
+          consoleEntries: [],
+          networkEntries: [],
+          actionTimeline: [],
+          captureScreenshot: false,
+          compact: true,
+        }),
+      );
+      // The raw tree alone is over the budget; compacted, the whole list fits.
+      expect(String(snapshot.accessibilityTree).length).toBeGreaterThan(20_000);
+      const observations = yield* BrowserObservations.BrowserObservations;
+      const compact = yield* observations.observe("long-page-test", snapshot, {
+        maxChars: 20_000,
+      });
+      expect(compact.tree).toContain('link "Story 60 title"');
+      expect(compact.omitted).toBeUndefined();
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(BrowserObservations.layer.pipe(Layer.provide(NodeCrypto.layer))),
+    ),
 );
 
 it.effect("drops repeated names and layout wrappers without moving content", () =>

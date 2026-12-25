@@ -2,6 +2,9 @@
 import { type DeviceHubAccess, withDeviceHubQuery } from "../device/hubAccess.ts";
 import {
   PREVIEW_STREAM_HOST_SETUP_CLOSE_CODE,
+  PREVIEW_STREAM_TEXT_MAX_CHARS,
+  PREVIEW_STREAM_UPLOAD_MAX_BYTES,
+  PREVIEW_STREAM_UPLOAD_MAX_FILES,
   type PreviewStreamHostSetup,
   type PreviewViewportSetting,
 } from "@t3tools/contracts";
@@ -84,6 +87,8 @@ export type PreviewStreamInput =
       readonly keyCode?: number;
       /** Only for printable keys without Ctrl or Meta. */
       readonly text?: string;
+      /** The key is held down and this is one of the presses the keyboard adds by itself. */
+      readonly repeat?: boolean;
       readonly modifiers: number;
     }
   | { readonly type: "text"; readonly text: string }
@@ -124,11 +129,31 @@ const previewStreamUploadUrl = (
     target.access,
   );
 
+/**
+ * The upload or download address with newer access. The ticket in it is as old as the stream,
+ * which stays open long after the ticket has run out.
+ */
+export const renewPreviewStreamFileUrl = (url: string, access: DeviceHubAccess): string => {
+  const renewed = new URL(url);
+  for (const [name, value] of Object.entries(access.query)) renewed.searchParams.set(name, value);
+  return renewed.toString();
+};
+
+/** Throws what to tell the person when the server would refuse these files, before sending them. */
+export function assertPreviewStreamUpload(
+  files: ReadonlyArray<{ readonly size?: number | undefined }>,
+) {
+  const bytes = files.reduce((total, file) => total + (file.size ?? 0), 0);
+  if (files.length > PREVIEW_STREAM_UPLOAD_MAX_FILES || bytes > PREVIEW_STREAM_UPLOAD_MAX_BYTES)
+    throw new Error("Choose up to 20 files, together no more than 100 MB.");
+}
+
 /** Sends files to a page's open picker. Rejects when the server refuses them. */
 export async function uploadPreviewStreamFiles(
   chooser: PreviewStreamFileChooser,
   files: ReadonlyArray<Blob & { readonly name?: string }>,
 ): Promise<void> {
+  assertPreviewStreamUpload(files);
   const body = new FormData();
   for (const file of files) body.append("file", file, file.name ?? "file");
   const response = await fetch(chooser.uploadUrl, {
@@ -243,6 +268,19 @@ const openWebSocket: OpenPreviewSocket = (url, events) => {
 };
 
 const ACK_MESSAGE = JSON.stringify({ type: "ack" });
+
+/** Long pasted text in pieces the server takes whole, never cut inside an emoji. */
+const textPieces = (text: string): ReadonlyArray<string> => {
+  const pieces: Array<string> = [];
+  for (let start = 0; start < text.length;) {
+    let end = Math.min(start + PREVIEW_STREAM_TEXT_MAX_CHARS, text.length);
+    if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]!)) end -= 1;
+    pieces.push(text.slice(start, end));
+    start = end;
+  }
+  return pieces;
+};
+
 export function createPreviewStreamClient(
   target: PreviewStreamTarget,
   events: PreviewStreamEvents,
@@ -413,7 +451,11 @@ export function createPreviewStreamClient(
       if (socket?.readyState !== WebSocket.OPEN) return false;
       if (!control?.canOperate) return false;
       if (input.type !== "takeControl" && control.controller !== "you") return false;
-      socket.send(JSON.stringify(input));
+      if (input.type === "text") {
+        for (const text of textPieces(input.text)) socket.send(JSON.stringify({ ...input, text }));
+      } else {
+        socket.send(JSON.stringify(input));
+      }
       return true;
     },
     stop: () => {

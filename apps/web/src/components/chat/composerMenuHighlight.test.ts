@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolveComposerMenuActiveItemId } from "./composerMenuHighlight";
+import {
+  composerMenuHighlightToKeep,
+  resolveComposerMenuActiveItemId,
+} from "./composerMenuHighlight";
 
 describe("resolveComposerMenuActiveItemId", () => {
   const items = [{ id: "top" }, { id: "second" }, { id: "third" }] as const;
@@ -64,5 +67,41 @@ describe("resolveComposerMenuActiveItemId", () => {
         items: [{ id: "new-result" }, { id: "second" }],
       }),
     ).toBe("new-result");
+  });
+});
+
+describe("composerMenuHighlightToKeep", () => {
+  const typed = { currentSearchKey: "path:server", highlightedSearchKey: "path:ser" };
+  const oldMatches = [{ id: "serverRuntimeStartup.ts" }, { id: "server.ts" }];
+  const newMatches = [{ id: "server.ts" }, { id: "serverRuntimeStartup.ts" }];
+
+  it("highlights the new top match, not the one that led the list before", () => {
+    const whileSearching = composerMenuHighlightToKeep({
+      ...typed,
+      items: oldMatches,
+      highlightedItemId: "serverRuntimeStartup.ts",
+      showsOldMatches: true,
+    });
+    expect(whileSearching).toBeNull();
+    expect(
+      composerMenuHighlightToKeep({
+        ...typed,
+        items: newMatches,
+        highlightedItemId: "serverRuntimeStartup.ts",
+        showsOldMatches: false,
+      }),
+    ).toEqual({ itemId: "server.ts", searchKey: "path:server" });
+  });
+
+  it("keeps a row the user moved to while the search was still running", () => {
+    expect(
+      composerMenuHighlightToKeep({
+        items: oldMatches,
+        highlightedItemId: "server.ts",
+        currentSearchKey: "path:server",
+        highlightedSearchKey: "path:server",
+        showsOldMatches: true,
+      }),
+    ).toEqual({ itemId: "server.ts", searchKey: "path:server" });
   });
 });

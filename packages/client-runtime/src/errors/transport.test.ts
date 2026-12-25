@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { NETWORK_BLOCKING_HINT } from "./network.ts";
-import { isTransportConnectionErrorMessage, sanitizeThreadErrorMessage } from "./transport.ts";
+import { isTransportConnectionErrorMessage } from "./transport.ts";
 
 describe("isTransportConnectionErrorMessage", () => {
   it("returns true for SocketCloseError", () => {
@@ -24,9 +24,7 @@ describe("isTransportConnectionErrorMessage", () => {
     expect(isTransportConnectionErrorMessage("Test environment disconnected.")).toBe(true);
     expect(isTransportConnectionErrorMessage("Test environment stopped responding.")).toBe(true);
     expect(
-      isTransportConnectionErrorMessage(
-        "Test environment could not establish a WebSocket connection.",
-      ),
+      isTransportConnectionErrorMessage("The connection to Test environment did not open."),
     ).toBe(true);
     expect(isTransportConnectionErrorMessage("Test environment is not connected.")).toBe(true);
     expect(isTransportConnectionErrorMessage("ClientProtocolError: socket closed")).toBe(true);
@@ -36,7 +34,7 @@ describe("isTransportConnectionErrorMessage", () => {
     for (const sentence of [
       "Relay environment disconnected.",
       "Relay environment stopped responding.",
-      "Relay environment could not establish a WebSocket connection.",
+      "The connection to Relay environment did not open.",
     ]) {
       expect(isTransportConnectionErrorMessage(`${sentence} ${NETWORK_BLOCKING_HINT}`)).toBe(true);
     }
@@ -67,23 +65,5 @@ describe("isTransportConnectionErrorMessage", () => {
     expect(isTransportConnectionErrorMessage(undefined)).toBe(false);
     expect(isTransportConnectionErrorMessage("")).toBe(false);
     expect(isTransportConnectionErrorMessage("   ")).toBe(false);
-  });
-});
-
-describe("sanitizeThreadErrorMessage", () => {
-  it("strips transport errors", () => {
-    expect(sanitizeThreadErrorMessage("SocketCloseError: oops")).toBeNull();
-  });
-
-  it("preserves non-transport errors", () => {
-    expect(sanitizeThreadErrorMessage("Thread not found")).toBe("Thread not found");
-    expect(sanitizeThreadErrorMessage("Select a base branch before sending.")).toBe(
-      "Select a base branch before sending.",
-    );
-  });
-
-  it("returns null for null/undefined", () => {
-    expect(sanitizeThreadErrorMessage(null)).toBeNull();
-    expect(sanitizeThreadErrorMessage(undefined)).toBeNull();
   });
 });

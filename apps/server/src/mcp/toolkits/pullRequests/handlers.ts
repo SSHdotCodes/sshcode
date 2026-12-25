@@ -261,7 +261,7 @@ const make = Effect.gen(function* () {
       | typeof PullRequestUnlinkFailedError
       | typeof PullRequestWatchFailedError,
   ) =>
-    projects.getShell(thread.projectId).pipe(
+    projects.getShell(thread.projectId, { awaitRepositoryIdentity: true }).pipe(
       Effect.map(Option.getOrUndefined),
       Effect.mapError((cause) => new Failure({ cause })),
     );
@@ -356,7 +356,7 @@ const make = Effect.gen(function* () {
       restrictedToOwnProject = access.restricted;
     }
     const known = yield* projects
-      .listShells()
+      .listShells({ awaitRepositoryIdentity: true })
       .pipe(Effect.mapError((cause) => new PullRequestListFailedError({ cause })));
     const callerProject = known.find((project) => project.id === callerThread?.projectId);
     const allowedProjects = restrictedToOwnProject

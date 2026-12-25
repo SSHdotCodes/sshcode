@@ -12,7 +12,7 @@ import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { APP_DISPLAY_NAME } from "~/branding";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { isHostedStaticApp } from "~/hostedPairing";
-import { useEnvironments } from "~/state/environments";
+import { useEnvironmentIds, useEnvironmentsReady } from "~/state/environments";
 
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert";
 import { Button } from "../ui/button";
@@ -67,7 +67,10 @@ function summarize(
  */
 export function useHostedPromptLinkLanding(enabled: boolean): ReactNode | null {
   const href = useLocation({ select: (location) => location.href });
-  const { environments, isReady } = useEnvironments();
+  // Read at the root of the app, so only what this page needs: every computer in full changes with
+  // each refresh of its limits or settings, and would draw the whole window again.
+  const hasEnvironments = useEnvironmentIds().length > 0;
+  const isReady = useEnvironmentsReady();
   const [opener, setOpener] = useLocalStorage(OPENER_STORAGE_KEY, null, Opener);
   const [continuedHref, setContinuedHref] = useState<string | null>(null);
   const appPath = useMemo(
@@ -78,7 +81,7 @@ export function useHostedPromptLinkLanding(enabled: boolean): ReactNode | null {
     [enabled, href],
   );
   if (appPath === null || continuedHref === href) return null;
-  const canContinue = isReady && environments.length > 0;
+  const canContinue = isReady && hasEnvironments;
   if (opener === "browser") {
     if (canContinue) return null;
     // Blank until the machines load, so a remembered choice does not flash this page.

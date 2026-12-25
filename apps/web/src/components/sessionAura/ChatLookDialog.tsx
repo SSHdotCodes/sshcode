@@ -315,6 +315,8 @@ export function ChatLookDialog({
                 <input
                   ref={colorInput}
                   type="color"
+                  // The palette button beside it opens it and says what it is for.
+                  aria-hidden
                   className="sr-only"
                   tabIndex={-1}
                   value={color === "auto" ? "#35e07a" : color}
@@ -364,6 +366,7 @@ export function ChatLookDialog({
                 ref={fileInput}
                 type="file"
                 accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+                aria-hidden
                 className="sr-only"
                 tabIndex={-1}
                 onChange={(event) => {

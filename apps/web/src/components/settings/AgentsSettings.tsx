@@ -4,6 +4,7 @@ import {
   AGENT_BEHAVIOR_RESET_PATCH,
   AGENT_BEHAVIOR_SLIDERS,
   AGENT_BEHAVIOR_TITLE,
+  HEAVY_COMMANDS_NOTE,
   agentBehaviorPatch,
   agentBehaviorSliderState,
   agentTokenCostLine,
@@ -27,15 +28,17 @@ import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { Button } from "../ui/button";
-import { Input } from "../ui/input";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { AgentLevelSlider } from "./AgentLevelSlider";
 import { AGENTS_SETTINGS_EXTENSIONS } from "./agentsExtensions";
 import { SettingsGroup } from "./SettingsGroup";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { useSettingsScope } from "./SettingsScopeContext";
+import { searchableSetting } from "./settingsSearch";
+import { WholeNumberInput } from "./WholeNumberInput";
 import {
   useScopedSettings,
+  useScopedSettingsMixed,
   useScopedSettingsWriteAllowed,
   useUpdateScopedSettings,
 } from "./useScopedSettings";
@@ -51,6 +54,8 @@ export function AgentsSettings() {
   const { environment } = useSettingsScope();
   const levels = agentBehaviorLevels(useScopedSettings(selectAgentBehavior));
   const heavySlots = useScopedSettings(selectHeavySlots);
+  // Left alone, each computer uses a number that fits it.
+  const mixedHeavySlots = useScopedSettingsMixed(["heavySlots"]);
   const updateSettings = useUpdateScopedSettings();
   const canWrite = useScopedSettingsWriteAllowed();
   const [unlocked, setUnlocked] = useState(false);
@@ -135,16 +140,18 @@ export function AgentsSettings() {
           ))}
           <SettingsGroup>
             <SettingsRow
-              id="agents-heavy-slots"
+              {...searchableSetting("agents-heavy-slots")}
               serverScoped
               compactControl
-              title="Heavy commands at once"
-              description="Typechecks and test suites from all agents share these slots."
+              description={HEAVY_COMMANDS_NOTE}
               control={
-                <HeavySlotsInput
-                  key={heavySlots}
-                  value={heavySlots}
+                <WholeNumberInput
+                  label={searchableSetting("agents-heavy-slots").title}
+                  value={mixedHeavySlots ? null : heavySlots}
+                  min={MIN_HEAVY_SLOTS}
+                  max={MAX_HEAVY_SLOTS}
                   disabled={locked}
+                  className="w-full sm:w-20"
                   onCommit={(value) => updateSettings({ heavySlots: value })}
                 />
               }
@@ -169,38 +176,6 @@ export function AgentsSettings() {
         </div>
       </SettingsSection>
     </SettingsPageContainer>
-  );
-}
-
-function HeavySlotsInput({
-  value,
-  disabled,
-  onCommit,
-}: {
-  value: number;
-  disabled: boolean;
-  onCommit: (value: number) => void;
-}) {
-  const [draft, setDraft] = useState(String(value));
-  return (
-    <Input
-      size="sm"
-      type="number"
-      min={MIN_HEAVY_SLOTS}
-      max={MAX_HEAVY_SLOTS}
-      disabled={disabled}
-      className="w-full sm:w-20"
-      value={draft}
-      onChange={(event) => {
-        setDraft(event.target.value);
-        const parsed = Number(event.target.value);
-        if (Number.isInteger(parsed) && parsed >= MIN_HEAVY_SLOTS && parsed <= MAX_HEAVY_SLOTS) {
-          onCommit(parsed);
-        }
-      }}
-      onBlur={() => setDraft(String(value))}
-      aria-label="Heavy commands at once"
-    />
   );
 }
 

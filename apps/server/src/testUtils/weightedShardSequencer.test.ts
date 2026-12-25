@@ -8,7 +8,9 @@ const root = "/repo/apps/server";
 const recordedSeconds: Readonly<Record<string, number>> = shardWeights;
 const recorded = Object.keys(recordedSeconds);
 const files = [...recorded, ...Array.from({ length: 300 }, (_, i) => `src/fast${i}.test.ts`)];
-const specs = files.map((file) => ({ moduleId: `${root}/${file}` }) as TestSpecification);
+const spec = (file: string, isolate: boolean) =>
+  ({ moduleId: `${root}/${file}`, project: { config: { isolate } } }) as TestSpecification;
+const specs = files.map((file) => spec(file, true));
 
 const shardModuleIds = (count: number) =>
   Promise.all(
@@ -38,5 +40,18 @@ describe("WeightedShardSequencer", () => {
     for (const shard of shards) {
       expect(shard.filter((moduleId) => slowest.has(moduleId))).toHaveLength(1);
     }
+  });
+
+  it("runs the files that share a process in the same order every time", async () => {
+    const shared = ["src/c.test.ts", "src/a.test.ts", "src/b.test.ts"].map((file) =>
+      spec(file, false),
+    );
+    const ctx = { config: { root } } as unknown as Vitest;
+    const sort = async (specs: TestSpecification[]) =>
+      (await new WeightedShardSequencer(ctx).sort(specs)).map(({ moduleId }) => moduleId);
+
+    const order = ["a", "b", "c"].map((name) => `${root}/src/${name}.test.ts`);
+    expect(await sort(shared)).toEqual(order);
+    expect(await sort(shared.toReversed())).toEqual(order);
   });
 });

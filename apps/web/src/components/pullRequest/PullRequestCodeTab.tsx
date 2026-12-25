@@ -1,4 +1,9 @@
-import type { CodeViewItem, DiffLineAnnotation, SelectedLineRange } from "@pierre/diffs";
+import type {
+  CodeViewItem,
+  DiffLineAnnotation,
+  FileDiffMetadata,
+  SelectedLineRange,
+} from "@pierre/diffs";
 import type { CodeViewAnnotationArgs, CodeViewDiffItem, CodeViewHandle } from "@pierre/diffs/react";
 import type {
   EnvironmentId,
@@ -24,15 +29,30 @@ import {
   TriangleAlertIcon,
 } from "lucide-react";
 import { ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown } from "lucide";
-import { useAtomRefresh } from "@effect/atom-react";
+import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import * as Schema from "effect/Schema";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 
+import { useKeptText } from "~/hooks/useKeptText";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
+import { useSessionChoice } from "~/hooks/useSessionChoice";
 import { useClientSettings, useUpdateClientSettings } from "~/hooks/useSettings";
 import { useResolvedTheme } from "~/hooks/useTheme";
 import { areAllDiffFilesCollapsed } from "~/lib/diffCollapse";
-import { pullRequestFindingKey, type PullRequestFinding } from "./pullRequestDetail.logic";
+import {
+  pullRequestFindingKey,
+  refusedPostToast,
+  type PullRequestFinding,
+} from "./pullRequestDetail.logic";
 import { canEditPullRequestComment, canResolvePullRequestThread } from "./pullRequestEditing.logic";
 import { orderDiffFiles } from "./pullRequestFileOrder.logic";
 import {
@@ -63,6 +83,7 @@ import { DiffPanelLoadingState } from "../DiffPanelShell";
 import { DiffCommentAnnotation } from "../diffs/DiffCommentAnnotation";
 import { DiffFileTree } from "../diffs/DiffFileTree";
 import { useCodeViewFileReveal } from "../diffs/useCodeViewFileReveal";
+import { useCodeViewScrollRestore } from "../diffs/useCodeViewScrollRestore";
 import { diffFileTreeEntries } from "../diffs/diffFileTree.logic";
 import { StyledDiffCodeView } from "../diffs/StyledDiffCodeView";
 import { Button } from "../ui/button";
@@ -80,6 +101,7 @@ import {
   DropdownMenuTrigger,
 } from "../ui/menu";
 import { toastManager } from "../ui/toast";
+import { toastCommandFailure } from "~/state/commandFailureToast";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
@@ -89,8 +111,10 @@ import {
   toViewerSide,
 } from "./PullRequestReviewAnnotation";
 import {
+  firstLineInFileDiff,
   isFileDiffCollapsed,
   isLineInFileDiff,
+  mayFocusKeptBox,
   toggleFileDiffFoldForViewed,
   type DiffFoldOverride,
 } from "./pullRequestDiff.logic";
@@ -178,12 +202,77 @@ interface MutableAnnotationGroup {
 
 interface DraftAnchor {
   readonly fileKey: string;
+  /** The file as it was when the lines were chosen; a push can change it while the reader types. */
+  readonly file: FileDiffMetadata;
+  /** The commit the lines were chosen at, where the host names it. */
+  readonly headSha: string | undefined;
   readonly path: string;
   /** What the file was called before the change, for the hosts that resolve a position by both. */
   readonly oldPath: string | null;
   readonly position: PullRequestReviewPosition;
   /** The whole selection, which the comment collapses to one line but a question keeps. */
   readonly range: SelectedLineRange;
+}
+
+/** The line a reader is commenting on in a diff, and the files they folded. */
+interface ReaderState {
+  readonly draft: DraftAnchor | null;
+  readonly toggledFiles: ReadonlySet<string>;
+  readonly foldOverride: DiffFoldOverride;
+}
+const UNTOUCHED: ReaderState = { draft: null, toggledFiles: new Set(), foldOverride: null };
+
+/** By diff, for when it is opened again after another commit, tab or chat. Session-only. */
+const leftReaderStates = new Map<string, ReaderState>();
+const readerStateOf = (key: string) => leftReaderStates.get(key) ?? UNTOUCHED;
+
+/**
+ * The comment being written on a line. The viewer takes the box away when its file scrolls off
+ * the screen and when a push changes the file, so its words are kept outside it.
+ */
+function LineCommentDraft({
+  box,
+  onCancel,
+  onComment,
+  onAddToAgent,
+  ...props
+}: Pick<ComponentProps<typeof DiffCommentAnnotation>, "rangeLabel" | "onCancel" | "onComment"> & {
+  readonly box: string;
+  readonly onAddToAgent?: ((text: string) => void) | undefined;
+}) {
+  const [text, setText] = useKeptText(box);
+  const [focusOnMount] = useState(() => mayFocusKeptBox(box));
+  return (
+    <div data-kept-box={box}>
+      <DiffCommentAnnotation
+        {...props}
+        kind="draft"
+        text={text}
+        onTextChange={setText}
+        focusOnMount={focusOnMount}
+        submitLabel="Add to review"
+        {...(onAddToAgent
+          ? {
+              secondaryAction: {
+                label: "Add to agent",
+                onAction: (request: string) => {
+                  setText("");
+                  onAddToAgent(request);
+                },
+              },
+            }
+          : {})}
+        onCancel={() => {
+          setText("");
+          onCancel();
+        }}
+        onComment={(body) => {
+          setText("");
+          onComment(body);
+        }}
+      />
+    </div>
+  );
 }
 
 /** A range of the diff and the reader's request for the agent. */
@@ -211,11 +300,13 @@ function PullRequestCodeTab({
   detail,
   selectedCommitOid,
   onSelectedCommitChange,
+  onPlaceRestored,
   pendingFinding,
   fixFindingLabel = "Fix in a chat",
   onFixFinding,
   onAddToAgentSelection,
   onRefresh,
+  onOutdated,
   refreshToken = 0,
   revealRequest = null,
 }: {
@@ -226,6 +317,8 @@ function PullRequestCodeTab({
   /** Commit whose diff is open. Null keeps the whole pull-request diff selected. */
   selectedCommitOid: string | null;
   onSelectedCommitChange: (oid: string | null) => void;
+  /** Told right before the diff is scrolled back to where it was left, on opening it again. */
+  onPlaceRestored?: () => void;
   /** The hand-off currently preparing, if any, so only the finding it belongs to says so. */
   pendingFinding?: string | null;
   fixFindingLabel?: string;
@@ -233,6 +326,8 @@ function PullRequestCodeTab({
   /** Absent where there is no active agent composer to receive a local comment. */
   onAddToAgentSelection?: (input: PullRequestAgentSelectionInput) => void;
   onRefresh: () => void;
+  /** Reads the pull request again from the host: what is on screen turned out to be behind. */
+  onOutdated?: () => void;
   /** Bumped by the panel's refresh button: drop the accumulated pages and re-read the diff. */
   refreshToken?: number;
   /** A file another tab asked to show. A new nonce asks again for the same path. */
@@ -240,18 +335,28 @@ function PullRequestCodeTab({
 }) {
   const resolvedTheme = useResolvedTheme();
   const settings = useClientSettings();
-  const [toggledFiles, setToggledFiles] = useState<ReadonlySet<string>>(() => new Set());
+  const referenceKey = pullRequestReviewKey(reference);
+  const commit = selectedCommitOid;
+  // One commit's own changes and the whole change are two different diffs, paged separately, so
+  // everything below is keyed by both.
+  const scopeKey = commit === null ? referenceKey : `${referenceKey}@${commit}`;
+  const readerKey = `${environmentId}:${scopeKey}`;
+  // By path: a push gives a changed file another key, and must not fold it on a reader.
+  const [toggledFiles, setToggledFiles] = useState(() => readerStateOf(readerKey).toggledFiles);
   // A change of any size can carry hundreds of commits, and a menu that long is a scroll rather
   // than a choice. The rest arrive ten at a time, on request.
   const [visibleCommitCount, setVisibleCommitCount] = useState(COMMIT_PAGE_SIZE);
   /** Set once the reader has asked for every file at once, until they pick a file apart again. */
-  const [foldOverride, setFoldOverride] = useState<DiffFoldOverride>(null);
+  const [foldOverride, setFoldOverride] = useState(() => readerStateOf(readerKey).foldOverride);
   const effectiveFoldOverride =
     foldOverride ?? (settings.diffFilesCollapsed ? "folded" : "expanded");
   const diffLayout = settings.diffLayout;
   const updateClientSettings = useUpdateClientSettings();
-  const [wordWrap, setWordWrap] = useState(settings.wordWrap);
-  const [ignoreWhitespace, setIgnoreWhitespace] = useState(settings.diffIgnoreWhitespace);
+  const [wordWrap, setWordWrap] = useSessionChoice("pull-request:wrap", settings.wordWrap);
+  const [ignoreWhitespace, setIgnoreWhitespace] = useSessionChoice(
+    "pull-request:whitespace",
+    settings.diffIgnoreWhitespace,
+  );
   const [fileTreeOpen, setFileTreeOpen] = useLocalStorage(
     PULL_REQUEST_FILE_TREE_STORAGE_KEY,
     false,
@@ -261,7 +366,7 @@ function PullRequestCodeTab({
     id: string;
     range: SelectedLineRange;
   } | null>(null);
-  const [draft, setDraft] = useState<DraftAnchor | null>(null);
+  const [draft, setDraft] = useState(() => readerStateOf(readerKey).draft);
   const [threadPending, setThreadPending] = useState(false);
   const [orphansOpen, setOrphansOpen] = useState(false);
   // Which pull request the slices belong to travels with them, so a render taken before the
@@ -270,32 +375,41 @@ function PullRequestCodeTab({
     readonly key: string;
     readonly cursor: string | null;
     readonly slices: ReadonlyArray<DiffSlice>;
+    /** The head commit the slices were read at, where the host names it. */
+    readonly headSha?: string | undefined;
+    /** Set while the slices are read again one after the other, new for each one asked for. */
+    readonly rereading?: object | undefined;
   }>({ key: "", cursor: null, slices: NO_SLICES });
   const parseCache = useRef(new Map<string, RenderablePatch>());
   const [viewer, setViewer] = useState<CodeViewHandle<ReviewAnnotationGroup, undefined> | null>(
     null,
   );
 
-  const referenceKey = pullRequestReviewKey(reference);
-  const commit = selectedCommitOid;
-  // One commit's own changes and the whole change are two different diffs, paged separately, so
-  // everything below is keyed by both.
-  const scopeKey = commit === null ? referenceKey : `${referenceKey}@${commit}`;
+  const keepReaderState = useEffectEvent((key: string) => {
+    if (draft === null && foldOverride === null && toggledFiles.size === 0)
+      leftReaderStates.delete(key);
+    else leftReaderStates.set(key, { draft, toggledFiles, foldOverride });
+  });
+  useEffect(() => () => keepReaderState(readerKey), [readerKey]);
   // The panel keeps this mounted across pull requests, so an open composer would otherwise
   // survive the switch and attach its comment to whichever one is on screen when it is sent.
   useEffect(() => {
-    setDraft(null);
+    const left = readerStateOf(readerKey);
+    setDraft(left.draft);
     setSelectedLines(null);
-    setToggledFiles(new Set());
-    setFoldOverride(null);
+    setToggledFiles(left.toggledFiles);
+    setFoldOverride(left.foldOverride);
     setVisibleCommitCount(COMMIT_PAGE_SIZE);
     setOrphansOpen(false);
     setSliceState({ key: scopeKey, cursor: null, slices: NO_SLICES });
     parseCache.current.clear();
-  }, [scopeKey]);
+  }, [readerKey, scopeKey]);
 
   const loadedSlices = sliceState.key === scopeKey ? sliceState.slices : NO_SLICES;
   const cursor = sliceState.key === scopeKey ? sliceState.cursor : null;
+  const rereading = sliceState.key === scopeKey ? sliceState.rereading : undefined;
+  // What the line numbers on screen count in: the page can know of a push before the diff does.
+  const shownHeadSha = sliceState.key === scopeKey ? sliceState.headSha : undefined;
   const diffQuery = useEnvironmentQuery(
     pullRequestEnvironment.diff({
       environmentId,
@@ -306,23 +420,34 @@ function PullRequestCodeTab({
       },
     }),
   );
+  // Asks for the slice again, and remembers the answer it has now: that one is not the new one.
+  const diffData = diffQuery.data;
+  const answerBeforeReread = useRef<typeof diffData>(null);
+  const readSliceAgain = useEffectEvent(() => {
+    answerBeforeReread.current = diffQuery.data;
+    diffQuery.refresh();
+  });
+  useEffect(() => {
+    if (rereading !== undefined) readSliceAgain();
+  }, [rereading]);
   // Each answer is kept as its own slice. Concatenating the patches and re-parsing the growing
   // text would cost more with every slice, which is the wall the slicing exists to remove.
   useEffect(() => {
-    const data = diffQuery.data;
-    if (data === null) return;
+    if (diffData === null) return;
+    if (rereading !== undefined && diffData === answerBeforeReread.current) return;
     setSliceState((previous) => {
       const slices = previous.key === scopeKey ? previous.slices : NO_SLICES;
       const next = {
         cursor,
-        patch: data.patch,
-        truncated: data.truncated,
-        nextCursor: data.nextCursor,
-        omittedFileStats: data.omittedFileStats ?? [],
+        patch: diffData.patch,
+        truncated: diffData.truncated,
+        nextCursor: diffData.nextCursor,
+        omittedFileStats: diffData.omittedFileStats ?? [],
       };
       const index = slices.findIndex((slice) => slice.cursor === cursor);
       if (index === -1) {
-        return { key: scopeKey, cursor, slices: [...slices, next] };
+        const headSha = slices.length === 0 ? detail.headSha : previous.headSha;
+        return { key: scopeKey, cursor, slices: [...slices, next], headSha };
       }
       const existing = slices[index];
       if (
@@ -341,21 +466,31 @@ function PullRequestCodeTab({
           );
         })
       ) {
-        return previous;
+        if (previous.rereading === undefined) {
+          // The page can also learn of a push after the diff did. Whose lines these are, only
+          // reading them again tells.
+          return detail.headSha === undefined || detail.headSha === previous.headSha
+            ? previous
+            : { ...previous, cursor: null, rereading: {} };
+        }
+        // The first page being the same settles it only while the head is the same too: a push
+        // can have changed a later page alone.
+        const following = slices[index + 1];
+        return following === undefined ||
+          (detail.headSha !== undefined && detail.headSha === previous.headSha)
+          ? { key: scopeKey, cursor, slices, headSha: detail.headSha }
+          : { ...previous, cursor: following.cursor, rereading: {} };
       }
       // A page that came back different means the diff moved under the review. The slices
       // after it go with the replacement: their cursors were positions in the old diff.
-      return { key: scopeKey, cursor, slices: [...slices.slice(0, index), next] };
+      return {
+        key: scopeKey,
+        cursor,
+        slices: [...slices.slice(0, index), next],
+        headSha: detail.headSha,
+      };
     });
-  }, [cursor, diffQuery.data, scopeKey]);
-  // The refresh button rereads from the first page rather than the page the reader is on:
-  // pages are positions in one snapshot of the diff, and a fresh snapshot starts over.
-  const refreshFirstDiffPage = useAtomRefresh(
-    pullRequestEnvironment.diff({
-      environmentId,
-      input: { ...reference, ...(commit === null ? {} : { commit }) },
-    }),
-  );
+  }, [cursor, detail.headSha, diffData, rereading, scopeKey]);
   const reviewKey = referenceKey;
   const pendingComments = usePendingReviewComments(reference);
   const addComment = usePullRequestReviewStore((store) => store.addComment);
@@ -438,6 +573,17 @@ function PullRequestCodeTab({
     reference,
     enabled: viewedFilesStore !== undefined,
     paths: filePaths,
+    headSha: shownHeadSha,
+    onOutdated,
+    // Ticking a file folds it, so a tick that did not count unfolds it again.
+    onReverted: (reverted) =>
+      setToggledFiles((current) =>
+        reverted.reduce(
+          (toggled, { path, viewed }) =>
+            toggleFileDiffFoldForViewed(path, !viewed, effectiveFoldOverride, toggled),
+          current,
+        ),
+      ),
   });
   const {
     setViewed,
@@ -447,16 +593,21 @@ function PullRequestCodeTab({
     isStale: isFileViewedStale,
   } = filesViewed;
   // The button goes around the host's cache, so everything the tab reads from it starts over:
-  // the diff from its first page, and with it the ticks, which a push since the last read can
-  // have marked as standing against an older version of the file.
+  // the diff from its first page, as pages are positions in one snapshot of it, and with it the
+  // ticks, which a push since the last read can have marked as standing against an older version
+  // of the file. What is on screen stays until the host has answered with something else: this
+  // also runs whenever an agent finishes, while a reader is in the middle of the diff.
   const appliedRefreshToken = useRef(refreshToken);
   useEffect(() => {
     if (appliedRefreshToken.current === refreshToken) return;
     appliedRefreshToken.current = refreshToken;
-    setSliceState({ key: scopeKey, cursor: null, slices: NO_SLICES });
-    refreshFirstDiffPage();
+    setSliceState((previous) => ({
+      ...(previous.key === scopeKey ? previous : { key: scopeKey, slices: NO_SLICES }),
+      cursor: null,
+      rereading: {},
+    }));
     refreshFilesViewed();
-  }, [refreshToken, scopeKey, refreshFirstDiffPage, refreshFilesViewed]);
+  }, [refreshToken, scopeKey, refreshFilesViewed]);
   const nextCursor = loadedSlices.at(-1)?.nextCursor ?? null;
   // What a slice withheld: the host declining to inline part of it, or a patch the viewer could
   // not structure and so dropped. Neither says anything about there being more to fetch.
@@ -485,6 +636,18 @@ function PullRequestCodeTab({
     return placed;
   }, [commit, threadsByPath, files]);
 
+  // By its path: a push gives the file another key. Without a file to show the box in, a line can
+  // be commented on again instead of waiting for a box that is nowhere.
+  const draftFile = useMemo(
+    () =>
+      draft === null
+        ? undefined
+        : files.find(
+            (file) =>
+              resolveFileDiffPath(file) === draft.path && firstLineInFileDiff(file) !== null,
+          ),
+    [draft, files],
+  );
   // Hashing what the annotations show is the costly part of an item's version, and none of it
   // moves when a file is ticked or folded, so it is kept apart from the two that do.
   const annotatedFiles = useMemo(
@@ -524,9 +687,13 @@ function PullRequestCodeTab({
             groupAt(anchor.side, anchor.line).pending.push(comment);
           }
         }
-        if (draft?.fileKey === fileKey) {
+        if (draft !== null && fileDiff === draftFile) {
           const anchor = getReviewPositionAnchor(draft.position);
-          groupAt(anchor.side, anchor.line).draft = true;
+          const place =
+            draft.fileKey === fileKey || isLineInFileDiff(fileDiff, anchor.side, anchor.line)
+              ? anchor
+              : firstLineInFileDiff(fileDiff);
+          if (place !== null) groupAt(place.side, place.line).draft = true;
         }
 
         const annotations: ReviewAnnotation[] = [...groups.values()].map((group) => ({
@@ -571,13 +738,13 @@ function PullRequestCodeTab({
           ),
         };
       }),
-    [commit, threadsByPath, draft, files, pendingComments, placedThreadIds],
+    [commit, threadsByPath, draft, draftFile, files, pendingComments, placedThreadIds],
   );
 
   const items = useMemo<CodeViewDiffItem<ReviewAnnotationGroup>[]>(
     () =>
       annotatedFiles.map(({ fileKey, path, fileDiff, annotations, annotationsVersion }) => {
-        const collapsed = isFileDiffCollapsed(fileKey, effectiveFoldOverride, toggledFiles);
+        const collapsed = isFileDiffCollapsed(path, effectiveFoldOverride, toggledFiles);
         // Ticking a file that is already folded changes no fold, so without this the box on
         // screen would keep saying the opposite of what the count says.
         const viewedMark = filesViewedEnabled
@@ -667,13 +834,13 @@ function PullRequestCodeTab({
   // these render props, so a fresh function here would recreate every visible file's portal on
   // every tab re-render (a line-selection drag, a keystroke in the draft, a review-store update).
   const toggleFile = useCallback(
-    (fileKey: string) =>
+    (path: string) =>
       setToggledFiles((current) => {
         // The override becomes this file's new default the moment it is folded into the set below,
         // so nothing has to be re-derived when the reader goes back to choosing one at a time.
         const next = new Set(current);
-        if (next.has(fileKey)) next.delete(fileKey);
-        else next.add(fileKey);
+        if (next.has(path)) next.delete(path);
+        else next.add(path);
         return next;
       }),
     [],
@@ -683,24 +850,39 @@ function PullRequestCodeTab({
   // back. Folding is still held as the reader's difference from the toolbar's default rather
   // than derived from what has been ticked, so folding everything ticks nothing off.
   const setFileViewed = useCallback(
-    (fileKey: string, path: string, viewed: boolean) => {
+    (path: string, viewed: boolean) => {
       setViewed(path, viewed);
       setToggledFiles((current) =>
-        toggleFileDiffFoldForViewed(fileKey, viewed, effectiveFoldOverride, current),
+        toggleFileDiffFoldForViewed(path, viewed, effectiveFoldOverride, current),
       );
     },
     [effectiveFoldOverride, setViewed],
   );
 
+  // Opened again, the diff is where it was left. Its slices come one by one until it reaches.
+  const place = useCodeViewScrollRestore(
+    readerKey,
+    nextCursor === null || diffQuery.error !== null,
+    canLoadNextSlice ? loadNextSlice : null,
+    onPlaceRestored,
+  );
+  const attachViewer = useCallback(
+    (handle: CodeViewHandle<ReviewAnnotationGroup, undefined> | null) => {
+      setViewer(handle);
+      place.attach(handle);
+    },
+    [place],
+  );
   const requestTreeReveal = useCodeViewFileReveal(viewer, scopeKey);
   const revealFile = useCallback(
     (path: string) => {
       const item = items.find((candidate) => resolveFileDiffPath(candidate.fileDiff) === path);
       if (item === undefined) return;
-      if (item.collapsed === true) toggleFile(item.id);
+      if (item.collapsed === true) toggleFile(path);
+      place.discard();
       requestTreeReveal(item.id);
     },
-    [items, requestTreeReveal, toggleFile],
+    [items, place, requestTreeReveal, toggleFile],
   );
   // Answered once the requested file has arrived: a large diff may still be paging when the
   // request comes in, so it waits for the slice that carries the path rather than dropping it.
@@ -722,6 +904,7 @@ function PullRequestCodeTab({
     // asked for everything to be open.
     setFoldOverride(areAllDiffFilesCollapsed(fileKeys, collapsedFileKeys) ? "expanded" : "folded");
     setToggledFiles(new Set());
+    place.discard();
   };
 
   // Newest first: the last commit is the one a reader coming back to a change is looking for.
@@ -729,9 +912,13 @@ function PullRequestCodeTab({
     () =>
       // By instant, not by the text: GitLab keeps a commit's own UTC offset, so two commits
       // from different zones would sort by how they were written rather than when they landed.
-      detail.commits.toSorted(
-        (left, right) => Date.parse(right.committedDate) - Date.parse(left.committedDate),
-      ),
+      // The host lists them oldest first, which decides between the commits of one rebase: those
+      // all have the same second.
+      detail.commits
+        .toReversed()
+        .toSorted(
+          (left, right) => Date.parse(right.committedDate) - Date.parse(left.committedDate),
+        ),
     [detail.commits],
   );
 
@@ -754,15 +941,18 @@ function PullRequestCodeTab({
         (sourceFile && resolveDiffReviewPosition(sourceFile, range.end, side)) ??
         resolveDiffReviewPosition(file, range.end, side);
       if (position === null) return;
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       setDraft({
         fileKey: item.id,
+        file,
+        headSha: shownHeadSha,
         path,
         oldPath: previousPath === path ? null : previousPath,
         position,
         range,
       });
     },
-    [canCommentOnLines, files, parsedSlices],
+    [canCommentOnLines, files, parsedSlices, shownHeadSha],
   );
 
   // Built here because the parsed diff only lives here, and built by the same function the
@@ -770,24 +960,20 @@ function PullRequestCodeTab({
   // the hunks would only be a second place for it to drift.
   const finishSelection = useCallback(
     (anchor: DraftAnchor, text: string, onFinish: (comment: ReviewCommentContext) => void) => {
-      const file = files.find((candidate) => buildFileDiffRenderKey(candidate) === anchor.fileKey);
-      const comment =
-        file === undefined
-          ? null
-          : buildDiffReviewComment({
-              id: `pull-request-selection:${anchor.fileKey}:${anchor.range.start}:${anchor.range.end}`,
-              sectionId: `pull-request:${detail.number}`,
-              sectionTitle: `PR #${detail.number} review`,
-              filePath: anchor.path,
-              fileDiff: file,
-              range: anchor.range,
-              text,
-            });
+      const comment = buildDiffReviewComment({
+        id: `pull-request-selection:${anchor.fileKey}:${anchor.range.start}:${anchor.range.end}`,
+        sectionId: `pull-request:${detail.number}`,
+        sectionTitle: `PR #${detail.number} review`,
+        filePath: anchor.path,
+        fileDiff: anchor.file,
+        range: anchor.range,
+        text,
+      });
       setDraft(null);
       setSelectedLines(null);
       if (comment !== null) onFinish(comment);
     },
-    [detail.number, files],
+    [detail.number],
   );
 
   // The viewer's SlotPortals memoizes each visible file's header/annotation portal on these
@@ -809,7 +995,7 @@ function PullRequestCodeTab({
             <>
               <span>The rest of this diff could not be loaded.</span>
               <Button size="xs" variant="outline" onClick={() => diffQuery.refresh()}>
-                Retry
+                Try again
               </Button>
             </>
           ) : diffQuery.isPending ? (
@@ -834,7 +1020,7 @@ function PullRequestCodeTab({
           className="mr-1"
           onClick={(event) => {
             event.stopPropagation();
-            toggleFile(item.id);
+            if (item.type === "diff") toggleFile(resolveFileDiffPath(item.fileDiff));
           }}
         >
           <MorphIcon className="size-4" icon={collapsed ? ChevronRight : ChevronDown} />
@@ -886,7 +1072,7 @@ function PullRequestCodeTab({
             <Checkbox
               aria-label={stale ? "Changed" : "Viewed"}
               checked={viewed}
-              onCheckedChange={(next) => setFileViewedRef.current(item.id, path, next === true)}
+              onCheckedChange={(next) => setFileViewedRef.current(path, next === true)}
             />
             {stale ? (
               <Tooltip>
@@ -917,26 +1103,39 @@ function PullRequestCodeTab({
       themeType: resolvedTheme,
       stickyHeaders: true,
       loadDiffFiles,
-      enableGutterUtility: canCommentOnLines && draft === null,
-      enableLineSelection: canCommentOnLines && draft === null,
+      enableGutterUtility: canCommentOnLines && draftFile === undefined,
+      enableLineSelection: canCommentOnLines && draftFile === undefined,
       // Two gestures reach the same place: dragging the line numbers selects a range, and the
       // gutter's own button comments on the one line it sits on. They are separate callbacks in
       // the viewer, so a reader who only ever presses the button gets nothing unless both are
       // wired.
       onGutterUtilityClick: beginComment,
       onLineSelectionEnd: beginComment,
+      onPostRender: place.flush,
     }),
-    [diffLayout, wordWrap, resolvedTheme, loadDiffFiles, canCommentOnLines, draft, beginComment],
+    [
+      place,
+      diffLayout,
+      wordWrap,
+      resolvedTheme,
+      loadDiffFiles,
+      canCommentOnLines,
+      draftFile,
+      beginComment,
+    ],
   );
 
   const runThreadCommand = useCallback(
-    async (label: string, run: () => Promise<{ readonly _tag: string }>): Promise<boolean> => {
+    async (
+      label: string,
+      run: () => Promise<AtomCommandResult<unknown, unknown>>,
+    ): Promise<boolean> => {
       if (threadPending) return false;
       setThreadPending(true);
       const result = await run();
       setThreadPending(false);
       if (result._tag === "Failure") {
-        toastManager.add({ type: "error", title: label });
+        toastManager.add(refusedPostToast(label, result));
         return false;
       }
       onRefresh();
@@ -971,10 +1170,7 @@ function PullRequestCodeTab({
             input: { ...reference, threadId: thread.id, cursor },
           });
           if (result._tag === "Failure") {
-            toastManager.add({
-              type: "error",
-              title: "More comments could not be loaded",
-            });
+            toastCommandFailure(result, "Could not load more comments", { cutOffToo: true });
             return null;
           }
           return result.value;
@@ -1043,26 +1239,21 @@ function PullRequestCodeTab({
           <PendingReviewCommentCard
             key={comment.id}
             comment={comment}
+            headSha={shownHeadSha}
             onRemove={() => removeComment(reviewKey, comment.id)}
           />
         ))}
         {annotation.metadata.draft && draft ? (
-          <DiffCommentAnnotation
-            kind="draft"
+          <LineCommentDraft
+            box={`pull-request-line:${environmentId}:${reviewKey}:${draft.path}:${JSON.stringify(getReviewPositionAnchor(draft.position))}`}
             rangeLabel={`${draft.path}:${getReviewPositionAnchor(draft.position).line}`}
-            text=""
-            submitLabel="Add to review"
-            {...(onAddToAgentSelection
-              ? {
-                  secondaryAction: {
-                    label: "Add to agent",
-                    onAction: (text: string) =>
-                      finishSelection(draft, text, (comment) =>
-                        onAddToAgentSelection({ comment, request: text }),
-                      ),
-                  },
-                }
-              : {})}
+            onAddToAgent={
+              onAddToAgentSelection &&
+              ((text) =>
+                finishSelection(draft, text, (comment) =>
+                  onAddToAgentSelection({ comment, request: text }),
+                ))
+            }
             onCancel={() => {
               setDraft(null);
               setSelectedLines(null);
@@ -1074,6 +1265,7 @@ function PullRequestCodeTab({
                 ...(draft.oldPath === null ? {} : { oldPath: draft.oldPath }),
                 position: draft.position,
                 body,
+                ...(draft.headSha === undefined ? {} : { headSha: draft.headSha }),
               });
               setDraft(null);
               setSelectedLines(null);
@@ -1085,11 +1277,13 @@ function PullRequestCodeTab({
     [
       addComment,
       draft,
+      environmentId,
       finishSelection,
       onAddToAgentSelection,
       removeComment,
       renderThreadCard,
       reviewKey,
+      shownHeadSha,
     ],
   );
 
@@ -1109,7 +1303,6 @@ function PullRequestCodeTab({
   const scopeLabel = selectedCommit ? selectedCommit.messageHeadline : "All commits";
   const changeIgnoreWhitespace = (next: boolean) => {
     setIgnoreWhitespace(next);
-    setDraft(null);
     setSelectedLines(null);
   };
   const toolbar = (
@@ -1586,7 +1779,7 @@ function PullRequestCodeTab({
                 const item = items.find(
                   (candidate) => resolveFileDiffPath(candidate.fileDiff) === filePath,
                 );
-                if (item !== undefined) toggleFile(item.id);
+                if (item !== undefined) toggleFile(filePath);
                 return;
               }
             }
@@ -1602,7 +1795,8 @@ function PullRequestCodeTab({
             // indicators on its actual controls.
             className="@container h-full overflow-auto [scrollbar-gutter:stable]"
             containerRef={scrollerRef}
-            viewerRef={setViewer}
+            viewerRef={attachViewer}
+            onScroll={place.onScroll}
             items={items}
             selectedLines={selectedLines}
             onSelectedLinesChange={setSelectedLines}
@@ -1615,11 +1809,13 @@ function PullRequestCodeTab({
             renderHeaderMetadata={renderHeaderMetadata}
             renderAnnotation={renderAnnotation}
             // Find can ask again before the unfolded file arrives, so this unfolds and never folds.
-            onRevealSearchMatch={(item) =>
+            onRevealSearchMatch={(item) => {
+              if (item.type !== "diff") return;
+              const path = resolveFileDiffPath(item.fileDiff);
               setToggledFiles((current) =>
-                toggleFileDiffFoldForViewed(item.id, false, effectiveFoldOverride, current),
-              )
-            }
+                toggleFileDiffFoldForViewed(path, false, effectiveFoldOverride, current),
+              );
+            }}
             unsafeCSSExtra={REPLACE_FILE_COUNTS_CSS}
           />
         </div>
@@ -1643,7 +1839,7 @@ function PullRequestCodeTab({
                       onClick={diffQuery.error !== null ? () => diffQuery.refresh() : loadNextSlice}
                     >
                       {diffQuery.error !== null
-                        ? "Retry"
+                        ? "Try again"
                         : diffQuery.isPending
                           ? "Loading more files…"
                           : "Load more files"}

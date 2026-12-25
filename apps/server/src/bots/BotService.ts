@@ -42,6 +42,7 @@ import {
   registerBotThreadCheck,
   registerKnownBotThreadCheck,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import {
   type BotWakeItem,
   botSendText,
@@ -60,6 +61,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -69,6 +71,7 @@ import { registerEagerCardsCheck } from "../mcp/toolkits/cards/tools.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
+import { SCHEDULE_MESSAGE_PREFIX } from "../scheduledTasks/scheduleMessageId.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { botInstructions } from "./botInstructions.ts";
 import {
@@ -100,7 +103,6 @@ export const BOT_HELD_MAX = 50;
 const DEFAULT_WATCH_EVENTS: ReadonlyArray<BotWatchEvent> = ["finished", "failed", "question"];
 /** Ids written into a wake note's message, so the bot's reply can be told apart from the user's turns. */
 const WAKE_MESSAGE_PREFIX = "message:bot:";
-const ROUTINE_MESSAGE_PREFIX = "scheduled-task-message:";
 const SAFE_ID = /^[a-z0-9][a-z0-9-]{0,47}$/u;
 /** Handled run and request ids per chat, so a repeated event can't wake twice. */
 const SEEN_PER_THREAD = 32;
@@ -156,6 +158,13 @@ interface BotRuntime {
   memory: ReadonlyArray<BotMemoryEntry>;
   watches: ReadonlyArray<BotWatch>;
   held: ReadonlyArray<BotWakeItem>;
+  /**
+   * The id `held` goes out under, saved with it: a server that stopped right after the delivery
+   * sends the same note again under the same id, and the chat takes it once.
+   */
+  noteId: string;
+  /** Its watches file could not be read yet; until it is, nothing may be written over it. */
+  watchesUnread: boolean;
   timer: Fiber.Fiber<void> | null;
   lastWakeAt: number | null;
   /** Last urgent message_bot wake per source chat, breaking instant chat↔bot ping-pong loops. */
@@ -178,15 +187,15 @@ function isPermanentDeliveryError(error: unknown): boolean {
 }
 
 function sameItem(left: BotWakeItem, right: BotWakeItem): boolean {
-  return (
-    left.kind === "event" &&
-    right.kind === "event" &&
-    left.threadId === right.threadId &&
-    left.event === right.event
-  );
+  return left.kind === "event"
+    ? right.kind === "event" && left.threadId === right.threadId && left.event === right.event
+    : left.kind === "routine" && right.kind === "routine" && left.text === right.text;
 }
 
-/** A repeated event for the same chat counts up instead of adding a line. */
+/**
+ * A repeated event for the same chat counts up instead of adding a line, and a routine missed
+ * again and again is one line: hours of them must not push out what chats reported.
+ */
 function addItem(held: ReadonlyArray<BotWakeItem>, item: BotWakeItem): ReadonlyArray<BotWakeItem> {
   const index = held.findIndex((existing) => sameItem(existing, item));
   const next =
@@ -275,29 +284,76 @@ const make = Effect.gen(function* () {
     });
   });
 
+  // In one step, so a full disk or a crash leaves the old notes and not an empty file.
   const writeFile = (id: string, name: string, text: string) =>
-    fileSystem.makeDirectory(botDir(id), { recursive: true }).pipe(
-      Effect.andThen(fileSystem.writeFileString(path.join(botDir(id), name), text)),
-      Effect.mapError(() => fail("write", "Could not save the bot's files.")),
+    writeFileStringAtomically({ filePath: path.join(botDir(id), name), contents: text }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+      Effect.mapError(() => fail("write", "The bot's files could not be saved. Try again.")),
     );
+  /** Null for a file that isn't there. One that can't be read is an error, never an empty file. */
   const readFile = (id: string, name: string) =>
-    fileSystem
-      .readFileString(path.join(botDir(id), name))
-      .pipe(Effect.orElseSucceed(() => null as string | null));
-
-  const saveWatches = (runtime: BotRuntime) =>
-    writeFile(
-      runtime.bot.id,
-      WATCHES_FILE,
-      formatWatches({ watches: runtime.watches, held: runtime.held }),
+    fileSystem.readFileString(path.join(botDir(id), name)).pipe(
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.succeed(null as string | null),
+      ),
+      Effect.retry({ times: 3, schedule: Schedule.spaced("100 millis") }),
     );
-  const saveMemory = (runtime: BotRuntime) =>
-    writeFile(runtime.bot.id, MEMORY_FILE, formatMemory(runtime.memory));
 
+  /** Reads a watches file the start could not, and adds what came in since. Under the lock. */
+  const readUnreadWatches = (runtime: BotRuntime) =>
+    Effect.gen(function* () {
+      if (!runtime.watchesUnread) return;
+      const text = yield* readFile(runtime.bot.id, WATCHES_FILE).pipe(
+        Effect.mapError(() =>
+          fail("unavailable", "The bot's watched chats could not be read. Try again."),
+        ),
+      );
+      const file = text === null ? EMPTY_WATCH_FILE : parseWatches(text);
+      const now = yield* nowMs;
+      runtime.watchesUnread = false;
+      runtime.watches = file.watches.filter((watch) => watchAlive(watch, now));
+      if (runtime.held.length === 0 && file.noteId !== undefined) runtime.noteId = file.noteId;
+      runtime.held = runtime.held.reduce(addItem, file.held.slice(-BOT_HELD_MAX));
+    });
+  const saveWatches = (runtime: BotRuntime) =>
+    readUnreadWatches(runtime).pipe(
+      Effect.andThen(
+        Effect.suspend(() =>
+          writeFile(
+            runtime.bot.id,
+            WATCHES_FILE,
+            formatWatches({
+              watches: runtime.watches,
+              held: runtime.held,
+              noteId: runtime.noteId,
+            }),
+          ),
+        ),
+      ),
+    );
   const loadRuntime = (bot: Bot) =>
     Effect.gen(function* () {
-      const memoryText = yield* readFile(bot.id, MEMORY_FILE);
-      const watchesText = yield* readFile(bot.id, WATCHES_FILE);
+      const readOrNull = (name: string) =>
+        readFile(bot.id, name).pipe(
+          Effect.tapError((cause) =>
+            Effect.logWarning("a bot's file could not be read", { botId: bot.id, name, cause }),
+          ),
+          Effect.orElseSucceed(() => null),
+        );
+      const memoryText = yield* readOrNull(MEMORY_FILE);
+      let watchesUnread = false;
+      const watchesText = yield* readFile(bot.id, WATCHES_FILE).pipe(
+        Effect.catch((cause) => {
+          watchesUnread = true;
+          return Effect.logWarning("a bot's file could not be read", {
+            botId: bot.id,
+            name: WATCHES_FILE,
+            cause,
+          }).pipe(Effect.as(null));
+        }),
+      );
       const file = watchesText === null ? EMPTY_WATCH_FILE : parseWatches(watchesText);
       const now = yield* nowMs;
       return {
@@ -305,6 +361,8 @@ const make = Effect.gen(function* () {
         memory: memoryText === null ? [] : parseMemory(memoryText),
         watches: file.watches.filter((watch) => watchAlive(watch, now)),
         held: file.held.slice(-BOT_HELD_MAX),
+        noteId: file.noteId ?? (yield* uuid),
+        watchesUnread,
         timer: null,
         lastWakeAt: null,
         urgentFrom: new Map(),
@@ -324,7 +382,7 @@ const make = Effect.gen(function* () {
       yield* stopTimer(runtime);
       if (runtime.held.length === 0 || !view.active || runtime.bot.paused) return false;
       const items = runtime.held;
-      const id = yield* uuid;
+      const id = runtime.noteId;
       const outcome = yield* threads
         .dispatch({
           type: "message.dispatch",
@@ -359,6 +417,8 @@ const make = Effect.gen(function* () {
           }),
         );
       if (outcome !== "delivered") {
+        // The chat answers a refused command's id with the same refusal from then on.
+        runtime.noteId = yield* uuid;
         if (outcome === "transient") yield* schedule(runtime, BOT_MIN_WAKE_GAP_MS);
         return false;
       }
@@ -393,6 +453,7 @@ const make = Effect.gen(function* () {
   const enqueue = (runtime: BotRuntime, item: BotWakeItem, urgent: boolean) =>
     Effect.gen(function* () {
       runtime.held = addItem(runtime.held, item);
+      runtime.noteId = yield* uuid;
       yield* saveWatches(runtime).pipe(Effect.ignore);
       if (runtime.bot.paused) {
         yield* publish;
@@ -412,6 +473,26 @@ const make = Effect.gen(function* () {
       return "soon" as const;
     });
 
+  /** Tries an unread watches file until it can be read; the bot watches nothing before that. */
+  const keepReading = (runtime: BotRuntime) =>
+    Effect.sleep("5 seconds").pipe(
+      Effect.andThen(
+        lock.withPermits(1)(
+          Effect.gen(function* () {
+            if (runtimes.get(runtime.bot.id) !== runtime) return;
+            // A save may have read it meanwhile, with updates the last server held.
+            yield* readUnreadWatches(runtime);
+            if (runtime.held.length > 0 && !runtime.bot.paused)
+              yield* schedule(runtime, BOT_BATCH_WINDOW_MS);
+            yield* publish;
+          }),
+        ),
+      ),
+      Effect.retry(Schedule.spaced("30 seconds")),
+      Effect.ignore,
+      Effect.forkIn(scope),
+    );
+
   const remember = (key: string, id: string) => {
     const ids = seen.get(key) ?? [];
     if (ids.includes(id)) return false;
@@ -429,6 +510,8 @@ const make = Effect.gen(function* () {
       case "run.updated": {
         const status = event.payload.status;
         if (status === "completed") return { event: "finished", key: `run:${event.payload.id}` };
+        // The app tries again by itself.
+        if (event.payload.automaticProviderRetry?.status === "scheduled") return null;
         if (status === "failed" || status === "interrupted")
           return { event: "failed", key: `run:${event.payload.id}` };
         return null;
@@ -485,9 +568,17 @@ const make = Effect.gen(function* () {
           ? watchers.filter((runtime) => event.payload.senderThreadId !== runtime.bot.threadId)
           : watchers;
       if (recipients.length === 0) return;
-      if (!remember(threadId, meaning.key)) return;
       const shell = yield* threads.getThreadShell(ThreadId.make(threadId));
       if (shell === null) return;
+      // A failed try whose retry has begun: the retry speaks for the chat, and carries the same mark.
+      if (
+        meaning.event === "failed" &&
+        event.type === "run.updated" &&
+        event.payload.automaticProviderRetry?.status === "started" &&
+        shell.latestRunId !== event.payload.id
+      )
+        return;
+      if (!remember(threadId, meaning.key)) return;
       const detail =
         meaning.event === "finished" && shell.replyPreview
           ? firstLine(shell.replyPreview)
@@ -582,6 +673,7 @@ const make = Effect.gen(function* () {
           // Updates the last server held wait out a fresh window.
           if (runtime.held.length > 0 && !runtime.bot.paused)
             yield* schedule(runtime, BOT_BATCH_WINDOW_MS);
+          if (runtime.watchesUnread) yield* keepReading(runtime);
         }
         if (next.active) yield* startWatcher;
         else yield* stopWatcher;
@@ -613,7 +705,7 @@ const make = Effect.gen(function* () {
     settings
       .modifySettings((current) => Effect.succeed({ bots: { list: update(current.bots.list) } }))
       .pipe(
-        Effect.mapError(() => fail("write", "Could not save Settings > Bots.")),
+        Effect.mapError(() => fail("write", "The bot settings could not be saved. Try again.")),
         Effect.flatMap((saved) => applyView(botsSettings(saved))),
       );
 
@@ -629,7 +721,9 @@ const make = Effect.gen(function* () {
       )
       .pipe(
         Effect.mapError((error) =>
-          error._tag === "BotsError" ? error : fail("write", "Could not save Settings > Bots."),
+          error._tag === "BotsError"
+            ? error
+            : fail("write", "The bot settings could not be saved. Try again."),
         ),
         Effect.flatMap((saved) => applyView(botsSettings(saved))),
       );
@@ -646,7 +740,8 @@ const make = Effect.gen(function* () {
     const clean = text?.trim().slice(0, BOT_PERSONALITY_MAX);
     return clean ? { personality: clean } : {};
   };
-  const dispatchFailure = () => fail("unavailable", "SSHCode could not update the bot's chat.");
+  const dispatchFailure = () =>
+    fail("unavailable", "The bot's chat could not be changed. Try again.");
 
   const create = (operation: Extract<BotOperation, { type: "create" }>) =>
     Effect.gen(function* () {
@@ -665,7 +760,14 @@ const make = Effect.gen(function* () {
       );
       yield* fileSystem
         .makeDirectory(folder, { recursive: true })
-        .pipe(Effect.mapError(() => fail("write", "Could not make the bot's folder.")));
+        .pipe(
+          Effect.mapError(() =>
+            fail(
+              "write",
+              "No folder could be made for the bot. Check that the disk is not full, then try again.",
+            ),
+          ),
+        );
       const bot: Bot = {
         id,
         name,
@@ -742,8 +844,6 @@ const make = Effect.gen(function* () {
           threadId: bot.threadId,
         })
         .pipe(Effect.catchCause(() => Effect.void));
-      if (SAFE_ID.test(botId))
-        yield* fileSystem.remove(botDir(botId), { recursive: true }).pipe(Effect.ignore);
       // Its routines go with it; a schedule can't wake a chat that no longer exists.
       if (Option.isSome(scheduledTasks)) {
         const tasks = yield* scheduledTasks.value
@@ -756,6 +856,9 @@ const make = Effect.gen(function* () {
         );
       }
       yield* writeList((list) => list.filter((candidate) => candidate.id !== botId));
+      // Last: an update that arrives before the bot is gone would write its folder again.
+      if (SAFE_ID.test(botId))
+        yield* fileSystem.remove(botDir(botId), { recursive: true }).pipe(Effect.ignore);
       return {} satisfies BotOperationResult;
     });
 
@@ -796,7 +899,8 @@ const make = Effect.gen(function* () {
           return latest.list.map((bot) => (bot.id === current.id ? savedBot : bot));
         }),
       );
-      if (savedBot.name !== current.name)
+      // Also for an unchanged name: the try before may have saved it and failed here.
+      if (operation.name !== undefined)
         yield* threads
           .dispatch({
             type: "thread.metadata.update",
@@ -836,7 +940,14 @@ const make = Effect.gen(function* () {
   const editMemory = (runtime: BotRuntime, input: Parameters<BotService["Service"]["memory"]>[1]) =>
     lock.withPermits(1)(
       Effect.gen(function* () {
-        let memory = [...runtime.memory];
+        // The file is the truth: the user may have edited it by hand, or it could not be read
+        // when the server started.
+        const saved = yield* readFile(runtime.bot.id, MEMORY_FILE).pipe(
+          Effect.mapError(() =>
+            fail("unavailable", "The bot's notes could not be read. Try again."),
+          ),
+        );
+        let memory = [...(saved === null ? runtime.memory : parseMemory(saved))];
         const clean = (text: string) => clipText(text, BOT_MEMORY_ENTRY_MAX);
         if (input.remove !== undefined)
           memory = memory.filter((entry) => entry.id !== input.remove);
@@ -852,8 +963,9 @@ const make = Effect.gen(function* () {
           const text = clean(input.add);
           if (text) memory.push({ id: `m${(yield* uuid).slice(0, 6)}`, at: yield* today, text });
         }
-        runtime.memory = memory.slice(-MEMORY_MAX_ENTRIES);
-        yield* saveMemory(runtime);
+        const next = memory.slice(-MEMORY_MAX_ENTRIES);
+        yield* writeFile(runtime.bot.id, MEMORY_FILE, formatMemory(next));
+        runtime.memory = next;
         yield* publish;
         return runtime.memory;
       }),
@@ -901,6 +1013,7 @@ const make = Effect.gen(function* () {
       }
       yield* lock.withPermits(1)(
         Effect.gen(function* () {
+          yield* readUnreadWatches(runtime);
           const checkNow = yield* nowMs;
           const kept = runtime.watches.filter(
             (existing) => watchAlive(existing, checkNow) && !targets.includes(existing.threadId),
@@ -926,6 +1039,7 @@ const make = Effect.gen(function* () {
   const unwatchFor = (runtime: BotRuntime, threadIds: ReadonlyArray<string>) =>
     lock.withPermits(1)(
       Effect.gen(function* () {
+        yield* readUnreadWatches(runtime);
         const now = yield* nowMs;
         runtime.watches = runtime.watches.filter(
           (watch) => watchAlive(watch, now) && !threadIds.includes(watch.threadId),
@@ -993,7 +1107,8 @@ const make = Effect.gen(function* () {
         .pipe(Effect.orElseSucceed(() => null));
       if (shell === null || shell.deletedAt !== null)
         return yield* fail("notFound", "That chat no longer exists.");
-      const id = yield* uuid;
+      // Sent again after a lost answer it is the same command, which the chat answers from its receipt.
+      const id = operation.clientRequestId ?? (yield* uuid);
       yield* threads
         .dispatch({
           type: "message.dispatch",
@@ -1061,8 +1176,16 @@ const make = Effect.gen(function* () {
       if (!destructiveWakeTool && !answersQuestion) return undefined;
       const records = yield* threads
         .getThreadRecords(runtime.bot.threadId, ["runs", "messages"], { activeRunsOnly: true })
-        .pipe(Effect.orElseSucceed(() => null));
-      const run = records?.runs.find(
+        .pipe(
+          Effect.retry({ times: 3, schedule: Schedule.spaced("200 millis") }),
+          Effect.tapError((cause) =>
+            Effect.logWarning("a bot's turn could not be checked", { toolName, cause }),
+          ),
+          Effect.orElseSucceed(() => null),
+        );
+      if (records === null)
+        return "SSHCode could not check whether the user started this turn, so nothing was done. Try again.";
+      const run = records.runs.find(
         (candidate) =>
           candidate.status === "running" ||
           candidate.status === "waiting" ||
@@ -1073,7 +1196,7 @@ const make = Effect.gen(function* () {
       if (
         answersQuestion &&
         (run.userMessageId.startsWith(WAKE_MESSAGE_PREFIX) ||
-          run.userMessageId.startsWith(ROUTINE_MESSAGE_PREFIX))
+          run.userMessageId.startsWith(SCHEDULE_MESSAGE_PREFIX))
       ) {
         return "Answering other chats' questions is off for this bot in Settings > Bots. Ask the user first.";
       }
@@ -1123,14 +1246,17 @@ const make = Effect.gen(function* () {
     subscribe: () => SubscriptionRef.changes(state),
     mutate: (operation) => {
       switch (operation.type) {
+        // A phone that goes to sleep drops its line, which interrupts the call. These change the
+        // settings, a chat and a folder: half of it would leave a chat without its bot, or a
+        // bot without its chat.
         case "create":
-          return create(operation);
+          return create(operation).pipe(Effect.uninterruptible);
         case "update":
-          return requireOn.pipe(Effect.andThen(update(operation)));
+          return requireOn.pipe(Effect.andThen(update(operation)), Effect.uninterruptible);
         case "pause":
           return requireOn.pipe(Effect.andThen(setPaused(operation.botId, operation.paused)));
         case "delete":
-          return remove(operation.botId);
+          return remove(operation.botId).pipe(Effect.uninterruptible);
         case "memory":
           return requireOn.pipe(
             Effect.andThen(requireBot(operation.botId)),

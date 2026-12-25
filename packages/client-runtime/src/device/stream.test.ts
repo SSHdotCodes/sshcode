@@ -524,6 +524,43 @@ describe("shared device stream readiness and recovery", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("lets go of keys whose release the browser never reports", async () => {
+    const { client, sockets } = recoveryFixture();
+    client.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const socket = sockets[0]!;
+    socket.onmessage?.({ data: Uint8Array.of(0x83).buffer });
+    const sent = () => {
+      const keys = socket.send.mock.calls.map(([packet]) => {
+        const { type, usage } = JSON.parse(
+          new TextDecoder().decode((packet as Uint8Array).slice(1)),
+        );
+        return `${type} ${usage}`;
+      });
+      socket.send.mockClear();
+      return keys;
+    };
+    const key = (code: string, phase: "down" | "up") =>
+      client.sendKey({ code } as KeyboardEvent, phase);
+
+    // Shift+Cmd+R on a Mac: no key-up for R, only for Command.
+    key("ShiftLeft", "down");
+    key("KeyR", "down");
+    key("MetaLeft", "up");
+    expect(sent()).toEqual(["down 225", "down 21", "up 21", "up 227"]);
+
+    // The keyboard goes elsewhere while Shift is still down.
+    client.releaseKeys();
+    client.releaseKeys();
+    expect(sent()).toEqual(["up 225"]);
+
+    key("KeyA", "down");
+    key("KeyA", "up");
+    key("KeyB", "down");
+    client.stop();
+    expect(sent()).toEqual(["down 4", "up 4", "down 5", "up 5"]);
+  });
+
   it("requires admission on each iOS socket and does not mistake config for admission", async () => {
     const { client, sockets, events, imageReady } = recoveryFixture();
     client.start();
@@ -649,6 +686,62 @@ describe("shared device stream readiness and recovery", () => {
     client.stop();
   });
 
+  it("keeps fixed Duo panels that show video although the main feed never came back", async () => {
+    const { client, sockets, events, videoBodies, decodedFrame, decoders } = recoveryFixture(
+      "ios",
+      false,
+    );
+    client.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const json = new TextEncoder().encode(
+      JSON.stringify({
+        width: 2007,
+        height: 2853,
+        orientation: "portrait",
+        screenId: 3,
+        supportsHingeAngle: true,
+      }),
+    );
+    sockets[0]!.onmessage?.({ data: Uint8Array.of(0x82, ...json).buffer });
+    const present = () => true;
+    client.setDuoPanels({ cover: { present }, inner: { present } });
+    await vi.advanceTimersByTimeAsync(0);
+    // Both panels: a codec description, then the first decoded frame.
+    for (const panel of [1, 2]) {
+      videoBodies[panel]!.enqueue(new Uint8Array([0, 0, 0, 5, 1, 1, 0x64, 0, 0x1f]));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(decoders).toHaveLength(panel);
+      decodedFrame();
+    }
+    expect(events.onStatus).toHaveBeenLastCalledWith("streaming", undefined);
+    for (let passed = 0; passed < 20; passed += 10) {
+      await vi.advanceTimersByTimeAsync(10_000);
+      videoBodies[2]!.enqueue(new Uint8Array(1));
+      videoBodies[1]!.enqueue(new Uint8Array(1));
+    }
+    expect(events.onStatus).not.toHaveBeenCalledWith("error", expect.anything());
+    client.stop();
+  });
+
+  it("types with the number pad and moves with Home, End and the page keys", async () => {
+    const { client, sockets } = recoveryFixture();
+    client.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const socket = sockets[0]!;
+    socket.onmessage?.({ data: Uint8Array.of(0x83).buffer });
+    const usages = ["Numpad1", "Numpad9", "Numpad0", "NumpadDecimal", "NumpadEnter"]
+      .concat("Home", "PageUp", "End", "PageDown", "IntlBackslash")
+      .map((code) => {
+        socket.send.mockClear();
+        client.sendKey({ code } as KeyboardEvent, "down");
+        const packet = socket.send.mock.lastCall?.[0] as Uint8Array | undefined;
+        return packet && JSON.parse(new TextDecoder().decode(packet.slice(1))).usage;
+      });
+    // USB HID usage tables, page 7.
+    expect(usages).toEqual([0x59, 0x61, 0x62, 0x63, 0x58, 0x4a, 0x4b, 0x4d, 0x4e, 0x64]);
+    client.stop();
+  });
+
   it("waits for actual MJPEG dimensions without requiring a multipart load event", async () => {
     const { client, events, image } = recoveryFixture();
     client.start();
@@ -677,6 +770,30 @@ describe("shared device stream readiness and recovery", () => {
     client.stop();
     expect(image.src).toBe("");
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("loads the MJPEG picture again when the simulator helper came back", async () => {
+    const { client, sockets, image, imageReady, events } = recoveryFixture();
+    client.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const admit = (index: number) =>
+      sockets[index]!.onmessage?.({ data: Uint8Array.of(0x83).buffer });
+    admit(0);
+    imageReady();
+    expect(events.onStatus).toHaveBeenLastCalledWith("streaming", undefined);
+    const first = image.src;
+
+    // Chrome reports no event for a multipart picture that ended, and shows it again for the
+    // same address without asking the server.
+    sockets[0]!.onclose?.({ code: 1000, reason: "helper restarted" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    admit(1);
+    expect(image.src).toContain("stream.mjpeg");
+    expect(image.src).not.toBe(first);
+    expect(events.onStatus).toHaveBeenLastCalledWith("connecting", undefined);
+    imageReady();
+    expect(events.onStatus).toHaveBeenLastCalledWith("streaming", undefined);
+    client.stop();
   });
 
   it("stops input and video on an image error without treating it as expired credentials", async () => {
@@ -781,7 +898,7 @@ describe("shared device stream readiness and recovery", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(events.onStatus).toHaveBeenLastCalledWith(
       "error",
-      expect.stringContaining("cannot decode"),
+      expect.stringContaining("cannot show the video"),
     );
     expect(sockets[0]!.close).toHaveBeenCalledOnce();
     expect(events.onMjpegFallback).not.toHaveBeenCalled();

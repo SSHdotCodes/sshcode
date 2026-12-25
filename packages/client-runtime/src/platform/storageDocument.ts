@@ -67,21 +67,41 @@ export function salvageConnectionCatalog(raw: string): ConnectionCatalogDocument
   } catch {
     return null;
   }
-  if (parsed === null || typeof parsed !== "object") return null;
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const saved = parsed as Record<string, unknown>;
+  if (saved.schemaVersion !== 1 || !Array.isArray(saved.targets)) return null;
+  const targets = readableTargets(saved.targets);
+  const environmentIds = new Set(targets.map((target) => target.environmentId));
+  const connectionIds = new Set(targets.flatMap((target) => connectionIdOf(target) ?? []));
   return {
     schemaVersion: 1,
-    targets: readableTargets(saved.targets),
-    profiles: readableProfiles(saved.profiles),
-    credentials: readableCredentials(saved.credentials),
-    remoteDpopTokens: readableTokens(saved.remoteDpopTokens),
-    disabledEnvironmentIds: readableEnvironmentIds(saved.disabledEnvironmentIds),
+    targets,
+    profiles: readableProfiles(saved.profiles).filter((profile) =>
+      connectionIds.has(profile.connectionId),
+    ),
+    credentials: readableCredentials(saved.credentials).filter((entry) =>
+      connectionIds.has(entry.connectionId),
+    ),
+    remoteDpopTokens: readableTokens(saved.remoteDpopTokens).filter((token) =>
+      environmentIds.has(token.environmentId),
+    ),
+    disabledEnvironmentIds: readableEnvironmentIds(saved.disabledEnvironmentIds).filter((id) =>
+      environmentIds.has(id),
+    ),
     ...(saved.restingEnvironmentIds === undefined
       ? {}
-      : { restingEnvironmentIds: readableEnvironmentIds(saved.restingEnvironmentIds) }),
+      : {
+          restingEnvironmentIds: readableEnvironmentIds(saved.restingEnvironmentIds).filter((id) =>
+            environmentIds.has(id),
+          ),
+        }),
     ...(saved.githubRoutingPermissions === undefined
       ? {}
-      : { githubRoutingPermissions: readableGitHubPermissions(saved.githubRoutingPermissions) }),
+      : {
+          githubRoutingPermissions: readableGitHubPermissions(
+            saved.githubRoutingPermissions,
+          ).filter((permission) => environmentIds.has(permission.environmentId)),
+        }),
   };
 }
 

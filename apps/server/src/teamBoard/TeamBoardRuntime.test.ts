@@ -172,6 +172,7 @@ it.effect(
                     inspected.add(cwd);
                     let stdout = `${base}\n`;
                     if (args.includes("--git-common-dir")) stdout = "/lab/.git\n";
+                    else if (args.includes("--show-toplevel")) stdout = `${cwd}\n`;
                     else if (args.includes("status")) {
                       stdout = `# branch.oid ${base}\0`;
                       if (cwd !== "/lab/root" || outsideEdited) stdout += dirty("settings.ts");

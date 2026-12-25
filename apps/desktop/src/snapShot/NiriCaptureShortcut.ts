@@ -49,13 +49,13 @@ export async function startNiriCaptureShortcut(
       failure,
       new Promise<never>((_, reject) => {
         timer = setTimeout(
-          () => reject(new Error("Niri capture shortcut registration timed out.")),
+          () => reject(new Error("Niri took too long to set the capture shortcut. Try again.")),
           5_000,
         );
       }),
     ]);
     if (result !== RequestNameReply.PRIMARY_OWNER)
-      throw new Error("Another SSHCode instance already owns the capture shortcut.");
+      throw new Error("Another SSHCode already owns the capture shortcut.");
     return close;
   } catch (error) {
     close();

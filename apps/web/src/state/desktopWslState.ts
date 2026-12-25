@@ -14,7 +14,7 @@ class DesktopWslStateUnavailableError extends Schema.TaggedError<DesktopWslState
   {},
 ) {
   override get message(): string {
-    return "Desktop WSL state is unavailable.";
+    return "WSL can only be set up in the SSHCode desktop app on Windows.";
   }
 }
 
@@ -23,7 +23,7 @@ class DesktopWslStateLoadError extends Schema.TaggedError<DesktopWslStateLoadErr
   { cause: Schema.Defect() },
 ) {
   override get message(): string {
-    return "Failed to load WSL state.";
+    return "The WSL settings could not be read. Try again.";
   }
 }
 

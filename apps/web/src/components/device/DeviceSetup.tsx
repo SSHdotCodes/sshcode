@@ -64,6 +64,7 @@ export function DeviceSetup(props: {
   const list = useAtomCommand(deviceEnvironment.list, { reportFailure: false });
   const [pending, setPending] = useState<"hub" | "check" | "agent" | "complete" | null>(null);
   const [step, setStep] = useState(0);
+  const [checkFailed, setCheckFailed] = useState(false);
   const enabled = props.state.hostStatus !== "disabled";
   const busy = props.state.hostStatus === "installing" || props.state.hostStatus === "starting";
   const localPlatformsUnavailable = props.state.hosts.some(
@@ -130,12 +131,14 @@ export function DeviceSetup(props: {
             <DevicePlatformSetup
               state={props.state}
               checking={pending === "check"}
+              failed={checkFailed}
               disabled={!enabled || busy || pending !== null}
-              onCheck={() => {
+              onCheck={async () => {
                 setPending("check");
-                void list({ environmentId: props.environmentId, input: {} }).finally(() =>
-                  setPending(null),
-                );
+                setCheckFailed(false);
+                const result = await list({ environmentId: props.environmentId, input: {} });
+                setCheckFailed(result._tag === "Failure");
+                setPending(null);
               }}
             />
           </section>
@@ -233,6 +236,7 @@ export function DeviceHubSetupStatus({
 function DevicePlatformSetup(props: {
   readonly state: DeviceServiceState;
   readonly checking: boolean;
+  readonly failed: boolean;
   readonly disabled: boolean;
   readonly onCheck: () => void;
 }) {
@@ -247,6 +251,11 @@ function DevicePlatformSetup(props: {
         {props.checking ? <Spinner size="xs" /> : null}
         {props.checking ? "Checking…" : "Check again"}
       </Button>
+      {props.failed ? (
+        <p role="alert" className="text-xs text-destructive">
+          Could not check this computer. Try again.
+        </p>
+      ) : null}
     </div>
   );
 }

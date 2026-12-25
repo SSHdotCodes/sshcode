@@ -9,7 +9,7 @@ import {
   UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import { recentUsageRunOut } from "@t3tools/shared/usageLimitForecast";
-import { formatCompactUsageBalance } from "@t3tools/shared/usageLimits";
+import { currentResetCredits, formatCompactUsageBalance } from "@t3tools/shared/usageLimits";
 import * as Schema from "effect/Schema";
 import * as DateTime from "effect/DateTime";
 import { accountUnavailable } from "../provider/accountAvailability.ts";
@@ -330,7 +330,7 @@ function reading(
       ...(runOutInMinutes === undefined ? {} : { runOutInMinutes }),
     };
   });
-  const credits = limits.resetCredits;
+  const credits = currentResetCredits(limits.resetCredits, now);
   const pace = paceGuidance(limits, stale, now);
   return {
     checkedAt: limits.checkedAt,

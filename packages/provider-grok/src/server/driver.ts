@@ -22,11 +22,7 @@ import {
   enrichGrokSnapshot,
 } from "./status.ts";
 import { grokUsageReader } from "./usage.ts";
-import {
-  type GrokIdentityCache,
-  readGrokEmail,
-  readGrokUsageLimits,
-} from "./usageLimits.ts";
+import { type GrokIdentityCache, readGrokEmail, readGrokUsageLimits } from "./usageLimits.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import { type ProviderDriver, type ProviderInstance } from "@t3tools/provider-core/server/driver";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
@@ -140,7 +136,8 @@ export const GrokDriver: ProviderDriver<
             new ProviderDriverError({
               driver: DRIVER_KIND,
               instanceId,
-              detail: "Failed to read Grok continuation settings.",
+              detail:
+                "The Grok settings of this account could not be read. Check them in Settings › Providers.",
               cause,
             }),
         ),
@@ -215,7 +212,7 @@ export const GrokDriver: ProviderDriver<
             new ProviderDriverError({
               driver: DRIVER_KIND,
               instanceId,
-              detail: "Failed to build Grok orchestration adapter.",
+              detail: "SSHCode could not set up Grok. It tries again by itself.",
               cause,
             }),
         ),
@@ -248,7 +245,9 @@ export const GrokDriver: ProviderDriver<
       const checkProvider = checkGrokProviderStatus(effectiveConfig, processEnv, cwd).pipe(
         Effect.flatMap((snapshot) => {
           canReadUsageLimits =
-            effectiveConfig.enabled && snapshot.installed && snapshot.auth.status === "authenticated";
+            effectiveConfig.enabled &&
+            snapshot.installed &&
+            snapshot.auth.status === "authenticated";
           return canReadUsageLimits
             ? readEmail.pipe(
                 Effect.map((email) => ({
@@ -266,9 +265,7 @@ export const GrokDriver: ProviderDriver<
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       );
       const checkUsageLimits = Effect.suspend(() =>
-        effectiveConfig.enabled && canReadUsageLimits
-          ? readUsageLimits
-          : Effect.succeed(undefined),
+        effectiveConfig.enabled && canReadUsageLimits ? readUsageLimits : Effect.succeed(undefined),
       );
 
       const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
@@ -303,7 +300,7 @@ export const GrokDriver: ProviderDriver<
             new ProviderDriverError({
               driver: DRIVER_KIND,
               instanceId,
-              detail: "Failed to build Grok snapshot.",
+              detail: "SSHCode could not set up Grok. It tries again by itself.",
               cause,
             }),
         ),
@@ -320,7 +317,7 @@ export const GrokDriver: ProviderDriver<
                     new ProviderDriverError({
                       driver: DRIVER_KIND,
                       instanceId,
-                      detail: `Failed to discover Grok skills for '${workspaceCwd}'`,
+                      detail: "The Grok skills of this project could not be read. Try again.",
                       cause,
                     }),
                 ),
@@ -346,7 +343,7 @@ export const GrokDriver: ProviderDriver<
             new ProviderDriverError({
               driver: DRIVER_KIND,
               instanceId,
-              detail: "Failed to build Grok sign-in.",
+              detail: "The Grok sign-in could not be set up. Try again.",
               cause,
             }),
         ),

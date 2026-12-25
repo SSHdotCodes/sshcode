@@ -1,4 +1,4 @@
-import { assert, it } from "@effect/vitest";
+import { assert, it, vi } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   EventId,
@@ -12,6 +12,8 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import { delegatedTaskHandle } from "@t3tools/shared/delegatedTaskHandle";
+import * as SessionBoxes from "@t3tools/shared/replyAttention";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as DateTime from "effect/DateTime";
@@ -57,6 +59,9 @@ it.effect(
           store.getSignedOutStops({ since: now, messagePrefix: "signed out" }),
           events.latestApplicationSequence,
           store.getExecutionResources(undefined, true),
+          // A start looks at every subagent there ever was.
+          store.getRecoveryThreadIds("subagent-results"),
+          store.getThreadWorktreePaths(),
         ]).pipe(
           Effect.withTracer(tracer),
           Effect.provideService(Statement.SpanPropagationEnabled, true),
@@ -65,7 +70,7 @@ it.effect(
           spans
             .filter((span) => span.name === "sqlite")
             .map((span) => span.attributes.get("db.connection")),
-          Array(6).fill("reader"),
+          Array(8).fill("reader"),
         );
         // Retry finds failed runs by status. The other sweeps already have
         // candidate run IDs from the sparse error index.
@@ -509,116 +514,124 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+/** A chat and, with a reply, the one finished turn that gave it. */
+const applyChat = Effect.fn("applyChat")(function* (chat: {
+  readonly id: ThreadId;
+  readonly parentThreadId?: ThreadId;
+  readonly reply?: string;
+  readonly working?: boolean;
+  readonly taskId?: NodeId;
+}) {
+  const store = yield* ProjectionStore.ProjectionStoreV2;
+  const now = yield* DateTime.now;
+  const instanceId = ProviderInstanceId.make("codex");
+  const modelSelection = { instanceId, model: "gpt-5.1-codex" };
+  const driver = ProviderDriverKind.make("codex");
+  const { id: threadId, parentThreadId = null } = chat;
+  yield* store.apply({
+    id: EventId.make(`event:${threadId}`),
+    type: "thread.created",
+    threadId,
+    occurredAt: now,
+    payload: {
+      createdBy: parentThreadId === null ? "user" : "agent",
+      creationSource: parentThreadId === null ? "web" : "mcp",
+      id: threadId,
+      projectId: ProjectId.make("project:family-box"),
+      title: threadId,
+      providerInstanceId: instanceId,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      activeProviderThreadId: null,
+      lineage: {
+        parentThreadId,
+        relationshipToParent: parentThreadId === null ? null : "subagent",
+        rootThreadId: parentThreadId ?? threadId,
+      },
+      forkedFrom: chat.taskId === undefined ? null : { type: "node", nodeId: chat.taskId },
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      lastVisitedAt: null,
+      deletedAt: null,
+    },
+  });
+  if (chat.reply === undefined) return;
+  const runId = RunId.make(`run:${threadId}`);
+  const nodeId = NodeId.make(`node:${threadId}`);
+  yield* store.apply({
+    id: EventId.make(`event:run:${threadId}`),
+    type: "run.created",
+    threadId,
+    runId,
+    nodeId,
+    driver,
+    providerInstanceId: instanceId,
+    occurredAt: now,
+    payload: {
+      id: runId,
+      threadId,
+      ordinal: 1,
+      providerInstanceId: instanceId,
+      modelSelection,
+      providerThreadId: null,
+      userMessageId: MessageId.make(`message:task:${threadId}`),
+      rootNodeId: nodeId,
+      activeAttemptId: null,
+      status: chat.working === true ? "running" : "completed",
+      requestedAt: now,
+      startedAt: now,
+      completedAt: chat.working === true ? null : now,
+      checkpointId: null,
+      contextHandoffId: null,
+    },
+  });
+  yield* store.apply({
+    id: EventId.make(`event:reply:${threadId}`),
+    type: "turn-item.updated",
+    threadId,
+    runId,
+    nodeId,
+    driver,
+    occurredAt: now,
+    payload: {
+      threadId,
+      runId,
+      nodeId,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      title: null,
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+      id: TurnItemId.make(`item:reply:${threadId}`),
+      ordinal: 1,
+      status: "completed",
+      type: "assistant_message",
+      messageId: MessageId.make(`message:reply:${threadId}`),
+      text: chat.reply,
+      streaming: false,
+    },
+  });
+});
+
 it.effect("keeps an idle subagent's reply preview on a family read", () =>
   Effect.gen(function* () {
     const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
     const database = Sqlite.layerFromPath(dir + "/family.sqlite");
     yield* Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;
-      const now = yield* DateTime.now;
-      const instanceId = ProviderInstanceId.make("codex");
-      const modelSelection = { instanceId, model: "gpt-5.1-codex" };
-      const driver = ProviderDriverKind.make("codex");
       const rootId = ThreadId.make("thread:family-box:root");
       const childId = ThreadId.make("thread:family-box:child");
-      const runId = RunId.make("run:family-box:child");
-      const nodeId = NodeId.make("node:family-box:child");
-      const threadPayload = (id: ThreadId, parentThreadId: ThreadId | null) =>
-        ({
-          createdBy: parentThreadId === null ? "user" : "agent",
-          creationSource: parentThreadId === null ? "web" : "mcp",
-          id,
-          projectId: ProjectId.make("project:family-box"),
-          title: id,
-          providerInstanceId: instanceId,
-          modelSelection,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-          activeProviderThreadId: null,
-          lineage: {
-            parentThreadId,
-            relationshipToParent: parentThreadId === null ? null : "subagent",
-            rootThreadId: rootId,
-          },
-          forkedFrom: null,
-          createdAt: now,
-          updatedAt: now,
-          archivedAt: null,
-          settledOverride: null,
-          settledAt: null,
-          lastVisitedAt: null,
-          deletedAt: null,
-        }) as const;
-      for (const [id, parentThreadId] of [
-        [rootId, null],
-        [childId, rootId],
-      ] as const) {
-        yield* store.apply({
-          id: EventId.make(`event:family-box:${id}`),
-          type: "thread.created",
-          threadId: id,
-          occurredAt: now,
-          payload: threadPayload(id, parentThreadId),
-        });
-      }
-      yield* store.apply({
-        id: EventId.make("event:family-box:run"),
-        type: "run.created",
-        threadId: childId,
-        runId,
-        nodeId,
-        driver,
-        providerInstanceId: instanceId,
-        occurredAt: now,
-        payload: {
-          id: runId,
-          threadId: childId,
-          ordinal: 1,
-          providerInstanceId: instanceId,
-          modelSelection,
-          providerThreadId: null,
-          userMessageId: MessageId.make("message:family-box:task"),
-          rootNodeId: nodeId,
-          activeAttemptId: null,
-          status: "completed",
-          requestedAt: now,
-          startedAt: now,
-          completedAt: now,
-          checkpointId: null,
-          contextHandoffId: null,
-        },
-      });
-      yield* store.apply({
-        id: EventId.make("event:family-box:reply"),
-        type: "turn-item.updated",
-        threadId: childId,
-        runId,
-        nodeId,
-        driver,
-        occurredAt: now,
-        payload: {
-          threadId: childId,
-          runId,
-          nodeId,
-          providerThreadId: null,
-          providerTurnId: null,
-          nativeItemRef: null,
-          parentItemId: null,
-          title: null,
-          startedAt: now,
-          completedAt: now,
-          updatedAt: now,
-          id: TurnItemId.make("item:family-box:reply"),
-          ordinal: 1,
-          status: "completed",
-          type: "assistant_message",
-          messageId: MessageId.make("message:family-box:reply"),
-          text: "Child finished.",
-          streaming: false,
-        },
-      });
+      yield* applyChat({ id: rootId });
+      yield* applyChat({ id: childId, parentThreadId: rootId, reply: "Child finished." });
 
       // The slim shell leaves the idle child to its family, whose row then stands in for it.
       const slim = yield* store.getShellSnapshot({ location: "active", omitIdleSubagents: "all" });
@@ -634,6 +647,185 @@ it.effect("keeps an idle subagent's reply preview on a family read", () =>
         family.threads.find((thread) => thread.id === childId)?.replyPreview,
         "Child finished.",
       );
+    }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(database))));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("lists a finished subagent while its own subagent's result is on its way", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const rootId = ThreadId.make("thread:delivery:root");
+    const childId = ThreadId.make("thread:delivery:child");
+    const grandchildId = ThreadId.make("thread:delivery:grandchild");
+    yield* applyChat({ id: rootId });
+    yield* applyChat({ id: childId, parentThreadId: rootId, reply: "Started a subagent." });
+    yield* applyChat({ id: grandchildId, parentThreadId: childId, reply: "All checked." });
+    const now = yield* DateTime.now;
+    const taskId = NodeId.make("node:delivery:task");
+    const report = (state: "pending" | "claimed" | "delivered") =>
+      store.apply({
+        id: EventId.make(`event:delivery:${state}`),
+        type: "subagent.updated",
+        threadId: childId,
+        nodeId: taskId,
+        occurredAt: now,
+        payload: {
+          id: taskId,
+          threadId: childId,
+          runId: RunId.make(`run:${childId}`),
+          parentNodeId: NodeId.make(`node:${childId}`),
+          origin: "app_owned",
+          createdBy: "agent",
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerThreadId: null,
+          childThreadId: grandchildId,
+          nativeTaskRef: null,
+          prompt: "Check it",
+          title: null,
+          model: null,
+          status: "completed",
+          completionDelivery: { state, observedByRunId: null },
+          result: "All checked.",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+        },
+      });
+    const listed = store
+      .getShellSnapshot({ location: "active", omitIdleSubagents: "all" })
+      .pipe(Effect.map(({ threads }) => threads.map((thread) => thread.id).toSorted()));
+    for (const state of ["pending", "claimed"] as const) {
+      yield* report(state);
+      assert.deepEqual(yield* listed, [childId, rootId]);
+    }
+    yield* report("delivered");
+    assert.deepEqual(yield* listed, [rootId]);
+  }).pipe(
+    Effect.provide(
+      ProjectionStore.layer.pipe(
+        Layer.provideMerge(Sqlite.layerMemory),
+        Layer.provide(NodeServices.layer),
+      ),
+    ),
+  ),
+);
+
+it.effect("lists the finished subagent a chat still waits for", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const rootId = ThreadId.make("thread:named-wait:root");
+    const childId = ThreadId.make("thread:named-wait:child");
+    const taskId = NodeId.make("node:named-wait:task");
+    const now = yield* DateTime.now;
+    yield* applyChat({ id: rootId, reply: "Waiting.", working: true });
+    yield* applyChat({ id: childId, parentThreadId: rootId, taskId, reply: "All checked." });
+    yield* applyChat({
+      id: ThreadId.make("thread:named-wait:other"),
+      parentThreadId: rootId,
+      reply: "Also done.",
+    });
+    yield* store.apply({
+      id: EventId.make("event:named-wait:task"),
+      type: "subagent.updated",
+      threadId: rootId,
+      nodeId: taskId,
+      occurredAt: now,
+      payload: {
+        id: taskId,
+        threadId: rootId,
+        runId: RunId.make(`run:${rootId}`),
+        parentNodeId: NodeId.make(`node:${rootId}`),
+        origin: "app_owned",
+        createdBy: "agent",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerThreadId: null,
+        childThreadId: childId,
+        nativeTaskRef: null,
+        prompt: "Check it",
+        title: null,
+        model: null,
+        status: "completed",
+        result: "All checked.",
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+      },
+    });
+    const wait = (threadId: string, status: "running" | "completed") =>
+      store.apply({
+        id: EventId.make(`event:named-wait:${threadId}:${status}`),
+        type: "turn-item.updated",
+        threadId: rootId,
+        occurredAt: now,
+        payload: {
+          id: TurnItemId.make("item:named-wait"),
+          threadId: rootId,
+          runId: RunId.make(`run:${rootId}`),
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 2,
+          status,
+          title: null,
+          startedAt: now,
+          completedAt: status === "completed" ? now : null,
+          updatedAt: now,
+          type: "dynamic_tool",
+          toolName: "mcp__t3-code__t3_thread_wait",
+          input: { threadId },
+        },
+      });
+    const listed = store
+      .getShellSnapshot({ location: "active", omitIdleSubagents: "all" })
+      .pipe(Effect.map(({ threads }) => threads.map((thread) => thread.id).toSorted()));
+    for (const reference of [childId, `t3-thread://v1/${childId}`, delegatedTaskHandle(taskId)]) {
+      yield* wait(reference, "running");
+      assert.deepEqual(yield* listed, [childId, rootId]);
+    }
+    yield* wait(childId, "completed");
+    assert.deepEqual(yield* listed, [rootId]);
+  }).pipe(
+    Effect.provide(
+      ProjectionStore.layer.pipe(
+        Layer.provideMerge(Sqlite.layerMemory),
+        Layer.provide(NodeServices.layer),
+      ),
+    ),
+  ),
+);
+
+it.effect("lets other work run while the first list after a start sorts every chat's reply", () =>
+  Effect.gen(function* () {
+    const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+    const database = Sqlite.layerFromPath(dir + "/replies.sqlite");
+    yield* Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const chats = 170;
+      for (let n = 0; n < chats; n++)
+        yield* applyChat({ id: ThreadId.make(`thread:reply:${n}`), reply: "Shall I go on?" });
+      const sort = vi.spyOn(SessionBoxes, "sessionBoxAttention");
+      yield* Effect.addFinalizer(() => Effect.sync(() => sort.mockRestore()));
+      // Other work: it takes every turn it gets and notes how many replies were sorted since.
+      let longest = 0;
+      const other = yield* Effect.gen(function* () {
+        let seen = 0;
+        while (true) {
+          longest = Math.max(longest, sort.mock.calls.length - seen);
+          seen = sort.mock.calls.length;
+          yield* Effect.yieldNow;
+        }
+      }).pipe(Effect.forkChild);
+      const { threads } = yield* store.getShellSnapshot();
+      yield* Effect.yieldNow;
+      yield* Fiber.interrupt(other);
+      assert.lengthOf(threads, chats);
+      assert.isTrue(threads.every((thread) => thread.replyAttention !== null));
+      assert.lengthOf(sort.mock.calls, chats);
+      assert.isAtMost(longest, 50);
     }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(database))));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
@@ -768,7 +960,7 @@ it.effect(
         });
         for (const [needle, lookups] of [
           [
-            "$.promptRecoveryOfRunId",
+            "Messages of those runs",
             ["messages_1 (message_id=?)", "messages_compact_idx (thread_id=?)"],
           ],
           ["$.attachments", ["messages_latest_user_idx (thread_id=?)"]],

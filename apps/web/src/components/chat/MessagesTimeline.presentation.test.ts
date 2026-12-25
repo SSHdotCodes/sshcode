@@ -242,6 +242,50 @@ describe("timeline dividers", () => {
         ?.unreadDivider,
     ).toBe(false);
   });
+  it("does not call the owner's own message new, only what came after it", () => {
+    const asked = message("asked", stamp(25, 14, 5), "user", "run2");
+    const reply = message("reply", stamp(25, 14, 6), "assistant", "run2");
+    const byAgent = message("by-agent", stamp(25, 14, 5), "user", "run2");
+    if (asked.kind !== "message" || reply.kind !== "message" || byAgent.kind !== "message")
+      throw new Error("Expected messages");
+    const agentRow = {
+      ...byAgent,
+      message: { ...byAgent.message, senderThreadId: ThreadId.make("other-chat") },
+    };
+    const marked = (rows: ReadonlyArray<typeof asked>) =>
+      decorateMessagesTimelineRows([message("seen", stamp(25, 13)), ...rows], {
+        ...options,
+        lastVisitedAt: stamp(25, 14),
+        timelineEntries: rows.map((row) => ({
+          kind: "message" as const,
+          id: row.id,
+          createdAt: row.createdAt,
+          message: row.message,
+        })),
+      })
+        .filter((row) => row.unreadDivider)
+        .map((row) => row.id);
+    expect(marked([asked])).toEqual([]);
+    expect(marked([asked, reply])).toEqual(["reply"]);
+    // Another chat's agent writes under the user's role, and that is news.
+    expect(marked([agentRow, reply])).toEqual(["by-agent"]);
+  });
+  it("marks the first unseen message with text when an empty one, which has no row, came before it", () => {
+    const blank = message("blank", stamp(25, 14, 5));
+    const reply = message("reply", stamp(25, 14, 6));
+    if (blank.kind !== "message" || reply.kind !== "message") throw new Error("Expected messages");
+    const rows = decorateMessagesTimelineRows([message("seen", stamp(25, 13)), reply], {
+      ...options,
+      lastVisitedAt: stamp(25, 14),
+      timelineEntries: [{ ...blank.message, text: "\n\n" }, reply.message].map((entry) => ({
+        kind: "message" as const,
+        id: entry.id,
+        createdAt: entry.createdAt,
+        message: entry,
+      })),
+    });
+    expect(rows.filter((row) => row.unreadDivider).map((row) => row.id)).toEqual(["reply"]);
+  });
   it("keeps the unread marker on a folded run until its messages are expanded", () => {
     const unseen = message("unseen", stamp(25), "assistant", "earlier");
     if (unseen.kind !== "message") throw new Error("Expected message");

@@ -26,6 +26,7 @@ import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -56,6 +57,8 @@ import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStr
 const isServerProviderUpdateError = Schema.is(ServerProviderUpdateError);
 
 const UPDATE_TIMEOUT_MS = 5 * 60_000;
+// Without it, an installer that ignores the first signal keeps the update lock for good.
+const UPDATE_FORCE_KILL_AFTER = Duration.seconds(2);
 const UPDATE_OUTPUT_MAX_BYTES = 10_000;
 // Every progress publish resends the provider list to each client, so the
 // installer's output is sampled rather than forwarded line by line.
@@ -130,6 +133,7 @@ const runProviderMaintenanceCommandWithSpawner = Effect.fn("ProviderMaintenanceR
           .spawn(
             ChildProcess.make(resolved.command, resolved.args, {
               shell: resolved.shell,
+              forceKillAfter: UPDATE_FORCE_KILL_AFTER,
               ...(input.env ? { env: input.env, extendEnv: true } : {}),
             }),
           )
@@ -137,12 +141,14 @@ const runProviderMaintenanceCommandWithSpawner = Effect.fn("ProviderMaintenanceR
             Effect.mapError(
               (cause) =>
                 new ProviderMaintenanceCommandError({
-                  message: `Failed to run update command ${input.command}: ${cause.message}`,
+                  message: `The update command "${input.command}" did not start. Check that it is installed, then try again.`,
                   cause,
                 }),
             ),
           );
-        yield* Effect.addFinalizer(() => child.kill().pipe(Effect.ignore));
+        yield* Effect.addFinalizer(() =>
+          child.kill({ forceKillAfter: UPDATE_FORCE_KILL_AFTER }).pipe(Effect.ignore),
+        );
 
         // Holds the newest output line not yet reported; the sampler takes it.
         const pendingProgress = yield* Ref.make<string | null>(null);
@@ -191,7 +197,7 @@ const runProviderMaintenanceCommandWithSpawner = Effect.fn("ProviderMaintenanceR
           Effect.mapError(
             (cause) =>
               new ProviderMaintenanceCommandError({
-                message: cause instanceof Error ? cause.message : "Update command failed to run.",
+                message: "The update was cut off. Try again.",
                 cause,
               }),
           ),
@@ -277,12 +283,12 @@ function commandOutput(result: ProviderMaintenanceCommandResult): string | null 
 
 function failureMessage(result: ProviderMaintenanceCommandResult): string {
   if (result.timedOut) {
-    return "Update timed out.";
+    return "The update took too long and was stopped. Try again.";
   }
   if (result.exitCode !== null && result.exitCode !== 0) {
-    return `Update command exited with code ${result.exitCode}.`;
+    return `The update stopped with an error (code ${result.exitCode}). Try again, or run its command in a terminal.`;
   }
-  return "Update command failed.";
+  return "The update did not finish. Try again.";
 }
 
 function isOutdatedProvider(provider: ServerProvider | undefined): boolean {
@@ -347,6 +353,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const httpClient = yield* HttpClient.HttpClient;
   const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
+  const serviceScope = yield* Effect.scope;
   const runMaintenanceCommand = (
     update: ProviderMaintenanceCommandAction,
     onProgress: (line: string) => Effect.Effect<void>,
@@ -370,11 +377,26 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
           onProgress,
           ...(update.env ? { env: update.env } : {}),
         });
+  // A checked install goes on without the window that asked for it, for 20 minutes at most. A
+  // stopping server would wait for it as well until it is killed, before it has put its chats away.
+  const stopping = new AbortController();
+  const stopInstalls = () => stopping.abort();
+  yield* Effect.acquireRelease(
+    Effect.sync(() => {
+      process.on("SIGINT", stopInstalls);
+      process.on("SIGTERM", stopInstalls);
+    }),
+    () =>
+      Effect.sync(() => {
+        process.off("SIGINT", stopInstalls);
+        process.off("SIGTERM", stopInstalls);
+      }),
+  );
   const commandCoordinator = yield* makeProviderMaintenanceCommandCoordinator({
     makeAlreadyRunningError: () =>
       new ServerProviderUpdateError({
         provider: ProviderDriverKind.make("unknown"),
-        reason: "An update is already running for this provider.",
+        reason: "This provider is already being updated. Wait until that is done.",
       }),
   });
 
@@ -472,7 +494,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
     if (!update || (undoId && (!update.installation || targetVersion || automatic))) {
       return yield* new ServerProviderUpdateError({
         provider,
-        reason: "This provider does not support one-click updates.",
+        reason: "SSHCode cannot update this provider. Update it the way you installed it.",
       });
     }
 
@@ -526,7 +548,8 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                   status: "failed",
                   startedAt,
                   finishedAt: yield* nowIso,
-                  message: "Provider installation changed. Refresh and try again.",
+                  message:
+                    "This provider was installed anew in the meantime. Refresh, then update again.",
                 }),
               );
             }
@@ -555,7 +578,9 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                   status: current ? "succeeded" : "unchanged",
                   startedAt,
                   finishedAt: yield* nowIso,
-                  message: current ? "Provider updated." : "Provider installation changed.",
+                  message: current
+                    ? "Provider updated."
+                    : "This provider was installed anew in the meantime.",
                 }),
               );
             }
@@ -575,11 +600,43 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                     checked.value,
                     checked.value.latestVersion ?? null,
                   );
-                if (providerRegistry.refreshHarnessModels)
-                  yield* providerRegistry.refreshHarnessModels(instanceId);
-                else yield* providerRegistry.refreshInstance(instanceId).pipe(Effect.ignore);
+                yield* refreshModels(instanceId);
+                // The regular check brings the other accounts on this program along by itself.
+                if (!automatic) yield* refreshSiblings;
                 return yield* finish({ ...checkedState(record, name), startedAt });
               });
+            const refreshModels = (id: ProviderInstanceId) =>
+              providerRegistry.refreshHarnessModels
+                ? providerRegistry.refreshHarnessModels(id)
+                : providerRegistry.refreshInstance(id).pipe(Effect.ignore);
+            /** Their cards show the new version now, and its models as soon as they are read. */
+            const refreshSiblings = Effect.gen(function* () {
+              for (const sibling of yield* providerRegistry.getProviders) {
+                if (
+                  sibling.instanceId === instanceId ||
+                  sibling.driver !== provider ||
+                  !sibling.enabled
+                )
+                  continue;
+                const theirs =
+                  yield* providerRegistry.getProviderMaintenanceCapabilitiesForInstance(
+                    sibling.instanceId,
+                    provider,
+                  );
+                const shared = theirs.update?.installation;
+                if (!shared || shared.entry !== installation?.entry) continue;
+                if (providerRegistry.noteRelease)
+                  yield* providerRegistry.noteRelease(
+                    sibling.instanceId,
+                    theirs,
+                    theirs.latestVersion ?? null,
+                  );
+                yield* refreshModels(sibling.instanceId).pipe(
+                  Effect.ignoreCause,
+                  Effect.forkIn(serviceScope),
+                );
+              }
+            }).pipe(Effect.ignoreCause);
             if (recoverId) {
               if (!installation)
                 return yield* finish(
@@ -587,30 +644,25 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                     status: "failed",
                     startedAt,
                     finishedAt: yield* nowIso,
-                    message: "The installation changed during recovery.",
+                    message: "This provider was installed anew in the meantime.",
                   }),
                 );
               const record = yield* Effect.tryPromise({
                 try: async () => {
                   const prior = await lastUpdate(installation);
-                  return prior?.id === recoverId ? recoverUpdate(installation) : prior;
+                  return prior?.id === recoverId
+                    ? recoverUpdate(installation, stopping.signal)
+                    : prior;
                 },
                 catch: () =>
                   new ProviderMaintenanceCommandError({
-                    message: "Interrupted update. Could not verify the previous release.",
+                    message:
+                      "The update was cut off, and the version before it could not be checked. Update again.",
                     cause: undefined,
                   }),
               }).pipe(Effect.uninterruptible);
-              return record
-                ? yield* publish(record)
-                : yield* finish(
-                    makeUpdateState({
-                      status: "unchanged",
-                      startedAt,
-                      finishedAt: yield* nowIso,
-                      message: "No interrupted update.",
-                    }),
-                  );
+              // Settled by somebody who installed the program anew: nothing to say about it.
+              return record ? yield* publish(record) : { providers: yield* setUpdateState(null) };
             }
             if (undoId) {
               if (!installation)
@@ -619,17 +671,16 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                     status: "failed",
                     startedAt,
                     finishedAt: yield* nowIso,
-                    message: "No previous installation is available.",
+                    message: "There is no earlier version to go back to.",
                   }),
                 );
               yield* setRunningMessage("Checking the previous release");
               return yield* publish(
                 yield* Effect.tryPromise({
-                  try: () => undoUpdate(installation, undoId),
+                  try: () => undoUpdate(installation, undoId, stopping.signal),
                   catch: () =>
                     new ProviderMaintenanceCommandError({
-                      message:
-                        "Could not restore the previous release. Check the selected installation.",
+                      message: "The earlier version could not be put back. Try again.",
                       cause: undefined,
                     }),
                 }).pipe(Effect.uninterruptible),
@@ -670,8 +721,8 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                   finishedAt: yield* nowIso,
                   message:
                     targetVersion !== undefined
-                      ? "This version is no longer recommended or this installer cannot install a specific version. Refresh provider settings."
-                      : "The latest provider version is incompatible with this SSHCode release. Review provider settings.",
+                      ? "This version is no longer recommended, or it cannot be installed here. Refresh the providers."
+                      : "The newest version does not work with this SSHCode yet, so it was not installed.",
                 }),
               );
             }
@@ -704,13 +755,36 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                     startedAt,
                     finishedAt: yield* nowIso,
                     message: changed
-                      ? "Installation or release changed."
+                      ? "The provider or its newest version changed in the meantime. Update again."
                       : "Waiting for active chats to finish.",
                   }),
                 );
               }
             }
             if (installation) {
+              const last = yield* Effect.tryPromise(() => lastUpdate(installation)).pipe(
+                Effect.orElseSucceed(() => undefined),
+              );
+              // Another account on this program was updated a moment ago, or somebody did it by hand.
+              if (
+                !targetVersion &&
+                last?.phase !== "checking" &&
+                last?.phase !== "blocked" &&
+                isCurrentRelease(fresh, previousVersion, candidateVersion)
+              ) {
+                if (last?.phase === "updated" && last.to === previousVersion)
+                  return yield* publish(last);
+                if (providerRegistry.noteRelease)
+                  yield* providerRegistry.noteRelease(instanceId, fresh, candidateVersion);
+                return yield* finish(
+                  makeUpdateState({
+                    status: "succeeded",
+                    startedAt,
+                    finishedAt: yield* nowIso,
+                    message: `${name} is up to date.`,
+                  }),
+                );
+              }
               if (
                 !previousVersion ||
                 !candidateVersion ||
@@ -722,7 +796,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                     status: "unchanged",
                     startedAt,
                     finishedAt: yield* nowIso,
-                    message: "No newer checked release.",
+                    message: "There is no newer version to install.",
                   }),
                 );
               }
@@ -732,8 +806,11 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               const record = yield* Effect.tryPromise({
                 try: async () => {
                   const signal = AbortSignal.timeout(command.timeoutMs ?? 21 * 60_000);
-                  const pending = await recoverUpdate(installation);
-                  if (automatic && pending && skipRelease(pending, candidateVersion))
+                  const pending = await recoverUpdate(installation, stopping.signal);
+                  if (
+                    pending?.phase === "blocked" ||
+                    (automatic && pending && skipRelease(pending, candidateVersion))
+                  )
                     return pending;
                   attempted = true;
                   try {
@@ -747,9 +824,12 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                             message: "Missing release selector.",
                             cause: undefined,
                           });
-                        await Effect.runPromise(command.run, { signal });
+                        await Effect.runPromise(command.run, {
+                          signal: AbortSignal.any([signal, stopping.signal]),
+                        });
                       },
                       signal,
+                      stopping.signal,
                     );
                   } catch (error) {
                     if (error instanceof HarnessUpdateDeferredError) {
@@ -761,7 +841,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                 },
                 catch: (cause) =>
                   new ProviderMaintenanceCommandError({
-                    message: "Could not verify the selected provider installation.",
+                    message: "The update could not be checked. Try again.",
                     cause,
                   }),
               }).pipe(Effect.uninterruptible);
@@ -794,7 +874,8 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                   status: "unchanged",
                   startedAt,
                   finishedAt: yield* nowIso,
-                  message: "Separate installation.",
+                  message:
+                    "This provider was installed on its own, so SSHCode does not update it by itself.",
                 }),
               );
             // Keep the pre-update installer: a broken update may remove the
@@ -924,9 +1005,9 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                 startedAt,
                 finishedAt,
                 message: couldNotVerify
-                  ? "Update command completed, but SSHCode could not verify the provider version."
+                  ? "The update ran, but SSHCode could not read the new version. Refresh the providers."
                   : stillOutdated
-                    ? "Update command completed, but SSHCode still detects an outdated provider version."
+                    ? "The update ran, but the old version is still there. Another copy may be installed on this computer."
                     : "Provider updated.",
                 output: commandOutput(result),
               }),
@@ -947,7 +1028,10 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                 status: "failed",
                 startedAt,
                 finishedAt: yield* nowIso,
-                message: failure instanceof Error ? failure.message : "Update command failed.",
+                message:
+                  failure instanceof Error
+                    ? failure.message
+                    : "The update did not finish. Try again.",
                 output: null,
               }),
             );
@@ -958,7 +1042,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
       },
     );
 
-    return yield* commandCoordinator
+    const run = commandCoordinator
       .withCommandLock({
         targetKey,
         // Settings, Undo and the unattended pass share one machine lock.
@@ -976,6 +1060,10 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
             : error,
         ),
       );
+    if (automatic || recoverId) return yield* run;
+    // The window that asked may close or lose its connection. Ending the installer with it would
+    // leave half a program behind, and a card that says "running" until the next start.
+    return yield* Effect.forkIn(run, serviceScope).pipe(Effect.flatMap(Fiber.join));
   });
 
   return ProviderMaintenanceRunner.of({
@@ -993,6 +1081,16 @@ export function isNewRelease(
   if (!current || !latest || !parseSemver(current) || !parseSemver(latest)) return false;
   if (!/^\d+\.\d+\.\d+(?:-R\d+(?:\.\d+)?)?$/.test(latest)) return false;
   return (capabilities.compareVersions ?? compareSemverVersions)(current, latest) < 0;
+}
+
+/** Nothing newer than `current` is published. */
+function isCurrentRelease(
+  capabilities: ProviderMaintenanceCapabilities,
+  current: string | null | undefined,
+  latest: string | null | undefined,
+): latest is string {
+  if (!current || !latest || !parseSemver(current) || !parseSemver(latest)) return false;
+  return (capabilities.compareVersions ?? compareSemverVersions)(current, latest) >= 0;
 }
 
 /** A second account may still be using the same executable. If a run has
@@ -1028,7 +1126,7 @@ export const checkInstalledHarnesses = (
     const automatic = yield* options.automatic;
     const seen = new Set<string>();
     const providers = yield* registry.getProviders;
-    for (const provider of providers) {
+    for (let provider of providers) {
       const id = provider.instanceId;
       if (!provider.enabled || (options.retryOnly && !options.retryOnly.has(id))) continue;
       yield* Effect.gen(function* () {
@@ -1043,7 +1141,7 @@ export const checkInstalledHarnesses = (
         const record = update?.installation
           ? yield* Effect.tryPromise(() => lastUpdate(update.installation!))
           : undefined;
-        if (record?.phase === "checking") {
+        if (record?.phase === "checking" || record?.phase === "blocked") {
           yield* runner.updateProvider({
             provider: provider.driver,
             instanceId: id,
@@ -1051,18 +1149,34 @@ export const checkInstalledHarnesses = (
           });
           return;
         }
+        // Installed or repaired since its last check, which a server repeats only when somebody looks.
+        if (!provider.installed && capabilities.installedVersion)
+          provider =
+            (yield* registry.refreshInstance(id)).find((p) => p.instanceId === id) ?? provider;
         if (!provider.installed || provider.availability === "unavailable") return;
         const latest = yield* resolveLatestProviderVersion(capabilities);
         if (latest) options.observeRelease?.(id, latest);
         const current = (capabilities.installedVersion ?? provider.version)?.replace(/^v/, "");
         if (registry.noteRelease && latest) yield* registry.noteRelease(id, capabilities, latest);
+        const told = provider.updateState;
+        const upToDate = isCurrentRelease(capabilities, current, latest);
+        if (upToDate && (told?.status === "failed" || told?.status === "unchanged"))
+          yield* registry.setProviderMaintenanceActionState({
+            instanceId: id,
+            action: "update",
+            state: null,
+          });
+        // Once updated by hand, "couldn't install" and "kept" are no longer true.
+        const stands =
+          record !== undefined &&
+          current === (record.phase === "updated" ? record.to : record.from) &&
+          !(upToDate && (record.phase === "failed" || record.phase === "restored"));
         if (!update?.installation) return;
         if (
-          record &&
-          provider.updateState?.status !== "running" &&
-          provider.updateState?.status !== "queued" &&
-          provider.updateState?.finishedAt !== record.at &&
-          (record.phase !== "updated" || current === record.to)
+          stands &&
+          told?.status !== "running" &&
+          told?.status !== "queued" &&
+          told?.finishedAt !== record.at
         ) {
           yield* registry.setProviderMaintenanceActionState({
             instanceId: id,
@@ -1179,5 +1293,4 @@ export const refreshHarnessCatalogs = (
 
 /** One server lifetime. The caller also gives this exact runner to every
  * Settings session, so manual and unattended requests share the install lock. */
-export const startAutoUpdates = (runner: ProviderMaintenanceRunnerShape) =>
-  Effect.void;
+export const startAutoUpdates = (runner: ProviderMaintenanceRunnerShape) => Effect.void;

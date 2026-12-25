@@ -5,6 +5,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   type ChatOrderInput,
   CHAT_FINISHED_SETTLE_MS,
+  chatNeedsYou,
   chatPlace,
   chatSettlesAt,
   compareChatPlaces,
@@ -64,6 +65,22 @@ describe("where a chat belongs in the list", () => {
     expect(tier(held, NOW + CHAT_FINISHED_SETTLE_MS * 10)).toBe(1);
   });
 
+  it("leads with a plan to review, also while work the chat started still runs", () => {
+    const planned = {
+      ...chat("planned", { runtime: runtime("idle"), latestRun: finished(at(1_000)) }),
+      hasActionableProposedPlan: true,
+      lineage: {
+        parentThreadId: null,
+        rootThreadId: ThreadId.make("p"),
+        relationshipToParent: null,
+      },
+    };
+    // It counts under "Needs you", so a long list must not bury it among the working chats.
+    expect(chatNeedsYou(planned, undefined, NOW + 2_000)).toBe(true);
+    expect(tier(planned, NOW + 2_000)).toBe(0);
+    expect(tier({ ...planned, runtime: runtime("running") }, NOW + 2_000)).toBe(1);
+  });
+
   it("holds a finished chat among the working ones, then moves it up until it is opened", () => {
     const done = chat("done", { latestRun: finished(at(10_000)) });
     expect(tier(done, NOW + 11_000)).toBe(1);
@@ -94,6 +111,16 @@ describe("where a chat belongs in the list", () => {
         NOW + 2_000,
       ),
     ).toBe(2);
+  });
+
+  it("keeps a chat that is about to try again by itself among the working ones", () => {
+    const retrying = chat("retrying", {
+      runtime: runtime("failed", { lastErrorClass: "transport_error", retryAt: at(60_000) }),
+      latestRun: finished(at(1_000), "failed"),
+    });
+    expect(resolveChatStatus(retrying)).toBe("working");
+    expect(tier(retrying, NOW + 2_000)).toBe(1);
+    expect(resolveChatStatus({ ...retrying, hasPendingUserInput: true })).toBe("input");
   });
 
   it("orders working chats by what the user asked, not by what woke them", () => {

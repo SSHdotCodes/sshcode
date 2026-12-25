@@ -82,21 +82,21 @@ export function getDesktopUpdateButtonTooltip(state: DesktopUpdateState): string
     (state.status === "available" || state.status === "downloaded") &&
     getDesktopUpdateDownloadedVersion(state) === state.notAppliedVersion
   ) {
-    return `Update ${state.notAppliedVersion} did not apply. Click to retry.`;
+    return `Update ${state.notAppliedVersion} did not apply. Click to try again.`;
   }
   if (
     (state.status === "available" || state.status === "error") &&
     state.errorContext === "download" &&
     state.availableVersion
   ) {
-    return `Download failed for ${state.availableVersion}. Click to retry.`;
+    return `Download failed for ${state.availableVersion}. Click to try again.`;
   }
   if (
     (state.status === "downloaded" || state.status === "error") &&
     state.errorContext === "install" &&
     state.downloadedVersion
   ) {
-    return `Install failed for ${state.downloadedVersion}. Click to retry.`;
+    return `Install failed for ${state.downloadedVersion}. Click to try again.`;
   }
   if (state.status === "available") {
     return `Update ${state.availableVersion ?? "available"} ready to download`;

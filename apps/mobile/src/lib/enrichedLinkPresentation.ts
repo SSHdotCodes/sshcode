@@ -38,9 +38,17 @@ export function enrichedLinkVariantPattern(url: string) {
   return `^${url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`;
 }
 
-/** Conservative recognition for Enriched's whole-span inline-code link hook. */
-export const ENRICHED_INLINE_FILE_LINK_REGEX =
-  /^(?!\S*:\/\/)(?:(?:\.{1,2}[\\/]|~[\\/]|\/(?:Users|home|tmp|var|etc|opt|mnt|Volumes|private|root|usr|bin|sbin|lib|lib64|srv|dev|proc|sys|run|boot|media|workspace|workspaces)\/|[A-Za-z]:[\\/])[^\s`]+|(?:[A-Za-z0-9._-]+[\\/])+[A-Za-z0-9._-]+\.[A-Za-z0-9_-]+(?::\d+){0,2}|[A-Za-z0-9._-]+\.[A-Za-z0-9_-]+:\d+(?::\d+)?)$/;
+/** One piece of a name as routers write them: `(auth)`, `[id]`, `+page`, `übung`. */
+const ROUTE_PIECE = String.raw`[\p{L}\p{M}\p{N}._+-]|\([\p{L}\p{M}\p{N}._+-]+\)|\[{1,2}[\p{L}\p{M}\p{N}._+-]+\]{1,2}`;
+
+/**
+ * Conservative recognition for Enriched's whole-span inline-code link hook. The native side takes
+ * one pattern, so what `inlineCodeFilePathCandidate` decides for the window is said again here.
+ */
+export const ENRICHED_INLINE_FILE_LINK_REGEX = new RegExp(
+  String.raw`^(?!\S*:\/\/)(?:(?:\.{1,2}[\\/]|~[\\/]|\/(?:Users|home|tmp|var|etc|opt|mnt|Volumes|private|root|usr|bin|sbin|lib|lib64|srv|dev|proc|sys|run|boot|media|workspace|workspaces)\/|[A-Za-z]:[\\/])[^\s\x60]+|(?:[A-Za-z0-9._-]+[\\/])+[A-Za-z0-9._-]+\.[A-Za-z0-9_-]+(?::\d+){0,2}|(?!-)(?=\S+\.[A-Za-z0-9_-]+(?::\d+){0,2}$)(?:${ROUTE_PIECE})+(?:\/@?(?:${ROUTE_PIECE}|\$)+)+(?::\d+){0,2}|[A-Za-z0-9._-]+\.[A-Za-z0-9_-]+:\d+(?::\d+)?)$`,
+  "u",
+);
 
 export function enrichedSkillLinkRegex(skills?: ReadonlyArray<SelectableMarkdownSkill>) {
   const names = [...new Set(skills?.map((skill) => skill.name) ?? [])].filter(Boolean);

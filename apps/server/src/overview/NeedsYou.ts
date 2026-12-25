@@ -28,6 +28,9 @@ import { NeedsYouTracker, type DiedMonitor, type StoppedRun } from "./NeedsYouTr
  * Every read is bounded by an index: the pending-only request index, the
  * turn-item primary key range for secret cards, and per-thread lookups for
  * plans and tracked entries. NeedsYou.test.ts checks the plans.
+ *
+ * Cards stay open for months, so a limit keeps the newest, and the ones in chats the
+ * person put away (no client shows those) take no place.
  */
 export const NEEDS_YOU_SQL = {
   pendingRequests: `
@@ -40,13 +43,22 @@ export const NEEDS_YOU_SQL = {
         ORDER BY item.ordinal DESC LIMIT 1) AS item_json
     FROM orchestration_v2_projection_runtime_requests AS request
       INDEXED BY orchestration_v2_projection_requests_recovery_idx
+    CROSS JOIN orchestration_v2_projection_threads AS thread
+      ON thread.thread_id = request.thread_id
     WHERE request.status = 'pending'
       AND request.kind NOT IN ('auth_refresh', 'dynamic_tool_call')
+      AND thread.archived_at IS NULL AND thread.deleted_at IS NULL
+    ORDER BY request.created_at DESC
     LIMIT 200`,
   pendingSecrets: `
-    SELECT thread_id, payload_json FROM orchestration_v2_projection_turn_items
-    WHERE turn_item_id >= 'turn-item:secret-request:' AND turn_item_id < 'turn-item:secret-request;'
-      AND type = 'secret_request' AND status = 'waiting'
+    SELECT item.thread_id AS thread_id, item.payload_json AS payload_json
+    FROM orchestration_v2_projection_turn_items AS item
+    CROSS JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = item.thread_id
+    WHERE item.turn_item_id >= 'turn-item:secret-request:'
+      AND item.turn_item_id < 'turn-item:secret-request;'
+      AND item.type = 'secret_request' AND item.status = 'waiting'
+      AND thread.archived_at IS NULL AND thread.deleted_at IS NULL
+    ORDER BY item.updated_at DESC
     LIMIT 100`,
   activePlans: `
     SELECT plan.payload_json AS payload_json,

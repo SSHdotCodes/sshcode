@@ -71,9 +71,14 @@ function classify(
   if (status === "approval" || status === "input") {
     return { state: "needsYou", label: "Needs you", sortAt: activityAt };
   }
+  // A plan to review waits for the user too, once the agent has stopped. Failed ones say so instead.
+  const failure = (status === "failed" || status === "limited") && failureNeedsYou(thread, now);
+  if (!failure && status !== "working" && thread.hasActionableProposedPlan) {
+    return { state: "needsYou", label: "Plan ready", sortAt: activityAt };
+  }
   if (status === "failed" || status === "limited") {
     // A failure the user has already opened is history, not news.
-    if (!failureNeedsYou(thread, now)) return null;
+    if (!failure) return null;
     return {
       state: "failed",
       label: "Failed",

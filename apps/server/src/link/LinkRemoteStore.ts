@@ -59,6 +59,8 @@ export const LinkInboxSchema = Schema.Struct({
     Schema.Struct({ heldId: Schema.String, text: Schema.String, receivedAt: Schema.String }),
   ),
   nextMessage: Schema.Number,
+  /** The peer message `nextMessage` was last given to, so one resent after a crash keeps it. */
+  delivering: Schema.optionalKey(Schema.String),
   factsRev: Schema.Number,
 });
 export type LinkInbox = typeof LinkInboxSchema.Type;
@@ -245,6 +247,7 @@ const DEFAULT_COUNTER_FLUSH_MS = 60_000;
  * Manages `<stateDir>/link-remote.json` (§6.7):
  * - mode `0600`, atomic temp-file write + chmod + rename
  * - file stamp check (`size:mtime:ino`) with tamper lock-down
+ * - a write the disk refuses fails that one change; the links stay up
  * - durable structural writes flush immediately; counter-only writes flush every 60 s and on shutdown
  * - prunes expired ended-link tombstones so `link-remote.json` stays bounded
  */
@@ -270,7 +273,8 @@ export const makeLinkRemoteStore = (
         () =>
           new LinkRemoteStoreError({
             reason: "io",
-            message: "Failed to create remote link state directory.",
+            message:
+              "The link could not be saved. Check that the disk is not full, then try again.",
           }),
       ),
     );
@@ -283,6 +287,14 @@ export const makeLinkRemoteStore = (
             `${info.size}:${Option.getOrNull(info.mtime)?.getTime()}:${Option.getOrNull(info.ino)}`,
         ),
       );
+
+    /** The file's stamp now, null when it is gone; fails when the disk would not say. */
+    const currentStamp = readStamp.pipe(
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.succeed(null),
+      ),
+    );
 
     let healthy = true;
     let lockDownTriggered = false;
@@ -312,7 +324,8 @@ export const makeLinkRemoteStore = (
       return removed;
     };
 
-    const exists = yield* fs.exists(file).pipe(Effect.orElseSucceed(() => false));
+    // Not knowing counts as there: reading it then fails, and nothing overwrites the saved links.
+    const exists = yield* fs.exists(file).pipe(Effect.orElseSucceed(() => true));
     if (exists) {
       const loaded = yield* fs
         .readFileString(file)
@@ -345,22 +358,42 @@ export const makeLinkRemoteStore = (
         return yield* Effect.fail(
           new LinkRemoteStoreError({
             reason: "tampered",
-            message: "Remote link state file is unavailable.",
+            message:
+              "The saved links of this computer were changed or damaged, so none is used. Restart SSHCode there. If that does not help, remove link-remote.json from its data folder and make the links again.",
           }),
         );
       }
       if (!saving && policyStamp !== null) {
-        const current = yield* readStamp.pipe(Effect.option);
-        if (Option.isNone(current) || current.value !== policyStamp) {
+        const current = yield* currentStamp.pipe(
+          Effect.mapError(
+            () =>
+              new LinkRemoteStoreError({
+                reason: "io",
+                message: "The saved links could not be read. Try again.",
+              }),
+          ),
+        );
+        if (current !== policyStamp) {
           yield* triggerLockDown;
           return yield* Effect.fail(
             new LinkRemoteStoreError({
               reason: "tampered",
-              message: "Remote link state file was modified externally.",
+              message:
+                "Something outside SSHCode changed the saved links, so none is used. Restart SSHCode there.",
             }),
           );
         }
       }
+    });
+
+    /**
+     * A write the disk refused (full, read-only, too many open files) left the file as it was, so
+     * the links go on and the next write tries again. A file that is no longer the one this
+     * store wrote locks down.
+     */
+    const lockDownIfReplaced = Effect.gen(function* () {
+      const current = yield* currentStamp.pipe(Effect.option);
+      if (Option.isSome(current) && current.value !== policyStamp) yield* triggerLockDown;
     });
 
     const saveUnlocked = Effect.gen(function* () {
@@ -370,7 +403,8 @@ export const makeLinkRemoteStore = (
           () =>
             new LinkRemoteStoreError({
               reason: "corrupt",
-              message: "Failed to encode remote link state.",
+              message:
+                "The link could not be saved. Check that the disk is not full, then try again.",
             }),
         ),
       );
@@ -384,7 +418,8 @@ export const makeLinkRemoteStore = (
           () =>
             new LinkRemoteStoreError({
               reason: "io",
-              message: "Failed to generate temporary state file name.",
+              message:
+                "The link could not be saved. Check that the disk is not full, then try again.",
             }),
         ),
       );
@@ -401,13 +436,14 @@ export const makeLinkRemoteStore = (
           () =>
             new LinkRemoteStoreError({
               reason: "io",
-              message: "Failed to persist remote link state.",
+              message:
+                "The link could not be saved. Check that the disk is not full, then try again.",
             }),
         ),
         Effect.onError(() =>
           fs
             .remove(temporary, { force: true })
-            .pipe(Effect.ignore, Effect.andThen(triggerLockDown)),
+            .pipe(Effect.ignore, Effect.andThen(lockDownIfReplaced)),
         ),
         Effect.ensuring(
           Effect.sync(() => {
@@ -454,17 +490,26 @@ export const makeLinkRemoteStore = (
       }),
     );
 
+    /**
+     * Saves `next` as the link's record. A refused write changes nothing, so its caller can say so
+     * and try again; only a link that ends stays ended here, and the next write records it.
+     */
+    const saveLinkUnlocked = (next: StoredRemoteLink) =>
+      Effect.suspend(() => {
+        const before = data;
+        data = { version: 1, links: { ...before.links, [next.linkId]: next } };
+        return saveUnlocked.pipe(
+          Effect.tapError(() =>
+            Effect.sync(() => {
+              if (next.state === "ended" || next.state === "unlinking") countersDirty = true;
+              else data = before;
+            }),
+          ),
+        );
+      });
+
     const putLink: LinkRemoteStore["putLink"] = (link) =>
-      mutex.withPermit(
-        Effect.gen(function* () {
-          yield* requireHealthy;
-          data = {
-            version: 1,
-            links: { ...data.links, [link.linkId]: link },
-          };
-          yield* saveUnlocked;
-        }),
-      );
+      mutex.withPermit(requireHealthy.pipe(Effect.andThen(saveLinkUnlocked(link))));
 
     const updateLink: LinkRemoteStore["updateLink"] = (linkId, update) =>
       mutex.withPermit(
@@ -473,11 +518,7 @@ export const makeLinkRemoteStore = (
           const current = data.links[linkId];
           if (!current) return undefined;
           const next = update(current);
-          data = {
-            version: 1,
-            links: { ...data.links, [linkId]: next },
-          };
-          yield* saveUnlocked;
+          yield* saveLinkUnlocked(next);
           return next;
         }),
       );

@@ -10,6 +10,7 @@ import {
   type OrchestrationV2CheckpointScope,
   VcsProcessTimeoutError,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -19,8 +20,12 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import * as ServerConfig from "../config.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 
@@ -124,6 +129,52 @@ const baselineScope = (name: string, cwd: string): OrchestrationV2CheckpointScop
   createdAt: DateTime.makeUnsafe("2026-07-28T00:00:00.000Z"),
 });
 
+it.effect("reads what a turn changed beside the snapshot, not after it", () => {
+  const seen: Array<string> = [];
+  const step = <A>(name: string, value: A) =>
+    Effect.sync(() => seen.push(`${name} starts`)).pipe(
+      Effect.andThen(Effect.yieldNow),
+      Effect.andThen(Effect.sync(() => seen.push(`${name} ends`))),
+      Effect.as(value),
+    );
+  const layerTest = CheckpointService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        IdAllocator.layer,
+        Layer.mock(CheckpointStore.CheckpointStore)({
+          isGitRepository: () => Effect.succeed(true),
+          captureCheckpoint: () => step("snapshot", undefined),
+          hasCheckpointRef: () => step("lookup", true),
+          diffCheckpoints: () => step("diff", "3\t1\tsrc/a.ts\0"),
+          listAuthoredPaths: () => step("authored", null),
+        }),
+      ),
+    ),
+    Layer.provideMerge(NodeServices.layer),
+  );
+  return Effect.gen(function* () {
+    const checkpoints = yield* CheckpointService.CheckpointServiceV2;
+    const scope = baselineScope("beside", "/repo");
+    const checkpoint = yield* checkpoints.capture({
+      scope,
+      ordinalWithinScope: 1,
+      runId: scope.runId!,
+      nodeId: scope.nodeId!,
+      appRunOrdinal: 1,
+      capturedAt: scope.createdAt,
+    });
+    assert.equal(checkpoint.status, "ready");
+    assert.deepEqual(
+      checkpoint.files.map((file) => file.path),
+      ["src/a.ts"],
+    );
+    assert.isBelow(seen.indexOf("lookup starts"), seen.indexOf("snapshot ends"));
+    assert.isBelow(seen.indexOf("authored starts"), seen.indexOf("diff ends"));
+    // The diff needs the snapshot.
+    assert.isBelow(seen.indexOf("snapshot ends"), seen.indexOf("diff starts"));
+  }).pipe(Effect.provide(layerTest));
+});
+
 const timeoutError = (cwd: string) =>
   new VcsProcessTimeoutError({ operation: "test.capture", command: "git", cwd, timeoutMs: 1 });
 
@@ -140,6 +191,9 @@ const makeBaselineHarness = Effect.gen(function* () {
   const interrupted: Array<ReadonlyArray<CheckpointRef>> = [];
   const lookups: Array<ReadonlyArray<CheckpointRef>> = [];
   const joined = yield* Queue.unbounded<string>();
+  /** File lists being read, each held until the test lets all of them go. */
+  const listing = yield* Queue.unbounded<CheckpointRef>();
+  const listed = yield* Deferred.make<void>();
   // The folder is the last thing a start looks up: the step after it joins a snapshot.
   const layerFileSystem = Layer.effect(
     FileSystem.FileSystem,
@@ -174,21 +228,41 @@ const makeBaselineHarness = Effect.gen(function* () {
               );
               for (const ref of refs) stored.add(ref);
             }),
+          diffCheckpoints: ({ toCheckpointRef }) =>
+            Queue.offer(listing, toCheckpointRef).pipe(
+              Effect.andThen(Deferred.await(listed)),
+              Effect.as("1\t2\tfile.txt\0"),
+            ),
+          listAuthoredPaths: () => Effect.succeed(null),
         }),
       ),
     ),
     Layer.provideMerge(layerFileSystem),
   );
-  const refOf = (name: string) =>
+  const refAt = (ordinalWithinScope: number) => (name: string) =>
     CheckpointService.checkpointRefForScopeOrdinal({
       scopeId: baselineScope(name, "").id,
-      ordinalWithinScope: 0,
+      ordinalWithinScope,
     }).pipe(Effect.provide(NodeServices.layer));
+  const refOf = refAt(0);
   const awaitJoined = (starts: number) =>
     Queue.takeN(joined, starts).pipe(Effect.andThen(Effect.yieldNow));
   const fileSystem = yield* FileSystem.FileSystem;
   const folder = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-baseline-" });
-  return { begun, stored, taken, interrupted, lookups, layer, refOf, awaitJoined, folder };
+  return {
+    begun,
+    stored,
+    taken,
+    interrupted,
+    lookups,
+    layer,
+    refOf,
+    refAt,
+    awaitJoined,
+    folder,
+    listing,
+    listed,
+  };
 });
 
 /** Asks for a chat's first baseline and checks its own ref exists the moment it is answered. */
@@ -235,6 +309,66 @@ it.effect("starts waiting in one folder share the next snapshot, never the runni
       // A start whose baseline exists already takes no snapshot and overwrites nothing.
       yield* askBaseline(stored, refs[2]!, names[2]!, folder);
       assert.strictEqual(taken.length, 2);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("agents that finish together in one folder share a snapshot and list files at once", () =>
+  Effect.gen(function* () {
+    const harness = yield* makeBaselineHarness;
+    const { begun, stored, taken, layer, awaitJoined, folder, listing, listed } = harness;
+    const { refAt, refOf } = harness;
+    const names = ["first", "second", "third"];
+    const refs = yield* Effect.forEach(names, refAt(1));
+    for (const name of names) stored.add(yield* refOf(name));
+    // A retried capture replaces what an earlier try left.
+    stored.add(refs[2]!);
+    const starting = yield* refOf("starting");
+    yield* Effect.gen(function* () {
+      const checkpoints = yield* CheckpointService.CheckpointServiceV2;
+      const finish = (name: string) => {
+        const scope = baselineScope(name, folder);
+        return checkpoints
+          .capture({
+            scope,
+            runId: scope.runId,
+            nodeId: scope.nodeId,
+            ordinalWithinScope: 1,
+            appRunOrdinal: 1,
+            capturedAt: scope.createdAt,
+          })
+          .pipe(Effect.forkChild);
+      };
+      const first = yield* finish("first");
+      const running = yield* Queue.take(begun);
+      const later = [yield* finish("second"), yield* finish("third")];
+      const start = yield* askBaseline(stored, starting, "starting", folder).pipe(Effect.forkChild);
+      yield* awaitJoined(4);
+      yield* Deferred.succeed(running.finish, undefined);
+      // The next snapshot does not wait for the first agent's file list.
+      const then: Array<ReadonlyArray<CheckpointRef>> = [];
+      for (let index = 0; index < 2; index++) {
+        const next = yield* Queue.take(begun);
+        then.push(next.refs);
+        yield* Deferred.succeed(next.finish, undefined);
+      }
+      // Turns that end share one snapshot, whichever asked first, and one that starts takes its own.
+      assert.sameDeepMembers(
+        then.map((taken) => taken.toSorted()),
+        [[refs[1]!, refs[2]!].toSorted(), [starting]],
+      );
+      yield* Fiber.join(start);
+      assert.sameMembers(yield* Queue.takeN(listing, 3), refs);
+      yield* Deferred.succeed(listed, undefined);
+      for (const [index, fiber] of [first, ...later].entries()) {
+        const checkpoint = yield* Fiber.join(fiber);
+        assert.strictEqual(checkpoint.status, "ready");
+        assert.strictEqual(checkpoint.ref, refs[index]);
+        assert.deepStrictEqual(checkpoint.files, [
+          { path: "file.txt", kind: "modified", additions: 1, deletions: 2 },
+        ]);
+      }
+      assert.strictEqual(taken.length, 3);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
@@ -354,4 +488,459 @@ it.effect("only starts in the same real folder share a snapshot", () =>
       yield* Effect.forEach([blocker, ...waiting, other, retargeted], Fiber.join);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+/** Ends a chat's first turn: its checkpoint, whose ref exists the moment it is answered. */
+const askCapture = (stored: ReadonlySet<CheckpointRef>, name: string, cwd: string) =>
+  Effect.gen(function* () {
+    const checkpoints = yield* CheckpointService.CheckpointServiceV2;
+    const scope = baselineScope(name, cwd);
+    const checkpoint = yield* checkpoints.capture({
+      scope,
+      runId: scope.runId!,
+      nodeId: scope.nodeId!,
+      ordinalWithinScope: 1,
+      appRunOrdinal: 1,
+      capturedAt: scope.createdAt,
+    });
+    assert.strictEqual(checkpoint.threadId, scope.threadId);
+    assert.strictEqual(stored.has(checkpoint.ref), checkpoint.status === "ready");
+    return checkpoint;
+  });
+
+it.effect(
+  "turns that end in one folder share the next snapshot, each with its own checkpoint",
+  () =>
+    Effect.gen(function* () {
+      const { begun, stored, taken, layer, awaitJoined, folder } = yield* makeBaselineHarness;
+      yield* Effect.gen(function* () {
+        const ask = (name: string) => askCapture(stored, name, folder).pipe(Effect.forkChild);
+        const first = yield* ask("first");
+        const running = yield* Queue.take(begun);
+        const later = yield* Effect.forEach(["second", "third", "fourth"], ask);
+        yield* awaitJoined(4);
+        yield* Deferred.succeed(running.finish, undefined);
+        assert.deepStrictEqual(running.refs, [(yield* Fiber.join(first)).ref]);
+
+        const next = yield* Queue.take(begun);
+        yield* Deferred.succeed(next.finish, undefined);
+        const checkpoints = yield* Effect.forEach(later, Fiber.join);
+        assert.sameMembers(
+          [...next.refs],
+          checkpoints.map(({ ref }) => ref),
+        );
+        assert.deepStrictEqual(
+          checkpoints.map(({ status }) => status),
+          ["ready", "ready", "ready"],
+        );
+        assert.strictEqual(taken.length, 2);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("a failed shared snapshot costs no other turn its checkpoint", () =>
+  Effect.gen(function* () {
+    const { begun, stored, layer, awaitJoined, folder } = yield* makeBaselineHarness;
+    yield* Effect.gen(function* () {
+      const ask = (name: string) => askCapture(stored, name, folder).pipe(Effect.forkChild);
+      const first = yield* ask("first");
+      const running = yield* Queue.take(begun);
+      const later = yield* Effect.forEach(["good", "bad"], ask);
+      yield* awaitJoined(3);
+      yield* Deferred.succeed(running.finish, undefined);
+      yield* Fiber.join(first);
+
+      yield* Deferred.fail((yield* Queue.take(begun)).finish, timeoutError(folder));
+      yield* Deferred.succeed((yield* Queue.take(begun)).finish, undefined);
+      yield* Deferred.fail((yield* Queue.take(begun)).finish, timeoutError(folder));
+      const checkpoints = yield* Effect.forEach(later, Fiber.join);
+      assert.sameMembers(
+        checkpoints.map(({ status }) => status),
+        ["ready", "error"],
+      );
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("gives up on the snapshot of a folder that never answers", () =>
+  Effect.gen(function* () {
+    const checkpoints = yield* CheckpointService.CheckpointServiceV2;
+    const scope = baselineScope("hung-folder", "/hung");
+    const baseline = yield* checkpoints
+      .captureBaseline({ scope, ordinalWithinScope: 0 })
+      .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+    const captured = yield* checkpoints
+      .capture({
+        scope,
+        ordinalWithinScope: 1,
+        runId: scope.runId!,
+        nodeId: scope.nodeId!,
+        appRunOrdinal: 1,
+        capturedAt: scope.createdAt,
+      })
+      .pipe(Effect.forkChild({ startImmediately: true }));
+    yield* TestClock.adjust("30 seconds");
+    assert.equal((yield* Fiber.join(baseline))._tag, "CheckpointBaselineCaptureError");
+    assert.equal((yield* Fiber.join(captured)).status, "missing");
+  }).pipe(
+    Effect.provide(
+      CheckpointService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            Layer.mock(CheckpointStore.CheckpointStore)({ isGitRepository: () => Effect.never }),
+            FileSystem.layerNoop({ access: () => Effect.never }),
+          ),
+        ),
+        Layer.provide(NodeServices.layer),
+      ),
+    ),
+  ),
+);
+
+it.effect("a slow answer from Git does not cost a turn its snapshot", () => {
+  let asked = 0;
+  return Effect.gen(function* () {
+    const checkpoints = yield* CheckpointService.CheckpointServiceV2;
+    const scope = baselineScope("slow-git", "/slow");
+    const captured = yield* checkpoints.capture({
+      scope,
+      ordinalWithinScope: 1,
+      runId: scope.runId!,
+      nodeId: scope.nodeId!,
+      appRunOrdinal: 1,
+      capturedAt: scope.createdAt,
+    });
+    assert.equal(captured.status, "ready");
+    assert.equal(asked, 2);
+  }).pipe(
+    Effect.provide(
+      CheckpointService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            Layer.mock(CheckpointStore.CheckpointStore)({
+              isGitRepository: (cwd) =>
+                Effect.suspend(() =>
+                  ++asked === 1
+                    ? Effect.fail(
+                        new VcsProcessTimeoutError({
+                          operation: "test.isGitRepository",
+                          command: "git",
+                          cwd,
+                          timeoutMs: 5000,
+                        }),
+                      )
+                    : Effect.succeed(true),
+                ),
+              captureCheckpoint: () => Effect.void,
+              hasCheckpointRef: () => Effect.succeed(false),
+            }),
+          ),
+        ),
+        Layer.provide(NodeServices.layer),
+      ),
+    ),
+  );
+});
+
+const layerRealGit = CheckpointService.layer.pipe(
+  Layer.provideMerge(IdAllocator.layer),
+  Layer.provideMerge(CheckpointStore.layer),
+  Layer.provideMerge(VcsDriverRegistry.layer),
+  Layer.provideMerge(VcsProcess.layer),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-checkpoint-service-" })),
+  Layer.provideMerge(NodeServices.layer),
+);
+
+it.effect("reverting files keeps a copy of what was there, the user's own edits included", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const vcsProcess = yield* VcsProcess.VcsProcess;
+    const checkpoints = yield* CheckpointService.CheckpointServiceV2;
+    const cwd = path.join(
+      yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-before-rewind-" }),
+      "fix login.v2",
+    );
+    yield* fileSystem.makeDirectory(cwd);
+    const git = (...args: ReadonlyArray<string>) =>
+      vcsProcess
+        .run({ operation: "test.git", command: "git", cwd, args, timeoutMs: 10_000 })
+        .pipe(Effect.map(({ stdout }) => stdout.trim()));
+    const file = path.join(cwd, "notes.txt");
+    yield* git("init");
+    yield* fileSystem.writeFileString(file, "start");
+    yield* git("add", ".");
+    yield* git("-c", "user.name=Test", "-c", "user.email=test@test.com", "commit", "-m", "start");
+    const scope = baselineScope("before-rewind", cwd);
+    const checkpoint = yield* checkpoints.capture({
+      scope,
+      ordinalWithinScope: 1,
+      runId: scope.runId!,
+      nodeId: scope.nodeId!,
+      appRunOrdinal: 1,
+      capturedAt: scope.createdAt,
+    });
+
+    yield* fileSystem.writeFileString(file, "written by hand");
+    yield* fileSystem.writeFileString(path.join(cwd, "new.txt"), "also by hand");
+    const putBack = yield* checkpoints.restore({ scope, checkpoint });
+
+    assert.equal(yield* fileSystem.readFileString(file), "start");
+    assert.isFalse(yield* fileSystem.exists(path.join(cwd, "new.txt")));
+    const kept = yield* git("for-each-ref", "--format=%(refname)", "refs/t3/before-rewind");
+    assert.match(kept, /^refs\/t3\/before-rewind\/fix-login-v2-[0-9a-f]{8}$/);
+    assert.equal(yield* git("show", `${kept}:notes.txt`), "written by hand");
+    assert.equal(yield* git("show", `${kept}:new.txt`), "also by hand");
+
+    // For a provider that then refuses to rewind the conversation.
+    yield* putBack!;
+    assert.equal(yield* fileSystem.readFileString(file), "written by hand");
+    assert.equal(yield* fileSystem.readFileString(path.join(cwd, "new.txt")), "also by hand");
+  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0)(
+  "a file nobody can read does not cost the copy of the other files",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const vcsProcess = yield* VcsProcess.VcsProcess;
+      const checkpoints = yield* CheckpointService.CheckpointServiceV2;
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-unreadable-" });
+      const git = (...args: ReadonlyArray<string>) =>
+        vcsProcess
+          .run({ operation: "test.git", command: "git", cwd, args, timeoutMs: 10_000 })
+          .pipe(Effect.map(({ stdout }) => stdout.trim()));
+      const file = path.join(cwd, "notes.txt");
+      yield* git("init");
+      yield* fileSystem.writeFileString(file, "start");
+      const scope = baselineScope("unreadable", cwd);
+      const checkpoint = yield* checkpoints.capture({
+        scope,
+        ordinalWithinScope: 1,
+        runId: scope.runId!,
+        nodeId: scope.nodeId!,
+        appRunOrdinal: 1,
+        capturedAt: scope.createdAt,
+      });
+
+      yield* fileSystem.writeFileString(file, "written by hand");
+      yield* fileSystem.writeFileString(path.join(cwd, "locked.pem"), "private");
+      yield* fileSystem.chmod(path.join(cwd, "locked.pem"), 0o000);
+      const putBack = yield* checkpoints.restore({ scope, checkpoint });
+
+      assert.equal(yield* fileSystem.readFileString(file), "start");
+      const kept = yield* git("for-each-ref", "--format=%(refname)", "refs/t3/before-rewind");
+      assert.equal(yield* git("show", `${kept}:notes.txt`), "written by hand");
+      // For a provider that then refuses to rewind the conversation.
+      yield* putBack!;
+      assert.equal(yield* fileSystem.readFileString(file), "written by hand");
+    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+);
+
+it.effect.each(["nothing committed", "a committed file"] as const)(
+  "a project folder its repository ignores, with %s in it, still lets a chat be rewound",
+  (inFolder) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const vcsProcess = yield* VcsProcess.VcsProcess;
+      const checkpoints = yield* CheckpointService.CheckpointServiceV2;
+      const repository = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ignored-cwd-" });
+      const cwd = path.join(repository, "scratch", "app");
+      const git = (...args: ReadonlyArray<string>) =>
+        vcsProcess.run({ operation: "test.git", command: "git", cwd: repository, args });
+      const file = path.join(cwd, "notes.txt");
+      yield* git("init");
+      yield* fileSystem.makeDirectory(cwd, { recursive: true });
+      yield* fileSystem.writeFileString(path.join(repository, ".gitignore"), "scratch/\n");
+      yield* fileSystem.writeFileString(file, "start");
+      yield* git("add", ".");
+      const committed = inFolder === "a committed file";
+      if (committed) yield* git("add", "--force", "scratch/app/notes.txt");
+      yield* git("-c", "user.name=Test", "-c", "user.email=test@test.com", "commit", "-m", "start");
+      const scope = baselineScope("ignored-cwd", cwd);
+      const checkpoint = yield* checkpoints.capture({
+        scope,
+        ordinalWithinScope: 1,
+        runId: scope.runId!,
+        nodeId: scope.nodeId!,
+        appRunOrdinal: 1,
+        capturedAt: scope.createdAt,
+      });
+
+      // As in a folder without Git: the chat can go back, its files stay as they are.
+      assert.equal(checkpoint.status, committed ? "ready" : "missing");
+      if (!committed) return;
+
+      yield* fileSystem.writeFileString(file, "later");
+      yield* fileSystem.writeFileString(path.join(cwd, "ignored.txt"), "kept");
+      yield* checkpoints.restore({ scope, checkpoint });
+      assert.equal(yield* fileSystem.readFileString(file), "start");
+      assert.equal(yield* fileSystem.readFileString(path.join(cwd, "ignored.txt")), "kept");
+    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+);
+
+it.effect("a chat that moved to another worktree never brings the old folder's files along", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const vcsProcess = yield* VcsProcess.VcsProcess;
+    const checkpoints = yield* CheckpointService.CheckpointServiceV2;
+    const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-moved-chat-" });
+    const project = path.join(root, "project");
+    const worktree = path.join(root, "worktree");
+    yield* fileSystem.makeDirectory(project);
+    const git = (...args: ReadonlyArray<string>) =>
+      vcsProcess.run({
+        operation: "test.git",
+        command: "git",
+        cwd: project,
+        args: ["-c", "user.name=Test", "-c", "user.email=test@test.com", ...args],
+        timeoutMs: 10_000,
+      });
+    const write = (file: string) => fileSystem.writeFileString(file, "text\n");
+    yield* git("init");
+    yield* git("commit", "--allow-empty", "-m", "start");
+    yield* git("worktree", "add", "-b", "other", worktree);
+    const turn = (ordinal: number, cwd: string) =>
+      Effect.gen(function* () {
+        const scope = { ...baselineScope("moved", cwd), id: CheckpointScopeId.make("scope:moved") };
+        yield* checkpoints.captureBaseline({ scope, ordinalWithinScope: ordinal - 1 });
+        yield* write(path.join(cwd, `turn-${ordinal}`));
+        const capture = checkpoints.capture({
+          scope,
+          ordinalWithinScope: ordinal,
+          runId: scope.runId!,
+          nodeId: scope.nodeId!,
+          appRunOrdinal: ordinal,
+          capturedAt: scope.createdAt,
+        });
+        const checkpoint = yield* capture;
+        // A capture whose result could not be saved runs again.
+        assert.deepEqual((yield* capture).files, checkpoint.files);
+        return { scope, checkpoint };
+      });
+
+    yield* write(path.join(project, "unsaved-work"));
+    const first = yield* turn(1, project);
+    const second = yield* turn(2, project);
+    yield* write(path.join(worktree, "draft"));
+    const third = yield* turn(3, worktree);
+    assert.deepEqual(
+      third.checkpoint.files.map((file) => file.path),
+      ["turn-3"],
+    );
+
+    // Before the third turn the chat already was in the worktree.
+    yield* checkpoints.restore({ scope: third.scope, checkpoint: second.checkpoint });
+    const inWorktree = Effect.map(fileSystem.readDirectory(worktree), (names) =>
+      names.filter((name) => name !== ".git").toSorted(),
+    );
+    assert.deepEqual(yield* inWorktree, ["draft"]);
+    // Before the second one it was not, and there are no files of then to go back to.
+    const refused = yield* Effect.flip(
+      checkpoints.restore({ scope: third.scope, checkpoint: first.checkpoint }).pipe(Effect.asVoid),
+    );
+    assert.equal(refused._tag, "CheckpointRestoreError");
+    assert.equal(
+      "cause" in refused ? refused.cause : undefined,
+      CheckpointService.OTHER_FOLDER_RESTORE_MESSAGE,
+    );
+    assert.deepEqual(yield* inWorktree, ["draft"]);
+    // Back in the project folder its own snapshots count again.
+    yield* checkpoints.restore({ scope: first.scope, checkpoint: first.checkpoint });
+    assert.isTrue(yield* fileSystem.exists(path.join(project, "unsaved-work")));
+    assert.isFalse(yield* fileSystem.exists(path.join(project, "turn-2")));
+  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+);
+
+it.effect("says so when a rewound snapshot could not be deleted", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const vcsProcess = yield* VcsProcess.VcsProcess;
+    const checkpoints = yield* CheckpointService.CheckpointServiceV2;
+    const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-stale-refs-" });
+    const git = (...args: ReadonlyArray<string>) =>
+      vcsProcess
+        .run({ operation: "test.git", command: "git", cwd, args, timeoutMs: 10_000 })
+        .pipe(Effect.map(({ stdout }) => stdout.trim()));
+    yield* git("init");
+    const scope = baselineScope("stale-refs", cwd);
+    const checkpoint = yield* checkpoints.capture({
+      scope,
+      ordinalWithinScope: 1,
+      runId: scope.runId!,
+      nodeId: scope.nodeId!,
+      appRunOrdinal: 1,
+      capturedAt: scope.createdAt,
+    });
+    const neverMade = {
+      ...checkpoint,
+      ref: yield* CheckpointService.checkpointRefForScopeOrdinal({
+        scopeId: scope.id,
+        ordinalWithinScope: 2,
+      }),
+    };
+    const rewound = { scope, checkpoints: [checkpoint, neverMade] };
+
+    // Git packs refs, or was killed while it did.
+    const lock = path.join(cwd, ".git", "packed-refs.lock");
+    yield* fileSystem.writeFileString(lock, "");
+    const error = yield* Effect.flip(checkpoints.deleteStaleRefs(rewound));
+    assert.equal(error._tag, "CheckpointDeleteStaleRefsError");
+
+    yield* fileSystem.remove(lock);
+    yield* checkpoints.deleteStaleRefs(rewound);
+    assert.equal(yield* git("for-each-ref"), "");
+  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+);
+
+it.effect("folders of one name in a repository keep their own copy from before a rewind", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const vcsProcess = yield* VcsProcess.VcsProcess;
+    const checkpoints = yield* CheckpointService.CheckpointServiceV2;
+    const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-same-name-" });
+    const project = path.join(root, "project");
+    yield* fileSystem.makeDirectory(project);
+    const git = (...args: ReadonlyArray<string>) =>
+      vcsProcess
+        .run({ operation: "test.git", command: "git", cwd: project, args, timeoutMs: 10_000 })
+        .pipe(Effect.map(({ stdout }) => stdout.trim()));
+    yield* git("init");
+    const author = ["-c", "user.name=Test", "-c", "user.email=test@test.com"];
+    yield* git(...author, "commit", "--allow-empty", "-m", "start");
+    const rewind = Effect.fnUntraced(function* (parent: string) {
+      const cwd = path.join(root, parent, "login");
+      yield* git("worktree", "add", "-b", parent, cwd);
+      const file = path.join(cwd, "notes.txt");
+      const scope = baselineScope(parent, cwd);
+      const checkpoint = yield* checkpoints.capture({
+        scope,
+        ordinalWithinScope: 1,
+        runId: scope.runId!,
+        nodeId: scope.nodeId!,
+        appRunOrdinal: 1,
+        capturedAt: scope.createdAt,
+      });
+      yield* fileSystem.writeFileString(file, `by hand in ${parent}`);
+      const putBack = yield* checkpoints.restore({ scope, checkpoint });
+      assert.isFalse(yield* fileSystem.exists(file));
+      return { file, putBack: putBack! };
+    });
+    const first = yield* rewind("one");
+    const second = yield* rewind("two");
+
+    // The provider of the first chat refuses to rewind only now.
+    yield* first.putBack;
+    assert.equal(yield* fileSystem.readFileString(first.file), "by hand in one");
+    yield* second.putBack;
+    assert.equal(yield* fileSystem.readFileString(second.file), "by hand in two");
+  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
 );

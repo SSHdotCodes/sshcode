@@ -13,6 +13,7 @@ vi.mock("../../hooks/useSettings", () => ({ usePrimarySettings: () => "12-hour" 
 vi.mock("../../hooks/useNowMinute", () => ({ useNowMinute: () => "2026-10-31T12:00" }));
 vi.mock("../settings/scheduledTasksSettings.logic", () => ({
   isFinishedOnceTask: () => false,
+  missedRunLabel: () => null,
   relativeLabel: () => "later",
   scheduleLabel: () => "daily",
 }));

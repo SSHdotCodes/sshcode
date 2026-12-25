@@ -1109,6 +1109,96 @@ it.live("attributes a queued start failure to the selected message past quiet hi
 );
 
 // Review 1: a fork copies the source thread payload, including its link.
+it.live("attributes a queued start failure to the account's own output while the chat moves", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      yield* Effect.gen(function* () {
+        const { orchestrator, sink, create } = yield* actions(fixture.cwd);
+        yield* create(right);
+        const send = (id: string, automatic = false) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(id),
+            threadId: right,
+            messageId: MessageId.make(id),
+            text: id,
+            attachments: [],
+            ...(automatic
+              ? {
+                  createdBy: "agent" as const,
+                  creationSource: "provider" as const,
+                  notification: {
+                    source: { kind: "background_task" as const },
+                    outcome: "completed" as const,
+                    summary: "Build finished",
+                  },
+                }
+              : { createdBy: "user" as const, creationSource: "web" as const }),
+            dispatchMode: { type: "queue_after_active" },
+          });
+        yield* send("active");
+        yield* send("typed");
+        yield* send("output", true);
+        const before = yield* orchestrator.getThreadProjection(right);
+        const run = (id: string) => before.runs.find((entry) => entry.userMessageId === id)!;
+        assert.equal(run("typed").status, "queued");
+        assert.equal(run("output").status, "queued");
+        const write = sink.writeWithEffects;
+        const fault = vi
+          .spyOn(sink, "writeWithEffects")
+          .mockImplementation((input) =>
+            input.effects?.some(({ request }) => request.type === "provider-turn.start")
+              ? Effect.fail(new EventSink.EventSinkWriteError({ eventCount: input.events.length }))
+              : write(input),
+          );
+        yield* Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("moving"),
+                type: "thread.metadata-updated",
+                threadId: right,
+                occurredAt: now,
+                payload: {
+                  ...before.thread,
+                  pendingAccountMove: {
+                    requestId: CommandId.make("move"),
+                    sourceRunId: run("active").id,
+                    modelSelection: selection,
+                    accountName: "Other",
+                    requestedAtMs: 0,
+                    waitingForCommand: true,
+                  },
+                },
+              },
+              {
+                id: EventId.make("active-ended"),
+                type: "run.updated",
+                threadId: right,
+                runId: run("active").id,
+                occurredAt: now,
+                payload: { ...run("active"), status: "completed", completedAt: now },
+              },
+            ],
+          });
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make("resume-while-moving"),
+            threadId: right,
+          });
+          const { runs } = yield* orchestrator.getThreadProjection(right);
+          assert.deepEqual(
+            ["typed", "output"].map((id) => runs.find((entry) => entry.id === run(id).id)?.status),
+            ["queued", "failed"],
+          );
+        }).pipe(Effect.ensuring(Effect.sync(() => fault.mockRestore())));
+      }).pipe(Effect.provide(fixture.runtime()));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  ),
+);
+
 it.live("does not carry a link into a fork of a linked chat", () =>
   Effect.scoped(
     Effect.gen(function* () {

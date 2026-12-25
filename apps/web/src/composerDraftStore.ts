@@ -6,7 +6,6 @@ import {
   reviveAutoModelDraft,
   type AutoModelDraftState,
 } from "./autoModel/autoModel.logic";
-import { stripInlineContextReferences } from "./lib/composerContextReferences";
 import { elementContextToPreviewAnnotation } from "./lib/elementContext";
 import {
   ElementContextDetails,
@@ -71,6 +70,7 @@ import {
 } from "./lib/terminalContext";
 import {
   appendInlineContextReference,
+  collectInlineContextIds,
   type ComposerContextReference,
   ensureInlineContextReferences,
   formatInlineContextReference,
@@ -99,7 +99,12 @@ import {
 } from "@t3tools/shared/composerContextReferences";
 import { UnifiedSettings } from "@t3tools/contracts/settings";
 import { ReviewCommentContextSchema, type ReviewCommentContext } from "./reviewCommentContext";
-import { createSentDraftStorage, type SentDraftIds } from "./sentDraftStorage";
+import {
+  createSentDraftStorage,
+  type SentDraftIds,
+  type SentDraftPart,
+  withoutSentText,
+} from "./sentDraftStorage";
 const isRuntimeMode = Schema.is(RuntimeMode);
 const isProviderDriverKind = Schema.is(ProviderDriverKind);
 const isReviewCommentContext = Schema.is(ReviewCommentContextSchema);
@@ -144,7 +149,9 @@ const restoredSentDrafts = new Map<
     readonly composerKey: string;
     /** The chat a new chat's draft becomes. */
     readonly threadKey: string | null;
+    /** The whole draft it is again, or null when it is only the `part` above newer text. */
     draft: ComposerThreadDraftState | null;
+    part?: SentDraftPart;
   }
 >();
 
@@ -191,6 +198,14 @@ function composerStorageEntries(state: PersistedComposerDraftStoreState): Map<st
 }
 
 let legacyComposerKeys = new Set<string>();
+/**
+ * Removes a saved entry. One from the original blob is suppressed instead, without rewriting the
+ * blob during migration. Only keys in that fixed snapshot can need a tombstone.
+ */
+function removeComposerEntry(key: string): void {
+  if (legacyComposerKeys.has(key)) composerStorage.setItem(key, "null");
+  else composerStorage.removeItem(key);
+}
 let lastLocalComposerEntries = new Map<string, unknown>();
 let lastCapturedDrafts: ComposerDraftStoreState["draftsByThreadKey"] = {};
 const pendingDraftClears = new Set<string>();
@@ -228,10 +243,7 @@ const composerDebouncedStorage = new Debouncer(
     // Save the destination of a draft move before deleting its source.
     for (const key of new Set([...lastLocalComposerEntries.keys(), ...pendingDraftClears])) {
       if (next.has(key)) continue;
-      // Suppress entries from the original blob without rewriting it during
-      // migration. Only keys in that fixed snapshot can need a tombstone.
-      if (legacyComposerKeys.has(key)) composerStorage.setItem(key, "null");
-      else composerStorage.removeItem(key);
+      removeComposerEntry(key);
       lastLocalComposerEntries.delete(key);
       pendingDraftClears.delete(key);
     }
@@ -998,10 +1010,9 @@ interface ComposerDraftStoreState {
    */
   clearComposerPromptAndImages: (threadRef: ComposerThreadTarget) => void;
   /**
-   * Moves prompt text and transferable attachments into another composer.
-   * Attachments over the destination limit and uploaded files that belong to
-   * another environment stay in the source draft. Terminal and element
-   * context, preview annotations, and review comments also stay in the source.
+   * Moves the text into another composer with everything its chips point at. Attachments over
+   * the destination limit stay in the source draft. A file whose only copy is an upload on
+   * another environment arrives asking to be attached again, like after a reload.
    */
   moveComposerPromptAndImages: (from: ComposerThreadTarget, to: ComposerThreadTarget) => void;
 }
@@ -1171,6 +1182,10 @@ export function composerFileDedupKey(
 ): string {
   return `${file.mimeType}\u0000${file.sizeBytes}\u0000${file.name}`;
 }
+
+/** Two versions of a file can share name and size. The same one picked twice has one date too. */
+const mayBeSameFile = (left: ComposerFileAttachment, right: ComposerFileAttachment): boolean =>
+  !left.file || !right.file || left.file.lastModified === right.file.lastModified;
 
 export function composerFileMatchesReattachMarker(
   marker: Pick<ComposerFileAttachment, "mimeType" | "sizeBytes" | "name">,
@@ -1816,13 +1831,23 @@ function draftIdForThread(
   return byEnvironment.get(ref.environmentId)?.get(ref.threadId);
 }
 
+/**
+ * The chats that new chats' drafts became. What was begun for such a draft and ends later (a send
+ * that fails, a picture that is ready) belongs to the chat: nothing shows the draft any more.
+ */
+const startedDraftThreads = new Map<string, ScopedThreadRef>();
+
 function normalizeComposerTarget(
   state: ComposerThreadLookupState,
   target: ComposerThreadTarget,
 ): ComposerThreadTarget | null {
   if (typeof target === "string") {
     const draftId = target.trim();
-    return draftId.length > 0 ? DraftId.make(draftId) : null;
+    if (draftId.length === 0) return null;
+    const started = state.draftThreadsByThreadKey[draftId]
+      ? undefined
+      : startedDraftThreads.get(draftId);
+    return started ?? DraftId.make(draftId);
   }
   return target;
 }
@@ -2009,6 +2034,49 @@ function draftThreadsEqual(left: DraftThreadState | undefined, right: DraftThrea
   );
 }
 
+/**
+ * The draft of a new chat's composer (`left`), moved to the chat it became. That chat can already
+ * have text of its own (`own`): after a restart a first message that was still leaving is the new
+ * chat's draft again, while the follow-up typed since is saved under the chat itself.
+ */
+function draftForStartedThread(
+  left: ComposerThreadDraftState,
+  own: ComposerThreadDraftState | undefined,
+): ComposerThreadDraftState {
+  if (!own || !composerDraftHasUserContent(own)) return left;
+  if (!composerDraftHasUserContent(left) || hasSameContent(left, own)) return own;
+  // It leaves again once the chat shows it.
+  for (const sent of restoredSentDrafts.values()) {
+    if (!sent.draft || !hasSameContent(sent.draft, left)) continue;
+    sent.part = {
+      prompt: left.prompt,
+      ids: [
+        ...left.images,
+        ...left.files,
+        ...left.terminalContexts,
+        ...left.previewAnnotations,
+        ...left.reviewComments,
+      ]
+        .map((entry) => entry.id)
+        .concat(left.threadContexts.map((record) => record.contextId)),
+    };
+    sent.draft = null;
+    sentDrafts.markPart(sent.messageId, sent.part);
+  }
+  return {
+    ...own,
+    prompt: [left.prompt, own.prompt].filter((prompt) => prompt.trim().length > 0).join("\n\n"),
+    images: [...left.images, ...own.images],
+    files: [...left.files, ...own.files],
+    nonPersistedImageIds: [...left.nonPersistedImageIds, ...own.nonPersistedImageIds],
+    persistedAttachments: [...left.persistedAttachments, ...own.persistedAttachments],
+    terminalContexts: [...left.terminalContexts, ...own.terminalContexts],
+    previewAnnotations: [...left.previewAnnotations, ...own.previewAnnotations],
+    reviewComments: [...left.reviewComments, ...own.reviewComments],
+    threadContexts: [...left.threadContexts, ...own.threadContexts],
+  };
+}
+
 function removeDraftThreadReferences(
   state: Pick<
     ComposerDraftStoreState,
@@ -2033,7 +2101,11 @@ function removeDraftThreadReferences(
     state.draftThreadsByThreadKey;
   const { [threadKey]: removedComposerDraft, ...restDraftsByThreadKey } = state.draftsByThreadKey;
   if (composerDestination && removedComposerDraft) {
-    restDraftsByThreadKey[composerTargetKey(composerDestination)] = removedComposerDraft;
+    const destinationKey = composerTargetKey(composerDestination);
+    restDraftsByThreadKey[destinationKey] = draftForStartedThread(
+      removedComposerDraft,
+      restDraftsByThreadKey[destinationKey],
+    );
   } else {
     revokeDraftThreadPreviewUrls(removedComposerDraft);
   }
@@ -2762,6 +2834,15 @@ function normalizeCurrentPersistedComposerDraftStoreState(
   };
 }
 
+function toHydratedModelPicks(saved: PersistedComposerDraftStoreState) {
+  return {
+    stickyModelSelectionByProvider: saved.stickyModelSelectionByProvider ?? {},
+    stickyOptionsByModelByProvider: saved.stickyOptionsByModelByProvider ?? {},
+    stickyActiveProvider: saved.stickyActiveProvider ?? null,
+    stickyAutoModel: saved.stickyAutoModel === true,
+  };
+}
+
 function readPersistedAttachmentIdsFromStorage(threadKey: string): string[] {
   if (threadKey.length === 0) {
     return [];
@@ -3291,7 +3372,15 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             if (isUnchanged) {
               return state;
             }
+            const draft = state.draftsByThreadKey[threadKey];
             return {
+              ...(draft !== undefined &&
+                nextProjectRef.environmentId !== existing.environmentId && {
+                  draftsByThreadKey: {
+                    ...state.draftsByThreadKey,
+                    [threadKey]: clearStaleFileUploadMetadata(draft, nextProjectRef.environmentId),
+                  },
+                }),
               draftThreadsByThreadKey: {
                 ...state.draftThreadsByThreadKey,
                 [threadKey]: nextDraftThread,
@@ -3380,8 +3469,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             if (!existing || !isDraftThreadPromoting(existing)) {
               return state;
             }
+            if (existing.promotedTo) startedDraftThreads.set(threadKey, existing.promotedTo);
             return removeDraftThreadReferences(state, threadKey, existing.promotedTo ?? undefined);
           });
+          saveBeforeTheNextKey();
         },
         clearDraftThread: (threadRef) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
@@ -4014,9 +4105,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
           set((state) => {
             const existing = state.draftsByThreadKey[threadKey] ?? createEmptyThreadDraft();
             const knownIds = new Set(existing.files.map((file) => file.id));
-            const knownFiles = new Map<string, ComposerFileAttachment>(
-              existing.files.map((file) => [composerFileDedupKey(file), file]),
-            );
+            const knownFiles = [...existing.files];
             const accepted: ComposerFileAttachment[] = [];
             // Needs-reattach markers replaced in place by a re-pick, keyed by
             // the marker's id.
@@ -4028,7 +4117,12 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               }
               const duplicate = options?.allowDuplicates
                 ? undefined
-                : (knownFiles.get(key) ??
+                : (knownFiles.find(
+                    (candidate) =>
+                      !replacements.has(candidate.id) &&
+                      composerFileDedupKey(candidate) === key &&
+                      mayBeSameFile(candidate, file),
+                  ) ??
                   existing.files.find(
                     (candidate) =>
                       composerFileNeedsReattach(candidate) &&
@@ -4041,7 +4135,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                 if (composerFileNeedsReattach(duplicate) && !replacements.has(duplicate.id)) {
                   replacements.set(duplicate.id, file);
                   knownIds.add(file.id);
-                  knownFiles.set(key, file);
+                  knownFiles.push(file);
                 }
                 continue;
               }
@@ -4053,7 +4147,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               }
               accepted.push(file);
               knownIds.add(file.id);
-              knownFiles.set(key, file);
+              knownFiles.push(file);
             }
             if (accepted.length === 0 && replacements.size === 0) {
               return state;
@@ -4750,7 +4844,6 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             const destinationFileKeys = new Set(destination.files.map(composerFileDedupKey));
             const transferableFiles = source.files.filter(
               (file) =>
-                (file.file !== null || file.uploadEnvironmentId === destinationEnvironmentId) &&
                 !destinationFileIds.has(file.id) &&
                 !destinationFileKeys.has(composerFileDedupKey(file)),
             );
@@ -4774,7 +4867,6 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                 // deletes it after the destination upload succeeds. Abandoned
                 // uploads still expire through the server sweep.
                 if (
-                  file.file === null ||
                   file.uploadEnvironmentId === undefined ||
                   file.uploadEnvironmentId === destinationEnvironmentId
                 ) {
@@ -4785,18 +4877,34 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               });
             const movedFileIds = new Set(movedFiles.map((file) => file.id));
             const retainedFiles = source.files.filter((file) => !movedFileIds.has(file.id));
-            // Inline placeholders reference the source's terminal contexts,
-            // which stay behind; re-anchor the moved prompt to whatever
-            // contexts the destination already holds.
+            // Only the chips of attachments that stay behind leave the text.
             const movedPrompt = ensureInlineContextReferences(
-              stripInlineContextReferences(source.prompt),
+              [
+                ...retainedImages.map(imageContextReference),
+                ...retainedFiles.map(fileContextReference),
+              ].reduce(
+                (prompt, reference) =>
+                  removeInlineContextReference(prompt, reference.contextId).prompt,
+                source.prompt,
+              ),
               destination.terminalContexts.map(terminalContextReference),
             );
+            const destinationThreadId = resolveComposerThreadId(state, to);
             const nextDestination: ComposerThreadDraftState = {
               ...destination,
               prompt: movedPrompt,
               images: [...destination.images, ...movedImages],
               files: [...destination.files, ...movedFiles],
+              terminalContexts: [
+                ...destination.terminalContexts,
+                ...source.terminalContexts.map((context) => ({
+                  ...context,
+                  threadId: destinationThreadId ?? context.threadId,
+                })),
+              ],
+              reviewComments: [...destination.reviewComments, ...source.reviewComments],
+              previewAnnotations: [...destination.previewAnnotations, ...source.previewAnnotations],
+              threadContexts: [...destination.threadContexts, ...source.threadContexts],
               nonPersistedImageIds: [
                 ...destination.nonPersistedImageIds,
                 ...source.nonPersistedImageIds.filter((imageId) => movedImageIds.has(imageId)),
@@ -4813,12 +4921,13 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             // are still referenced from the destination.
             const nextSource: ComposerThreadDraftState = {
               ...source,
-              prompt: ensureInlineContextReferences(
-                "",
-                source.terminalContexts.map(terminalContextReference),
-              ),
+              prompt: "",
               images: retainedImages,
               files: retainedFiles,
+              terminalContexts: [],
+              reviewComments: [],
+              previewAnnotations: [],
+              threadContexts: [],
               nonPersistedImageIds: source.nonPersistedImageIds.filter(
                 (imageId) => !movedImageIds.has(imageId),
               ),
@@ -4869,17 +4978,14 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
           draftThreadsByThreadKey,
           logicalProjectDraftThreadKeyByLogicalProjectKey:
             normalizedPersisted.logicalProjectDraftThreadKeyByLogicalProjectKey,
-          stickyModelSelectionByProvider: normalizedPersisted.stickyModelSelectionByProvider ?? {},
-          stickyOptionsByModelByProvider: normalizedPersisted.stickyOptionsByModelByProvider ?? {},
-          stickyActiveProvider: normalizedPersisted.stickyActiveProvider ?? null,
-          stickyAutoModel: normalizedPersisted.stickyAutoModel === true,
+          ...toHydratedModelPicks(normalizedPersisted),
         };
         lastLocalComposerEntries = composerStorageEntries(
           partializeComposerDraftStoreState(hydrated),
         );
         lastCapturedDrafts = draftsByThreadKey;
         for (const restored of restoredSentDrafts.values()) {
-          restored.draft = draftsByThreadKey[restored.composerKey] ?? null;
+          if (!restored.part) restored.draft = draftsByThreadKey[restored.composerKey] ?? null;
         }
         return hydrated;
       },
@@ -4889,6 +4995,18 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
 
 export const useComposerDraftStore = composerDraftStore;
 export const readComposerDraftStore = composerDraftStore.getState;
+
+/** The models picked last, as they are saved. */
+function savedModelPicks(state: ComposerDraftStoreState): unknown {
+  return composerStorageEntries(
+    partializeComposerDraftStoreState({
+      ...state,
+      draftsByThreadKey: {},
+      draftThreadsByThreadKey: {},
+      logicalProjectDraftThreadKeyByLogicalProjectKey: {},
+    }),
+  ).get(preferencesEntryKey);
+}
 
 /** One chat's draft and session as they are saved, or undefined when nothing is worth saving. */
 function savedComposerEntry(state: ComposerDraftStoreState, threadKey: string): unknown {
@@ -4928,9 +5046,10 @@ function mergeDraftFromOtherWindow(
 }
 
 /**
- * Another window of the app saved a draft (`raw` is null once it removed one). Taken over here, so
- * text typed or sent there shows here at once. Text typed here and not saved yet stays: it is
- * saved a moment later and reaches the other window the same way.
+ * Another window of the app saved a draft (`raw` is null once it removed one) or a model pick.
+ * Taken over here, so text typed or sent there shows here at once and a new chat starts with the
+ * model picked last. What was typed or picked here and is not saved yet stays: it is saved a moment
+ * later and reaches the other window the same way.
  */
 export function applyComposerDraftFromOtherWindow(key: string, raw: string | null): void {
   let entry: unknown;
@@ -4948,6 +5067,15 @@ export function applyComposerDraftFromOtherWindow(key: string, raw: string | nul
     if (typeof entry === "string") lastLocalComposerEntries.set(key, entry);
     else lastLocalComposerEntries.delete(key);
     useComposerDraftStore.setState({ logicalProjectDraftThreadKeyByLogicalProjectKey: projects });
+    return;
+  }
+  if (key === preferencesEntryKey) {
+    if (!Equal.equals(savedModelPicks(state), lastLocalComposerEntries.get(key))) return;
+    const picks = toHydratedModelPicks(normalizeCurrentPersistedComposerDraftStoreState(entry));
+    const nextEntry = savedModelPicks({ ...state, ...picks });
+    if (nextEntry === undefined) lastLocalComposerEntries.delete(key);
+    else lastLocalComposerEntries.set(key, nextEntry);
+    useComposerDraftStore.setState(picks);
     return;
   }
   if (!key.startsWith(draftEntryPrefix)) return;
@@ -4991,6 +5119,16 @@ const heldSentDrafts = new Map<
 const readSavedDraft = (key: string) =>
   readComposerEntry<PersistedComposerThread>(`${draftEntryPrefix}${key}`)?.draft;
 
+function restoredSentDraftsOf(target: ComposerThreadTarget) {
+  if (restoredSentDrafts.size === 0) return [];
+  const targetKey = composerTargetKey(target);
+  const key = resolveComposerDraftKey(composerDraftStore.getState(), target);
+  // A new chat's draft moves to the chat itself once the server has it.
+  return [...restoredSentDrafts.values()].filter(
+    ({ composerKey, threadKey }) => composerKey === key || threadKey === targetKey,
+  );
+}
+
 /**
  * Saves a message the composer is about to give up, until `settleSentDraft` hears what became of
  * it. A window that closes in between puts it back into the composer when the app opens again.
@@ -5012,7 +5150,7 @@ export function holdSentDraft(target: ComposerThreadTarget, ids: SentDraftIds): 
   const saved = composerStorage.getItem(draftEntryKey);
   try {
     // Its saved draft goes first: storage may not have room for the same pictures twice.
-    composerStorage.removeItem(draftEntryKey);
+    removeComposerEntry(draftEntryKey);
     sentDrafts.hold({
       commandId: ids.commandId,
       messageId: ids.messageId,
@@ -5022,7 +5160,11 @@ export function holdSentDraft(target: ComposerThreadTarget, ids: SentDraftIds): 
       ...(session && { draftThread: persisted.draftThreadsByThreadKey[key]! }),
     });
     lastLocalComposerEntries.delete(draftEntryKey);
-    restoredSentDrafts.delete(ids.messageId);
+    // Whatever was put back into this composer has left with this message, or was removed.
+    for (const { messageId } of restoredSentDraftsOf(target)) {
+      restoredSentDrafts.delete(messageId);
+      if (messageId !== ids.messageId) sentDrafts.forget(messageId);
+    }
     heldSentDrafts.set(ids.messageId, { ...ids, target });
   } catch (error) {
     console.error("[composer-draft] could not save a message being sent", error);
@@ -5049,7 +5191,7 @@ export function settleSentDraft(
   const saved = readSavedDraft(composerKey);
   if (outcome === "unconfirmed" && saved && draft) {
     const session = state.draftThreadsByThreadKey[composerKey];
-    sentDrafts.markRestored(messageId, saved);
+    sentDrafts.markRestored(messageId, saved, composerKey);
     restoredSentDrafts.set(messageId, {
       commandId: held.commandId,
       messageId,
@@ -5063,31 +5205,85 @@ export function settleSentDraft(
   }
   // A window opened meanwhile may have put the message back into its composer.
   if (outcome === "confirmed" && saved && sentDrafts.isMessage(messageId, saved)) {
-    composerStorage.removeItem(`${draftEntryPrefix}${composerKey}`);
+    removeComposerEntry(`${draftEntryPrefix}${composerKey}`);
+    // Else what another window saves next looks like a clash here, and the clear below wipes it.
+    lastLocalComposerEntries.delete(`${draftEntryPrefix}${composerKey}`);
     // Two open windows share a draft, so it may have come back into this composer too.
     if (draft) state.clearComposerContent(held.target);
   }
+  const part = outcome === "confirmed" ? sentDrafts.partOf(messageId) : undefined;
+  if (part) {
+    // The window that put it back may have saved it only just now.
+    const draftEntryKey = `${draftEntryPrefix}${composerKey}`;
+    applyComposerDraftFromOtherWindow(draftEntryKey, composerStorage.getItem(draftEntryKey));
+    removeSentPart(held.target, part);
+  }
   sentDrafts.forget(messageId);
+}
+
+/**
+ * For a change the user did not make. Saved a moment later like typing, it would replace what they
+ * type in another window meanwhile.
+ */
+const saveBeforeTheNextKey = () => composerDebouncedStorage.flush();
+
+/** Takes a delivered message out of the draft it was put back into, above newer text. */
+function removeSentPart(target: ComposerThreadTarget, part: SentDraftPart): void {
+  const state = composerDraftStore.getState();
+  const key = resolveComposerDraftKey(state, target);
+  const draft = key ? state.draftsByThreadKey[key] : undefined;
+  if (!key || !draft) return;
+  const prompt = withoutSentText(draft.prompt, part.prompt);
+  // The user has rewritten it, so it is theirs.
+  if (prompt === null) return;
+  const sent = new Set(part.ids);
+  const stays = (entry: { readonly id: string }) => !sent.has(entry.id);
+  const stillMentioned = new Set<string>(collectInlineContextIds(prompt));
+  for (const image of draft.images) if (!stays(image)) revokeObjectPreviewUrl(image.previewUrl);
+  const next: ComposerThreadDraftState = {
+    ...draft,
+    prompt,
+    images: draft.images.filter(stays),
+    files: draft.files.filter(stays),
+    nonPersistedImageIds: draft.nonPersistedImageIds.filter((id) => !sent.has(id)),
+    persistedAttachments: draft.persistedAttachments.filter(stays),
+    terminalContexts: draft.terminalContexts.filter(stays),
+    previewAnnotations: draft.previewAnnotations.filter(stays),
+    reviewComments: draft.reviewComments.filter(stays),
+    // The newer text can mention the same chat.
+    threadContexts: draft.threadContexts.filter(
+      ({ contextId }) => !sent.has(contextId) || stillMentioned.has(contextId),
+    ),
+  };
+  const { [key]: _joined, ...others } = state.draftsByThreadKey;
+  composerDraftStore.setState({
+    draftsByThreadKey: shouldRemoveDraft(next) ? others : { ...others, [key]: next },
+  });
+  saveBeforeTheNextKey();
+}
+
+/**
+ * The server has these messages. One that was put back above newer text leaves the composer again;
+ * `discardDeliveredSentDraft` is for one that is the whole draft.
+ */
+export function discardDeliveredSentParts(
+  target: ComposerThreadTarget,
+  isDelivered: (messageId: MessageId) => boolean,
+): void {
+  for (const { messageId, part } of restoredSentDraftsOf(target)) {
+    if (!part || !isDelivered(messageId)) continue;
+    removeSentPart(target, part);
+    restoredSentDrafts.delete(messageId);
+    sentDrafts.forget(messageId);
+  }
 }
 
 /** A sent message that is this composer's draft again and may have reached the server. */
 export function readRestoredSentDraft(
   target: ComposerThreadTarget,
 ): (SentDraftIds & { readonly draft: ComposerThreadDraftState }) | null {
-  if (restoredSentDrafts.size === 0) return null;
-  const targetKey = composerTargetKey(target);
-  const key = resolveComposerDraftKey(composerDraftStore.getState(), target);
-  for (const {
-    composerKey,
-    threadKey,
-    draft,
-    commandId,
-    messageId,
-  } of restoredSentDrafts.values()) {
-    // A new chat's draft moves to the chat itself once the server has it.
-    if (draft && (composerKey === key || threadKey === targetKey)) {
-      return { commandId, messageId, draft };
-    }
+  for (const { draft, commandId, messageId } of restoredSentDraftsOf(target)) {
+    if (draft) return { commandId, messageId, draft };
   }
   return null;
 }
@@ -5095,28 +5291,50 @@ export function readRestoredSentDraft(
 const contentIds = (entries: ReadonlyArray<{ readonly id: string }>) =>
   entries.map((entry) => entry.id).join();
 
+/** By content, not by object: a draft that another window shared since is a new object. */
+const hasSameContent = (left: ComposerThreadDraftState, right: ComposerThreadDraftState) =>
+  left.prompt === right.prompt &&
+  contentIds(left.images) === contentIds(right.images) &&
+  contentIds(left.files) === contentIds(right.files) &&
+  Equal.equals(left.terminalContexts, right.terminalContexts) &&
+  Equal.equals(left.previewAnnotations, right.previewAnnotations) &&
+  Equal.equals(left.reviewComments, right.reviewComments) &&
+  Equal.equals(left.threadContexts, right.threadContexts);
+
 /**
  * The server has a message that was put back, so it leaves the composer again. Returns whether it
  * did: a draft the user has changed since is theirs and stays.
  */
 export function discardDeliveredSentDraft(target: ComposerThreadTarget): boolean {
-  const restored = readRestoredSentDraft(target);
-  if (!restored) return false;
+  const restored = restoredSentDraftsOf(target).find((sent) => sent.draft !== null);
+  if (!restored?.draft) return false;
   restoredSentDrafts.delete(restored.messageId);
   sentDrafts.forget(restored.messageId);
-  const store = composerDraftStore.getState();
-  const draft = store.getComposerDraft(target);
-  const unchanged =
-    draft !== null &&
-    draft.prompt === restored.draft.prompt &&
-    contentIds(draft.images) === contentIds(restored.draft.images) &&
-    contentIds(draft.files) === contentIds(restored.draft.files) &&
-    draft.terminalContexts === restored.draft.terminalContexts &&
-    draft.previewAnnotations === restored.draft.previewAnnotations &&
-    draft.reviewComments === restored.draft.reviewComments &&
-    draft.threadContexts === restored.draft.threadContexts;
-  if (unchanged) store.clearComposerContent(target);
-  return unchanged;
+  const state = composerDraftStore.getState();
+  const shownKey = resolveComposerDraftKey(state, target);
+  // It can still be the new chat's draft while the chat itself already holds newer text.
+  const key = state.draftsByThreadKey[restored.composerKey] ? restored.composerKey : shownKey;
+  const draft = key ? state.draftsByThreadKey[key] : undefined;
+  if (!key || !draft || !hasSameContent(draft, restored.draft)) return false;
+  state.clearComposerContent(parseScopedThreadKey(key) ?? DraftId.make(key));
+  saveBeforeTheNextKey();
+  return key === shownKey;
+}
+
+/** The draft's text without a message that was put back into it and has arrived after all. */
+export function readUnsentPrompt(
+  target: ComposerThreadTarget,
+  isDelivered: (messageId: MessageId) => boolean,
+): string {
+  const draft = composerDraftStore.getState().getComposerDraft(target);
+  if (!draft) return "";
+  let prompt = draft.prompt;
+  for (const { messageId, part, draft: restored } of restoredSentDraftsOf(target)) {
+    if (!isDelivered(messageId)) continue;
+    if (restored && hasSameContent(draft, restored)) return "";
+    if (part) prompt = withoutSentText(prompt, part.prompt) ?? prompt;
+  }
+  return prompt;
 }
 
 // Another window finished sending a message this one had put back when it opened.
@@ -5124,11 +5342,32 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
   window.addEventListener("storage", (event) => {
     const messageId = event.newValue === null ? sentDrafts.messageIdOf(event.key) : null;
     const restored = messageId === null ? undefined : restoredSentDrafts.get(messageId);
+    // A part goes once the chat shows the message: this can also be word that it was refused.
     // A message that failed is saved as that window's draft again, and this window shares it.
-    if (!restored || readSavedDraft(restored.composerKey)) return;
+    if (!restored || restored.part || readSavedDraft(restored.composerKey)) return;
     discardDeliveredSentDraft(
       parseScopedThreadKey(restored.composerKey) ?? DraftId.make(restored.composerKey),
     );
+  });
+}
+
+/**
+ * Words that another window or device shared for a chat. They are the chat's own, also while this
+ * window still holds the new chat's draft it began as: saved there, sync would take the chat's
+ * draft for deleted and empty it everywhere.
+ */
+export function applySyncedThreadDraft(threadRef: ScopedThreadRef, prompt: string): void {
+  const state = readComposerDraftStore();
+  const threadKey = scopedThreadKey(threadRef);
+  if (!prompt || resolveComposerDraftKey(state, threadRef) === threadKey) {
+    state.setPrompt(threadRef, prompt);
+    return;
+  }
+  useComposerDraftStore.setState({
+    draftsByThreadKey: {
+      ...state.draftsByThreadKey,
+      [threadKey]: { ...(state.draftsByThreadKey[threadKey] ?? createEmptyThreadDraft()), prompt },
+    },
   });
 }
 

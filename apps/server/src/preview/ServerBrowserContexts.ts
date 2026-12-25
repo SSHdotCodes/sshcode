@@ -207,6 +207,8 @@ export class ServerBrowserContexts {
   /** Each sealed owner profile runs in its own isolated Browser process for crash isolation. */
   private readonly ownerBrowsers = new WeakMap<BrowserContext, Browser>();
   private readonly liveOwnerBrowsers = new Set<Browser>();
+  /** Contexts closed on purpose; one with its own profile folder takes its Chrome along. */
+  private readonly endedContexts = new WeakSet<BrowserContext>();
   private readonly emittedWarnings = new Set<string>();
   private readonly contexts = new Map<string, Promise<BrowserContext>>();
   /** Profile clears or idle closes in progress; a context for that key opens after close finishes. */
@@ -247,6 +249,7 @@ export class ServerBrowserContexts {
   }
 
   private async closeOwnedContext(context: BrowserContext, flushBeforeClose: boolean) {
+    this.endedContexts.add(context);
     const sealed = this.sealedSessions.get(context);
     if (sealed && flushBeforeClose) {
       await sealed.flushSnapshot(false).catch(constVoid);
@@ -330,7 +333,8 @@ export class ServerBrowserContexts {
         "--force-device-scale-factor=2",
         "--disable-blink-features=AutomationControlled",
       ],
-      ignoreDefaultArgs: ["--enable-automation"],
+      // Without Chrome's own popup blocker, one page could fill every tab the server allows.
+      ignoreDefaultArgs: ["--enable-automation", "--disable-popup-blocking"],
       headless: true,
       // Only an explicit operator opt-out disables sandboxing. Launch errors never do.
       chromiumSandbox: !sandboxDisabled(env),
@@ -644,6 +648,15 @@ export class ServerBrowserContexts {
     await this.bindings.get(context)?.refresh?.();
   }
 
+  /** Whether the Chrome of a context is gone without anyone here having closed it. */
+  browserDied(context: BrowserContext) {
+    return (
+      !this.closing &&
+      !this.endedContexts.has(context) &&
+      context.browser()?.isConnected() === false
+    );
+  }
+
   contextFor(profileId: string, isolationKey?: string): Promise<BrowserContext> {
     if (this.closing) return Promise.reject(new Error("The preview browser is closed."));
     const key = JSON.stringify([profileId, isolationKey ?? null]);
@@ -782,7 +795,6 @@ export class ServerBrowserContexts {
           const basePort = persistentProfilePort(context);
           let dirty = false;
           const flush = async () => {
-            if (!dirty) return;
             await sealedSession.flushCookies(true);
             dirty = false;
           };
@@ -790,7 +802,7 @@ export class ServerBrowserContexts {
             ...basePort,
             flush,
             read: async () => {
-              await flush();
+              if (dirty) await flush();
               return basePort.read();
             },
             apply: async (remove, put) => {
@@ -887,7 +899,9 @@ export class ServerBrowserContexts {
    */
   async connectDesktopPage(endpoint: string) {
     const { chromium } = loadPlaywright();
-    const browser = await chromium.connectOverCDP(endpoint, { timeout: 15_000 });
+    // The desktop app and the server it launched share a disk, so a page takes a file by path.
+    // Without this Playwright sends its bytes, and refuses 50 MB and more.
+    const browser = await chromium.connectOverCDP(endpoint, { isLocal: true, timeout: 15_000 });
     const page = browser.contexts().flatMap((context) => context.pages())[0];
     if (!page) {
       await browser.close().catch(constVoid);
@@ -921,11 +935,12 @@ export class ServerBrowserContexts {
     const key = JSON.stringify([profileId, null]);
     this.cancelContextIdle(key);
     const previous = this.clearing.get(key);
+    // Taken now: a context asked for from here on waits for this clear, which must not wait for it.
+    const pending = this.contexts.get(key);
+    this.contexts.delete(key);
     const clearing = (async () => {
       if (previous) await previous.catch(constVoid);
-      const pending = this.contexts.get(key);
       if (pending) {
-        this.contexts.delete(key);
         const context = await pending.catch(() => undefined);
         if (context) {
           await this.sealedSessions.get(context)?.markDiscarding();

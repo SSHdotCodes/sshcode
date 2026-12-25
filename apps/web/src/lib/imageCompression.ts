@@ -21,6 +21,7 @@ import {
 } from "@t3tools/client-runtime/image-attachment-size";
 import {
   IMAGE_DIMENSIONS_HEADER_BYTES,
+  isStoredTurned,
   readImageDimensions,
 } from "@t3tools/shared/imageDimensions";
 import type { ChatImageOriginal } from "@t3tools/contracts";
@@ -193,7 +194,7 @@ export function readFileAsDataUrl(file: Blob): Promise<string> {
       reject(new Error("Could not read image data."));
     });
     reader.addEventListener("error", () => {
-      reject(reader.error ?? new Error("Failed to read image."));
+      reject(reader.error ?? new Error("Could not read image."));
     });
     reader.readAsDataURL(file);
   });
@@ -471,7 +472,8 @@ export async function compressImageForStash(
 
 /**
  * Scales a PNG or JPEG whose long edge is over `IMAGE_ATTACHMENT_MAX_EDGE`
- * down to that edge in its own format, so a PNG keeps its transparency.
+ * down to that edge in its own format, so a PNG keeps its transparency. A
+ * photo stored on its side is redrawn upright, the way the person sees it.
  * Returns null when the image already fits, is another format (GIF, WebP,
  * SVG), or cannot be decoded or encoded here; the caller keeps the original.
  */
@@ -483,12 +485,16 @@ async function fitImageToMaxEdge(
   let bitmap: ImageBitmap | undefined;
   try {
     // The header answers "does it fit?" without decoding every attachment.
-    const header = readImageDimensions(
-      new Uint8Array(await file.slice(0, IMAGE_DIMENSIONS_HEADER_BYTES).arrayBuffer()),
+    const headerBytes = new Uint8Array(
+      await file.slice(0, IMAGE_DIMENSIONS_HEADER_BYTES).arrayBuffer(),
     );
-    if (!header || !fitImageAttachmentSize(header)) return null;
+    const header = readImageDimensions(headerBytes);
+    const turned = isStoredTurned(headerBytes);
+    if (!header || (!turned && !fitImageAttachmentSize(header))) return null;
     bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
-    const imageSize = fitImageAttachmentSize(bitmap);
+    const imageSize =
+      fitImageAttachmentSize(bitmap) ??
+      (turned ? { width: bitmap.width, height: bitmap.height } : null);
     if (!imageSize) return null;
     const target = createCanvas(imageSize.width, imageSize.height);
     if (!target) return null;

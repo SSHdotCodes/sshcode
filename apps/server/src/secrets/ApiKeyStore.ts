@@ -198,6 +198,8 @@ export class ApiKeyStore extends Context.Service<
 >()("t3/secrets/ApiKeyStore") {}
 
 const isApiKeyName = Schema.is(ApiKeyName);
+/** An id this store made. A key asked for on a card has the id of its card. */
+const OWN_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 /**
  * Pre-upgrade metadata consumed only during a rolling upgrade. The remote host removes
@@ -263,6 +265,18 @@ const make = (machine?: Writer) =>
       });
     const expired = (item: ApiKeyMetadata, now: number) =>
       item.expiresAt !== null && item.expiresAt <= now;
+    /**
+     * The value of a key the list names. When the vault shows none it is locked, refused or has
+     * lost it. That is not "no such key", which would have agents ask for a key that is saved.
+     */
+    const listedValue = (id: string) =>
+      vault
+        .get(id)
+        .pipe(
+          Effect.flatMap((value) =>
+            value === undefined ? Effect.fail(storageError()) : Effect.succeed(value),
+          ),
+        );
     const textDecoder = new TextDecoder("utf-8", { fatal: true });
     /**
      * Keys copied from the Mac: read on each use, so a new copy reaches agents at once. The Mac
@@ -354,29 +368,60 @@ const make = (machine?: Writer) =>
         yield* persist(cleaned);
         return cleaned;
       });
+    let told = false;
+    /**
+     * Every use of a key sweeps first, so an old one that cannot be cleared away right now must not
+     * stand in the way of the others. It stays noted, as `kept` says, for the next sweep.
+     */
+    const orLater = <A>(cleanup: Effect.Effect<A, ApiKeyError>, kept: A) =>
+      cleanup.pipe(
+        Effect.catch(() =>
+          Effect.suspend(() => {
+            if (told) return Effect.void;
+            told = true;
+            return Effect.logWarning("Could not clear away an old API key; trying again later");
+          }).pipe(Effect.as(kept)),
+        ),
+      );
+    /** A replaced value is no longer anyone's key, so it can wait in `retired`. */
+    const finishOrLater = (items: readonly StoredKey[]) => orLater(finish(items), items);
     const discard = (item: StoredKey, now: number) =>
       Effect.gen(function* () {
         if (machine && item.revision) {
           if (item.revision.deleted) return item;
           if (machine === "Remote" && item.macManaged) {
-            yield* vault.remove(item.id);
+            for (const id of [...(item.retired ?? []), item.id]) yield* vault.remove(id);
             return undefined;
           }
-          return { ...revised(item, machine, now, true), retired: [item.id] };
+          return {
+            ...revised(item, machine, now, true),
+            retired: [...(item.retired ?? []), item.id],
+          };
         }
-        yield* vault.remove(item.id);
+        for (const id of [...(item.retired ?? []), item.id]) yield* vault.remove(id);
         return undefined;
       });
+    /** The values that go once these rows are replaced, with those still waiting from before. */
+    const replacedValues = (rows: readonly StoredKey[]) =>
+      rows.flatMap((row) => [...(row.retired ?? []), ...(active(row) ? [row.id] : [])]);
     const sweepUnlocked = Effect.gen(function* () {
       const items = yield* load;
       const now = yield* Clock.currentTimeMillis;
       const live: StoredKey[] = [];
       let dirty = false;
       for (const item of items) {
-        if (expired(item, now) || (item.staged && now - item.createdAt >= 86400000)) {
-          const marker = yield* discard(item, now);
+        if (
+          expired(item, now) ||
+          // A card's key waits for its card. Any other save starts and ends under the lock held
+          // here, so one that is unfinished now failed or was cut off, and must not keep its name.
+          (item.staged &&
+            ((!item.fromCard && OWN_ID.test(item.id)) || now - item.createdAt >= 86400000))
+        ) {
+          // Unfinished again, and in no chat, it is no one's key while its value waits to go.
+          const ended = { ...item, staged: true as const, scope: "chat" as const, threadId: null };
+          const marker = yield* orLater(discard(item, now), ended);
           if (marker) live.push(marker);
-          dirty = true;
+          dirty ||= !Equal.equals(marker, item);
         } else if (machine === "Mac" && item.scope === "all" && !item.revision && !item.staged) {
           // Legacy copies remain managed on the Mac. The selected key
           // joins two-way sync and retains its existing expiry.
@@ -390,8 +435,13 @@ const make = (machine?: Writer) =>
           dirty = true;
         } else live.push(item);
       }
-      if (dirty) yield* persist(live);
-      return yield* finish(live);
+      // A full disk takes no new list. What ended is left out here, and the next sweep tries again.
+      if (dirty) {
+        const persisted = yield* orLater(persist(live).pipe(Effect.as(true)), false);
+        // Revoke active ToolGate streams, leases, and handles even when the list cannot be written.
+        if (!persisted) gate.changed(live.filter(active));
+      }
+      return yield* finishOrLater(live);
     });
     // An agent may prefill a destination for the owner. That suggestion
     // lives in memory on this machine and cannot change future launches.
@@ -419,15 +469,24 @@ const make = (machine?: Writer) =>
         const next = items.filter((row) => row !== item);
         if (marker) next.push(marker);
         yield* persist(next);
-        yield* finish(next);
+        // Gone for everyone now. A value the vault does not delete yet goes with a later sweep.
+        yield* finishOrLater(next);
         dropSuggestions(item.id);
       });
     const finalizeUnlocked = (id: string) =>
       Effect.gen(function* () {
-        const items = yield* finish(yield* load);
+        const items = yield* finishOrLater(yield* load);
+        const now = yield* Clock.currentTimeMillis;
         const item = items.find((candidate) => candidate.id === id);
-        if (item === undefined || item.revision?.deleted || (yield* vault.get(id)) === undefined)
+        if (
+          item === undefined ||
+          item.revision?.deleted ||
+          expired(item, now) ||
+          (item.scope === "chat" && item.threadId === null) ||
+          (item.staged && now - item.createdAt >= 86400000)
+        )
           return yield* new ApiKeyError({ reason: "unavailable" });
+        yield* listedValue(id);
         const previous = items.filter(
           (old) =>
             old.id !== id &&
@@ -487,20 +546,20 @@ const make = (machine?: Writer) =>
                 );
           const next = [
             ...items.filter((row) => row !== item && !previous.includes(row)),
-            { ...accepted, retired: previous.filter(active).map((row) => row.id) },
+            { ...accepted, retired: replacedValues(previous) },
           ];
           yield* persist(next);
-          yield* finish(next);
+          yield* finishOrLater(next);
           for (const old of previous) dropSuggestions(old.id);
         } else {
           // One write swaps the keys, so a failure never leaves the old one in front.
-          const { staged: _, ...usable } = item;
+          const { staged: _, fromCard: __, ...usable } = item;
           const next = [
             ...items.filter((row) => row !== item && !previous.includes(row)),
-            { ...usable, retired: previous.map((row) => row.id) },
+            { ...usable, retired: replacedValues(previous) },
           ];
           yield* persist(next);
-          yield* finish(next);
+          yield* finishOrLater(next);
           for (const old of previous) dropSuggestions(old.id);
         }
         return !!item.staged;
@@ -624,7 +683,7 @@ const make = (machine?: Writer) =>
         const item = projectChoice([...own, ...copies], name);
         if (item === undefined) return yield* new ApiKeyError({ reason: "unavailable" });
         const copied = item.originalMacCopy === true;
-        const value = copied ? yield* copiedValue(item) : yield* vault.get(item.id);
+        const value = copied ? yield* copiedValue(item) : yield* listedValue(item.id);
         if (value === undefined) return yield* new ApiKeyError({ reason: "unavailable" });
         // Unlocking the credential vault may have taken past the deadline.
         if (expired(item, yield* Clock.currentTimeMillis)) {
@@ -632,11 +691,10 @@ const make = (machine?: Writer) =>
           return yield* new ApiKeyError({ reason: "unavailable" });
         }
         const partner = item.projectKey?.pairId ? modalPartner(own, item) : undefined;
-        const second = partner ? yield* vault.get(partner.id) : undefined;
+        const second = partner ? yield* listedValue(partner.id) : undefined;
         if (
           item.projectKey?.pairId &&
           (!partner ||
-            !second ||
             expired(partner, yield* Clock.currentTimeMillis) ||
             expired(item, yield* Clock.currentTimeMillis))
         )
@@ -667,7 +725,7 @@ const make = (machine?: Writer) =>
       lock.withPermits(1),
     );
     const peer = machine
-      ? replica({ machine, lock, sweep: sweepUnlocked, vault, persist, finish })
+      ? replica({ machine, lock, sweep: sweepUnlocked, vault, persist, finish: finishOrLater })
       : undefined;
     // Retire the raw pre-upgrade files only after an authenticated packet
     // has committed here. A locally owned name wins a collision. It cannot
@@ -889,7 +947,7 @@ const make = (machine?: Writer) =>
           if (
             machine === "Remote" &&
             input.scope === "all" &&
-            items.some((row) => row.macManaged && row.name === input.name)
+            items.some((row) => row.macManaged && row.name === input.name && !row.staged)
           )
             return yield* new ApiKeyError({ reason: "owner_required" });
           const expectedThreadId = input.scope === "chat" ? input.threadId : null;
@@ -913,6 +971,7 @@ const make = (machine?: Writer) =>
             (input.scope === "all" && (machine || input.assignment))
               ? { staged: true as const }
               : {}),
+            ...(input.requestId !== undefined ? { fromCard: true as const } : {}),
             id,
             name: input.name,
             ...(input.provider !== undefined ? { provider: input.provider } : {}),
@@ -939,7 +998,12 @@ const make = (machine?: Writer) =>
             const tombstone = items.find(
               (row) => row.name === item.name && row.scope === "all" && row.revision?.deleted,
             );
-            const fresh = { ...metadata(item), projectKey: null, revision: tombstone?.revision };
+            const fresh = {
+              ...metadata(item),
+              projectKey: null,
+              revision: tombstone?.revision,
+              retired: tombstone?.retired,
+            };
             const next = machine ? revised(fresh, machine, item.createdAt) : fresh;
             assigned = assignProjectKey(
               [...items.filter((row) => row !== tombstone), next],
@@ -949,19 +1013,24 @@ const make = (machine?: Writer) =>
             );
             if (!assigned) return yield* new ApiKeyError({ reason: "invalid_project" });
           }
-          // Metadata first means a crash can never leave an untracked credential behind.
-          yield* persist([...items, item]);
-          yield* vault
-            .set(item.id, input.value)
-            .pipe(Effect.tapError(() => persist(items).pipe(Effect.ignore)));
-          // Expose the entry and change the default in a single metadata commit.
-          if (assigned)
-            yield* persist(assigned).pipe(
-              Effect.tapError(() =>
-                vault.remove(item.id).pipe(Effect.andThen(persist(items)), Effect.ignore),
-              ),
-            );
-          else if (input.requestId === undefined) yield* finalizeUnlocked(item.id);
+          // Metadata first means a crash can never leave an untracked credential behind. A window
+          // that disconnects halfway does not stop it: the entry begun here would hold the name.
+          yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              yield* persist([...items, item]);
+              yield* vault
+                .set(item.id, input.value)
+                .pipe(Effect.tapError(() => persist(items).pipe(Effect.ignore)));
+              // Expose the entry and change the default in a single metadata commit.
+              if (assigned)
+                yield* persist(assigned).pipe(
+                  Effect.tapError(() =>
+                    vault.remove(item.id).pipe(Effect.andThen(persist(items)), Effect.ignore),
+                  ),
+                );
+              else if (input.requestId === undefined) yield* finalizeUnlocked(item.id);
+            }),
+          );
           return metadata(item);
         }).pipe(lock.withPermits(1)),
       finalize: (id) => finalizeUnlocked(id).pipe(lock.withPermits(1)),
@@ -972,10 +1041,9 @@ const make = (machine?: Writer) =>
             (candidate) => candidate.id === id && active(candidate) && candidate.scope === "all",
           );
           if (!row || !fits({ ...metadata(row), ...macCopy(row) })) return yield* unavailable();
-          const value = yield* vault.get(id);
+          const value = yield* listedValue(id);
           // Unlocking the credential vault may have taken past the deadline.
-          if (value === undefined || expired(row, yield* Clock.currentTimeMillis))
-            return yield* unavailable();
+          if (expired(row, yield* Clock.currentTimeMillis)) return yield* unavailable();
           return { key: metadata(row), value };
         }).pipe(lock.withPermits(1)),
       allowSaved: ({ id, thread, name, provider, fits }) =>
@@ -983,12 +1051,8 @@ const make = (machine?: Writer) =>
           const unavailable = () => new ApiKeyError({ reason: "unavailable" });
           const rows = yield* sweepUnlocked;
           const row = rows.find((r) => r.id === id && active(r) && visible(r, thread.id));
-          if (
-            !row ||
-            !fits({ ...metadata(row), ...macCopy(row) }) ||
-            (yield* vault.get(id)) === undefined
-          )
-            return yield* unavailable();
+          if (!row || !fits({ ...metadata(row), ...macCopy(row) })) return yield* unavailable();
+          yield* listedValue(id);
           if (provider !== undefined && !lacksOnlyProvider(row, provider, machine))
             return yield* unavailable();
           const now = yield* Clock.currentTimeMillis;

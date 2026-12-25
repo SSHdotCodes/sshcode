@@ -183,6 +183,8 @@ export class OrchestrationEventStore extends Context.Service<
     /** Project transport events before bounding replay and the live tail. */
     readonly streamProjectedApplicationEvents: <A extends { readonly sequence: number }>(input: {
       readonly afterSequence?: number;
+      /** What does not pass costs nothing more: no buffer, no size. */
+      readonly filter?: (event: ApplicationStoredEvent) => boolean;
       readonly project: (event: ApplicationStoredEvent) => A;
     }) => Stream.Stream<A, OrchestrationEventStoreError>;
   }
@@ -958,11 +960,12 @@ const makeEventStore = Effect.gen(function* () {
         latestSequence: latestApplicationSequence,
         afterSequence: input.afterSequence ?? 0,
         project: input.project,
+        ...(input.filter === undefined ? {} : { filter: input.filter }),
         replay: (throughSequence) =>
           catchUpApplicationEvents({
-            afterSequence: input?.afterSequence ?? 0,
+            afterSequence: input.afterSequence ?? 0,
             throughSequence,
-          }),
+          }).pipe(Stream.filter(input.filter ?? (() => true))),
       }).pipe(
         Stream.catchTag("LiveStreamBufferError", (cause) =>
           Stream.fail(

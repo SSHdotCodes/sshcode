@@ -429,13 +429,17 @@ export class BrowserPeer {
     let changed = Boolean(localPacket && !localPacket.startsWith(browserPacketPrefix));
     let stable = true;
     let complete = true;
+    let edited = false;
     for (const site of domains) {
       const id = siteId(profile, site);
       const before = previous.get(id);
       const remote = other.get(id);
       const here = local.get(site) ?? [];
       let next = before;
-      if (!same(here, before?.cookies ?? [])) {
+      // A cookie that only ran out is no edit: as one, it would undo a newer sign-in on the
+      // other computer.
+      if (!same(here, group(before?.cookies ?? [], now).get(site) ?? [])) {
+        edited = true;
         next = {
           profile,
           site,
@@ -449,11 +453,13 @@ export class BrowserPeer {
       }
       next = reconcile(next, remote);
       if (!next || next === before) continue;
-      // An explicit clear covers unopened profiles too. An expired login
-      // should become a deletion rather than get a fresh lifetime on arrival.
+      // An explicit clear covers unopened profiles too. An expired login is dropped on
+      // arrival rather than get a fresh lifetime, which is no edit of this computer either.
       const target = port ? (group(next.cookies, now).get(site) ?? []) : [];
       if (!same(target, next.cookies)) {
-        next = { ...next, cookies: target, at: now, by: host, [host]: next[host] + 1 };
+        next = port
+          ? { ...next, cookies: target }
+          : { ...next, cookies: target, at: now, by: host, [host]: next[host] + 1 };
       }
       if (port && !same(here, target)) {
         stable = false;
@@ -471,6 +477,8 @@ export class BrowserPeer {
       if (applied < pending.length) complete = false;
     }
     if (changed) {
+      // Told to the other computer but lost here in a crash, a sign-in would read as a sign-out.
+      if (edited) await port?.flush?.();
       const box = await seal(previous, host, key);
       if ((await this.loadKey()) !== raw) return false;
       await writePacket(this.state, outgoing, box);

@@ -1,4 +1,4 @@
-import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts";
+import { PROVIDER_DISPLAY_NAMES, PROVIDER_WAIT_CODE } from "@t3tools/contracts";
 import type {
   NodeId,
   OrchestrationV2ProviderFailure,
@@ -11,6 +11,10 @@ import type {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import { DISK_FULL_REASON, isDiskFullMessage } from "@t3tools/shared/diskFull";
+import { formatWorkDuration } from "@t3tools/shared/orchestrationTiming";
+import { isRefusedKey, REFUSED_KEY_REASON } from "@t3tools/shared/refusedKey";
+import { sanitizeDiagnosticText } from "@t3tools/shared/secretText";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -26,7 +30,7 @@ export class ContextHandoffBudgetError extends Schema.TaggedError<ContextHandoff
   {},
 ) {
   override get message() {
-    return "Insufficient context allowance for the provider handoff. Compact the target conversation or use a larger-context model; the current request has not been truncated.";
+    return "This chat is too long for this model. Compact it, or pick a model with a larger context window. Your message was not cut short.";
   }
 }
 
@@ -35,14 +39,14 @@ export class ProviderModelOptionError extends Schema.TaggedError<ProviderModelOp
   { option: Schema.String, cause: Schema.optional(Schema.Defect()) },
 ) {
   override get message() {
-    return `The selected ${this.option} is unavailable for this model, so choose a supported value and retry.`;
+    return `The selected ${this.option} is unavailable for this model, so choose a supported value and try again.`;
   }
 }
 
 export const MAX_PROVIDER_FAILURE_MESSAGE_LENGTH = 4_096;
 export const MAX_PROVIDER_FAILURE_CODE_LENGTH = 128;
 
-const DEFAULT_PROVIDER_FAILURE_MESSAGE = "Provider turn failed.";
+const DEFAULT_PROVIDER_FAILURE_MESSAGE = "The agent could not finish this turn. Try again.";
 
 // Codex 0.177+ checks access against managed `allowed_permission_profiles`.
 const CODEX_PERMISSION_PROFILE_REJECTION =
@@ -72,12 +76,23 @@ export const isRejectedLaunch = (exitCode: unknown, errorOutput: unknown): boole
   typeof errorOutput === "string" &&
   REJECTED_LAUNCH.test(errorOutput);
 
+/** For a program whose message was cut or damaged, or is not in its protocol. */
+export const UNREADABLE_OUTPUT =
+  "SSHCode could not read what the agent's program sent, so the turn was stopped. Try again; if it happens again, update the program in Settings › Providers.";
+
+/** Why a session was closed: its chat got another permission mode. */
+export const RUNTIME_MODE_CHANGED = "Runtime mode changed.";
+
 /** Whether the program took a request at its start and never answered it. */
 export function isUnansweredStart(error: unknown): boolean {
   for (let depth = 0; depth < 16 && error != null; depth++) {
+    const tag = field(error, "_tag");
     if (
-      field(error, "_tag") === "AcpTransportError" &&
-      / timed out waiting for RPC response/u.test(stringField(error, "detail") ?? "")
+      (tag === "AcpTransportError" &&
+        / timed out waiting for RPC response/u.test(stringField(error, "detail") ?? "")) ||
+      // Codex gives up its handshake after 30 seconds, but each of these after two minutes.
+      (tag === "CodexAppServerUnresponsiveError" &&
+        /^thread\/(?:start|resume)$/u.test(String(field(error, "method"))))
     )
       return true;
     error = field(error, "cause");
@@ -169,7 +184,6 @@ function causeDetails(
 } {
   const seen = new Set<unknown>();
   let message: string | undefined;
-  let summary: string | undefined;
   let program = "the provider’s program";
   let opening = false;
   for (let depth = 0; depth < 16 && cause != null && !seen.has(cause); depth++) {
@@ -181,6 +195,12 @@ function causeDetails(
       }
       if (typeof cause !== "object") break;
       const record = cause as Record<string, unknown>;
+      // Read from the fixed codes alone, 13 is SQLite's: the words around them can be private.
+      if (
+        (typeof record.code === "string" && isDiskFullMessage(record.code)) ||
+        (typeof record.errcode === "number" && (record.errcode & 0xff) === 13)
+      )
+        return { message: DISK_FULL_REASON };
       // Every ACP registry agent shares one driver, so its name says nothing.
       if (typeof record.driver === "string" && record.driver !== "acpRegistry")
         program = PROVIDER_DISPLAY_NAMES[record.driver as ProviderDriverKind] ?? program;
@@ -219,6 +239,8 @@ function causeDetails(
           };
         case "ClaudeAgentSdkQueryRunnerError": {
           if (record.rejectedLaunch === true) return { message: programTooOld("Claude") };
+          if (field(record.cause, "_tag") === "ClaudeCutMessageError")
+            return { message: UNREADABLE_OUTPUT };
           // The SDK's own fixed text. What follows it is the program's private error output.
           const exit =
             /^Claude Code process (?:exited with code (\d{1,3})|terminated by signal (SIG[A-Z0-9]{1,8}))\b/u.exec(
@@ -275,7 +297,7 @@ function causeDetails(
           if (record.code === -32000)
             return {
               message:
-                "The provider needs you to sign in. Sign in from its provider settings or with its own CLI or app, then retry the turn.",
+                "The provider needs you to sign in. Sign in from its provider settings or with its own CLI or app, then try again.",
             };
           break;
         }
@@ -295,13 +317,19 @@ function causeDetails(
           }
           break;
         }
+        case "CodexAppServerUnresponsiveError":
         case "AcpTransportError": {
           if (!isUnansweredStart(cause)) break;
-          const stage = summary === undefined ? "The provider" : `${summary}: the provider`;
           return {
-            message: `${stage} did not answer in time. Check the server logs for the provider's output, then retry the turn.`,
+            message:
+              "The agent did not answer in time. Try again; if it happens again, check it in Settings › Providers.",
           };
         }
+        case "AcpProtocolParseError":
+        case "CodexAppServerProtocolParseError":
+          // One we could not write ourselves is not the program's doing.
+          if (String(record.operation).startsWith("encode")) break;
+          return { message: UNREADABLE_OUTPUT };
         case "AcpProcessExitedError": {
           // 125 is our own launch script, which says why.
           if (
@@ -314,9 +342,11 @@ function causeDetails(
             return { message: cannotStart("the provider’s program") };
           if (opening && isRejectedLaunch(record.code, record.stderr))
             return { message: programTooOld(program) };
-          const stage = summary === undefined ? "The provider" : `${summary}: the provider`;
+          // One text for the session and for its turn: the chat shows a failure they share once.
           return {
-            message: `${stage} process exited${processExitStatus(cause)}. Check the server logs for the provider's output, then retry the turn.`,
+            message: opening
+              ? `The agent's program stopped while it was starting${processExitStatus(cause)}. Check it in Settings › Providers, then try again.`
+              : `The agent's program stopped unexpectedly${processExitStatus(cause)}. Try again to go on.`,
           };
         }
         case "OpenCodeRuntimeError":
@@ -325,35 +355,52 @@ function causeDetails(
             isRejectedLaunch(field(record.cause, "exitCode"), field(record.cause, "stderr"))
           )
             return { message: programTooOld("OpenCode") };
+          // What it printed can be long and private; Error details and the logs hold it.
+          if (
+            record.operation === "startOpenCodeServerProcess" &&
+            record.reason !== "databaseLocked" &&
+            typeof record.cause === "object" &&
+            record.cause !== null &&
+            "exitCode" in record.cause
+          )
+            return {
+              message:
+                "OpenCode stopped while it was starting. Check it in Settings › Providers, then try again.",
+            };
           break;
         case "PiRpcError":
           if (record.rejectedLaunch === true) return { message: programTooOld(program) };
+          if (typeof record.brokenExtension === "string")
+            return {
+              message: `${program} could not start: ${record.brokenExtension}. Fix or remove it, then try again.`,
+            };
           break;
         case "ContextHandoffDeliveryUncertainError":
           return {
             message:
-              "SSHCode could not confirm whether conversation history reached the provider. Retry the turn to recover the session.",
+              "The agent may not have received the chat's history. Try again to send it once more.",
           };
         case "ProviderAdapterTurnStartError":
-          summary = "The provider could not start this turn";
           message =
-            "The provider could not start this turn. Retry the turn; if it keeps failing, check the provider setup and server logs.";
+            "The agent could not start this turn. Try again; if it keeps failing, check the agent in Settings › Providers.";
           break;
         case "ProviderAdapterEventStreamError":
-          summary = "The provider event stream closed unexpectedly";
+          if (record.cause === RUNTIME_MODE_CHANGED)
+            return {
+              message:
+                "The agent's permissions changed, so its turn was stopped. Send a message to go on.",
+            };
           message =
-            "The provider event stream closed unexpectedly. Retry the turn; if it keeps failing, check the provider and server logs.";
+            "The connection to the agent ended unexpectedly. Try again; if it keeps failing, check the agent in Settings › Providers.";
           break;
         case "ProviderAdapterOpenSessionError":
           opening = true;
-          summary = "The provider session could not be opened";
           message =
-            "The provider session could not be opened. Check that the provider is installed and signed in, then retry the turn.";
+            "The agent did not start. Check in Settings › Providers that it is installed and signed in, then try again.";
           break;
         case "ProviderAdapterResumeThreadError":
-          summary = "The provider conversation could not be resumed";
           message =
-            "The provider conversation could not be resumed. Retry the turn; if it keeps failing, check the provider and server logs.";
+            "The agent could not go on with its earlier conversation. Try again; if it keeps failing, check the agent in Settings › Providers.";
           break;
       }
       cause = (cause as Record<string, unknown>).cause;
@@ -467,7 +514,7 @@ function replaceUnsafeControlCharacters(value: string): string {
 
 /** Removes common credential forms before provider text crosses a transport boundary. */
 function redactProviderFailureText(value: string): string {
-  return replaceUnsafeControlCharacters(value)
+  return sanitizeDiagnosticText(replaceUnsafeControlCharacters(value))
     .replace(/\bhttps?:\/\/[^\s<>"']+/giu, redactUrl)
     .replace(/\b(Bearer|Basic)\s+[^\s,;]+/giu, "$1 [REDACTED]")
     .replace(
@@ -519,10 +566,14 @@ function providerHttpStatus(message: string, code: string | null): number | unde
 
 const CONTEXT_LIMIT =
   /\b(?:contextWindowExceeded|contextOverflowError|context(?: window| length)? (?:limit |length )?(?:exceeded|overflow)|(?:maximum|max) context length|(?:prompt|input|conversation) (?:is )?too long|prompt exceeds (?:the )?(?:model|maximum|context)|exceeds? (?:the )?(?:model'?s? )?(?:maximum |available )?context (?:window|limit|length))\b/iu;
+// Without a network, every system and runtime has its own words for a name it cannot look up.
+const NO_NETWORK =
+  /\b(?:nodename nor servname provided|name or service not known|temporary failure in name resolution|failed to lookup address information|no such host|could not resolve host|network is (?:unreachable|down)|no route to host|EHOSTUNREACH|ENETDOWN|TLS handshake timeout|network socket disconnected before secure TLS|internet connection appears to be offline|is the computer able to access the url)\b/iu;
 const CONNECTION_FAILURE =
   /^\s*(?:\S+\s)?connection error\.?\s*$|\b(?:all connection attempts failed|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|fetch failed|socket (?:hang up|timed out)|connection (?:failed|closed|reset|refused|timed out|error, send a message to continue retrying)|upstream error: connection error|error sending request|network error|(?:unable to connect to|can[’']t reach) (?:the )?API|(?:sign[ -]?in|auth(?:entication)?[ _-]refresh)(?: request)?[ _-](?:timed[ _-]out|timeout)|sent nothing for \d+ minutes?|(?:SSL|TLS)[^\n]{0,48}(?:hostname|certificate)|ERR_TLS_CERT_ALTNAME_INVALID|CERT_HAS_EXPIRED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_GET_ISSUER_CERT_LOCALLY|self[ -]signed certificate|certificate (?:verification failed|has expired|hostname mismatch))\b/iu;
 export function isProviderConnectionFailure(message: string, code: string | null): boolean {
-  return CONNECTION_FAILURE.test(`${code ?? ""} ${message}`);
+  const text = `${code ?? ""} ${message}`;
+  return CONNECTION_FAILURE.test(text) || NO_NETWORK.test(text);
 }
 
 /**
@@ -531,10 +582,30 @@ export function isProviderConnectionFailure(message: string, code: string | null
  * network.
  */
 const ANSWER_CUT_OFF =
-  /\bstream (?:closed|ended) (?:before|without)\b|\bidle timeout waiting for (?:SSE|websocket)\b|\bwebsocket closed by server before\b|\bstream idle timeout\b|\bUND_ERR_(?:BODY_TIMEOUT|HEADERS_TIMEOUT|SOCKET)\b|^(?:API Error: )?Request timed out\b|(?:^|upstream error: )terminated\b|\brequest timed out: no response from the provider\b/iu;
+  /\bstream (?:closed|ended) (?:before|without)\b|\bidle timeout waiting for (?:SSE|websocket)\b|\bwebsocket closed by server before\b|\bstream idle timeout\b|\bUND_ERR_(?:BODY_TIMEOUT|HEADERS_TIMEOUT|SOCKET)\b|^(?:API Error: )?Request timed out\b|(?:^|upstream error: )terminated\b|\brequest timed out: (?:no response from the provider|the provider stream was idle)\b|\bsocket connection was closed unexpectedly\b|\bserver disconnected without sending a response\b|\bpeer closed connection without\b|\bnetwork connection (?:was )?lost\b|\berror decoding response body\b/iu;
 
 const TECHNICAL_FAILURE =
-  /[\r\n]|(?:^|[\s:])(?:\{\s*"|\[\s*\{)|^\s*(?:[\w.-]*(?:Error|Exception)\s*:|(?:HTTP|API|RPC|[45]\d{2})\b|(?:internal|unknown) error[.!]?\s*$|request (?:failed|rejected)[.!]?\s*$|[\w.-]+[.!]?\s*$)/iu;
+  /[\r\n]|(?:^|[\s:])(?:\{\s*"|\[\s*\{|<(?:!doctype|html)\b)|^\s*(?:[\w.-]*(?:Error|Exception)\s*:|(?:HTTP|API|RPC|[45]\d{2})\b|(?:internal|unknown) error[.!]?\s*$|request (?:failed|rejected)[.!]?\s*$|[\w.-]+[.!]?\s*$)/iu;
+
+/**
+ * How SSHCode's own errors begin when they name a wire protocol, a step or an id. They reach a
+ * failed turn only when nothing closer to the person explains it.
+ */
+const OWN_AGENT_FAILURE =
+  /^\s*(?:Pi RPC \S+ failed\b|(?:The )?ACP \S|Codex App Server\b|Failed to (?:[^\n]*\bACP\b|spawn Codex\b|(?:generate|allocate|normalize|publish|open|close|look up|release|update|read|resume|ensure|roll back|fork|start|steer|interrupt|respond) [^\n]*\b(?:provider|orchestration|run|runtime request|App Server)\b)|Failed while streaming \S+ provider session\b|\S+ provider thread \S|Provider (?:session|runtime|adapter|thread) \S)/u;
+/** What an adapter says went wrong, after the driver's name and its own label. */
+const ADAPTER_FAILURE = /^[\w-]+ provider protocol error: ([\s\S]+?)\.*$/u;
+/** Ids and steps in an adapter's words that only a maintainer can follow. */
+const ADAPTER_INTERNALS =
+  /^Cannot\b|\bACP\b|\b(?:provider (?:thread|turn|query)|session (?:id|has|\S*[\d_:]\S*)|protocol|host|identity|registered|registration|metadata|payload|uuid|attachment id|rollback|Pi fork|get_state)\b/iu;
+/** Node's words for a file it could not open, read or write. */
+const FILE_FAILURE = /^\s*E[A-Z]{3,}: [^\n]{1,80}, [a-z]+(?: '|$)/u;
+const OWN_STORE_FAILURE =
+  /^\s*(?:(?:SQL|Decode) error in |Project store operation |Failed to (?:load orchestration|capture checkpoint|prepare root checkpoint|ensure checkpoint)\b)/u;
+
+/** What a Pi command answered, without the name of the command. Empty when Pi itself broke. */
+const piAnswer = (message: string) =>
+  /^Pi RPC \S+ failed: (?!pi process |timed out after )([\s\S]+)$/u.exec(message)?.[1];
 
 /**
  * Capacity wording alone can describe a transient outage. The HTTP status
@@ -548,7 +619,7 @@ export function isProviderBusyMessage(message: string): boolean {
 /** The title of a failed provider request. */
 function providerFailureTitle(failure: OrchestrationV2ProviderFailure): string {
   return (
-    providerAccountFailureReason(failure.class) ??
+    providerAccountFailureReason(failure.class, failure) ??
     (failure.class === "usage_limit"
       ? "Usage limit reached"
       : failure.class === "provider_error" && isProviderBusyMessage(failure.message)
@@ -568,6 +639,14 @@ export function isModelUnusable(message: string): boolean {
   return MODEL_UNUSABLE.test(message);
 }
 
+/**
+ * Words that only an unpaid account gets. Some providers send them with HTTP 429, like a limit.
+ * A bare "credits exhausted" is not one: a plan's monthly credits come back by themselves.
+ */
+const EMPTY_BALANCE =
+  /\binsufficient (?:user )?(?:credits?|balance|funds)\b|\b(?:credits?|balance) (?:is|are|has been|have been) (?:exhausted|depleted|insufficient|too low)\b|\b(?:out of|no(?: remaining| available)?|not enough|used all (?:of )?(?:your |the )?(?:available |remaining )?|(?:doesn't|doesn’t|does not) have any(?: remaining)? ?) ?credits?\b|\barrear(?:s|age)\b/iu;
+const ENDED_PLAN = /\b(?:plan|package|subscription|membership) (?:has |is )?(?:expired|ended)\b/iu;
+
 /** Classifies provider API text at the adapter boundary, before generic fallbacks hide it. */
 export function classifyProviderFailure(message: string, code: string | null, statusCode?: number) {
   const text = `${code ?? ""} ${message}`.replaceAll(/[_-]/gu, " ");
@@ -580,7 +659,7 @@ export function classifyProviderFailure(message: string, code: string | null, st
     ) ||
     /\brequires more credits,? or fewer max tokens\b/iu.test(text) ||
     (!/\b(?:disk|storage|filesystem) quota\b/iu.test(text) &&
-      /\busage limit (?:has been |is )?(?:reached|exceeded|exhausted)\b|\bquota (?:has been |is )?(?:reached|exhausted|exceeded|depleted)\b|\b(?:exceeded|exhausted|depleted) (?:(?:your|its|the|current|daily|weekly|monthly|token|account) )*quota\b|\binsufficient (?:token )?quota\b|\bVibe budget exhausted\b/iu.test(
+      /\busage limit (?:has been |is )?(?:reached|exceeded|exhausted)\b|\b(?:hit|reached|exceeded) (?:your|the) (?:[a-z\d]+ ){0,2}usage limit\b|\bquota (?:has been |is )?(?:reached|exhausted|exceeded|depleted)\b|\b(?:exceeded|exhausted|depleted) (?:(?:your|its|the|current|daily|weekly|monthly|token|account) )*quota\b|\binsufficient (?:token )?quota\b|\bVibe budget exhausted\b/iu.test(
         text,
       ))
   )
@@ -593,13 +672,18 @@ export function classifyProviderFailure(message: string, code: string | null, st
   )
     return "subscription_error" as const;
   if (
-    !/\b(?:token|context|reasoning|retry) budget\b/iu.test(text) &&
-    /insufficient(?: user)?[ _-]?(?:quota|credits?|balance|funds)|exceeded your current quota|(?:credit(?:s| balance)?|balance|budget|spend(?:ing)? limit)[^\n]{0,80}(?:exhausted|exceeded|depleted|reached|insufficient|too low)|(?:exhausted|exceeded|depleted|reached)[^\n]{0,80}(?:credits?|budget|spend(?:ing)? limit)|(?:out of|no(?: remaining)?|not enough)[ _-](?:credits?|budget|funds)|billing[ _-](?:hard[ _-]limit|limit|error)|payment[ _-]required/iu.test(
-      text,
-    )
+    EMPTY_BALANCE.test(text) ||
+    ENDED_PLAN.test(text) ||
+    // OpenRouter's spending limit of one key.
+    /\bkey limit exceeded\b/iu.test(text) ||
+    (!/\b(?:token|context|reasoning|retry) budget\b/iu.test(text) &&
+      /insufficient(?: user)?[ _-]?(?:quota|credits?|balance|funds)|exceeded your current quota|(?:credit(?:s| balance)?|balance|budget|spend(?:ing)? limit)[^\n]{0,80}(?:exhausted|exceeded|depleted|reached|insufficient|too low)|(?:exhausted|exceeded|depleted|reached)[^\n]{0,80}(?:credits?|budget|spend(?:ing)? limit)|(?:out of|no(?: remaining)?|not enough)[ _-](?:credits?|budget|funds)|billing[ _-](?:hard[ _-]limit|limit|error)|payment[ _-]required/iu.test(
+        text,
+      ))
   )
     return "billing_error" as const;
   if (
+    isRefusedKey(message, code) ||
     /unauthenticated|not authenticated|unauthorized|(?:auth|authentication)[ _-]?(?:required|failed|error)|(?:failed to|could not|couldn't|unable to) authenticate\b|oauth[^\n]{0,40}(?:expired|revoked|could not be refreshed)|providerautherror|(?:signed|logged) out|no api[ _-]?key|not (?:logged|signed) in|(?:sign|log)[ -]?in (?:again|required)|(?:invalid|expired|revoked|missing|incorrect)[^\n]{0,40}(?:api[ _-]?key|token|credential)|(?:api[ _-]?key|token|credential)[^\n]{0,40}(?:invalid|expired|revoked|missing|incorrect)/iu.test(
       text,
     )
@@ -608,7 +692,7 @@ export function classifyProviderFailure(message: string, code: string | null, st
   if (
     !isModelUnusable(message) &&
     !/\b(?:tool|sandbox|file|directory|EACCES|EPERM)\b/iu.test(message) &&
-    /permission[ _-]?(?:denied|error)|access[ _-]?denied|forbidden|not authorized|(?:do(?:es)? not|don't|doesn't) have access/iu.test(
+    /permission[ _-]?(?:denied|error)|insufficient permissions?\b|access[ _-]?denied|forbidden|not authorized|(?:do(?:es)? not|don't|doesn't) have access/iu.test(
       text,
     )
   )
@@ -707,7 +791,13 @@ function providerFailureSummary(
   switch (kind) {
     case "usage_limit":
       if (/\bavailable credits given your current in-flight requests\b/iu.test(message)) {
-        return "Other requests are using the available credits. Retry after they finish or add credits.";
+        return "Other requests are using the available credits. Try again after they finish, or add credits.";
+      }
+      if (EMPTY_BALANCE.test(text)) {
+        return "The account is out of credit, so add credits or choose another provider.";
+      }
+      if (ENDED_PLAN.test(text)) {
+        return "The plan of this account has ended, so renew it or choose another provider.";
       }
       if (
         /\b(?:quota|budget|sessionBudgetExceeded|provider.go.limit|daily|weekly|monthly)\b/iu.test(
@@ -716,72 +806,94 @@ function providerFailureSummary(
       ) {
         return "The provider’s quota is exhausted, so wait for it to reset or choose another provider.";
       }
-      return "The provider’s rate limit was reached, so wait before retrying.";
+      return "The provider’s rate limit was reached, so wait before you try again.";
     case "billing_error":
-      return "The provider’s spending limit or credit balance blocked this turn, so add credits or raise the limit before retrying.";
+      return "The provider’s spending limit or credit balance blocked this turn, so add credits or raise the limit before you try again.";
     case "subscription_error":
       return "Your plan does not include access to this model, so choose another model or change your plan.";
     case "authentication_error":
+      if (isRefusedKey(message, code)) {
+        return "The provider refused the API key, so replace it and try again.";
+      }
       if (message.startsWith("Claude could not authenticate.")) {
-        return "Claude could not sign you in, so run `claude auth login` or check your API key before retrying.";
+        return "Claude could not sign you in, so run `claude auth login` or check your API key before you try again.";
       }
       if (/\bexpir(?:ed|ation)\b|\brevoked\b|oauth.{0,60}could not be refreshed/iu.test(text)) {
-        return "The provider’s sign-in expired, so sign in again and retry.";
+        return "The provider’s sign-in expired, so sign in again, then try again.";
       }
-      return "The provider could not sign you in, so sign in again or check your API key before retrying.";
+      return "The provider could not sign you in, so sign in again or check your API key before you try again.";
     case "permission_error":
-      return "The provider denied access to this request, so check your account permissions before retrying.";
+      return "The provider denied access to this request, so check your account permissions before you try again.";
   }
+  if (isDiskFullMessage(text)) return DISK_FULL_REASON;
   if (CONTEXT_LIMIT.test(text)) {
     return "This conversation exceeds the model’s context limit, so shorten it or choose a model with a larger context window.";
   }
   if (isModelUnusable(message)) {
-    return "This model does not exist or your account cannot use it, so choose another model and retry.";
+    return "This model does not exist or your account cannot use it, so choose another model and try again.";
   }
   if (isModelGoneFailure({ class: kind, message, code })) {
-    return "The provider reported an unknown model, so choose another model and retry.";
+    return "The provider reported an unknown model, so choose another model and try again.";
   }
   if (
     /\b(?:safeguards flagged|flagged as potentially violating|violat\w* (?:our |the )?usage polic)/iu.test(
       message,
     )
   ) {
-    return "The provider flagged this request under its usage policy, so revise it before retrying.";
+    return "The provider flagged this request under its usage policy, so change it before you try again.";
   }
   if (kind === "transport_error" && /\bcertificate hostname mismatch\b/iu.test(message)) {
     return "The certificate does not match the provider’s hostname. Check the provider URL and network connection.";
   }
   if (
     CONNECTION_FAILURE.test(text) ||
+    isProviderConnectionFailure(message, code) ||
     ANSWER_CUT_OFF.test(message) ||
     (kind === "transport_error" && TECHNICAL_FAILURE.test(message))
   ) {
-    return "The connection to the provider was interrupted, so retry the turn.";
+    return "The connection to the provider was interrupted, so try again.";
   }
   if (
     kind === "provider_error" &&
     (status === 503 || status === 529 || isProviderBusyMessage(message))
   ) {
-    return "The provider is temporarily unavailable, so retry in a moment.";
+    return "The provider is temporarily unavailable, so try again in a moment.";
   }
   // An unrecognized failure that reads as a sentence is clearer in the provider's own words
   // than a generic line with the real cause folded away.
-  const sentence = jsonErrorSentence(message) ?? message;
+  const adapterSaid = ADAPTER_FAILURE.exec(message)?.[1];
+  const own =
+    piAnswer(message) ?? (adapterSaid === undefined ? message : `${adapterSaid.trimEnd()}.`);
+  if (OWN_STORE_FAILURE.test(own))
+    return "SSHCode could not read or save this chat. Check that the disk is not full, then try again.";
+  if (FILE_FAILURE.test(own))
+    return "A file this turn needs could not be read or saved. The error details say which one.";
+  if (OWN_AGENT_FAILURE.test(own) || (adapterSaid !== undefined && ADAPTER_INTERNALS.test(own)))
+    return "The agent’s program did not work as expected. Try again; if it keeps failing, check the agent in Settings › Providers.";
+  // A mistake in the code itself. Its text names variables.
+  if (/^(?:Type|Reference|Range|Syntax)Error$/u.test(code ?? ""))
+    return "Something in SSHCode went wrong. Try again.";
+  const sentence = jsonErrorSentence(own) ?? own;
   if (!TECHNICAL_FAILURE.test(sentence)) return sentence;
   return kind === "validation_error" || (status !== undefined && status < 500 && status !== 408)
-    ? "The provider rejected this request, so check the error details before retrying."
-    : "The provider could not complete this turn, so retry or open the error details.";
+    ? "The provider rejected this request, so check the error details before you try again."
+    : "The provider could not complete this turn, so try again or open the error details.";
 }
 
-/** The action needed before an account can serve another run. */
-export function providerAccountFailureReason(kind: OrchestrationV2ProviderFailureClass) {
+/** The action needed before an account can serve another run; `failure` tells a refused key apart. */
+export function providerAccountFailureReason(
+  kind: OrchestrationV2ProviderFailureClass,
+  failure?: Pick<OrchestrationV2ProviderFailure, "message" | "code">,
+) {
   switch (kind) {
     case "billing_error":
       return "Budget exhausted. Add credits or raise the spending limit.";
     case "subscription_error":
       return "Model not in plan. Change model or subscription.";
     case "authentication_error":
-      return "Signed out. Sign in again.";
+      return failure !== undefined && isRefusedKey(failure.message, failure.code)
+        ? REFUSED_KEY_REASON
+        : "Signed out. Sign in again.";
     case "permission_error":
       return "Permission denied. Check account access.";
     default:
@@ -960,6 +1072,17 @@ export const sleepWhileAwake = Effect.fn("ProviderFailure.sleepWhileAwake")(func
   }
 });
 
+/** A program that waits on its model this long without a word or a running tool gets a row. */
+export const PROVIDER_QUIET_MS = 60_000;
+
+/** What the chat says while a program waits silently for its model. Nothing failed yet. */
+export const providerQuietFailure = () =>
+  makeProviderFailure({
+    class: "provider_error",
+    message: "The provider has sent nothing for over a minute.",
+    code: PROVIDER_WAIT_CODE,
+  });
+
 export function makeProviderRetryTurnItem(input: {
   readonly driver: ProviderDriverKind;
   readonly threadId: ThreadId;
@@ -969,7 +1092,8 @@ export function makeProviderRetryTurnItem(input: {
   readonly providerTurnId: ProviderTurnId;
   readonly itemOrdinal: number;
   readonly failure: OrchestrationV2ProviderFailure;
-  readonly retry: OrchestrationV2ProviderRetry;
+  /** Left out while the program only waits for a first answer; see `providerQuietFailure`. */
+  readonly retry?: OrchestrationV2ProviderRetry | undefined;
   readonly status: Extract<
     OrchestrationV2TurnItem["status"],
     "running" | "completed" | "failed" | "interrupted" | "cancelled"
@@ -979,7 +1103,21 @@ export function makeProviderRetryTurnItem(input: {
 }): Extract<OrchestrationV2TurnItem, { readonly type: "error" }> {
   const completed = input.status !== "running";
   let title = "Provider retry";
-  if (input.status === "completed") {
+  let failure = input.failure;
+  if (input.retry === undefined && input.status !== "failed") {
+    const waited = formatWorkDuration(
+      DateTime.toEpochMillis(input.updatedAt) - DateTime.toEpochMillis(input.startedAt),
+    );
+    if (input.status === "running") {
+      title = "Waiting for the provider";
+    } else if (input.status === "completed") {
+      title = "Provider answered";
+      failure = { ...failure, message: `The provider answered after ${waited}.` };
+    } else {
+      title = "Stopped waiting for the provider";
+      failure = { ...failure, message: `The provider had sent nothing for ${waited}.` };
+    }
+  } else if (input.status === "completed") {
     title = "Provider recovered";
   } else if (input.status === "failed") {
     title = providerFailureTitle(input.failure);
@@ -1005,7 +1143,7 @@ export function makeProviderRetryTurnItem(input: {
     completedAt: completed ? input.updatedAt : null,
     updatedAt: input.updatedAt,
     type: "error",
-    failure: input.failure,
-    retry: input.retry,
+    failure,
+    ...(input.retry === undefined ? {} : { retry: input.retry }),
   };
 }

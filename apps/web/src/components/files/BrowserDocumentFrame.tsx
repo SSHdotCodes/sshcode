@@ -85,6 +85,8 @@ export function BrowserDocumentFrame(props: {
   readonly scriptsAllowed?: boolean | undefined;
   /** The thread an HTML render's links open beside. */
   readonly threadRef?: ScopedThreadRef | undefined;
+  /** Loads the document again after it failed. */
+  readonly onRetry?: (() => void) | undefined;
 }) {
   const themed = !props.pdf && props.htmlRender;
   const encryptedPdf = props.pdf && isEncryptedEnvironmentUrl(props.src);
@@ -120,7 +122,14 @@ export function BrowserDocumentFrame(props: {
       />
     );
   }
-  if (display.error) return <FileSurfaceFailure message={display.error.message} />;
+  if (display.error) {
+    return (
+      <FileSurfaceFailure
+        message={display.error.message}
+        {...(props.onRetry ? { onRetry: props.onRetry } : {})}
+      />
+    );
+  }
   if (display.url === null) return <FileSurfaceLoading />;
   const frame = documentFrameProps(display.url, props.pdf ? "pdf" : "html", {
     scriptsAllowed: props.scriptsAllowed,

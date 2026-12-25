@@ -2,7 +2,7 @@ import { cloneElement, type ReactElement, type ReactNode } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 
-import { ComposerBannerStack } from "./ComposerBannerStack";
+import { ComposerBannerStack, type ComposerBannerStackItem } from "./ComposerBannerStack";
 
 vi.mock("../ui/popover", () => ({
   Popover: "popover",
@@ -105,4 +105,38 @@ it("only offers notice details when the description cannot fit", async () => {
   position = "static";
   await act(() => resize());
   expect(details()).toHaveLength(0);
+});
+
+it("interrupts a screen reader for a problem only, and leaves ongoing work to be walked to", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const notice = (title: string, item: Partial<ComposerBannerStackItem>) => ({
+    id: title,
+    variant: "default" as const,
+    icon: null,
+    title,
+    ...item,
+  });
+  await act(() => {
+    renderer = create(
+      <ComposerBannerStack
+        items={[
+          notice("6 subagents running", { priority: "activity" }),
+          notice("Reconnecting", { priority: "urgent" }),
+          notice("Usage limit reached", { variant: "warning", priority: "urgent" }),
+          notice("Could not send feedback", { variant: "error" }),
+        ]}
+      />,
+    );
+  });
+  const spoken = (role: string) =>
+    renderer.root
+      .findAll((node) => node.type === "div" && node.props.role === role)
+      .map(
+        (node) =>
+          node.findAll(
+            (inner) => inner.type === "span" && typeof inner.props.children === "string",
+          )[0]?.props.children,
+      );
+  expect(spoken("alert")).toEqual(["Usage limit reached", "Could not send feedback"]);
+  expect(spoken("status")).toEqual(["Reconnecting"]);
 });

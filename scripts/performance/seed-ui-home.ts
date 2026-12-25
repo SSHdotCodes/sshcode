@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalConsole:off globalDate:off globalDateInEffect:off globalConsoleInEffect:off globalRandom:off preferSchemaOverJson:off - Standalone script that fills a throwaway home for the window benchmark.
+// @effect-diagnostics nodeBuiltinImport:off globalConsole:off globalDate:off globalDateInEffect:off globalConsoleInEffect:off globalRandom:off globalTimers:off preferSchemaOverJson:off - Standalone script that fills a throwaway home for the window benchmark.
 //
 // Fills an empty folder with a made-up SSHCode home as large as a heavy user's: about 3,600 chat
 // rows (most are subagents), one chat with 1,769 subagents and 5,700 turns, and 370 settled chats.
@@ -561,4 +561,7 @@ const layer = EventSink.layer.pipe(
   Layer.provideMerge(SqlitePersistence.layerFromPath(NodePath.join(userdata, "statev2.sqlite"))),
   Layer.provide(NodeServices.layer),
 );
+// The database's own helpers do not keep Node running, so without this it can quit between writes.
+const stayAlive = setInterval(() => {}, 1_000);
 await Effect.runPromise(program.pipe(Effect.provide(layer)));
+clearInterval(stayAlive);

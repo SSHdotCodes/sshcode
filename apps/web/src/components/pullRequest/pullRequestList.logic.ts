@@ -217,8 +217,8 @@ function boundedNames(names: ReadonlyArray<string>): string[] {
 /**
  * A typed query split into the qualifiers the hosts can act on and the text that is left. Written
  * GitHub's way — `label:foo`, `-label:"needs design"`, `author:octocat`, `draft:true`,
- * `review:approved`, `status:success` — because a project's labels are its own and a menu cannot
- * list them.
+ * `is:draft`, `review:approved`, `status:success` — because a project's labels are its own and a
+ * menu cannot list them.
  *
  * A key this does not know is read as a label of that whole name: repositories namespace their
  * labels with a colon — `size:XXL`, `area:web`, `vouch:trusted` — and someone typing one means
@@ -261,6 +261,13 @@ export function parsePullRequestQuery(raw: string): {
         if (negated || (value.toLowerCase() !== "true" && value.toLowerCase() !== "false")) break;
         draft = value.toLowerCase() === "true" ? "only" : "hide";
         continue;
+      // GitHub's other spelling. Every row is a pull request, so `is:pr` narrows nothing.
+      case "is": {
+        const kind = value.toLowerCase();
+        if (kind === "draft") draft = negated ? "hide" : "only";
+        else if (negated || kind !== "pr") break;
+        continue;
+      }
       case "review": {
         const decision = negated ? undefined : REVIEW_VALUES[value.toLowerCase()];
         if (decision === undefined) break;
@@ -435,11 +442,13 @@ export function groupPullRequestsByInvolvement<Entry extends ScopedEntry>(
  */
 export function pullRequestEntryKey(entry: ScopedEntry): string {
   const scope = entry.environmentId === undefined ? "" : `${entry.environmentId}:`;
-  return `${scope}${hostedEntryKey(entry)}`;
+  return `${scope}${pullRequestIdentityKey(entry)}`;
 }
 
-const hostedEntryKey = (entry: PullRequestListEntry) =>
-  `${entry.host.toLowerCase()}:${entry.repository.toLowerCase()}#${entry.number}`;
+/** The pull request itself, whichever computers listed it. */
+export const pullRequestIdentityKey = (
+  entry: Pick<PullRequestListEntry, "host" | "repository" | "number">,
+) => `${entry.host.toLowerCase()}:${entry.repository.toLowerCase()}#${entry.number}`;
 
 /** Keep one environment per PR, favoring a checkout within the same involvement group. */
 export function deduplicatePullRequestGroups<Entry extends PullRequestListEntry>(
@@ -449,7 +458,7 @@ export function deduplicatePullRequestGroups<Entry extends PullRequestListEntry>
   return groups.flatMap((group) => {
     const entries = new Map<string, Entry>();
     for (const entry of group.entries) {
-      const key = hostedEntryKey(entry);
+      const key = pullRequestIdentityKey(entry);
       if (seen.has(key)) continue;
       const held = entries.get(key);
       if (held === undefined || (held.projectId === undefined && entry.projectId !== undefined)) {
@@ -1003,8 +1012,9 @@ export function scorePullRequestMatch(entry: PullRequestListEntry, query: string
   const needle = query.trim().toLowerCase();
   if (needle.length === 0) return 0;
   const number = needle.replace(/^#/u, "");
-  // Asking for a number is asking for one pull request, and it is the answer or it is not.
-  if (/^\d+$/u.test(number)) return String(entry.number) === number ? 100 : 0;
+  // Asking for a number is asking for one pull request first of all.
+  const isNumber = /^\d+$/u.test(number);
+  if (isNumber && String(entry.number) === number) return 100;
 
   const title = entry.title.toLowerCase();
   const terms = needle.split(/\s+/u).filter((term) => term.length > 0);
@@ -1016,6 +1026,7 @@ export function scorePullRequestMatch(entry: PullRequestListEntry, query: string
   if ((entry.author?.login ?? "").toLowerCase().includes(needle)) return 50;
   if (entry.repository.toLowerCase().includes(needle)) return 40;
   if (terms.some((term) => title.includes(term))) return 30;
+  if (isNumber) return String(entry.number).includes(number) ? 20 : 0;
   // The host matched something this row does not show — a description, a comment, a commit.
   return 10;
 }
@@ -1265,7 +1276,8 @@ const PULL_REQUEST_OVERRIDE_TRUST_MS = 60_000;
  * override said. A row that is absent says nothing — the authored and reviewing groups are read
  * apart from the feed, and a page is only a page — so absence never confirms. A row present in
  * another state is taken for a stale read for a minute, and for the host's news after that,
- * which is how a pull request reopened elsewhere comes back.
+ * which is how a pull request reopened elsewhere comes back. Two computers can list one pull
+ * request, and are read apart, so it is confirmed once every copy agrees.
  */
 export function settlePullRequestOverrides<Entry extends PullRequestListEntry>(
   overrides: ReadonlyMap<string, PullRequestListOverride>,
@@ -1274,17 +1286,18 @@ export function settlePullRequestOverrides<Entry extends PullRequestListEntry>(
   now: number,
 ): ReadonlyMap<string, PullRequestListOverride> {
   if (overrides.size === 0) return overrides;
-  const byKey = new Map(answered.map((entry) => [keyOf(entry), entry]));
   const kept = new Map<string, PullRequestListOverride>();
   for (const [key, override] of overrides) {
-    const row = byKey.get(key);
-    if (row === undefined) {
+    const rows = answered.filter((entry) => keyOf(entry) === key);
+    if (rows.length === 0) {
       kept.set(key, override);
       continue;
     }
-    const agrees =
-      row.state === override.state &&
-      (override.isDraft === undefined || row.isDraft === override.isDraft);
+    const agrees = rows.every(
+      (row) =>
+        row.state === override.state &&
+        (override.isDraft === undefined || row.isDraft === override.isDraft),
+    );
     const outranked = now - override.at > PULL_REQUEST_OVERRIDE_TRUST_MS;
     if (!agrees && !outranked) kept.set(key, override);
   }

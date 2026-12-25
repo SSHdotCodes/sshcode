@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 
+import { startCpuTimer } from "@t3tools/shared/testing/cpuTime";
 import { monitorBufferingProblem } from "./monitorCommandBuffering.ts";
 
 describe("monitorBufferingProblem", () => {
@@ -45,6 +46,50 @@ describe("monitorBufferingProblem", () => {
     ["tail -f app.log | { cut -c1-80; }", "awk"],
     ["tail -f app.log | bash -c 'cut -c1-80'", "awk"],
     ["docker logs --follow=true api | grep error", "--line-buffered"],
+    // `head` hands on its lines when it has them all, on Linux and macOS alike.
+    ["tail -f app.log | grep --line-buffered error | head -20", "NR >= 20"],
+    ["tail -f app.log | head -n 5", "NR >= 5"],
+    ["tail -f app.log | head --lines=5", "NR >= 5"],
+    ["tail -f app.log | head", "NR >= 10"],
+    ["tail -f app.log | ghead -c 2000", "earlier lines wait"],
+    // An early line waits for the later one that ends the filter: silent when the job hangs.
+    ["tail -f app.log | awk '/ERROR/{print} /done/{exit}'", "wait until it exits"],
+    ["tail -f app.log | awk '{ print } NR >= 20 { exit }'", "wait until it exits"],
+    ["tail -f app.log | sed -n '/ERROR/p; /done/q'", "wait until it quits"],
+    ["tail -f app.log | sed -n -e 's/^E/x: E/p' -e '/done/{p;q;}'", "wait until it quits"],
+    ["tail -f app.log | sed '/done/q'", "wait until it quits"],
+    ["tail -f app.log | sed 20q", "wait until it quits"],
+    ["tail -f app.log | awk '{ print; if (/done/) exit }'", "wait until it exits"],
+    ["tail -f app.log | awk '{ if (/ERROR/) { print } else if (/done/) { exit } }'", "wait until"],
+    ["tail -f app.log | awk '/ERROR/; /done/ { exit }'", "wait until it exits"],
+    // Measured on Linux and macOS: each of these prints only when the stream ends.
+    ["tail -f app.log | grep --line-buffered ERROR | tail -5", "drop it"],
+    ["journalctl -f | tail -n 20 2>/dev/null", "drop it"],
+    ["tail -f app.log | tail -n +2", "drop it"],
+    ["tail -f app.log | col -b", "awk"],
+    ["tail -f app.log | iconv -f latin1 -t utf-8", "awk"],
+    [
+      "tail -f app.log | python3 -c 'import sys\nfor line in sys.stdin: print(line, end=\"\")'",
+      "add `-u`",
+    ],
+    // Other commands and loops that print until they are killed.
+    ["sudo dmesg -w | grep -i xid", "--line-buffered"],
+    ["dmesg --follow --level=err | cut -c1-200", "awk"],
+    ["tcpdump -i eth0 port 53 | grep example", "--line-buffered"],
+    ["ping example.com | grep -v 'time='", "--line-buffered"],
+    ["vmstat 5 | awk '{ print $4 }'", "fflush()"],
+    ["iostat -x 5 | grep nvme", "--line-buffered"],
+    ["top -b -d 5 | grep python", "--line-buffered"],
+    ["adb logcat | grep -i crash", "--line-buffered"],
+    ["for ((;;)); do date; sleep 5; done | cut -c1-10", "awk"],
+    ["for (( ; ; )); do date; sleep 5; done | cut -c1-10", "awk"],
+    ["while [ 1 ]; do date; sleep 5; done | cut -c1-10", "awk"],
+    ["while (( 1 )); do date; sleep 5; done | cut -c1-10", "awk"],
+    // A loop fed by process substitution, as in bash.
+    [
+      'while read -r line; do echo "$line"; done < <(tail -n0 -F app.log | grep error)',
+      "--line-buffered",
+    ],
   ])("flags %s", (command, fix) => {
     expect(monitorBufferingProblem(command)).toContain(fix);
   });
@@ -55,6 +100,8 @@ describe("monitorBufferingProblem", () => {
     "tail -n0 -F app.log | sed -u 's/^/x: /'",
     "tail -f app.log | sed -l 's/a/b/'",
     "journalctl -f | awk '{ print; fflush() }'",
+    `journalctl -f | awk '{ print; system("") }'`,
+    "journalctl -f | perl -ne 'print if /x/; STDOUT->flush()'",
     "tail -f events.jsonl | jq --unbuffered .type",
     "tail -f a.log | grep -E 'a|b' --line-buffered",
     "ssh host 'journalctl -f' | grep --line-buffered x | awk '{ print substr($0, 1, 900); fflush() }'",
@@ -113,16 +160,72 @@ describe("monitorBufferingProblem", () => {
     "tail -f app.log | perl -MIO::Handle -ne 'STDOUT->autoflush(1); print'",
     "nvidia-smi dmon -c 1 | cut -c1-80",
     "fswatch --one-event /tmp/status | cut -c1-80",
+    "tail -f app.log | head -n 1",
+    "tail -f app.log | head --lines=1",
+    "ps aux | head -20",
+    // All that these print comes with the exit, or is not held.
+    "tail -f app.log | awk '/ERROR/{print; fflush()} /done/{exit}'",
+    "tail -f app.log | awk '/ERROR/{n++} /done/{exit} END{print n}'",
+    "tail -f app.log | awk 'BEGIN{print \"watching\"} /done/{print; exit}'",
+    "tail -f app.log | awk '/ERROR/{print > \"errors.log\"} /done/{exit}'",
+    "tail -f app.log | awk '{ if (/ready/) { print; exit } }'",
+    "tail -f app.log | sed -un '/ERROR/p; /done/q'",
+    "tail -f app.log | sed -n '/ready/p;/ready/q'",
+    "tail -f app.log | sed -n '5{p;q}'",
+    "tail -f app.log | sed 1q",
+    // These end by themselves.
+    "dmesg | grep -i xid",
+    "ping -c 3 example.com | grep -v time=",
+    "tcpdump -c 10 port 53 | grep example",
+    "vmstat 1 5 | awk '{ print $4 }'",
+    "vmstat -s | grep used",
+    "iostat -x | grep nvme",
+    "top -b -n 1 | grep python",
+    "top -bn1 | head -5",
+    "adb logcat -d | grep -i crash",
+    "for ((i = 0; i < 3; i++)); do date; done | cut -c1-10",
+    "while [ -f lock ]; do sleep 5; done | cut -c1-10",
+    "for ((;;)); do date; [ -f stop ] && break; sleep 5; done | cut -c1-10",
+    "tail -f app.log | awk '/ready/ { print \"up\"; found = 1; exit }'",
+    "tail -f app.log | tail -n 1 other.log",
+    "timeout 60 tail -f app.log | tail -5",
+    "tail -f app.log | python3 -uc 'import sys; [print(l) for l in sys.stdin]'",
+    "tail -f app.log | PYTHONUNBUFFERED=1 python3 -c 'import sys; [print(l) for l in sys.stdin]'",
+    "tail -f app.log | env PYTHONUNBUFFERED=1 python3 -c 'import sys; [print(l) for l in sys.stdin]'",
+    "tail -f app.log | python3 -c 'import sys; [print(l, flush=True) for l in sys.stdin]'",
+    "tail -f app.log | python3 -c 'import sys; print(sys.stdin.readline())'",
+    "tail -f app.log | python3 filter.py",
+    "tail -f app.log | stdbuf -oL head -20",
+    'while read -r line; do echo "$line"; done < <(tail -n0 -F app.log | grep --line-buffered error)',
+    'while read -r line; do echo "$line"; done < <(sort names.txt | uniq)',
+    'while read -r line; do echo "$line"; done < app.log; echo ok | cut -c1-2',
     '(tail -f /dev/null > /dev/null & pid=$!; echo ready; kill "$pid"; wait "$pid" || :) | cut -c1-80',
   ])("accepts %s", (command) => {
     expect(monitorBufferingProblem(command)).toBeUndefined();
   });
 
   it("stays fast on adversarial input", () => {
-    const started = performance.now();
+    const spent = startCpuTimer();
     monitorBufferingProblem(`echo ${"tail ".repeat(1600)}-${"f".repeat(1600)}!`);
     monitorBufferingProblem(`tail -f x | ${"( ".repeat(5000)}cut`);
     monitorBufferingProblem(`${"'".repeat(20001)} | cut`);
-    expect(performance.now() - started).toBeLessThan(500);
+    for (const odd of [
+      " ",
+      "q",
+      "{",
+      "{q",
+      "p",
+      "1p;",
+      "print ",
+      "print>",
+      "{print;",
+      "}",
+      "print;exit;",
+    ]) {
+      const long = odd.repeat(40_000 / odd.length);
+      monitorBufferingProblem(`tail -f x | sed '1q;${long}x'`);
+      monitorBufferingProblem(`tail -f x | awk '/x/{exit} {${long}x'`);
+    }
+    expect(spent()).toBeLessThan(500);
   });
 });

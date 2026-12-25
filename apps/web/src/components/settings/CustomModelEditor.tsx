@@ -121,6 +121,7 @@ export function CustomModelEditor({
       choices: (preset.choices ?? []).map(choiceFromPreset),
       currentBooleanValue: undefined,
       description: undefined,
+      meaning: undefined,
     });
   };
 
@@ -248,7 +249,10 @@ export function CustomModelEditor({
         <Select
           value={descriptor.type}
           onValueChange={(value) =>
-            updateDescriptor(descriptor.key, { type: value === "boolean" ? "boolean" : "select" })
+            updateDescriptor(descriptor.key, {
+              type: value === "boolean" ? "boolean" : "select",
+              meaning: undefined,
+            })
           }
         >
           <SelectTrigger size="compact" className="w-24" aria-label="Option type">
@@ -374,7 +378,11 @@ export function CustomModelEditor({
         </div>
       </div>
 
-      {error ? <p className="text-xs text-destructive">{error}</p> : null}
+      {error ? (
+        <p role="alert" className="text-xs text-destructive">
+          {error}
+        </p>
+      ) : null}
 
       <div className="flex gap-2">
         <Button size="sm" variant="outline" onClick={handleSave}>

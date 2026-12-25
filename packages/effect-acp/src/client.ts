@@ -81,6 +81,7 @@ type AcpClientRaw = {
    * connection. Empty when the client was made with `bufferIncoming: false`.
    */
   readonly notifications: Stream.Stream<AcpProtocol.AcpIncomingNotification>;
+  readonly incomingWireSequence: () => number;
   readonly request: (method: string, payload: unknown) => Effect.Effect<unknown, AcpError.AcpError>;
   readonly notify: (method: string, payload: unknown) => Effect.Effect<void, AcpError.AcpError>;
 };
@@ -1188,6 +1189,7 @@ export const make = Effect.fn("effect-acp/AcpClient.make")(function* (
   return AcpClient.of({
     raw: {
       notifications: transport.incoming,
+      incomingWireSequence: transport.incomingWireSequence,
       request: transport.request,
       notify: transport.notify,
     },

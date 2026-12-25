@@ -1,7 +1,7 @@
 import type { XPostPreview } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 
-import { loadXPostPreview, rememberedXPostPreview } from "./xPostPreviews.ts";
+import { loadXPostPreview, rememberedXPostPreview, watchXPostPreview } from "./xPostPreviews.ts";
 
 const card = (id: string): XPostPreview => ({
   url: `https://x.com/a/status/${id}`,
@@ -42,4 +42,36 @@ it("stays small", async () => {
     await loadXPostPreview(`cap:${index}`, async () => card(String(index)));
   expect(rememberedXPostPreview("cap:0")).toBeUndefined();
   expect(rememberedXPostPreview("cap:204")).toEqual(card("204"));
+});
+
+it("asks a few more times for a card whose lookup failed, until it is gone from the screen", async () => {
+  vi.useFakeTimers();
+  try {
+    const found = vi.fn();
+    const read = vi.fn(async (): Promise<XPostPreview | undefined> => undefined);
+    const watch = watchXPostPreview("watch:1", read, found);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(read).toHaveBeenCalledTimes(2);
+    read.mockResolvedValue(card("9"));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(found).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(read).toHaveBeenCalledTimes(3);
+    watch.stop();
+
+    const never = vi.fn(async (): Promise<XPostPreview | undefined> => undefined);
+    const other = watchXPostPreview("watch:2", never, found);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(never).toHaveBeenCalledTimes(4);
+    other.again();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(never).toHaveBeenCalledTimes(5);
+    other.stop();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(never).toHaveBeenCalledTimes(5);
+    expect(found).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
 });

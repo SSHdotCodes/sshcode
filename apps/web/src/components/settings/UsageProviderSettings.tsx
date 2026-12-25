@@ -5,6 +5,7 @@ import { useState } from "react";
 
 import { useUpdateEnvironmentSettings } from "../../hooks/useSettings";
 import { serverEnvironment } from "../../state/server";
+import { toastCommandFailure } from "../../state/commandFailureToast";
 import { useAtomCommand } from "../../state/use-atom-command";
 import {
   AlertDialog,
@@ -58,6 +59,7 @@ export function UsageProviderSettings({
       if (result._tag === "Success") {
         await refreshProviders({ environmentId, input: {} });
       }
+      toastCommandFailure(result, "Could not change Cursor account usage");
     } finally {
       setUpdatingCursor(false);
     }

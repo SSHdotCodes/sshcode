@@ -134,6 +134,25 @@ describe("resolveTranscriptCommit", () => {
     });
   });
 
+  it.each([
+    ["Meet at the café", "Meet at the café tomorrow"],
+    ["He said “hi”", "He said “hi” tomorrow"],
+    ["Up 5%", "Up 5% tomorrow"],
+    ["Wait…", "Wait… tomorrow"],
+  ])("adds a space after %s", (text, expected) => {
+    const atEnd = draft({ text, selection: { start: text.length, end: text.length } });
+    expect(resolveTranscriptCommit(atEnd, atEnd, "tomorrow", "en-US")).toMatchObject({
+      text: expected,
+    });
+  });
+
+  it.each(["“Hi” he said", "École is out"])("adds a space before %s", (text) => {
+    const atStart = draft({ text, selection: { start: 0, end: 0 } });
+    expect(resolveTranscriptCommit(atStart, atStart, "First", "en-US")).toMatchObject({
+      text: `First ${text}`,
+    });
+  });
+
   it("does not add English boundary spaces to CJK or selected inline text", () => {
     const cjk = draft({ text: "修正キャッシュ", selection: { start: 8, end: 8 } });
     expect(resolveTranscriptCommit(cjk, cjk, "テストも", "ja-JP")).toMatchObject({

@@ -91,6 +91,18 @@ it("starts a drag from a favorite's grip, though the row cancels every press", a
   await new Promise((resolve) => setTimeout(resolve, 60));
 });
 
+it("the search field over a list says the list is open", () => {
+  act(() =>
+    root.render(
+      <Combobox<string> inline items={keys} filter={null} open virtualized>
+        <ComboboxSearchInput aria-label="Search models" />
+      </Combobox>,
+    ),
+  );
+  const field = container.querySelector('[role="combobox"]')!;
+  expect(field.getAttribute("aria-expanded")).toBe("true");
+});
+
 it("leaves a press on the rest of the row to the list", () => {
   const row = container.querySelectorAll('[role="option"]')[1]!;
   act(() => void row.dispatchEvent(pointer("pointerdown", 10)));
@@ -105,7 +117,7 @@ it("keeps a credit-limited model selectable and explains why a retry may fail", 
   await act(async () =>
     root.render(
       <Combobox<string> inline items={keys} filter={null} open virtualized onValueChange={picked}>
-        <ComboboxSearchInput />
+        <ComboboxSearchInput aria-label="Search models" />
         <ComboboxListVirtualized>
           <ModelListRow
             index={0}

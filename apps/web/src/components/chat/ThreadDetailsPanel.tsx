@@ -133,6 +133,7 @@ export const ThreadDetailsPanel = memo(function ThreadDetailsPanel(props: Thread
           {props.usage ? (
             <ThreadDetailsAccountNotice
               providerInstanceId={props.usage.providerInstanceId}
+              model={props.usage.model}
               providers={props.usage.providers}
               environmentId={props.environmentId}
             />

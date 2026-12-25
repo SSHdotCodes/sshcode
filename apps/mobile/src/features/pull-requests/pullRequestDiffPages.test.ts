@@ -44,4 +44,24 @@ describe("paged mobile pull request diffs", () => {
     expect(refreshed).toHaveLength(1);
     expect(refreshed[0]?.result.patch).toContain("changed.ts");
   });
+
+  it("counts the changes of a file whose lines the host withheld", () => {
+    const page: PullRequestDiffResult = {
+      patch: `${diff("small.ts").patch}diff --git a/huge.ts b/huge.ts\n--- a/huge.ts\n+++ b/huge.ts\n`,
+      truncated: true,
+      nextCursor: null,
+      omittedFileStats: [{ path: "huge.ts", additions: 9000, deletions: 40 }],
+    };
+    const parsed = combinePullRequestDiffPages(
+      retainPullRequestDiffPage([], null, page),
+      new WeakMap(),
+      "pr",
+    );
+    if (parsed.kind !== "files") throw new Error("Expected structured diff");
+    expect(parsed.files.map((file) => [file.path, file.additions, file.deletions])).toEqual([
+      ["small.ts", 1, 1],
+      ["huge.ts", 9000, 40],
+    ]);
+    expect([parsed.additions, parsed.deletions]).toEqual([9001, 41]);
+  });
 });

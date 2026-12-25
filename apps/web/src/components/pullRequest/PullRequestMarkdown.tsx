@@ -10,9 +10,16 @@ import { PULL_REQUESTS_PANEL_REF } from "~/rightPanelStore";
 
 import ChatMarkdown from "../ChatMarkdown";
 import { MediaVideoPlayer } from "../media/MediaVideoPlayer";
-import { pullRequestAutolinkPlugins, splitPullRequestBody } from "./pullRequestMarkdown.logic";
+import {
+  pullRequestAutolinkPlugins,
+  splitPullRequestBody,
+  withUploadAddresses,
+} from "./pullRequestMarkdown.logic";
 
 export const PullRequestMarkdownContext = createContext<{
+  /** The pull request's own page, which addresses in its text are relative to. */
+  url: string | null;
+  /** Where `#123` and commits link to, or null on a host without GitHub's routes. */
   repositoryUrl: string | null;
   threadRef: ScopedThreadRef | null;
 } | null>(null);
@@ -73,8 +80,8 @@ export function PullRequestMarkdown({
   threadRef?: ScopedThreadRef | null;
   className?: string;
 }) {
-  const segments = splitPullRequestBody(text);
   const context = useContext(PullRequestMarkdownContext);
+  const segments = splitPullRequestBody(withUploadAddresses(text, context?.url));
   const repositoryUrl = context?.repositoryUrl;
   const resolvedThreadRef = threadRef ?? context?.threadRef ?? undefined;
   const extraRemarkPlugins = pullRequestAutolinkPlugins(repositoryUrl);

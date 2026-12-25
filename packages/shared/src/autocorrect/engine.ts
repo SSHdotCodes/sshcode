@@ -8,12 +8,17 @@ import { damerauLevenshtein, getAdjacentKeys, keyboardEditCost } from "./keyboar
 import {
   applyCasePattern,
   classifyWordCase,
+  isAmongOtherLanguage,
   isProtectedContext,
   isRegularDictionaryVariant,
   isSentenceStart,
   PROTECTED_CONTRACTIONS,
 } from "./protected.ts";
-import { DEV_TECH_SUPPLEMENT_WORDS, SCOWL_US_ENGLISH_SET } from "./supplement.ts";
+import {
+  DEV_TECH_SUPPLEMENT_WORDS,
+  SCOWL_US_ENGLISH_SET,
+  SHARED_WITH_OTHER_LANGUAGES,
+} from "./supplement.ts";
 import type {
   AutocorrectEngine,
   AutocorrectEngineOptions,
@@ -65,6 +70,8 @@ const FAST_PATH_MIN_LENGTH = 5;
 const FAST_PATH_MAX_EDIT_COST = 0.72;
 const FAST_PATH_MIN_TARGET_FREQ = 2_000_000;
 const FAST_PATH_RUNNER_UP_GAP = 2.0;
+/** Words at least this frequent say a sentence is English; rarer ones are often foreign ("ellos"). */
+const COMMON_ENGLISH_FREQ = 3_000_000;
 const LOWER_ALPHABET = "abcdefghijklmnopqrstuvwxyz";
 const MAX_SCORER_LEFT_CHARS = 128;
 const MAX_SCORER_RIGHT_CHARS = 24;
@@ -256,6 +263,15 @@ export function createAutocorrectEngine(options: AutocorrectEngineOptions): Auto
     return protectedResult;
   };
 
+  const isEnglish = (word: string): boolean | null => {
+    if (SHARED_WITH_OTHER_LANGUAGES.has(word)) return null;
+    if ((exactDict.get(word) ?? 0) >= COMMON_ENGLISH_FREQ) return true;
+    if (PROTECTED_CONTRACTIONS.has(word) || DEV_TECH_SUPPLEMENT_WORDS.has(word)) return true;
+    // The user's own names and words are used in whatever language they write.
+    if (learnedWords.has(word) || personalWords.has(word)) return null;
+    return exactDict.has(word) ? null : false;
+  };
+
   const learnWord = (word: string): void => {
     const normalized = word.trim().toLowerCase();
     if (normalized.length > 0) {
@@ -322,6 +338,10 @@ export function createAutocorrectEngine(options: AutocorrectEngineOptions): Auto
     // Regular inflections / prefixed forms of dictionary words (e.g. "hydrogens", "unpinged")
     // are valid English words missing from compact frequency lists.
     if (!isRealWord && isRegularDictionaryVariant(lower, exactDict)) {
+      return null;
+    }
+
+    if (isAmongOtherLanguage(text, wordStart, wordEnd, isEnglish)) {
       return null;
     }
 

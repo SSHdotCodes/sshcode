@@ -68,6 +68,8 @@ const operationOf = (
   if (method === "POST" && path === "/api/session") return { type: "session.create", input: body };
   if (method === "GET" && path === "/api/session/active") return { type: "session.active" };
   if (method === "GET" && path === "/api/command") return { type: "command.list", input: query };
+  if (method === "GET" && path === "/api/mcp") return { type: "mcp.list", input: query };
+  if (method === "GET" && path === "/api/plugin") return { type: "plugin.list", input: query };
   const mcp = /^\/api\/experimental\/mcp\/([^/]+)$/.exec(path);
   if (mcp !== null && method === "PUT") {
     return { type: "mcp.add", input: { server: mcp[1], ...query, ...(body as object) } };
@@ -166,6 +168,11 @@ const replayHttpClient = (
           query,
           raw === undefined ? undefined : decodeJson(raw),
         );
+        // The adapter looks at the plugins after any `plugin.updated`, which older recordings hold.
+        if (operation.type === "plugin.list" && !controller.expects(operation.type))
+          return new Response(encodeJson({ location: { directory: "/" }, data: [] }), {
+            headers: { "content-type": "application/json" },
+          });
         // The event stream and requests are separate connections: a request
         // is matched only once what was recorded before it was delivered.
         if (operation.type !== "event.subscribe") await controller.untilInboundDelivered();

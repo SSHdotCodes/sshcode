@@ -3203,6 +3203,56 @@ it.effect("flags revoked macOS permissions on read and re-registers once they re
   ).pipe(Effect.provide(layerTest("darwin")));
 });
 
+it.effect("registers the shortcut once a permission is granted after a capture without it", () => {
+  accessibilityTrustedMock.mockReset().mockReturnValue(false);
+  mediaAccessStatusMock.mockReset().mockReturnValue("granted");
+  registerShortcutMock.mockReset().mockReturnValue(true);
+  activeWindowMock.mockReset().mockResolvedValue({
+    platform: "macos",
+    id: 42,
+    title: "Terminal",
+    owner: { name: "Terminal", processId: 123 },
+    bounds: { x: 10, y: 20, width: 800, height: 600 },
+  });
+  macCaptureMock
+    .mockReset()
+    .mockResolvedValue({ source: { name: "Terminal" }, png: Buffer.from([1]) });
+
+  return Effect.scoped(
+    Effect.gen(function* () {
+      const service = yield* DesktopSnapShot.make;
+      yield* service.configure({
+        ...DEFAULT_CLIENT_SETTINGS,
+        snapShotEnabled: true,
+        snapShotShortcut: {
+          key: "k",
+          metaKey: false,
+          ctrlKey: true,
+          shiftKey: false,
+          altKey: true,
+          modKey: false,
+        },
+      });
+      assert.isFalse((yield* service.state).shortcutRegistered);
+
+      // From the command palette, which needs no shortcut and no window contents.
+      yield* service.capture;
+      accessibilityTrustedMock.mockReturnValue(true);
+      const recovered = yield* service.state;
+      assert.isNull(recovered.message);
+      assert.isTrue(recovered.shortcutRegistered);
+    }),
+  ).pipe(
+    Effect.provide(
+      layerTest("darwin", {
+        makeDirectory: () => Effect.void,
+        rename: () => Effect.void,
+        writeFileString: () => Effect.void,
+      }),
+    ),
+  );
+});
+
 it.effect("rejects macOS permission actions off macOS and omits macPermissions there", () => {
   return Effect.scoped(
     Effect.gen(function* () {
@@ -3366,6 +3416,37 @@ it.effect("capture fails closed while snapshots are disabled", () => {
       assert.lengthOf(regionCaptureMock.mock.calls, 0);
     }),
   ).pipe(Effect.provide(layerTest("win32")));
+});
+
+it.effect("starts with a saved shortcut whose key Electron has no name for", () => {
+  registerShortcutMock.mockReset().mockImplementation((accelerator: string) => {
+    throw new TypeError(
+      `Error processing argument at index 0, conversion failure from ${accelerator}`,
+    );
+  });
+  const settings = {
+    ...DEFAULT_CLIENT_SETTINGS,
+    snapShotEnabled: true,
+    snapShotShortcut: {
+      key: "§",
+      metaKey: false,
+      ctrlKey: true,
+      shiftKey: false,
+      altKey: false,
+      modKey: false,
+    },
+  };
+
+  return Effect.scoped(
+    Effect.gen(function* () {
+      const service = yield* DesktopSnapShot.make;
+      yield* service.initialize;
+
+      const state = yield* service.state;
+      assert.isFalse(state.shortcutRegistered);
+      assert.isNotNull(state.shortcutMessage);
+    }),
+  ).pipe(Effect.provide(layerTest("win32", {}, Option.some(settings))));
 });
 
 it.effect("keeps shortcut registration errors off the capture status", () => {

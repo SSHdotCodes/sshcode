@@ -1,5 +1,5 @@
+import { chatDeletionQuestion } from "../worktreeCleanup";
 import { serverEnvironment } from "../state/server";
-import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
 import {
   parseThreadLinkActionId,
   supportsRemoteThreadLinks,
@@ -45,7 +45,7 @@ import {
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { threadEnvironment } from "../state/threads";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
-import { readEnvironmentScope } from "../state/session";
+import { readEnvironmentScope, readOperateRefusal } from "../state/session";
 import {
   readEnvironmentSupportsAutoSettleOptOut,
   readEnvironmentSupportsNotificationMute,
@@ -53,6 +53,7 @@ import {
   readEnvironmentSupportsSettlement,
   readEnvironmentSupportsSnooze,
   readEnvironmentSupportsTitleRegeneration,
+  readSubagentCount,
   readThreadShell,
   useProjects,
   useServerConfigs,
@@ -97,8 +98,6 @@ function failureToast(title: string, error: unknown) {
  */
 export function useThreadActionMenu(input: {
   readonly threadRef: ScopedThreadRef | null;
-  /** Fallback for "Copy path" when the thread has no worktree. */
-  readonly projectCwd: string | null;
   readonly onStartRename: () => void;
   readonly onLinkChat?: () => void;
   readonly onOpenLinkedChat?: ((linkId?: string) => void) | undefined;
@@ -109,7 +108,6 @@ export function useThreadActionMenu(input: {
 }) {
   const {
     threadRef,
-    projectCwd,
     onStartRename,
     onLinkChat,
     onOpenLinkedChat,
@@ -157,20 +155,20 @@ export function useThreadActionMenu(input: {
     onCopy: ({ path }) => {
       toastManager.add({ type: "success", title: "Path copied", description: path });
     },
-    onError: (error) => failureToast("Failed to copy path", error),
+    onError: (error) => failureToast("Could not copy path", error),
   });
   const { copyToClipboard: copyBranchToClipboard } = useCopyToClipboard<{ branch: string }>({
     target: "branch name",
     onCopy: ({ branch }) => {
       toastManager.add({ type: "success", title: "Branch copied", description: branch });
     },
-    onError: (error) => failureToast("Failed to copy branch", error),
+    onError: (error) => failureToast("Could not copy branch", error),
   });
   const { copyToClipboard: copyThreadIdToClipboard } = useCopyToClipboard<{ threadId: ThreadId }>({
     onCopy: ({ threadId }) => {
       toastManager.add({ type: "success", title: "Chat ID copied", description: threadId });
     },
-    onError: (error) => failureToast("Failed to copy chat ID", error),
+    onError: (error) => failureToast("Could not copy chat ID", error),
   });
 
   const openMenu = useCallback(
@@ -202,6 +200,7 @@ export function useThreadActionMenu(input: {
         );
         const items = buildThreadActionMenuItems({
           canOperate: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
+          operateRefusal: readOperateRefusal(threadRef.environmentId),
           branch: thread.branch ?? null,
           projectFilter: null,
           hasProject:
@@ -215,6 +214,7 @@ export function useThreadActionMenu(input: {
           autoSettleEnabled: thread.autoSettleDisabledAt == null,
           isSnoozed: supports.snooze && effectiveSnoozed(thread, { now: now.toISOString() }),
           isMuted: thread.notificationsMuted === true,
+          subagentCount: readSubagentCount(threadRef),
           canMessageSubagents: hasSubagentsToMessage(threadRef),
           isRegeneratingTitle,
           isRunning: !threadRuntimeCanArchive(thread.runtime),
@@ -340,7 +340,7 @@ export function useThreadActionMenu(input: {
         ) {
           failureToast(
             "Chat action unavailable",
-            new Error("This connection cannot change chats."),
+            new Error(readOperateRefusal(threadRef.environmentId)),
           );
           return;
         }
@@ -352,7 +352,7 @@ export function useThreadActionMenu(input: {
           if (!preset) return;
           const result = await snoozeThread(threadRef, preset.snoozedUntil);
           if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-            failureToast("Failed to snooze chat", squashAtomCommandFailure(result));
+            failureToast("Could not snooze chat", squashAtomCommandFailure(result));
           }
           return;
         }
@@ -366,6 +366,15 @@ export function useThreadActionMenu(input: {
           }
         };
         switch (action) {
+          case "all-subagents":
+            void router.navigate({
+              to: "/team/$leadEnvironmentId/$leadThreadId",
+              params: {
+                leadEnvironmentId: threadRef.environmentId,
+                leadThreadId: threadRef.threadId,
+              },
+            });
+            return;
           case "message-subagents":
             openBroadcast(threadRef);
             return;
@@ -405,24 +414,24 @@ export function useThreadActionMenu(input: {
             return;
           }
           case "settle":
-            await reportFailure("Failed to settle chat", () => settleThread(threadRef));
+            await reportFailure("Could not settle chat", () => settleThread(threadRef));
             return;
           case "unsettle":
-            await reportFailure("Failed to un-settle chat", () => unsettleThread(threadRef));
+            await reportFailure("Could not un-settle chat", () => unsettleThread(threadRef));
             return;
           case "unsnooze":
-            await reportFailure("Failed to wake chat", () => unsnoozeThread(threadRef));
+            await reportFailure("Could not wake chat", () => unsnoozeThread(threadRef));
             return;
           case "pin":
-            await reportFailure("Failed to pin chat", () => pinThread(threadRef));
+            await reportFailure("Could not pin chat", () => pinThread(threadRef));
             return;
           case "unpin": {
-            await reportFailure("Failed to unpin chat", () => confirmAndUnpinThread(threadRef));
+            await reportFailure("Could not unpin chat", () => confirmAndUnpinThread(threadRef));
             return;
           }
           case "auto-settle:enabled":
           case "auto-settle:disabled":
-            await reportFailure("Failed to update auto-settle", () =>
+            await reportFailure("Could not update auto-settle", () =>
               setThreadAutoSettle(threadRef, action === "auto-settle:enabled"),
             );
             return;
@@ -430,7 +439,7 @@ export function useThreadActionMenu(input: {
           case "unmute-notifications": {
             const mute = action === "mute-notifications";
             await reportFailure(
-              mute ? "Failed to mute notifications" : "Failed to unmute notifications",
+              mute ? "Could not mute notifications" : "Could not unmute notifications",
               () =>
                 updateThreadMetadata({
                   environmentId: threadRef.environmentId,
@@ -444,7 +453,7 @@ export function useThreadActionMenu(input: {
             return;
           case "regenerate-title":
             if (isRegeneratingTitle) return;
-            await reportFailure("Failed to regenerate chat title", () =>
+            await reportFailure("Could not regenerate chat title", () =>
               updateThreadMetadata({
                 environmentId: threadRef.environmentId,
                 input: { threadId: threadRef.threadId, regenerateTitle: true },
@@ -455,7 +464,7 @@ export function useThreadActionMenu(input: {
             markThreadUnread(threadRef);
             return;
           case "copy-path": {
-            const workspacePath = thread.worktreePath ?? projectCwd;
+            const workspacePath = thread.worktreePath ?? threadProject?.workspaceRoot;
             if (!workspacePath) {
               toastManager.add(
                 stackedThreadToast({
@@ -480,7 +489,9 @@ export function useThreadActionMenu(input: {
           case "archive": {
             if (confirmThreadArchive) {
               const confirmed = await settlePromise(() =>
-                api.dialogs.confirm(`Archive chat "${displayThreadTitle(thread.title)}"?`),
+                api.dialogs.confirm(
+                  `Archive chat "${privateLabel("Chat", thread.id, thread.title)}"?`,
+                ),
               );
               if (confirmed._tag === "Failure" || !confirmed.value) return;
             }
@@ -492,7 +503,9 @@ export function useThreadActionMenu(input: {
             });
             if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
               failureToast(
-                didArchive ? "Chat archived, but navigation failed" : "Failed to archive chat",
+                didArchive
+                  ? "The chat was archived, but the next one could not be opened"
+                  : "Could not archive chat",
                 squashAtomCommandFailure(result),
               );
             }
@@ -502,10 +515,7 @@ export function useThreadActionMenu(input: {
             if (confirmThreadDelete) {
               const confirmed = await settlePromise(() =>
                 api.dialogs.confirm(
-                  [
-                    `Delete chat “${displayThreadTitle(thread.title)}”?`,
-                    "The whole conversation is deleted. This can’t be undone.",
-                  ].join("\n"),
+                  chatDeletionQuestion(privateLabel("Chat", thread.id, thread.title), thread),
                   { variant: "destructive" },
                 ),
               );
@@ -520,7 +530,7 @@ export function useThreadActionMenu(input: {
               // that itself, and "Failed to delete thread" would be a lie.
               readThreadShell(threadRef) !== null
             ) {
-              failureToast("Failed to delete chat", squashAtomCommandFailure(deleted));
+              failureToast("Could not delete chat", squashAtomCommandFailure(deleted));
             }
             return;
           }
@@ -549,7 +559,6 @@ export function useThreadActionMenu(input: {
       onLinkSettings,
       onChangeLook,
       pinThread,
-      projectCwd,
       privateLabel,
       projectGroupingSettings,
       projects,

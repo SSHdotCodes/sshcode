@@ -43,12 +43,16 @@ const KNOWN_KIND_PATTERN = new RegExp(`^(?!(?:${COMPOSER_CONTEXT_KINDS.join("|")
 export const COMPOSER_CONTEXT_LABEL_MAX_CHARS = 200;
 export const COMPOSER_CONTEXT_TERMINAL_TEXT_MAX_CHARS = 64_000;
 const COMPOSER_CONTEXT_ELEMENT_HTML_MAX_CHARS = 8_000;
-const COMPOSER_CONTEXT_ELEMENT_STYLES_MAX_CHARS = 8_000;
+export const COMPOSER_CONTEXT_ELEMENT_STYLES_MAX_CHARS = 8_000;
 /** Exported so producers can clamp to the same boundary the schema enforces, rather than
     minting a record the send path would fail to encode. */
 export const COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS = 16_000;
 export const COMPOSER_CONTEXT_REVIEW_DIFF_MAX_CHARS = 32_000;
-const COMPOSER_CONTEXT_PREVIEW_COMMENT_MAX_CHARS = 8_000;
+export const COMPOSER_CONTEXT_REVIEW_SECTION_ID_MAX_CHARS = 255;
+export const COMPOSER_CONTEXT_PREVIEW_COMMENT_MAX_CHARS = 8_000;
+export const COMPOSER_CONTEXT_SHORT_TEXT_MAX_CHARS = 2_048;
+export const COMPOSER_CONTEXT_ANNOTATION_MAX_ELEMENTS = 50;
+export const COMPOSER_CONTEXT_ANNOTATION_MAX_STYLE_CHANGES = 200;
 
 /** Durable identity of one payload. Shared by every chip that points at it. */
 export const ComposerContextId = TrimmedNonEmptyString.check(
@@ -56,13 +60,6 @@ export const ComposerContextId = TrimmedNonEmptyString.check(
   Schema.isPattern(CONTEXT_ID_PATTERN),
 ).pipe(Schema.brand("ComposerContextId"));
 export type ComposerContextId = typeof ComposerContextId.Type;
-
-/** Identity of one occurrence in a document. Changes when a chip is duplicated. */
-export const ComposerContextReferenceId = TrimmedNonEmptyString.check(
-  Schema.isMaxLength(CONTEXT_ID_MAX_CHARS),
-  Schema.isPattern(CONTEXT_ID_PATTERN),
-).pipe(Schema.brand("ComposerContextReferenceId"));
-export type ComposerContextReferenceId = typeof ComposerContextReferenceId.Type;
 
 /** Open kind: known kinds get typed records, everything else preserves its payload. */
 export const ComposerContextKind = TrimmedNonEmptyString.check(
@@ -78,7 +75,7 @@ const ContextAttachmentId = TrimmedNonEmptyString.check(
 );
 const ContextLabel = Schema.String.check(Schema.isMaxLength(COMPOSER_CONTEXT_LABEL_MAX_CHARS));
 const BoundedString = (max: number) => Schema.String.check(Schema.isMaxLength(max));
-const ShortString = BoundedString(2_048);
+const ShortString = BoundedString(COMPOSER_CONTEXT_SHORT_TEXT_MAX_CHARS);
 const NullableShortString = Schema.NullOr(ShortString);
 
 /** Snapshot used to identify and present a pull request carried by a review-context record. */
@@ -170,11 +167,19 @@ export const PreviewAnnotationContextRecord = Schema.Struct({
   pageTitle: NullableShortString,
   comment: BoundedString(COMPOSER_CONTEXT_PREVIEW_COMMENT_MAX_CHARS),
   targetSummary: ShortString,
-  styleChanges: Schema.Array(ShortString).check(Schema.isMaxLength(200)),
+  styleChanges: Schema.Array(ShortString).check(
+    Schema.isMaxLength(COMPOSER_CONTEXT_ANNOTATION_MAX_STYLE_CHANGES),
+  ),
   /** Picked elements inside the annotation, with the detail the agent needs to find them. */
-  elements: Schema.optionalKey(Schema.Array(ElementContextDetails).check(Schema.isMaxLength(50))),
+  elements: Schema.optionalKey(
+    Schema.Array(ElementContextDetails).check(
+      Schema.isMaxLength(COMPOSER_CONTEXT_ANNOTATION_MAX_ELEMENTS),
+    ),
+  ),
   /** Original target ids and edits allow pasted annotations to retain exact style changes. */
-  elementIds: Schema.optionalKey(Schema.Array(ShortString).check(Schema.isMaxLength(50))),
+  elementIds: Schema.optionalKey(
+    Schema.Array(ShortString).check(Schema.isMaxLength(COMPOSER_CONTEXT_ANNOTATION_MAX_ELEMENTS)),
+  ),
   /** Region and stroke geometry is lossy on purpose, but their counts feed the target summary,
       so a pasted annotation still says what it marked. */
   regionCount: Schema.optionalKey(NonNegativeInt),
@@ -188,7 +193,7 @@ export const PreviewAnnotationContextRecord = Schema.Struct({
         previousValue: BoundedString(COMPOSER_CONTEXT_ELEMENT_STYLES_MAX_CHARS),
         value: BoundedString(COMPOSER_CONTEXT_ELEMENT_STYLES_MAX_CHARS),
       }),
-    ).check(Schema.isMaxLength(200)),
+    ).check(Schema.isMaxLength(COMPOSER_CONTEXT_ANNOTATION_MAX_STYLE_CHANGES)),
   ),
   /** The screenshot travels as its own image record; this links the two. */
   screenshotContextId: Schema.optionalKey(ComposerContextId),
@@ -198,7 +203,9 @@ export type PreviewAnnotationContextRecord = typeof PreviewAnnotationContextReco
 export const ReviewCommentContextRecord = Schema.Struct({
   ...recordBase,
   kind: Schema.Literal("review-comment"),
-  sectionId: Schema.NonEmptyString.check(Schema.isMaxLength(255)),
+  sectionId: Schema.NonEmptyString.check(
+    Schema.isMaxLength(COMPOSER_CONTEXT_REVIEW_SECTION_ID_MAX_CHARS),
+  ),
   sectionTitle: ShortString,
   filePath: Schema.NonEmptyString.check(Schema.isMaxLength(2_048)),
   startIndex: NonNegativeInt,

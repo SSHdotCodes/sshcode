@@ -71,3 +71,19 @@ export function isNativeSamplingActive(input: {
   if (input.nativeStatus === "unavailable" || input.nativeStatus === "stopped") return false;
   return input.sampleIntervalMs > 0;
 }
+
+/**
+ * Whether the server left a process alone because it is gone, which is what was wanted. The words
+ * are `ProcessDiagnostics.signal`'s in the server, and those of servers from before.
+ */
+export function saysProcessEnded(message: string | undefined): boolean {
+  return message !== undefined && /has ended already|not a live descendant/u.test(message);
+}
+
+/** Said where a signal came too late. */
+export const processEndedToast = (pid: number) =>
+  ({
+    type: "info",
+    title: "Process already ended",
+    description: `Process ${pid} has ended already.`,
+  }) as const;

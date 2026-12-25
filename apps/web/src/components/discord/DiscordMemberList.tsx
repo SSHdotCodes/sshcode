@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { cn } from "../../lib/utils";
 import { useMemo } from "react";
 import { useAtomValue } from "@effect/atom-react";
@@ -35,6 +36,7 @@ export function DiscordMemberList({
   onOpenThread: (ref: ScopedThreadRef) => void;
 }) {
   const threads = useThreadShells();
+  const privateLabel = usePrivacyLabel();
   const configs = useAtomValue(environmentServerConfigsAtom);
   const providers = useMemo(
     () =>
@@ -97,6 +99,7 @@ export function DiscordMemberList({
                 ?.get(thread.runtime?.providerInstanceId ?? thread.modelSelection.instanceId);
               const name = provider?.displayName ?? thread.runtime?.providerName ?? "Agent";
               const isMain = thread.id === threadRef.threadId;
+              const title = privateLabel("Chat", thread.id, thread.title);
               const activity =
                 group === "needsYou"
                   ? "Needs you"
@@ -113,7 +116,7 @@ export function DiscordMemberList({
                   type="button"
                   key={thread.id}
                   className="dc-member"
-                  aria-label={isMain ? `${name}, ${activity}` : `Open ${thread.title}, ${activity}`}
+                  aria-label={isMain ? `${name}, ${activity}` : `Open ${title}, ${activity}`}
                   onClick={() => onOpenThread(scopeThreadRef(thread.environmentId, thread.id))}
                 >
                   <span className="dc-member-avatar">
@@ -137,7 +140,7 @@ export function DiscordMemberList({
                       )}
                       style={provider ? providerTextColor(provider.driverKind).style : undefined}
                     >
-                      <span>{isMain ? name : thread.title}</span>
+                      <span>{isMain ? name : title}</span>
                       <span className="dc-app-tag">APP</span>
                     </span>
                     <small>

@@ -57,9 +57,12 @@ export function ownerPickerModelSwitch(
   return { threadId: command.threadId, previousModel, nextModel };
 }
 
-/** The owner had to leave the model: its account was out of usage or signed out. That is no preference. */
+/**
+ * The owner had to leave the model: its last turn failed, or its account was out of usage or signed out.
+ * That is no preference.
+ */
 const hadToSwitch = (before: Shell, providers: ReadonlyArray<ServerProvider>, now: number) => {
-  if (before.lastErrorClass === "usage_limit") return true;
+  if (before.status === "failed" || (before.lastErrorClass ?? null) !== null) return true;
   const { instanceId, model } = before.modelSelection;
   const provider = providers.find((entry) => entry.instanceId === instanceId);
   return (

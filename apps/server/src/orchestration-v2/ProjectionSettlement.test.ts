@@ -81,6 +81,7 @@ const createRun = Effect.fn(function* (
   threadId: ThreadId,
   status: OrchestrationV2Run["status"] = "completed",
   ordinal = 1,
+  retry?: NonNullable<OrchestrationV2Run["automaticProviderRetry"]>["status"],
 ) {
   const store = yield* ProjectionStore.ProjectionStoreV2;
   const runId = RunId.make(`run:${threadId}:${ordinal}`);
@@ -105,6 +106,9 @@ const createRun = Effect.fn(function* (
       completedAt: ["completed", "rolled_back", "failed"].includes(status) ? old : null,
       checkpointId: null,
       contextHandoffId: null,
+      ...(retry === undefined
+        ? {}
+        : { automaticProviderRetry: { attempt: 1, status: retry, scheduledAt: null } }),
     },
   });
   return runId;
@@ -189,6 +193,54 @@ it.effect.each([
           resolvedAt: null,
         },
       });
+      // A secret card is a request for the user too, and outlives its turn.
+      const secret = yield* createThread("secret-card");
+      const secretRun = yield* createRun(secret);
+      yield* store.apply({
+        id: EventId.make("event:settlement:secret"),
+        type: "turn-item.updated",
+        threadId: secret,
+        runId: secretRun,
+        occurredAt: old,
+        payload: {
+          id: TurnItemId.make("turn-item:secret-request:settlement"),
+          threadId: secret,
+          runId: secretRun,
+          nodeId: NodeId.make("node:settlement:secret"),
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          type: "secret_request",
+          status: "waiting",
+          title: "Token",
+          label: "Token",
+          reason: "To deploy",
+          secretStatus: "pending",
+          startedAt: old,
+          completedAt: null,
+          updatedAt: old,
+        },
+      });
+      // Its failed turn is about to be tried again.
+      const retrying = yield* createThread("retrying");
+      const retryingRun = yield* createRun(retrying, "failed");
+      yield* store.apply({
+        id: EventId.make("event:settlement:retry"),
+        type: "run.updated",
+        threadId: retrying,
+        runId: retryingRun,
+        occurredAt: old,
+        payload: {
+          ...(yield* store.getThreadRecords(retrying, ["runs"])).runs[0]!,
+          automaticProviderRetry: {
+            attempt: 1,
+            status: "scheduled",
+            scheduledAt: DateTime.formatIso(now),
+          },
+        },
+      });
       const recent = yield* createThread("recent-message");
       yield* createRun(recent);
       yield* store.apply({
@@ -266,14 +318,14 @@ it.effect.each([
         new Set(eligible.map((thread) => thread.id)),
         new Set([idle, completed, background, persistent, rolledBack]),
       );
-      // The candidate query also rejects the queue the settle command would
-      // refuse, which the shell's pure filter cannot see on its own.
+      // The candidate query also rejects the queue and the retry the settle
+      // command would refuse, which the shell's pure filter cannot see on its own.
       assert.deepEqual(
         new Set(eligible.map((thread) => thread.id)),
         new Set(
           shell.threads
             .filter((thread) => isAutoSettlementCandidate(thread, DateTime.toEpochMillis(now)))
-            .filter((thread) => thread.id !== queued)
+            .filter((thread) => thread.id !== queued && thread.id !== retrying)
             .map((thread) => thread.id),
         ),
       );
@@ -306,6 +358,22 @@ it.effect.each([
         "ProjectionStoreThreadNotFoundError",
       );
     }).pipe(Effect.provide(testLayer)),
+);
+
+it.effect.each([
+  ["sql", layerSql],
+  ["memory", ProjectionStore.layerMemory],
+] as const)("%s: a failed turn that waits for its retry is not settled away", ([, testLayer]) =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    yield* createRun(yield* createThread("retry-waits"), "failed", 1, "scheduled");
+    const over = yield* createThread("retries-over");
+    yield* createRun(over, "failed", 1, "exhausted");
+    assert.deepEqual(
+      (yield* store.getSettlementCandidates()).map((thread) => thread.id),
+      [over],
+    );
+  }).pipe(Effect.provide(testLayer)),
 );
 
 it.effect.each([

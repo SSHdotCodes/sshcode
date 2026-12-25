@@ -9,6 +9,7 @@ import { useState } from "react";
 import { requestConfirmDialog } from "../../confirmDialog";
 import { isElectron } from "../../env";
 import { ensureLocalApi } from "../../localApi";
+import { usePrimaryEnvironmentId } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
 import { useSharedSkillsCatalog } from "../../state/useSharedSkills";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -36,6 +37,8 @@ export function SharedSkillsSettings(props: {
   const [gitUrl, setGitUrl] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // The picker shows the folders of this machine, so another computer's path is typed.
+  const canPickFolder = usePrimaryEnvironmentId() === props.environmentId && isElectron;
 
   const command = async (input: SharedSkillsCommand): Promise<boolean> => {
     if (props.environmentId === null || busy) return false;
@@ -57,7 +60,7 @@ export function SharedSkillsSettings(props: {
   const addFolder = async () => {
     if (props.environmentId === null) return;
     let folder = folderPath.trim();
-    if (isElectron) {
+    if (canPickFolder) {
       const picked = await ensureLocalApi().dialogs.pickFolder();
       if (!picked) return;
       folder = picked;
@@ -71,7 +74,11 @@ export function SharedSkillsSettings(props: {
       variant: "destructive",
     });
     if (!confirmed) return;
-    await command({ type: "remove", name: skill.name });
+    await command({
+      type: "remove",
+      name: skill.name,
+      directoryName: skill.directoryName,
+    });
   };
 
   return (
@@ -143,7 +150,13 @@ export function SharedSkillsSettings(props: {
                     size="sm"
                     variant="outline"
                     disabled={busy}
-                    onClick={() => void command({ type: "update", name: skill.name })}
+                    onClick={() =>
+                      void command({
+                        type: "update",
+                        name: skill.name,
+                        directoryName: skill.directoryName,
+                      })
+                    }
                   >
                     Update
                   </Button>
@@ -169,7 +182,7 @@ export function SharedSkillsSettings(props: {
           description="A local folder is copied in. A Git URL is cloned."
         >
           <div className="mt-2.5 flex flex-col gap-2 pb-2">
-            {isElectron ? (
+            {canPickFolder ? (
               <Button
                 size="sm"
                 variant="outline"
@@ -223,7 +236,11 @@ export function SharedSkillsSettings(props: {
                 Add Git URL
               </Button>
             </div>
-            {error ? <p className="text-xs text-destructive">{error}</p> : null}
+            {error ? (
+              <p role="alert" className="text-xs text-destructive">
+                {error}
+              </p>
+            ) : null}
           </div>
         </SettingsRow>
       )}

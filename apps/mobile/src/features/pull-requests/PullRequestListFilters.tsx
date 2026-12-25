@@ -1,3 +1,4 @@
+import { resolvePullRequestAuthorFilter } from "@t3tools/contracts";
 import { sortProjectsByGroupOrder } from "@t3tools/client-runtime/state/project-grouping";
 import { useMemo } from "react";
 import { ScrollView } from "react-native";
@@ -292,7 +293,13 @@ export function PullRequestListFilters(props: {
         onSelect={select}
       />
       <ListFilterMenu
-        label={author === "me" ? "By you" : (author ?? "Author")}
+        label={
+          author === "me"
+            ? "By you"
+            : author
+              ? resolvePullRequestAuthorFilter(author, null)
+              : "Author"
+        }
         active={Boolean(author)}
         accessibilityLabel="Filter by author"
         actions={choices(
@@ -300,7 +307,7 @@ export function PullRequestListFilters(props: {
           Object.fromEntries([
             ["", "All authors"],
             ["me", "Me"],
-            ...authors.map((login) => [login, login]),
+            ...authors.map((value) => [value, resolvePullRequestAuthorFilter(value, null)]),
           ]),
           author ?? "",
         )}

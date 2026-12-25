@@ -107,9 +107,13 @@ export function isLimitRingShown(
   entry: Pick<ProviderLimits, "pool">,
   choices: LimitRingChoices | undefined,
 ): boolean {
-  const chosen = choices?.[entry.pool.key];
+  const { accounts, driver, key } = entry.pool;
+  // A plan whose siblings are all signed out takes the provider's own key.
+  // What was chosen for it beside them still counts.
+  const chosen =
+    choices?.[key] ??
+    (accounts.length === 1 ? choices?.[`${driver}:${accounts[0]!.key}`] : undefined);
   if (chosen !== undefined) return chosen;
-  const { accounts } = entry.pool;
   return accounts.length === 0 || accounts.some((account) => account.hideRing !== true);
 }
 

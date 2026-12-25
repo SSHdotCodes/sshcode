@@ -242,6 +242,9 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
       transparent calc(var(--chat-composer-attachment-overlap) + 10px)
     );
   --color-zinc-25: oklch(99.2% 0 0);
+  /* Quiet words. Zinc 500 is readable on white alone: this step still is on a hovered row, a
+     highlighted menu item and a message bubble. */
+  --color-zinc-550: oklch(52.5% 0.016 285.938);
   --animate-skeleton: skeleton 2.4s infinite;
   /* A subagent team's logos orbit while any of them works; each logo turns back to stay upright.
      Transform-only, so the compositor runs it. */
@@ -270,6 +273,8 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   /* `text-destructive` is always words or the icon beside them. The fill red is too pale to
      read at text sizes, so text takes the readable red; fills and borders keep the fill red. */
   --text-color-destructive: var(--destructive-foreground);
+  --text-color-diff-addition: var(--diff-addition-foreground);
+  --text-color-diff-deletion: var(--diff-deletion-foreground);
   --color-ring: var(--ring);
   --color-input: var(--contrast-input);
   --color-border: var(--contrast-border);
@@ -1332,7 +1337,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --secondary: var(--color-zinc-50);
   --secondary-foreground: var(--color-zinc-800);
   --muted: var(--color-zinc-50);
-  --muted-foreground: var(--color-zinc-500);
+  --muted-foreground: var(--color-zinc-550);
   --placeholder: var(--muted-foreground);
   --secondary-label: var(--muted-foreground);
   --icon-muted: var(--muted-foreground);
@@ -1438,12 +1443,12 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --accent: var(--color-zinc-100);
   --accent-foreground: var(--color-zinc-900);
   --muted: var(--color-zinc-50);
-  --muted-foreground: var(--color-zinc-500);
+  --muted-foreground: var(--color-zinc-550);
   --border: var(--color-zinc-200);
   --input: var(--color-zinc-300);
   --sidebar: var(--color-zinc-50);
   --sidebar-foreground: var(--color-zinc-900);
-  --sidebar-muted-foreground: var(--color-zinc-500);
+  --sidebar-muted-foreground: var(--color-zinc-550);
   --sidebar-control-surface: var(--color-zinc-100);
   --sidebar-row-hover: var(--color-zinc-25);
   --sidebar-row-active: var(--color-white);
@@ -2121,7 +2126,7 @@ code {
      custom property, so without this a task-list under a multi-digit ordered
      list would inherit the outer gutter instead of its own default. */
   --list-gutter: 1.25rem;
-  padding-left: 1.25rem;
+  padding-inline-start: 1.25rem;
   list-style-type: disc;
 }
 
@@ -2132,7 +2137,7 @@ code {
    nested ol without its own widened marker doesn't inherit the outer one. */
 :is(.chat-markdown, .composer-tiptap) ol {
   --list-gutter: 1.25rem;
-  padding-left: var(--list-gutter, 1.25rem);
+  padding-inline-start: var(--list-gutter, 1.25rem);
   list-style-type: decimal;
 }
 
@@ -2166,13 +2171,19 @@ code {
   margin-top: 0.25rem;
 }
 
+/* A nested list keeps the rhythm of the list around it instead of standing off like a new block. */
+.chat-markdown li > :is(ul, ol) {
+  margin-block: 0.25rem;
+}
+
 /* GitHub-style task lists: the checkbox replaces the list marker. */
 .chat-markdown li.task-list-item {
   list-style-type: none;
 }
 
 .chat-markdown li.task-list-item input[type="checkbox"] {
-  margin: 0 0.35em 0.15em calc(-1 * var(--list-gutter, 1.25rem));
+  margin-block: 0 0.15em;
+  margin-inline: calc(-1 * var(--list-gutter, 1.25rem)) 0.35em;
   vertical-align: middle;
 }
 
@@ -2209,8 +2220,8 @@ code {
 }
 
 :is(.chat-markdown, .composer-tiptap) blockquote {
-  border-left: 2px solid var(--contrast-border);
-  padding-left: 0.8rem;
+  border-inline-start: 2px solid var(--contrast-border);
+  padding-inline-start: 0.8rem;
   color: var(--contrast-muted-foreground);
 }
 
@@ -2327,6 +2338,13 @@ code {
 
 :is(.chat-markdown, .composer-tiptap) .chat-markdown-shiki :is(.shiki, .diffs) {
   background: transparent !important;
+}
+
+/* Code reads from the left, also inside right-to-left text. */
+.chat-markdown [dir="rtl"] :is(code, .chat-markdown-codeblock) {
+  direction: ltr;
+  unicode-bidi: isolate;
+  text-align: left;
 }
 
 /* Code waiting for its colours: hidden for the first moment, then readable. */
@@ -2495,7 +2513,7 @@ code {
 .chat-markdown th,
 .chat-markdown td {
   padding: 0.45rem 0.75rem;
-  text-align: left;
+  text-align: start;
 }
 
 /* The table's own row of buttons already leaves room below it, so what follows needs no
@@ -2582,7 +2600,7 @@ html[data-harness-density="comfortable"] [data-message-role="assistant"] .chat-m
   --diff-addition: light-dark(var(--color-blue-600), var(--color-blue-400));
   --diff-deletion: light-dark(var(--color-orange-600), var(--color-orange-400));
   --diff-addition-foreground: var(--diff-addition);
-  --diff-deletion-foreground: var(--diff-deletion);
+  --diff-deletion-foreground: light-dark(var(--color-orange-700), var(--color-orange-400));
   --diffs-addition-color-override: var(--diff-addition);
   --diffs-deletion-color-override: var(--diff-deletion);
   --trees-status-added-override: var(--diff-addition);
@@ -2912,6 +2930,7 @@ html[data-quest-panel]
     input:not([type="hidden"]),
     select,
     [role="button"],
+    [role="link"],
     [role="menuitem"],
     [role="option"]
   ) {
@@ -3019,17 +3038,29 @@ html[data-quest-panel] [class*="group-hover:opacity-0"]:not([class~="opacity-0"]
   }
 }
 
+/* The paint moves as a layer of its own under the still mask, so the compositor moves it. As a
+   moving background it was painted by the main thread in every frame, on the board's every
+   working card. */
 @utility session-box-paintline {
-  background-image: linear-gradient(90deg, transparent, var(--box-paint) 30% 70%, transparent);
-  background-size: 55% 100%;
+  overflow: hidden;
   /* The stroke fills the middle third of its square; scale that band to the line. */
   mask: url("/session-boxes/stroke-2.webp") center / 123% 312% no-repeat;
-  background-repeat: no-repeat;
-  background-position: 50% 0;
+
+  &::before {
+    content: "";
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 55%;
+    background-image: linear-gradient(90deg, transparent, var(--box-paint) 30% 70%, transparent);
+    /* The middle of the line. */
+    transform: translateX(40.909%);
+  }
 
   @media (prefers-reduced-motion: no-preference) {
-    animation: session-box-wet-paint 2.6s ease-in-out infinite;
-    animation-play-state: var(--visible-animation-state, running);
+    &::before {
+      animation: session-box-wet-paint 2.6s ease-in-out infinite;
+      animation-play-state: var(--visible-animation-state, running);
+    }
   }
 }
 
@@ -3050,10 +3081,10 @@ html[data-quest-panel] [class*="group-hover:opacity-0"]:not([class~="opacity-0"]
 
 @keyframes session-box-wet-paint {
   from {
-    background-position: -60% 0;
+    transform: translateX(-49.091%);
   }
   to {
-    background-position: 160% 0;
+    transform: translateX(130.909%);
   }
 }
 
@@ -3634,7 +3665,7 @@ html[data-ui-mode="discord"] [data-chat-header] {
   font-weight: 600;
   cursor: pointer;
 }
-.dc-chat-title h2 {
+.dc-chat-title h1 {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3991,4 +4022,12 @@ html[data-ui-mode="discord"] [data-dc-members-dialog] {
   text-underline-offset: 3px;
   text-decoration-color: color-mix(in oklab, var(--color-primary) 60%, transparent);
   cursor: pointer;
+}
+
+/* The focus rings are box shadows, which a high contrast mode of the system leaves out. */
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
 }

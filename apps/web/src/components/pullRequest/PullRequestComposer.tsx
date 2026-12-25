@@ -32,6 +32,7 @@ export function PullRequestComposer({
   onCommentAction,
   onCommented,
   onReviewSubmitted,
+  onReviewRefused,
   openReviewRequest,
 }: {
   environmentId: EnvironmentId;
@@ -44,6 +45,8 @@ export function PullRequestComposer({
   ) => Promise<{ readonly commentPosted: boolean }>;
   onCommented: () => void;
   onReviewSubmitted: () => void;
+  /** The page may show an older pull request than the host has, so the next try needs a new read. */
+  onReviewRefused: () => void;
   /**
    * Opens the composer on the review, each time the number changes. The guide's last stop asks
    * for it, so finishing the tour lands on the comments it collected and the verdict.
@@ -170,6 +173,7 @@ export function PullRequestComposer({
             <PullRequestReviewForm
               environmentId={environmentId}
               reference={reference}
+              headSha={detail.headSha}
               verdicts={verdicts}
               requestChangesSummaryRequired={sourceControlClients
                 .get(detail.provider)
@@ -181,6 +185,7 @@ export function PullRequestComposer({
                 setOpen(false);
                 onReviewSubmitted();
               }}
+              onRefused={onReviewRefused}
             />
           </div>
         ) : null}

@@ -3,12 +3,26 @@ import type {
   ScheduledTaskWebhookDeliveryOutcome,
 } from "@t3tools/contracts";
 
-/** What became of one run of a scheduled task: whether it went out, then what the agent did. */
+const RUN_DISPATCH_LABELS: Record<ScheduledTaskRunRecord["dispatchStatus"], string> = {
+  dispatching: "Sending",
+  dispatched: "Sent",
+  failed: "Failed",
+  interrupted: "Interrupted",
+  skipped: "Skipped",
+};
+
+/**
+ * What became of one run of a scheduled task: whether it went out, then what the agent did. No
+ * agent answers a run that never went out.
+ */
 export function scheduledTaskRunResult(
   run: Pick<ScheduledTaskRunRecord, "dispatchStatus" | "runStatus">,
 ): string {
-  const sent = run.dispatchStatus === "dispatched" ? "Sent" : run.dispatchStatus;
-  return `${sent} · ${run.runStatus?.replaceAll("_", " ") ?? "No agent outcome yet"}`;
+  const outcome =
+    run.runStatus?.replaceAll("_", " ") ??
+    (run.dispatchStatus === "dispatched" ? "No agent outcome yet" : null);
+  const sent = RUN_DISPATCH_LABELS[run.dispatchStatus];
+  return outcome === null ? sent : `${sent} · ${outcome}`;
 }
 
 export const WEBHOOK_DELIVERY_OUTCOME_LABELS: Record<ScheduledTaskWebhookDeliveryOutcome, string> =

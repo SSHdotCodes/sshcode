@@ -19,6 +19,7 @@ import {
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Crypto from "effect/Crypto";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -44,6 +45,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -1311,8 +1313,8 @@ it.effect.each([
 
 // Claude reports every background shell exit to the agent. A killed query can
 // disappear silently, or send its final frames in either order before closing.
-it.effect.each(["abrupt", "stopped first", "empty first", "empty only"] as const)(
-  "wakes Claude once when an idle process loses a background command (%s)",
+it.effect.each(["abrupt", "stopped first", "empty first", "empty only", "subagent"] as const)(
+  "wakes Claude once when an idle process loses the work it waited for (%s)",
   (signal) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1405,20 +1407,38 @@ it.effect.each(["abrupt", "stopped first", "empty first", "empty only"] as const
           yield* worker.drain();
           yield* Fiber.join(running);
           const firstProcess = processes[0]!;
-          const rostered = yield* watch(
-            (event) =>
-              event.type === "provider-thread.updated" &&
-              event.payload.pendingBackgroundTasks?.some((task) => task.taskId === taskId) === true,
+          const rostered = yield* watch((event) =>
+            signal === "subagent"
+              ? event.type === "subagent.updated" && event.payload.status === "running"
+              : event.type === "provider-thread.updated" &&
+                event.payload.pendingBackgroundTasks?.some((task) => task.taskId === taskId) ===
+                  true,
           );
           yield* Queue.offer(
             firstProcess,
-            frame({
-              type: "system",
-              subtype: "background_tasks_changed",
-              tasks: [{ task_id: taskId, task_type: "local_bash", description: "sleep 180" }],
-              uuid: "roster",
-              session_id: sessionId,
-            }),
+            frame(
+              signal === "subagent"
+                ? {
+                    type: "system",
+                    subtype: "task_started",
+                    task_id: taskId,
+                    tool_use_id: "toolu-agent",
+                    task_type: "local_agent",
+                    subagent_type: "general-purpose",
+                    is_backgrounded: true,
+                    description: "Audit the commits",
+                    prompt: "Audit the last five commits.",
+                    uuid: "started",
+                    session_id: sessionId,
+                  }
+                : {
+                    type: "system",
+                    subtype: "background_tasks_changed",
+                    tasks: [{ task_id: taskId, task_type: "local_bash", description: "sleep 180" }],
+                    uuid: "roster",
+                    session_id: sessionId,
+                  },
+            ),
           );
           yield* Fiber.join(rostered);
           const settled = yield* watch(
@@ -1431,19 +1451,20 @@ it.effect.each(["abrupt", "stopped first", "empty first", "empty only"] as const
           yield* worker.drain();
           const beforeExit = yield* orchestrator.getThreadProjection(threadId);
           const firstRun = beforeExit.runs[0]!;
-          assert.deepEqual(
-            beforeExit.providerThreads[0]?.pendingBackgroundTasks?.map((task) => [
-              task.taskId,
-              task.kind === "command" && task.wakesAgent,
-            ]),
-            [[taskId, true]],
-          );
+          if (signal !== "subagent")
+            assert.deepEqual(
+              beforeExit.providerThreads[0]?.pendingBackgroundTasks?.map((task) => [
+                task.taskId,
+                task.kind === "command" && task.wakesAgent,
+              ]),
+              [[taskId, true]],
+            );
 
           const recorded = yield* watch((event) => event.type === "run.background-work-cancelled");
           const woken = yield* watch(
             (event) => event.type === "run.updated" && event.payload.id !== firstRun.id,
           );
-          if (signal !== "abrupt") {
+          if (signal !== "abrupt" && signal !== "subagent") {
             const notification = frame({
               type: "system",
               subtype: "task_notification",
@@ -1532,6 +1553,201 @@ it.effect.each(["abrupt", "stopped first", "empty first", "empty only"] as const
             NodeServices.layer,
             NodeCrypto.layer,
           ),
+        ),
+      ),
+    ),
+);
+
+// Stop cancels a wake run that waits behind the stopped run. Claude's next wake needs its own.
+it.effect.each(["answering", "starting"] as const)(
+  "wakes Claude for later background work after Stop cancelled a wake waiting behind a run that was %s",
+  (stage) =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace("claude-wake-after-stop");
+      const processes: Array<Queue.Queue<SDKMessage, Cause.Done>> = [];
+      // Holds the second message just before it reaches Claude.
+      const modelChanging = yield* Deferred.make<void>();
+      const modelChanged = yield* Deferred.make<void>();
+      const registry = Layer.unwrap(
+        Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+            instanceId: modelSelection.instanceId,
+            settings,
+            environment: {},
+            attachmentsDir: cwd,
+            fileSystem: yield* FileSystem.FileSystem,
+            path: yield* Path.Path,
+            crypto: yield* Crypto.Crypto,
+            idAllocator: yield* IdAllocator.IdAllocatorV2,
+            continuationRequests: yield* ProviderContinuationRequests.ProviderContinuationRequests,
+            queryRunner: {
+              allocateSessionId: Effect.succeed(sessionId),
+              open: () =>
+                Effect.gen(function* () {
+                  const sdkMessages = yield* Queue.unbounded<SDKMessage, Cause.Done>();
+                  processes.push(sdkMessages);
+                  return {
+                    messages: Stream.fromQueue(sdkMessages),
+                    offer: () => Effect.void,
+                    setModel: () =>
+                      Deferred.succeed(modelChanging, undefined).pipe(
+                        Effect.andThen(Deferred.await(modelChanged)),
+                      ),
+                    applyFlagSettings: () => Effect.void,
+                    setPermissionMode: () => Effect.void,
+                    backgroundTasks: () => Effect.succeed(false),
+                    stopTask: () => Effect.void,
+                    interrupt: Effect.void,
+                    close: Queue.end(sdkMessages),
+                  };
+                }),
+              forkSession: () => Effect.die("unused"),
+              subagentLaunchToolUseId: () => Effect.succeed(null),
+              assertComplete: Effect.void,
+            },
+          });
+          return ProviderAdapterRegistry.layerSingle(adapter);
+        }),
+      ).pipe(
+        Layer.provide(Layer.mergeAll(IdAllocator.layer, NodeServices.layer, NodeCrypto.layer)),
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threadId = ThreadId.make("thread:wake-after-stop");
+        const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+          orchestrator.streamDomainEvents.pipe(
+            Stream.filter(predicate),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkChild({ startImmediately: true }),
+          );
+        /** The next run after this many. */
+        const runAfter = (count: number) =>
+          watch((event) => event.type === "run.created" && event.payload.ordinal > count);
+        const runStatus = (status: "waiting" | "interrupted") =>
+          watch((event) => event.type === "run.updated" && event.payload.status === status);
+        const reached = watch(
+          (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+        );
+        const send = (id: string, model = modelSelection.model) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(id),
+            threadId,
+            messageId: MessageId.make(id),
+            text: `Message ${id}`,
+            attachments: [],
+            modelSelection: { ...modelSelection, model },
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+        const roster = (taskId: string, open: boolean) =>
+          frame({
+            type: "system",
+            subtype: "background_tasks_changed",
+            tasks: open ? [{ task_id: taskId, task_type: "local_bash", description: taskId }] : [],
+            uuid: `roster-${taskId}-${open}`,
+            session_id: sessionId,
+          });
+        /** Claude starts a command in the background, and its turn ends. */
+        const leaveRunning = Effect.fnUntraced(function* (taskId: string) {
+          const listed = yield* watch(
+            (event) =>
+              event.type === "provider-thread.updated" &&
+              event.payload.pendingBackgroundTasks?.some((task) => task.taskId === taskId) === true,
+          );
+          yield* Queue.offer(processes.at(-1)!, roster(taskId, true));
+          yield* Fiber.join(listed);
+          const settled = yield* runStatus("waiting");
+          yield* Queue.offer(processes.at(-1)!, result(`left-${taskId}`, false));
+          yield* Fiber.join(settled);
+        });
+        /** The command ends, and Claude wakes on its own. */
+        const wake = (taskId: string) =>
+          Queue.offerAll(processes.at(-1)!, [
+            frame({
+              type: "system",
+              subtype: "task_notification",
+              task_id: taskId,
+              status: "completed",
+              output_file: "",
+              summary: `${taskId} is done`,
+              uuid: `done-${taskId}`,
+              session_id: sessionId,
+            }),
+            roster(taskId, false),
+            frame({
+              type: "system",
+              subtype: "init",
+              uuid: `init-${taskId}`,
+              session_id: sessionId,
+            }),
+          ]);
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create"),
+          threadId,
+          projectId: ProjectId.make("project:wake-after-stop"),
+          title: "Wake after Stop",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const first = yield* reached;
+        yield* send("first");
+        yield* Fiber.join(first);
+        yield* leaveRunning("build");
+        // The next message is accepted, and the wake begins before that message reaches Claude.
+        yield* send("second", "claude-opus-5-5");
+        yield* Deferred.await(modelChanging);
+        const behind = yield* runAfter(2);
+        yield* wake("build");
+        yield* Fiber.join(behind);
+        if (stage === "answering") {
+          const answering = yield* reached;
+          yield* Deferred.succeed(modelChanged, undefined);
+          yield* Fiber.join(answering);
+        }
+        const stopped = yield* runStatus("interrupted");
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make("stop"),
+          threadId,
+          stopDelegatedTasks: false,
+        });
+        yield* Fiber.join(stopped);
+        yield* Deferred.succeed(modelChanged, undefined);
+
+        const third = yield* reached;
+        yield* send("third");
+        yield* Fiber.join(third);
+        yield* leaveRunning("tests");
+        const before = (yield* orchestrator.getThreadProjection(threadId)).runs.length;
+        const woken = yield* runAfter(before);
+        yield* wake("tests");
+        yield* Fiber.join(woken);
+        assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, before + 1);
+      }).pipe(
+        Effect.provide(
+          ProviderReplayHarness.layerWithRegistry({ name: "claude-wake-after-stop" }, registry, {
+            runContinuationWorker: true,
+          }),
+        ),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
         ),
       ),
     ),

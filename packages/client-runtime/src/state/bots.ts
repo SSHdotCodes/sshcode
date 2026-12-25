@@ -192,6 +192,7 @@ export function botStatus(input: {
 const ACTIVITY: Readonly<Record<string, { readonly verb: string; readonly noun: string }>> = {
   t3_thread_list: { verb: "Checked", noun: "chat list" },
   t3_thread_read: { verb: "Checked", noun: "chat" },
+  t3_thread_search: { verb: "Searched", noun: "chat list" },
   t3_thread_wait: { verb: "Checked", noun: "chat" },
   t3_thread_send: { verb: "Messaged", noun: "chat" },
   t3_thread_update: { verb: "Updated", noun: "chat" },
@@ -262,7 +263,9 @@ export function serverSupportsBots(
 const BOTS_OFF: BotsView = { enabled: false, list: [], active: false };
 
 /** A server's Bots as clients show them: off for a server that doesn't run them. */
-export function serverBotsView(serverConfig: ServerConfig | null | undefined): BotsView {
+export function serverBotsView(
+  serverConfig: Pick<ServerConfig, "environment" | "settings"> | null | undefined,
+): BotsView {
   return serverSupportsBots(serverConfig) ? botsSettings(serverConfig?.settings) : BOTS_OFF;
 }
 

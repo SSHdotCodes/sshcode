@@ -1,4 +1,5 @@
 /** Qwen's chat requests are authoritative; usage_record.jsonl repeats session totals. */
+import { isModelScopeQwenInstanceId, MODELSCOPE_QWEN_HOME_DIR_NAME } from "@t3tools/contracts";
 import type { AcpRegistrySettings } from "@t3tools/provider-acp-registry/settings";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
@@ -14,6 +15,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as ServerConfig from "../../config.ts";
 
 const Request = Schema.Struct({
   type: Schema.Literal("assistant"),
@@ -83,15 +85,25 @@ export const qwenUsageFormat: TranscriptUsageFormat<unknown> = {
   parseProjected: parseRecord,
 };
 
-export const qwenUsageReader: ProviderUsageReader<AcpRegistrySettings, Path.Path> = {
+export const qwenUsageReader: ProviderUsageReader<
+  AcpRegistrySettings,
+  Path.Path | ServerConfig.ServerConfig
+> = {
   kind: "transcripts",
   provider: "qwen-code",
   format: qwenUsageFormat,
-  directories: Effect.fn("qwenUsageReader.directories")(function* ({ config, environment }) {
+  directories: Effect.fn("qwenUsageReader.directories")(function* ({
+    instanceId,
+    config,
+    environment,
+  }) {
     if (config?.agentId !== "qwen-code") return [];
     const path = yield* Path.Path;
     const home = yield* HostProcess.HomeDirectory;
-    const qwenHome = environment.QWEN_HOME?.trim();
+    // The driver starts ModelScope in its own home, whatever QWEN_HOME says.
+    const qwenHome = isModelScopeQwenInstanceId(instanceId)
+      ? path.join((yield* ServerConfig.ServerConfig).stateDir, MODELSCOPE_QWEN_HOME_DIR_NAME)
+      : environment.QWEN_HOME?.trim();
     return [
       {
         dir: path.resolve(

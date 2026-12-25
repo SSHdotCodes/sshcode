@@ -210,7 +210,7 @@ export const makeStepCodeAuth = Effect.fn("makeStepCodeAuth")(function* (
         Effect.flatMap((allowed) =>
           allowed
             ? controller.start(...args)
-            : Effect.fail(problem("Step Code sign-in is unavailable for this instance.")),
+            : Effect.fail(problem("You cannot sign in to Step Code for this account here.")),
         ),
       ),
     logout: () => unsupportedLogout,

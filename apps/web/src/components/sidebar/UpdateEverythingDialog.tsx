@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { EnvironmentId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 
+import { useKeptWhileClosing } from "~/hooks/useKeptWhileClosing";
 import { environmentThreadShells } from "~/state/threads";
 import {
   AlertDialog,
@@ -63,19 +64,20 @@ export function UpdateEverythingDialog({
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogPopup>
         {/* The popup unmounts when closed, so the thread count is read only while open. */}
-        <UpdateEverythingDialogContent {...content} />
+        <UpdateEverythingDialogContent open={open} {...content} />
       </AlertDialogPopup>
     </AlertDialog>
   );
 }
 
 function UpdateEverythingDialogContent({
+  open,
   summary,
   lines,
   restarts,
   skipped,
   onConfirm,
-}: Omit<UpdateEverythingDialogProps, "open" | "onOpenChange">) {
+}: Omit<UpdateEverythingDialogProps, "onOpenChange">) {
   const stopped = useAtomValue(
     runningThreadCountAtom(
       restarts
@@ -94,28 +96,31 @@ function UpdateEverythingDialogContent({
   );
   const running = stopped + continuing;
   const threads = `${running} running ${running === 1 ? "chat" : "chats"}`;
+  // Confirming starts the updates, which leaves nothing in the plan while the dialog fades out.
+  const title = useKeptWhileClosing(open, `${summary}?`);
+  const plan = useKeptWhileClosing(open, lines.join("\n"));
+  const interrupted = useKeptWhileClosing(
+    open,
+    running === 0
+      ? ""
+      : stopped === 0
+        ? `${threads} will be interrupted and can resume after the restart.`
+        : continuing === 0
+          ? `${threads} will be interrupted.`
+          : `${threads} will be interrupted. ${continuing} can resume after the restart.`,
+  );
+  const skips = useKeptWhileClosing(
+    open,
+    skipped.map((machine) => `Skips ${machine.label}: ${machine.reason}`).join("\n"),
+  );
 
   return (
     <>
       <AlertDialogHeader>
-        <AlertDialogTitle>{summary}?</AlertDialogTitle>
-        <AlertDialogDescription className="whitespace-pre-line">
-          {lines.join("\n")}
-        </AlertDialogDescription>
-        {running > 0 ? (
-          <p className="pt-2 text-sm">
-            {stopped === 0
-              ? `${threads} will be interrupted and can resume after the restart.`
-              : continuing === 0
-                ? `${threads} will be interrupted.`
-                : `${threads} will be interrupted. ${continuing} can resume after the restart.`}
-          </p>
-        ) : null}
-        {skipped.length > 0 ? (
-          <p className="whitespace-pre-line pt-2 text-sm">
-            {skipped.map((machine) => `Skips ${machine.label}: ${machine.reason}`).join("\n")}
-          </p>
-        ) : null}
+        <AlertDialogTitle>{title}</AlertDialogTitle>
+        <AlertDialogDescription className="whitespace-pre-line">{plan}</AlertDialogDescription>
+        {interrupted ? <p className="pt-2 text-sm">{interrupted}</p> : null}
+        {skips ? <p className="whitespace-pre-line pt-2 text-sm">{skips}</p> : null}
       </AlertDialogHeader>
       <AlertDialogFooter>
         <AlertDialogClose render={<Button variant="outline" />}>Cancel</AlertDialogClose>

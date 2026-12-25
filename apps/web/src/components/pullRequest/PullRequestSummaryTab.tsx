@@ -1,4 +1,5 @@
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { useAtomCommand } from "~/state/use-atom-command";
 import type {
   EnvironmentId,
@@ -38,6 +39,7 @@ import {
   MenuTrigger,
 } from "../ui/menu";
 import { toastManager } from "../ui/toast";
+import { toastCommandFailure } from "~/state/commandFailureToast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
   PullRequestActorLabel,
@@ -53,6 +55,7 @@ import { PullRequestLabelPicker } from "./PullRequestLabelPicker";
 import { PullRequestReviewerPicker } from "./PullRequestReviewerPicker";
 import { PullRequestActivityUnavailableState } from "./PullRequestActivityUnavailableState";
 import {
+  isPullRequestTextChanged,
   latestPullRequestReviewOutcomes,
   orderPullRequestComments,
   pullRequestFindingKey,
@@ -64,6 +67,13 @@ import {
   canEditPullRequestChangeRequest,
   canEditPullRequestComment,
 } from "./pullRequestEditing.logic";
+import {
+  commentChangedMeanwhile,
+  commentEditFrom,
+  dropPullRequestEdit,
+  pullRequestEditKey,
+  usePullRequestEdits,
+} from "./pullRequestEdits";
 import { PullRequestMarkdown } from "./PullRequestMarkdown";
 import { PullRequestCommentBody } from "./PullRequestCommentBody";
 import { PullRequestMarkdownEditor } from "./PullRequestMarkdownEditor";
@@ -160,6 +170,7 @@ function reviewStateLabel(state: string): string {
 
 /** What every remark in the conversation needs to be rewritten where it sits. */
 interface CommentEditing {
+  readonly editKey: (comment: PullRequestComment) => string;
   readonly cwd: string | undefined;
   readonly environmentId: EnvironmentId;
   readonly threadRef: ScopedThreadRef | null;
@@ -183,11 +194,16 @@ function CommentBody({
   editing: CommentEditing;
   className?: string | undefined;
 }) {
-  if (editing.editingId === comment.id) {
+  const editKey = editing.editKey(comment);
+  const halfWrittenFrom = usePullRequestEdits((edits) =>
+    commentEditFrom(edits[editKey], comment.body),
+  );
+  if (halfWrittenFrom !== undefined || editing.editingId === comment.id) {
     return (
       <PullRequestMarkdownEditor
+        editKey={editKey}
         className={className}
-        value={comment.body}
+        value={halfWrittenFrom ?? comment.body}
         cwd={editing.cwd}
         environmentId={editing.environmentId}
         threadRef={editing.threadRef}
@@ -513,7 +529,7 @@ export function PullRequestSummaryTab({
   const openCheck = (url: string) => {
     void openLink(url).catch((error: unknown) => {
       console.error(error);
-      toastManager.add({ type: "error", title: "Unable to open check details" });
+      toastManager.add({ type: "error", title: "Could not open check details" });
     });
   };
 
@@ -523,7 +539,22 @@ export function PullRequestSummaryTab({
   });
   // Keyed by the pull request, like the comment window above it, so an editor left open never
   // reappears over the next pull request's description.
-  const [bodyScope, setBodyScope] = useState<string | null>(null);
+  // It holds the description the editor was opened on. A newer one read meanwhile would restart the
+  // draft, and the host is asked whether the one being replaced is still there. `expected` goes
+  // once the reader was told that it is not.
+  const [openedBodyScope, setBodyScope] = useState<{
+    readonly url: string;
+    readonly body: string;
+    readonly expected?: string;
+  } | null>(null);
+  const bodyEditKey = pullRequestEditKey(environmentId, reference, "description");
+  const halfWrittenFrom = usePullRequestEdits((edits) => edits[bodyEditKey]?.from);
+  const bodyScope =
+    openedBodyScope?.url === detail.url
+      ? openedBodyScope
+      : halfWrittenFrom === undefined
+        ? null
+        : { url: detail.url, body: halfWrittenFrom, expected: halfWrittenFrom };
   const [bodySaving, setBodySaving] = useState(false);
   // The remark being rewritten, named with the pull request it belongs to: a comment id is the
   // host's own, and two hosts — or two pull requests on Azure DevOps, which numbers a remark
@@ -539,17 +570,30 @@ export function PullRequestSummaryTab({
   const saveBody = async (body: string) => {
     if (bodySaving) return;
     setBodySaving(true);
-    const result = await update({ environmentId, input: { ...reference, body } });
+    const expected = bodyScope?.expected;
+    const result = await update({
+      environmentId,
+      input: {
+        ...reference,
+        body,
+        ...(expected === undefined ? {} : { expectedBody: expected }),
+      },
+    });
     setBodySaving(false);
     if (result._tag === "Failure") {
-      toastManager.add({ type: "error", title: "Could not save the description" });
+      if (isPullRequestTextChanged(squashAtomCommandFailure(result)) && bodyScope !== null) {
+        setBodyScope({ url: bodyScope.url, body: bodyScope.body });
+      }
+      toastCommandFailure(result, "Could not save the description", { cutOffToo: true });
       return;
     }
+    dropPullRequestEdit(bodyEditKey);
     setBodyScope(null);
     onRefresh();
   };
 
   const commentEditing: CommentEditing = {
+    editKey: (comment) => pullRequestEditKey(environmentId, reference, { commentId: comment.id }),
     cwd: detail.workspaceRoot,
     environmentId,
     threadRef,
@@ -562,6 +606,8 @@ export function PullRequestSummaryTab({
       // A review's own summary is not a kind any host rewrites, which is why no pencil is ever
       // offered on one; the check is here because the comment's own type still allows it.
       if (commentSaving || comment.kind === "review") return;
+      const editKey = commentEditing.editKey(comment);
+      if (commentChangedMeanwhile(editKey, comment.body, body)) return;
       setCommentSaving(true);
       const result = await updateComment({
         environmentId,
@@ -569,9 +615,10 @@ export function PullRequestSummaryTab({
       });
       setCommentSaving(false);
       if (result._tag === "Failure") {
-        toastManager.add({ type: "error", title: "Could not save the comment" });
+        toastCommandFailure(result, "Could not save the comment", { cutOffToo: true });
         return;
       }
+      dropPullRequestEdit(editKey);
       setCommentScope(null);
       onRefresh();
     },
@@ -791,11 +838,12 @@ export function PullRequestSummaryTab({
 
       <Section key={`description:${detail.url}`} title="Description" keepMounted>
         <div className="group">
-          {bodyScope === detail.url ? (
+          {bodyScope !== null ? (
             <PullRequestMarkdownEditor
+              editKey={bodyEditKey}
               // Empty is a real answer here: saving nothing is how a description is cleared.
               allowEmpty
-              value={detail.body}
+              value={bodyScope.body}
               cwd={detail.workspaceRoot}
               environmentId={environmentId}
               threadRef={threadRef}
@@ -817,7 +865,9 @@ export function PullRequestSummaryTab({
               {canEditPullRequestChangeRequest(detail) ? (
                 <PullRequestEditButton
                   aria-label="Edit description"
-                  onClick={() => setBodyScope(detail.url)}
+                  onClick={() =>
+                    setBodyScope({ url: detail.url, body: detail.body, expected: detail.body })
+                  }
                 />
               ) : null}
             </div>

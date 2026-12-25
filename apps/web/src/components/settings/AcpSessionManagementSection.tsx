@@ -1,3 +1,4 @@
+import { privateNameNow, usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import {
   AuthOrchestrationOperateScope,
   AuthProvidersManageScope,
@@ -83,6 +84,11 @@ function InstanceSessionManagement(
   const canOperate = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
   const canRead = useEnvironmentScope(props.environmentId, AuthOrchestrationReadScope);
   const { projectId } = props;
+  const privateLabel = usePrivacyLabel();
+  const projects = props.projects.map((project) => ({
+    ...project,
+    title: privateLabel("Project", project.id, project.title),
+  }));
   const projectGeneration = useRef(0);
   // Retiring a project invalidates its pending operations, including on unmount.
   useLayoutEffect(() => {
@@ -219,7 +225,7 @@ function InstanceSessionManagement(
     if (projectId === null || deletingSessionId !== null || session.importedThreadId !== null)
       return;
     const confirmed = await ensureLocalApi().dialogs.confirm(
-      `Permanently delete native ACP session "${session.title ?? session.sessionId}"?`,
+      `Permanently delete native ACP session "${session.title ? privateNameNow("Chat", session.sessionId, session.title) : session.sessionId}"?`,
       { variant: "destructive" },
     );
     if (
@@ -303,7 +309,7 @@ function InstanceSessionManagement(
       } catch (error) {
         toastManager.add({
           type: "error",
-          title: "Invalid provider headers",
+          title: "These headers cannot be used",
           description: error instanceof Error ? error.message : "Headers must be valid JSON.",
         });
         return;
@@ -362,6 +368,10 @@ function InstanceSessionManagement(
 
   const logoutProvider = async () => {
     if (loggingOut || !readEnvironmentScope(props.environmentId, AuthProvidersManageScope)) return;
+    const confirmed = await ensureLocalApi().dialogs.confirm(
+      `Sign out of ${props.provider.displayName ?? props.provider.driver}? This stops running chats that use it. Chat history is kept.`,
+    );
+    if (!confirmed) return;
     setLoggingOut(true);
     const result = await logout({
       environmentId: props.environmentId,
@@ -371,10 +381,10 @@ function InstanceSessionManagement(
     if (result._tag === "Success") {
       setSessions([]);
       setNextCursor(null);
-      toastManager.add({ type: "success", title: "Logged out of ACP agent" });
+      toastManager.add({ type: "success", title: "Signed out of this agent" });
       return;
     }
-    reportFailure("Could not log out of ACP agent", result);
+    reportFailure("Could not sign out of this agent", result);
   };
 
   return (
@@ -397,7 +407,7 @@ function InstanceSessionManagement(
                 disabled={props.readOnly || loggingOut}
                 onClick={() => void logoutProvider()}
               >
-                {loggingOut ? "Logging out" : "Log out"}
+                {loggingOut ? "Signing out" : "Sign out"}
               </Button>
             ) : null}
             {canList && props.projects.length > 0 ? (
@@ -412,11 +422,11 @@ function InstanceSessionManagement(
                 >
                   <SelectTrigger aria-label="Project for ACP sessions" className="w-40" size="sm">
                     <SelectValue>
-                      {props.projects.find((project) => project.id === projectId)?.title}
+                      {projects.find((project) => project.id === projectId)?.title}
                     </SelectValue>
                   </SelectTrigger>
                   <SelectPopup>
-                    {props.projects.map((project) => (
+                    {projects.map((project) => (
                       <SelectItem key={project.id} value={project.id}>
                         {project.title}
                       </SelectItem>
@@ -448,7 +458,9 @@ function InstanceSessionManagement(
                   >
                     <div className="min-w-0">
                       <p className="truncate text-xs text-foreground">
-                        {session.title ?? session.sessionId}
+                        {session.title
+                          ? privateLabel("Chat", session.sessionId, session.title)
+                          : session.sessionId}
                       </p>
                       <code className="block truncate text-3xs text-muted-foreground">
                         {session.sessionId}
@@ -543,11 +555,11 @@ function InstanceSessionManagement(
             >
               <SelectTrigger aria-label="Project for ACP providers" className="min-w-48" size="xs">
                 <SelectValue>
-                  {props.projects.find((project) => project.id === projectId)?.title}
+                  {projects.find((project) => project.id === projectId)?.title}
                 </SelectValue>
               </SelectTrigger>
               <SelectPopup>
-                {props.projects.map((project) => (
+                {projects.map((project) => (
                   <SelectItem key={project.id} value={project.id}>
                     {project.title}
                   </SelectItem>

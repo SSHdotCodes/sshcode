@@ -130,7 +130,10 @@ export const publicAddresses: PublicAddressChecker = async (host: string) => {
   const ipFamily = NodeNet.isIP(host);
   const addresses = ipFamily
     ? [{ address: host, family: ipFamily }]
-    : await NodeDnsPromises.lookup(host, { all: true, verbatim: true }).catch(() => []);
+    : // `lookup` throws at once for a name with a null byte.
+      await Promise.resolve()
+        .then(() => NodeDnsPromises.lookup(host, { all: true, verbatim: true }))
+        .catch(() => []);
   if (addresses.length === 0) return undefined;
   const local = addresses.some(({ address, family }) => isLocalAddress(address, family));
   return local ? undefined : addresses;

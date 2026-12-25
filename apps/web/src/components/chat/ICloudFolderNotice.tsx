@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { InfoIcon, XIcon } from "lucide-react";
+import { CHAT_ICLOUD_NOTICE } from "../../lib/forgetChatPanels";
 import { Button } from "../ui/button";
 import { Alert, AlertAction, AlertDescription } from "../ui/alert";
 
 export function ICloudFolderNotice({ chatKey }: { chatKey: string }) {
-  const storageKey = `sshcode:icloud-notice:${chatKey}`;
+  const storageKey = `${CHAT_ICLOUD_NOTICE}${chatKey}`;
   const [dismissed, setDismissed] = useState(() => {
     try {
       return localStorage.getItem(storageKey) === "dismissed";

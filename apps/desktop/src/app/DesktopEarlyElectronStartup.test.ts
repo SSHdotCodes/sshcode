@@ -159,10 +159,29 @@ describe("DesktopEarlyElectronStartup", () => {
             ...brokenHyprland,
             readHyprctlVersionJson: hyprctlVersion(version),
           }),
-          "WaylandWpColorManagerV1",
+          "WebAssemblyTrapHandler,WaylandWpColorManagerV1",
         );
       },
     );
+
+    it("turns the WebAssembly trap handler off on any Linux desktop", () => {
+      const desktop = {
+        ...brokenHyprland,
+        env: { XDG_CURRENT_DESKTOP: "GNOME" },
+        ozonePlatform: "x11",
+      };
+      assert.equal(resolveLinuxDisableFeaturesSwitch(desktop), "WebAssemblyTrapHandler");
+      // Someone who set it themselves keeps their choice.
+      assert.isNull(
+        resolveLinuxDisableFeaturesSwitch({ ...desktop, enableFeatures: "WebAssemblyTrapHandler" }),
+      );
+      assert.isNull(
+        resolveLinuxDisableFeaturesSwitch({
+          ...desktop,
+          disableFeatures: "WebAssemblyTrapHandler",
+        }),
+      );
+    });
 
     it.each([
       { label: "case-insensitive desktop tokens", env: { XDG_CURRENT_DESKTOP: "foo:HYPRLAND" } },
@@ -173,7 +192,7 @@ describe("DesktopEarlyElectronStartup", () => {
     ])("detects Hyprland via $label", ({ env }) => {
       assert.equal(
         resolveLinuxDisableFeaturesSwitch({ ...brokenHyprland, env }),
-        "WaylandWpColorManagerV1",
+        "WebAssemblyTrapHandler,WaylandWpColorManagerV1",
       );
     });
 
@@ -183,7 +202,7 @@ describe("DesktopEarlyElectronStartup", () => {
           ...brokenHyprland,
           disableFeatures: "Vulkan,WaylandWpColorManagerV1Extra",
         }),
-        "Vulkan,WaylandWpColorManagerV1Extra,WaylandWpColorManagerV1",
+        "Vulkan,WaylandWpColorManagerV1Extra,WebAssemblyTrapHandler,WaylandWpColorManagerV1",
       );
     });
 
@@ -238,7 +257,10 @@ describe("DesktopEarlyElectronStartup", () => {
         },
       },
     ])("preserves color management for $label", (overrides) => {
-      assert.isNull(resolveLinuxDisableFeaturesSwitch({ ...brokenHyprland, ...overrides }));
+      assert.equal(
+        resolveLinuxDisableFeaturesSwitch({ ...brokenHyprland, ...overrides }),
+        "WebAssemblyTrapHandler",
+      );
     });
 
     it.each([
@@ -260,12 +282,18 @@ describe("DesktopEarlyElectronStartup", () => {
         enableFeatures: "*WaylandWpColorManagerV1<Study.Group:mode/strict",
       },
     ])("skips the Hyprland probe for $label", (overrides) => {
-      assert.isNull(
-        resolveLinuxDisableFeaturesSwitch({
-          ...brokenHyprland,
-          ...overrides,
-          readHyprctlVersionJson: () => assert.fail("hyprctl should not run"),
-        }),
+      const value = resolveLinuxDisableFeaturesSwitch({
+        ...brokenHyprland,
+        ...overrides,
+        readHyprctlVersionJson: () => assert.fail("hyprctl should not run"),
+      });
+      // Only the trap handler is added: the color manager stays as the command line had it.
+      assert.equal(
+        value,
+        [
+          ...("disableFeatures" in overrides ? [overrides.disableFeatures] : []),
+          "WebAssemblyTrapHandler",
+        ].join(","),
       );
     });
   });

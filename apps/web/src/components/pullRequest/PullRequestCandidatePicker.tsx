@@ -115,13 +115,14 @@ export function PullRequestCandidatePicker<T>({
       }}
     >
       <ComboboxTrigger
+        aria-label={label}
         render={
-          <Button size="icon-xs" variant="ghost" aria-label={label}>
+          <Button size="icon-xs" variant="ghost">
             {icon}
           </Button>
         }
       />
-      <ComboboxPopup align="start" side="bottom" className="w-72">
+      <ComboboxPopup aria-label={label} align="start" side="bottom" className="w-72">
         <ComboboxSearchInput
           aria-label={searchLabel}
           placeholder={searchLabel}

@@ -28,7 +28,7 @@ import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-mes
 import { summarizeToolGroup } from "@t3tools/client-runtime/work-log/presentation";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
-import { threadFeedSummary } from "./threadFeedProjection";
+import { threadFeedFailedRunIds, threadFeedSummary } from "./threadFeedProjection";
 
 import {
   workEntryRowLabel,
@@ -326,6 +326,47 @@ function assistantMessage(updatedAt = "2026-06-20T00:00:03.000Z") {
 }
 
 describe("buildThreadFeed", () => {
+  it("folds a turn that finished despite an error, and keeps the error in view", () => {
+    const feed = buildThreadFeed([
+      projected(userMessage(), 0),
+      projected(
+        {
+          ...base("command", "2026-06-20T00:00:02.000Z", 1),
+          type: "command_execution",
+          input: "pnpm test",
+          output: "ok",
+          exitCode: 0,
+        } as OrchestrationV2TurnItem,
+        1,
+      ),
+      projected(
+        {
+          ...base("extension-error", "2026-06-20T00:00:02.500Z", 2),
+          status: "failed",
+          type: "error",
+          failure: { class: "unknown", message: "Extension error: boom", code: null },
+        } as unknown as OrchestrationV2TurnItem,
+        2,
+      ),
+      projected({ ...assistantMessage(), ordinal: 3 }, 3),
+    ]);
+    const run = {
+      runId,
+      status: "completed" as const,
+      startedAt: "2026-06-20T00:00:01.000Z",
+      completedAt: "2026-06-20T00:00:03.000Z",
+    };
+    expect(
+      deriveThreadFeedPresentation(feed, run, new Set()).map((entry) =>
+        entry.type === "activity-group" ? entry.activities.map((item) => item.id) : entry.type,
+      ),
+    ).toEqual(["message", "run-fold", [expect.stringContaining("extension-error")], "message"]);
+    expect(threadFeedFailedRunIds(threadFeedSummary(feed), run)).not.toContain(runId);
+    expect(threadFeedFailedRunIds(threadFeedSummary(feed), { ...run, status: "failed" })).toContain(
+      runId,
+    );
+  });
+
   it("hides a withdrawn reply after its replacement completes", () => {
     const reply = assistantMessage();
     const withdrawn: OrchestrationV2TurnItem = {
@@ -3665,6 +3706,25 @@ it("folds a working stretch of tools and thoughts into one row that opens and cl
     expect.arrayContaining(["reasoning", "reasoning"]),
   );
   expect(details).toHaveLength(5);
+});
+
+it("keeps a group open when the earlier part of its turn loads in front of it", () => {
+  const at = "2026-06-20T00:00:02.000Z";
+  const calls = ["tool-1", "tool-2", "tool-3", "tool-4"].map((id, index) =>
+    projected({ ...command(), id: TurnItemId.make(id) }, index),
+  );
+  const show = (items: typeof calls, open: ReadonlyArray<string>) =>
+    deriveThreadFeedPresentation(
+      buildThreadFeed(items),
+      { runId, status: "running" as const, startedAt: at, completedAt: null },
+      new Set(),
+      new Set(open),
+      at,
+    ).flatMap((row) => (row.type === "work-toggle" ? [row] : []));
+
+  const { groupId } = show(calls.slice(2), [])[0]!;
+  expect(show(calls, [groupId])).toMatchObject([{ groupId, expanded: true, hiddenCount: 4 }]);
+  expect(show(calls, [])).toMatchObject([{ expanded: false }]);
 });
 
 it.each(["provider_error", "usage_limit"] as const)(

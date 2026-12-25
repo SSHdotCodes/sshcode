@@ -92,7 +92,6 @@ function forEachMentionMatch(
 type PromptInlineTokens = Readonly<ReturnType<typeof findPromptInlineTokens>>;
 let lastPromptTokens: {
   readonly text: string;
-  readonly githubLinks: boolean;
   readonly tokens: PromptInlineTokens;
 } | null = null;
 
@@ -100,17 +99,13 @@ let lastPromptTokens: {
  * The chips in a prompt. One key press asks about the same text several times, from the caret, the
  * editor and the composer, and a long draft takes milliseconds to read, so the last answer is kept.
  */
-export function collectComposerPromptInlineTokens(
-  text: string,
-  options?: { readonly githubLinks?: boolean },
-): PromptInlineTokens {
-  const githubLinks = options?.githubLinks !== false;
-  if (lastPromptTokens?.text !== text || lastPromptTokens.githubLinks !== githubLinks)
-    lastPromptTokens = { text, githubLinks, tokens: findPromptInlineTokens(text, githubLinks) };
+export function collectComposerPromptInlineTokens(text: string): PromptInlineTokens {
+  if (lastPromptTokens?.text !== text)
+    lastPromptTokens = { text, tokens: findPromptInlineTokens(text) };
   return lastPromptTokens.tokens;
 }
 
-function findPromptInlineTokens(text: string, withGithubLinks: boolean) {
+function findPromptInlineTokens(text: string) {
   const inlineTokens = collectComposerInlineTokens(text);
   const taken = [...inlineTokens, ...composerModelMathRanges(text)];
   const models = collectComposerModelMentions(text)
@@ -126,7 +121,7 @@ function findPromptInlineTokens(text: string, withGithubLinks: boolean) {
   // A GitHub URL is a chip once whitespace follows it, never at the end of the prompt. The
   // editor leaves the URL being typed as text, and its doc and this parse must agree on every
   // chip, or cursor positions disagree and the editor and composer move the caret forever.
-  const githubLinks = withGithubLinks ? collectGithubLinks(text, false) : [];
+  const githubLinks = collectGithubLinks(text, false);
   if (citations.length === 0 && references.length === 0 && githubLinks.length === 0) return tokens;
 
   // An unfinished @ mention can otherwise consume the start of a link label.
@@ -143,16 +138,13 @@ function findPromptInlineTokens(text: string, withGithubLinks: boolean) {
   ].sort((left, right) => left.start - right.start);
 }
 
-function splitPromptTextIntoComposerSegments(
-  text: string,
-  options?: { readonly githubLinks?: boolean },
-): ComposerPromptSegment[] {
+export function splitPromptIntoComposerSegments(text: string): ComposerPromptSegment[] {
   const segments: ComposerPromptSegment[] = [];
   if (!text) {
     return segments;
   }
 
-  const tokenMatches = collectComposerPromptInlineTokens(text, options);
+  const tokenMatches = collectComposerPromptInlineTokens(text);
   let cursor = 0;
   for (const match of tokenMatches) {
     if (match.start < cursor) {
@@ -234,11 +226,4 @@ export function selectionTouchesMentionBoundary(
     }
     return false;
   });
-}
-
-export function splitPromptIntoComposerSegments(
-  prompt: string,
-  options?: { readonly githubLinks?: boolean },
-): ComposerPromptSegment[] {
-  return splitPromptTextIntoComposerSegments(prompt, options);
 }

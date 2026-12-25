@@ -16,6 +16,7 @@ import {
   summarizeSubagentGroup,
   type SubagentGroupState,
   isResearchSubagent,
+  researchReport,
   researchReportPreview,
   researchSources,
 } from "@t3tools/client-runtime/state/subagent-display";
@@ -284,8 +285,9 @@ export function ThreadSubagentGroup(props: {
         <View className={cn("mb-1 gap-1.5", grouped && "ml-6 border-l border-border-subtle pl-2")}>
           {shown.map((agent) => {
             const threadId = agent.childThreadId;
-            const report =
-              isResearchSubagent(agent) && agent.status === "completed" ? agent.result : null;
+            const report = isResearchSubagent(agent)
+              ? researchReport(agent.status, agent.result)
+              : null;
             const research = isResearchSubagent(agent)
               ? { sources: researchSources(report), preview: researchReportPreview(report) }
               : null;

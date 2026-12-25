@@ -94,6 +94,7 @@ import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "~/workspaceTitlebar";
 import { PreviewPanelShell, type PreviewPanelMode } from "./preview/PreviewPanelShell";
 import { FaviconImage } from "./preview/PreviewFaviconIcon";
 import { previewBridge } from "./preview/previewBridge";
+import { isRenderedElement } from "./chat/keptChatViews";
 import { PierreEntryIcon } from "./chat/PierreEntryIcon";
 import { resolvePullRequestState } from "./pullRequest/pullRequestPresentation";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
@@ -191,17 +192,26 @@ const SURFACE_DISABLED_REASONS = {
   device: "Devices need a chat.",
 } as const;
 
-/** Overlays that must win over the launcher's letter shortcuts. */
+/** Overlays that must win over the launcher's shortcuts while open or closing; some stay mounted when closed. */
 const LAUNCHER_SHORTCUT_BLOCKING_LAYERS = [
-  '[data-slot="dialog-popup"]',
-  '[data-slot="alert-dialog-popup"]',
-  '[data-slot="command-dialog-popup"]',
-  '[data-slot="menu-popup"]',
-  '[data-slot="select-popup"]',
-  '[data-slot="popover-popup"]',
-  '[data-slot="combobox-popup"]',
-  '[data-slot="autocomplete-popup"]',
-].join(",");
+  "dialog-popup",
+  "alert-dialog-popup",
+  "command-dialog-popup",
+  "menu-popup",
+  "select-popup",
+  "popover-popup",
+  "combobox-popup",
+  "autocomplete-popup",
+]
+  .map((slot) => `[data-slot="${slot}"]:is([data-open],[data-ending-style])`)
+  .join(",");
+
+/** Whether an overlay is on screen; one left open in a hidden kept chat is not. */
+function launcherShortcutsBlocked(): boolean {
+  return Array.from(document.querySelectorAll(LAUNCHER_SHORTCUT_BLOCKING_LAYERS)).some(
+    isRenderedElement,
+  );
+}
 
 /** One-line unavailability hints for the empty-state rows. */
 const SURFACE_UNAVAILABLE_HINTS = {
@@ -447,7 +457,7 @@ function RightPanelEmptyState(props: {
     const handler = (event: KeyboardEvent) => {
       const action = surfaceShortcutActionForKey(shortcutActionsRef.current, event);
       if (!action) return;
-      if (document.querySelector(LAUNCHER_SHORTCUT_BLOCKING_LAYERS)) return;
+      if (launcherShortcutsBlocked()) return;
       // The composed path starts at the real target, which may sit inside a shadow root.
       const target = event.composedPath()[0] ?? event.target;
       if (target instanceof Element && surfaceShortcutTargetsTypingContext(target)) return;
@@ -489,7 +499,13 @@ function RightPanelEmptyState(props: {
   // Stable identity so React only runs this callback ref on mount/unmount;
   // an inline arrow would re-attach and re-focus on every render.
   const focusOnMount = useCallback((node: HTMLDivElement | null) => {
-    node?.focus();
+    if (!node) return;
+    node.focus();
+    // Opening something takes the launcher away. The keyboard stays in the panel, just
+    // before what opened, unless that takes the focus itself, as a terminal does.
+    return () => {
+      if (node.contains(document.activeElement)) node.parentElement?.focus();
+    };
   }, []);
 
   const isHighlighted = (action: SurfaceAction) =>
@@ -507,6 +523,7 @@ function RightPanelEmptyState(props: {
   return (
     <div
       ref={focusOnMount}
+      role="group"
       tabIndex={0}
       onKeyDown={handleKeyDown}
       aria-label="Open in this panel"
@@ -594,6 +611,7 @@ function RightPanelEmptyState(props: {
                 reason={action.disabledReason}
                 trigger={
                   <div
+                    role="button"
                     tabIndex={0}
                     aria-disabled="true"
                     className="flex h-8 w-full cursor-default items-center gap-2.5 rounded-(--control-radius) px-2.5 text-left text-sm opacity-50"
@@ -648,6 +666,28 @@ function surfaceTitle(
       }
     }
   }
+}
+
+/** For file tabs that share a name, the shortest end of each one's folder that no other has. */
+export function sameNameFileFolders(
+  surfaces: ReadonlyArray<RightPanelSurface>,
+): ReadonlyMap<string, string> {
+  const files = surfaces.flatMap((surface) => {
+    if (surface.kind !== "file") return [];
+    const folders = surface.relativePath.split(/[\\/]/);
+    return [{ id: surface.id, name: folders.pop(), folders }];
+  });
+  const result = new Map<string, string>();
+  for (const file of files) {
+    const others = files.filter((other) => other !== file && other.name === file.name);
+    if (others.length === 0) continue;
+    for (let depth = 1; depth <= file.folders.length; depth += 1) {
+      const folder = file.folders.slice(-depth).join("/");
+      result.set(file.id, folder);
+      if (others.every((other) => other.folders.slice(-depth).join("/") !== folder)) break;
+    }
+  }
+  return result;
 }
 
 function PreviewFavicon({ capturedUrl, url }: { capturedUrl: string | null; url: string | null }) {
@@ -895,6 +935,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
   const ownsDesktopTitleBar = isElectron && props.mode === "inline";
   const browserProfiles = useBrowserDefaults().profiles;
   const resolvedTheme = useResolvedTheme();
+  const fileFolders = sameNameFileFolders(props.surfaces);
   const tabListRef = useRef<HTMLDivElement>(null);
   const addSurfaceTriggerRef = useRef<HTMLButtonElement>(null);
   const [renamingDevice, setRenamingDevice] = useState<string | null>(null);
@@ -924,7 +965,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
       }) !== "rightPanel.new"
     )
       return;
-    if (!addSurfaceMenuOpen && document.querySelector(LAUNCHER_SHORTCUT_BLOCKING_LAYERS)) return;
+    if (!addSurfaceMenuOpen && launcherShortcutsBlocked()) return;
     event.preventDefault();
     event.stopPropagation();
     if (!event.repeat) {
@@ -1238,6 +1279,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                   props.previewSessions,
                   props.terminalLabelsById,
                 );
+                const folder = fileFolders.get(surface.id);
                 const previewTabId = previewTabIdOf(surface, props.previewSessions);
                 // Desktop state is keyed by the session id, but desktop actions
                 // must be addressed with the runtime id.
@@ -1265,7 +1307,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                     )}
                   >
                     <PanelTabCloseButton
-                      label={`Close ${title}`}
+                      label={folder ? `Close ${title} in ${folder}` : `Close ${title}`}
                       onClick={() => props.onCloseSurface(surface)}
                     >
                       <SurfaceIcon
@@ -1325,6 +1367,8 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                         }}
                         onKeyDown={(event) => {
                           event.stopPropagation();
+                          // Enter and Escape belong to an input method while it converts.
+                          if (event.nativeEvent.isComposing) return;
                           if (event.key === "Enter") event.currentTarget.blur();
                           if (event.key === "Escape") {
                             event.currentTarget.value = title;
@@ -1343,10 +1387,17 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                                 if (surface.kind === "device" && props.onRenameDevice)
                                   setRenamingDevice(surface.id);
                               }}
-                              className="cursor-pointer flex min-w-0 items-center"
+                              aria-current={active ? "true" : undefined}
+                              // As tall and wide as the tab, so its edges can be clicked too.
+                              className="-mr-2 flex min-w-0 cursor-pointer items-center self-stretch pr-2"
                               onClick={() => props.onActivate(surface)}
                             >
                               <span className="truncate">{title}</span>
+                              {folder ? (
+                                <span className="ml-1 max-w-16 shrink-0 truncate opacity-70">
+                                  {folder}
+                                </span>
+                              ) : null}
                             </button>
                           }
                         />
@@ -1357,6 +1408,8 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                               environmentId={props.environmentId}
                               title={title}
                             />
+                          ) : folder ? (
+                            `${folder}/${title}`
                           ) : (
                             title
                           )}
@@ -1519,7 +1572,11 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
           />
         ) : null}
       </div>
-      <div className="flex min-h-0 flex-1 flex-col" data-right-panel-surface-content>
+      <div
+        className="flex min-h-0 flex-1 flex-col outline-none"
+        tabIndex={-1}
+        data-right-panel-surface-content
+      >
         {props.activeSurfaceId === null ? (
           <RightPanelEmptyState
             onAddBrowser={props.onAddBrowser}

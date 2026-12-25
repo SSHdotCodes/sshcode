@@ -14,6 +14,7 @@ import { afterEach, describe, expect, onTestFinished, vi } from "vite-plus/test"
 import {
   createMuseSdkHost,
   createMuseSdkHostEffect,
+  isHarmlessMuseOutput,
   makeMuseEnvironment,
   museApprovalMode,
   museLaunch,
@@ -23,7 +24,10 @@ import {
   museServeArgs,
 } from "./sdk.ts";
 
-vi.mock("@muse-code/sdk", () => ({ spawnMspConnection: vi.fn() }));
+vi.mock("@muse-code/sdk", async (importActual) => ({
+  ...(await importActual<typeof import("@muse-code/sdk")>()),
+  spawnMspConnection: vi.fn(),
+}));
 
 function pending<A>() {
   let resolve = (_value: A) => {};
@@ -66,6 +70,32 @@ afterEach(() => {
 });
 
 describe("Muse SDK host", () => {
+  it("tells stray output from a broken message, as the SDK reports both", async () => {
+    const sdk = await vi.importActual<typeof import("@muse-code/sdk")>("@muse-code/sdk");
+    const stray = ["Warning: something odd", "[]", "42", "{", "  port: 1", "}"];
+    const broken = [
+      '{"jsonrpc":"2.0","method":"item/upd',
+      'Loading... {"jsonrpc":"2.0","method":"turn/completed"}',
+    ];
+    const cutByItsEnd = '{"jsonrpc":"2.0","met';
+    const connection = new sdk.Connection({
+      incoming: (async function* () {
+        yield [...stray, ...broken, cutByItsEnd].join("\n");
+      })(),
+      write: async () => {},
+    });
+    const reported: Array<{ readonly line: string | undefined; readonly harmless: boolean }> = [];
+    connection.onProtocolError((error) => {
+      reported.push({ line: error.line, harmless: isHarmlessMuseOutput(error) });
+    });
+    await connection.closed;
+    expect(reported).toEqual([
+      ...stray.map((line) => ({ line, harmless: true })),
+      ...broken.map((line) => ({ line, harmless: false })),
+      { line: cutByItsEnd, harmless: true },
+    ]);
+  });
+
   it.each(["META_API_KEY", "meta_api_key", "Meta_Api_Key"])(
     "excludes %s without reading its value or mutating the supplied environment",
     (key) => {

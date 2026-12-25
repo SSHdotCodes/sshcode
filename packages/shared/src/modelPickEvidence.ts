@@ -19,7 +19,12 @@ import {
 
 import { pickAccountForNewSession } from "./accountBalance.ts";
 import { isReasoningOptionId, supersededModelVersions } from "./model.ts";
-import { isGoogleSubscription, providerAccountKeyResolver } from "./usageLimits.ts";
+import {
+  displayProviderUsageWindows,
+  isGoogleSubscription,
+  olderReadingAt,
+  providerAccountKeyResolver,
+} from "./usageLimits.ts";
 import type { ModelBenchmarkTable } from "./modelBenchmarks.ts";
 import {
   benchmarkFor,
@@ -42,6 +47,7 @@ import {
   type PickPlan,
   type PickRoute,
   type PlanSummary,
+  limitWindowApplies,
 } from "./modelPicks.ts";
 import { knownPlan, planName } from "./subscriptionPlans.ts";
 import { formatCount, formatTokens, formatUsd } from "./usageFormat.ts";
@@ -123,7 +129,8 @@ function identifyProviders(providers: ReadonlyArray<ModelPickProvider>): ModelPi
   });
 }
 
-const accountOf = (provider: ModelPickProvider) => provider.accountKey ?? provider.instanceId;
+const accountOf = (row: { readonly accountKey?: string; readonly instanceId: string }) =>
+  row.accountKey ?? row.instanceId;
 export type ModelPickSnapshot = SubagentRankingsSnapshot & {
   readonly environmentId?: EnvironmentId;
 };
@@ -221,9 +228,12 @@ export function routesFromUsage(
 export function gradesFromSnapshots(
   snapshots: ReadonlyArray<ModelPickSnapshot | null>,
 ): PickGrades[] {
+  // Each computer also counts the other's runs. Side by side, each stands for its own.
+  const several = snapshots.filter((snapshot) => snapshot !== null).length > 1;
   return snapshots.flatMap((snapshot) =>
-    (snapshot?.models ?? []).flatMap((model) =>
-      model.stats === undefined
+    (snapshot?.models ?? []).flatMap((model) => {
+      const stats = several ? (model.statsHere ?? model.stats) : model.stats;
+      return stats === undefined || stats.runs === 0
         ? []
         : [
             {
@@ -232,13 +242,13 @@ export function gradesFromSnapshots(
                 ? {}
                 : { environmentId: snapshot.environmentId }),
               model: model.model,
-              runs: model.stats.runs,
-              rated: model.stats.rated,
-              ...(model.stats.average === undefined ? {} : { average: model.stats.average }),
-              completed: model.stats.completed,
+              runs: stats.runs,
+              rated: stats.rated,
+              ...(stats.average === undefined ? {} : { average: stats.average }),
+              completed: stats.completed,
             },
-          ],
-    ),
+          ];
+    }),
   );
 }
 
@@ -447,8 +457,11 @@ export function routesFromCatalog(
   existing: ReadonlyArray<PickRoute>,
   benchmarks: PickBenchmarks,
   newer: ReadonlyMap<string, NewerVersion> = new Map(),
+  /** Hidden or gone on one machine, an account's model can still start on another. */
+  canStart: (route: Pick<PickRoute, "instanceId" | "environmentId" | "model">) => boolean = () =>
+    true,
 ): PickRoute[] {
-  const seen = new Set(existing.map(routeKey));
+  const seen = new Set(existing.filter(canStart).map(routeKey));
   const routes: Array<PickRoute & { readonly order: number }> = [];
   for (const provider of providers) {
     if (!canRunWork(provider) || provider.models.length > MAX_CATALOG_MODELS) continue;
@@ -464,7 +477,8 @@ export function routesFromCatalog(
         seen.has(key) ||
         model.isLegacy ||
         newer.has(versionKey(provider.environmentId, provider.instanceId, model.slug)) ||
-        benchmarkFor(model.slug, benchmarks) === undefined
+        benchmarkFor(model.slug, benchmarks) === undefined ||
+        !canStart({ ...provider, model: model.slug })
       ) {
         continue;
       }
@@ -490,12 +504,19 @@ export function routesFromCatalog(
   return routes.sort((a, b) => a.order - b.order).map(({ order: _order, ...route }) => route);
 }
 
+/** What a plan last read; a failed check keeps the reading before it, as the limit rings do. */
+function readWindows({ usageLimits }: ModelPickProvider) {
+  return !usageLimits || (usageLimits.unavailable && olderReadingAt(usageLimits) === null)
+    ? undefined
+    : usageLimits.windows;
+}
+
 export function limitsFromProviders(
   providers: ReadonlyArray<ModelPickProvider>,
 ): PickLimitWindow[] {
   const freshest = new Map<string, ModelPickProvider>();
   for (const provider of identifyProviders(providers)) {
-    if (!provider.enabled || !provider.usageLimits || provider.usageLimits.unavailable) continue;
+    if (!provider.enabled || !provider.usageLimits || !readWindows(provider)) continue;
     const key = accountOf(provider);
     const previous = freshest.get(key);
     if (
@@ -506,29 +527,54 @@ export function limitsFromProviders(
     }
   }
   return [...freshest.values()].flatMap((provider) =>
-    !provider.enabled || provider.usageLimits?.unavailable
-      ? []
-      : (provider.usageLimits?.windows ?? []).map((window) => {
-          const resetsAtMs =
-            window.resetsAt === undefined ? Number.NaN : Date.parse(window.resetsAt);
-          return {
-            instanceId: provider.instanceId,
-            ...(provider.accountKey === undefined ? {} : { accountKey: provider.accountKey }),
-            id: window.id,
-            label: window.label,
-            kind: window.kind,
-            usedPercent: window.usedPercent,
-            ...(window.modelIds === undefined ? {} : { modelIds: window.modelIds }),
-            ...(window.providerIds === undefined ? {} : { providerIds: window.providerIds }),
-            ...(window.limited === undefined ? {} : { limited: window.limited }),
-            ...(Number.isNaN(resetsAtMs) ? {} : { resetsAtMs }),
-            ...(window.windowDurationMins === undefined
-              ? {}
-              : { durationMs: window.windowDurationMins * 60_000 }),
-            ...(window.dailyRise === undefined ? {} : { dailyRise: window.dailyRise }),
-          };
-        }),
+    // Cursor's combined figure is no third quota beside its two pools, and an allowance
+    // the provider only shows (pay-as-you-go beside it) holds nothing back.
+    displayProviderUsageWindows(provider.driver, provider.usageLimits?.windows ?? [])
+      .filter((window) => !window.informational)
+      .map((window) => {
+        const resetsAtMs = window.resetsAt === undefined ? Number.NaN : Date.parse(window.resetsAt);
+        return {
+          instanceId: provider.instanceId,
+          ...(provider.accountKey === undefined ? {} : { accountKey: provider.accountKey }),
+          id: window.id,
+          label: window.label,
+          kind: window.kind,
+          usedPercent: window.usedPercent,
+          ...(window.modelIds === undefined ? {} : { modelIds: window.modelIds }),
+          ...(window.providerIds === undefined ? {} : { providerIds: window.providerIds }),
+          ...(window.limited === undefined ? {} : { limited: window.limited }),
+          ...(Number.isNaN(resetsAtMs) ? {} : { resetsAtMs }),
+          ...(window.windowDurationMins === undefined
+            ? {}
+            : { durationMs: window.windowDurationMins * 60_000 }),
+          ...(window.dailyRise === undefined ? {} : { dailyRise: window.dailyRise }),
+        };
+      }),
   );
+}
+
+/**
+ * Reads how much of its tightest limit an instance has left for a model, in percent; 100 without
+ * one. Two instances signed in to one account share its limits, whichever of them read them last.
+ */
+export function modelRoomReader(providers: ReadonlyArray<ServerProvider>, now: number) {
+  const limits = limitsFromProviders(providers).filter(
+    (window) => window.resetsAtMs === undefined || window.resetsAtMs > now,
+  );
+  const accounts = new Map(
+    identifyProviders(providers).map((provider) => [provider.instanceId, accountOf(provider)]),
+  );
+  return (instanceId: ServerProvider["instanceId"], model: string) =>
+    Math.min(
+      100,
+      ...limits
+        .filter(
+          (window) =>
+            accountOf(window) === accounts.get(instanceId) &&
+            limitWindowApplies(window.id, model, window),
+        )
+        .map((window) => (window.limited ? 0 : 100 - window.usedPercent)),
+    );
 }
 
 /** One provider instance the user may be paying a flat price for. */
@@ -583,7 +629,7 @@ export function planPriceRows(
       providers.find(
         (other) => other.enabled && accountOf(other) === accountOf(first) && hasSibling(other),
       ) ?? first;
-    const windows = provider.usageLimits?.unavailable ? [] : (provider.usageLimits?.windows ?? []);
+    const windows = readWindows(provider) ?? [];
     const label = provider.displayName ?? provider.instanceId;
     const known = knownPlan({
       driver: provider.driver,
@@ -591,7 +637,13 @@ export function planPriceRows(
       displayName: label,
       windowIds: windows.map((window) => window.id),
     });
-    const yours = prices[provider.instanceId];
+    // The price is saved under the name one machine has for the account; another may differ.
+    const yours =
+      prices[provider.instanceId] ??
+      providers
+        .filter((other) => accountOf(other) === accountOf(first))
+        .map((other) => prices[other.instanceId])
+        .find((price) => price !== undefined);
     rows.push({
       instanceId: provider.instanceId,
       ...(provider.accountKey === undefined ? {} : { accountKey: provider.accountKey }),
@@ -611,6 +663,32 @@ export function planPriceRows(
   const rank = (row: PlanPriceRow) =>
     row.yourUsd !== undefined || row.listUsd !== undefined ? 0 : row.hasLimits ? 1 : 2;
   return rows.sort((a, b) => rank(a) - rank(b) || a.label.localeCompare(b.label));
+}
+
+/** A row of the price editor, with the other names its account goes by on other computers. */
+export interface EditablePlanPrice extends PlanPriceRow {
+  readonly otherNames: ReadonlyArray<string>;
+}
+
+/**
+ * The rows to enter prices in. A price is kept under the account's name on one computer, so an
+ * account with several names takes one row, and so do two that share a name.
+ */
+export function editablePlanPrices(
+  providers: ReadonlyArray<ModelPickProvider>,
+  prices: Readonly<Record<string, number>> = {},
+): EditablePlanPrice[] {
+  const known = identifyProviders(providers);
+  const rows = new Map<string, PlanPriceRow>();
+  for (const row of planPriceRows(known, prices)) {
+    if (!rows.has(row.instanceId)) rows.set(row.instanceId, row);
+  }
+  return [...rows.values()].map((row) => {
+    const names = known
+      .filter((provider) => accountOf(provider) === (row.accountKey ?? row.instanceId))
+      .map((provider) => provider.instanceId);
+    return { ...row, otherNames: [...new Set(names)].filter((name) => !rows.has(name)) };
+  });
 }
 
 /** The plans with a price: the user's own figure where they gave one, else the list price. */
@@ -718,10 +796,10 @@ export function buildModelPicks(input: BuildModelPicksInput): ModelPicks {
   for (const version of newer.values()) {
     for (const older of version.replaces) retired.add(normalizeModelId(older));
   }
+  const asNewest = (routes: ReadonlyArray<PickRoute>) =>
+    routes.map((route) => onNewerVersion(newer, route));
   const current = (routes: ReadonlyArray<PickRoute>) =>
-    routes
-      .map((route) => onNewerVersion(newer, route))
-      .filter((route) => route.local || !retired.has(normalizeModelId(route.model)));
+    asNewest(routes).filter((route) => route.local || !retired.has(normalizeModelId(route.model)));
   const usage = routesFromUsage(
     modelsWhere(() => true),
     providers,
@@ -746,26 +824,34 @@ export function buildModelPicks(input: BuildModelPicksInput): ModelPicks {
     if (!provider) return true;
     if (!canRunWork(provider)) return false;
     const catalog = provider.models;
-    // Antigravity still accepts effort-suffixed IDs for families in its current catalog.
-    const family =
-      provider.driver === "antigravity"
-        ? model.replace(/-(?:low|medium|high|xhigh|max)$/, "")
-        : model;
+    // Antigravity still accepts effort-suffixed IDs for families in its current catalog;
+    // elsewhere a run can be recorded under the dated copy of a listed model.
+    const family = model.replace(
+      provider.driver === "antigravity" ? /-(?:low|medium|high|xhigh|max)$/ : /-20\d{6}$/,
+      "",
+    );
     const offered =
       catalog.find((entry) => entry.slug === model || entry.aliases?.includes(model)) ??
       catalog.find((entry) => entry.slug === family);
     return (
-      !provider.hiddenModels?.includes(model) &&
-      !provider.hiddenModels?.includes(family) &&
+      ![model, family, offered?.slug].some(
+        (id) => id !== undefined && provider.hiddenModels?.includes(id),
+      ) &&
       !offered?.isLegacy &&
       offered?.unavailableReason === undefined &&
       (offered !== undefined || provider.driver !== "antigravity")
     );
   };
+  const routeCanStart = (route: Pick<PickRoute, "instanceId" | "environmentId" | "model">) =>
+    canStart(route.instanceId, route.model, route.environmentId);
   return pickBestModels({
     usage,
-    canStart: (route) => canStart(route.instanceId, route.model, route.environmentId),
-    routes: [...ranRoutes, ...current(routesFromCatalog(providers, ranRoutes, benchmarks, newer))],
+    work: asNewest(usage),
+    canStart: routeCanStart,
+    routes: [
+      ...ranRoutes,
+      ...current(routesFromCatalog(providers, ranRoutes, benchmarks, newer, routeCanStart)),
+    ],
     grades,
     limits: limitsFromProviders(providers).map((window) =>
       window.dailyRise === undefined
@@ -775,15 +861,19 @@ export function buildModelPicks(input: BuildModelPicksInput): ModelPicks {
     plans: plansFromProviders(providers, input.planPrices),
     subscriptionAccounts: new Set(providers.filter(isGoogleSubscription).map(accountOf)),
     benchmarks,
+    // Work on a retired version, or on an account that cannot start any now, used up the
+    // limit too, so these two leave none out.
     usageSince: (sinceMs) => {
       const cached = sinceCache.get(sinceMs);
       if (cached) return cached;
       const { day, remainingShare } = dayAt(sinceMs, input.timeZone);
-      const routes = current([
+      const routes = asNewest([
         ...routesFromUsage(
           modelsWhere((bucket) => bucket.day > day),
           providers,
           input.providerLabel,
+          1,
+          true,
         ),
         // The limit window opened partway through this day: count the rest of it.
         ...routesFromUsage(
@@ -791,6 +881,7 @@ export function buildModelPicks(input: BuildModelPicksInput): ModelPicks {
           providers,
           input.providerLabel,
           remainingShare,
+          true,
         ),
       ]);
       sinceCache.set(sinceMs, routes);
@@ -799,11 +890,13 @@ export function buildModelPicks(input: BuildModelPicksInput): ModelPicks {
     usageSinceDay: (day) => {
       const cached = sinceDayCache.get(day);
       if (cached) return cached;
-      const routes = current(
+      const routes = asNewest(
         routesFromUsage(
           modelsWhere((bucket) => bucket.day >= day),
           providers,
           input.providerLabel,
+          1,
+          true,
         ),
       );
       sinceDayCache.set(day, routes);

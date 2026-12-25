@@ -69,7 +69,7 @@ export function makeAutoModelDecider() {
       if (!canRecordAutoModelFeedback(session)) {
         yield* Effect.annotateCurrentSpan("autoModel.outcome", "denied");
         return yield* new EnvironmentAuthorizationError({
-          message: "Only an owner session may ask the Auto decision model.",
+          message: "Only the owner can ask Auto for a model.",
           ...authScopeRequiredResponse(AuthSettingsWriteScope),
         });
       }

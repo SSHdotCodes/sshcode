@@ -1,4 +1,5 @@
 import { NETWORK_BLOCKING_HINT } from "./network.ts";
+import { CONNECTION_DROPPED_MESSAGE } from "./plainFailure.ts";
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -10,12 +11,13 @@ const TRANSPORT_ERROR_PATTERNS = [
   // The RPC session appends the network hint for relay connections. Any other
   // trailing text means a different error that the user should still see.
   new RegExp(
-    `\\b(?:is not connected|disconnected|stopped responding|could not establish a WebSocket connection)\\.(?: ${escapeRegExp(NETWORK_BLOCKING_HINT)})?$`,
+    `\\b(?:is not connected|disconnected|stopped responding|did not open)\\.(?: ${escapeRegExp(NETWORK_BLOCKING_HINT)})?$`,
     "i",
   ),
   /\bClientProtocolError\b/i,
   /\bRpcClientError\b/i,
   /\bping timeout\b/i,
+  new RegExp(`^${escapeRegExp(CONNECTION_DROPPED_MESSAGE)}$`),
 ] as const;
 
 /**
@@ -41,6 +43,7 @@ const NO_ANSWER = new Set([
   "RpcClientError",
   "EnvironmentRpcUnavailableError",
   "EnvironmentNotRegisteredError",
+  "SendTimeoutError",
 ]);
 /**
  * Whether a request failed without the server's own answer, so it can have arrived all the same.
@@ -50,13 +53,4 @@ export function gotNoAnswer(error: unknown): boolean {
   if (typeof error === "object" && error !== null && "_tag" in error)
     return NO_ANSWER.has(String(error._tag));
   return isTransportConnectionErrorMessage(error instanceof Error ? error.message : String(error));
-}
-
-/**
- * Strip transport connection errors from user-facing error messages.
- * Returns `null` for transport errors so the UI can distinguish between
- * real errors and transient connection issues.
- */
-export function sanitizeThreadErrorMessage(message: string | null | undefined): string | null {
-  return isTransportConnectionErrorMessage(message) ? null : (message ?? null);
 }

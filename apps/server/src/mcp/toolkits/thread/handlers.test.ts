@@ -26,7 +26,7 @@ import * as ThreadManagementService from "../../../orchestration-v2/ThreadManage
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
-import { normalizeAnswerKeys } from "../../pendingQuestions.ts";
+import { answersToQuestions, normalizeAnswerKeys } from "../../pendingQuestions.ts";
 import * as ThreadHandlers from "./handlers.ts";
 import { PendingRequestToolkit } from "./tools.ts";
 
@@ -541,3 +541,25 @@ it("normalizeAnswerKeys unwraps a quoted key only when it uniquely matches a que
     expect(normalizeAnswerKeys(answers, new Set(ids))).toBe(answers);
   }
 });
+
+it.effect("answers a question named by its text or heading, and names the ids when none fits", () =>
+  Effect.gen(function* () {
+    const color = { id: "q1", header: "Color", question: "Which color?" };
+    const size = { id: "q2", header: "Size", question: "Which size?" };
+    const read = (answers: Record<string, string>, second = size) =>
+      answersToQuestions(answers, [color, second]);
+    const both = { q1: "Red", q2: "L" };
+
+    expect(yield* read({ "Which color?": "Red", Size: "L" })).toEqual(both);
+    expect(yield* read({ q1: "Red" })).toEqual({ q1: "Red" });
+    expect(yield* read({ ...both, colour: "Red" })).toEqual({ ...both, colour: "Red" });
+    expect((yield* Effect.flip(read({ colour: "Red", q2: "L" }))).message).toBe(
+      'No question "colour". Answer by id: q1 (Which color?).',
+    );
+    // Two questions under one heading: neither is meant for certain.
+    const alike = read({ Color: "Red", q2: "L" }, { ...size, header: "Color" });
+    expect((yield* Effect.flip(alike)).message).toBe(
+      'No question "Color". Answer by id: q1 (Which color?).',
+    );
+  }),
+);

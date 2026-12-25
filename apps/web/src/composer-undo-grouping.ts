@@ -1,5 +1,5 @@
 import { closeHistory, isHistoryTransaction } from "@tiptap/pm/history";
-import type { Transaction } from "@tiptap/pm/state";
+import type { Selection, Transaction } from "@tiptap/pm/state";
 import { ReplaceStep } from "@tiptap/pm/transform";
 
 /**
@@ -45,20 +45,40 @@ function changeKindOf(tr: Transaction): ComposerChangeKind | null {
   return kind;
 }
 
+/** The first letter typed over a selection, which takes the selected text away with it. */
+function typesOverSelection(tr: Transaction, selection: Selection): boolean {
+  const step = tr.steps[0];
+  if (selection.empty || tr.steps.length !== 1 || !(step instanceof ReplaceStep)) return false;
+  const typed = step.slice.content.textBetween(0, step.slice.content.size);
+  return (
+    step.to > step.from &&
+    step.from >= selection.from &&
+    step.to <= selection.to &&
+    Array.from(typed).length === 1
+  );
+}
+
 /**
  * Closes the current undo step before `tr` when its kind of change differs
  * from the last one, or when it is a one-off change such as a paste or a
  * store rewrite, and returns the kind to remember for the next transaction.
  * Undo and redo themselves count as one-off, so typing after them starts a
- * fresh step. Must run before the transaction is applied.
+ * fresh step. Typing over a selection is one step with the letters after it, so one undo
+ * brings the selected text back. Must run before the transaction is applied, with the
+ * selection it is applied to.
  */
 export function groupUndoByChangeKind(
   tr: Transaction,
   previous: ComposerChangeKind | null,
+  selection: Selection,
 ): ComposerChangeKind | null {
   if (isHistoryTransaction(tr)) return "other";
   const kind = changeKindOf(tr);
   if (kind === null) return previous;
+  if (kind === "other" && !tr.getMeta("uiEvent") && typesOverSelection(tr, selection)) {
+    closeHistory(tr);
+    return "insert";
+  }
   if (previous !== null && (kind !== previous || kind === "other")) closeHistory(tr);
   return kind;
 }

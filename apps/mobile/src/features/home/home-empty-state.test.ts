@@ -72,6 +72,19 @@ describe("Home empty state", () => {
     ).toMatchObject({ title: "Connecting to your Mac", loading: true });
   });
 
+  it("blames the phone's own connection, not the computer, while the phone is offline", () => {
+    expect(
+      deriveHomeEmptyState(
+        workspaceState({
+          hasLoadedShellSnapshot: false,
+          hasReadyEnvironment: false,
+          networkStatus: "offline",
+          connectionState: "offline",
+        }),
+      ),
+    ).toMatchObject({ title: "No internet connection", loading: false });
+  });
+
   it("explains an unreachable environment that never sent threads", () => {
     expect(
       deriveHomeEmptyState(

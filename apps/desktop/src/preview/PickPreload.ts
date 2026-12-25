@@ -129,14 +129,36 @@ ipcRenderer.on(RECORDING_POINTER_CHANNEL, (_event, point: unknown) => {
 
 type AnnotationTool = "select" | "marquee" | "draw" | "erase";
 
+const TOOL_KEYS: ReadonlyMap<string, AnnotationTool> = new Map([
+  ["v", "select"],
+  ["r", "marquee"],
+  ["d", "draw"],
+  ["e", "erase"],
+]);
+
+interface InlineDeclaration {
+  readonly name: string;
+  readonly value: string;
+  readonly priority: string;
+}
+
 interface SelectedElement {
   id: string;
   element: Element;
   outline: HTMLDivElement;
   label: HTMLDivElement;
-  baselineStyles: Map<string, string>;
+  /** The page's own inline declarations each changed property replaced. */
+  baselineStyles: Map<string, ReadonlyArray<InlineDeclaration>>;
   // A detached element reports an empty rect.
   rect: PreviewAnnotationRect;
+}
+
+/** A region or drawing, and the page element under it that it moves along with. */
+interface PageMark {
+  anchor: Element;
+  /** Where `anchor` was when the mark last followed it. */
+  at: DOMRect;
+  readonly move: (dx: number, dy: number) => void;
 }
 
 interface AnnotationSession {
@@ -269,6 +291,14 @@ const normalizeRect = (
   height: Math.abs(endY - startY),
 });
 
+const isInView = (rect: PreviewAnnotationRect): boolean =>
+  rect.width > 0 &&
+  rect.height > 0 &&
+  rect.x < window.innerWidth &&
+  rect.y < window.innerHeight &&
+  rect.x + rect.width > 0 &&
+  rect.y + rect.height > 0;
+
 const isUsableRect = (rect: PreviewAnnotationRect): boolean => rect.width >= 3 && rect.height >= 3;
 
 function unionRects(
@@ -296,8 +326,27 @@ function isAnnotationNode(element: Element): boolean {
   return element instanceof Element && element.closest(`[${OVERLAY_ATTRIBUTE}]`) !== null;
 }
 
+/**
+ * While annotating, embedded frames let the pointer through to this document. Otherwise the frame
+ * gets the click, a video starts to play, and nothing is selected.
+ */
+const frameShield = document.createElement("style");
+frameShield.setAttribute(OVERLAY_ATTRIBUTE, "");
+frameShield.textContent = "iframe, object, embed { pointer-events: none !important; }";
+
+/** What is drawn at a point, embedded frames included. */
+function elementsAt(clientX: number, clientY: number): ReadonlyArray<Element> {
+  // Chrome leaves out elements the pointer passes through.
+  frameShield.disabled = true;
+  try {
+    return document.elementsFromPoint(clientX, clientY);
+  } finally {
+    frameShield.disabled = false;
+  }
+}
+
 function pickFromPoint(clientX: number, clientY: number): Element | null {
-  for (const candidate of document.elementsFromPoint(clientX, clientY)) {
+  for (const candidate of elementsAt(clientX, clientY)) {
     if (!(candidate instanceof Element)) continue;
     if (isAnnotationNode(candidate) || candidate.hasAttribute(INPUT_LAYER_ATTRIBUTE)) continue;
     if (candidate === document.documentElement || candidate === document.body) continue;
@@ -407,6 +456,36 @@ function updateSelectedVisual(target: SelectedElement): void {
   target.label.textContent = describeRawElement(target.element);
   target.label.style.display = "block";
   target.label.style.transform = `translate(${Math.max(4, rect.x)}px, ${Math.max(4, rect.y - 22)}px)`;
+}
+
+/**
+ * What setting `property` would replace. A shorthand such as `padding` reads empty when the page
+ * only set `padding-left`, so the single sides it covers are kept too. Empty for an invalid value.
+ */
+function replacedDeclarations(
+  style: CSSStyleDeclaration,
+  property: string,
+  value: string,
+): ReadonlyArray<InlineDeclaration> {
+  const probe = document.createElement("span").style;
+  probe.setProperty(property, value);
+  if (probe.length === 0) return [];
+  return Array.from(new Set([property, ...Array.from(probe)]), (name) => ({
+    name,
+    value: style.getPropertyValue(name),
+    priority: style.getPropertyPriority(name),
+  }));
+}
+
+function restoreInlineStyles(target: SelectedElement): void {
+  if (!(target.element instanceof HTMLElement || target.element instanceof SVGElement)) return;
+  const { style } = target.element;
+  for (const declarations of target.baselineStyles.values()) {
+    for (const { name } of declarations) style.removeProperty(name);
+    for (const { name, value, priority } of declarations) {
+      if (value) style.setProperty(name, value, priority);
+    }
+  }
 }
 
 function toStackFrame(frame: {
@@ -540,6 +619,21 @@ function createStyleSection(): HTMLElement {
   return section;
 }
 
+/**
+ * What a colour input shows for a computed colour. A page may use any CSS colour space, and only
+ * a canvas turns them all into RGB; see-through colours are shown on white.
+ */
+function hexColor(color: string): string {
+  const context = document.createElement("canvas").getContext("2d");
+  if (!context) return "#000000";
+  for (const fill of ["#ffffff", color]) {
+    context.fillStyle = fill;
+    context.fillRect(0, 0, 1, 1);
+  }
+  const [red = 0, green = 0, blue = 0] = context.getImageData(0, 0, 1, 1).data;
+  return `#${[red, green, blue].map((part) => part.toString(16).padStart(2, "0")).join("")}`;
+}
+
 function createUnitInput(unit: string, placeholder = "0"): HTMLInputElement {
   const input = document.createElement("input");
   input.type = "number";
@@ -598,7 +692,7 @@ function startAnnotation(sendEnabled: boolean): void {
   const cursorStyle = document.createElement("style");
   cursorStyle.setAttribute(OVERLAY_ATTRIBUTE, "");
   cursorStyle.textContent = `html[data-t3code-annotation-tool] body, html[data-t3code-annotation-tool] body * { cursor: crosshair !important; } [${OVERLAY_ATTRIBUTE}], [${OVERLAY_ATTRIBUTE}] * { cursor: default !important; } [${OVERLAY_ATTRIBUTE}] input[type=number]::-webkit-inner-spin-button, [${OVERLAY_ATTRIBUTE}] input[type=number]::-webkit-outer-spin-button { appearance:none; margin:0; }`;
-  document.documentElement.appendChild(cursorStyle);
+  document.documentElement.append(cursorStyle, frameShield);
   shadowRoot.appendChild(root);
 
   const hoverOutline = createBox(PRIMARY, PRIMARY_FILL);
@@ -608,8 +702,8 @@ function startAnnotation(sendEnabled: boolean): void {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute(OVERLAY_ATTRIBUTE, "");
   svg.setAttribute("width", "100%");
+  // No viewBox: strokes are drawn in page pixels, also after the window changes size.
   svg.setAttribute("height", "100%");
-  svg.setAttribute("viewBox", `0 0 ${window.innerWidth} ${window.innerHeight}`);
   svg.style.cssText = "position:fixed;inset:0;overflow:visible;pointer-events:none";
   svg.style.zIndex = String(CONTENT_LAYER_Z_INDEX);
   root.appendChild(svg);
@@ -677,6 +771,8 @@ function startAnnotation(sendEnabled: boolean): void {
   const regions: PreviewAnnotationRegionTarget[] = [];
   const strokes: PreviewAnnotationStrokeTarget[] = [];
   const styleChanges = new Map<string, PreviewAnnotationStyleChange>();
+  /** By region or stroke id. */
+  const marks = new Map<string, PageMark>();
   const toolButtons = new Map<AnnotationTool, HTMLButtonElement>();
   // Chromium draws a PDF in its own viewer frame, so pointer and key input over it
   // never reaches this document. A transparent layer above the viewer catches the
@@ -736,12 +832,7 @@ function startAnnotation(sendEnabled: boolean): void {
   };
 
   const removeSelected = (target: SelectedElement): void => {
-    if (target.element instanceof HTMLElement || target.element instanceof SVGElement) {
-      for (const [property, baseline] of target.baselineStyles) {
-        if (baseline) target.element.style.setProperty(property, baseline);
-        else target.element.style.removeProperty(property);
-      }
-    }
+    restoreInlineStyles(target);
     selected.delete(target.element);
     target.outline.remove();
     target.label.remove();
@@ -788,7 +879,8 @@ function startAnnotation(sendEnabled: boolean): void {
       if (!(target.element instanceof HTMLElement || target.element instanceof SVGElement))
         continue;
       if (!target.baselineStyles.has(property)) {
-        target.baselineStyles.set(property, target.element.style.getPropertyValue(property));
+        const replaced = replacedDeclarations(target.element.style, property, value);
+        if (replaced.length > 0) target.baselineStyles.set(property, replaced);
       }
       const key = `${target.id}:${property}`;
       const previousValue =
@@ -879,7 +971,7 @@ function startAnnotation(sendEnabled: boolean): void {
       const value = text.value.trim();
       if (!value) return;
       setStyleForSelected(property, value);
-      if (/^#[0-9a-f]{6}$/i.test(value)) color.value = value;
+      if (CSS.supports("color", value)) color.value = hexColor(value);
     });
     control.append(color, text);
     row.append(label, control);
@@ -1018,9 +1110,14 @@ function startAnnotation(sendEnabled: boolean): void {
     )
       ? computed.fontFamily
       : "inherit";
-    textColor.text.value = computed.color;
-    backgroundColor.text.value = computed.backgroundColor;
-    borderColor.text.value = computed.borderColor;
+    for (const [row, value] of [
+      [textColor, computed.color],
+      [backgroundColor, computed.backgroundColor],
+      [borderColor, computed.borderColor],
+    ] as const) {
+      row.text.value = value;
+      row.color.value = hexColor(value);
+    }
     opacity.value = computed.opacity;
     radius.value = String(Math.round(Number.parseFloat(computed.borderRadius) || 0));
     borderWidth.value = String(Math.round(Number.parseFloat(computed.borderWidth) || 0));
@@ -1183,7 +1280,31 @@ function startAnnotation(sendEnabled: boolean): void {
   dragHandle.addEventListener("pointerup", onEditorPointerUp);
   dragHandle.addEventListener("pointercancel", onEditorPointerUp);
 
+  const placeMark = (
+    id: string,
+    bounds: PreviewAnnotationRect,
+    move: (dx: number, dy: number) => void,
+  ): void => {
+    const anchor =
+      pickFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2) ??
+      document.documentElement;
+    marks.set(id, { anchor, at: anchor.getBoundingClientRect(), move });
+  };
+
+  /** Regions and drawings stay on what they mark, as the page or a list in it scrolls. */
+  const moveMarks = (): void => {
+    for (const mark of marks.values()) {
+      const lost = !mark.anchor.isConnected;
+      if (lost) mark.anchor = document.documentElement;
+      const at = mark.anchor.getBoundingClientRect();
+      if (!lost && (at.x !== mark.at.x || at.y !== mark.at.y))
+        mark.move(at.x - mark.at.x, at.y - mark.at.y);
+      mark.at = at;
+    }
+  };
+
   const repaint = (): void => {
+    moveMarks();
     for (const target of selected.values()) updateSelectedVisual(target);
     queueEditorLayout();
   };
@@ -1214,6 +1335,7 @@ function startAnnotation(sendEnabled: boolean): void {
     );
     if (regionIndex >= 0) {
       const [removed] = regions.splice(regionIndex, 1);
+      if (removed) marks.delete(removed.id);
       root.querySelector(`[data-region-id="${removed?.id}"]`)?.remove();
       updateStatus();
       return true;
@@ -1227,6 +1349,7 @@ function startAnnotation(sendEnabled: boolean): void {
     );
     if (strokeIndex >= 0) {
       const [removed] = strokes.splice(strokeIndex, 1);
+      if (removed) marks.delete(removed.id);
       svg.querySelector(`[data-stroke-id="${removed?.id}"]`)?.remove();
       updateStatus();
       return true;
@@ -1258,7 +1381,9 @@ function startAnnotation(sendEnabled: boolean): void {
           (element.children.length === 0 ||
             element instanceof HTMLButtonElement ||
             element instanceof HTMLAnchorElement ||
-            element.getAttribute("role") === "button")
+            element.getAttribute("role") === "button") &&
+          // A closed menu or tooltip keeps its place on the page.
+          element.checkVisibility({ visibilityProperty: true, opacityProperty: true })
         );
       })
       .sort(
@@ -1359,11 +1484,22 @@ function startAnnotation(sendEnabled: boolean): void {
           regionBox.setAttribute("data-region-id", region.id);
           positionBox(regionBox, rect);
           root.appendChild(regionBox);
+          placeMark(region.id, rect, (dx, dy) => {
+            region.rect = { ...region.rect, x: region.rect.x + dx, y: region.rect.y + dy };
+            positionBox(regionBox, region.rect);
+          });
         }
       }
     } else if (tool === "draw" && activeStroke) {
-      if (activeStroke.target.points.length > 1) strokes.push(activeStroke.target);
-      else activeStroke.path.remove();
+      const { target, path } = activeStroke;
+      if (target.points.length > 1) {
+        strokes.push(target);
+        placeMark(target.id, target.bounds, (dx, dy) => {
+          target.points = target.points.map(({ x, y }) => ({ x: x + dx, y: y + dy }));
+          target.bounds = strokeBounds(target.points, target.width);
+          path.setAttribute("d", pathFromPoints(target.points));
+        });
+      } else path.remove();
       activeStroke = null;
     }
     dragStart = null;
@@ -1391,27 +1527,17 @@ function startAnnotation(sendEnabled: boolean): void {
     clearHoverOutline();
   };
 
-  const restoreStyles = (): void => {
-    for (const target of selected.values()) {
-      if (!(target.element instanceof HTMLElement || target.element instanceof SVGElement))
-        continue;
-      for (const [property, baseline] of target.baselineStyles) {
-        if (baseline) target.element.style.setProperty(property, baseline);
-        else target.element.style.removeProperty(property);
-      }
-    }
-  };
-
   const teardown = (notifyMain: boolean): void => {
     if (finished) return;
     finished = true;
     rootResizeObserver.disconnect();
-    restoreStyles();
+    for (const target of selected.values()) restoreInlineStyles(target);
     window.removeEventListener("pointermove", onPointerMove, true);
     window.removeEventListener("pointerdown", onPointerDown, true);
     window.removeEventListener("pointerup", onPointerUp, true);
     window.removeEventListener("pointerout", onPointerOut, true);
-    window.removeEventListener("click", onClick, true);
+    for (const type of ["click", "dblclick"] as const)
+      window.removeEventListener(type, onClick, true);
     window.removeEventListener("blur", onWindowBlur);
     window.removeEventListener("keydown", onKeyDown, true);
     window.removeEventListener("scroll", onScroll, true);
@@ -1427,6 +1553,7 @@ function startAnnotation(sendEnabled: boolean): void {
     ipcRenderer.off(ANNOTATION_CAPTURED_CHANNEL, onCaptured);
     document.documentElement.removeAttribute("data-t3code-annotation-tool");
     cursorStyle.remove();
+    frameShield.remove();
     inputLayer?.remove();
     host.remove();
     activeSession = null;
@@ -1436,6 +1563,8 @@ function startAnnotation(sendEnabled: boolean): void {
   const onCancel = (): void => teardown(false);
   const onCaptured = (): void => teardown(false);
   const onKeyDown = (event: KeyboardEvent): void => {
+    // An input method takes Escape to drop the word it converts.
+    if (event.isComposing) return;
     if (isAnnotationNode(event.target as Element) && event.key !== "Escape") return;
     if (event.key === "Escape") {
       event.preventDefault();
@@ -1443,11 +1572,14 @@ function startAnnotation(sendEnabled: boolean): void {
       teardown(true);
       return;
     }
-    if (event.key === "v") tool = "select";
-    else if (event.key === "r") tool = "marquee";
-    else if (event.key === "d") tool = "draw";
-    else if (event.key === "e") tool = "erase";
-    else return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    const picked = TOOL_KEYS.get(event.key.toLowerCase());
+    if (!picked) return;
+    // The page must not act on it too: "e" archives a mail, and a focused field takes the letter.
+    event.preventDefault();
+    event.stopPropagation();
+    if (dragStart) return;
+    tool = picked;
     refreshToolButtons();
   };
 
@@ -1501,11 +1633,15 @@ function startAnnotation(sendEnabled: boolean): void {
         editor.style.display = "none";
         toolbar.style.display = "none";
         hoverOutline.style.display = "none";
-        const screenshotRect = unionRects([
-          ...elements.map((target) => target.rect),
-          ...submittedRegions.map((region) => region.rect),
-          ...submittedStrokes.map((stroke) => stroke.bounds),
-        ]);
+        // What scrolled away or left the page is not in the picture. With nothing left to
+        // crop to, main keeps the whole view instead of a corner that shows something else.
+        const screenshotRect = unionRects(
+          [
+            ...elements.map((target) => target.rect),
+            ...submittedRegions.map((region) => region.rect),
+            ...submittedStrokes.map((stroke) => stroke.bounds),
+          ].filter(isInView),
+        );
         ipcRenderer.send(
           ELEMENT_PICKED_CHANNEL,
           annotation,
@@ -1538,7 +1674,8 @@ function startAnnotation(sendEnabled: boolean): void {
   window.addEventListener("pointerdown", onPointerDown, { capture: true, passive: false });
   window.addEventListener("pointerup", onPointerUp, { capture: true, passive: false });
   window.addEventListener("pointerout", onPointerOut, { capture: true, passive: true });
-  window.addEventListener("click", onClick, { capture: true, passive: false });
+  for (const type of ["click", "dblclick"] as const)
+    window.addEventListener(type, onClick, { capture: true, passive: false });
   window.addEventListener("blur", onWindowBlur);
   window.addEventListener("keydown", onKeyDown, { capture: true });
   window.addEventListener("scroll", onScroll, { capture: true, passive: true });
@@ -1553,6 +1690,8 @@ function startAnnotation(sendEnabled: boolean): void {
     document.documentElement.appendChild(inputLayer);
     inputLayer.focus({ preventScroll: true });
   }
+  // A frame keeps the keyboard it had, and with it Escape and the tool keys.
+  if (document.activeElement instanceof HTMLIFrameElement) document.activeElement.blur();
   document.documentElement.appendChild(host);
   rootResizeObserver.observe(document.documentElement);
   refreshToolButtons();

@@ -13,11 +13,13 @@ import { AppText as Text, AppTextInput as TextInput } from "../../components/App
 import { MaterialButton } from "../../components/MaterialButton";
 import { SegmentedControl } from "../../components/SegmentedControl";
 import { composerPullRequests } from "../../state/pull-requests";
+import { sendOnce } from "../../state/sendOnce";
 import { useEnvironmentQuery } from "../../state/query";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { PullRequestSheetContent as SheetContent } from "./PullRequestSheetContent";
 import { pullRequestTarget, type PullRequestParams } from "./usePullRequestDiff";
 import { usePullRequestPermissions } from "./usePullRequestPermissions";
+import { pullRequestFailureText } from "./pullRequestFailure";
 
 function useActionSubmission(params: PullRequestParams) {
   const navigation = useNavigation();
@@ -38,9 +40,7 @@ function useActionSubmission(params: PullRequestParams) {
       navigation.goBack();
     } catch (cause) {
       setError(
-        cause instanceof Error
-          ? cause.message
-          : "The provider could not complete this action. Try again.",
+        pullRequestFailureText(cause, "The provider could not complete this action. Try again."),
       );
     } finally {
       pending.current = false;
@@ -106,20 +106,24 @@ export function PullRequestReviewSheet({
       if (!canSubmit)
         throw new Error("Add your feedback and check your permissions before submitting.");
       const submitted = store.draft;
-      const response =
-        reviewing && verdict
-          ? await review({
-              ...target,
-              input: {
-                ...target.input,
-                verdict: verdict.value,
-                body,
-                comments: submitted.comments.map(
-                  ({ id: _id, headSha: _sha, code: _code, ...comment }) => comment,
-                ),
-              },
-            })
-          : await comment({ ...target, input: { ...target.input, body } });
+      let response;
+      if (reviewing && verdict) {
+        const written = {
+          verdict: verdict.value,
+          ...(result.data?.headSha ? { headSha: result.data.headSha } : {}),
+          body,
+          comments: submitted.comments.map(
+            ({ id: _id, headSha: _sha, code: _code, ...comment }) => comment,
+          ),
+        };
+        response = await sendOnce(["review", target, written], (clientRequestId) =>
+          review({ ...target, input: { ...target.input, clientRequestId, ...written } }),
+        );
+      } else {
+        response = await sendOnce(["comment", target, body], (clientRequestId) =>
+          comment({ ...target, input: { ...target.input, clientRequestId, body } }),
+        );
+      }
       if (response._tag === "Failure") throw squashAtomCommandFailure(response);
       store.update((current) =>
         reviewing

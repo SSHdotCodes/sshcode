@@ -2,11 +2,15 @@ import {
   ClaudeSettings,
   CodexSettings,
   type ExecutionEnvironmentPlatformOs,
+  isProviderAvailable,
   type ServerProvider,
   type ServerSettings,
 } from "@t3tools/contracts";
+import { agentInstallCommand } from "@t3tools/shared/agentInstallCommands";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+
+import { isProviderCheckPending } from "../components/settings/providerStatus";
 
 const decodeClaudeSettings = Schema.decodeUnknownOption(ClaudeSettings);
 const decodeCodexSettings = Schema.decodeUnknownOption(CodexSettings);
@@ -35,12 +39,14 @@ function quoteProviderBinary(
 
 export function getOnboardingProviderState(provider: ServerProvider | undefined) {
   if (provider === undefined) return "checking";
+  if (!isProviderAvailable(provider)) return "attention";
   if (!provider.enabled || provider.status === "disabled") return "disabled";
   if (!provider.installed && provider.status === "warning" && provider.auth.status === "unknown")
     return "checking";
   if (!provider.installed) return "install";
   if (provider.auth.status === "unauthenticated") return "signIn";
   if (provider.status === "ready") return "ready";
+  if (isProviderCheckPending(provider)) return "checking";
   return "attention";
 }
 
@@ -74,20 +80,26 @@ export function selectOnboardingProvidersByDriver(
 }
 
 /**
- * Official standalone installers. Neither needs Node or npm, and both land in
- * the paths the server's provider maintenance recognizes as native, so the
- * one-click updater in Settings keeps working after install.
+ * The agent the welcome steps can install or sign in on a computer: a Codex or Claude account
+ * their cards show, one that only needs a sign-in first. With `instanceId`, only that account.
+ * Undefined when the welcome steps have nothing to offer; provider settings are the place then.
  */
-const NATIVE_INSTALL_COMMANDS = {
-  claudeAgent: {
-    windows: "irm https://claude.ai/install.ps1 | iex",
-    posix: "curl -fsSL https://claude.ai/install.sh | bash",
-  },
-  codex: {
-    windows: "irm https://chatgpt.com/codex/install.ps1 | iex",
-    posix: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
-  },
-} as const;
+export function agentToSetUpInWelcome(
+  providers: ReadonlyArray<ServerProvider> | null | undefined,
+  instanceId?: ServerProvider["instanceId"],
+): ServerProvider | undefined {
+  // The Claude card stands for one account; Codex gets a card per account.
+  const claude = selectOnboardingProvidersByDriver(providers).get("claudeAgent");
+  const shown = (providers ?? []).filter(
+    (provider) =>
+      (provider.driver === "codex" || provider.instanceId === claude?.instanceId) &&
+      (instanceId === undefined || provider.instanceId === instanceId),
+  );
+  return (
+    shown.find((provider) => getOnboardingProviderState(provider) === "signIn") ??
+    shown.find((provider) => getOnboardingProviderState(provider) === "install")
+  );
+}
 
 /**
  * Install command for the setup terminal, keyed on the environment's platform
@@ -96,11 +108,10 @@ const NATIVE_INSTALL_COMMANDS = {
  * is a POSIX shell in practice.
  */
 export function resolveOnboardingProviderInstallCommand(
-  driver: keyof typeof NATIVE_INSTALL_COMMANDS,
+  driver: "claudeAgent" | "codex",
   platform: ExecutionEnvironmentPlatformOs,
 ): string {
-  const commands = NATIVE_INSTALL_COMMANDS[driver];
-  return platform === "windows" ? commands.windows : commands.posix;
+  return agentInstallCommand(driver, platform === "windows");
 }
 
 /** Use the selected provider instance's binary when the setup terminal opens its login flow. */
@@ -134,9 +145,14 @@ export function resolveOnboardingProviderLoginCommand(
 const AGENT_SETUP_GUIDES: Readonly<
   Record<string, { readonly posix?: string; readonly windows?: string; readonly docsUrl: string }>
 > = {
-  codex: { ...NATIVE_INSTALL_COMMANDS.codex, docsUrl: "https://developers.openai.com/codex/cli" },
+  codex: {
+    posix: agentInstallCommand("codex", false),
+    windows: agentInstallCommand("codex", true),
+    docsUrl: "https://developers.openai.com/codex/cli",
+  },
   claudeAgent: {
-    ...NATIVE_INSTALL_COMMANDS.claudeAgent,
+    posix: agentInstallCommand("claudeAgent", false),
+    windows: agentInstallCommand("claudeAgent", true),
     docsUrl: "https://code.claude.com/docs/en/setup",
   },
   cursor: {

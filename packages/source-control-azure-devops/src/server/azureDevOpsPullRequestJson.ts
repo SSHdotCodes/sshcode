@@ -48,6 +48,10 @@ const RawPullRequestSchema = Schema.Struct({
     ),
   ),
   mergeStatus: Schema.optional(Schema.NullOr(Schema.String)),
+  /** The head of the source branch, as of Azure's last test merge, which every push starts. */
+  lastMergeSourceCommit: Schema.optional(
+    Schema.NullOr(Schema.Struct({ commitId: Schema.optional(Schema.NullOr(Schema.String)) })),
+  ),
   createdBy: Schema.optional(Schema.NullOr(RawIdentitySchema)),
   reviewers: Schema.optional(Schema.NullOr(Schema.Array(RawIdentitySchema))),
   // Required, and required to be non-empty: the wire contract will not carry a change request
@@ -130,6 +134,8 @@ export interface AzureDevOpsPullRequest {
   readonly url: string;
   readonly author: PullRequestActor | null;
   readonly headBranch: string;
+  /** Null where Azure did not name it, as in some listings. */
+  readonly headSha: string | null;
   readonly baseBranch: string;
   readonly state: PullRequestState;
   readonly isDraft: boolean;
@@ -185,11 +191,11 @@ function toMergeability(value: string | null | undefined): PullRequestMergeabili
     case "succeeded":
       return "mergeable";
     case "conflicts":
-    case "failure":
-    case "rejectedbypolicy":
       return "conflicting";
     default:
-      // `queued` and `notSet` mean Azure has not finished checking.
+      // `queued` and `notSet` mean Azure has not finished checking. `rejectedByPolicy` and
+      // `failure` say that the merge would not go through, but not that there is a conflict, which
+      // is what "conflicting" sends an agent to resolve.
       return "unknown";
   }
 }
@@ -257,6 +263,7 @@ function toPullRequest(
     url,
     author: toActor(raw.createdBy),
     headBranch,
+    headSha: trimmed(raw.lastMergeSourceCommit?.commitId),
     baseBranch,
     state: toState(raw),
     isDraft: raw.isDraft ?? false,
@@ -351,7 +358,7 @@ export function decodeThreadsJson(
     if (Exit.isFailure(decodedThread)) continue;
     const thread = decodedThread.value;
     if (thread.isDeleted === true) continue;
-    const path = trimmed(thread.threadContext?.filePath);
+    const path = toRepositoryPath(thread.threadContext?.filePath);
     for (const comment of thread.comments ?? []) {
       const publishedDate = trimmed(comment.publishedDate);
       if (

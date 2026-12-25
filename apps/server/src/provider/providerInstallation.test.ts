@@ -238,8 +238,8 @@ describe("provider installation routing", () => {
       });
       const start = yield* Effect.flip(harness.router.start({ instanceId }));
       const remove = yield* Effect.flip(harness.router.remove({ instanceId }));
-      assert.include(start.detail, "custom executable");
-      assert.include(remove.detail, "custom executable");
+      assert.include(start.detail, "its own program");
+      assert.include(remove.detail, "its own program");
       const observed = yield* Stream.runCollect(harness.router.subscribe({ instanceId }));
       assert.deepEqual(Array.from(observed), [state]);
       assert.deepEqual(harness.calls, []);
@@ -285,7 +285,7 @@ describe("provider installation routing", () => {
       });
       assert.include(
         (yield* Effect.flip(harness.router.start({ instanceId: codexId }))).detail,
-        "Choose managed setup",
+        "Codex you installed yourself",
       );
       assert.deepEqual(harness.calls, []);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),

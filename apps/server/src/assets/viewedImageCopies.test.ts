@@ -113,4 +113,22 @@ describe("viewedImageCopies", () => {
       "/tmp/from-url.gif",
     ]);
   });
+
+  it("keeps a picture whose name holds parentheses, as a second download's does", () => {
+    const text =
+      "![one](/tmp/chart(1).png) and [two](/tmp/shots(old)/b(2).jpg), (![c](/tmp/c.png))";
+    expect(linkedImagePaths(text, "/Users/someone")).toEqual([
+      "/tmp/chart(1).png",
+      "/tmp/shots(old)/b(2).jpg",
+      "/tmp/c.png",
+    ]);
+  });
+
+  it("keeps a # that is part of a picture's name, and drops one that starts a fragment", () => {
+    const text = "![one](</tmp/Chart #2.png>) ![two](/tmp/icons.svg#logo) [code](/tmp/a.ts#L10)";
+    expect(linkedImagePaths(text, "/Users/someone")).toEqual([
+      "/tmp/Chart #2.png",
+      "/tmp/icons.svg",
+    ]);
+  });
 });

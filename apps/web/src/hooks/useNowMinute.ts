@@ -76,3 +76,8 @@ export function useNowMinuteValue<T extends string | number | boolean>(
   const snapshot = () => select(Date.parse(`${getSnapshot()}:00.000Z`));
   return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
+
+/** Local midnight that began today. Changes only when the day does, for "Today" and "Yesterday". */
+export function useTodayStartMs(): number {
+  return useNowMinuteValue((nowMs) => new Date(nowMs).setHours(0, 0, 0, 0));
+}

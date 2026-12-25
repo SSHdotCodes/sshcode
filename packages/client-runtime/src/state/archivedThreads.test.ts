@@ -41,7 +41,7 @@ it("does not expose an archived snapshot failure message", () => {
 
   expect(registry.get(snapshotsAtom(makeArchivedThreadsEnvironmentKey([environmentId])))).toEqual({
     snapshots: [],
-    error: "Failed to load archived threads.",
+    error: "Could not load archived threads.",
     failedEnvironmentIds: [environmentId],
     isLoading: false,
   });

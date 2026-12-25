@@ -12,6 +12,7 @@ import {
   needsYouPictures,
   needsYouPlanThreadIds,
   needsYouRefreshKey,
+  needsYouResetLabel,
   needsYouContinuation,
   waitedLabel,
   withoutResolved,
@@ -46,6 +47,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useAssetUrls } from "../../assets/assetUrls";
 import { useNowMinute } from "../../hooks/useNowMinute";
+import { ignoreSecondClick } from "../../lib/secondClick";
 import { cn, randomUUID } from "../../lib/utils";
 import { deriveProviderInstanceEntries, type ProviderInstanceEntry } from "../../providerInstances";
 import { useEnvironmentShellLoaded, useServerConfigs, useThreadShells } from "../../state/entities";
@@ -54,7 +56,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { sendOnce, sentMessageIds } from "../../state/sendOnce";
+import { runScheduleOnce, sendOnce, sentMessageIds } from "../../state/sendOnce";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { ExpandedImageDialog } from "../chat/ExpandedImageDialog";
 import { expandedImageKey, type ExpandedImagePreview } from "../chat/ExpandedImagePreview";
@@ -105,7 +107,9 @@ function NeedsYouSource(props: {
     ),
   );
   const refreshKey = useMemo(() => needsYouRefreshKey(shells), [shells]);
-  const lastRefreshKey = useRef(refreshKey);
+  // The chat list may still hold an answer from before Overview opened; that one is asked again.
+  const answeredBefore = query.isSuccess || query.error !== null;
+  const lastRefreshKey = useRef(answeredBefore ? null : refreshKey);
   const { refresh } = query;
   useEffect(() => {
     if (lastRefreshKey.current === refreshKey) return;
@@ -155,7 +159,7 @@ export function NeedsYouList(props: {
   /** Overview decides once for all its sections; alone, the list decides from its own rows. */
   readonly namesComputers?: boolean;
 }) {
-  const environmentIds = useConnectedEnvironmentIds();
+  const connectedIds = useConnectedEnvironmentIds();
   const shells = useThreadShells();
   const configs = useServerConfigs();
   const nowMinute = useNowMinute();
@@ -166,6 +170,8 @@ export function NeedsYouList(props: {
   const onSourceChange = useCallback((environmentId: EnvironmentId, next: EnvironmentSources) => {
     setSources((current) => {
       const previous = current.get(environmentId);
+      // A computer that comes back is read again; until it answers, what it said before stands.
+      if (previous?.ready === true && !next.ready) return current;
       if (
         previous?.items === next.items &&
         previous.ready === next.ready &&
@@ -185,6 +191,18 @@ export function NeedsYouList(props: {
     }
     return grouped;
   }, [shells]);
+
+  // A computer that drops out for a moment keeps its rows, so the list neither says that nothing
+  // is waiting nor jumps up and down under the pointer.
+  const environmentIds = useMemo(
+    () => [
+      ...connectedIds,
+      ...[...sources.keys()].filter(
+        (id) => !connectedIds.includes(id) && shellsByEnvironment.has(id),
+      ),
+    ],
+    [connectedIds, shellsByEnvironment, sources],
+  );
 
   const [resolved, setResolved] = useState<ReadonlySet<string>>(() => new Set());
   const [errors, setErrors] = useState<ReadonlyMap<string, string>>(() => new Map());
@@ -254,10 +272,19 @@ export function NeedsYouList(props: {
     }
   };
 
-  // Row keys carry the request, run or task they are about, so a key never comes back.
+  // Row keys carry the request, run or task they are about, so a key never comes back. Only the
+  // count of held messages does, and `withoutResolved` knows that.
   const act = async (row: NeedsYouRow, action: NeedsYouAction) => {
     if (action.type === "open") return open(row);
-    if (action.type === "sign-in") return void navigate({ to: "/settings/providers" });
+    if (action.type === "sign-in") {
+      return void navigate({
+        to: "/settings/providers",
+        search: {
+          environmentId: row.environmentId,
+          ...(row.providerInstanceId ? { instanceId: row.providerInstanceId } : {}),
+        },
+      });
+    }
     if (action.type === "outside-agent") return setReviewing(row.environmentId);
     const { environmentId } = row;
     const threadId = row.threadId;
@@ -315,7 +342,12 @@ export function NeedsYouList(props: {
       } else if (action.type === "answer" && threadId && row.item?.requestId) {
         result = await respondToUserInput({
           environmentId,
-          input: { threadId, requestId: row.item.requestId, answers: needsYouAnswers(action) },
+          input: {
+            threadId,
+            requestId: row.item.requestId,
+            answers: needsYouAnswers(action),
+            resendAfterSocketLoss: true,
+          },
         });
       } else if ((action.type === "retry" || action.type === "continue") && row.shell) {
         const continuation = needsYouContinuation(row);
@@ -342,7 +374,9 @@ export function NeedsYouList(props: {
           });
         });
       } else if (action.type === "run-now" && row.scheduledTask) {
-        result = await runNow({ environmentId, input: { id: row.scheduledTask.id } });
+        result = await runScheduleOnce(environmentId, row.scheduledTask.id, (input) =>
+          runNow({ environmentId, input }),
+        );
       }
     } finally {
       setBusy((current) => {
@@ -395,7 +429,7 @@ export function NeedsYouList(props: {
       data-overview-section="needs"
       className="scroll-mt-4 @container/needs-you flex flex-col gap-6 empty:hidden"
     >
-      {environmentIds.map((environmentId) => (
+      {connectedIds.map((environmentId) => (
         <NeedsYouSource
           key={environmentId}
           environmentId={environmentId}
@@ -408,7 +442,7 @@ export function NeedsYouList(props: {
           <h2 id="needs-you-heading" className="text-sm font-medium">
             Needs you
           </h2>
-          <ul className={OVERVIEW_LIST_CLASS}>
+          <ul className={OVERVIEW_LIST_CLASS} onClickCapture={ignoreSecondClick}>
             {current.map(renderRequest)}
             {props.checks}
           </ul>
@@ -428,7 +462,7 @@ export function NeedsYouList(props: {
             <span className="ml-auto tabular-nums">{olderCount}</span>
           </button>
           {showEarlier ? (
-            <ul className={OVERVIEW_LIST_CLASS}>
+            <ul className={OVERVIEW_LIST_CLASS} onClickCapture={ignoreSecondClick}>
               {earlier.map(renderRequest)}
               {props.stuckRows}
             </ul>
@@ -463,11 +497,6 @@ function OutsideAgentReview(props: { environmentId: EnvironmentId; onDone: () =>
       onLater={props.onDone}
     />
   );
-}
-
-function resetLabel(resetsAt: number, now: number): string {
-  if (resetsAt <= now) return "Limit has reset";
-  return `Resets ${new Date(resetsAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
 }
 
 const NeedsYouRowView = memo(function NeedsYouRowView(props: {
@@ -568,7 +597,7 @@ const NeedsYouRowView = memo(function NeedsYouRowView(props: {
       >
         <p className="line-clamp-2 text-sm break-words text-muted-foreground">
           {needsYouDetailText(row)}
-          {row.resetsAt !== null ? ` · ${resetLabel(row.resetsAt, now)}` : null}
+          {row.resetsAt !== null ? ` · ${needsYouResetLabel(row.resetsAt, now)}` : null}
         </p>
         {error ? (
           <p role="alert" className="mt-0.5 text-xs text-destructive-foreground">

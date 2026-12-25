@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  buildReviewCommentPatch,
   countReviewCommentContexts,
   formatReviewCommentContext,
   formatReviewSelectedRangeLabel,
@@ -202,5 +203,22 @@ describe("review selected range label", () => {
         ],
       }),
     ).toBe("2 lines");
+  });
+});
+
+describe("buildReviewCommentPatch", () => {
+  it("quotes the blank line a comment is on", () => {
+    const patch = buildReviewCommentPatch({
+      id: "comment",
+      sectionId: "turn:1",
+      sectionTitle: "Turn 1",
+      filePath: "notes.txt",
+      startIndex: 4,
+      endIndex: 4,
+      rangeLabel: "5",
+      text: "Remove this.",
+      diff: "@@ -5,1 +5,1 @@\n ",
+    });
+    expect(patch.split("\n").slice(-2)).toEqual(["@@ -5,1 +5,1 @@", " "]);
   });
 });

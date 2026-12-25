@@ -6,6 +6,8 @@ import {
   ThreadId,
   type OrchestrationV2Run,
 } from "@t3tools/contracts";
+import { ConnectionTransientError } from "@t3tools/client-runtime/connection";
+import * as Cause from "effect/Cause";
 import { act, createContext, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -19,6 +21,7 @@ type RecoveryRun = Pick<OrchestrationV2Run, "id" | "status" | "modelSelection"> 
   };
 };
 const harness = vi.hoisted(() => ({
+  ids: 0,
   allowed: true,
   latest: null as null | { runId: RunId; status: OrchestrationV2Run["status"] },
   detail: null as null | {
@@ -53,7 +56,7 @@ vi.mock("../../state/threads", () => ({
 }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => harness.start }));
 vi.mock("expo-clipboard", () => ({ getStringAsync: () => harness.paste() }));
-vi.mock("../../lib/uuid", () => ({ uuidv4: () => "retry-message" }));
+vi.mock("../../lib/uuid", () => ({ uuidv4: () => `retry-message-${++harness.ids}` }));
 vi.mock("../../lib/openExternalUrl", () => ({ tryOpenExternalUrl: vi.fn() }));
 vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
@@ -234,6 +237,7 @@ it("saves before retrying with the failed model and existing turn modes, then cl
   expect(harness.start).toHaveBeenCalledExactlyOnceWith({
     environmentId: threadRef.environmentId,
     input: {
+      commandId: expect.any(String),
       threadId: threadRef.threadId,
       continueWorkOfRunId: runId,
       message: { messageId: expect.any(String), role: "user", text: "Continue.", attachments: [] },
@@ -271,6 +275,28 @@ it("can retry after a saved key without saving it again", async () => {
   await act(async () => button("Retry").click());
   expect(harness.replace).toHaveBeenCalledOnce();
   expect(harness.start).toHaveBeenCalledTimes(2);
+});
+it("sends the same message again when the connection took the answer, and a new one after a refusal", async () => {
+  const failure = (error: unknown) => ({ _tag: "Failure" as const, cause: Cause.fail(error) });
+  harness.start
+    .mockResolvedValueOnce(
+      failure(new ConnectionTransientError({ reason: "timeout", detail: "No answer." })),
+    )
+    .mockResolvedValueOnce(failure(new Error("The chat is busy.")));
+  open();
+  enter("test-replacement-key");
+  await act(async () => button("Save and retry").click());
+  await act(async () => button("Retry").click());
+  await act(async () => button("Retry").click());
+  const sent = harness.start.mock.calls.map((call) => {
+    const { input } = call[0] as {
+      input: { commandId: string; message: { messageId: string } };
+    };
+    return [input.commandId, input.message.messageId];
+  });
+  expect(sent).toHaveLength(3);
+  expect(sent[1]).toEqual(sent[0]);
+  expect(sent[2]).not.toEqual(sent[1]);
 });
 it("clears a dismissed key and does not retry a save completed after closing", async () => {
   const save = deferred<{ _tag: "Success" }>();

@@ -257,6 +257,13 @@ it.effect.each([
     { threadId: fullAccessThreadId },
     "runtime_mode_escalation_denied",
   ],
+  // The address of a chat on this computer names it, so the same limits hold.
+  [
+    "writes_threads",
+    supervised,
+    { threadId: `http://127.0.0.1:3773/environment/${fullAccessThreadId}` },
+    "runtime_mode_escalation_denied",
+  ],
   // A thread that does not exist is the tool's to report.
   ["writes_threads", supervised, { threadId: "thread:missing" }, "ran"],
 
@@ -292,6 +299,7 @@ it.effect.each([
         Layer.mock(ThreadManagement.ThreadManagementService)({
           getThreadShell: (threadId) => Effect.succeed(shells.get(threadId) ?? null),
           getOwnSubagentIds: () => Effect.succeed([]),
+          mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) => {
             const shell = shells.get(threadId);
             return shell === undefined

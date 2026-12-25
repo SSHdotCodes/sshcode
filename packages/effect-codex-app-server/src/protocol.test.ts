@@ -297,6 +297,27 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
       }),
   );
 
+  it.effect("never sends half an emoji, which Codex would drop without an answer", () =>
+    Effect.gen(function* () {
+      const { stdio, output } = yield* makeInMemoryStdio();
+      const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({ stdio });
+      const params = {
+        cut: "Ship it 🚀".slice(0, -1),
+        whole: "Ship it 🚀",
+        tail: "🚀".slice(1),
+        // Text about such an escape is no half character.
+        written: "\\ud83d and \\\\ud83d",
+      };
+      yield* transport.notify("turn/start", params);
+      const line = yield* Queue.take(output);
+      assert.notMatch(line.replaceAll("\\\\", ""), /\\ud[89a-f]/);
+      assert.deepEqual(yield* decodeJson(line), {
+        method: "turn/start",
+        params: { ...params, cut: "Ship it \uFFFD", tail: "\uFFFD" },
+      });
+    }),
+  );
+
   it.effect("routes a large notification fragmented across thousands of input chunks", () =>
     Effect.gen(function* () {
       const { stdio, input, output } = yield* makeInMemoryStdio();
@@ -543,6 +564,7 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
   it.effect.each([
     "warning: codex shim update available",
     encodeUnknownJsonString({ unexpected: true }),
+    "{\n  port: 1\n}",
   ])("keeps a pending request alive after a stray stdout line: %s", (strayLine) =>
     Effect.gen(function* () {
       const { stdio, input, output } = yield* makeInMemoryStdio();
@@ -576,16 +598,15 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
     }),
   );
 
-  it.effect("resets the stray line limit after a valid notification", () =>
+  it.effect("has no stray line limit after a valid notification", () =>
     Effect.gen(function* () {
       const { stdio, input, output } = yield* makeInMemoryStdio();
       const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({ stdio });
       const response = yield* transport.request("thread/start", {}).pipe(Effect.forkScoped);
       yield* Queue.take(output);
-      const noise = encoder.encode("warning\n".repeat(100));
-      yield* Queue.offer(input, noise);
+      yield* Queue.offer(input, encoder.encode("warning\n".repeat(100)));
       yield* Queue.offer(input, encodeJsonl({ method: "initialized" }));
-      yield* Queue.offer(input, noise);
+      yield* Queue.offer(input, encoder.encode("+ installed a package\n".repeat(500)));
       yield* Queue.offer(input, encodeJsonl({ id: 1, result: { ok: true } }));
       assert.deepEqual(yield* Fiber.join(response), { ok: true });
     }),
@@ -1153,7 +1174,7 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
       yield* Queue.take(output);
 
       yield* Queue.end(input);
-      yield* TestClock.adjust("249 millis");
+      yield* TestClock.adjust("1999 millis");
       assert.isUndefined(pending.pollUnsafe());
       yield* TestClock.adjust("1 millis");
 
@@ -1308,7 +1329,10 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
     }),
   );
 
-  it.effect("reports a process exit that follows input end", () =>
+  it.effect.each([
+    { after: "a whole message", lastWords: '{"method":"x/a"}\n' },
+    { after: "half a message", lastWords: '{"id":1,"result":{"te' },
+  ])("reports a process exit that follows input end after $after", ({ lastWords }) =>
     Effect.gen(function* () {
       const { stdio, input } = yield* makeInMemoryStdio();
       const exitError = new CodexError.CodexAppServerProcessExitedError({ code: 1, pid: 123 });
@@ -1320,8 +1344,9 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
         onTermination: (error) => Deferred.succeed(termination, error).pipe(Effect.asVoid),
       });
 
+      yield* Queue.offer(input, encoder.encode(lastWords));
       yield* Queue.end(input);
-      yield* TestClock.adjust("100 millis");
+      yield* TestClock.adjust("1 second");
       yield* Deferred.succeed(exited, exitError);
 
       assert.strictEqual(yield* Deferred.await(termination), exitError);

@@ -34,6 +34,7 @@ export function DeviceLoadingView(props: {
         {!props.error ? (
           <div
             className="flex w-24 gap-1"
+            role="img"
             aria-label={
               props.stage === "opening" ? "Step 1 of 2: open device" : "Step 2 of 2: connect video"
             }

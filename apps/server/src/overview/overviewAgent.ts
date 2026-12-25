@@ -43,6 +43,7 @@ export const AGENT_SURFACE_T3_MCP_TOOLS: ReadonlyArray<string> = [
   "create_threads",
   "t3_thread_list",
   "t3_thread_read",
+  "t3_thread_search",
   "t3_thread_update",
   "t3_thread_send",
   "t3_thread_wait",

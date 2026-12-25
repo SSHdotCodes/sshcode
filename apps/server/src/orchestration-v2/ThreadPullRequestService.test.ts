@@ -95,6 +95,30 @@ describe("ThreadPullRequestServiceV2 project guard", () => {
     }),
   );
 
+  it.each([
+    ["gitlab.com/team/repo", "altssh.gitlab.com/team/repo", true],
+    ["dev.azure.com/org/app/_git/repo", "ssh.dev.azure.com/v3/org/app/repo", true],
+    ["github.com/team/repo", "github.com/fork/repo", false],
+    [null, "github.com/team/repo", false],
+  ])("compares %s with a project at %s", (repositoryKey, canonicalKey, matches) => {
+    expect(
+      ThreadPullRequestService.pullRequestMatchesProject(
+        { repositoryKey },
+        { repositoryIdentity: { canonicalKey } },
+      ),
+    ).toBe(matches);
+  });
+
+  it("takes a branch's Forgejo pull request for the project's own", () => {
+    const url = "https://codeberg.org/team/project/pulls/42";
+    expect(
+      ThreadPullRequestService.pullRequestMatchesProject(
+        { repositoryKey: GitManager.pullRequestRepositoryKey(url) },
+        { repositoryIdentity: { canonicalKey: "codeberg.org/team/project" } },
+      ),
+    ).toBe(true);
+  });
+
   it("rejects a pull-request result when the project root changes before dispatch", () => {
     const currentProject = Option.some({
       workspaceRoot: "/workspace/replaced",

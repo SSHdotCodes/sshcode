@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -32,6 +36,9 @@ import {
   withPathDirectoryListings,
   type WindowsShellEnvironmentReader,
 } from "./shell.ts";
+import { useTempDirs } from "./testing/tempDirs.ts";
+
+const makeTempDir = useTempDirs();
 
 const withWindowsEnvironmentMocks = <A, E, R>(
   effect: Effect.Effect<A, E, R>,
@@ -86,7 +93,61 @@ describe("readEnvironmentFromLoginShell probe", () => {
     expect(args?.[1]).toContain("printenv PATH || true");
     expect(args?.[1]).toContain("__T3CODE_ENV_PATH_START__");
     expect(args?.[1]).toContain("__T3CODE_ENV_PATH_END__");
-    expect(options).toEqual({ encoding: "utf8", timeout: 5000 });
+    expect(options).toEqual({ encoding: "utf8", timeout: 5000, killSignal: "SIGKILL" });
+  });
+
+  it.skipIf(NodePath.sep === "\\")("gives up on time when a shell startup file hangs", () => {
+    const directory = makeTempDir("t3-shell-hang-");
+    const shell = NodePath.join(directory, "hanging-shell");
+    const finished = NodePath.join(directory, "finished");
+    // Interactive shells ignore SIGTERM the same way.
+    NodeFS.writeFileSync(shell, `#!/bin/sh\ntrap '' TERM\nsleep 2\n: > '${finished}'\n`, {
+      mode: 0o755,
+    });
+
+    expect(() =>
+      readEnvironmentFromLoginShell(shell, ["PATH"], (file, args, options) =>
+        NodeChildProcess.execFileSync(file, args, { ...options, timeout: 200 }),
+      ),
+    ).toThrow();
+    expect(NodeFS.existsSync(finished)).toBe(false);
+  });
+});
+
+describe.skipIf(NodePath.sep === "\\")("readEnvironmentFromLoginShell with a real shell", () => {
+  it("does not wait for a program that a startup file left running", () => {
+    const directory = makeTempDir("t3-shell-left-running-");
+    const shell = NodePath.join(directory, "shell");
+    const pid = NodePath.join(directory, "pid");
+    // Called as `shell -ilc <command>`.
+    NodeFS.writeFileSync(
+      shell,
+      `#!/bin/sh\nPATH="/from/startup-file:$PATH"\nexport PATH\nsleep 30 &\necho $! > '${pid}'\neval "$2"\n`,
+      { mode: 0o755 },
+    );
+    try {
+      expect(readEnvironmentFromLoginShell(shell, ["PATH"]).PATH).toMatch(/^\/from\/startup-file:/);
+    } finally {
+      process.kill(Number(NodeFS.readFileSync(pid, "utf8")));
+    }
+  });
+
+  it("still reads the shell when no temporary file can be made", () => {
+    const directory = makeTempDir("t3-shell-no-temp-");
+    const shell = NodePath.join(directory, "shell");
+    NodeFS.writeFileSync(
+      shell,
+      `#!/bin/sh\nPATH="/from/startup-file:$PATH"\nexport PATH\neval "$2"\n`,
+      {
+        mode: 0o755,
+      },
+    );
+    vi.stubEnv("TMPDIR", NodePath.join(directory, "missing"));
+    try {
+      expect(readEnvironmentFromLoginShell(shell, ["PATH"]).PATH).toMatch(/^\/from\/startup-file:/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 

@@ -24,7 +24,7 @@ export function observationCharacterLimit(maxChars?: number): number {
 /** Keep whole native lines, including their refs; never turn a partial ref into a usable target. */
 function boundLines(text: string, maxChars: number) {
   const lines = text.split("\n");
-  if (text.length <= maxChars) return { text, omittedLines: 0 };
+  if (text.length <= maxChars) return { text, omittedLines: 0, shortened: false };
   // Native status hints are trailing lines, so reserve room before trimming the tree.
   let hintStart = lines.length;
   while (
@@ -38,14 +38,22 @@ function boundLines(text: string, maxChars: number) {
   const available = keepHints ? maxChars - hints.join("\n").length - 1 : maxChars;
   let length = 0;
   let count = 0;
-  for (const line of body) {
-    const next = length + line.length + (count === 0 ? 0 : 1);
+  // A line that can never fit is shortened, with its ref: stopping there hides every control after it.
+  const longest = Math.floor(available / 2);
+  let shortened = false;
+  for (const [index, line] of body.entries()) {
+    if (line.length >= available && longest >= 200) {
+      const head = line.slice(0, longest).replace(/[\uD800-\uDBFF]$/u, "");
+      shortened = true;
+      body[index] = `${head}… [${line.length - head.length} characters left out]`;
+    }
+    const next = length + body[index]!.length + (count === 0 ? 0 : 1);
     if (next > available) break;
     length = next;
     count++;
   }
   const kept = [...body.slice(0, count), ...(keepHints ? hints : [])];
-  return { text: kept.join("\n"), omittedLines: lines.length - kept.length };
+  return { text: kept.join("\n"), omittedLines: lines.length - kept.length, shortened };
 }
 
 /** A bounded cache allows diffs only against a baseline actually returned to this lease. */
@@ -73,7 +81,7 @@ export function makeComputerObservations(
       }
       const bounded = boundLines(input.text, observationCharacterLimit(input.maxChars));
       const omittedLines = bounded.omittedLines + (input.omittedLines ?? 0);
-      const truncated = input.truncated === true || omittedLines > 0;
+      const truncated = input.truncated === true || bounded.shortened || omittedLines > 0;
       const candidate = input.since === undefined ? undefined : baselines.get(input.since);
       const baseline = candidate?.scope === input.scope ? candidate : undefined;
       const snapshotId = `observation-${++sequence}`;

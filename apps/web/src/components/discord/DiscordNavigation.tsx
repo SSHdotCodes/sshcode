@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { CLAUDE_RC_TAB, type EnvironmentMachineKind } from "@t3tools/contracts";
 import {
   PanelLeftCloseIcon,
@@ -92,12 +93,13 @@ export function DiscordServerRail({
   canCreate: boolean;
 }) {
   const { toggleSidebar } = useSidebar();
+  const privateLabel = usePrivacyLabel();
   const entries = [{ tab: null, ...home }, ...servers];
   return (
     <nav ref={ref} className="dc-server-rail" aria-label="Servers" onKeyDown={moveRailFocus}>
       {entries.map((server, index) => {
         const key = server.tab?.key ?? "";
-        const label = server.tab?.name ?? "Home";
+        const label = server.tab ? privateLabel("Tab", server.tab.key, server.tab.name) : "Home";
         return (
           <div className="dc-server-slot" key={key}>
             {index === 1 ? <div className="dc-rail-separator" /> : null}
@@ -221,7 +223,7 @@ export function DiscordMachineHeader({
             {terminal
               ? "Terminal session"
               : server
-                ? `${server.threadKeys.size} chats`
+                ? `${server.threadKeys.size} chat${server.threadKeys.size === 1 ? "" : "s"}`
                 : "Every chat, across your computers"}
           </small>
         </span>
@@ -343,6 +345,7 @@ export function MachineFilterMenu({
                 {machine.needsYou > 0 ? (
                   <span
                     className="ml-auto pl-2 text-2xs text-muted-foreground tabular-nums"
+                    role="img"
                     aria-label={`${machine.needsYou} need you`}
                   >
                     {machine.needsYou}

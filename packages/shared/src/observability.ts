@@ -1,5 +1,9 @@
+// @effect-diagnostics nodeBuiltinImport:off -- The console shows objects as `inspect` does.
+import * as NodeUtil from "node:util";
+
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as Console from "effect/Console";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import type * as Exit from "effect/Exit";
@@ -19,6 +23,7 @@ import { Hex } from "effect/encoding";
 import { OtlpResource, OtlpTracer, OtlpSerialization } from "effect/observability";
 
 import { redactHttpAttribute, redactHttpUrl } from "./httpObservability.ts";
+import { isSecretField, sanitizeDiagnosticText, sanitizeDiagnosticValue } from "./secretText.ts";
 import { makeAsyncRotatingFileSink } from "./logging.ts";
 
 export const OtlpProtocol = Schema.Literals(["http/json", "http/protobuf"]);
@@ -357,6 +362,40 @@ export function truncateTraceAttributes(attributes: TraceAttributes): TraceAttri
   return truncated ?? attributes;
 }
 
+/**
+ * `Logger.consolePretty` without the keys and passwords that errors and commands quote: what is
+ * printed lands in log files, which people attach to bug reports. The link that signs in the first
+ * browser is printed to be opened, so `pairingUrl` stays whole.
+ */
+export const consoleLogger = (): Logger.Logger<unknown, void> => {
+  const pretty = Logger.consolePretty();
+  return Logger.make((options) => {
+    const target = options.fiber.getRef(Console.Console);
+    const clean = (args: ReadonlyArray<unknown>) =>
+      args.length === 2 &&
+      typeof args[0] === "string" &&
+      NodeUtil.stripVTControlCharacters(args[0]).trim() === "pairingUrl:"
+        ? args
+        : args.map((arg) => {
+            if (arg === null || (typeof arg !== "string" && typeof arg !== "object")) return arg;
+            const text = typeof arg === "string" ? arg : NodeUtil.inspect(arg);
+            const safe = sanitizeDiagnosticText(text);
+            return safe === text ? arg : safe;
+          });
+    const console: Console.Console = Object.create(target, {
+      log: { value: (...args: ReadonlyArray<unknown>) => target.log(...clean(args)) },
+      error: { value: (...args: ReadonlyArray<unknown>) => target.error(...clean(args)) },
+    });
+    const fiber: typeof options.fiber = Object.create(options.fiber, {
+      getRef: {
+        value: <A>(ref: Context.Reference<A>) =>
+          (ref as unknown) === Console.Console ? console : options.fiber.getRef(ref),
+      },
+    });
+    pretty.log({ ...options, fiber });
+  });
+};
+
 const TRACE_LOG_TEXT_MAX_LENGTH = 500;
 const TRACE_LOG_CAUSE_MAX_LENGTH = 2_000;
 
@@ -373,16 +412,50 @@ function truncateTraceLogString(value: string, length: number): string {
   return `${value.slice(0, end)}${TRACE_ATTRIBUTE_TRUNCATION_SUFFIX}`;
 }
 
+/**
+ * Errors and log lines quote commands, headers and server answers, so they lose more than URLs do.
+ * A failure is written once for each span it passes through: the last text is remembered.
+ */
+let lastFailureText = { text: "", safe: "" };
+function redactFailureText(text: string): string {
+  if (lastFailureText.text !== text) {
+    lastFailureText = { text, safe: sanitizeDiagnosticText(redactHttpUrl(text)) };
+  }
+  return lastFailureText.safe;
+}
+
+/** An event of a span is a log line; single-word fields can still carry a key or token. */
+const redactLogText = (text: string) => sanitizeDiagnosticText(redactHttpUrl(text));
+
+const redactLogAttribute = (key: string, value: unknown): unknown => {
+  if (typeof value === "string") {
+    if (isSecretField(key, value)) return "[REDACTED]";
+    if (/^(?:url\.query|http\.query)$/.test(key)) return redactHttpUrl(`?${value}`).slice(1);
+    return redactLogText(value);
+  }
+  if (value instanceof Error) {
+    const message = redactLogText(value.message);
+    const stack = value.stack === undefined ? undefined : redactLogText(value.stack);
+    if (message === value.message && stack === value.stack) return value;
+    const error = new Error(message);
+    error.name = value.name;
+    if (stack !== undefined) error.stack = stack;
+    else delete error.stack;
+    return error;
+  }
+  return sanitizeDiagnosticValue(redactHttpAttribute(key, value), key);
+};
+
 function traceLogMessageText(message: unknown): string {
   const value = Array.isArray(message) && message.length === 1 ? message[0] : message;
   return truncateTraceLogString(
-    redactHttpUrl(Inspectable.toStringUnknown(value)),
+    redactLogText(Inspectable.toStringUnknown(value)),
     TRACE_LOG_TEXT_MAX_LENGTH,
   );
 }
 
 function traceLogAttributeValue(key: string, value: unknown): unknown {
-  const normalized = normalizeJsonValue(redactHttpAttribute(key, value));
+  const normalized = normalizeJsonValue(redactLogAttribute(key, value));
   if (
     normalized === null ||
     typeof normalized === "boolean" ||
@@ -416,7 +489,7 @@ export const makeTraceLogLogger = (sink: TraceSink): Logger.Logger<unknown, void
     }
     if (cause.reasons.length > 0) {
       attributes.cause = truncateTraceLogString(
-        redactHttpUrl(Cause.pretty(cause)),
+        redactFailureText(Cause.pretty(cause)),
         TRACE_LOG_CAUSE_MAX_LENGTH,
       );
     }
@@ -722,7 +795,7 @@ class LocalFileSpan implements Tracer.Span {
     let traceExit: Exit.Exit<unknown, unknown> = isSuccess ? ExitRuntime.void : exit;
     if (!isSuccess) {
       const pretty = Cause.pretty(exit.cause);
-      const safe = redactHttpUrl(pretty);
+      const safe = redactFailureText(pretty);
       if (safe !== pretty) traceExit = ExitRuntime.die(new Error(safe));
     }
     this.status = {
@@ -762,12 +835,9 @@ class LocalFileSpan implements Tracer.Span {
 
   event(name: string, startTime: bigint, attributes?: Record<string, unknown>): void {
     const nextAttributes = Object.fromEntries(
-      Object.entries(attributes ?? {}).map(([key, value]) => [
-        key,
-        redactHttpAttribute(key, value),
-      ]),
+      Object.entries(attributes ?? {}).map(([key, value]) => [key, redactLogAttribute(key, value)]),
     );
-    const safeName = redactHttpUrl(name);
+    const safeName = redactLogText(name);
     this.events.push([safeName, startTime, nextAttributes]);
     this.delegate.event(safeName, startTime, nextAttributes);
   }
@@ -809,8 +879,12 @@ export const makeLocalFileTracer = Effect.fn("makeLocalFileTracer")(function* (
 
   const routineNames = options.routineSpanNames ?? new Set<string>();
   const routineMaxNanos = BigInt(Math.round((options.routineSpanMinDurationMs ?? 0) * 1_000_000));
+  // A span that carries a log line did something worth keeping. Effect also marks the commit of
+  // each SQL transaction on its span, which is no such line.
   const isRoutine = (span: LocalFileSpan, durationNanos: bigint) =>
-    durationNanos < routineMaxNanos && routineNames.has(span.name);
+    durationNanos < routineMaxNanos &&
+    routineNames.has(span.name) &&
+    span.events.every(([name]) => name.startsWith("effect.sql.transaction."));
 
   return Tracer.make({
     span(spanOptions) {

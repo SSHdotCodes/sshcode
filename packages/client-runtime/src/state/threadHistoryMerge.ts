@@ -100,10 +100,17 @@ function interleavePage(
 export function mergeOlderHistoryIntoProjection(
   projection: OrchestrationV2ThreadProjection,
   olderItems: ReadonlyArray<OrchestrationV2ProjectedTurnItem>,
+  olderCheckpoints: OrchestrationV2ThreadProjection["checkpoints"] = [],
 ): OrchestrationV2ThreadProjection {
   if (olderItems.length === 0) {
     return projection;
   }
+  const knownCheckpoints = new Set(projection.checkpoints.map(({ id }) => id));
+  const addedCheckpoints = olderCheckpoints.filter(({ id }) => !knownCheckpoints.has(id));
+  const checkpoints =
+    addedCheckpoints.length === 0
+      ? projection.checkpoints
+      : [...addedCheckpoints, ...projection.checkpoints];
 
   const currentByKey = new Map(
     projection.visibleTurnItems.map((row) => [projectedItemKey(row), row]),
@@ -147,7 +154,9 @@ export function mergeOlderHistoryIntoProjection(
     )
       turnItemById.set(String(row.sourceItemId), row.item);
   }
-  if (page.length === 0) return projection;
+  const withCheckpoints =
+    checkpoints === projection.checkpoints ? projection : { ...projection, checkpoints };
+  if (page.length === 0) return withCheckpoints;
   // Server page order fills gaps between rows from a partial conversation load.
   // Existing rows supply live values; rows outside this range keep their order.
   const current = projection.visibleTurnItems;
@@ -169,9 +178,9 @@ export function mergeOlderHistoryIntoProjection(
     visible.length === projection.visibleTurnItems.length &&
     visible.every((row, index) => row === projection.visibleTurnItems[index])
   )
-    return projection;
+    return withCheckpoints;
   return {
-    ...projection,
+    ...withCheckpoints,
     turnItems: [...turnItemById.values()],
     visibleTurnItems: renumberVisible(visible),
   };
@@ -242,8 +251,15 @@ export function keepOlderHistory(
   const start = rows.findIndex((row) => projectedItemKey(row) === key);
   if (start <= 0) return null;
   const older = settleMissedItems(rows.slice(0, start), snapshot.nodes);
+  const olderCheckpointIds = new Set(
+    older.flatMap(({ item }) => (item.type === "checkpoint" ? [item.checkpointId] : [])),
+  );
   return {
-    projection: mergeOlderHistoryIntoProjection(snapshot, older),
+    projection: mergeOlderHistoryIntoProjection(
+      snapshot,
+      older,
+      previous.projection.checkpoints.filter(({ id }) => olderCheckpointIds.has(id)),
+    ),
     history: { ...previous.history, error: null, latestLocalTurnOrdinal },
   };
 }

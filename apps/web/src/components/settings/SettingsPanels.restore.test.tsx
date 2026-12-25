@@ -1,10 +1,17 @@
-import { DEFAULT_UNIFIED_SETTINGS, type UnifiedSettings } from "@t3tools/contracts";
+import {
+  DEFAULT_CLIENT_SETTINGS,
+  DEFAULT_UNIFIED_SETTINGS,
+  type UnifiedSettings,
+} from "@t3tools/contracts";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { reactHookHarness as hooks } from "../../test/reactHookHarness";
 
 const state = vi.hoisted(() => ({
   settings: null as UnifiedSettings | null,
+  /** The settings of a second selected computer. */
+  other: null as UnifiedSettings | null,
+  scope: "all",
   update: vi.fn(),
   updateShared: vi.fn(),
   confirm: vi.fn(),
@@ -32,6 +39,20 @@ vi.mock("@effect/atom-react", async (importOriginal) => ({
 vi.mock("../../hooks/useSettings", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../hooks/useSettings")>()),
   useUpdateEnvironmentSettings: () => state.updateShared,
+  useClientSettings: () =>
+    Object.fromEntries(
+      Object.keys(DEFAULT_CLIENT_SETTINGS).map((key) => [
+        key,
+        state.settings?.[key as keyof UnifiedSettings],
+      ]),
+    ),
+}));
+vi.mock("./SettingsScopeContext", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./SettingsScopeContext")>()),
+  useSettingsScope: () => ({
+    scope: { kind: state.scope },
+    targets: [state.settings, state.other].flatMap((settings) => (settings ? [{ settings }] : [])),
+  }),
 }));
 
 vi.mock("../../hooks/useTheme", async (importOriginal) => ({
@@ -52,7 +73,6 @@ vi.mock("../../hooks/useTheme", async (importOriginal) => ({
 
 vi.mock("./useScopedSettings", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./useScopedSettings")>()),
-  useScopedSettings: () => state.settings,
   useUpdateScopedSettings: () => state.update,
 }));
 
@@ -67,6 +87,8 @@ beforeEach(() => {
   hooks.reset();
   vi.clearAllMocks();
   state.settings = { ...DEFAULT_UNIFIED_SETTINGS };
+  state.other = null;
+  state.scope = "all";
   state.confirm.mockResolvedValue(true);
 });
 
@@ -142,6 +164,28 @@ describe("restoring V2 settings", () => {
     await restore.restoreDefaults();
 
     expect(state.update.mock.calls[0]?.[0].keepAwakeWhileWorking).toBe(true);
+  });
+
+  it("names a setting that only another selected computer has changed", async () => {
+    state.settings = { ...DEFAULT_UNIFIED_SETTINGS, wordWrap: !DEFAULT_UNIFIED_SETTINGS.wordWrap };
+    state.other = { ...DEFAULT_UNIFIED_SETTINGS, autoResumeLimitedThreads: true };
+    hooks.beginRender();
+    const restore = useSettingsRestore();
+    // The write below reaches every selected computer, so the question must say so.
+    expect(restore.changedSettingLabels).toEqual(["Word wrap", "Continue stopped chats"]);
+    await restore.restoreDefaults();
+    expect(state.update.mock.calls[0]?.[0].autoResumeLimitedThreads).toBe(false);
+  });
+
+  it("does not promise to reset a computer's settings while one project is picked", () => {
+    state.scope = "project";
+    state.settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      autoResumeLimitedThreads: true,
+      wordWrap: !DEFAULT_UNIFIED_SETTINGS.wordWrap,
+    };
+    hooks.beginRender();
+    expect(useSettingsRestore().changedSettingLabels).toEqual(["Word wrap"]);
   });
 
   it("does not reset settings after cancellation", async () => {

@@ -42,6 +42,7 @@ import {
   inferProjectTitleFromPath,
   isWindowsPlatform,
 } from "@t3tools/client-runtime/state/projects";
+import { gitFailureDescription } from "@t3tools/client-runtime/state/vcs";
 import {
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
@@ -1107,7 +1108,7 @@ export function AddProjectNewScreen(props: { readonly environmentId?: string | s
           if (AsyncResult.isFailure(publishResult)) {
             Alert.alert(
               `Could not create the ${publishTarget.definition.label} repository`,
-              errorMessage(Cause.squash(publishResult.cause)),
+              gitFailureDescription(Cause.squash(publishResult.cause)),
             );
           }
         });

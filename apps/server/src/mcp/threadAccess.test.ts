@@ -557,6 +557,25 @@ it("parseThreadReference URL-decodes t3-context:// and t3-thread:// URIs and pre
   });
 });
 
+it.effect("a chat's address names it only on the computer that address is for", () =>
+  Effect.gen(function* () {
+    const threads = yield* ThreadManagement.ThreadManagementService.pipe(
+      Effect.provide(
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadShell: (id) =>
+            Effect.succeed(id === "thread-1" ? ({ id, deletedAt: null } as never) : null),
+        }),
+      ),
+    );
+    const here = EnvironmentId.make("env-here");
+    const resolve = (reference: string) =>
+      resolveTaskThreadReference(threads, undefined, reference as never, here);
+    expect(yield* resolve("https://box.example/env-here/thread-1")).toBe("thread-1");
+    const elsewhere = "https://box.example/env-other/thread-1";
+    expect(yield* resolve(elsewhere)).toBe(elsewhere);
+  }),
+);
+
 it.effect("resolveTaskThreadReference treats blank decoded URIs as no match without throwing", () =>
   Effect.gen(function* () {
     const threads = yield* ThreadManagement.ThreadManagementService.pipe(

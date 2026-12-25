@@ -34,7 +34,10 @@ import type { ReviewCommentContext } from "~/reviewCommentContext";
 import { pullRequestEnvironment } from "~/state/pullRequests";
 
 import { toastManager } from "../ui/toast";
-import { OFF_HEAD_PULL_REQUEST_CHECKOUT_TOAST } from "./pullRequestCheckoutToast";
+import {
+  OFF_HEAD_PULL_REQUEST_CHECKOUT_TOAST,
+  pullRequestCheckoutFailedToast,
+} from "./pullRequestCheckoutToast";
 import { handoffPrompt, handoffReviewComments, readableFailure } from "./pullRequestDetail.logic";
 import { pullRequestEntryKey, type EnvironmentPullRequestEntry } from "./pullRequestList.logic";
 
@@ -94,22 +97,22 @@ const ACTION_SUCCESS_LABELS: Record<PullRequestAction, string> = {
 };
 
 /** Said as the thing that did not happen, rather than as the operation that returned an error. */
-const ACTION_FAILURE_LABELS: Record<PullRequestAction, string> = {
+export const ACTION_FAILURE_LABELS: Record<PullRequestAction, string> = {
   merge: "Could not merge this pull request",
   ready: "Could not mark this ready for review",
   draft: "Could not convert this to a draft",
   close: "Could not close this pull request",
   reopen: "Could not reopen this pull request",
   "update-branch": "Could not update this branch",
-  "enable-auto-merge": "Could not enable auto-merge",
-  "disable-auto-merge": "Could not disable auto-merge",
+  "enable-auto-merge": "Could not turn on auto-merge",
+  "disable-auto-merge": "Could not turn off auto-merge",
   revert: "Could not open a revert pull request",
   "delete-branch": "Could not delete this branch",
   "approve-workflows": "Could not approve workflows",
 };
 
 /** What to try, for the times the host says only that it refused. */
-const ACTION_FAILURE_HINTS: Record<PullRequestAction, string> = {
+export const ACTION_FAILURE_HINTS: Record<PullRequestAction, string> = {
   merge:
     "The host refused the merge. Check that you have write access, that the checks it requires have passed, and that the branch is not conflicting.",
   ready: "The host refused it. Check that you have write access to this repository.",
@@ -117,11 +120,16 @@ const ACTION_FAILURE_HINTS: Record<PullRequestAction, string> = {
   close: "The host refused it. Check that you have write access, or that you opened it.",
   reopen:
     "The host refused it. Check that you have write access, and that the branch still exists.",
+  // Said for the merge commit, which is what an update is unless a rebase was asked for. The
+  // rebase has its own reasons to fail and its own sentence in the detail panel.
   "update-branch":
-    "The host refused it. Check that you have write access, and that the base branch has not diverged in a way the host cannot merge.",
+    "The host refused it. Check that you have write access to the branch — one from a fork also needs its author to allow edits from maintainers — and that it does not conflict with the base.",
+  // The one refusal that is usually a repository setting rather than anything about this branch:
+  // GitHub will not arm an auto-merge at all unless the repository has the feature switched on.
   "enable-auto-merge":
-    "The host refused it. Check that auto-merge is enabled for this repository and that you have write access.",
-  "disable-auto-merge": "The host refused it. Check that you have write access to this repository.",
+    "The host refused it. Check that this repository allows auto-merge, that you have write access, and that there is something left for it to wait on.",
+  "disable-auto-merge":
+    "The host refused it. Check that you have write access, and that the merge has not already happened.",
   revert:
     "The host refused it. Check that you have write access and that this pull request was merged on the host.",
   "delete-branch":
@@ -138,11 +146,17 @@ export function usePullRequestActionRunner({
   environmentId,
   reference,
   onSuccess,
+  onMergeRefused,
+  headSha,
   resolveMergeMethod,
 }: {
   environmentId: EnvironmentId;
   reference: PullRequestRef | null;
   onSuccess?: (action: PullRequestAction) => void;
+  /** Usually the pull request is no longer what the caller shows, so it reads it again. */
+  onMergeRefused?: () => void;
+  /** The head commit the caller shows. A merge takes that one, not one pushed since. */
+  headSha?: string | undefined;
   /** Small surfaces resolve repository settings on the click, not for every visible row. */
   resolveMergeMethod?: (detail: PullRequestDetail) => PullRequestMergeMethod;
 }) {
@@ -162,6 +176,7 @@ export function usePullRequestActionRunner({
         input: {
           ...reference,
           action,
+          ...(action === "merge" && headSha ? { expectedHeadSha: headSha } : {}),
           ...(method ? { mergeMethod: method } : resolveMergeMethod ? { resolveMergeMethod } : {}),
         },
       });
@@ -174,6 +189,7 @@ export function usePullRequestActionRunner({
         title: ACTION_FAILURE_LABELS[action],
         description: readableFailure(failure, ACTION_FAILURE_HINTS[action]),
       });
+      if (action === "merge") onMergeRefused?.();
     } finally {
       pendingRef.current = false;
       setActionPending(false);
@@ -409,15 +425,7 @@ export function usePullRequestHandoffs({
     });
     if (prepared._tag === "Failure") {
       setHandoff(null);
-      // The server says what to do about it — that the branch is already checked out in the main
-      // repository, say — and that sentence is the only way out of the failure.
-      const detailMessage =
-        prepareThread.error instanceof Error ? prepareThread.error.message : null;
-      toastManager.update(toastId, {
-        type: "error",
-        title: "Could not prepare the pull request checkout",
-        ...(detailMessage ? { description: detailMessage } : {}),
-      });
+      toastManager.update(toastId, pullRequestCheckoutFailedToast(prepared));
       return;
     }
     // The same thread again, now that there is somewhere to point it at. A local checkout has

@@ -90,19 +90,15 @@ type Receipt = { base: string; cleared: boolean; pending?: readonly string[] };
 // Every typing pause while offline adds one, so a small cap would forget the write that did
 // arrive before the connection dropped, and its text would come back after the message was sent.
 const MAX_PENDING_WRITES = 256;
-const HASH_RE = /^[a-f0-9]{64}$/;
+// The empty fingerprint is a clear, such as that of a message being sent.
+const HASH_RE = /^(?:[a-f0-9]{64})?$/;
 function loadReceipts(port: SyncPort, key: string) {
   const result = new Map<string, Receipt>();
   try {
     const parsed: unknown = JSON.parse(port.readReceipts(key) ?? "{}");
     if (parsed && typeof parsed === "object") {
       for (const [id, value] of Object.entries(parsed)) {
-        if (
-          id &&
-          value &&
-          typeof value.base === "string" &&
-          /^(?:[a-f0-9]{64})?$/.test(value.base)
-        ) {
+        if (id && value && typeof value.base === "string" && HASH_RE.test(value.base)) {
           if (composerSyncKey(parseTarget(id)) === id) {
             const pending = Array.isArray(value.pending)
               ? value.pending
@@ -139,8 +135,15 @@ function addPending(pending: readonly string[] | undefined, hash: string): reado
   return filtered.slice(-MAX_PENDING_WRITES);
 }
 
+/**
+ * Where a device keeps its receipts for one computer. Remove them with the computer's drafts, or
+ * the missing drafts count as cleared by hand and are deleted there once it is added again.
+ */
+export const draftReceiptsKey = (environmentId: EnvironmentId) =>
+  "sshcode:draft-receipts:v1:" + environmentId;
+
 export function startDraftSync(port: SyncPort) {
-  const key = "sshcode:draft-receipts:v1:" + port.environmentId;
+  const key = draftReceiptsKey(port.environmentId);
   const receipts = loadReceipts(port, key);
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
   const sending = new Map<string, WriteDraft>();
@@ -227,15 +230,13 @@ export function startDraftSync(port: SyncPort) {
     const { target, base, text } = request;
     const id = composerSyncKey(target);
     sending.set(id, request);
-    if (text) {
-      const saved = receipts.get(id);
-      record(
-        id,
-        saved?.base ?? "",
-        saved?.cleared ?? false,
-        addPending(saved?.pending, draftFingerprint(text)),
-      );
-    }
+    const saved = receipts.get(id);
+    record(
+      id,
+      saved?.base ?? "",
+      saved?.cleared ?? false,
+      addPending(saved?.pending, draftFingerprint(text)),
+    );
     void port
       .push(request)
       .catch(() => null)
@@ -273,7 +274,7 @@ export function startDraftSync(port: SyncPort) {
     // Also while the draft is protected or after a restart: finding a fingerprint we
     // wrote from this device on the server is never another device's writing.
     const beforePending = receipts.get(id);
-    if (other && beforePending?.pending?.includes(otherHash)) {
+    if ((other || mine) && beforePending?.pending?.includes(otherHash)) {
       const remaining = beforePending.pending.filter((hash) => hash !== otherHash);
       record(id, otherHash, beforePending.cleared, remaining);
     }
@@ -330,7 +331,7 @@ export function startDraftSync(port: SyncPort) {
       const text = local.get(id);
       const old = receipts.get(id);
       if (text === undefined && before.has(id)) record(id, old?.base ?? "", true, old?.pending);
-      else if (old?.cleared) record(id, old.base, false, old.pending);
+      else if (old?.cleared) record(id, old.base, false, addPending(old.pending, ""));
       if (text && !conflicts.has(id)) schedule(id, 360);
       else reconcile(id);
     }

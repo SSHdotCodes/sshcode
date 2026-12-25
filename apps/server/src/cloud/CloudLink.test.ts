@@ -132,6 +132,7 @@ const withService = <A, E>(
                 }),
               )
             : Effect.sync(() => void stored.set(name, value)),
+        remove: (name) => Effect.sync(() => void stored.delete(name)),
       }),
       Layer.mock(ServerEnvironment.ServerEnvironment)({
         getDescriptor: Effect.succeed({
@@ -147,6 +148,8 @@ const withService = <A, E>(
       // Saving preferences touches none of the link's other dependencies.
       Layer.mock(ManagedEndpointRuntime.CloudManagedEndpointRuntime)({
         confinementStatus: Effect.succeed(options.confinementStatus ?? null),
+        applyConfig: () => Effect.succeed({ status: "disabled" }),
+        withLinkStateLock: (effect) => effect,
       }),
       Layer.mock(E2eDeviceStore.E2eDeviceStore)({
         requireState: Effect.succeed(options.requireState ?? "off"),
@@ -366,7 +369,7 @@ it.effect.each([
         // Ruling 4: say what is missing; never claim the request was not local.
         assert.equal(
           error.message,
-          "Cloud linking needs the SSHCode desktop app or the `t3 connect` command on that computer.",
+          "T3 Connect is set up in the SSHCode app on that computer, or with the `sshcode connect` command there.",
         );
       }),
     ),
@@ -376,6 +379,18 @@ it.effect("with require off signs a direct loopback request without OwnerSession
   withService({ allowSigning: true }, ({ linkProof }) =>
     Effect.gen(function* () {
       assert.isString(yield* linkProof(proofRequest, mockLocalHostRequest("127.0.0.1")));
+    }),
+  ),
+);
+it.effect("an empty signing key file is named and never replaced by a new key", () =>
+  withService({ allowSigning: true }, ({ linkProof, stored }) =>
+    Effect.gen(function* () {
+      stored.set("cloud-link-ed25519-key-pair", new Uint8Array());
+      const error = yield* linkProof(proofRequest, mockLocalHostRequest("127.0.0.1")).pipe(
+        Effect.flip,
+      );
+      assert.include(error.message, "key for T3 Connect is damaged");
+      assert.equal(stored.get("cloud-link-ed25519-key-pair")?.length, 0);
     }),
   ),
 );
@@ -529,6 +544,51 @@ it.effect("two overlapping updates are applied one after the other", () => {
   );
 });
 
+it.effect.each([{ relayFails: false }, { relayFails: true }])(
+  "an unlink during an update leaves no setting behind (relay fails: $relayFails)",
+  ({ relayFails }) => {
+    let release!: () => void;
+    let started!: () => void;
+    const released = new Promise<void>((resolve, reject) => {
+      release = relayFails ? () => reject(new Error("connection lost")) : resolve;
+    });
+    const atRelay = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    return withService(
+      { holdFirstRelayCall: { started, released } },
+      ({ preferences, service, stored }) =>
+        Effect.gen(function* () {
+          stored.set(PUBLISH_AGENT_ACTIVITY_SECRET, encode("true"));
+          const update = yield* preferences
+            .update({ publishAgentActivity: true, holdWebhooksWhileOffline: true })
+            .pipe(Effect.exit, Effect.forkChild);
+          yield* Effect.promise(() => atRelay);
+          const unlinked = yield* service.unlink().pipe(Effect.forkChild);
+          for (let turn = 0; turn < 20; turn++) yield* Effect.yieldNow;
+          release();
+          yield* Fiber.join(update);
+          yield* Fiber.join(unlinked);
+          assert.deepEqual([...stored.keys()], []);
+        }),
+    );
+  },
+);
+
+it.effect(
+  "an activity-only update after unlink fails as not linked and leaves no setting for the next account",
+  () =>
+    withService({}, ({ preferences, service, stored }) =>
+      Effect.gen(function* () {
+        yield* service.unlink();
+        assert.deepEqual([...stored.keys()], []);
+        const error = yield* preferences.update({ publishAgentActivity: true }).pipe(Effect.flip);
+        assert.equal(error._tag, "CloudLinkNotLinkedError");
+        assert.isFalse(stored.has(PUBLISH_AGENT_ACTIVITY_SECRET));
+      }),
+    ),
+);
+
 it.effect("changes nothing when the current hold setting can't be read", () =>
   withService({ failHoldRead: true, failHoldWrite: true }, ({ preferences, stored, relayCalls }) =>
     Effect.gen(function* () {
@@ -665,7 +725,7 @@ it.live(
         assert.deepEqual(refused.body, {
           _tag: "EnvironmentHttpForbiddenError",
           message:
-            "Cloud linking needs the SSHCode desktop app or the `t3 connect` command on that computer.",
+            "T3 Connect is set up in the SSHCode app on that computer, or with the `sshcode connect` command there.",
         });
 
         const now = yield* DateTime.now;

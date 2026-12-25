@@ -52,8 +52,8 @@ export function ChatWindowsCoordinator() {
         .getState()
         .windows.filter((window) => window.name !== message.name);
       if (message.type === "chat-popup-gone") return setOpenChatWindows(others);
-      const { name, environmentId, threadId, focused } = message;
-      setOpenChatWindows([...others, { name, environmentId, threadId, focused }]);
+      const { name, environmentId, threadId, focused, place } = message;
+      setOpenChatWindows([...others, { name, environmentId, threadId, focused, place }]);
     });
     postToOtherWindows({ type: "chat-popup-who" });
     return unsubscribe;

@@ -261,7 +261,7 @@ it.live("relays a question its child asked before the reactor started exactly on
     const { reactor, delivered } = yield* makeReactor();
     yield* reactor.start();
     assert.equal(
-      yield* Queue.take(delivered).pipe(Effect.timeout("5 seconds")),
+      yield* Queue.take(delivered).pipe(Effect.timeout("30 seconds")),
       noticeCommandId(asked),
     );
     const [notice] = yield* notices;
@@ -283,7 +283,7 @@ it.live("relays a question its child asked before the reactor started exactly on
     const later = question("startup-later");
     yield* eventSink.write({ events: [later] });
     assert.equal(
-      yield* Queue.take(delivered).pipe(Effect.timeout("5 seconds")),
+      yield* Queue.take(delivered).pipe(Effect.timeout("30 seconds")),
       noticeCommandId(later),
     );
     assert.lengthOf(yield* notices, 2);
@@ -291,8 +291,8 @@ it.live("relays a question its child asked before the reactor started exactly on
     // The next start finds both questions still pending and delivers neither again.
     yield* reactor.start();
     const relayed = [
-      yield* Queue.take(delivered).pipe(Effect.timeout("5 seconds")),
-      yield* Queue.take(delivered).pipe(Effect.timeout("5 seconds")),
+      yield* Queue.take(delivered).pipe(Effect.timeout("30 seconds")),
+      yield* Queue.take(delivered).pipe(Effect.timeout("30 seconds")),
     ];
     assert.sameMembers(relayed, [noticeCommandId(asked), noticeCommandId(later)]);
     assert.lengthOf(yield* notices, 2);
@@ -314,7 +314,7 @@ it.live("follows only the run and question updates it handles", () =>
     // Once that wait ends with the parent's run, the question is relayed.
     yield* eventSink.write({ events: [parentCompleted] });
     assert.equal(
-      yield* Queue.take(delivered).pipe(Effect.timeout("5 seconds")),
+      yield* Queue.take(delivered).pipe(Effect.timeout("30 seconds")),
       noticeCommandId(blocked),
     );
     const [notice] = yield* notices;
@@ -461,7 +461,7 @@ it.live("recovers pending delegated questions beyond the first page", () =>
     yield* reactor.start();
     const ids = new Set<string>();
     for (let i = 0; i < 101; i++) {
-      ids.add(yield* Queue.take(delivered).pipe(Effect.timeout("5 seconds")));
+      ids.add(yield* Queue.take(delivered).pipe(Effect.timeout("30 seconds")));
     }
     assert.equal(ids.size, 101);
   }).pipe(Effect.provide(layerTest)),

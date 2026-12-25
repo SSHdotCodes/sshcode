@@ -7,6 +7,7 @@ import type { CommandPaletteActionItem } from "../CommandPalette.logic";
 import { CommandPaletteContent } from "../CommandPaletteContent";
 import { CommandPaletteResults } from "../CommandPaletteResults";
 import { CommandDialog, CommandDialogPopup } from "../ui/command";
+import { useComposerDialogFinalFocus } from "./composerEventScope";
 import { matchEarlierPrompts, type ComposerPromptHistoryEntry } from "./composerPromptHistory";
 
 /**
@@ -21,6 +22,7 @@ export function ComposerPromptHistoryDialog(props: {
 }) {
   const { entries, onClose, onSelect } = props;
   const [query, setQuery] = useState("");
+  const finalFocus = useComposerDialogFinalFocus();
   const [highlightedItemValue, setHighlightedItemValue] = useState<string | null>(null);
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const items = useMemo<CommandPaletteActionItem[]>(
@@ -46,6 +48,7 @@ export function ComposerPromptHistoryDialog(props: {
       <CommandDialogPopup
         aria-label="Earlier prompts"
         className="overflow-hidden"
+        finalFocus={finalFocus}
         onBackdropPointerDown={onClose}
       >
         <CommandPaletteContent

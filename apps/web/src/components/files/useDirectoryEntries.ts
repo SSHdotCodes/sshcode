@@ -1,7 +1,7 @@
 import type { EnvironmentId, ProjectEntry } from "@t3tools/contracts";
 import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
 import * as Cause from "effect/Cause";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useInsertionEffect, useMemo, useRef, useState } from "react";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { projectEnvironment } from "~/state/projects";
@@ -96,7 +96,7 @@ export function useDirectoryEntries(environmentId: EnvironmentId, cwd: string) {
             setErrors((previous) =>
               new Map(previous).set(
                 directoryPath,
-                cause instanceof Error ? cause.message : "Unable to load folder.",
+                cause instanceof Error ? cause.message : "Could not load folder.",
               ),
             );
           }
@@ -118,12 +118,16 @@ export function useDirectoryEntries(environmentId: EnvironmentId, cwd: string) {
     [cwd, environmentId],
   );
 
-  useEffect(() => {
+  // A hidden chat keeps its file list and stops its effects, except this kind. What it asked for
+  // must still arrive, or the list goes on loading once the chat is back.
+  useInsertionEffect(() => {
     active.current = true;
-    void load("");
     return () => {
       active.current = false;
     };
+  }, []);
+  useEffect(() => {
+    void load("");
   }, [load]);
 
   const entries = useMemo(() => {

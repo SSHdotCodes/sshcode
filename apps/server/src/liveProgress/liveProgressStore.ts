@@ -117,6 +117,21 @@ const clip = (text: string, max: number) => {
 const validMinutes = (minutes: number | undefined) =>
   minutes !== undefined && Number.isFinite(minutes) && minutes > 0 ? minutes : undefined;
 
+/**
+ * As many steps as the card holds. Of a longer list, the ones around the step being worked on:
+ * its first dozen, all done, would read as almost finished.
+ */
+function stepsOnCard<S extends { readonly status: string }>(
+  steps: ReadonlyArray<S>,
+  is: { readonly active: S["status"]; readonly done: S["status"] },
+): ReadonlyArray<S> {
+  const active = steps.findIndex((step) => step.status === is.active);
+  const current = active === -1 ? steps.findIndex((step) => step.status !== is.done) : active;
+  const last = Math.max(0, steps.length - LIVE_PROGRESS_STAGES_MAX);
+  const start = current === -1 ? last : Math.min(last, Math.max(0, current - 1));
+  return steps.slice(start, start + LIVE_PROGRESS_STAGES_MAX);
+}
+
 export interface AppliedReport {
   readonly progress: OrchestrationV2LiveProgress;
   /** Stages this report finished whose start and estimate the app saw: calibration data. */
@@ -143,7 +158,8 @@ export function applyLiveProgressReport(input: {
   );
   const samples: LiveProgressPaceSample[] = [];
   const firstReport = previous === undefined;
-  const reported = input.report.stages?.slice(0, LIVE_PROGRESS_STAGES_MAX);
+  const reported =
+    input.report.stages && stepsOnCard(input.report.stages, { active: "active", done: "done" });
   const anyDone = reported?.some((stage) => stage.status === "done") ?? false;
   const stages =
     reported === undefined
@@ -237,7 +253,7 @@ export function applyLiveProgressTodo(input: {
   readonly steps: ReadonlyArray<OrchestrationV2PlanStep>;
 }) {
   const entry = entryFor(input.threadId, input.workStartedAt);
-  const steps = input.steps.slice(0, LIVE_PROGRESS_STAGES_MAX);
+  const steps = stepsOnCard(input.steps, { active: "running", done: "completed" });
   if (steps.length === 0) {
     if (entry.todo === undefined) return;
     entry.todo = undefined;
@@ -260,10 +276,13 @@ export function applyLiveProgressTodo(input: {
       return { title, status, durationMs: step.durationMs };
     return { title, status };
   });
-  const done = stages.filter((stage) => stage.status === "done").length;
+  const done = input.steps.filter((step) => step.status === "completed").length;
+  // Steps differ in size, so only a list with something done says how far along it is.
+  const percent = done > 0 ? Math.round((100 * done) / input.steps.length) : undefined;
   const previous = entry.todo;
   const same =
     previous !== undefined &&
+    previous.percent === percent &&
     previous.stages.length === stages.length &&
     previous.stages.every(
       (stage, index) =>
@@ -278,8 +297,7 @@ export function applyLiveProgressTodo(input: {
     reportedAt: input.nowMs,
     stages,
     updates: [],
-    // Steps differ in size, so only a list with something done says how far along it is.
-    ...(done > 0 ? { percent: Math.round((100 * done) / stages.length) } : {}),
+    ...(percent === undefined ? {} : { percent }),
   };
   touch(input.threadId, entry);
 }

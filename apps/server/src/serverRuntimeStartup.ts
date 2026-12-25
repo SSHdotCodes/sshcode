@@ -41,6 +41,7 @@ import * as ProviderRuntimeRecovery from "./orchestration-v2/ProviderRuntimeReco
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunch from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
+import * as AuthSessions from "./persistence/AuthSessions.ts";
 import * as ProjectService from "./project/ProjectService.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
@@ -294,7 +295,11 @@ export const findBootstrapThreadId = Effect.fn("ServerRuntimeStartup.findBootstr
   },
 );
 
-const resolveAutoBootstrapWelcomeTargets = Effect.gen(function* () {
+/**
+ * The project and first chat for the folder the server was started in. Only a convenience: when
+ * it cannot be made (its provider is switched off, say), the server starts without it.
+ */
+export const resolveAutoBootstrapWelcomeTargets = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
   const randomUUID = crypto.randomUUIDv4();
   const serverConfig = yield* ServerConfig.ServerConfig;
@@ -345,7 +350,13 @@ const resolveAutoBootstrapWelcomeTargets = Effect.gen(function* () {
     ...(bootstrapProjectId ? { bootstrapProjectId } : {}),
     ...(bootstrapThreadId ? { bootstrapThreadId } : {}),
   } satisfies AutoBootstrapWelcomeTargets;
-});
+}).pipe(
+  Effect.catch((cause) =>
+    Effect.logWarning("Could not prepare a first chat for the start folder", { cause }).pipe(
+      Effect.as<AutoBootstrapWelcomeTargets>({}),
+    ),
+  ),
+);
 
 const resolveStartupBrowserTarget = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig.ServerConfig;
@@ -598,6 +609,12 @@ const make = (options?: StartupOptions) =>
           pruneLocalManagedTools(serverConfig.baseDir),
         ),
       ).pipe(forkParkedChore);
+      yield* runStartupPhase("sign-ins.prune", AuthSessions.pruneExpiredRenewals).pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not remove old expired sign-ins", { cause }),
+        ),
+        forkParkedChore,
+      );
       // Runs after activation: the status check fetches every enabled project's
       // remote, and awaiting it here held command readiness for that long.
       yield* runStartupPhase(

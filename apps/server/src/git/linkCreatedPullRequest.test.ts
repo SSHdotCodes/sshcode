@@ -77,7 +77,11 @@ const layerDependenciesFor = (
 ) =>
   Layer.mergeAll(
     Layer.mock(ProjectService.ProjectService)({
-      getShell: () => Effect.succeedSome(project),
+      // As after a quiet minute: the repository is known only to a caller that waits for it.
+      getShell: (_projectId, read) =>
+        Effect.succeedSome(
+          read?.awaitRepositoryIdentity ? project : { ...project, repositoryIdentity: null },
+        ),
     }),
     Layer.mock(Orchestrator.OrchestratorV2)({
       getThreadShell: () => Effect.succeed(threadShell ? v2PullRequestThread(threadShell) : null),
@@ -172,6 +176,25 @@ describe("linkCreatedPullRequest", () => {
           url: "https://github.com/t3tools/t3code/pull/42",
           source: "created",
         },
+      ]);
+    }),
+  );
+
+  it.effect("links one on an own GitHub server whose name doesn't say so", () =>
+    Effect.gen(function* () {
+      const { commands, dispatch } = yield* recordingDispatch();
+      yield* linkCreatedPullRequest({
+        threadId: THREAD_ID,
+        result: prResult({
+          status: "created",
+          number: 3,
+          url: "https://code.acme.test/platform/api/pull/3",
+        }),
+        commandId,
+      }).pipe(Effect.provide(layerDependenciesFor(dispatch)));
+
+      expect(yield* Ref.get(commands)).toMatchObject([
+        { type: "thread.pull-request.link", repository: "platform/api", number: 3 },
       ]);
     }),
   );

@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@t3tools/contracts";
 
-const files = new Map<string, { base64: string; deleted: boolean; text?: string }>();
+const files = new Map<
+  string,
+  { base64: string; deleted: boolean; text?: string; size?: number; type?: string }
+>();
 
 const clipboard = vi.hoisted(() => ({
   hasImageAsync: vi.fn(),
@@ -56,6 +59,19 @@ vi.mock("expo-file-system", () => ({
 
     get exists(): boolean {
       return files.has(this.uri) && files.get(this.uri)?.deleted === false;
+    }
+
+    get size(): number {
+      const entry = files.get(this.uri);
+      return entry?.size ?? atob(entry?.base64 ?? "").length;
+    }
+
+    get type(): string {
+      return files.get(this.uri)?.type ?? "";
+    }
+
+    async copy(destination: { readonly uri: string }): Promise<void> {
+      files.set(destination.uri, { ...files.get(this.uri)!, deleted: false });
     }
 
     async base64(): Promise<string> {
@@ -255,6 +271,37 @@ describe("native pasted image cleanup", () => {
     ]);
     expect(files.get(uri)?.deleted).toBe(true);
     expect(files.get(gif)?.deleted).toBe(true);
+  });
+
+  it.each([
+    // Android names no kind in the address: a HEIC went out as a PNG no model could read.
+    ["content://media/external/images/media/7", { type: "image/heic", size: 2_000_000 }],
+    // A picture over the limit vanished without a word.
+    ["file:///tmp/t3-composer-paste/huge.gif", { type: "image/gif", size: 11 * 1024 * 1024 }],
+  ])("turns a pasted picture no model takes into one it does: %s", async (uri, file) => {
+    manipulator.state.sourceSize = { width: 1200, height: 900 };
+    files.set(uri, { base64: "AAAA", deleted: false, ...file });
+
+    expect(await convertPastedImagesToAttachments({ uris: [uri] })).toEqual([
+      expect.objectContaining({
+        name: "pasted-image.jpg",
+        mimeType: "image/jpeg",
+        dataUrl: "data:image/jpeg;base64,cmVuZGVyZWQ=",
+      }),
+    ]);
+  });
+
+  it("sends a photo pasted on Android as the JPEG it is", async () => {
+    const uri = "content://media/external/images/media/8";
+    files.set(uri, { base64: "/9j/", deleted: false, type: "image/jpeg" });
+
+    expect(await convertPastedImagesToAttachments({ uris: [uri] })).toEqual([
+      expect.objectContaining({
+        name: "pasted-image.jpeg",
+        mimeType: "image/jpeg",
+        previewUri: uri,
+      }),
+    ]);
   });
 
   it("deletes rejected and overflow owned files without deleting user-owned files", async () => {

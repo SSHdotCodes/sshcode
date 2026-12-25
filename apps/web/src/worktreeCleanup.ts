@@ -1,3 +1,5 @@
+import type { ThreadId } from "@t3tools/contracts";
+
 import type { ThreadShell } from "./types";
 
 function normalizeWorktreePath(path: string | null): string | null {
@@ -6,6 +8,18 @@ function normalizeWorktreePath(path: string | null): string | null {
     return null;
   }
   return trimmed;
+}
+
+/** Adds every subagent under the chats in `leaving`: deleting a chat deletes those as well. */
+export function addSubagents(
+  leaving: Set<ThreadId>,
+  subagentParents: Readonly<Record<string, ThreadId>>,
+): void {
+  const parents = Object.entries(subagentParents) as Array<[ThreadId, ThreadId]>;
+  for (let size = -1; size !== leaving.size;) {
+    size = leaving.size;
+    for (const [threadId, parentId] of parents) if (leaving.has(parentId)) leaving.add(threadId);
+  }
 }
 
 export function getOrphanedWorktreePathForThread(
@@ -44,19 +58,57 @@ export function formatWorktreePathForDisplay(worktreePath: string): string {
   return lastPart.length > 0 ? lastPart : trimmed;
 }
 
-/** What the question about deleting a chat's worktree says; `uncommitted` is null when unknown. */
-export function worktreeDeletionQuestion(worktreePath: string, uncommitted: number | null): string {
-  const loss =
+type DeletedChat = {
+  readonly source: Pick<ThreadShell["source"], "longRunningWork">;
+};
+
+/** What the question about deleting a chat says; `thread` is null when nothing is known of it. */
+export function chatDeletionQuestion(title: string, thread: DeletedChat | null): string {
+  return [
+    `Delete chat “${title}”?`,
+    "The whole conversation is deleted. This can’t be undone.",
+    ...unfinishedSubagentsLoss(thread === null ? [] : [thread]),
+  ].join("\n");
+}
+
+/** Deleting a chat stops its subagents, and nothing of them comes back. */
+export function unfinishedSubagentsLoss(
+  threads: ReadonlyArray<DeletedChat>,
+): ReadonlyArray<string> {
+  let count = 0;
+  for (const { source } of threads) count += source.longRunningWork?.runningSubagentCount ?? 0;
+  if (count === 0) return [];
+  return [
+    count === 1
+      ? "1 subagent is still working. It stops, and its work is lost."
+      : `${count} subagents are still working. They stop, and their work is lost.`,
+  ];
+}
+
+/**
+ * What the question about deleting a chat's worktree says; `uncommitted` is null when unknown.
+ * `looseCommits` counts the commits that are on no branch.
+ */
+export function worktreeDeletionQuestion(
+  worktreePath: string,
+  uncommitted: number | null,
+  looseCommits = 0,
+): string {
+  const losses = [
     uncommitted === null
       ? "SSHCode could not check it for uncommitted changes."
       : uncommitted === 0
         ? null
-        : `${uncommitted} ${uncommitted === 1 ? "file with uncommitted changes is" : "files with uncommitted changes are"} deleted with it.`;
+        : `${uncommitted} ${uncommitted === 1 ? "file with uncommitted changes is" : "files with uncommitted changes are"} deleted with it.`,
+    looseCommits === 0
+      ? null
+      : `${looseCommits} ${looseCommits === 1 ? "commit that is on no branch is" : "commits that are on no branch are"} lost with it.`,
+  ].filter((loss) => loss !== null);
   return [
     "This chat is the only one linked to this worktree:",
     formatWorktreePathForDisplay(worktreePath),
     "",
-    ...(loss === null ? [] : [loss]),
+    ...losses,
     "Delete the worktree too?",
   ].join("\n");
 }

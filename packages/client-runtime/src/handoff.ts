@@ -32,7 +32,12 @@ export type HandoffEndpoints = ReturnType<typeof resolveHandoffEndpoints>;
 export function resolvePendingHandoff(
   projection: OrchestrationV2ThreadProjection | null | undefined,
   selection: ModelSelection | null | undefined,
-  providers: ReadonlyArray<ServerProvider>,
+  providers: ReadonlyArray<
+    Pick<
+      ServerProvider,
+      "instanceId" | "driver" | "continuation" | "requiresNewThreadForModelChange"
+    >
+  >,
 ): HandoffEndpoints | null {
   // A thread with an empty timeline has nothing to hand off. Any loaded row
   // counts: paging can leave a window of only tool rows.
@@ -114,7 +119,7 @@ export interface ModelSwitchChange {
  */
 export function resolveModelSwitchChange(
   { from, to }: OrchestrationV2ModelSwitch,
-  providers: ReadonlyArray<ServerProvider>,
+  providers: ReadonlyArray<Pick<ServerProvider, "instanceId" | "models">>,
 ): ModelSwitchChange | null {
   const modelsOf = (selection: ModelSelection) =>
     providers.find((provider) => provider.instanceId === selection.instanceId)?.models;

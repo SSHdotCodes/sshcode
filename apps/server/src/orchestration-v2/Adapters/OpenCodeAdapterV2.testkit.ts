@@ -209,6 +209,13 @@ export class OpenCodeReplayController {
     }
   }
 
+  /** Whether the recording holds this request anywhere. */
+  expects(operation: string): boolean {
+    return this.transcript.entries.some(
+      (entry) => entry.type === "expect_outbound" && frameRecord(entry.frame)?.type === operation,
+    );
+  }
+
   async response(operation: string): Promise<unknown> {
     while (true) {
       this.throwFailure();

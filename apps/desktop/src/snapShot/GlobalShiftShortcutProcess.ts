@@ -55,7 +55,11 @@ export function startGlobalShiftShortcutProcess(
       fail(error);
     });
     worker.once("exit", (code) => {
-      fail(new Error(`Snapshot shortcut helper exited with code ${code}`));
+      fail(
+        new Error(
+          `The capture shortcut stopped (code ${code}). Turn it off and on again in Settings.`,
+        ),
+      );
     });
   });
 }

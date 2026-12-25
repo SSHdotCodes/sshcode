@@ -6,6 +6,7 @@ import {
 } from "./Sidebar.logic";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
 import { ALL_CHATS_TAB } from "@t3tools/client-runtime/state/chat-tabs";
+import { chatNeedsYou } from "@t3tools/client-runtime/state/chat-order";
 import * as DateTime from "effect/DateTime";
 import { deriveActiveWorkStartedAt } from "../session-logic.ts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -67,14 +68,15 @@ import {
   sidebarSessionActivityAt,
   sidebarMessagePreview,
   sidebarLastMessagePreview,
+  sidebarStoredPreview,
   sidebarThreadIsUnread,
   sidebarThreadAttentionLabel,
-  sidebarThreadNeedsYou,
   sortSidebarSessions,
   holdSidebarOrder,
   sidebarSessionNeedsYou,
   sortSidebarV2ProjectGroups,
   shouldCreateNewThreadInCurrentProject,
+  nextThreadKeyAfterPark,
   shouldNavigateAfterThreadPark,
   THREAD_JUMP_HINT_SHOW_DELAY_MS,
   type SidebarListItem,
@@ -188,6 +190,19 @@ describe("sidebarMessagePreview", () => {
     expect(sidebarMessagePreview({ ...message, role: "system" })?.label).toBe("System");
   });
 
+  it("reads an agent's Markdown as plain words, and a person's words as typed", () => {
+    const text = "Done.\n\n- **router** now reads `src/router.ts` [once](https://a.example)";
+    expect(sidebarMessagePreview({ ...message, text })?.text).toBe(
+      "Done. router now reads src/router.ts once",
+    );
+    expect(sidebarMessagePreview({ ...message, role: "user", text: "keep **this**" })?.text).toBe(
+      "keep **this**",
+    );
+    expect(sidebarMessagePreview({ ...message, text: "```ts\nlet a = 1;\n```" })?.text).toBe(
+      "```ts let a = 1; ```",
+    );
+  });
+
   it("never labels a team board note as the person's, stored with or without its id", () => {
     const steer =
       "SSHCode team board (from sibling subagents, not the user): Sol posted (reply ab12). Use upper case tags";
@@ -210,9 +225,56 @@ describe("sidebarMessagePreview", () => {
   it("omits empty summaries and bounds long previews", () => {
     expect(sidebarMessagePreview(null)).toBeNull();
     expect(sidebarMessagePreview({ ...message, text: " \n\t " })).toBeNull();
-    expect(sidebarMessagePreview({ ...message, text: "a".repeat(600) })?.text).toBe(
+    expect(sidebarMessagePreview({ ...message, role: "user", text: "a".repeat(600) })?.text).toBe(
       `${"a".repeat(480)}…`,
     );
+    expect(sidebarMessagePreview({ ...message, text: "a".repeat(600) })?.text).toBe(
+      `${"a".repeat(239)}…`,
+    );
+  });
+});
+
+describe("sidebarStoredPreview", () => {
+  const stored = { role: "assistant" as const, text: "**Fixed** the build.\n\nAll tests pass." };
+
+  it("shows the stored message while the chat has not moved on", () => {
+    expect(
+      sidebarStoredPreview({
+        stored,
+        replyPreview: "Fixed the build. All tests pass.",
+        isWorking: false,
+      }),
+    ).toEqual({ label: "Agent", text: "Fixed the build. All tests pass." });
+    // Older servers don't say how the latest reply opens.
+    expect(sidebarStoredPreview({ stored, replyPreview: undefined, isWorking: false })?.text).toBe(
+      "Fixed the build. All tests pass.",
+    );
+  });
+
+  it("shows the latest reply instead of one from this device's last visit", () => {
+    const replyPreview = "Released version 2.";
+    expect(sidebarStoredPreview({ stored, replyPreview, isWorking: false })).toEqual({
+      label: "Agent",
+      text: replyPreview,
+    });
+    expect(
+      sidebarStoredPreview({
+        stored: { role: "user", text: "Release it" },
+        replyPreview,
+        isWorking: false,
+      }),
+    ).toEqual({ label: "Agent", text: replyPreview });
+    expect(sidebarStoredPreview({ stored: null, replyPreview, isWorking: false })).toEqual({
+      label: "Agent",
+      text: replyPreview,
+    });
+  });
+
+  it("asks the chat's computer while the agent works past the stored message", () => {
+    expect(
+      sidebarStoredPreview({ stored, replyPreview: "Now the release.", isWorking: true }),
+    ).toBeNull();
+    expect(sidebarStoredPreview({ stored: null, replyPreview: null, isWorking: false })).toBeNull();
   });
 });
 
@@ -332,16 +394,14 @@ describe("sidebar quick filters", () => {
       runtime: { ...failed.runtime!, lastErrorClass: "usage_limit" as const },
     };
     const later = Date.parse("2026-11-10T00:00:00.000Z");
-    expect(sidebarThreadNeedsYou(unseen, undefined, later)).toBe(true);
-    expect(sidebarThreadNeedsYou(seen, undefined, later)).toBe(false);
-    expect(sidebarThreadNeedsYou(limited, undefined, later)).toBe(false);
+    expect(chatNeedsYou(unseen, undefined, later)).toBe(true);
+    expect(chatNeedsYou(seen, undefined, later)).toBe(false);
+    expect(chatNeedsYou(limited, undefined, later)).toBe(false);
     expect(sidebarThreadAttentionLabel(seen)).toBe("Failed");
     // A plan still asks, whatever happened to the last turn.
-    expect(
-      sidebarThreadNeedsYou({ ...seen, hasActionableProposedPlan: true }, undefined, later),
-    ).toBe(true);
+    expect(chatNeedsYou({ ...seen, hasActionableProposedPlan: true }, undefined, later)).toBe(true);
     // Old failures nobody opened go quiet with the rest of unvisited history.
-    expect(sidebarThreadNeedsYou({ ...failed, lastVisitedAt: null }, undefined, later)).toBe(false);
+    expect(chatNeedsYou({ ...failed, lastVisitedAt: null }, undefined, later)).toBe(false);
     expect(filterSidebarThreads([seen, unseen], "needs-you", {}, false, later).threads).toEqual([
       unseen,
     ]);
@@ -1565,6 +1625,16 @@ describe("resolveThreadStatusPill", () => {
     ).toMatchObject({ label: "Working", pulse: true });
   });
 
+  it("keeps working while a failed turn is tried again by itself", () => {
+    const failed = { ...baseThread.runtime, status: "failed" as const, activeRunId: null };
+    expect(resolveThreadStatusPill({ thread: { ...baseThread, runtime: failed } })).toBeNull();
+    expect(
+      resolveThreadStatusPill({
+        thread: { ...baseThread, runtime: { ...failed, retryAt: "2026-03-09T10:05:00.000Z" } },
+      }),
+    ).toMatchObject({ label: "Working" });
+  });
+
   // The same shell the phone's chat pill reads (floating-working-status.test.ts).
   const sleepingShell = (currentStep: Record<string, unknown>) =>
     ({
@@ -1945,6 +2015,34 @@ describe("getFallbackThreadIdAfterDelete", () => {
     });
 
     expect(fallbackThreadId).toBe(ThreadId.make("thread-sibling"));
+  });
+
+  it("does not fall back to a subagent of another chat", () => {
+    const projectId = ProjectId.make("project-1");
+    const leadId = ThreadId.make("thread-lead");
+    const deletedId = ThreadId.make("thread-deleted");
+    const threads = [
+      makeThread({ id: leadId, projectId, createdAt: "2026-03-09T10:05:00.000Z", messages: [] }),
+      makeThread({ id: deletedId, projectId, createdAt: "2026-03-09T10:07:00.000Z", messages: [] }),
+      makeThread({
+        id: ThreadId.make("thread-of-lead"),
+        projectId,
+        createdAt: "2026-03-09T10:10:00.000Z",
+        lineage: {
+          rootThreadId: leadId,
+          parentThreadId: leadId,
+          relationshipToParent: "subagent",
+        },
+        messages: [],
+      }),
+    ];
+    expect(
+      getFallbackThreadIdAfterDelete({
+        threads,
+        deletedThreadId: deletedId,
+        sortOrder: "created_at",
+      }),
+    ).toBe(leadId);
   });
 
   it("can fall back to a fork of the deleted chat", () => {
@@ -2502,6 +2600,28 @@ describe("navigation after parking a thread", () => {
   );
 });
 
+describe("nextThreadKeyAfterPark", () => {
+  const next = (besideKey: string | null, putAway: readonly string[] = []) =>
+    nextThreadKeyAfterPark({
+      orderedKeys: ["a", "b", "c", "d"],
+      parkedKey: "c",
+      besideKey,
+      isPutAway: (key) => putAway.includes(key),
+    });
+
+  it("goes to the next row that is still open, and from the top again after the last", () => {
+    expect(next(null)).toBe("d");
+    expect(next(null, ["d"])).toBe("a");
+    expect(next(null, ["a", "b", "d"])).toBeNull();
+  });
+
+  it("goes to the chat beside it in split view, unless that is put away as well", () => {
+    expect(next("b")).toBe("b");
+    expect(next("subagent-in-no-list")).toBe("subagent-in-no-list");
+    expect(next("b", ["b"])).toBe("d");
+  });
+});
+
 describe("unseen completion with background work", () => {
   it.each([
     { kind: "command", status: "ready", topStatus: "done", receded: false, pill: "Completed" },
@@ -2572,6 +2692,12 @@ describe("Working shelf (beta)", () => {
         runtime: { ...runtime, status: "failed" as const, lastError: "boom" },
       }),
     ).toBe(false);
+    expect(
+      isSidebarThreadWorking({
+        ...idle,
+        runtime: { ...runtime, status: "failed", retryAt: "2026-03-09T10:05:00.000Z" },
+      }),
+    ).toBe(true);
   });
 
   it("keeps a ready plan in the inbox while background work runs", () => {
@@ -3210,7 +3336,7 @@ it("keeps title relevance when merging loaded chats and archived search hits", (
     {
       environmentId: localEnvironmentId,
       threadId: ThreadId.make("archived"),
-      title: "AI Tracker Bot megathread",
+      title: "AI Garden Bot megathread",
       archived: true,
       matchStrength: 0,
       activityAt: "2026-12-01T12:00:00.000Z",
@@ -3227,7 +3353,7 @@ it("keeps title relevance when merging loaded chats and archived search hits", (
   expect(result.map(({ title }) => title)).toEqual([
     "Find the Prompt for Bhbench",
     "SSHCode megathread",
-    "AI Tracker Bot megathread",
+    "AI Garden Bot megathread",
   ]);
 });
 

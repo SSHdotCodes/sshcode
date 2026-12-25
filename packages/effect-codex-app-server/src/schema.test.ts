@@ -299,3 +299,13 @@ it("accepts account plan slugs newer than the pinned protocol", () => {
     assert.equal(isGetAccountResponse(accountResponse), true);
   }
 });
+
+it("builds a definition that many protocol files repeat only once", () => {
+  assert.strictEqual(
+    CodexSchema.V2ItemCompletedNotification__ThreadItem,
+    CodexSchema.V2ItemStartedNotification__ThreadItem,
+  );
+  // More than half of all exports are such repeats.
+  const schemas = Object.values(CodexSchema);
+  assert.isBelow(new Set(schemas).size, schemas.length / 2);
+});

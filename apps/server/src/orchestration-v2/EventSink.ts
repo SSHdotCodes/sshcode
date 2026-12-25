@@ -1,5 +1,6 @@
 import {
   AGENT_MODEL_NOTICE_PREFIX,
+  MOVE_NOTICE_PREFIX,
   SCHEDULE_PAUSE_NOTICE_PREFIX,
   SUBAGENTS_MOVED_NOTICE_PREFIX,
   CHAT_ONLY_WAKE_STREAK_LIMIT,
@@ -27,6 +28,7 @@ import {
   ProviderTurnId,
   RunAttemptId,
   RunId,
+  type RuntimeMode,
   RuntimeRequestId,
   type ScheduledTaskId,
   NodeId,
@@ -126,6 +128,19 @@ export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>
   }
 }
 
+/** Refuses a command made before a turn of its chat began. Made again, it takes that turn into account. */
+export class TurnBeganSinceError extends Schema.TaggedError<TurnBeganSinceError>()(
+  "TurnBeganSinceError",
+  {},
+) {
+  override get message(): string {
+    return "A turn of this chat began meanwhile.";
+  }
+}
+const isTurnBeganSince = Schema.is(TurnBeganSinceError);
+export const refusedForNewTurn = (error: EventSinkV2Error): boolean =>
+  error._tag === "EventSinkWriteError" && isTurnBeganSince(error.cause);
+
 export class EventSinkStreamError extends Schema.TaggedError<EventSinkStreamError>()(
   "EventSinkStreamError",
   {
@@ -182,21 +197,30 @@ export const providerThreadStatusWrite = <Thread extends OrchestrationV2Provider
   return payload;
 };
 
-const delegatedCompletionWrites = new WeakSet<OrchestrationV2Run>();
+const runFieldWrites = new WeakMap<OrchestrationV2Run, Partial<OrchestrationV2Run>>();
 
 /**
- * Copies a run to change only its record of subagent results. The run itself belongs to its
- * turn, which can move on or end after the writer read it, so every EventSink write applies
- * the record to the run as stored. Pass the returned object itself in the event.
+ * Copies a run to change only these fields. The run itself belongs to its turn, which can move
+ * on or end after the writer read it, so every EventSink write applies the fields to the run as
+ * stored. Pass the returned object itself in the event.
  */
+export const runFieldsWrite = (
+  run: OrchestrationV2Run,
+  fields: Pick<
+    Partial<OrchestrationV2Run>,
+    "delegatedCompletion" | "delegatedTaskId" | "workStartedAt"
+  >,
+): OrchestrationV2Run => {
+  const payload = { ...run, ...fields };
+  runFieldWrites.set(payload, fields);
+  return payload;
+};
+
+/** `runFieldsWrite` for a run's record of subagent results. */
 export const delegatedCompletionWrite = (
   run: OrchestrationV2Run,
   delegatedCompletion: NonNullable<OrchestrationV2Run["delegatedCompletion"]>,
-): OrchestrationV2Run => {
-  const payload = { ...run, delegatedCompletion };
-  delegatedCompletionWrites.add(payload);
-  return payload;
-};
+): OrchestrationV2Run => runFieldsWrite(run, { delegatedCompletion });
 
 const decodeQuietPeerMessage = Schema.decodeUnknownOption(
   Schema.fromJsonString(OrchestrationV2ConversationMessageJson),
@@ -254,6 +278,8 @@ export interface EventSinkV2Shape {
     readonly runId: RunId;
     readonly activeAttemptId: RunAttemptId;
     readonly expectedStatus: OrchestrationV2Run["status"];
+    /** Commit only while the chat is still in this permission mode. */
+    readonly expectedRuntimeMode?: RuntimeMode;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects?: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
   }) => Effect.Effect<
@@ -278,6 +304,7 @@ export interface EventSinkV2Shape {
     readonly activeAttemptId: RunAttemptId;
     readonly expectedLastRunOrdinal: number;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
+    readonly effects?: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
   }) => Effect.Effect<
     {
       readonly committed: boolean;
@@ -337,12 +364,20 @@ export interface EventSinkV2Shape {
       readonly linkedEditNoteId?: string;
     },
   ) => Effect.Effect<void, EventSinkV2Error>;
+  /** Takes an acknowledgement back when the agent never read that prompt: all of it goes again. */
+  readonly returnThreadLink: (
+    input: ThreadLinkAwarenessReceipt & {
+      readonly messageId: MessageId;
+      readonly quietRunIds?: ReadonlyArray<RunId>;
+      readonly linkedEditNote?: OrchestrationV2AppThread["linkedEditNote"];
+    },
+  ) => Effect.Effect<void, EventSinkV2Error>;
   readonly commandThreadLink: (input: ThreadLinkCommand) => Effect.Effect<void, ThreadLinkError>;
   /** The chat as stored, or undefined when it does not exist. */
   readonly readLinkThread: (
     threadId: ThreadId,
   ) => Effect.Effect<OrchestrationV2AppThread | undefined>;
-  /** Every remote link and the chat holding it, read once at startup. */
+  /** Every remote link and the chat holding it. */
   readonly remoteLinkThreads: Effect.Effect<
     ReadonlyArray<{ readonly threadId: ThreadId; readonly linkId: string }>
   >;
@@ -371,6 +406,8 @@ export interface EventSinkV2Shape {
       readonly providerTurnId: ProviderTurnId;
       readonly queuedRunId: RunId;
     };
+    /** Commit only if no other turn than this one runs; null when none ran. */
+    readonly expectedTurnRunId?: RunId | null;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
     readonly cancelUnsettledEffects?: CancelUnsettledEffects;
@@ -1216,7 +1253,7 @@ const layerBase: Layer.Layer<
       };
     });
 
-    /** Applies `delegatedCompletionWrite` payloads to the run as this write finds it. */
+    /** Applies `runFieldsWrite` payloads to the run as this write finds it. */
     const keepRunProgress = (events: ReadonlyArray<OrchestrationV2DomainEvent>) => {
       const earlier = new Map<RunId, OrchestrationV2Run>();
       return Effect.forEach(
@@ -1225,7 +1262,8 @@ const layerBase: Layer.Layer<
           Effect.gen(function* () {
             if (event.type !== "run.created" && event.type !== "run.updated") return event;
             let payload = event.payload;
-            if (delegatedCompletionWrites.has(payload)) {
+            const fields = runFieldWrites.get(payload);
+            if (fields !== undefined) {
               let current = earlier.get(payload.id);
               if (current === undefined) {
                 const rows = yield* sql<{ readonly payload_json: string }>`
@@ -1235,8 +1273,17 @@ const layerBase: Layer.Layer<
                 if (rows[0] !== undefined)
                   current = yield* ProjectionStore.decodeRunPayload(rows[0].payload_json);
               }
-              if (current !== undefined)
-                payload = { ...current, delegatedCompletion: payload.delegatedCompletion };
+              if (current !== undefined) {
+                const { workStartedAt, ...others } = fields;
+                payload = {
+                  ...current,
+                  ...others,
+                  // A turn that ended meanwhile started no new work.
+                  ...(workStartedAt === undefined || current.status !== "running"
+                    ? {}
+                    : { workStartedAt }),
+                };
+              }
             }
             if (event.type === "run.updated") payload = yield* endAfterEarlierRuns(payload);
             earlier.set(payload.id, payload);
@@ -1467,6 +1514,7 @@ const layerBase: Layer.Layer<
             (item.id.startsWith("link:") ||
               item.id.startsWith(AGENT_MODEL_NOTICE_PREFIX) ||
               item.id.startsWith(SUBAGENTS_MOVED_NOTICE_PREFIX) ||
+              item.id.startsWith(MOVE_NOTICE_PREFIX) ||
               item.id.startsWith(SCHEDULE_PAUSE_NOTICE_PREFIX))
               ? sql<{ ordinal: number }>`
                   SELECT ordinal FROM orchestration_v2_projection_runs
@@ -1820,6 +1868,12 @@ const layerBase: Layer.Layer<
               current === undefined ||
               current.status !== input.expectedStatus ||
               current.active_attempt_id !== input.activeAttemptId ||
+              (input.expectedRuntimeMode !== undefined &&
+                (yield* sql<{ readonly runtime_mode: string }>`
+                  SELECT runtime_mode
+                  FROM orchestration_v2_projection_threads
+                  WHERE thread_id = ${input.threadId}
+                `)[0]?.runtime_mode !== input.expectedRuntimeMode) ||
               // An interrupt can close the stream as a failure. The move owns the source
               // outcome once its command commits, including failures already in flight.
               (input.events.some(
@@ -1921,7 +1975,7 @@ const layerBase: Layer.Layer<
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
             events: normalized,
           });
-          yield* applyStoredEvents(storedEvents);
+          yield* applyStoredEvents(storedEvents, input.effects);
           return { committed: true as const, storedEvents };
         }),
         (result) => (result.committed ? publishStoredEvents(result.storedEvents) : Effect.void),
@@ -2128,6 +2182,69 @@ const layerBase: Layer.Layer<
             },
           })),
       ] satisfies ReadonlyArray<OrchestrationV2DomainEvent>;
+    });
+
+    /** Puts held messages that `cancelFormerPeerRuns` consumed back, while their link lives. */
+    const holdPeerRunsAgain = Effect.fnUntraced(function* (
+      key: string,
+      member: OrchestrationV2AppThread,
+      now: DateTime.Utc,
+      runIds: ReadonlyArray<RunId>,
+    ) {
+      if (member.archivedAt !== null || member.deletedAt !== null) return [];
+      const { runs, attempts, nodes, turnItems } = yield* projectionStore.getThreadRecords(
+        member.id,
+        ["runs", "attempts", "nodes", "turnItems"],
+        { runIds, turnItemRunIds: runIds, turnItemTypes: ["user_message"] },
+      );
+      const eventBase = (id: string) => ({
+        id: EventId.make(`link-returned:${key}:${id}`),
+        threadId: member.id,
+        occurredAt: now,
+      });
+      return runs.flatMap((run): Array<OrchestrationV2DomainEvent> => {
+        const { retainQueuedMessage, ...queued } = run;
+        const item = turnItems.find(
+          (candidate) =>
+            candidate.type === "user_message" &&
+            candidate.runId === run.id &&
+            candidate.linkedPeer !== undefined &&
+            linkById(member, candidate.linkedPeer.linkId) !== undefined,
+        );
+        if (
+          item === undefined ||
+          run.status !== "cancelled" ||
+          !retainQueuedMessage ||
+          !runIds.includes(run.id)
+        )
+          return [];
+        return [
+          {
+            ...eventBase(run.id),
+            type: "run.updated",
+            payload: { ...queued, status: "queued", completedAt: null, queuePosition: run.ordinal },
+          },
+          ...attempts
+            .filter((attempt) => attempt.runId === run.id)
+            .map((attempt) => ({
+              ...eventBase(attempt.id),
+              type: "run-attempt.updated" as const,
+              payload: { ...attempt, status: "pending" as const, completedAt: null },
+            })),
+          ...nodes
+            .filter((node) => node.runId === run.id)
+            .map((node) => ({
+              ...eventBase(node.id),
+              type: "node.updated" as const,
+              payload: { ...node, status: "pending" as const, completedAt: null },
+            })),
+          {
+            ...eventBase(item.id),
+            type: "turn-item.updated",
+            payload: { ...item, status: "pending", completedAt: null, updatedAt: now },
+          },
+        ];
+      });
     });
 
     /** Ends `link` on both of its chats; `self` may be a fresher copy of one of them. */
@@ -2712,6 +2829,15 @@ const layerBase: Layer.Layer<
               });
             }
           }
+          if (input.expectedTurnRunId !== undefined) {
+            const [begun] = yield* sql<{ readonly run_id: string }>`
+              SELECT run_id FROM orchestration_v2_projection_runs
+              WHERE thread_id = ${input.threadId} AND status IN ('running', 'waiting')
+                AND run_id IS NOT ${input.expectedTurnRunId}
+              LIMIT 1
+            `;
+            if (begun !== undefined) return yield* new TurnBeganSinceError({});
+          }
           const reserved = yield* commandReceipts.insertIfAbsent({
             commandId: input.commandId,
             threadId: input.threadId,
@@ -3148,7 +3274,6 @@ const layerBase: Layer.Layer<
             WHERE r.thread_id = ${threadId} AND r.status = 'queued'
               AND json_extract(m.payload_json, '$.linkedPeer.quiet') = 1
             ORDER BY r.ordinal
-            LIMIT 8
           `;
           const entries: Array<{
             runId: RunId;
@@ -3158,6 +3283,8 @@ const layerBase: Layer.Layer<
           }> = [];
           const senders = new Map<ThreadId, OrchestrationV2AppThread | undefined>();
           for (const row of rows) {
+            // As many as one turn takes. Those of a paused link wait and do not count.
+            if (entries.length === 8) break;
             const message = Option.getOrUndefined(decodeQuietPeerMessage(row.payload_json));
             if (message?.linkedPeer === undefined) continue;
             const link = linkById(target, message.linkedPeer.linkId);
@@ -3196,7 +3323,8 @@ const layerBase: Layer.Layer<
             const thread = yield* readLinkThread(input.threadId);
             if (thread === undefined) return [];
             const occurredAt = yield* DateTime.now;
-            const key = `link-prompt:${input.messageId}`;
+            // A message can be sent once more, and what was told with it may differ then.
+            const key = `link-prompt:${input.messageId}:${NodeCrypto.randomUUID()}`;
             let next = thread;
             if (
               next.linkedEditNote !== undefined &&
@@ -3218,6 +3346,40 @@ const layerBase: Layer.Layer<
                   consumed: input.quietRunIds,
                 })),
               );
+            if (events.length === 0) return [];
+            const stored = yield* eventStore.append({ events });
+            yield* applyStoredEvents(stored);
+            return stored;
+          }),
+          publishStoredEvents,
+        ).pipe(
+          Effect.asVoid,
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 1, cause })),
+        ),
+      returnThreadLink: (input) =>
+        commitThenPublish(
+          Effect.gen(function* () {
+            const thread = yield* readLinkThread(input.threadId);
+            if (thread === undefined || linksOf(thread).length === 0) return [];
+            const occurredAt = yield* DateTime.now;
+            const key = String(input.messageId);
+            let next = thread;
+            if (input.linkedEditNote !== undefined && next.linkedEditNote === undefined)
+              next = { ...next, linkedEditNote: input.linkedEditNote };
+            for (const receipt of input.receipts ?? []) {
+              const link = linkById(next, receipt.linkId);
+              if (link === undefined || link.awarenessReceipt !== receipt.key) continue;
+              const { awarenessReceipt: _, ...untold } = link;
+              next = withLink(next, untold);
+            }
+            const events: OrchestrationV2DomainEvent[] = [
+              ...(next === thread
+                ? []
+                : [threadLinkEvent(`link-returned:${key}`, next, occurredAt)]),
+              ...(input.quietRunIds?.length
+                ? yield* holdPeerRunsAgain(key, thread, occurredAt, input.quietRunIds)
+                : []),
+            ];
             if (events.length === 0) return [];
             const stored = yield* eventStore.append({ events });
             yield* applyStoredEvents(stored);
@@ -3253,12 +3415,18 @@ const layerBase: Layer.Layer<
         ),
       readLinkThread: (threadId) =>
         readLinkThread(threadId).pipe(Effect.orElseSucceed(() => undefined)),
-      remoteLinkThreads: sql<{ threadId: ThreadId; linkId: string }>`
+      // Every chat that may hold a link is known here, so no read of all chats to find them.
+      remoteLinkThreads: Effect.suspend(() =>
+        possibleLinks.size === 0
+          ? Effect.succeed([])
+          : sql<{ threadId: ThreadId; linkId: string }>`
         SELECT t.thread_id AS "threadId", json_extract(l.value, '$.id') AS "linkId"
         FROM orchestration_v2_projection_threads t, json_each(t.payload_json, '$.threadLinks') l
-        WHERE json_type(t.payload_json, '$.threadLinks') = 'array'
+        WHERE ${sql.in("t.thread_id", [...possibleLinks])}
+          AND json_type(t.payload_json, '$.threadLinks') = 'array'
           AND json_type(l.value, '$.remote') = 'object'
       `.pipe(Effect.orDie),
+      ),
       changeRemoteLink: (input) =>
         commitThenPublish(
           Effect.gen(function* () {

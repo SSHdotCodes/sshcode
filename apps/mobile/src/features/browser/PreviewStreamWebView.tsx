@@ -1,5 +1,6 @@
 import previewStreamScript from "@t3tools/mobile-preview-stream";
 import {
+  assertPreviewStreamUpload,
   previewStreamControlLabel,
   previewStreamHostSetupMessage,
   type PreviewStreamControl,
@@ -100,6 +101,7 @@ async function sendFilesToPage(
       endHandoff();
     }
     if (!result.canceled) files = result.assets;
+    assertPreviewStreamUpload(files);
   }
   let response: Response;
   if (access.channel) {

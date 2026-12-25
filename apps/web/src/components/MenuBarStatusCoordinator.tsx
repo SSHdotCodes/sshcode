@@ -1,26 +1,25 @@
 import { useEffect, useMemo } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
-import {
-  formatQuotaReset,
-  newChatUsageWindows,
-  selectHappeningNow,
-} from "@t3tools/client-runtime/new-chat-dashboard";
+import { formatQuotaReset, newChatUsageWindows } from "@t3tools/client-runtime/new-chat-dashboard";
 
 import { bringChatWindowForward } from "../chatWindow/chatWindows";
 import { isElectron } from "../env";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { usePrivacyMode } from "../hooks/usePrivacyMode";
 import { useClientSettings, useClientSettingsHydrated } from "../hooks/useSettings";
-import { buildMenuBarStatus } from "../menuBarStatus";
+import { buildMenuBarStatus, menuBarChats } from "../menuBarStatus";
 import { questPanelRole } from "../questBridge";
 import { useServerConfigs, useTopLevelThreadShells } from "../state/entities";
 import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments";
+import { useUiStateStore } from "../uiStateStore";
 import { useHiddenWorkflowChatKeys } from "./workflows/WorkflowRunChatsTracker";
 
+const NO_VISITS = {};
+
 /**
- * Feeds the Mac menu-bar item: the chats that need the user and the chats still working (the same
- * selection and order as "Happening now"), plus this machine's usage limits.
+ * Feeds the Mac menu-bar item: the chats that need the user (as the sidebar counts them) and the
+ * chats still working, plus this machine's usage limits.
  */
 export function MenuBarStatusCoordinator() {
   const navigate = useNavigate();
@@ -36,11 +35,13 @@ export function MenuBarStatusCoordinator() {
   const serverConfigs = useServerConfigs();
   const { presentationById } = useEnvironments();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const visits = useUiStateStore((state) => (active ? state.threadLastVisitedAtById : NO_VISITS));
 
   const status = useMemo(() => {
     if (!active) return null;
-    const { entries } = selectHappeningNow(threads, {
+    const chats = menuBarChats(threads, {
       now,
+      visits,
       connectionPhase: (environmentId) => presentationById.get(environmentId)?.connection.phase,
       snoozes: (environmentId) =>
         serverConfigs.get(environmentId)?.environment.capabilities.threadSnooze === true,
@@ -58,12 +59,7 @@ export function MenuBarStatusCoordinator() {
             null,
           );
     return buildMenuBarStatus({
-      chats: entries.map((entry) => ({
-        environmentId: entry.thread.environmentId,
-        threadId: entry.thread.id,
-        title: entry.thread.title,
-        needsYou: entry.box.tone === "asking",
-      })),
+      chats,
       limits: windows.map((window) => ({
         accountLabel: window.accountLabel,
         label: window.label,
@@ -76,6 +72,7 @@ export function MenuBarStatusCoordinator() {
   }, [
     active,
     threads,
+    visits,
     now,
     presentationById,
     serverConfigs,

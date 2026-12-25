@@ -26,23 +26,40 @@ const TOOL_TEXT_TRUNCATED = "[Earlier output truncated]\n\n";
 const DIFF_PATCH_TRUNCATED = "\n... [diff truncated]";
 const QUESTION_LABEL_LIMIT = 512;
 
-const NativeToolFields = Schema.Struct({
-  command: Schema.optional(Schema.String),
-  CommandLine: Schema.optional(Schema.String),
-  command_line: Schema.optional(Schema.String),
-  commandLine: Schema.optional(Schema.String),
-  cwd: Schema.optional(Schema.String),
-  Cwd: Schema.optional(Schema.String),
-  WorkingDirectory: Schema.optional(Schema.String),
-  working_dir: Schema.optional(Schema.String),
-  workingDir: Schema.optional(Schema.String),
-  combinedOutput: Schema.optional(Schema.String),
-  combined_output: Schema.optional(Schema.String),
-  exitCode: Schema.optional(Schema.Int),
-  exit_code: Schema.optional(Schema.Int),
-  imagePath: Schema.optional(Schema.String),
-});
-const decodeNativeToolFields = Schema.decodeUnknownOption(NativeToolFields);
+const NATIVE_TEXT_FIELDS = [
+  "command",
+  "CommandLine",
+  "command_line",
+  "commandLine",
+  "cwd",
+  "Cwd",
+  "WorkingDirectory",
+  "working_dir",
+  "workingDir",
+  "combinedOutput",
+  "combined_output",
+  "imagePath",
+] as const;
+const NATIVE_NUMBER_FIELDS = ["exitCode", "exit_code"] as const;
+type NativeToolFields = Partial<
+  Record<(typeof NATIVE_TEXT_FIELDS)[number], string> &
+    Record<(typeof NATIVE_NUMBER_FIELDS)[number], number>
+>;
+
+/** Each field by itself: a model that writes `Cwd: null` must not hide the command beside it. */
+function nativeToolFields(raw: unknown): NativeToolFields | undefined {
+  if (!Predicate.isObject(raw)) return undefined;
+  const fields: NativeToolFields = {};
+  for (const name of NATIVE_TEXT_FIELDS) {
+    const value = raw[name];
+    if (typeof value === "string") fields[name] = value;
+  }
+  for (const name of NATIVE_NUMBER_FIELDS) {
+    const value = raw[name];
+    if (typeof value === "number" && Number.isInteger(value)) fields[name] = value;
+  }
+  return fields;
+}
 const decodeSingleAnswer = Schema.decodeUnknownOption(
   Schema.Union([Schema.String, Schema.Tuple([Schema.String])]),
 );
@@ -62,13 +79,26 @@ export function antigravityCommandOutlivesPrompt(toolCall: AcpToolCallState): bo
  * agy's own `schedule` timer. Its call stays in progress until the timer fires, then the agent
  * wakes by itself with no prompt open (agy 1.5.13).
  */
-export function isAntigravityScheduleTool(toolCall: AcpToolCallState): boolean {
+export function isAntigravityTimerTool(toolCall: AcpToolCallState): boolean {
   const input = toolCall.data.rawInput;
   return (
     toolCall.kind !== "execute" &&
     Predicate.isObject(input) &&
     typeof input.DurationSeconds === "number" &&
     typeof input.Prompt === "string"
+  );
+}
+
+/** A timer, or a schedule that repeats: it wakes the agent each time and its call stays open. */
+export function isAntigravityScheduleTool(toolCall: AcpToolCallState): boolean {
+  const input = toolCall.data.rawInput;
+  return (
+    isAntigravityTimerTool(toolCall) ||
+    (toolCall.kind !== "execute" &&
+      Predicate.isObject(input) &&
+      typeof input.CronExpression === "string" &&
+      input.CronExpression.trim() !== "" &&
+      typeof input.Prompt === "string")
   );
 }
 
@@ -615,27 +645,46 @@ function antigravityOrchestrationToolTitle(
   return undefined;
 }
 
+const firstNonEmpty = (...values: ReadonlyArray<string | undefined>): string | undefined => {
+  for (const value of values) {
+    const trimmed = value?.trim();
+    if (trimmed) return trimmed;
+  }
+  return undefined;
+};
+
+const inputCommand = (input: NativeToolFields | undefined) =>
+  firstNonEmpty(input?.CommandLine, input?.command_line, input?.commandLine, input?.command);
+
+/** The whole command to approve, which agy sends in a field of its own. */
+export function antigravityApprovalPrompt({
+  toolCall,
+}: EffectAcpSchema.RequestPermissionRequest): string | undefined {
+  if (toolCall.kind !== "execute") return undefined;
+  const input = nativeToolFields(toolCall.rawInput);
+  return inputCommand(input);
+}
+
 export function normalizeAntigravityToolCall(toolCall: AcpToolCallState): AcpToolCallState {
-  const input = Option.getOrUndefined(decodeNativeToolFields(toolCall.data.rawInput));
-  const output = Option.getOrUndefined(decodeNativeToolFields(toolCall.data.rawOutput));
-  const nativeCommand =
-    input?.CommandLine ??
-    input?.command_line ??
-    input?.commandLine ??
-    input?.command ??
-    output?.commandLine ??
-    output?.command_line ??
-    toolCall.command;
-  const command = nativeCommand?.trim() ? boundText(nativeCommand.trim()) : undefined;
-  const nativeCwd =
-    input?.Cwd ??
-    input?.WorkingDirectory ??
-    input?.working_dir ??
-    input?.workingDir ??
-    input?.cwd ??
-    output?.workingDir ??
-    output?.working_dir;
-  const cwd = nativeCwd?.trim() ? boundText(nativeCwd.trim()) : undefined;
+  const input = nativeToolFields(toolCall.data.rawInput);
+  const output = nativeToolFields(toolCall.data.rawOutput);
+  const nativeCommand = firstNonEmpty(
+    inputCommand(input),
+    output?.commandLine,
+    output?.command_line,
+    toolCall.command,
+  );
+  const command = nativeCommand ? boundText(nativeCommand) : undefined;
+  const nativeCwd = firstNonEmpty(
+    input?.Cwd,
+    input?.WorkingDirectory,
+    input?.working_dir,
+    input?.workingDir,
+    input?.cwd,
+    output?.workingDir,
+    output?.working_dir,
+  );
+  const cwd = nativeCwd ? boundText(nativeCwd) : undefined;
   const nativeOutput = output?.combinedOutput ?? output?.combined_output;
   const aggregatedOutput =
     nativeOutput === undefined ? undefined : boundCommandOutput(nativeOutput);
@@ -656,6 +705,15 @@ export function normalizeAntigravityToolCall(toolCall: AcpToolCallState): AcpToo
       ...(aggregatedOutput !== undefined ? { aggregatedOutput } : {}),
       ...(exitCode !== undefined ? { exitCode } : {}),
     };
+  }
+  // agy takes the length of a `schedule` timer as text or as a number. Everything here reads a number.
+  const { rawInput } = data;
+  if (
+    Predicate.isObject(rawInput) &&
+    typeof rawInput.DurationSeconds === "string" &&
+    /^\s*\d+\s*$/u.test(rawInput.DurationSeconds)
+  ) {
+    data.rawInput = { ...rawInput, DurationSeconds: Number(rawInput.DurationSeconds) };
   }
   const rawTitle = typeof data.title === "string" ? data.title : toolCall.title;
   const orchestrationTitle = antigravityOrchestrationToolTitle(rawTitle, data.rawInput);
@@ -1027,7 +1085,7 @@ function googleFailure(
     const decoded = decodeVerificationDetail(detail);
     if (Option.isNone(decoded)) continue;
     const url = decoded.value.metadata?.validation_url;
-    const message = "Verify your Google account, then retry this turn.";
+    const message = "Verify your Google account, then try again.";
     return {
       ...makeProviderFailure({
         class: "permission_error",
@@ -1045,6 +1103,10 @@ function googleFailure(
 // Match a single error even when agy appends another service's diagnostic.
 const API_ERROR =
   /Error ([45]\d{2}), Message: ((?:(?!, Status: |Error \d{3}, Message: ).)+), Status: ([A-Z_]+|\d{3}[^,\n]*)/su;
+// The saved error is protobuf, whose length byte before the status name can be a letter.
+// Known names are matched by themselves so that letter is not read as part of the code.
+const KNOWN_STATUS_ERROR =
+  /(CANCELLED|UNKNOWN|INVALID_ARGUMENT|DEADLINE_EXCEEDED|NOT_FOUND|ALREADY_EXISTS|PERMISSION_DENIED|RESOURCE_EXHAUSTED|FAILED_PRECONDITION|ABORTED|OUT_OF_RANGE|UNIMPLEMENTED|INTERNAL|UNAVAILABLE|DATA_LOSS|UNAUTHENTICATED) \(code ([45]\d{2})\): ([^\p{Cc}]+)/u;
 const STATUS_ERROR = /(?<![A-Z_])([A-Z_]+) \(code ([45]\d{2})\): ([^\p{Cc}]+)/u;
 
 // A saved Claude thinking block with no valid signature is rejected on every later send.
@@ -1054,7 +1116,7 @@ const INVALID_THINKING_SIGNATURE =
 
 function nativeApiFailure(text: string, reachedModel: boolean) {
   const api = API_ERROR.exec(text);
-  const status = api === null ? STATUS_ERROR.exec(text) : null;
+  const status = api === null ? (KNOWN_STATUS_ERROR.exec(text) ?? STATUS_ERROR.exec(text)) : null;
   if (api === null && status === null) return undefined;
   const statusCode = Number(api?.[1] ?? status?.[2]);
   const code = api?.[3] ?? status?.[1];

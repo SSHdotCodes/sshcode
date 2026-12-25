@@ -60,6 +60,48 @@ it.live("delivers process output and exit through server notification wakes", ()
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+// Codex never answers a message with half a character in it, so its chat would hang.
+it.live("never cuts through an emoji in what an agent reads", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("emoji");
+    const commands =
+      yield* Queue.unbounded<Parameters<Orchestrator.OrchestratorV2["Service"]["dispatch"]>[0]>();
+    yield* Effect.gen(function* () {
+      const monitors = yield* MonitorService.MonitorService;
+      yield* monitors.start({
+        threadId,
+        command: "printf x; printf '🚀%.0s' $(seq 5000); echo; sleep 600",
+        description: "Service",
+        cwd: process.cwd(),
+        requestNamespace: "test",
+      });
+      const wake = yield* Queue.take(commands);
+      if (wake.type !== "message.dispatch") throw new Error(wake.type);
+      expect(wake.text).toContain("🚀🚀🚀");
+      expect(wake.text.isWellFormed()).toBe(true);
+      expect(wake.notification?.detail?.isWellFormed()).toBe(true);
+      const [listed] = yield* monitors.list(threadId);
+      expect(listed?.output).toContain("🚀🚀🚀");
+      expect(listed?.output?.isWellFormed()).toBe(true);
+      expect(listed?.lastEventSummary?.isWellFormed()).toBe(true);
+    }).pipe(
+      Effect.provide(
+        MonitorDelivery.layer.pipe(
+          Layer.provideMerge(MonitorService.layer),
+          Layer.provide(
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              dispatch: (command) =>
+                Queue.offer(commands, command).pipe(Effect.as({ sequence: 0, storedEvents: [] })),
+              streamDomainEvents: Stream.never,
+              getThreadShell: () => Effect.succeed(null),
+            }),
+          ),
+        ),
+      ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect.each([false, true])(
   "holds an idle thread's output and delivers a compact wake (durable=%s)",
   (durable) =>
@@ -115,11 +157,11 @@ it.effect.each([false, true])(
         expect(yield* Queue.size(commands)).toBe(0);
         yield* TestClock.adjust("1 minute");
         const combined = yield* Queue.take(commands);
-        expect(detailOf(combined)).toBe(durable ? "three" : "two\nthree");
+        // A job's log has every line, so its wake shows the latest and says what it left out.
+        const both = durable ? "[earlier matches in the log]\nthree" : "two\nthree";
+        expect(detailOf(combined)).toBe(both);
         if (combined.type === "message.dispatch") {
-          expect(combined.text).toBe(
-            `Monitor "Watch" (monitor:watch): output\n${durable ? "three" : "two\nthree"}`,
-          );
+          expect(combined.text).toBe(`Monitor "Watch" (monitor:watch): output\n${both}`);
           expect(combined.messageId).toBe("message:monitor:0:monitor:watch:5");
         }
 
@@ -231,6 +273,77 @@ it.effect("a stuck-job notice skips the idle hold and carries the output held be
             Layer.mock(Orchestrator.OrchestratorV2)({
               dispatch: (command) =>
                 Queue.offer(commands, command).pipe(Effect.as({ sequence: 0, storedEvents: [] })),
+              streamDomainEvents: Stream.never,
+              getThreadShell: () =>
+                Effect.succeed({ activeRunId: null } as unknown as OrchestrationV2ThreadShell),
+            }),
+          ),
+        ),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("output nobody asked for wakes an idle chat less and less often", () =>
+  Effect.gen(function* () {
+    const events = yield* Queue.unbounded<MonitorService.MonitorEvent>();
+    const wokenAt: number[] = [];
+    let minute = 0;
+    let sequence = 0;
+    const offer = (threadId: string, detail: string, picked = false) =>
+      Queue.offer(events, {
+        monitorId: `monitor:${threadId}`,
+        threadId: ThreadId.make(threadId),
+        generation: 0,
+        sequence: ++sequence,
+        ...(picked ? { picked } : {}),
+        text: `Monitor "Train": output\n${detail}`,
+        notification: {
+          source: { kind: "monitor" },
+          outcome: "updated",
+          summary: "Train: output",
+          detail,
+        },
+      });
+    const minutes = (count: number, print: (minute: number) => Effect.Effect<unknown>) =>
+      Effect.gen(function* () {
+        for (const end = minute + count; minute < end; minute += 1) {
+          yield* print(minute);
+          yield* TestClock.adjust("1 minute");
+        }
+      });
+    yield* Effect.gen(function* () {
+      yield* minutes(60, (at) => offer("chatty", `step ${at}`));
+      expect(wokenAt).toEqual([0, 2, 6, 14, 24, 34, 44, 54]);
+      // After a quiet spell the next line comes at once.
+      yield* minutes(30, () => Effect.void);
+      wokenAt.length = 0;
+      yield* offer("chatty", "done with part 1");
+      yield* minutes(1, () => Effect.void);
+      expect(wokenAt).toEqual([90]);
+
+      wokenAt.length = 0;
+      yield* minutes(20, (at) => offer("asked", `epoch ${at}`, true));
+      expect(wokenAt).toHaveLength(10);
+    }).pipe(
+      Effect.provide(
+        MonitorDelivery.layer.pipe(
+          Layer.provide(
+            Layer.mock(MonitorService.MonitorService)({
+              events: Stream.fromQueue(events),
+              acknowledge: () => Effect.void,
+              canDeliver: () => true,
+              ownsCwd: () => false,
+              hasOpenWork: () => true,
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              dispatch: () =>
+                Effect.sync(() => {
+                  wokenAt.push(minute);
+                  return { sequence: 0, storedEvents: [] };
+                }),
               streamDomainEvents: Stream.never,
               getThreadShell: () =>
                 Effect.succeed({ activeRunId: null } as unknown as OrchestrationV2ThreadShell),

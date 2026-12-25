@@ -16,9 +16,11 @@ import {
   createThreadEnvironmentAtoms,
   createThreadFamilyAtoms,
   createCreatedChatShellAtoms,
+  threadFamilyRead,
 } from "@t3tools/client-runtime/state/threads";
 import type {
   EnvironmentId,
+  OrchestrationV2Subagent,
   OrchestrationV2ThreadFamily,
   OrchestrationV2ThreadShell,
   ScopedThreadRef,
@@ -26,7 +28,7 @@ import type {
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
-import { useEffect } from "react";
+import { useCallback, useEffect } from "react";
 
 import { environmentCatalog } from "../connection/catalog";
 import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
@@ -112,13 +114,56 @@ export function useOlderFinishedIds(
   return useAtomValue(threadFamilies.olderFinishedIdsAtom(environmentId, threadId));
 }
 
+const NO_FINISHED_IDS: ReadonlyArray<ThreadId> = [];
+
+/** Finished subagents of a chat that ran on another computer; only the chat's records list them. */
+export function useRemoteFinishedIds(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+): ReadonlyArray<ThreadId> {
+  return useAtomValue(threadFamilies.familyAtom(environmentId, threadId, "newest"), (result) => {
+    const family: OrchestrationV2ThreadFamily | null = Option.getOrNull(AsyncResult.value(result));
+    return family?.remoteFinishedIds ?? NO_FINISHED_IDS;
+  });
+}
+
+const NO_FINISHED_SUBAGENTS_ATOM = Atom.make<ReadonlyArray<OrchestrationV2Subagent>>([]);
+
+/**
+ * Every finished subagent of a chat, also from turns that are not loaded, and how far reading them
+ * got. Reads nothing for `null`.
+ */
+export function useFinishedSubagents(ref: ScopedThreadRef | null) {
+  const environmentId = ref?.environmentId ?? null;
+  const threadId = ref?.threadId ?? null;
+  const subagents = useAtomValue(
+    environmentId === null || threadId === null
+      ? NO_FINISHED_SUBAGENTS_ATOM
+      : threadFamilies.finishedSubagentsAtom(environmentId, threadId),
+  );
+  const read = threadFamilyRead(useThreadFamilyResult(ref, "finished"));
+  const readAgain = useCallback(() => {
+    if (environmentId !== null && threadId !== null)
+      threadFamilies.refresh(appAtomRegistry, environmentId, threadId, "finished");
+  }, [environmentId, threadId]);
+  // An answer kept from an earlier visit lacks what finished since.
+  useEffect(() => {
+    if (environmentId === null || threadId === null) return;
+    const kept = appAtomRegistry.get(
+      threadFamilies.familyAtom(environmentId, threadId, "finished"),
+    );
+    if (threadFamilyRead(kept) !== "pending") readAgain();
+  }, [environmentId, readAgain, threadId]);
+  return { subagents, read, readAgain };
+}
+
 const EMPTY_THREAD_FAMILY_ATOM = Atom.make(AsyncResult.initial<OrchestrationV2ThreadFamily>());
 
-export function useThreadFamilyResult(ref: ScopedThreadRef | null) {
+export function useThreadFamilyResult(ref: ScopedThreadRef | null, part: FamilyPart = "newest") {
   return useAtomValue(
     ref === null
       ? EMPTY_THREAD_FAMILY_ATOM
-      : threadFamilies.familyAtom(ref.environmentId, ref.threadId, "newest"),
+      : threadFamilies.familyAtom(ref.environmentId, ref.threadId, part),
   );
 }
 

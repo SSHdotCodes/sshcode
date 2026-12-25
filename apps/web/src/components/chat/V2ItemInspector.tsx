@@ -365,7 +365,7 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
             <span className="font-mono text-muted-foreground">
               {formatWorkspaceRelativePath(item.fileName, props.workspaceRoot)}
             </span>
-            {item.additions !== undefined || item.deletions !== undefined ? (
+            {item.additions || item.deletions ? (
               <span>
                 <span className="text-success-foreground">
                   +{formatDiffCount(item.additions ?? 0)}

@@ -74,6 +74,7 @@ it.effect.each([
       id: otherId,
       projectId,
       deletedAt: null,
+      archivedAt: owner === "archived-nested" ? "2026-01-01T00:00:00.000Z" : null,
       lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: otherId },
       worktreePath:
         owner === "project"
@@ -103,6 +104,8 @@ it.effect.each([
       checkpoints: [{ id: checkpointId, scopeId, status: "ready", appRunOrdinal: null }],
       checkpointScopes: [{ id: scopeId, cwd }],
       runs: [{ id: "later-run", ordinal: 1, status: "completed", rootNodeId: null }],
+      runtimeRequests: [],
+      turnItems: [],
     } as unknown as OrchestrationV2ThreadProjection;
     const layerTest = CheckpointRollbackService.layer.pipe(
       Layer.provide(
@@ -115,14 +118,19 @@ it.effect.each([
             get: () => Effect.succeed(Option.some({ workspaceRoot: parent } as never)),
           }),
           Layer.mock(ProjectionStoreV2)({
-            getThreadRecords: () => Effect.succeed(projection),
-            getShellSnapshot: () =>
-              Effect.succeed({
-                schemaVersion: 1,
-                snapshotSequence: 0,
-                threads: owner === "archived-nested" ? [] : ([otherThread] as never),
-                archivedThreads: owner === "archived-nested" ? ([otherThread] as never) : [],
-              }),
+            getOpenProposedPlans: () => Effect.succeed([]),
+            getThreadRecords: () =>
+              Effect.succeed({ ...projection, subagents: [], runtimeRequests: [], turnItems: [] }),
+            getChatFolders: () =>
+              Effect.succeed(
+                [
+                  otherThread.worktreePath,
+                  ...(owner === "scope" ? [nested] : []),
+                  ...(owner === "provider" || owner === "errored-provider" ? [nested] : []),
+                  ...(owner === "shared-provider" ? [cwd] : []),
+                ].map((folder) => ({ projectId, folder, threadIds: [otherId] })),
+              ),
+            getThreadShell: (id) => Effect.succeed(id === otherId ? (otherThread as never) : null),
             getCheckpointContext: () =>
               Effect.succeed({
                 runs: [],
@@ -165,6 +173,7 @@ it.effect.each([
               Effect.gen(function* () {
                 calls.push("files");
                 yield* fs.remove(otherFile).pipe(Effect.orDie);
+                return null;
               }),
           }),
           Layer.mock(EventSinkV2)({ write: () => Effect.succeed([]) }),
@@ -191,14 +200,28 @@ it.effect.each([
     );
     if (rejected) {
       const error = yield* service
-        .execute({ threadId, providerThreadId, checkpointId, scopeId, restoreFiles })
+        .execute({
+          requestId: "rewind",
+          threadId,
+          providerThreadId,
+          checkpointId,
+          scopeId,
+          restoreFiles,
+        })
         .pipe(Effect.flip);
       assert.equal(error.reason, "shared-workspace");
       assert.deepEqual(calls, []);
       assert.equal(yield* fs.readFileString(otherFile), "other thread's uncommitted work");
     } else {
-      yield* service.execute({ threadId, providerThreadId, checkpointId, scopeId, restoreFiles });
-      assert.deepEqual(calls, restoreFiles ? ["provider", "files"] : ["provider"]);
+      yield* service.execute({
+        requestId: "rewind",
+        threadId,
+        providerThreadId,
+        checkpointId,
+        scopeId,
+        restoreFiles,
+      });
+      assert.deepEqual(calls, restoreFiles ? ["files", "provider"] : ["provider"]);
       assert.equal(yield* fs.exists(otherFile), !restoreFiles);
     }
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -217,12 +240,50 @@ it.effect("lets rollback recreate a worktree storage cleanup removed", () =>
         fileSystem,
         path,
         projections: {
-          getShellSnapshot: () => Effect.succeed({ threads: [], archivedThreads: [] }),
+          getChatFolders: () => Effect.succeed([]),
         } as never,
         projects: {} as never,
       },
     );
     assert.isTrue(isolated);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("opens only the chats that worked near the folder", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parent = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-v2-restore-many-" });
+    const worktreePath = path.join(parent, "worktree");
+    const elsewhere = path.join(parent, "elsewhere");
+    yield* fileSystem.makeDirectory(elsewhere);
+    const projectId = ProjectId.make("restore-project");
+    const opened: string[] = [];
+    const isolated = yield* isCheckpointRestoreIsolated(
+      { id: ThreadId.make("restore-current"), worktreePath },
+      { cwd: worktreePath },
+      {
+        fileSystem,
+        path,
+        projections: {
+          getChatFolders: () =>
+            Effect.succeed([
+              { projectId, folder: elsewhere, threadIds: [ThreadId.make("restore-elsewhere")] },
+              { projectId, folder: null, threadIds: [ThreadId.make("restore-local")] },
+              { projectId, folder: worktreePath, threadIds: [ThreadId.make("restore-current")] },
+            ]),
+          getThreadShell: (id: ThreadId) => {
+            opened.push(id);
+            return Effect.succeed(null);
+          },
+        } as never,
+        projects: {
+          get: () => Effect.succeed(Option.some({ workspaceRoot: elsewhere })),
+        } as never,
+      },
+    );
+    assert.isTrue(isolated);
+    assert.deepEqual(opened, []);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -306,8 +367,16 @@ it.effect.each([
       status: name === "completed child with pending task" ? "running" : "completed",
     });
     const projections = {
-      getShellSnapshot: () =>
-        Effect.succeed({ threads: nested ? [child, ancestor] : [child], archivedThreads: [] }),
+      getChatFolders: () =>
+        Effect.succeed([
+          {
+            projectId: child.projectId,
+            folder: worktreePath,
+            threadIds: nested ? [childId, ancestorId, parentId] : [childId, parentId],
+          },
+        ]),
+      getThreadShell: (id: unknown) =>
+        Effect.succeed(id === childId ? child : nested && id === ancestorId ? ancestor : null),
       getCheckpointContext: () =>
         Effect.succeed({
           checkpointScopes: [],

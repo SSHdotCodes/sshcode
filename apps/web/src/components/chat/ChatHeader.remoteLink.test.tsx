@@ -7,7 +7,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { makeThreadFixture } from "../../test-fixtures";
 
 const harness = vi.hoisted(() => ({
-  thread: null as object | null,
+  thread: null as ReturnType<typeof import("../../test-fixtures").makeThreadFixture> | null,
+  openMenu: vi.fn(),
 }));
 
 vi.mock("~/hooks/usePrivacyMode", () => ({
@@ -15,7 +16,7 @@ vi.mock("~/hooks/usePrivacyMode", () => ({
   usePrivacyMode: () => false,
 }));
 vi.mock("~/hooks/useThreadActionMenu", () => ({
-  useThreadActionMenu: () => ({ openMenu: () => {}, closeMenu: () => {} }),
+  useThreadActionMenu: () => ({ openMenu: harness.openMenu, closeMenu: () => {} }),
 }));
 vi.mock("../../state/use-orchestration-command", () => ({
   useOrchestrationCommand: () => vi.fn(),
@@ -49,7 +50,10 @@ vi.mock("../discord/CasualVoiceControl", () => ({ CasualVoiceControl: () => null
 vi.mock("../computer-use/ComputerUseStatus", () => ({ ComputerUseStatus: () => null }));
 vi.mock("../workflows/WorkflowRunCrumb", () => ({ WorkflowRunCrumb: () => null }));
 vi.mock("./PinnedMessagesControl", () => ({ PinnedMessagesControl: () => null }));
-vi.mock("./RemoteLinkSettingsDialog", () => ({ RemoteLinkSettingsDialog: () => null }));
+vi.mock("./RemoteLinkSettingsDialog", () => ({
+  RemoteLinkSettingsDialog: (props: { readonly linkId: string | null; readonly open: boolean }) =>
+    props.open ? <p>{`Settings of ${props.linkId}`}</p> : null,
+}));
 
 import { ChatHeader } from "./ChatHeader";
 
@@ -125,4 +129,96 @@ it("labels the chat's pasted remote link as waiting before approval and linked a
   harness.thread = threadWith("active");
   render();
   expect(host.textContent).toContain("Linked with “Workstation” · another computer");
+});
+
+it("says since which day a linked computer is away, and that an ended link is over", () => {
+  const show = (state: ThreadLinkRemoteShell["state"], change: Partial<ThreadLinkRemoteShell>) => {
+    const link = {
+      id: linkId,
+      anchorThreadId: threadId,
+      memberIds: [threadId],
+      remote: { ...remote(state), peerName: "Workstation", ...change },
+    };
+    harness.thread = makeThreadFixture({
+      environmentId,
+      id: threadId,
+      threadLink: link,
+      threadLinks: [link],
+    });
+    render();
+  };
+  show("active", { offlineSince: "2025-03-04T17:05:00.000Z" });
+  expect(host.textContent).toMatch(/“Workstation” · offline since \d+\/\d+\/\d+ /u);
+
+  show("ended", { endedReason: "peer-unlinked" });
+  expect(host.textContent).toContain("Link with “Workstation” ended");
+  expect(host.textContent).not.toContain("Linked with");
+});
+
+it("names the new link of a chat whose earlier link ended", () => {
+  // Bug covered: linking again after a link ended or an invite expired said "2 linked chats" from
+  // then on, hid that the computer was offline, and did nothing when clicked.
+  const link = (id: string, change: Partial<ThreadLinkRemoteShell>) => ({
+    id: CommandId.make(id),
+    anchorThreadId: threadId,
+    memberIds: [threadId],
+    remote: { ...remote("active"), ...change },
+  });
+  const links = [
+    link("over", { state: "ended", endedReason: "expired" }),
+    link("new", { peerName: "Studio" }),
+  ];
+  harness.thread = makeThreadFixture({
+    environmentId,
+    id: threadId,
+    threadLink: links[0]!,
+    threadLinks: links,
+  });
+  render();
+  expect(host.textContent).toContain("Linked with “Studio” · another computer");
+  expect(host.textContent).not.toContain("2 linked chats");
+});
+
+it("opens the link's settings from the header", () => {
+  // Bug covered: only the Discord look placed the dialog, so in the normal one the header's link
+  // line and the title menu's "Link settings…" did nothing.
+  harness.thread = threadWith("active");
+  render();
+  const line = [...host.querySelectorAll("button")].find((button) =>
+    button.textContent?.includes("Linked with “Workstation”"),
+  );
+  act(() => line!.click());
+  expect(host.textContent).toContain("Settings of remote-link");
+
+  // With several links the line opens the chat's menu, which lists them.
+  const [link] = harness.thread.threadLinks!;
+  harness.thread = {
+    ...harness.thread,
+    threadLinks: [link!, { ...link!, id: CommandId.make("other") }],
+  };
+  render();
+  const several = [...host.querySelectorAll("button")].find(
+    (button) => button.textContent === "2 linked chats",
+  );
+  act(() => several!.click());
+  expect(harness.openMenu).toHaveBeenCalledOnce();
+});
+
+it("never names a linked chat “null” while its row has not come yet", () => {
+  const links = ["first", "second"].map((peer) => ({
+    id: CommandId.make(`link-${peer}`),
+    anchorThreadId: threadId,
+    memberIds: [threadId, ThreadId.make(peer)],
+  }));
+  harness.thread = makeThreadFixture({
+    environmentId,
+    id: threadId,
+    threadLink: links[0]!,
+    threadLinks: links,
+  });
+  render();
+  const line = [...host.querySelectorAll("button")].find(
+    (button) => button.textContent === "2 linked chats",
+  );
+  expect(line?.getAttribute("aria-label")).toBe("2 linked chats");
 });

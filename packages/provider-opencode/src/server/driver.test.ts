@@ -265,6 +265,90 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("names a broken settings file of a local OpenCode 2 beside its models", () =>
+    Effect.gen(function* () {
+      const configHome = NodeFS.realpathSync(makeTempDir("t3-opencode-config-"));
+      const file = NodePath.join(configHome, "opencode", "opencode.json");
+      NodeFS.mkdirSync(NodePath.dirname(file));
+      NodeFS.writeFileSync(file, '{ "provider": { "mine": ');
+      const location = { directory: process.cwd() };
+      const answers: Record<string, unknown> = {
+        "/api/info": JSON.parse(OPENCODE_2_RESPONSES["/api/info"].body),
+        "/api/provider": { location, data: [] },
+        "/api/model": {
+          location,
+          data: [
+            {
+              id: "big-pickle",
+              modelID: "big-pickle",
+              providerID: "opencode",
+              name: "Big Pickle",
+              package: "@opencode/ai/providers/openai-compatible",
+              settings: {},
+              compatibility: {},
+              capabilities: { tools: true, input: ["text"], output: ["text"] },
+              variants: [],
+              time: { released: 1789516800000 },
+              cost: [],
+              status: "active",
+              enabled: true,
+              limit: { context: 1000000, output: 65536 },
+            },
+          ],
+        },
+      };
+      const http = HttpClient.make((request) => {
+        const answer = answers[new URL(request.url).pathname];
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            answer === undefined ? new Response("", { status: 404 }) : Response.json(answer),
+          ),
+        );
+      });
+      const instance = yield* OpenCodeDriver.create({
+        instanceId: ProviderInstanceId.make("opencode-broken-config"),
+        displayName: undefined,
+        environment: [{ name: "XDG_CONFIG_HOME", value: configHome, sensitive: false }],
+        enabled: true,
+        config: OpenCodeDriver.defaultConfig(),
+      }).pipe(
+        Effect.provideService(HttpClient.HttpClient, http),
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, {
+          ...openCode2Runtime,
+          startOpenCodeServerProcess: ({ verify }) =>
+            verify!("http://127.0.0.1:4096").pipe(
+              Effect.map((version) => ({
+                url: "http://127.0.0.1:4096",
+                version,
+                isRunning: Effect.succeed(true),
+                exitCode: Effect.never,
+              })),
+            ),
+        }),
+      );
+      const checked = yield* instance.snapshot.streamChanges.pipe(
+        Stream.filter((snapshot) => snapshot.installed && snapshot.models.length > 0),
+        Stream.runHead,
+        Effect.forkChild,
+      );
+      // Reads files first, then waits between two reads of the model list.
+      while (checked.pollUnsafe() === undefined) yield* TestClock.adjust("250 millis");
+      const snapshot = Option.getOrThrow(yield* Fiber.join(checked));
+      assert.deepStrictEqual(
+        { status: snapshot.status, message: snapshot.message },
+        {
+          status: "warning",
+          message: `OpenCode ignores ${file} because it is not valid JSON. Fix the file, then check again.`,
+        },
+      );
+      assert.deepStrictEqual(
+        snapshot.models.map((model) => model.slug),
+        ["opencode/big-pickle"],
+      );
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
   it.effect("lists models from an external server that lacks the host's directory", () =>
     Effect.gen(function* () {
       const replay = replayOpenCodeServer(OPENCODE_2_RESPONSES, "secret");

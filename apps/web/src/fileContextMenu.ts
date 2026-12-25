@@ -2,8 +2,8 @@
  * Right-click actions for a workspace file: reveal it in the environment's
  * file manager and open it in an editor. Reuse the chat file-chip menu's
  * machinery: reveal rides `shell.openInEditor` with `reveal: true`, which the
- * server only honors when its `shellRevealInFileManager` config flag is set,
- * so both actions work for every client and connection mode.
+ * server only honors when its `shellRevealInFileManager` config flag is set.
+ * Editors of a chat on another computer open here, over SSH.
  */
 import {
   EDITORS,
@@ -20,6 +20,7 @@ import {
   revealInFileExplorerLabelForOs,
 } from "~/components/preview/fileExplorerLabel";
 import { readLocalApi } from "./localApi";
+import { openPathOverSsh, useRemoteCapableEditors, useRemoteOpenState } from "./remoteOpen";
 import { serverEnvironment } from "./state/server";
 import { shellEnvironment } from "./state/shell";
 import { useAtomCommand } from "./state/use-atom-command";
@@ -146,9 +147,12 @@ export function buildFileContextMenuItems(input: {
 export function useFileContextMenu(environmentId: EnvironmentId | null) {
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, { reportFailure: false });
   const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
+  const remote = useRemoteOpenState(environmentId);
+  const remoteCapableEditors = useRemoteCapableEditors();
 
   return useMemo(() => {
     const availableEditors = serverConfig?.availableEditors ?? [];
+    const sshHost = remote.mode === "remote-links" ? remote.host.host : null;
     const capabilities: FileContextMenuCapabilities = {
       // The reveal wording comes from the server because on WSL the reveal can
       // run through Windows File Explorer even though the host reports Linux.
@@ -161,7 +165,13 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
             : revealInFileExplorerLabelForKind(serverConfig.shellRevealInFileManagerKind)
           : undefined,
       canOpenDefault: availableEditors.includes("file-manager"),
-      editorIds: availableEditors,
+      // An editor of the other computer would open where nobody sees it.
+      editorIds:
+        remote.mode === "local-exec"
+          ? availableEditors
+          : sshHost === null
+            ? []
+            : remoteCapableEditors,
     };
 
     const activate = async (
@@ -179,18 +189,23 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
           : (action.slice("editor:".length) as EditorId);
       if (action !== "open" && !reveal && !capabilities.editorIds.includes(editor)) return;
 
-      const result = await openInEditor({
-        environmentId,
-        input: { cwd: absolutePath, editor, ...(reveal ? { reveal: true } : {}) },
-      });
-      if (result._tag !== "Failure") return;
+      const opened =
+        sshHost !== null && editor !== "file-manager"
+          ? await openPathOverSsh({ editor, host: sshHost, absolutePath, file: true })
+          : (
+              await openInEditor({
+                environmentId,
+                input: { cwd: absolutePath, editor, ...(reveal ? { reveal: true } : {}) },
+              })
+            )._tag !== "Failure";
+      if (opened) return;
       toastManager.add({
         type: "error",
         title:
           action === "open"
             ? "Could not open file"
             : reveal
-              ? "Unable to reveal file"
+              ? "Could not reveal file"
               : `Could not open in ${EDITOR_LABEL_BY_ID.get(editor) ?? editor}`,
         description: absolutePath,
       });
@@ -220,7 +235,7 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
       activate,
       show,
     };
-  }, [environmentId, openInEditor, serverConfig]);
+  }, [environmentId, openInEditor, remote, remoteCapableEditors, serverConfig]);
 }
 
 /** Convenience callback for onContextMenu handlers. */

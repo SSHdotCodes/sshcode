@@ -1,5 +1,5 @@
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
-import { useCallback, useState } from "react";
+import { useState } from "react";
 import { Platform, Pressable, ScrollView, useWindowDimensions, View } from "react-native";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -23,7 +23,11 @@ type GitCommitSheetProps = StaticScreenProps<{
   readonly threadId: string;
 }>;
 
-export function GitCommitSheet(_props: GitCommitSheetProps) {
+/** Messages not committed yet, by chat: a hook can refuse the commit, a swipe closes the sheet. */
+const commitMessageDrafts = new Map<string, string>();
+
+export function GitCommitSheet({ route }: GitCommitSheetProps) {
+  const draftKey = `${route.params.environmentId}:${route.params.threadId}`;
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
@@ -46,39 +50,33 @@ export function GitCommitSheet(_props: GitCommitSheetProps) {
   const isDefaultRef = gitStatus.data?.isDefaultRef ?? false;
   const allFiles = gitStatus.data?.workingTree?.files ?? [];
 
-  const [dialogCommitMessage, setDialogCommitMessage] = useState("");
-  const [excludedFiles, setExcludedFiles] = useState<ReadonlySet<string>>(new Set());
+  const [dialogCommitMessage, setDialogCommitMessage] = useState(
+    () => commitMessageDrafts.get(draftKey) ?? "",
+  );
+  // Null commits every file. Once some are chosen, one that an agent makes meanwhile is not.
+  const [chosenFiles, setChosenFiles] = useState<ReadonlySet<string> | null>(null);
   const [isEditingFiles, setIsEditingFiles] = useState(false);
 
-  const selectedFiles = allFiles.filter((file) => !excludedFiles.has(file.path));
-  const allSelected = excludedFiles.size === 0;
+  const selectedFiles = allFiles.filter((file) => chosenFiles?.has(file.path) ?? true);
+  const allSelected = selectedFiles.length === allFiles.length;
   const noneSelected = selectedFiles.length === 0;
   const selectedInsertions = selectedFiles.reduce((sum, file) => sum + file.insertions, 0);
   const selectedDeletions = selectedFiles.reduce((sum, file) => sum + file.deletions, 0);
   const selectedFilePreview = selectedFiles.slice(0, 3);
 
-  const runCommitAction = useCallback(
-    async (featureBranch: boolean) => {
-      if (!canWriteSourceControl || (featureBranch && !canChangeThreadBranch)) return;
-      const commitMessage = dialogCommitMessage.trim();
-      navigation.goBack();
-      await gitActions.onRunSelectedThreadGitAction({
-        action: "commit",
-        featureBranch,
-        ...(commitMessage ? { commitMessage } : {}),
-        ...(!allSelected ? { filePaths: selectedFiles.map((file) => file.path) } : {}),
-      });
-    },
-    [
-      allSelected,
-      canWriteSourceControl,
-      canChangeThreadBranch,
-      dialogCommitMessage,
-      gitActions,
-      navigation,
-      selectedFiles,
-    ],
-  );
+  const runCommitAction = async (featureBranch: boolean) => {
+    if (!canWriteSourceControl || (featureBranch && !canChangeThreadBranch)) return;
+    const commitMessage = dialogCommitMessage.trim();
+    navigation.goBack();
+    const result = await gitActions.onRunSelectedThreadGitAction({
+      action: "commit",
+      featureBranch,
+      ...(commitMessage ? { commitMessage } : {}),
+      ...(!allSelected ? { filePaths: selectedFiles.map((file) => file.path) } : {}),
+    });
+    if (result !== null && commitMessageDrafts.get(draftKey) === dialogCommitMessage)
+      commitMessageDrafts.delete(draftKey);
+  };
 
   return (
     <View
@@ -144,7 +142,7 @@ export function GitCommitSheet(_props: GitCommitSheetProps) {
                 {!allSelected && isEditingFiles ? (
                   <Pressable
                     className="rounded-full px-3 android:min-h-12 android:justify-center android:active:bg-subtle ios:bg-subtle ios:py-2"
-                    onPress={() => setExcludedFiles(new Set())}
+                    onPress={() => setChosenFiles(null)}
                   >
                     <Text className="android:text-primary-text android:text-sm android:font-t3-medium ios:text-foreground ios:text-2xs ios:font-t3-bold ios:uppercase">
                       Reset
@@ -190,7 +188,7 @@ export function GitCommitSheet(_props: GitCommitSheetProps) {
             ) : (
               <View className="gap-2">
                 {allFiles.map((file) => {
-                  const included = !excludedFiles.has(file.path);
+                  const included = chosenFiles?.has(file.path) ?? true;
                   return (
                     <Pressable
                       key={file.path}
@@ -204,15 +202,10 @@ export function GitCommitSheet(_props: GitCommitSheetProps) {
                       accessibilityLabel={file.path}
                       accessibilityState={{ checked: included }}
                       onPress={() => {
-                        setExcludedFiles((current) => {
-                          const next = new Set(current);
-                          if (next.has(file.path)) {
-                            next.delete(file.path);
-                          } else {
-                            next.add(file.path);
-                          }
-                          return next;
-                        });
+                        const next = new Set(selectedFiles.map((selected) => selected.path));
+                        if (included) next.delete(file.path);
+                        else next.add(file.path);
+                        setChosenFiles(next);
                       }}
                     >
                       {Platform.OS !== "android" ? (
@@ -275,7 +268,10 @@ export function GitCommitSheet(_props: GitCommitSheetProps) {
               multiline
               accessibilityLabel="Commit message"
               value={dialogCommitMessage}
-              onChangeText={setDialogCommitMessage}
+              onChangeText={(text) => {
+                commitMessageDrafts.set(draftKey, text);
+                setDialogCommitMessage(text);
+              }}
               placeholder="Leave empty to auto-generate"
               textAlignVertical="top"
               className="min-h-[128px] px-4 py-3.5 android:rounded-xl android:bg-sheet-solid ios:rounded-[20px]"

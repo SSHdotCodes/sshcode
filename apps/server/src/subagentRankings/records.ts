@@ -42,6 +42,8 @@ export const RunRecord = Schema.Struct({
   model: Schema.String,
   family: Schema.String,
   kind: SubagentTaskKind,
+  /** The kind of work Auto picked the model for, in the router's own finer names. */
+  domain: Schema.optionalKey(Schema.String),
   outcome: Outcome,
   elapsedMs: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   fixRounds: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
@@ -279,13 +281,16 @@ export function attachGrades(
   return { runs: next, unattached: grades.filter((grade) => !attached.has(grade)) };
 }
 
+/** `others` are the other computer's runs: they count, but feedback on them is given there. */
 export function rankingsSnapshot(
   runs: ReadonlyArray<RunRecord>,
   now: number,
   assignmentGrades: NonNullable<RankingsState["pendingGrades"]> = [],
+  others: ReadonlyArray<RunRecord> = [],
 ): SubagentRankingsSnapshot {
   const groups = new Map<string, Array<RunRecord>>();
-  for (const run of runs) {
+  const elsewhere = new Set(others);
+  for (const run of [...runs, ...others]) {
     if (run.finishedAt < now - WINDOW_MS || run.finishedAt > now) continue;
     const key = `${run.instanceId}\0${run.model}`;
     const group = groups.get(key);
@@ -296,6 +301,7 @@ export function rankingsSnapshot(
     models: [...groups.values()]
       .map((all) => {
         const active = all;
+        const here = all.filter((run) => !elsewhere.has(run));
         const first = all[0]!;
         const oldDriver =
           first.family === "provider:acpRegistry"
@@ -315,6 +321,7 @@ export function rankingsSnapshot(
                 ),
           yourRuns: summary(active) + kindNotes(active),
           stats: stats(active),
+          ...(here.length === all.length ? {} : { statsHere: stats(here) }),
           byKind: TASK_KINDS.flatMap((kind) => {
             const matching = active.filter((r) => r.kind === kind);
             return matching.length

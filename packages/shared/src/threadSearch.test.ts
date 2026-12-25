@@ -5,7 +5,6 @@ import {
   focusThreadSearchSnippet,
   makeThreadSearchTitleStrength,
   splitThreadSearchExcerpt,
-  splitThreadSearchText,
 } from "./threadSearch.ts";
 
 it("counts distinct folded title words, with prefixes for terms of three or more letters", () => {
@@ -21,7 +20,7 @@ it("counts distinct folded title words, with prefixes for terms of three or more
 
 it("orders about chats, title strength, keyword hits and semantic hits before recency", () => {
   const results = [
-    { title: "AI Tracker Bot megathread", matchStrength: 0, activityAt: "2026-12-02" },
+    { title: "AI Garden Bot megathread", matchStrength: 0, activityAt: "2026-12-02" },
     { title: "SSHCode megathread", matchStrength: 1, activityAt: "2026-12-02" },
     { title: "Build a Black Hole Simulation", matchStrength: 3, activityAt: "2026-11-24" },
     { title: "Find the Prompt for Bhbench", matchStrength: 3, activityAt: "2026-11-25" },
@@ -32,7 +31,26 @@ it("orders about chats, title strength, keyword hits and semantic hits before re
     "Find the Prompt for Bhbench",
     "Build a Black Hole Simulation",
     "SSHCode megathread",
-    "AI Tracker Bot megathread",
+    "AI Garden Bot megathread",
+  ]);
+});
+
+it("orders hits whose words say little by how close they are, then by recency", () => {
+  const results = [
+    { title: "One word missing", matchStrength: 0, closeness: -1, activityAt: "2026-12-05" },
+    { title: "Scattered", matchStrength: 0, closeness: 0, activityAt: "2026-12-04" },
+    { title: "Older", matchStrength: 0, closeness: 40, activityAt: "2026-12-01" },
+    { title: "Newer", matchStrength: 0, closeness: 40, activityAt: "2026-12-02" },
+    { title: "Closest", matchStrength: 0, closeness: 45, activityAt: "2026-11-01" },
+    { title: "Words", matchStrength: 1, activityAt: "2026-10-01" },
+  ];
+  expect(results.sort(compareThreadSearchOrder).map(({ title }) => title)).toEqual([
+    "Words",
+    "Closest",
+    "Newer",
+    "Older",
+    "Scattered",
+    "One word missing",
   ]);
 });
 
@@ -55,6 +73,10 @@ it("highlights reordered words, file fragments and a corrected title word", () =
     "Network",
   ]);
   expect(highlighted("Open src/sidebar.tsx", "sidebar.ts")).toEqual(["sidebar.ts"]);
+  expect(highlighted("This is the printer in the hall", "where is the printer")).toEqual([
+    "printer",
+  ]);
+  expect(highlighted("Play The Who", "the who")).toEqual(["The Who"]);
   expect(highlighted("Resolve database retries", "retreis database", "retries")).toEqual([
     "database",
     "retries",
@@ -65,15 +87,6 @@ it("finds non-overlapping occurrences without invalidating Unicode offsets", () 
   expect(findThreadSearchOccurrences("Deploy the Deployment", "deploy")).toEqual([0, 11]);
   expect(findThreadSearchOccurrences("aaaa", "aa")).toEqual([0, 2]);
   expect(findThreadSearchOccurrences("İİİ needle", "needle")).toEqual([4]);
-});
-
-it("splits search text into highlighted and unhighlighted parts", () => {
-  expect(splitThreadSearchText("one TWO three two", " two ")).toEqual([
-    { text: "one ", highlighted: false, start: 0 },
-    { text: "TWO", highlighted: true, start: 4 },
-    { text: " three ", highlighted: false, start: 7 },
-    { text: "two", highlighted: true, start: 14 },
-  ]);
 });
 
 it("matches both Greek sigma forms without changing source offsets", () => {

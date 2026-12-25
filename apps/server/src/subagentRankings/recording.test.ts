@@ -1,6 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  EnvironmentId,
   EventId,
   RunId,
   MessageId,
@@ -15,6 +16,14 @@ import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Subagent,
 } from "@t3tools/contracts";
+import {
+  cannotStart,
+  makeProviderFailure,
+  programTooOld,
+  UNREADABLE_OUTPUT,
+} from "@t3tools/provider-core/server/failure";
+import * as AcpErrors from "effect-acp/errors";
+import * as CodexErrors from "effect-codex-app-server/errors";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -27,8 +36,10 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { ClaudeAgentSdkQueryRunnerError } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import { delegatedFailureHandoff } from "../orchestration-v2/NotificationMailbox.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as Rankings from "./SubagentRankings.ts";
 import { isAccountFailure, isInfrastructureFailure, terminalRunRecord } from "./recording.ts";
@@ -194,6 +205,16 @@ it("uses only the anchored generated role prefix, metadata and catalog family", 
   expect(terminalRunRecord(task({ origin: "provider_native" }), metadata)).toBeUndefined();
   for (const status of ["idle", "pending", "running", "waiting"] as const)
     expect(terminalRunRecord(task({ status }), metadata)).toBeUndefined();
+});
+
+it("keeps the kind of work Auto picked the model for", () => {
+  const picked = { picked: true, modelSelection, work: "design work", domain: "ui_design" };
+  const record = terminalRunRecord(task({ autoModel: picked }), { isolated: true, fixRounds: 0 })!;
+  expect(record).toMatchObject({ kind: "code", domain: "ui_design" });
+  const saved = RankingsState.make({ version: 2, runs: [record] });
+  const codec = Schema.fromJsonString(RankingsState);
+  expect(Schema.decodeSync(codec)(Schema.encodeSync(codec)(saved))).toEqual(saved);
+  expect(terminalRunRecord(task(), { isolated: true, fixRounds: 0 })).not.toHaveProperty("domain");
 });
 
 const kimiSubscription: OrchestrationV2ProviderFailure = {
@@ -762,6 +783,98 @@ it("leaves out failures outside the model: filters, workspace setup, harness cra
   expect(record(crash, false)).toBeUndefined();
   // Once the model has answered, an internal error may be its own doing.
   expect(record(crash, true)?.outcome).toBe("failed");
+});
+
+it("leaves out runs the computer, the app or the provider's program ended", () => {
+  const counted = (details: Partial<OrchestrationV2ProviderFailure>, hasAssistantOutput: boolean) =>
+    terminalRunRecord(task({ status: "failed" }), {
+      isolated: false,
+      fixRounds: 0,
+      hasAssistantOutput,
+      providerFailure: { ...modelFault, ...details },
+    }) !== undefined;
+  // Never the model, however far it got.
+  for (const details of [
+    { code: "oom_kill", message: "Killed: out of memory." },
+    { message: "Codex stopped unexpectedly (out of memory)." },
+    { message: "Claude was killed by signal SIGKILL." },
+    { message: cannotStart("Claude") },
+    { message: programTooOld("Claude") },
+    { code: "SAFETY", message: "The response was blocked by content safety filters" },
+  ])
+    expect([details.message, counted(details, false), counted(details, true)]).toEqual([
+      details.message,
+      false,
+      false,
+    ]);
+  // Not the model before it answered. Afterwards it may be, so those runs still count.
+  for (const details of [
+    { message: "Codex exited unexpectedly with code 1." },
+    { message: "The provider did not answer in time. Check the server logs." },
+    { message: "Grok sent nothing for 5 minutes, so SSHCode stopped the turn." },
+    { code: "vertex_capacity", message: "Vertex AI is temporarily out of capacity." },
+    { message: "Service unavailable" },
+    { class: "unknown", code: "CheckpointCaptureError", message: "No such ref" },
+    { class: "validation_error", message: "This model only offers opt-in modes." },
+  ] as const)
+    expect([details.message, counted(details, false), counted(details, true)]).toEqual([
+      details.message,
+      false,
+      true,
+    ]);
+});
+
+/** The words a lead on the other computer gets when a program dies under its subagent. */
+const PROGRAM_DEATHS: ReadonlyArray<[string, { cause: unknown } | { message: string }]> = [
+  ["Codex", { cause: new CodexErrors.CodexAppServerProcessExitedError({ signal: 9 }) }],
+  ["an ACP agent", { cause: new AcpErrors.AcpProcessExitedError({ signal: "SIGKILL" }) }],
+  [
+    "Claude",
+    {
+      cause: new ClaudeAgentSdkQueryRunnerError({
+        method: "messages",
+        cause: new Error("Claude Code process terminated by signal SIGKILL"),
+      }),
+    },
+  ],
+  ["Pi", { message: "Pi was killed by signal SIGKILL." }],
+  ["Muse", { message: "Muse was killed by signal SIGKILL." }],
+  [
+    "OpenCode",
+    {
+      message:
+        "OpenCode’s server stopped before it finished this turn. Send a message to continue.",
+    },
+  ],
+  ["unreadable output", { message: UNREADABLE_OUTPUT }],
+  ["a full disk", { message: "failed to write the session: No space left on device" }],
+];
+
+it.each(PROGRAM_DEATHS)("never blames the model for its program or computer: %s", (_, death) => {
+  const { message } = makeProviderFailure({ ...death, class: "unknown" });
+  const failure = { class: "unknown", message, code: null, retryable: null } as const;
+  expect([message, isInfrastructureFailure(failure, true)]).toEqual([message, true]);
+});
+
+it("judges a failure on the other computer by the reason its card gives", () => {
+  const remote = { environmentId: EnvironmentId.make("tower") };
+  const outcome = (result: string) =>
+    terminalRunRecord(task({ status: "failed", remote, result }), {
+      isolated: false,
+      fixRounds: 0,
+      hasAssistantOutput: false,
+    })?.outcome;
+  const returned = (failure: string, draft?: string) =>
+    `${delegatedFailureHandoff(failure, draft)}\n\nReturned work: /repo`;
+
+  expect(outcome(returned("You have reached your usage limit for this period."))).toBeUndefined();
+  expect(outcome(returned("429 Too Many Requests", "I changed two files"))).toBeUndefined();
+  expect(outcome(returned("Internal server error"))).toBeUndefined();
+  expect(outcome(returned("Internal server error", "I changed two files"))).toBe("failed");
+  expect(outcome(returned(modelFault.message))).toBe("failed");
+  // What the agent wrote about its work is no reason for the failure.
+  expect(outcome(returned(modelFault.message, "The API key check returns 401"))).toBe("failed");
+  expect(outcome("I could not finish: the sign-in test keeps failing.")).toBe("failed");
 });
 
 it("keeps model failures that merely mention repeated work or error-like numbers", () => {

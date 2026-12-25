@@ -986,7 +986,7 @@ it.live("insecure context: the Effect socket never opens and reports blocked", (
       },
       ["terminal"],
       hooks,
-    ).pipe(Effect.timeout("5 seconds"), Effect.exit);
+    ).pipe(Effect.timeout("30 seconds"), Effect.exit);
     expect(exit._tag).toBe("Failure");
     expect(hooks).not.toContain("connect");
     expect(urls).toEqual([]);

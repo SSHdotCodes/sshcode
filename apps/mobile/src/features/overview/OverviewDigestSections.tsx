@@ -10,12 +10,7 @@ import {
   type OverviewScopedRow,
   type OverviewScopedStuckRow,
 } from "@t3tools/client-runtime/overview-digest";
-import {
-  AuthOrchestrationReadScope,
-  MessageId,
-  type EnvironmentId,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { AuthOrchestrationReadScope, type EnvironmentId, type ThreadId } from "@t3tools/contracts";
 import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import { type ReactNode, useCallback, useState } from "react";
 import { Pressable, View } from "react-native";
@@ -25,11 +20,12 @@ import { usePrivacyMode } from "../../state/use-privacy-mode";
 import { useEnvironmentScope } from "../../state/session";
 import { useEnvironmentDisplayLabel } from "../../state/environment-labels";
 import { useEnvironmentQuery } from "../../state/query";
+import { sendOnce, sentMessageIds } from "../../state/sendOnce";
 import { serverEnvironment } from "../../state/server";
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { cn } from "../../lib/cn";
-import { uuidv4 } from "../../lib/uuid";
+import { isSecondTap } from "../../lib/secondTap";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { RequestActionButton } from "../threads/RequestActionButton";
@@ -293,27 +289,31 @@ export function OverviewStuckChat({
   const [busy, setBusy] = useState(false);
   const { shell, environmentId, kind } = row;
   const change = async () => {
-    if (busy) return;
+    if (isSecondTap() || busy) return;
     setBusy(true);
     try {
       if (kind === "no-progress" && shell.activeRunId !== null) {
         await stop({ environmentId, input: { threadId: shell.id, runId: shell.activeRunId } });
       } else if (kind === "failed") {
-        await start({
-          environmentId,
-          input: {
-            threadId: shell.id,
-            ...failedRunContinuation(shell),
-            message: {
-              messageId: MessageId.make(uuidv4()),
-              role: "user",
-              text: NEEDS_YOU_CONTINUE_TEXT,
-              attachments: [],
+        await sendOnce(["continue", environmentId, shell.id, shell.latestRunId], (id) => {
+          const { commandId, messageId } = sentMessageIds(id);
+          return start({
+            environmentId,
+            input: {
+              commandId,
+              threadId: shell.id,
+              ...failedRunContinuation(shell),
+              message: {
+                messageId,
+                role: "user",
+                text: NEEDS_YOU_CONTINUE_TEXT,
+                attachments: [],
+              },
+              runtimeMode: shell.runtimeMode,
+              interactionMode: shell.interactionMode,
+              dispatchMode: "start",
             },
-            runtimeMode: shell.runtimeMode,
-            interactionMode: shell.interactionMode,
-            dispatchMode: "start",
-          },
+          });
         });
       }
     } finally {

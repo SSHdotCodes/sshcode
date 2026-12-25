@@ -7,6 +7,7 @@ import {
 } from "@t3tools/contracts";
 import { configuredCompactLimit, homeInstructions } from "./harnessProfile.ts";
 import { claudeCompaction, withModelCompaction } from "./modelCompaction.ts";
+import { isProviderVersionTooOld } from "./ModelManifest.ts";
 import { applyNativeModelDefaults, type NativeModelDefaults } from "./nativeModelDefaults.ts";
 import * as Cache from "effect/Cache";
 import * as DateTime from "effect/DateTime";
@@ -23,6 +24,7 @@ import * as Semaphore from "effect/Semaphore";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { envTrampoline, supportsEnvChdir } from "@t3tools/shared/envTrampoline";
+import { agentInstallCommand } from "@t3tools/shared/agentInstallCommands";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSpawnCommand, SpawnExecutableResolution } from "@t3tools/shared/shell";
 import {
@@ -38,7 +40,6 @@ import {
   buildServerProvider,
   CLAUDE_BTW_SLASH_COMMAND,
   COMPACT_SLASH_COMMAND,
-  DEFAULT_TIMEOUT_MS,
   isCommandMissingCause,
   parseGenericCliVersion,
   providerModelsFromSettings,
@@ -47,7 +48,11 @@ import {
 } from "@t3tools/provider-core/server/snapshotProbe";
 import * as SpawnLauncher from "../process/SpawnLauncher.ts";
 import { resolveClaudeSdkExecutablePath } from "./Drivers/ClaudeExecutable.ts";
-import { hasClaudeManagedMcpConfig, makeClaudeEnvironment } from "./Drivers/ClaudeHome.ts";
+import {
+  claudeSignInCommand,
+  hasClaudeManagedMcpConfig,
+  makeClaudeEnvironment,
+} from "./Drivers/ClaudeHome.ts";
 import {
   CLAUDE_TOKEN_ENV,
   type ClaudePlanUsage,
@@ -161,9 +166,14 @@ function formatClaudeSubscriptionAuthLabel(subscriptionType: string): string {
   return `Claude ${subscriptionLabel} Subscription`;
 }
 
+/** Claude names a key in `apiKeySource`, whatever other login `tokenSource` found beside it. */
+const usesClaudeApiKey = (apiKeySource: string | undefined) =>
+  Boolean(apiKeySource) && apiKeySource !== "none";
+
 function claudeAuthMetadata(input: {
   readonly subscriptionType: string | undefined;
   readonly authMethod: string | undefined;
+  readonly apiKeySource: string | undefined;
 }): { readonly type: string; readonly label: string } | undefined {
   if (normalizeClaudeAuthMethod(input.authMethod) === "apiKey") {
     return {
@@ -179,13 +189,25 @@ function claudeAuthMetadata(input: {
     };
   }
 
-  return undefined;
+  return usesClaudeApiKey(input.apiKeySource)
+    ? { type: "apiKey", label: "Claude API Key" }
+    : undefined;
 }
+
+/** Clouds that run Claude and bill each token. None has plan limits. */
+const CLOUD_LABELS: ReadonlyMap<string | undefined, string> = new Map([
+  ["bedrock", "Amazon Bedrock"],
+  ["vertex", "Google Vertex AI"],
+  ["foundry", "Microsoft Foundry"],
+]);
 
 function apiProviderAuthMetadata(
   apiProvider: string | undefined,
 ): { readonly type: string; readonly label: string } | undefined {
-  return apiProvider === "bedrock" ? { type: "bedrock", label: "Amazon Bedrock" } : undefined;
+  const label = CLOUD_LABELS.get(apiProvider);
+  return apiProvider !== undefined && label !== undefined
+    ? { type: apiProvider, label }
+    : undefined;
 }
 
 /**
@@ -214,9 +236,8 @@ function claudeAuthStatus(
   if (capabilities.tokenSource !== "none") return "authenticated";
   // An `ANTHROPIC_API_KEY` install reports no token source but is authenticated
   // all the same, so the key and account fields still get a say.
-  const hasApiKey = Boolean(capabilities.apiKeySource) && capabilities.apiKeySource !== "none";
   // Usage is read after initialization. A renewal can finish between the two.
-  return hasApiKey ||
+  return usesClaudeApiKey(capabilities.apiKeySource) ||
     capabilities.email ||
     capabilities.subscriptionType ||
     hasFreshClaudePlanUsage(capabilities.usage)
@@ -237,7 +258,7 @@ function missingClaudePlanUsage(account: ClaudeCapabilitiesProbe): boolean {
     (!account.usage?.rate_limits_available || !account.usage.rate_limits) &&
     !account.externalAuth &&
     (account.apiProvider === undefined || account.apiProvider === "firstParty") &&
-    (!account.apiKeySource || account.apiKeySource === "none") &&
+    !usesClaudeApiKey(account.apiKeySource) &&
     normalizeClaudeAuthMethod(account.tokenSource) !== "apiKey"
   );
 }
@@ -282,6 +303,12 @@ export const makeClaudeCapabilitiesCache = <R>(
 // account info. The previous 8s budget expired mid-init, so the probe returned
 // `undefined` and left the provider unverified and unselectable in the picker.
 const CAPABILITIES_PROBE_TIMEOUT_MS = 25_000;
+
+/**
+ * The first start after an install or a restart reads a program of about 300 MB from the disk,
+ * and a Mac checks it before it runs. On a busy computer that alone takes 5 to 10 seconds.
+ */
+export const CLAUDE_VERSION_TIMEOUT_MS = 20_000;
 // Claude Code fetches usage from Anthropic during the probe. Measured 11-25: the answer often
 // takes over 4 s on a busy Mac, and every miss greyed both Claude limit rings.
 export const CLAUDE_USAGE_TIMEOUT_MS = 15_000;
@@ -694,6 +721,8 @@ const runClaudeCommand = Effect.fn("runClaudeCommand")(function* (
   const command = ChildProcess.make(spawnCommand.command, spawnCommand.args, {
     env: claudeEnvironment,
     shell: spawnCommand.shell,
+    // Without it, a Claude that hangs and ignores the request to stop is waited for past any limit.
+    forceKillAfter: "1 second",
     ...(cwd ? { cwd } : {}),
   });
   return yield* spawnAndCollect(claudeSettings.binaryPath, command);
@@ -706,7 +735,7 @@ const probeClaudeVersion = (
   cwd?: string,
 ) =>
   runClaudeCommand(claudeSettings, ["--version"], environment, cwd).pipe(
-    Effect.timeoutOption(DEFAULT_TIMEOUT_MS),
+    Effect.timeoutOption(CLAUDE_VERSION_TIMEOUT_MS),
     Effect.result,
   );
 
@@ -901,6 +930,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
   ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
 > {
   const resolvedEnvironment = environment ?? process.env;
+  const platform = yield* HostProcess.Platform;
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   // New threads start on the model and effort Claude Code is configured with.
   const nativeDefaults = yield* readClaudeNativeModelDefaults(claudeSettings, resolvedEnvironment);
@@ -947,8 +977,10 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         status: "error",
         auth: { status: "unknown" },
         message: isCommandMissingCause(error)
-          ? "Claude Agent CLI (`claude`) was not found on PATH."
-          : "Failed to execute Claude Agent CLI health check.",
+          ? claudeSettings.binaryPath === "claude"
+            ? `Claude Code is not installed on this computer. In a terminal here, run \`${agentInstallCommand("claudeAgent", platform === "win32")}\`, then refresh.`
+            : `Could not find Claude Code at \`${claudeSettings.binaryPath}\`. Check its binary path in Settings › Providers.`
+          : "Claude could not be started. Check its path in Settings › Providers.",
       },
     });
   }
@@ -966,7 +998,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         auth: { status: "unknown" },
         refreshing: true,
         message:
-          "Claude Agent CLI is installed but failed to run. Timed out while running command.",
+          "Claude Code is installed but did not answer in time. If this computer is busy, refresh in a moment.",
       },
     });
   }
@@ -989,7 +1021,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         version: parsedVersion,
         status: "error",
         auth: { status: "unknown" },
-        message: "Claude Agent CLI is installed but failed to run.",
+        message: "Claude is installed, but it did not start. Run it in a terminal to see why.",
       },
     });
   }
@@ -1022,6 +1054,8 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
   const dedupedSlashCommands = dedupeSlashCommands(slashCommands);
 
   if (!capabilities) {
+    // An old Claude exits at once: it does not know the options SSHCode starts it with.
+    const tooOld = isProviderVersionTooOld("claudeAgent", parsedVersion);
     return buildServerProvider({
       presentation: CLAUDE_PRESENTATION,
       enabled: claudeSettings.enabled,
@@ -1033,10 +1067,13 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
       probe: {
         installed: true,
         version: parsedVersion,
-        status: "warning",
+        status: tooOld ? "error" : "warning",
         auth: { status: "unknown" },
+        // Checked again soon; a login that worked with this version stays meanwhile.
         refreshing: true,
-        message: "Could not verify Claude authentication status from initialization result.",
+        message: tooOld
+          ? `Claude Code ${parsedVersion} is too old for SSHCode. Update it in Settings › Providers, or run \`claude update\` in a terminal on this computer.`
+          : "Could not verify Claude authentication status from initialization result.",
       },
     });
   }
@@ -1046,6 +1083,8 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     withModelCompaction(model, compact),
   );
   if (claudeAuthStatus(capabilities) === "unauthenticated") {
+    // A second account signs in to its own folder, which the command has to name.
+    const { CLAUDE_CONFIG_DIR } = yield* makeClaudeEnvironment(claudeSettings, resolvedEnvironment);
     return buildServerProvider({
       presentation: CLAUDE_PRESENTATION,
       enabled: claudeSettings.enabled,
@@ -1058,7 +1097,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         version: parsedVersion,
         status: "error",
         auth: { status: "unauthenticated" },
-        message: "Claude Code is not authenticated. Run `claude auth login` and try again.",
+        message: `Claude is signed out. In a terminal on this computer, run \`${claudeSignInCommand(CLAUDE_CONFIG_DIR?.trim() || undefined, platform)}\`, then refresh.`,
       },
     });
   }
@@ -1067,6 +1106,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     claudeAuthMetadata({
       subscriptionType: capabilities.subscriptionType,
       authMethod: capabilities.tokenSource,
+      apiKeySource: capabilities.apiKeySource,
     }) ?? apiProviderAuthMetadata(capabilities.apiProvider);
   const usageCheckedAt = capabilities.usageCheckedAt ?? checkedAt;
   const usageLimits =
@@ -1109,7 +1149,9 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
       ...(versionUpgradeMessage ? { message: versionUpgradeMessage } : {}),
       // An API key or Bedrock has no plan limits to read (an instance pointed at local models
       // runs on a key): leave limits out rather than report a probe that can never succeed.
-      ...(authMetadata?.type === "apiKey" || authMetadata?.type === "bedrock"
+      // A key beside a plan login still says "unsupported", which ends that plan's last reading.
+      ...(normalizeClaudeAuthMethod(capabilities.tokenSource) === "apiKey" ||
+      CLOUD_LABELS.has(authMetadata?.type)
         ? {}
         : { usageLimits: resetCredits ? { ...usageLimits, resetCredits } : usageLimits }),
     },
@@ -1156,7 +1198,7 @@ export const makePendingClaudeProvider = (
         version: null,
         status: "warning",
         auth: { status: "unknown" },
-        message: "Claude provider status has not been checked in this session yet.",
+        message: "Claude has not been checked yet.",
       },
     });
   });

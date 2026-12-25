@@ -279,7 +279,7 @@ it.layer(layerOpenCodeTextGenerationTest)("OpenCodeTextGeneration", (it) => {
         yield* TestClock.adjust(Duration.minutes(3));
         const timeoutError = yield* Fiber.join(timedOutFiber).pipe(Effect.flip);
         expect(timeoutError).toBeInstanceOf(TextGenerationError);
-        expect(timeoutError.detail).toBe("OpenCode did not finish generating in time.");
+        expect(timeoutError.detail).toBe("OpenCode did not finish in time. Try again.");
         expect(timedOutSignal?.aborted).toBe(true);
 
         const started = yield* Deferred.make<AbortSignal | undefined>();
@@ -492,7 +492,7 @@ it.layer(layerOpenCodeTextGenerationTest)("OpenCodeTextGeneration", (it) => {
 
         const error = yield* Fiber.join(fiber).pipe(Effect.flip);
         expect(error).toBeInstanceOf(TextGenerationError);
-        expect(error.detail).toBe("OpenCode did not finish generating in time.");
+        expect(error.detail).toBe("OpenCode did not finish in time. Try again.");
         expect(signal?.aborted).toBe(true);
         expect(sessionAborts).toBe(1);
       }),
@@ -603,7 +603,7 @@ it.layer(layerOpenCodeTextGenerationTest)("OpenCodeTextGeneration", (it) => {
           .pipe(Effect.flip);
 
         expect(error).toBeInstanceOf(TextGenerationError);
-        expect(error.message).toContain("OpenCode session.create request failed.");
+        expect(error.message).toContain("OpenCode did not answer. Try again.");
         expect(error.cause).toMatchObject({
           _tag: "OpenCodeTextGenerationSessionRequestError",
           operation: "generateCommitMessage",
@@ -624,7 +624,7 @@ it.layer(layerOpenCodeTextGenerationTest)("OpenCodeTextGeneration", (it) => {
           .generateCommitMessage(DEFAULT_COMMIT_MESSAGE_INPUT)
           .pipe(Effect.flip);
 
-        expect(error.message).toContain("OpenCode session.create returned no session payload.");
+        expect(error.message).toContain("OpenCode did not start correctly. Try again.");
         expect(error.cause).toMatchObject({
           _tag: "OpenCodeTextGenerationSessionPayloadError",
           operation: "generateCommitMessage",
@@ -645,7 +645,7 @@ it.layer(layerOpenCodeTextGenerationTest)("OpenCodeTextGeneration", (it) => {
           .generateCommitMessage(DEFAULT_COMMIT_MESSAGE_INPUT)
           .pipe(Effect.flip);
 
-        expect(error.message).toContain("OpenCode session.prompt request failed.");
+        expect(error.message).toContain("OpenCode did not take the request. Try again.");
         expect(error.cause).toMatchObject({
           _tag: "OpenCodeTextGenerationPromptRequestError",
           operation: "generateCommitMessage",
@@ -673,7 +673,7 @@ it.layer(layerOpenCodeTextGenerationTest)("OpenCodeTextGeneration", (it) => {
           .generateCommitMessage(DEFAULT_COMMIT_MESSAGE_INPUT)
           .pipe(Effect.flip);
 
-        expect(error.message).toContain("OpenCode returned empty output.");
+        expect(error.message).toContain("OpenCode gave an empty answer. Try again.");
         expect(error.cause).toMatchObject({
           _tag: "OpenCodeTextGenerationEmptyOutputError",
           operation: "generateCommitMessage",
@@ -699,7 +699,7 @@ it.layer(layerOpenCodeTextGenerationTest)("OpenCodeTextGeneration", (it) => {
           .generateCommitMessage(DEFAULT_COMMIT_MESSAGE_INPUT)
           .pipe(Effect.flip);
 
-        expect(error.detail).toBe("OpenCode session.prompt request failed.");
+        expect(error.detail).toBe("OpenCode did not take the request. Try again.");
         expect(runtimeMock.state.sessionCalls).toEqual(["delete http://127.0.0.1:4301/session"]);
       }),
     ),

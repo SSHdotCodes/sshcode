@@ -13,7 +13,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
-import { LoaderCircleIcon, PlusIcon } from "lucide-react";
+import { PlusIcon } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { useKeptText } from "../../hooks/useKeptText";
@@ -32,6 +32,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import { Textarea } from "../ui/textarea";
+import { Spinner } from "../ui/spinner";
 import { newSubagentCandidates } from "./newSubagentModels";
 import { ProviderModelPicker } from "./ProviderModelPicker";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
@@ -286,7 +287,7 @@ function NewSubagentForm(
           </p>
         )}
         <Button type="submit" size="sm" className="shrink-0" disabled={task.length === 0 || busy}>
-          {busy ? <LoaderCircleIcon aria-hidden className="size-3.5 animate-spin" /> : null}
+          {busy ? <Spinner aria-hidden size="sm" /> : null}
           {busy ? "Starting" : "Start"}
         </Button>
       </div>

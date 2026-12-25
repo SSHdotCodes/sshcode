@@ -144,6 +144,32 @@ describe("ErrorLoop", () => {
     expect(replay(detector, rounds)).toEqual([]);
   });
 
+  it.each([
+    "step 400 | loss: 0.3121 | error: 0.0123",
+    "Epoch 3: Mean Absolute Error: 0.231",
+    "val loss 0.2, Error: 1.2e-3, lr 3e-4",
+    "progress 120/500 OK=118 ERROR=0",
+    "[12:00:01] ok: 40 ERROR: 0 skipped: 2",
+    "0 ERROR, 3 WARN",
+  ])("a measured error or a count of none is not an error: %s", (line) => {
+    const rounds = Array.from({ length: 20 }, (_, minute) => [minute, [line]] as const);
+    expect(replay(ErrorLoop.makeDetector({ rewake: true }), rounds)).toEqual([]);
+  });
+
+  it.each([
+    "Error: 404",
+    "Error: 10.0.0.1 unreachable",
+    "error: 0.0.0.0:80 already in use",
+    "ERROR: 0 workers alive",
+    "RuntimeError: 0 GPUs available",
+    "ValueError: 0.5 is not a valid value",
+    "returned 0 error: no such file",
+    "step 9 ERROR=2",
+  ])("an error that starts with a number still wakes: %s", (line) => {
+    const rounds = Array.from({ length: 20 }, (_, minute) => [minute, [line]] as const);
+    expect(replay(ErrorLoop.makeDetector({ rewake: true }), rounds)).toHaveLength(1);
+  });
+
   it("resumes from a saved snapshot without waking twice", () => {
     const before = ErrorLoop.makeDetector({ rewake: true });
     expect(
@@ -192,6 +218,17 @@ describe("ErrorLoop", () => {
     expect(ErrorLoop.displayLine("x".repeat(300))).toHaveLength(120);
     expect(ErrorLoop.lastOutputLine("epoch 1\n  \nloss 0.31 12%\rloss 0.30 13%\r\n\n")).toBe(
       "loss 0.30 13%",
+    );
+  });
+
+  it("shows a line that was redrawn as a terminal does, and sees the error behind a bar", () => {
+    expect(ErrorLoop.redrawn("start\n10%\r20%\r\r\nnext\n30%\r40%")).toBe(
+      "start\n20%\r\r\nnext\n40%",
+    );
+    expect(ErrorLoop.redrawn("\r\n\r")).toBe("\n");
+    const bar = Array.from({ length: 40 }, (_, step) => `\r${step}% of it`).join("");
+    expect(ErrorLoop.errorLine(`${bar}\rError: disk full`, { traceback: false })).toBe(
+      "Error: disk full",
     );
   });
 

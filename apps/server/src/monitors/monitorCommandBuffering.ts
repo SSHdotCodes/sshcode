@@ -212,6 +212,9 @@ interface List {
   readonly pipelines: ReadonlyArray<ReadonlyArray<Command>>;
 }
 
+/** The condition of `while true`. */
+const ALWAYS: List = { pipelines: [[{ kind: "simple", words: ["true"], text: "true" }]] };
+
 const SEPARATORS = new Set([";", "&", "&&", "||", "\n", ";;"]);
 const NO_STOPS: ReadonlySet<string> = new Set();
 
@@ -310,7 +313,10 @@ function parse(src: string): List {
         consumeWord("do");
         const body = parseList(new Set(["done"]), false);
         consumeWord("done");
-        return { kind: "list", body, text: textFrom(first) };
+        const text = textFrom(first);
+        return /^for\s*\(\(\s*;\s*;\s*\)\)/.test(text)
+          ? { kind: "loop", until: false, condition: ALWAYS, body, text }
+          : { kind: "list", body, text };
       }
       case "if": {
         pos += 1;
@@ -387,6 +393,13 @@ function parse(src: string): List {
           if (next.value === "(" && words.length === 1 && isOp(tokens[pos + 1], ")")) {
             pos += 2;
             return parseFunctionBody(first);
+          }
+          if (next.value === "(" && words.join(" ") === "< <") {
+            // `done < <(…)`: what a loop reads streams or holds lines back like any other pipe.
+            pos += 1;
+            const body = parseList(NO_STOPS, true);
+            if (isOp(peek(), ")")) pos += 1;
+            return { kind: "list", body, text: textFrom(first) };
           }
           if (next.value === "(") pos = tokens.length;
           break;
@@ -483,6 +496,7 @@ function invocation(words: ReadonlyArray<string>): Invocation {
       break;
     }
   }
+  lineBuffered ||= words.slice(0, index).some((word) => /^PYTHONUNBUFFERED=./.test(word));
   return { name: basename(words[index] ?? ""), args: words.slice(index + 1), lineBuffered };
 }
 
@@ -505,6 +519,23 @@ function isFollowCommand({ name, args }: Invocation): boolean {
     }
     case "log":
       return args[0] === "stream";
+    case "dmesg":
+      return (
+        hasShortFlag(args, "w") ||
+        hasShortFlag(args, "W") ||
+        args.some((arg) => arg.startsWith("--follow"))
+      );
+    case "ping":
+    case "tcpdump":
+      return !hasShortFlag(args, "c");
+    case "top":
+      return hasShortFlag(args, "b") && !hasShortFlag(args, "n");
+    case "vmstat":
+    case "iostat":
+      // `vmstat 5`: every five seconds; a second number says how often.
+      return args.filter((arg) => /^\d+$/.test(arg)).length === 1;
+    case "adb":
+      return args.includes("logcat") && !hasShortFlag(args, "d");
     case "stern":
       return true;
     case "fswatch":
@@ -533,9 +564,49 @@ function maxCount(args: ReadonlyArray<string>): number | undefined {
   return undefined;
 }
 
+const isHead = (name: string) => name === "head" || name === "ghead";
+
+/** The number of lines head prints; undefined for bytes and for all but the last lines. */
+function headLines(args: ReadonlyArray<string>): number | undefined {
+  let count = "10";
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (/^(?:-[qvz]*c|--bytes(?:=|$))/.test(arg)) return undefined;
+    const lines = /^(?:-[qvz]*n|--lines(?:=|$)|-(?=\d))(.*)$/.exec(arg);
+    if (lines !== null) count = lines[1] || (args[index + 1] ?? "");
+  }
+  return /^\+?\d+$/.test(count) ? Number(count) : undefined;
+}
+
 const isGrep = (name: string) => ["grep", "egrep", "fgrep", "ggrep"].includes(name);
 const isAwk = (name: string) => ["awk", "gawk", "mawk", "nawk"].includes(name);
 const isSed = (name: string) => name === "sed" || name === "gsed";
+
+/** `tail` of what it reads on stdin: it has no file and does not follow. */
+const isTailOfStdin = (name: string, args: ReadonlyArray<string>) => {
+  if ((name !== "tail" && name !== "gtail") || follows(args) || hasShortFlag(args, "F")) {
+    return false;
+  }
+  return args.every(
+    (arg, index) =>
+      /^(?:[-+]|\d*[<>])/.test(arg) ||
+      /^(?:-[nc]|--lines|--bytes|\d*[<>]+)$/.test(args[index - 1] ?? ""),
+  );
+};
+
+/** The code of a `python3 -c` filter that prints what it reads and never flushes. */
+const isBufferingPython = (name: string, args: ReadonlyArray<string>) => {
+  if (!/^python[\d.]*$/.test(name)) return false;
+  const at = args.findIndex((arg) => /^-[A-Za-z]*c$/.test(arg));
+  const code = args[at + 1];
+  if (at < 0 || code === undefined || hasShortFlag(args.slice(0, at + 1), "u")) return false;
+  return (
+    /\bstdin\b|\bfileinput\b/.test(code) &&
+    /\bprint\s*\(|\bstdout\b/.test(code) &&
+    // It may end at a line, and send on what it has.
+    !/flush|line_buffering|\b(?:break|exit|readline)\b/.test(code)
+  );
+};
 
 const isQuietGrep = (args: ReadonlyArray<string>) =>
   hasShortFlag(args, "q") || hasLongFlag(args, "--quiet") || hasLongFlag(args, "--silent");
@@ -545,17 +616,78 @@ const awkExits = (args: ReadonlyArray<string>) => args.some((arg) => /\bexit\b/.
 const sedQuits = (args: ReadonlyArray<string>) =>
   args.some((arg) => !arg.startsWith("-") && /(?:^|[;{}/\d\s])[qQ]\s*\d*\s*(?:$|[;}])/.test(arg));
 
+/** Prints a line to stdout, and does not exit right after it, which would send it on. */
+const printsAndGoesOn = (rule: string) => {
+  const statements = rule.split(/[;\n]/);
+  let exits = false;
+  for (const statement of statements.toReversed()) {
+    const print = statement.search(/\bprintf?\b/);
+    if (print >= 0 && !exits && !/[>|]/.test(statement.slice(print))) return true;
+    const isExit = /^[\s{]*exit\b/.test(statement);
+    exits = isExit || (exits && !/[{}]|\b(?:if|else|for|while|do)\b/.test(statement));
+  }
+  return false;
+};
+
+/** An awk program that prints lines and exits at a later one: they wait in the buffer for the exit. */
+const awkHoldsLines = (args: ReadonlyArray<string>) =>
+  args.some((program) => {
+    if (!/\bexit\b/.test(program)) return false;
+    let depth = 0;
+    let rule = "";
+    for (const char of program) {
+      if (char === "{" && depth++ === 0) {
+        // A pattern of its own, as in `/ERROR/; /done/ { exit }`, prints its lines.
+        const patterns = rule.split(/[;\n]/);
+        const pattern = patterns.pop()!.trim();
+        if (patterns.some((other) => other.trim() !== "" && !other.trim().startsWith("#")))
+          return true;
+        // What BEGIN and END print is no line of the stream.
+        rule = pattern === "BEGIN" || pattern === "END" ? "#" : "";
+        continue;
+      }
+      if (char !== "}" || --depth > 0) {
+        rule += char;
+        continue;
+      }
+      if (!rule.startsWith("#") && printsAndGoesOn(rule)) return true;
+      depth = 0;
+      rule = "";
+    }
+    return false;
+  });
+
+/** A sed script that prints lines before the one it quits at. */
+const sedHoldsLines = (args: ReadonlyArray<string>) => {
+  const commands = args
+    .filter((arg) => !arg.startsWith("-"))
+    .flatMap((script) =>
+      script.replace(/\{[^{}]*\}/g, (group) => (/[qQ]/.test(group) ? "q" : group)).split(/[;\n]/),
+    )
+    .flatMap((command) => {
+      const name = /([pqQ])[\s\d]{0,9}$/.exec(command);
+      return name === null
+        ? []
+        : [{ address: command.slice(0, name.index).trim(), name: name[1]! }];
+    });
+  const quitsAt = new Set(commands.filter(({ name }) => name !== "p").map((quit) => quit.address));
+  return hasShortFlag(args, "n") || hasLongFlag(args, "--quiet") || hasLongFlag(args, "--silent")
+    ? commands.some(({ name, address }) => name === "p" && !quitsAt.has(address))
+    : !quitsAt.has("1");
+};
+
 /** Stops reading after a few lines, so the commands after it see a finite stream. */
 function isBoundedConsumer({ name, args }: Invocation): boolean {
-  if (name === "head" || name === "ghead") return true;
+  if (isHead(name)) return true;
   if (isGrep(name)) return isQuietGrep(args) || maxCount(args) !== undefined;
   if (isAwk(name)) return awkExits(args);
   if (isSed(name)) return sedQuits(args);
   return false;
 }
 
+/** awk flushes before it runs `system("")`, the older way to write `fflush()`. */
 const usesFflush = (args: ReadonlyArray<string>) =>
-  args.some((arg) => arg.includes("fflush")) ||
+  args.some((arg) => arg.includes("fflush") || /\bsystem\s*\(\s*""\s*\)/.test(arg)) ||
   args.some(
     (arg, index) =>
       /^-Winteractive$/.test(arg) || (arg === "-W" && args[index + 1] === "interactive"),
@@ -579,23 +711,35 @@ function bufferingFix({ name, args, lineBuffered }: Invocation): string | undefi
       : "add `--line-buffered` (without it, earlier matches wait for the last one)";
   }
   if (isSed(name)) {
-    if (hasShortFlag(args, "u") || hasLongFlag(args, "--unbuffered") || sedQuits(args)) {
-      return undefined;
-    }
+    if (hasShortFlag(args, "u") || hasLongFlag(args, "--unbuffered")) return undefined;
+    if (sedQuits(args) && !sedHoldsLines(args)) return undefined;
     // macOS `sed -l` line-buffers; GNU `-l N` only sets the wrap width.
     const macLineBuffered =
       name === "sed" &&
       args.some((arg, index) => /^-[A-Za-z]*l$/.test(arg) && !/^\d+$/.test(args[index + 1] ?? ""));
-    return macLineBuffered ? undefined : "add `-u` (GNU sed) or `-l` (macOS sed)";
+    if (macLineBuffered) return undefined;
+    const fix = "add `-u` (GNU sed) or `-l` (macOS sed)";
+    return sedQuits(args) ? `${fix} (without it, earlier lines wait until it quits)` : fix;
   }
   if (isAwk(name)) {
-    return usesFflush(args) || awkExits(args) ? undefined : "call `fflush()` after each print";
+    if (usesFflush(args)) return undefined;
+    if (!awkExits(args)) return "call `fflush()` after each print";
+    return awkHoldsLines(args)
+      ? "call `fflush()` after each print (without it, earlier lines wait until it exits)"
+      : undefined;
   }
+  if (isHead(name)) {
+    const lines = headLines(args);
+    if (lines !== undefined && lines <= 1) return undefined;
+    return `replace it with \`awk '{ print; fflush() } NR >= ${lines ?? "N"} { exit }'\` (head's earlier lines wait for the last one)`;
+  }
+  if (isTailOfStdin(name, args)) return "drop it: it only prints once the stream ends";
+  if (isBufferingPython(name, args)) return "add `-u`";
   switch (name) {
     case "jq":
       return hasLongFlag(args, "--unbuffered") ? undefined : "add `--unbuffered`";
     case "perl":
-      return args.some((arg) => arg.includes("$|") || arg.includes("autoflush"))
+      return args.some((arg) => arg.includes("$|") || /autoflush|->flush\b/.test(arg))
         ? undefined
         : "set `$| = 1`";
     case "xargs":
@@ -606,7 +750,11 @@ function bufferingFix({ name, args, lineBuffered }: Invocation): string | undefi
     case "fold":
     case "nl":
     case "expand":
+    case "unexpand":
     case "paste":
+    case "col":
+    case "iconv":
+    case "strings":
       return "replace it with `awk '{ ...; fflush() }'` (for `cut -c1-N`: `awk '{ print substr($0, 1, N); fflush() }'`)";
     case "sort":
     case "uniq":
@@ -663,11 +811,13 @@ function nestedScript({ name, args }: Invocation): { script: string; tty: boolea
 function loopsForever(command: Extract<Command, { kind: "loop" }>): boolean {
   const condition = command.condition.pipelines;
   const only = condition.length === 1 && condition[0]!.length === 1 ? condition[0]![0] : undefined;
-  if (only?.kind !== "simple") return false;
-  const name = only.words[0];
+  const name = only?.kind === "simple" ? only.words[0] : undefined;
   const forever = command.until
     ? name === "false"
-    : name === "true" || name === ":" || name === "sleep";
+    : name === "true" ||
+      name === ":" ||
+      name === "sleep" ||
+      /^(?:\[\[? (?:1|true) \]\]?|\(\( ?1 ?\)\))$/.test(only?.text ?? "");
   // Any break/exit/return, even inside a case arm, can end it.
   return forever && !/(?:^|[\s;&|(){}])(?:break|exit|return)(?=$|[\s;&|(){}])/.test(command.text);
 }
@@ -739,7 +889,12 @@ function analyzeDownstream(command: Command, source: Command, nesting: number): 
         const result = firstPipeline(parse(nested.script), nesting + 1);
         return nested.tty ? { bounded: result.bounded } : result;
       }
-      const fix = bufferingFix(target);
+      // The last lines of `timeout 60 tail -f …` do come, after those 60 seconds.
+      const comesLater =
+        source.kind === "simple" &&
+        /(?:^|\/)g?timeout$/.test(source.words[0] ?? "") &&
+        isTailOfStdin(target.name, target.args);
+      const fix = comesLater ? undefined : bufferingFix(target);
       if (fix !== undefined) {
         return { problem: describeProblem(command.text, source, fix), bounded: false };
       }

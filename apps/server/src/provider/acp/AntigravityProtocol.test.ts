@@ -13,6 +13,7 @@ import {
   isAntigravitySubagentReplayStart,
   antigravityPromptFailure,
   antigravityPromptStopFailure,
+  antigravityApprovalPrompt,
   antigravityMediaLimitReply,
   ANTIGRAVITY_MEDIA_LIMIT_CODE,
   classifyAntigravitySubagentToolCall,
@@ -531,6 +532,42 @@ describe("Antigravity tool results", () => {
     });
   });
 
+  it("keeps the command to approve and the output beside a field of another type", () => {
+    // The model writes these arguments, and it writes `null` for what it leaves open.
+    const rawInput = { CommandLine: "rm -rf build", Cwd: null };
+    expect(
+      antigravityApprovalPrompt({
+        sessionId: "session-1",
+        toolCall: { toolCallId: "call_rm", kind: "execute", title: "Ran command", rawInput },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      }),
+    ).toBe("rm -rf build");
+    // An empty or whitespace-only higher-priority alias must not hide the real command.
+    expect(
+      antigravityApprovalPrompt({
+        sessionId: "session-1",
+        toolCall: {
+          toolCallId: "call_rm_blank",
+          kind: "execute",
+          title: "Ran command",
+          rawInput: { CommandLine: "   ", command_line: "rm -rf build" },
+        },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      }),
+    ).toBe("rm -rf build");
+    const event = parseToolUpdate({
+      ...commandCompleted,
+      update: {
+        ...commandCompleted.update,
+        rawOutput: { commandLine: "make", combinedOutput: "half done\n", exitCode: null },
+      },
+    });
+    expect(normalizeAntigravityToolCall(event.toolCall)).toMatchObject({
+      command: "make",
+      data: { item: { aggregatedOutput: "half done\n" } },
+    });
+  });
+
   it("recovers command fields from history and shows nonzero exits as failed", () => {
     const event = parseToolUpdate({
       ...commandCompleted,
@@ -813,7 +850,7 @@ describe("Antigravity Google account verification", () => {
       expect(failure).toEqual({
         class: "permission_error",
         code: "VALIDATION_REQUIRED",
-        message: "Verify your Google account, then retry this turn.",
+        message: "Verify your Google account, then try again.",
         retryable: false,
         ...(allowed ? { verificationUrl: url } : {}),
       });
@@ -875,6 +912,22 @@ describe("Antigravity CLI quota stops", () => {
       expect(absolute?.message).not.toContain("fixture");
     },
   );
+
+  // agy saves the error as protobuf, whose length byte before the status name can be a letter.
+  it.each(["B", "_", "\u0080A"])("reads the status name after the length byte %j", (length) => {
+    expect(
+      antigravityPromptStopFailure({
+        stopReason: "error",
+        now,
+        reachedModel: true,
+        replyText: undefined,
+        error: {
+          code: -32603,
+          message: `\u0012${length}NOT_FOUND (code 404): Requested entity was not found.`,
+        },
+      }),
+    ).toMatchObject({ code: "NOT_FOUND", retryable: true });
+  });
 
   it("keeps the duration on an ACP quota error", () => {
     expect(

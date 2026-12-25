@@ -16,7 +16,7 @@ installs the latest release from its own channel. Hover the button to see what
 it will update.
 
 While it runs, the button widens to show progress. It names a machine that is
-taking longer than usual, and offers **Retry** for a server that failed. Click
+taking longer than usual, and offers **Try again** for a server that failed. Click
 it to see every machine. The desktop app restarts once each server has started
 its own restart, after a short countdown. Choose **Later** to keep working and
 restart from the update button when you are ready. A server still restarting
@@ -31,7 +31,7 @@ notice or **Settings → Connections** for those.
 
 If a desktop app restarts on its old version, SSHCode tells you the update did
 not apply. It does not install that version again on its own, even when another
-device asks. Use the update button on that machine to retry.
+device asks. Use the update button on that machine to try again.
 
 The confirmation counts the running threads that the restarts will interrupt,
 and how many can resume afterwards. See **Continue chats after restarts**

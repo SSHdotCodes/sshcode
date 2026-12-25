@@ -30,7 +30,7 @@ If SSHCode cannot confirm the workspace during startup, the setup flow shows
 **Still connecting** instead of opening the app. Select **Reload** to try again.
 
 If SSHCode cannot read your saved settings, it shows **Could not read settings**.
-Select **Retry** after storage becomes available. Setup does not replace
+Select **Try again** after storage becomes available. Setup does not replace
 unreadable settings with defaults.
 
 ## Check your agents
@@ -40,6 +40,9 @@ not installed or signed in, select its action to open a terminal with the
 correct command ready to run. Install uses the vendor's own installer, which
 keeps **Update now** working in Settings. Other providers can be enabled in
 Settings.
+
+You can skip this step. A new chat without a usable agent offers **Set up an
+agent**, which returns here.
 
 The setup terminal uses the home directory and environment configured for the
 selected provider instance. Sensitive values remain redacted in Settings and

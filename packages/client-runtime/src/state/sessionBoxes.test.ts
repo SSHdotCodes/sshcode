@@ -1,8 +1,9 @@
-import { EnvironmentId, MessageId, RunId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, MessageId, RunId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
 import { sessionBoxName } from "@t3tools/shared/sessionBoxes";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
+import { resolveChatStatus } from "./chatOrder.ts";
 import { presentThreadShell } from "./models.ts";
 import { v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import {
@@ -78,6 +79,27 @@ describe("what a working chat says it is doing", () => {
     expect(sessionBoxStepText("running", { itemType: "dynamic_tool" })).toBe("Using a tool");
     expect(sessionBoxStepText("reading", { itemType: "dynamic_tool" })).toBe("Reading files");
   });
+});
+
+it("shows a chat that is about to try again by itself as working, and as failed once it gave up", () => {
+  const thread = presentThreadShell(environmentId, {
+    ...v2ThreadShell,
+    title,
+    status: "failed",
+    latestRunId: RunId.make("run-retry"),
+    lastErrorClass: "transport_error",
+  });
+  const present = (retryAt?: string) =>
+    presentSessionBoxCached(
+      { ...thread, runtime: { ...thread.runtime!, ...(retryAt ? { retryAt } : {}) } },
+      { now, unseen: false },
+    );
+  expect(present("2026-12-24T20:00:00.000Z")).toMatchObject({
+    tone: "working",
+    mascot: "working",
+    reason: null,
+  });
+  expect(present()).toMatchObject({ tone: "failed", mascot: "failed" });
 });
 
 describe("a working chat that reports its stages", () => {
@@ -171,6 +193,28 @@ describe("session box presentation cache", () => {
     expect(sessionBoxSiblingShare(["project\nproject", "test"]).get("project")).toBe(0.5);
     expect(sessionBoxSiblingShare(["project", "project\ntest"]).get("project")).toBe(1);
   });
+
+  it("keeps the Board's boxes while the chat list beside it names its own", () => {
+    const thread = presentThreadShell(environmentId, { ...v2ThreadShell, title });
+    const box = (compact: boolean, titles: string[]) =>
+      presentSessionBoxCached(thread, {
+        now,
+        compact,
+        unseen: false,
+        siblingShare: sessionBoxSiblingShare(titles),
+      });
+    const board = [title, "Show projects", "Settled long ago"];
+    const list = [title, "Show projects"];
+    const onBoard = box(false, board);
+    const inList = box(true, list);
+    // An update arrives, and both work out their boxes again.
+    expect(box(false, board)).toBe(onBoard);
+    expect(box(true, list)).toBe(inList);
+    // One of them reorders; the other notices nothing.
+    expect(box(true, ["Show projects", title])).toBe(inList);
+    expect(box(false, board)).toBe(onBoard);
+  });
+
   it("replaces cached work with connection state while preserving requests and failures", () => {
     const thread = presentThreadShell(environmentId, { ...v2ThreadShell, title });
     const base = presentSessionBoxCached(thread, { now, unseen: false });
@@ -195,6 +239,54 @@ describe("session box presentation cache", () => {
     expect(sessionBoxConnectionPresentation(asking, "offline")).toBe(asking);
     const failed = { ...base, tone: "failed" as const, activity: null };
     expect(sessionBoxConnectionPresentation(failed, "offline")).toBe(failed);
+  });
+
+  it("says Waiting, like the chat list, while the chat's own subagents still run", () => {
+    const runId = RunId.make("run-held");
+    const held = {
+      ...v2ThreadShell,
+      title,
+      latestRunId: runId,
+      latestRunCompletedAt: v2ThreadShell.updatedAt,
+      status: "completed" as const,
+      replyAttention: "decision" as const,
+      pendingBackgroundTasks: [{ taskId: "subagent", kind: "subagent" as const }],
+    };
+    const box = (shell: typeof held) =>
+      presentSessionBoxCached(presentThreadShell(environmentId, shell), { now, unseen: true });
+    expect(resolveChatStatus(presentThreadShell(environmentId, held))).toBe("waiting");
+    expect(box(held)).toMatchObject({ status: "Waiting", reason: null });
+    expect(box({ ...held, pendingBackgroundTasks: [] })).toMatchObject({
+      status: "Results",
+      reason: "results",
+    });
+  });
+
+  it("says that a chat waits for a key, not that it has a question", () => {
+    const waitingOn = (requestId: string) =>
+      presentSessionBoxCached(
+        presentThreadShell(environmentId, {
+          ...v2ThreadShell,
+          title,
+          pendingRuntimeRequest: {
+            id: RuntimeRequestId.make(requestId),
+            kind: "user_input",
+            createdAt: v2ThreadShell.updatedAt,
+          },
+        }),
+        { now, unseen: false },
+      );
+    expect(waitingOn("turn-item:secret-request:thread-1:deploy-token")).toMatchObject({
+      status: "Needs a key",
+      statusShort: "Needs a key",
+      reason: "secret",
+      tone: "asking",
+    });
+    expect(waitingOn("request-1")).toMatchObject({
+      status: "Question",
+      reason: "question",
+      tone: "asking",
+    });
   });
 
   it("updates age and attention on a clock tick while keeping the chat's name", () => {

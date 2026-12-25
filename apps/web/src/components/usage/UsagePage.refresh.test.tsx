@@ -7,7 +7,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 const state = vi.hoisted(() => ({
   presentations: new Map(),
-  refreshProviders: vi.fn(async () => undefined),
+  refreshProviders: vi.fn(async (): Promise<unknown> => undefined),
+  toast: vi.fn(),
   metric: "limits",
 }));
 vi.mock("@effect/atom-react", () => ({
@@ -69,6 +70,9 @@ vi.mock("./usagePagePreferences", () => ({
   readUsagePagePreferences: () => ({ metric: state.metric, windowDays: 30 }),
   saveUsagePagePreferences: vi.fn(),
 }));
+vi.mock("../../state/commandFailureToast", () => ({
+  toastCommandFailure: (result: unknown, title: string) => state.toast(result, title),
+}));
 vi.mock("../ui/button", () => ({ Button: "button", InlineButton: "button" }));
 vi.mock("../ui/scroll-area", () => ({ ScrollArea: "div" }));
 vi.mock("../ui/select", () => ({
@@ -117,7 +121,8 @@ beforeEach(() => {
   vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-09-11T12:00:00Z"));
   environmentNumber += 1;
   state.metric = "limits";
-  state.refreshProviders.mockClear();
+  state.refreshProviders.mockReset().mockResolvedValue(undefined);
+  state.toast.mockReset();
   state.presentations = new Map([
     [
       EnvironmentId.make(`test-${environmentNumber}`),
@@ -432,4 +437,20 @@ it("advances the countdown while visible and catches up after returning", async 
   expect(content()).toContain("in 30m");
   await act(() => renderer.unmount());
   vi.useRealTimers();
+});
+
+it("says when a refresh of the limits someone asked for fails, and stays quiet about its own", async () => {
+  const failure = { _tag: "Failure" };
+  state.refreshProviders.mockResolvedValue(failure);
+  await act(async () => {
+    renderer = create(<UsagePage />);
+  });
+  expect(state.refreshProviders).toHaveBeenCalled();
+  expect(state.toast).not.toHaveBeenCalled();
+
+  const [button] = renderer.root
+    .findAllByType("button")
+    .filter((node) => node.props["aria-label"] === "Refresh limits");
+  await act(async () => button!.props.onClick());
+  expect(state.toast).toHaveBeenCalledExactlyOnceWith(failure, "Could not refresh limits");
 });

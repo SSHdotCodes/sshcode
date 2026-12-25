@@ -1,4 +1,5 @@
 import {
+  ORCHESTRATION_V2_WS_METHODS,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProviderDriverKind,
@@ -1413,6 +1414,37 @@ describe("RpcSessionFactory", () => {
     ),
   );
 
+  it.effect("closes the session when the server cuts off the settings stream", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { factory, sockets } = yield* makeFactory();
+        const session = yield* factory.connect(PREPARED);
+        const readyFiber = yield* Effect.forkChild(session.ready);
+        const socket = yield* awaitSocket(sockets);
+        socket.open();
+        yield* completeInitialConfig(socket);
+        yield* Fiber.join(readyFiber);
+
+        const closedFiber = yield* session.closed.pipe(Effect.exit, Effect.forkChild);
+        const request = yield* awaitRequest(socket);
+        socket.serverMessage(
+          encodeJson({
+            _tag: "Exit",
+            requestId: request.id,
+            exit: { _tag: "Failure", cause: [{ _tag: "Interrupt", fiberId: 7 }] },
+          }),
+        );
+        for (let turn = 0; turn < 100; turn += 1) yield* Effect.yieldNow;
+
+        // Left open, the connection would show old settings and agents until the next one.
+        const closed = closedFiber.pollUnsafe();
+        expect(closed !== undefined && Exit.isSuccess(closed) && Exit.isFailure(closed.value)).toBe(
+          true,
+        );
+      }),
+    ),
+  );
+
   it.effect.each([{ failure: "defect" as const }, { failure: "typed" as const }])(
     "keeps durable config state alive after an owned $failure failure",
     ({ failure }) =>
@@ -1674,6 +1706,36 @@ describe("RpcSessionFactory", () => {
       ),
   );
 
+  it.effect("connects to a newer server whose settings and chats hold words it does not know", () =>
+    Effect.gen(function* () {
+      const { factory, sockets } = yield* makeFactory();
+      const session = yield* factory.connect(PREPARED);
+      const ready = yield* Effect.forkChild(session.ready);
+      const socket = yield* awaitSocket(sockets);
+      socket.open();
+      yield* completeInitialConfig(socket, {
+        ...(ENCODED_SERVER_CONFIG as object),
+        settings: { subagentGrading: false, responseStreamingMode: "of-2027" },
+      });
+      yield* Fiber.join(ready);
+      expect((yield* session.initialConfig).settings.subagentGrading).toBe(false);
+
+      const items = yield* session.client[ORCHESTRATION_V2_WS_METHODS.subscribeShell]({}).pipe(
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      const request = yield* awaitRequest(socket, 1);
+      const removed = { kind: "thread.removed", location: "active", threadId: "thread-1" };
+      for (const item of [
+        { ...removed, sequence: 1, location: "of-2027" },
+        { ...removed, sequence: 2 },
+      ])
+        socket.serverMessage(encodeJson({ _tag: "Chunk", requestId: request.id, values: [item] }));
+      expect(yield* Fiber.join(items)).toEqual([{ ...removed, sequence: 2 }]);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("rejects a server config for a different environment", () =>
     Effect.gen(function* () {
       const { factory, sockets } = yield* makeFactory();
@@ -1698,7 +1760,8 @@ describe("RpcSessionFactory", () => {
       const error = yield* Fiber.join(readyFiber);
       expect(error).toMatchObject({
         reason: "configuration",
-        message: "Connected computer environment-2 does not match environment-1.",
+        message:
+          "Another computer answers at this address. If you set SSHCode up anew on it, pair with it again.",
       });
       expect((yield* Fiber.join(configFiber))._tag).toBe("RpcClientError");
       expect((yield* Fiber.join(customConfigFiber))._tag).toBe("RpcClientError");
@@ -1994,7 +2057,7 @@ describe("RpcSessionFactory", () => {
       expect(error).toBeInstanceOf(ConnectionTransientError);
       expect(error).toMatchObject({
         reason: "transport",
-        message: `Test environment could not establish a WebSocket connection.${relay ? ` ${NETWORK_BLOCKING_HINT}` : ""}`,
+        message: `The connection to Test environment did not open.${relay ? ` ${NETWORK_BLOCKING_HINT}` : ""}`,
       });
       expect(sockets[0]?.readyState).toBe(TestWebSocket.CLOSED);
     }).pipe(Effect.provide(TestClock.layer())),
@@ -2461,4 +2524,104 @@ it.effect(
       // No RPC Interrupt frame may be written once `disconnected` is already done.
       expect(interruptsAfterClose).toBe(interruptsBeforeClose);
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+);
+
+// The phone keeps the digest and the settings in two places, and the system closes it at any time.
+it.effect.each(["before", "after"] as const)(
+  "tells the server only of settings it has saved: closed %s they are",
+  (closed) =>
+    Effect.gen(function* () {
+      const disk: { config: ServerConfigType | undefined; cursor: Persistence.BootSyncCursor } = {
+        config: undefined,
+        cursor: {},
+      };
+      const cursors = Persistence.BootSyncCursorStore.of({
+        readSync: () => disk.cursor,
+        save: (_id, patch) =>
+          Effect.sync(() => {
+            disk.cursor = { ...disk.cursor, ...patch };
+          }),
+      });
+      const openApp = Effect.gen(function* () {
+        const { factory, sockets } = yield* makeFactory(
+          { compactProviders: true, heldCatalogs: true },
+          undefined,
+          undefined,
+          () => Effect.sync(() => Option.fromUndefinedOr(disk.config)),
+        );
+        const session = yield* factory
+          .connect(PREPARED)
+          .pipe(Effect.provideService(Persistence.BootSyncCursorStore, cursors));
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          target: TARGET,
+          state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
+          session: yield* SubscriptionRef.make(Option.some(session)),
+          prepared: yield* SubscriptionRef.make(Option.some(PREPARED)),
+          connect: Effect.void,
+          disconnect: Effect.void,
+          retryNow: Effect.void,
+        });
+        yield* makeEnvironmentServerConfigState({ compactProviders: true }).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.provideService(Persistence.BootSyncCursorStore, cursors),
+          Effect.provideService(
+            Persistence.EnvironmentCacheStore,
+            Persistence.EnvironmentCacheStore.of({
+              loadShell: () => Effect.succeedNone,
+              saveShell: () => Effect.void,
+              loadThread: () => Effect.succeedNone,
+              saveThread: () => Effect.void,
+              removeThread: () => Effect.void,
+              loadServerConfig: () => Effect.sync(() => Option.fromUndefinedOr(disk.config)),
+              saveServerConfig: (_id, config) =>
+                Effect.sync(() => {
+                  disk.config = config;
+                }),
+              loadVcsRefs: () => Effect.succeedNone,
+              saveVcsRefs: () => Effect.void,
+              removeVcsRefs: () => Effect.void,
+              clearVcsRefs: () => Effect.void,
+              clear: () => Effect.void,
+            }),
+          ),
+        );
+        const socket = yield* awaitSocket(sockets);
+        socket.open();
+        return { session, socket, request: yield* awaitRequest(socket) };
+      });
+      const changed = { ...SERVER_CONFIG, cwd: "/changed" };
+      const pass = (seconds: number) =>
+        Effect.repeat(TestClock.adjust("100 millis"), { times: seconds * 10 - 1 });
+
+      const first = yield* openApp;
+      yield* publishConfigEvents(first.socket, [
+        { version: 1, type: "snapshot", config: SERVER_CONFIG, configDigest: "d0" },
+      ]);
+      yield* pass(1);
+      expect(disk.config?.cwd).toBe(SERVER_CONFIG.cwd);
+      expect(disk.cursor.serverConfigDigest).toBe(savedDigest("d0"));
+      // Changed on the computer; written here up to ten seconds later.
+      yield* publishConfigEvents(first.socket, [
+        { version: 1, type: "snapshot", config: changed, configDigest: "d1" },
+      ]);
+      yield* pass(closed === "before" ? 1 : 11);
+      expect(disk.config?.cwd).toBe(closed === "before" ? SERVER_CONFIG.cwd : "/changed");
+
+      const second = yield* openApp;
+      const known = (second.request.payload as { readonly knownConfigDigest?: string })
+        .knownConfigDigest;
+      expect(known).toBe(closed === "before" ? undefined : "d1");
+      yield* publishConfigEvents(second.socket, [
+        known === "d1"
+          ? {
+              version: 1,
+              type: "snapshot",
+              snapshotUnchanged: true,
+              configDigest: "d1",
+              environment: SERVER_CONFIG.environment,
+            }
+          : { version: 1, type: "snapshot", config: changed, configDigest: "d1" },
+      ]);
+      expect((yield* second.session.initialConfig).cwd).toBe("/changed");
+    }).pipe(Effect.scoped),
 );

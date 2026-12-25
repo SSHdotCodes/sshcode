@@ -38,7 +38,7 @@ direct connection to the host and permission to manage its relay settings.
 The owner's T3 Connect account sign-in is still required if not already signed
 in; the wizard resumes afterward.
 
-SSHCode takes new sign-ins for 10 minutes. Choose **Retry sign-in** in the
+SSHCode takes new sign-ins for 10 minutes. Choose **Try again** in the
 wizard if that window expires, then retry from the other app. Already approved
 apps keep working. **Stop** in the Outside agents section stops new sign-ins.
 

@@ -47,7 +47,6 @@ interface PreviewMiniPlayerStoreState {
     width: number,
     position?: PreviewMiniPlayerPosition,
   ) => void;
-  readonly removeThread: (ref: ScopedThreadRef) => void;
 }
 
 export function previewMiniPlayerSourceKey(source: PreviewMiniPlayerSource): string {
@@ -134,13 +133,6 @@ export const usePreviewMiniPlayerStore = create<PreviewMiniPlayerStoreState>()((
           },
         },
       };
-    }),
-  removeThread: (ref) =>
-    set((state) => {
-      const threadKey = scopedThreadKey(ref);
-      if (!(threadKey in state.byThreadKey)) return state;
-      const { [threadKey]: _removed, ...byThreadKey } = state.byThreadKey;
-      return { byThreadKey };
     }),
 }));
 

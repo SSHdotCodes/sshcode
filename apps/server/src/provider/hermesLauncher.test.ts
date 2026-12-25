@@ -20,7 +20,7 @@ const KEY = "36ed38eb8450e2e9";
 const posix = NodePath.sep === "/";
 const shells = ["/bin/sh", "/bin/dash"].filter((shell) => NodeFS.existsSync(shell));
 
-/** Like Hermes 1.0.8: refuses a home without its record, then answers ACP's `initialize`. */
+/** Like Hermes 1.0.8: refuses a home without its record, then opens a chat over ACP. */
 const FAKE_HERMES = `#!/bin/sh
 home=\${HERMES_HOME:-$HOME/.hermes}
 case $home in */profiles/*) home=\${home%/profiles/*} ;; esac
@@ -32,6 +32,8 @@ if [ "$1" = acp ]; then
   read -r _
   [ -f "$HERMES_RUNTIME_DIR/facts.json" ] || exit 1
   echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+  read -r _
+  echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"one"}}'
   exit
 fi
 echo "$HERMES_RUNTIME_DIR|$1|$2"

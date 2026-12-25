@@ -3,6 +3,8 @@ import {
   AuthOrchestrationReadScope,
   AuthPreviewOperateScope,
   PREVIEW_STREAM_HOST_SETUP_CLOSE_CODE,
+  PREVIEW_STREAM_UPLOAD_MAX_BYTES,
+  PREVIEW_STREAM_UPLOAD_MAX_FILES,
   PreviewStreamHostSetup,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -101,7 +103,7 @@ const makeHandler = (browser: ServerBrowser.ServerBrowser["Service"]) =>
     return yield* serveSocket(browser, request, session, dispatch, url.value.searchParams).pipe(
       Effect.raceFirst(
         sessions
-          .awaitInvalidation(session.sessionId)
+          .awaitInvalidation(session.sessionId, session.proofKeyThumbprint)
           .pipe(Effect.ignore, Effect.as(HttpServerResponse.empty())),
       ),
     );
@@ -342,8 +344,7 @@ const serveDownload = (browser: ServerBrowser.ServerBrowser["Service"], params: 
     });
   });
 
-const UPLOAD_MAX_FILE_BYTES = 100 * 1024 * 1024;
-const UPLOAD_MAX_FILES = 20;
+const UPLOAD_TOO_LARGE = `A page can take up to ${PREVIEW_STREAM_UPLOAD_MAX_FILES} files and ${PREVIEW_STREAM_UPLOAD_MAX_BYTES / 1024 / 1024} MB at once.`;
 
 /**
  * `POST /api/preview-stream/upload?threadId&tabId&chooser` with multipart `file`
@@ -361,9 +362,9 @@ const receiveUpload = (browser: ServerBrowser.ServerBrowser["Service"], params: 
     const parts = yield* request.multipart.pipe(
       Effect.provideContext(
         Multipart.limitsServices({
-          maxParts: UPLOAD_MAX_FILES,
-          maxFileSize: UPLOAD_MAX_FILE_BYTES,
-          maxTotalSize: UPLOAD_MAX_FILE_BYTES,
+          maxParts: PREVIEW_STREAM_UPLOAD_MAX_FILES,
+          maxFileSize: PREVIEW_STREAM_UPLOAD_MAX_BYTES,
+          maxTotalSize: PREVIEW_STREAM_UPLOAD_MAX_BYTES,
         }),
       ),
     );
@@ -389,7 +390,17 @@ const receiveUpload = (browser: ServerBrowser.ServerBrowser["Service"], params: 
     return answered
       ? HttpServerResponse.empty({ status: 204 })
       : HttpServerResponse.text("The page's file picker is no longer open.", { status: 409 });
-  }).pipe(Effect.scoped);
+  }).pipe(
+    // Clients show this text; the default answer to a limit has none.
+    Effect.catchIf(
+      (error) =>
+        error._tag === "MultipartError" &&
+        error.reason._tag !== "Parse" &&
+        error.reason._tag !== "InternalError",
+      () => Effect.succeed(HttpServerResponse.text(UPLOAD_TOO_LARGE, { status: 413 })),
+    ),
+    Effect.scoped,
+  );
 
 const previewDispatch = (request: HttpServerRequest.HttpServerRequest) => {
   const url = HttpServerRequest.toURL(request);

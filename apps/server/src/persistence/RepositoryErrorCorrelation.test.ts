@@ -97,7 +97,7 @@ describe("persistence error correlation", () => {
       });
       yield* sql`
         UPDATE auth_sessions
-        SET scopes = ${"session-scopes-secret-sentinel"}
+        SET subject = CAST(${"session-subject-secret-sentinel"} AS BLOB)
         WHERE session_id = ${sessionId}
       `;
 
@@ -109,7 +109,6 @@ describe("persistence error correlation", () => {
         `Decode error in AuthSessionRepository.listActive:decodeRows: ${decodeError.issue}`,
       );
       assert.notInclude(decodeError.issue, subject);
-      assert.notInclude(decodeError.issue, "session-scopes-secret-sentinel");
       assert.notInclude(decodeError.message, subject);
 
       yield* sql`DROP TABLE auth_sessions`;
@@ -148,6 +147,140 @@ describe("persistence error correlation", () => {
       );
       assert.notInclude(revokeOtherError.message, DateTime.formatIso(now));
     }).pipe(Effect.provide(layerAuthSession)),
+  );
+
+  it.effect("a sign-in or pairing link of a newer build is listed and costs no other", () =>
+    Effect.gen(function* () {
+      const sessions = yield* AuthSessions.AuthSessionRepository;
+      const links = yield* AuthPairingLinks.AuthPairingLinkRepository;
+      const sql = yield* SqlClient.SqlClient;
+      for (const id of ["phone", "newer-build"]) {
+        yield* sessions.create({
+          sessionId: AuthSessionId.make(id),
+          subject: id,
+          scopes,
+          method: "browser-session-cookie",
+          client: {
+            label: null,
+            ipAddress: null,
+            userAgent: null,
+            deviceType: "mobile",
+            os: null,
+            browser: null,
+          },
+          issuedAt,
+          expiresAt,
+        });
+        yield* links.create({
+          id,
+          credential: `${id}-credential`,
+          method: "one-time-token",
+          scopes,
+          subject: id,
+          label: null,
+          proofKeyThumbprint: null,
+          createdAt: issuedAt,
+          expiresAt,
+        });
+      }
+      const newer = JSON.stringify([...scopes, "a-scope-of-a-newer-build"]);
+      yield* sql`
+        UPDATE auth_sessions SET scopes = ${newer}, client_device_type = 'glasses'
+        WHERE session_id = 'newer-build'
+      `;
+      yield* sql`UPDATE auth_pairing_links SET scopes = ${newer} WHERE id = 'newer-build'`;
+
+      const listed = yield* sessions.listActive({ now });
+      assert.sameDeepMembers(
+        listed.map((session) => [session.sessionId, session.scopes, session.client.deviceType]),
+        [
+          ["phone", scopes, "mobile"],
+          ["newer-build", scopes, "unknown"],
+        ],
+      );
+      const listedLinks = yield* links.listActive({ now });
+      assert.sameDeepMembers(
+        listedLinks.map((link) => [link.id, link.scopes]),
+        [
+          ["phone", scopes],
+          ["newer-build", scopes],
+        ],
+      );
+      // Being listed gives it nothing: to sign in with, it stays unreadable.
+      const sessionId = AuthSessionId.make("newer-build");
+      yield* Effect.flip(sessions.getById({ sessionId }));
+      yield* Effect.flip(links.getByCredential({ credential: "newer-build-credential" }));
+      assert.isTrue(yield* sessions.revoke({ sessionId, revokedAt: now }));
+    }).pipe(Effect.provide(Layer.merge(layerAuthSession, layerAuthPairingLink))),
+  );
+
+  it.effect("a sign-in or pairing link with damaged fields is listed and costs no other", () =>
+    Effect.gen(function* () {
+      const sessions = yield* AuthSessions.AuthSessionRepository;
+      const links = yield* AuthPairingLinks.AuthPairingLinkRepository;
+      const sql = yield* SqlClient.SqlClient;
+      for (const id of ["phone", "method", "start", "end", "scopes"]) {
+        yield* sessions.create({
+          sessionId: AuthSessionId.make(id),
+          subject: id,
+          scopes,
+          method: "browser-session-cookie",
+          client: {
+            label: null,
+            ipAddress: null,
+            userAgent: null,
+            deviceType: "mobile",
+            os: null,
+            browser: null,
+          },
+          issuedAt,
+          expiresAt,
+        });
+        yield* links.create({
+          id,
+          credential: `${id}-credential`,
+          method: "one-time-token",
+          scopes,
+          subject: id,
+          label: null,
+          proofKeyThumbprint: null,
+          createdAt: issuedAt,
+          expiresAt,
+        });
+      }
+      yield* sql`UPDATE auth_sessions SET method = 'passkey' WHERE session_id = 'method'`;
+      yield* sql`UPDATE auth_sessions SET issued_at = '20', last_connected_at = 'soon' WHERE session_id = 'start'`;
+      yield* sql`UPDATE auth_sessions SET expires_at = '2x' WHERE session_id = 'end'`;
+      yield* sql`UPDATE auth_sessions SET scopes = '["access:re' WHERE session_id = 'scopes'`;
+      yield* sql`UPDATE auth_pairing_links SET method = 'passkey' WHERE id = 'method'`;
+      yield* sql`UPDATE auth_pairing_links SET created_at = '20' WHERE id = 'start'`;
+      yield* sql`UPDATE auth_pairing_links SET expires_at = '2x' WHERE id = 'end'`;
+      yield* sql`UPDATE auth_pairing_links SET scopes = '["access:re' WHERE id = 'scopes'`;
+
+      const listed = yield* sessions.listActive({ now });
+      const listedLinks = yield* links.listActive({ now });
+      const ids = ["end", "method", "phone", "scopes", "start"];
+      assert.sameMembers(
+        listed.map((session) => session.sessionId as string),
+        ids,
+      );
+      assert.sameMembers(
+        listedLinks.map((link) => link.id),
+        ids,
+      );
+      // Settings hides a link that has ended, so this one must not look like it.
+      for (const item of [...listed, ...listedLinks]) {
+        assert.isAbove(DateTime.toEpochMillis(item.expiresAt), DateTime.toEpochMillis(now));
+      }
+      for (const id of ids.filter((id) => id !== "phone")) {
+        yield* Effect.flip(sessions.getById({ sessionId: AuthSessionId.make(id) }));
+        yield* Effect.flip(links.getByCredential({ credential: `${id}-credential` }));
+        assert.isTrue(
+          yield* sessions.revoke({ sessionId: AuthSessionId.make(id), revokedAt: now }),
+        );
+        assert.isTrue(yield* links.revoke({ id, revokedAt: now }));
+      }
+    }).pipe(Effect.provide(Layer.merge(layerAuthSession, layerAuthPairingLink))),
   );
 
   it.effect("correlates pairing-link create and revoke failures by id only", () =>

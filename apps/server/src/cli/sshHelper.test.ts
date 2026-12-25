@@ -101,4 +101,4 @@ it("treats a response cut off mid-body as not ready", async () => {
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
-}, 2000);
+});

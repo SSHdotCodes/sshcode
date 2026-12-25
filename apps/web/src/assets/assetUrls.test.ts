@@ -25,7 +25,7 @@ vi.mock("@effect/atom-react", () => ({
       : AsyncResult.initial(false),
 }));
 vi.mock("~/state/session", () => ({
-  usePreparedConnection: () => ({ _tag: "Some", value: { httpBaseUrl: "https://host.test" } }),
+  usePreparedHttpBaseUrl: () => "https://host.test",
 }));
 vi.mock("~/state/filesystem", async () => {
   const { resolveFilesystemReadAccess } = await import("@t3tools/client-runtime/state/filesystem");

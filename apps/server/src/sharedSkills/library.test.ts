@@ -10,7 +10,7 @@ import {
   appendCodexSharedSkillDisable,
   applySharedSkillsCommand,
   buildGitCloneArgs,
-  buildGitPullArgs,
+  buildGitFetchArgs,
   codexLaunchArgsWithSharedSkills,
   parseGitRemote,
   providerUsesSharedSkills,
@@ -69,6 +69,49 @@ describe("shared skills library", () => {
       expect(NodeFS.readFileSync(`${stateFile}.unreadable.1`, "utf8")).toBe("{broken");
     }),
   );
+
+  it("reads a description that goes over several lines to its end", () => {
+    const root = makeTempDir("sshcode-skills-");
+    const skills = NodePath.join(root, "home", ".agents", "skills");
+    writeSkill(NodePath.join(skills, "a"), "a", "Checks a page\n  before it ships.\nlicense: MIT");
+    writeSkill(NodePath.join(skills, "b"), "b", '"Checks a page\n  before it ships."');
+    writeSkill(NodePath.join(skills, "c"), "c", ">\n  Checks a page\n\n  before it ships.");
+    writeSkill(NodePath.join(skills, "d"), "d", "|+\n  Checks a page\n  before it ships.");
+    expect(
+      readLibrary(NodePath.join(root, "home"), NodePath.join(root, "state")).skills.map(
+        (skill) => skill.description,
+      ),
+    ).toEqual(Array.from({ length: 4 }, () => "Checks a page before it ships."));
+  });
+
+  it("reads a header with Windows line ends, and quotes inside quotes", () => {
+    const root = makeTempDir("sshcode-skills-");
+    const skills = NodePath.join(root, "home", ".agents", "skills");
+    const headers = {
+      a: "name: a\r\ndescription: Checks a page.",
+      b: "description: Checks a page.\r\nname: other",
+      c: 'name: c\ndescription: "Use for \\"Word doc\\" files."',
+      d: "name: d\ndescription: 'Reads the page''s text.'",
+    };
+    for (const [name, header] of Object.entries(headers)) {
+      NodeFS.mkdirSync(NodePath.join(skills, name), { recursive: true });
+      const end = header.includes("\r") ? "\r\n" : "\n";
+      NodeFS.writeFileSync(
+        NodePath.join(skills, name, "SKILL.md"),
+        ["---", header, "---", "", "Body", ""].join(end),
+      );
+    }
+    expect(
+      readLibrary(NodePath.join(root, "home"), NodePath.join(root, "state")).skills.map(
+        ({ name, description }) => [name, description],
+      ),
+    ).toEqual([
+      ["a", "Checks a page."],
+      ["other", "Checks a page."],
+      ["c", 'Use for "Word doc" files.'],
+      ["d", "Reads the page's text."],
+    ]);
+  });
 
   it.effect("shows a Git origin without the token pasted into its URL", () =>
     Effect.sync(() => {
@@ -346,12 +389,11 @@ describe("shared skills library", () => {
       const scpRemote = parseGitRemote("git@github.com:example/skill-b.git", home);
       expect(scpRemote.protocol).toBe("ssh");
       expect(scpRemote.repoName).toBe("skill-b");
-      const sshPullArgs = buildGitPullArgs("ssh");
-      expect(sshPullArgs).toContain("protocol.allow=never");
-      expect(sshPullArgs).toContain("protocol.ssh.allow=always");
-      expect(sshPullArgs).toContain("--ff-only");
-      expect(sshPullArgs).toContain("--no-recurse-submodules");
-      expect(sshPullArgs).toContain("--upload-pack=git-upload-pack");
+      const sshFetchArgs = buildGitFetchArgs("ssh");
+      expect(sshFetchArgs).toContain("protocol.allow=never");
+      expect(sshFetchArgs).toContain("protocol.ssh.allow=always");
+      expect(sshFetchArgs).toContain("--no-recurse-submodules");
+      expect(sshFetchArgs).toContain("--upload-pack=git-upload-pack");
 
       const localTilde = parseGitRemote("~/repos/local-skill", home);
       expect(localTilde).toEqual({
@@ -1064,7 +1106,7 @@ describe("shared skills library", () => {
             (e: Error) => e.message,
           ),
         );
-        expect(occupiedErr).toBe("That skill is already in the library.");
+        expect(occupiedErr).toMatch(/ is already in the library\.$/);
         NodeFS.unlinkSync(NodePath.join(library, "occupied"));
 
         // 6. Legacy root Git skill (no managed.repo, .git inside library) migrates safely through copyTree on update.

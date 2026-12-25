@@ -47,15 +47,18 @@ const state = vi.hoisted(() => ({
         input: DeleteProjectInput;
       }) => Promise<AsyncResult.Success<void>>
     >(),
-  confirm: vi.fn<() => Promise<boolean>>(),
+  confirm: vi.fn<(message: string) => Promise<boolean>>(),
+  hideNames: false,
   updateSettings: vi.fn(),
   upsertKeybinding: vi.fn(),
   removeKeybinding: vi.fn(),
   updateClientSettings: vi.fn(),
   releaseUploads: vi.fn(),
+  forgetTexts: vi.fn(),
   clearDraft: vi.fn(),
   copy: vi.fn(),
   navigate: vi.fn(),
+  location: { pathname: "/settings/projects", search: {} as { project?: string } },
 }));
 
 vi.mock("~/connection/runtime", () => ({ connectionAtomRuntime: undefined }));
@@ -97,7 +100,16 @@ vi.mock("~/state/use-atom-command", () => ({
   ) => state[command],
 }));
 vi.mock("~/hooks/useSettings", () => ({
-  useClientSettings: () => DEFAULT_CLIENT_SETTINGS,
+  useClientSettings: (select?: (settings: typeof DEFAULT_CLIENT_SETTINGS) => unknown) => {
+    const settings = { ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: state.hideNames };
+    return select ? select(settings) : settings;
+  },
+  useClientSettingsHydrated: () => true,
+  getClientSettings: () => ({
+    ...DEFAULT_CLIENT_SETTINGS,
+    screenRecordingPrivacy: state.hideNames,
+  }),
+  clientSettingsHydrated: () => true,
   useUpdateClientSettings: () => state.updateClientSettings,
   usePrimarySettings: () => DEFAULT_SERVER_SETTINGS,
   useEnvironmentSettings: () => DEFAULT_SERVER_SETTINGS,
@@ -122,9 +134,15 @@ vi.mock("~/composerDraftStore", () => ({
   },
 }));
 vi.mock("~/lib/composerDraftUploads", () => ({ releaseProjectDraftUploads: state.releaseUploads }));
+vi.mock("~/lib/forgetUnsentTexts", () => ({ forgetUnsentTextsOfProject: state.forgetTexts }));
 vi.mock("~/env", () => ({ isElectron: true }));
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => state.navigate,
+  useRouter: () => ({
+    get state() {
+      return { location: state.location };
+    },
+  }),
   useLocation: () => "/settings/projects",
 }));
 vi.mock("../ui/toast", () => ({
@@ -292,6 +310,7 @@ beforeEach(() => {
   state.delete.mockResolvedValue(AsyncResult.success(undefined));
   state.updateSettings.mockResolvedValue(AsyncResult.success(undefined));
   state.confirm.mockResolvedValue(true);
+  state.hideNames = false;
 });
 
 afterEach(async () => {
@@ -361,6 +380,34 @@ describe("project settings permissions", () => {
     expect(state.projects.map((project) => project.title)).toEqual(["Renamed", "Renamed"]);
   });
 
+  it("shows the saved name again after an empty one was refused", async () => {
+    const root = await mountPanel();
+    const field = { value: " " };
+    await act(async () => {
+      const name = root.findByProps({ "aria-label": "Project name" });
+      name.props.onChange();
+      name.props.onBlur({ currentTarget: field });
+    });
+    expect(state.update).not.toHaveBeenCalled();
+    expect(field.value).toBe("Shared repo");
+  });
+
+  it("stays in the name when Enter only picks a word in an input method", async () => {
+    const root = await mountPanel();
+    const name = root.findByProps({ "aria-label": "Project name" });
+    const blur = vi.fn();
+    const enter = (isComposing: boolean) =>
+      name.props.onKeyDown({
+        key: "Enter",
+        nativeEvent: { isComposing },
+        currentTarget: { blur },
+      });
+    enter(true);
+    expect(blur).not.toHaveBeenCalled();
+    enter(false);
+    expect(blur).toHaveBeenCalledOnce();
+  });
+
   it("stops before the next member if its grant is revoked during an earlier update", async () => {
     const firstUpdate = deferred<AsyncResult.Success<void>>();
     state.update.mockReturnValueOnce(firstUpdate.promise);
@@ -408,7 +455,40 @@ describe("project settings permissions", () => {
       input: { projectId: state.projects[0]!.id, force: true },
     });
     expect(state.releaseUploads).toHaveBeenCalledOnce();
+    expect(state.forgetTexts).toHaveBeenCalledOnce();
     expect(state.clearDraft).toHaveBeenCalledOnce();
+  });
+
+  it("names no project, folder or computer in the question while names are hidden", async () => {
+    state.hideNames = true;
+    const root = await mountPanel();
+    const remove = root.findAll((node) =>
+      String(node.props["aria-label"]).startsWith("Remove checkout "),
+    )[0]!;
+    await act(async () => remove.props.onClick());
+    const question = state.confirm.mock.calls[0]![0];
+    expect(question).toMatch(/^Remove checkout "Project [0-9a-z]{7}"/);
+    expect(question).toMatch(/^Path: Folder [0-9a-z]{7}$/m);
+    expect(question).toMatch(/^Computer: Computer [0-9a-z]{7}$/m);
+    expect(state.delete.mock.calls[0]![0].input.projectId).toBe(state.projects[0]!.id);
+  });
+
+  it.each([
+    { where: "on the removed project", project: undefined, leaves: true },
+    { where: "on another project", project: "another", leaves: false },
+  ])("goes home after a removal only from its page: $where", async ({ project, leaves }) => {
+    state.location = { pathname: "/settings/projects", search: { project: group().projectKey } };
+    const deletion = deferred<AsyncResult.Success<void>>();
+    state.delete.mockReturnValueOnce(deletion.promise);
+    await mountPanel();
+    await act(async () => button("Remove all entries").props.onClick());
+    if (project) state.location = { pathname: "/settings/projects", search: { project } };
+    await act(async () => {
+      deletion.resolve(AsyncResult.success(undefined));
+      await deletion.promise;
+    });
+    expect(state.delete).toHaveBeenCalledTimes(2);
+    expect(state.navigate.mock.calls).toEqual(leaves ? [[{ to: "/", replace: true }]] : []);
   });
 
   it("rechecks every removal target after confirmation before deleting or clearing drafts", async () => {

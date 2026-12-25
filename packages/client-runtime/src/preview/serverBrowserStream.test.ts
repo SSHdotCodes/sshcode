@@ -2,7 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import { PREVIEW_STREAM_HOST_SETUP_CLOSE_CODE } from "@t3tools/contracts";
 
-import { createPreviewStreamClient, type PreviewStreamControl } from "./serverBrowserStream.ts";
+import {
+  createPreviewStreamClient,
+  type PreviewStreamControl,
+  uploadPreviewStreamFiles,
+} from "./serverBrowserStream.ts";
 
 class FakeSocket extends EventTarget {
   static readonly OPEN = 1;
@@ -95,6 +99,23 @@ describe("preview stream control", () => {
       { type: "takeControl" },
       { type: "text", text: "owned" },
     ]);
+    client.stop();
+  });
+
+  it("sends long pasted text in pieces the server takes whole", () => {
+    const { client, socket } = connect();
+    socket.control({ ...agent, controller: "you" });
+    // The first piece would end in the middle of the emoji.
+    const text = `${"a".repeat(9_999)}😀${"b".repeat(15_000)}`;
+    expect(client.send({ type: "text", text })).toBe(true);
+    const pieces = socket.sent.map((message) => JSON.parse(message));
+    expect(pieces.map((piece) => [piece.type, piece.text.length])).toEqual([
+      ["text", 9_999],
+      ["text", 10_000],
+      ["text", 5_002],
+    ]);
+    expect(pieces.map((piece) => piece.text).join("")).toBe(text);
+    expect(pieces.every((piece) => piece.text.isWellFormed())).toBe(true);
     client.stop();
   });
 
@@ -222,5 +243,29 @@ describe("preview stream agent pointer", () => {
       y: 50,
       sequence: 2,
     });
+  });
+});
+
+describe("uploadPreviewStreamFiles", () => {
+  const chooser = {
+    multiple: true,
+    accept: "",
+    uploadUrl: "http://preview.test/api/preview-stream/upload?chooser=1",
+    credentials: true,
+  };
+  const file = (size: number) => ({ name: "a.bin", size }) as unknown as File;
+
+  it("names the limit instead of sending files the server refuses", async () => {
+    const fetched = vi.fn(async () => new Response(null, { status: 413 }));
+    vi.stubGlobal("fetch", fetched);
+    const limit = "Choose up to 20 files, together no more than 100 MB.";
+    const small = Array.from({ length: 21 }, () => new File(["a"], "a.txt"));
+    await expect(uploadPreviewStreamFiles(chooser, small)).rejects.toThrow(limit);
+    const large = [file(60 * 1024 ** 2), file(60 * 1024 ** 2)];
+    await expect(uploadPreviewStreamFiles(chooser, large)).rejects.toThrow(limit);
+    expect(fetched).not.toHaveBeenCalled();
+    fetched.mockResolvedValue(new Response(null, { status: 204 }));
+    await uploadPreviewStreamFiles(chooser, small.slice(1));
+    expect(fetched).toHaveBeenCalledOnce();
   });
 });

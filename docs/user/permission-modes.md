@@ -18,6 +18,10 @@ it the default again.
 Approve or reject requests in the conversation to let the agent continue. Permission modes do
 not prevent the agent from asking questions about the task.
 
+You can change the mode while an agent works. A more permissive mode counts from the next turn. A
+stricter one ends the running turn on Claude, Cursor, Grok, and other agents that take their
+permissions when they start; send a message to go on. Codex applies it from the next turn.
+
 ## Provider differences
 
 Providers enforce permissions differently. Some read-only actions can proceed in **Supervised**.

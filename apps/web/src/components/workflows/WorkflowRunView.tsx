@@ -7,11 +7,13 @@ import {
   ReactFlowProvider,
   useReactFlow,
 } from "@xyflow/react";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   currentWorkflowAgents,
   selectedWorkflowAgent,
   workflowAgentsNeedingYou,
   workflowNeedsLabel,
+  workflowRunAgainRequest,
 } from "@t3tools/client-runtime/workflow-run";
 import type {
   EnvironmentId,
@@ -22,7 +24,7 @@ import type {
   WorkflowRunAgent,
   WorkflowRunId,
 } from "@t3tools/contracts";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   ArrowLeftIcon,
   Maximize2Icon,
@@ -36,6 +38,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isElectron } from "../../env";
 import { cn } from "../../lib/utils";
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
+import { readThreadShell } from "../../state/entities";
 import { useConnectedEnvironmentIds } from "../../state/environments";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { Button } from "../ui/button";
@@ -60,6 +63,7 @@ import { useWorkflowCommands, useWorkflowsState } from "./useWorkflows";
 import {
   AGENT_STATUS_LABEL,
   agentChatTarget,
+  agentTitle,
   countCapacity,
   formatElapsed,
   isAgent,
@@ -71,6 +75,8 @@ import { useWorkflowModelCatalog } from "./workflowModels";
 import styles from "./workflows.module.css";
 import { useWorkflowRunTitle } from "./useWorkflowRunTitle";
 
+/** What a screen reader says of a box that has the focus. */
+const RUN_KEYS = { "node.a11yDescription.default": "Press Enter to see its agents." };
 const RUN_BOX = { width: 260, height: 132, fanHeight: 172 } as const;
 
 export function WorkflowRunPage({
@@ -108,7 +114,7 @@ export function WorkflowRunPage({
     );
   }
   return (
-    <ReactFlowProvider>
+    <ReactFlowProvider key={run.id}>
       <WorkflowRunView environmentId={environmentId} run={run} canEdit={view.canEdit} />
     </ReactFlowProvider>
   );
@@ -161,6 +167,7 @@ function WorkflowRunView({
   readonly run: WorkflowRun;
   readonly canEdit: boolean;
 }) {
+  const router = useRouter();
   const navigate = useNavigate();
   const flow = useReactFlow();
   const runTitle = useWorkflowRunTitle(environmentId, run);
@@ -212,6 +219,7 @@ function WorkflowRunView({
           selectable: false,
           selected: node.id === selectedNodeId,
           zIndex: node.kind === "note" ? 0 : 1,
+          ariaLabel: node.kind === "note" ? "Note" : agentTitle(node),
         };
         return node.kind === "agent"
           ? { ...base, type: "agent", data: { node, box: boxes.get(node.id) } }
@@ -282,6 +290,12 @@ function WorkflowRunView({
     (agent: WorkflowRunAgent) => setSelection({ nodeId: agent.nodeId, threadId: agent.threadId }),
     [],
   );
+  const openBox = (id: string) => {
+    const nodeId = boxes.get(id as WorkflowNodeId)?.node.id;
+    if (nodeId === undefined) return;
+    // Reselecting the open box keeps the agent picked in it.
+    setSelection((current) => (current?.nodeId === nodeId ? current : { nodeId, threadId: null }));
+  };
   const selectedThreadId = selectedAgent?.threadId ?? null;
 
   const canvasContext = useMemo<CanvasContextValue>(
@@ -313,17 +327,22 @@ function WorkflowRunView({
   }, [againOpen, panelOpen]);
 
   const runAgain = async (task: string) => {
-    const result = await commands.start({ workflowId: run.workflowId, task });
+    const requestedFrom = router.state.location.href;
+    const lead = readThreadShell(scopeThreadRef(environmentId, run.leadThreadId));
+    const result = await commands.start(workflowRunAgainRequest(run, task, lead?.projectId));
     if (!result.ok) {
       return result.issues.length > 0
         ? `Fix the drawing first: ${result.issues[0]!.message}`
         : result.message;
     }
     setAgainOpen(false);
-    void navigate({
-      to: "/workflows/$environmentId/runs/$runId",
-      params: { environmentId, runId: result.value.runId },
-    });
+    // Whoever went to another page meanwhile stays there; the run is in the lists.
+    if (router.state.location.href === requestedFrom) {
+      void navigate({
+        to: "/workflows/$environmentId/runs/$runId",
+        params: { environmentId, runId: result.value.runId },
+      });
+    }
     return null;
   };
 
@@ -417,17 +436,15 @@ function WorkflowRunView({
           ))}
         </div>
       ) : null}
-      {againOpen ? (
-        <WorkflowStartDialog
-          open
-          onOpenChange={setAgainOpen}
-          workflowName={run.snapshot.name}
-          issues={[]}
-          onShowIssues={() => {}}
-          onStart={runAgain}
-          initialTask={run.task}
-        />
-      ) : null}
+      <WorkflowStartDialog
+        open={againOpen}
+        onOpenChange={setAgainOpen}
+        workflowName={run.snapshot.name}
+        issues={[]}
+        onShowIssues={() => {}}
+        onStart={runAgain}
+        initialTask={run.task}
+      />
       {run.diagnostics?.length ? (
         <details className="border-b border-border/60 px-(--workspace-gutter-start) py-2 text-xs text-muted-foreground">
           <summary>
@@ -455,7 +472,17 @@ function WorkflowRunView({
         </Tooltip>
         <StatusSummary agents={currentWorkflowAgents(run.agents)} />
       </div>
-      <div ref={canvasRef} className={`${styles.canvas} min-h-0 flex-1`} data-mode="run">
+      <div
+        ref={canvasRef}
+        className={`${styles.canvas} min-h-0 flex-1`}
+        data-mode="run"
+        onKeyDown={(event) => {
+          const box = event.target as HTMLElement;
+          if (event.key === "Enter" && box.dataset.id && box.matches(".react-flow__node")) {
+            openBox(box.dataset.id);
+          }
+        }}
+      >
         <CanvasContext value={canvasContext}>
           <ReactFlow<WorkflowFlowNode, WorkflowFlowEdge>
             {...FLOW_CLASS_HOOKS}
@@ -466,14 +493,8 @@ function WorkflowRunView({
             nodesDraggable={false}
             nodesConnectable={false}
             elementsSelectable={false}
-            onNodeClick={(_, node) => {
-              if (node.type !== "agent") return;
-              const nodeId = node.data.node.id;
-              // Reselecting the open box keeps the agent picked in it.
-              setSelection((current) =>
-                current?.nodeId === nodeId ? current : { nodeId, threadId: null },
-              );
-            }}
+            ariaLabelConfig={RUN_KEYS}
+            onNodeClick={(_, node) => openBox(node.id)}
             onPaneClick={() => setSelection(null)}
             panOnDrag
             panOnScroll

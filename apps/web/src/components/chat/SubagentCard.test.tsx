@@ -5,7 +5,13 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { STATUS_CROSSFADE_EXIT_MS } from "../StatusCrossfade";
-import { ResearchCard, SubagentCard } from "./SubagentCard";
+import {
+  ImageGenerationCard,
+  ResearchCard,
+  SubagentCard,
+  SubagentInlinePanel,
+} from "./SubagentCard";
+import { MarkdownToggledSectionsContext } from "./markdownFindContext";
 import { SubagentTeamRow } from "./SubagentTeamRow";
 
 let container: HTMLDivElement;
@@ -113,6 +119,28 @@ describe("SubagentCard status crossfade", () => {
     expect(incomingFailed?.textContent).toBe("Failed");
     expect(incomingFailed?.innerHTML).toContain("text-destructive");
   });
+});
+
+it("marks a picture run that failed after its first try as failed", async () => {
+  const show = (status: "completed" | "failed") =>
+    act(async () =>
+      root.render(
+        <ImageGenerationCard
+          {...baseProps}
+          key={status}
+          status={status}
+          imageCount={2}
+          images=""
+        />,
+      ),
+    );
+  await show("completed");
+  expect(container.textContent).toContain("Image ready");
+  expect(container.innerHTML).toContain("bg-success");
+  await show("failed");
+  expect(container.textContent).toContain("Failed");
+  expect(container.innerHTML).toContain("bg-destructive");
+  expect(container.innerHTML).not.toMatch(/(bg|text)-success/);
 });
 
 describe("ResearchCard", () => {
@@ -229,6 +257,19 @@ describe("a harness's own subagent", () => {
     expect(container.textContent).toContain("model overloaded");
   });
 
+  it.each(["cancelled", "idle"] as const)(
+    "does not say more is coming from a subagent that is %s",
+    async (status) => {
+      await act(async () =>
+        root.render(
+          <SubagentInlinePanel details={{ prompt: "Look", output: null }} status={status} />,
+        ),
+      );
+      expect(container.textContent).toContain("It left no output.");
+      expect(container.textContent).not.toContain("Nothing yet.");
+    },
+  );
+
   it("opens in place from its line in a team too", async () => {
     await act(async () => {
       root.render(
@@ -257,6 +298,33 @@ describe("a harness's own subagent", () => {
     expect(container.textContent).toContain("Research fresh preprints.");
     await act(async () => toggle.click());
     expect(container.textContent).not.toContain("Research fresh preprints.");
+  });
+
+  it("is still open after its row scrolled away and came back", async () => {
+    const openedRows = new Set<string>();
+    const show = (id: string) =>
+      act(async () =>
+        root.render(
+          <MarkdownToggledSectionsContext value={openedRows}>
+            <SubagentCard
+              {...baseProps}
+              key={id}
+              threadId={null}
+              status="completed"
+              statusLabel="Finished"
+              inline={{ id, prompt: "Research fresh preprints.", output: "Three new ones." }}
+            />
+          </MarkdownToggledSectionsContext>,
+        ),
+      );
+    const toggle = () => container.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    await show("one");
+    await act(async () => toggle().click());
+    await show("two");
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+    await show("one");
+    expect(toggle().getAttribute("aria-expanded")).toBe("true");
+    expect(container.textContent).toContain("Three new ones.");
   });
 
   it("stays a plain row when there is nothing to show", async () => {

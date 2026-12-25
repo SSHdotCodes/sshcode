@@ -24,7 +24,7 @@ import {
   isComposerAttachmentFileRetained,
   resolveOwnedComposerAttachmentFileUri,
 } from "./composerAttachmentFiles";
-import { imageMimeType } from "@t3tools/shared/image";
+import { GENERIC_MIME_TYPES, imageMimeType } from "@t3tools/shared/image";
 import { videoMimeType } from "@t3tools/shared/video";
 import { fitComposerImage, renderPhoto } from "./composerImageFit";
 import { beginForegroundHandoff } from "./foreground-handoff";
@@ -432,12 +432,133 @@ export async function createComposerVideoAttachment(input: {
     .finally(endHandoff);
 }
 
+/**
+ * A picture as the model can take it, whichever way it reached the phone: HEIC becomes a JPEG and
+ * a PNG or JPEG is scaled to the longest edge a provider accepts, each keeping its original.
+ */
+export async function createComposerImageAttachment(input: {
+  readonly uri: string;
+  readonly name: string;
+  readonly mimeType: string | undefined;
+}): Promise<DraftComposerImageAttachment> {
+  const { uri, name, mimeType } = input;
+  // The picker's reported size is a hint, not a measurement: Android content streams can
+  // deliver more bytes than they advertise. Only a size read from the file itself decides
+  // whether the original bytes are safe to load into JS.
+  let sourceBytes: number | null = null;
+  try {
+    const { File } = await import("expo-file-system");
+    sourceBytes = new File(uri).size;
+  } catch {
+    sourceBytes = null;
+  }
+  // Originals the provider can read and that fit the cap pass through byte for byte so
+  // transparency and animation survive. Everything else (HEIC/HEIF, oversized JPEGs,
+  // unmeasurable sources) is rendered to a bounded JPEG off the JS thread.
+  const originalMimeType =
+    mimeType !== undefined &&
+    isProviderSendTurnSupportedImageMimeType(mimeType) &&
+    sourceBytes !== null &&
+    sourceBytes > 0 &&
+    sourceBytes <= PROVIDER_SEND_TURN_MAX_IMAGE_BYTES
+      ? mimeType
+      : null;
+
+  let image: { base64: string; mimeType: string; name: string; previewUri: string };
+  let fitted: Awaited<ReturnType<typeof fitComposerImage>> | undefined;
+  let rendered: Awaited<ReturnType<typeof renderPhoto>> | undefined;
+  try {
+    if (originalMimeType !== null) {
+      const { File } = await import("expo-file-system");
+      const base64 = await new File(uri).base64();
+      fitted = await fitComposerImage({ uri, mimeType: originalMimeType, base64 });
+      image = {
+        base64: fitted?.base64 ?? base64,
+        mimeType: originalMimeType,
+        name,
+        previewUri: fitted?.uri ?? uri,
+      };
+    } else {
+      rendered = await renderPhoto(uri);
+      image = {
+        base64: rendered.base64,
+        mimeType: "image/jpeg",
+        name: /\.jpe?g$/i.test(name) ? name : `${name.replace(/\.[^.]+$/, "")}.jpg`,
+        previewUri: rendered.uri,
+      };
+    }
+  } catch (cause) {
+    throw new Error(`Failed to read '${name}'.`, { cause });
+  }
+
+  const sizeBytes = estimateBase64ByteSize(image.base64);
+  if (sizeBytes <= 0 || sizeBytes > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
+    throw new Error(`'${name}' exceeds the 10 MB attachment limit.`);
+  }
+
+  const transformed = fitted ?? rendered;
+  let original: Awaited<ReturnType<typeof persistComposerImageOriginal>> | undefined;
+  if (transformed && originalImageMimeType(mimeType ?? "")) {
+    try {
+      original = await persistComposerImageOriginal({
+        uri,
+        name,
+        mimeType: mimeType ?? "",
+        ...transformed.originalSize,
+      });
+    } catch {
+      // The bounded copy is still sendable when the original exceeds the cap.
+    }
+  }
+  return {
+    id: uuidv4(),
+    type: "image",
+    name: image.name,
+    mimeType: image.mimeType,
+    sizeBytes,
+    dataUrl: `data:${image.mimeType};base64,${image.base64}`,
+    previewUri: image.previewUri,
+    ...original,
+    ...(original && transformed ? { sentSize: transformed.size } : {}),
+  };
+}
+
+/**
+ * A picture chosen through Files that no model takes as it is: HEIC, or over the size a picture
+ * may have. Null for everything that can be sent unchanged, which stays a file on disk.
+ */
+async function convertPickedPhoto(file: {
+  readonly uri: string;
+  readonly name: string;
+  readonly mimeType: string;
+}): Promise<DraftComposerImageAttachment | null> {
+  const sendable = imageMimeType(file);
+  const mimeType = sendable ?? heicMimeType(file);
+  if (mimeType === null) return null;
+  try {
+    const image = await createComposerImageAttachment({ ...file, mimeType });
+    return image.previewUri === file.uri ? null : image;
+  } catch (cause) {
+    // The agent still gets a HEIC this phone cannot decode, as a plain file.
+    if (sendable === null) return null;
+    throw cause;
+  }
+}
+
+function heicMimeType(file: { readonly name: string; readonly mimeType: string }): string | null {
+  if (/^image\/hei[cf]$/i.test(file.mimeType)) return file.mimeType.toLowerCase();
+  const extension = /\.(hei[cf])$/i.exec(file.name)?.[1];
+  return extension !== undefined && GENERIC_MIME_TYPES.has(file.mimeType.toLowerCase())
+    ? `image/${extension.toLowerCase()}`
+    : null;
+}
+
 export async function pickComposerFiles(input: {
   readonly existingCount: number;
   readonly maxBytes?: number;
   readonly onCompressing?: ReportComposerVideoCompression;
 }): Promise<{
-  readonly files: ReadonlyArray<DraftComposerFileAttachment>;
+  readonly files: ReadonlyArray<DraftComposerAttachment>;
   readonly error: string | null;
 }> {
   const remainingSlots = PROVIDER_SEND_TURN_MAX_ATTACHMENTS - input.existingCount;
@@ -468,7 +589,7 @@ export async function pickComposerFiles(input: {
   }
 
   const maxBytes = streamedFileUploadBytes(input.maxBytes ?? PROVIDER_SEND_TURN_MAX_FILE_BYTES);
-  const attachments: DraftComposerFileAttachment[] = [];
+  const attachments: DraftComposerAttachment[] = [];
   let error: string | null = null;
   let exceededAttachmentLimit = false;
   for (const file of result.assets) {
@@ -481,6 +602,11 @@ export async function pickComposerFiles(input: {
     try {
       if (attachments.length >= remainingSlots) {
         exceededAttachmentLimit = true;
+        continue;
+      }
+      const photo = await convertPickedPhoto({ uri: file.uri, name, mimeType });
+      if (photo !== null) {
+        attachments.push(photo);
         continue;
       }
       attachments.push(
@@ -669,92 +795,17 @@ export async function pickComposerMedia(input: {
       continue;
     }
 
-    const name = asset.fileName?.trim() || "image";
-    // The picker's reported size is a hint, not a measurement: Android content streams can
-    // deliver more bytes than they advertise. Only a size read from the file itself decides
-    // whether the original bytes are safe to load into JS.
-    let sourceBytes: number | null = null;
     try {
-      const { File } = await import("expo-file-system");
-      sourceBytes = new File(asset.uri).size;
-    } catch {
-      sourceBytes = null;
-    }
-    // Originals the provider can read and that fit the cap pass through byte for byte so
-    // transparency and animation survive. Everything else (HEIC/HEIF, oversized JPEGs,
-    // unmeasurable sources) is rendered to a bounded JPEG off the JS thread.
-    const originalMimeType =
-      mimeType !== undefined &&
-      isProviderSendTurnSupportedImageMimeType(mimeType) &&
-      sourceBytes !== null &&
-      sourceBytes > 0 &&
-      sourceBytes <= PROVIDER_SEND_TURN_MAX_IMAGE_BYTES
-        ? mimeType
-        : null;
-
-    let image: { base64: string; mimeType: string; name: string; previewUri: string };
-    let fitted: Awaited<ReturnType<typeof fitComposerImage>> | undefined;
-    let rendered: Awaited<ReturnType<typeof renderPhoto>> | undefined;
-    try {
-      if (originalMimeType !== null) {
-        const { File } = await import("expo-file-system");
-        const base64 = await new File(asset.uri).base64();
-        fitted = await fitComposerImage({
+      attachments.push(
+        await createComposerImageAttachment({
           uri: asset.uri,
-          mimeType: originalMimeType,
-          base64,
-        });
-        image = {
-          base64: fitted?.base64 ?? base64,
-          mimeType: originalMimeType,
-          name,
-          previewUri: fitted?.uri ?? asset.uri,
-        };
-      } else {
-        rendered = await renderPhoto(asset.uri);
-        image = {
-          base64: rendered.base64,
-          mimeType: "image/jpeg",
-          name: /\.jpe?g$/i.test(name) ? name : `${name.replace(/\.[^.]+$/, "")}.jpg`,
-          previewUri: rendered.uri,
-        };
-      }
-    } catch {
-      error = `Failed to read '${name}'.`;
-      continue;
+          name: asset.fileName?.trim() || "image",
+          mimeType,
+        }),
+      );
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : "Could not read the image.";
     }
-
-    const sizeBytes = estimateBase64ByteSize(image.base64);
-    if (sizeBytes <= 0 || sizeBytes > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
-      error = `'${name}' exceeds the 10 MB attachment limit.`;
-      continue;
-    }
-
-    const transformed = fitted ?? rendered;
-    let original: Awaited<ReturnType<typeof persistComposerImageOriginal>> | undefined;
-    if (transformed && originalImageMimeType(mimeType ?? "")) {
-      try {
-        original = await persistComposerImageOriginal({
-          uri: asset.uri,
-          name,
-          mimeType: mimeType ?? "",
-          ...transformed.originalSize,
-        });
-      } catch {
-        // The bounded copy is still sendable when the original exceeds the cap.
-      }
-    }
-    attachments.push({
-      id: uuidv4(),
-      type: "image",
-      name: image.name,
-      mimeType: image.mimeType,
-      sizeBytes,
-      dataUrl: `data:${image.mimeType};base64,${image.base64}`,
-      previewUri: image.previewUri,
-      ...original,
-      ...(original && transformed ? { sentSize: transformed.size } : {}),
-    });
   }
 
   return {
@@ -920,40 +971,17 @@ export async function convertPastedImagesToAttachments(input: {
       if (index >= Math.max(0, remainingSlots)) {
         continue;
       }
-      const file = new File(uri);
-      const mimeType = mimeTypeFromUri(uri);
-      const pastedBase64 = await file.base64();
-      const fitted = await fitComposerImage({ uri, mimeType, base64: pastedBase64 });
-      const base64 = fitted?.base64 ?? pastedBase64;
-      const sizeBytes = estimateBase64ByteSize(base64);
-      if (sizeBytes <= 0 || sizeBytes > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
-        continue;
-      }
-      const name = `pasted-image.${mimeType.split("/")[1] ?? "png"}`;
-      let original: Awaited<ReturnType<typeof persistComposerImageOriginal>> | undefined;
-      if (fitted) {
-        try {
-          original = await persistComposerImageOriginal({
-            uri,
-            name,
-            mimeType,
-            ...fitted.originalSize,
-          });
-        } catch {
-          // The temporary source may be unreadable as a file even after rendering.
-        }
-      }
-      results.push({
-        id: uuidv4(),
-        type: "image",
-        name,
+      // Android pastes a content:// address, which says nothing about the kind of picture.
+      const type = new File(uri).type;
+      const mimeType = type?.startsWith("image/") ? type : mimeTypeFromUri(uri);
+      const image = await createComposerImageAttachment({
+        uri,
+        name: `pasted-image.${mimeType.split("/")[1] ?? "png"}`,
         mimeType,
-        sizeBytes,
-        dataUrl: `data:${mimeType};base64,${base64}`,
-        previewUri: ownedTemporaryFile ? `data:${mimeType};base64,${base64}` : (fitted?.uri ?? uri),
-        ...original,
-        ...(original && fitted ? { sentSize: fitted.size } : {}),
       });
+      results.push(
+        ownedTemporaryFile ? { ...image, previewUri: image.dataUrl ?? image.previewUri } : image,
+      );
     } catch (error) {
       console.warn("Failed to read pasted image", uri, error);
     } finally {

@@ -13,6 +13,12 @@ const createdOverlays = vi.hoisted(
     }>,
 );
 
+/** The script that does not finish before its window goes; none by default. */
+const heldScript = vi.hoisted(() => ({
+  name: "no script",
+  started: undefined as (() => void) | undefined,
+}));
+
 vi.mock("electron", () => {
   class MockOverlayWindow {
     readonly webContents: NodeEvents.EventEmitter & {
@@ -25,7 +31,12 @@ vi.mock("electron", () => {
     constructor(options: Electron.BrowserWindowConstructorOptions) {
       const openHandler = vi.fn();
       const webContents = Object.assign(new NodeEvents.EventEmitter(), {
-        executeJavaScript: vi.fn(async () => undefined),
+        // As Electron does it: a script that runs when its window is destroyed is never answered.
+        executeJavaScript: vi.fn((script: string) =>
+          script.includes(heldScript.name)
+            ? new Promise<void>(() => heldScript.started?.())
+            : Promise.resolve(undefined),
+        ),
         capturePage: vi.fn(async () => undefined),
         setWindowOpenHandler: openHandler,
       });
@@ -74,6 +85,50 @@ describe("SnapShotTransition isolation", () => {
   afterEach(() => {
     for (const transition of active.splice(0)) transition.dispose();
     createdOverlays.length = 0;
+    heldScript.name = "no script";
+  });
+
+  const begin = (transition: SnapShotTransition, id: string) =>
+    transition.begin(
+      id,
+      { x: 10, y: 20, width: 200, height: 100 },
+      "data:image/png;base64,AA==",
+      false,
+    );
+  const holdScript = (name: string) => {
+    heldScript.name = name;
+    return new Promise<void>((resolve) => {
+      heldScript.started = resolve;
+    });
+  };
+
+  it("lets a snapshot be confirmed when the next one cuts its flight short", async () => {
+    const transition = new SnapShotTransition();
+    active.push(transition);
+    await begin(transition, "first");
+    const playing = holdScript("playCaptureTransition()");
+    transition.animateTo("first", {
+      frame: { x: 0, y: 0, width: 40, height: 20 },
+      backgroundColor: "#fff",
+      borderColor: "#fff",
+      borderWidth: 0,
+      cornerRadius: 0,
+      scaleFactor: 1,
+    });
+    await playing;
+    const confirmed = transition.complete("first");
+    transition.dispose();
+    await confirmed;
+  });
+
+  it("goes on when the overlay is dropped before it could show the snapshot", async () => {
+    const transition = new SnapShotTransition();
+    active.push(transition);
+    const decoding = holdScript("setCaptureSnapshot");
+    const begun = begin(transition, "first");
+    await decoding;
+    transition.dispose();
+    await begun;
   });
 
   it("isolates overlay windows with strict webPreferences, CSP, and navigation blocks", async () => {

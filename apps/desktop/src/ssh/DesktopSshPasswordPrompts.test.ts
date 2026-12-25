@@ -16,6 +16,11 @@ interface SentMessage {
   readonly args: readonly unknown[];
 }
 
+interface PageNavigation {
+  readonly isMainFrame: boolean;
+  readonly isSameDocument: boolean;
+}
+
 function makeTestWindow(
   options: {
     readonly isDestroyedError?: unknown;
@@ -24,10 +29,12 @@ function makeTestWindow(
   } = {},
 ) {
   const listeners = new Map<string, Set<() => void>>();
+  const navigationListeners = new Set<(details: PageNavigation) => void>();
   const sentMessages: SentMessage[] = [];
   let destroyed = false;
   let minimized = true;
   let restored = false;
+  let visible = false;
   let focused = false;
 
   const window = {
@@ -47,8 +54,13 @@ function makeTestWindow(
       restored = true;
       minimized = false;
     },
+    isVisible: () => visible,
+    show: () => {
+      visible = true;
+    },
+    // Electron ignores this for a window that is hidden.
     focus: () => {
-      focused = true;
+      focused = visible;
     },
     once: (eventName: string, listener: () => void) => {
       const eventListeners = listeners.get(eventName) ?? new Set<() => void>();
@@ -59,6 +71,15 @@ function makeTestWindow(
       listeners.get(eventName)?.delete(listener);
     },
     webContents: {
+      on: (_eventName: "did-start-navigation", listener: (details: PageNavigation) => void) => {
+        navigationListeners.add(listener);
+      },
+      removeListener: (
+        _eventName: "did-start-navigation",
+        listener: (details: PageNavigation) => void,
+      ) => {
+        navigationListeners.delete(listener);
+      },
       send: (channel: string, ...args: readonly unknown[]) => {
         const message = { channel, args };
         sentMessages.push(message);
@@ -75,6 +96,10 @@ function makeTestWindow(
     isRestored: () => restored,
     isFocused: () => focused,
     closedListenerCount: () => listeners.get("closed")?.size ?? 0,
+    navigationListenerCount: () => navigationListeners.size,
+    navigate: (details: PageNavigation) => {
+      for (const listener of navigationListeners) listener(details);
+    },
     close: () => {
       destroyed = true;
       const closedListeners = [...(listeners.get("closed") ?? [])];
@@ -136,6 +161,7 @@ describe("DesktopSshPasswordPrompts", () => {
       assert.equal(sent.channel, SSH_PASSWORD_PROMPT_CHANNEL);
       const request = sent.args[0] as { readonly requestId: string; readonly destination: string };
       assert.equal(request.destination, "devbox");
+      // Also when the user had closed the window, which hides it on a Mac.
       assert.equal(testWindow.isRestored(), true);
       assert.equal(testWindow.isFocused(), true);
 
@@ -163,6 +189,38 @@ describe("DesktopSshPasswordPrompts", () => {
       const error = yield* Fiber.join(fiber).pipe(Effect.flip);
       assert.instanceOf(error, DesktopSshPasswordPrompts.DesktopSshPromptTimedOutError);
       assert.equal(error.destination, "devbox");
+    }).pipe(Effect.provide(layer(testWindow.window)), Effect.scoped);
+  });
+
+  it.effect("gives up a question whose page was loaded again", () => {
+    const testWindow = makeTestWindow();
+
+    return Effect.gen(function* () {
+      const prompts = yield* DesktopSshPasswordPrompts.DesktopSshPasswordPrompts;
+      const fiber = yield* prompts
+        .request({
+          destination: "devbox",
+          username: null,
+          prompt: "Enter the SSH password.",
+          attempt: 1,
+        })
+        .pipe(Effect.forkScoped);
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+
+      // Moving between chats, or a frame inside the page, leaves the question standing.
+      testWindow.navigate({ isMainFrame: true, isSameDocument: true });
+      testWindow.navigate({ isMainFrame: false, isSameDocument: false });
+      yield* Effect.yieldNow;
+      assert.isUndefined(fiber.pollUnsafe());
+
+      testWindow.navigate({ isMainFrame: true, isSameDocument: false });
+      yield* Effect.yieldNow;
+      yield* TestClock.adjust(Duration.millis(1_000));
+      const error = yield* Fiber.join(fiber).pipe(Effect.flip);
+      assert.instanceOf(error, DesktopSshPasswordPrompts.DesktopSshPromptWindowClosedError);
+      assert.equal(testWindow.navigationListenerCount(), 0);
+      assert.equal(testWindow.closedListenerCount(), 0);
     }).pipe(Effect.provide(layer(testWindow.window)), Effect.scoped);
   });
 

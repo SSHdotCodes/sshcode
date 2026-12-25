@@ -46,9 +46,7 @@ describe("ElectronDialog", () => {
       assert.strictEqual(error.ownerWindowId, 7);
       assert.strictEqual(error.defaultPath, "/workspace");
       assert.strictEqual(error.cause, cause);
-      assert.include(error.message, "window 7");
-      assert.include(error.message, "/workspace");
-      assert.notInclude(error.message, cause.message);
+      assert.equal(error.message, "The folder picker did not open. Try again.");
     }).pipe(Effect.provide(ElectronDialog.layer)),
   );
 

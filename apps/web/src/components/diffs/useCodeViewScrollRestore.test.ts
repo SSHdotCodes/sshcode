@@ -68,6 +68,22 @@ describe("createCodeViewScrollRestore", () => {
     expect(shrunk.scrolls).toEqual([{ type: "position", position: 1500 }]);
   });
 
+  it("leaves a reader alone who scrolled while files were still loading", () => {
+    const first = viewer(10_000);
+    mount("thread-e", first).onScroll(4000, first.instance);
+
+    const loading = viewer(1500);
+    const restore = mount("thread-e", loading, false, () => {});
+    restore.onScroll(600, loading.instance);
+    loading.instance.scrollHeight = 10_000;
+    restore.flush();
+    expect(loading.scrolls).toEqual([]);
+
+    const again = viewer(10_000);
+    mount("thread-e", again);
+    expect(again.scrolls).toEqual([{ type: "position", position: 632 }]);
+  });
+
   it("forgets a position that a reveal or collapsing every file replaced", () => {
     const first = viewer(10_000);
     const restore = mount("thread-d", first);

@@ -359,7 +359,8 @@ export const make = Effect.gen(function* () {
         () =>
           new ConnectionBlockedError({
             reason: "configuration",
-            detail: "Could not create the websocket authorization proof.",
+            detail:
+              "This device could not sign in to the computer. Close SSHCode and open it again.",
           }),
       ),
     );
@@ -409,7 +410,7 @@ export const make = Effect.gen(function* () {
   const sessionChanged = () =>
     new ConnectionBlockedError({
       reason: "authentication",
-      detail: "Your cloud sign-in changed. Sign in again to authorize the environment.",
+      detail: "Your T3 Connect sign-in changed. Sign in again to connect to this computer.",
       source: "cloud-session",
     });
 
@@ -499,7 +500,8 @@ export const make = Effect.gen(function* () {
             () =>
               new ConnectionBlockedError({
                 reason: "configuration",
-                detail: "Could not create the environment authorization proof.",
+                detail:
+                  "This device could not sign in to the computer. Close SSHCode and open it again.",
               }),
           ),
         );
@@ -541,7 +543,7 @@ export const make = Effect.gen(function* () {
         () =>
           new ConnectionBlockedError({
             reason: "configuration",
-            detail: "Could not load the environment authorization key.",
+            detail: "This device's key could not be read. Close SSHCode and open it again.",
           }),
       ),
       Effect.withSpan("environment.authorization.dpopKey.resolve"),
@@ -611,7 +613,7 @@ export const make = Effect.gen(function* () {
               Effect.fail(
                 new ConnectionTransientError({
                   reason: "timeout",
-                  detail: "Timed out renewing the environment credential.",
+                  detail: "The computer did not renew the sign-in in time.",
                 }),
               ),
             ),

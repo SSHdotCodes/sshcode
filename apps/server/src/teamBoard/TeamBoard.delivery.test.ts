@@ -582,6 +582,26 @@ it.effect("rejects a delayed provider receipt from the previous run after a reof
   }).pipe(Effect.provide(layer)),
 );
 
+it.effect("takes the paths of a wait as it takes those of a claim", () =>
+  Effect.gen(function* () {
+    const board = yield* TeamBoard.TeamBoard;
+    yield* board.updateTeam(team);
+    yield* board.access(sol.threadId, {
+      post: { kind: "claim", text: "Editing", files: [`${sol.cwd}/src/a.ts`] },
+    });
+    const result = yield* board.access(neon.threadId, {
+      wait: { on: sol.name, files: [`${neon.cwd}/src/a.ts`] },
+    });
+    expect(result.notice).toContain("Neon waits on Sol");
+  }).pipe(
+    Effect.provide(
+      TeamBoard.layer.pipe(
+        Layer.provide(Layer.merge(fixture, ServerSettings.layerTest({ teamBoardHandOffs: true }))),
+      ),
+    ),
+  ),
+);
+
 it.effect("records waits and hands off a commit to a later run after a restart", () =>
   Effect.gen(function* () {
     const opus = member("Opus");
@@ -670,4 +690,65 @@ it.effect("refuses wait and plan requests when handoffs are disabled", () =>
       "Board merge planning is disabled.",
     );
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect("tells the sender when a post names nobody on the board", () =>
+  Effect.gen(function* () {
+    const board = yield* TeamBoard.TeamBoard;
+    yield* board.updateTeam(team);
+    const ask = (to: string) =>
+      board
+        .access(sol.threadId, { post: { kind: "question", to, text: "Is the parser yours?" } })
+        .pipe(Effect.map(({ notice }) => notice ?? ""));
+    expect(yield* ask("Noen")).toContain("Noen");
+    expect(board.reserveNotices(neon.threadId, neon.runId)).toBeUndefined();
+    for (const to of [neon.name, neon.taskId, "neon", "lead", "you"])
+      expect(yield* ask(to)).toBe("");
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("a wait on a sibling that took the file again is not met by its earlier done post", () =>
+  Effect.gen(function* () {
+    const board = yield* TeamBoard.TeamBoard;
+    yield* board.updateTeam(team);
+    const post = (kind: "claim" | "done", text: string, commit?: string) =>
+      board.access(sol.threadId, {
+        post: { kind, text, files: ["a.ts"], ...(commit ? { commit } : {}) },
+      });
+    yield* post("claim", "Editing");
+    yield* post("done", "First part", "abcdef1");
+    yield* post("claim", "Second part");
+    const waiting = yield* board.access(neon.threadId, {
+      wait: { on: sol.name, files: ["a.ts"] },
+    });
+    expect(waiting.notice).toBe("Neon waits on Sol.");
+    yield* post("done", "All of it", "abcdef2");
+    expect(yield* readOwed(board)).toContain("Sol finished at abcdef2");
+  }).pipe(
+    Effect.provide(
+      layer.pipe(Layer.provide(ServerSettings.layerTest({ teamBoardHandOffs: true }))),
+    ),
+  ),
+);
+
+it.effect("the daily clean-up also forgets leads whose old board file it deleted", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const journal = yield* TeamBoardJournal.TeamBoardJournal;
+    const day = 24 * 3_600_000;
+    const now = Date.parse("2026-12-24T12:00:00.000Z");
+    yield* TestClock.setTime(now);
+    const ids = ["old-lead", "recent-lead", "working-lead"].map((id) => ThreadId.make(id));
+    const file = (id: string) => `${stateDir}/boards/${id}.jsonl`;
+    for (const id of ids) yield* journal.append(id, [{ type: "claims", claims: [] }], emptyLedger);
+    for (const id of ["old-lead", "working-lead"])
+      yield* fs.utimes(file(id), (now - 31 * day) / 1000, (now - 31 * day) / 1000);
+    yield* fs.utimes(file("recent-lead"), now / 1000, now / 1000);
+    yield* journal.sweep(new Set([ids[2]!]));
+    expect(yield* fs.exists(file("old-lead"))).toBe(false);
+    const index = yield* fs.readFileString(`${stateDir}/boards/catalog.json`);
+    expect(Object.keys(JSON.parse(index)).sort()).toEqual(["recent-lead", "working-lead"]);
+    expect(journal.isIndexed(ids[0]!)).toBe(false);
+  }).pipe(Effect.provide(TeamBoardJournal.layer.pipe(Layer.provideMerge(fixture)))),
 );

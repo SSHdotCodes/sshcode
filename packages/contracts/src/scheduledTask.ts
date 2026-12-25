@@ -26,7 +26,7 @@ import { ProviderInteractionMode, RuntimeMode } from "./providerPolicy.ts";
 
 /** 24-hour "HH:MM" wall-clock time. Mirrors `parseTimeOfDay` on the server. */
 const TimeOfDay = TrimmedNonEmptyString.check(
-  Schema.isPattern(/^([01]?\d|2[0-3]):([0-5]\d)$/),
+  Schema.isPattern(/^([01]?\d|2[0-3]):([0-5]\d)$/, { expected: "a 24-hour time such as 09:30" }),
 ).annotate({ description: "Local wall-clock time in 24-hour HH:MM form, such as 09:30." });
 
 export const MIN_SCHEDULED_TASK_INTERVAL_MS = 60_000;
@@ -44,20 +44,26 @@ const ScheduledTaskIntervalSchedule = Schema.Struct({
   description: "Run repeatedly after a fixed number of milliseconds.",
 });
 
+const UTC_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+
 /** One absolute instant, independent of the environment's local time zone. */
 const ScheduledTaskOnceSchedule = Schema.Struct({
   type: Schema.Literal("once"),
   /** A newly persisted empty target prepares its chosen workspace on delivery. */
   prepareWorkspace: Schema.optional(Schema.Boolean),
   runAt: TrimmedNonEmptyString.check(
-    Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/),
-    Schema.makeFilter((value) => {
-      const instant = DateTime.make(value);
-      return (
-        Option.isSome(instant) &&
-        DateTime.formatIso(instant.value).slice(0, 19) === value.slice(0, 19)
-      );
-    }),
+    Schema.isPattern(UTC_TIME, { expected: "a UTC time such as 2027-01-15T14:30:00Z" }),
+    Schema.makeFilter(
+      (value) => {
+        const instant = DateTime.make(value);
+        return (
+          !UTC_TIME.test(value) ||
+          (Option.isSome(instant) &&
+            DateTime.formatIso(instant.value).slice(0, 19) === value.slice(0, 19))
+        );
+      },
+      { expected: "a date that exists" },
+    ),
   ).annotate({
     description:
       "Deliver once at this UTC ISO timestamp. Overdue messages deliver when the environment reconnects.",
@@ -238,6 +244,9 @@ export const SchedulePauseQuestion = Schema.Struct({
 });
 export type SchedulePauseQuestion = typeof SchedulePauseQuestion.Type;
 
+/** `lastRunError` of a repeating schedule that turned itself off: its chat is gone for good. */
+export const SCHEDULE_PAUSED_CHAT_DELETED = "Paused: its chat was deleted.";
+
 export const ScheduledTask = Schema.Struct({
   id: ScheduledTaskId,
   title: TrimmedNonEmptyString,
@@ -262,6 +271,8 @@ export const ScheduledTask = Schema.Struct({
   lastRunAt: Schema.NullOr(IsoDateTime),
   lastRunStatus: ScheduledTaskRunStatus,
   lastRunError: Schema.NullOr(Schema.String),
+  /** A fixed time that passed while the computer was off or asleep, until something runs again. */
+  missedRunAt: Schema.optional(IsoDateTime),
   runCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   webhook: Schema.optional(ScheduledTaskWebhookEndpoint),
   pauseQuestion: Schema.optional(SchedulePauseQuestion),
@@ -322,6 +333,8 @@ export type ScheduledTaskDeleteInput = typeof ScheduledTaskDeleteInput.Type;
 
 export const ScheduledTaskRunNowInput = Schema.Struct({
   id: ScheduledTaskId,
+  /** Names one press of Run now: sent again after a lost answer, it is not another run. */
+  commandId: Schema.optionalKey(CommandId),
 });
 export type ScheduledTaskRunNowInput = typeof ScheduledTaskRunNowInput.Type;
 

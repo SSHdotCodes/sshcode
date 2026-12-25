@@ -27,6 +27,8 @@ interface KeyedCoalescingWorkerState<K, V> {
 export const makeKeyedCoalescingWorker = <K, V, E, R>(options: {
   readonly merge: (current: V, next: V) => V;
   readonly process: (key: K, value: V) => Effect.Effect<void, E, R>;
+  /** How many keys may be processed at once; one key never is processed twice at a time. */
+  readonly concurrency?: number;
 }): Effect.Effect<KeyedCoalescingWorker<K, V>, never, Scope.Scope | R> =>
   Effect.gen(function* () {
     const queue = yield* Effect.acquireRelease(TxQueue.unbounded<K>(), TxQueue.shutdown);
@@ -58,7 +60,7 @@ export const makeKeyedCoalescingWorker = <K, V, E, R>(options: {
         Effect.asVoid,
       );
 
-    yield* TxQueue.take(queue).pipe(
+    const processNext = TxQueue.take(queue).pipe(
       Effect.flatMap((key) =>
         TxRef.modify(stateRef, (state) => {
           const queuedKeys = new Set(state.queuedKeys);
@@ -87,9 +89,10 @@ export const makeKeyedCoalescingWorker = <K, V, E, R>(options: {
               .process(item.key, item.value)
               .pipe(Effect.ignoreCause, Effect.ensuring(completeKey(item.key))),
       ),
-      Effect.forever,
-      Effect.forkScoped,
     );
+    for (let worker = 0; worker < (options.concurrency ?? 1); worker += 1) {
+      yield* Effect.forkScoped(Effect.forever(processNext));
+    }
 
     const enqueue: KeyedCoalescingWorker<K, V>["enqueue"] = (key, value) =>
       TxRef.modify(stateRef, (state) => {

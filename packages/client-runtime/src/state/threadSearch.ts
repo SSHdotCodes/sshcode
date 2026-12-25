@@ -6,6 +6,7 @@ import {
   OrchestrationSearchThreadsInput,
   type OrchestrationSearchThreadsResult,
   type OrchestrationThreadSearchMatch,
+  type ThreadSearchStatus,
 } from "@t3tools/contracts";
 import {
   compareThreadSearchOrder,
@@ -14,6 +15,7 @@ import {
   threadSearchFolderName,
 } from "@t3tools/shared/threadSearch";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
+import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -226,6 +228,7 @@ export function mergeThreadSearchResults<T, R>(input: {
       about: boolean;
       literal: boolean;
       matchStrength: number;
+      closeness: number | undefined;
       activityAt: string | null;
     }
   > = [];
@@ -247,6 +250,7 @@ export function mergeThreadSearchResults<T, R>(input: {
         matchStrength: about
           ? Math.max(match?.matchStrength ?? 0, 1 + titleStrength(title))
           : (match?.matchStrength ?? 1),
+        closeness: match?.closeness,
         activityAt: input.activityAt(thread),
         movedFrom: moves?.movedFrom,
         movedTo: moves?.movedTo ?? match?.movedTo,
@@ -263,6 +267,7 @@ export function mergeThreadSearchResults<T, R>(input: {
       matchStrength: about
         ? Math.max(match.matchStrength ?? 0, 1 + titleStrength(match.title ?? ""))
         : (match.matchStrength ?? 1),
+      closeness: match.closeness,
       activityAt: match.activityAt ?? match.messageCreatedAt,
       movedTo: match.movedTo,
     });
@@ -343,12 +348,14 @@ export function createThreadSearchResultsAtomFamily<E>(options: {
               about: isThreadSearchMatchAbout(left),
               literal: left.literal,
               matchStrength: left.matchStrength,
+              closeness: left.closeness,
               activityAt: left.activityAt ?? left.messageCreatedAt,
             },
             {
               about: isThreadSearchMatchAbout(right),
               literal: right.literal,
               matchStrength: right.matchStrength,
+              closeness: right.closeness,
               activityAt: right.activityAt ?? right.messageCreatedAt,
             },
           ) || threadSearchMatchKey(left).localeCompare(threadSearchMatchKey(right)),
@@ -356,7 +363,8 @@ export function createThreadSearchResultsAtomFamily<E>(options: {
       const base = {
         matches: visible,
         isLoading: pending === null && isLoading,
-        failed: pending === null && failedPages.length > 0 && failedPages.length === pages.length,
+        // "Nothing found" is only true when every computer could be searched.
+        failed: pending === null && failedPages.length > 0 && visible.length === 0,
       };
       if (!next.length || (pending === null && isLoading)) return base;
       const registry = get.registry;
@@ -375,6 +383,52 @@ export function createThreadSearchResultsAtomFamily<E>(options: {
       };
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`${options.labelPrefix}:${key}`));
   });
+}
+
+const AWAY = new Set<EnvironmentConnectionPhase>([
+  "offline",
+  "connecting",
+  "reconnecting",
+  "error",
+]);
+
+/**
+ * What there is to say when a search found nothing, or null when every computer was searched. One
+ * that isn't connected is not searched, so the chat may well be there; one that is switched off in
+ * the app is left out.
+ */
+export function threadSearchNotice(
+  search: Pick<ThreadSearchResultsState, "failed"> & { readonly isPending: boolean },
+  computers: ReadonlyArray<{ readonly label: string; readonly phase: EnvironmentConnectionPhase }>,
+): string | null {
+  if (search.isPending) return "Searching chat messages…";
+  const away = computers.filter(({ phase }) => AWAY.has(phase));
+  const searched = computers.some(({ phase }) => phase === "connected");
+  const failed = search.failed || (away.length > 0 && !searched);
+  const outcome = failed ? "Couldn't search messages" : "No matching chats";
+  if (away.length === 0) return failed ? outcome : null;
+  return away.length === 1
+    ? `${outcome}. ${away[0]!.label} isn't connected.`
+    : `${outcome}. ${away.length} computers aren't connected.`;
+}
+
+/** How far a computer's chat search is, for its settings. */
+export function threadSearchStatusText(status: ThreadSearchStatus): string {
+  const { embeddedChunks, totalChunks, modelStatus } = status;
+  const meaning =
+    modelStatus === "unavailable"
+      ? "Keyword only"
+      : modelStatus === "checking"
+        ? "Checking model"
+        : embeddedChunks < totalChunks
+          ? `Meaning search ${Math.floor((embeddedChunks / totalChunks) * 100)}% ready`
+          : "Meaning search ready";
+  return [
+    `Indexed ${status.indexedMessages.toLocaleString()} of ${status.totalMessages.toLocaleString()} messages`,
+    status.model,
+    meaning,
+    ...(status.paused ? ["Paused"] : []),
+  ].join(" · ");
 }
 
 /** A search selection survives navigation until the destination timeline can reveal it. */

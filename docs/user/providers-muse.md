@@ -9,8 +9,8 @@ and enable **Muse Code**. Set **Binary path** if Muse is not on the host's `PATH
 Refresh provider status after installation or login, then select Muse in a
 thread's model picker.
 
-Provider status does not check your login. If you are signed out, messages
-fail until you run `muse login` on the host.
+Provider status does not check your login. If you are signed out, the next message
+fails and the Muse card shows **Sign in**. Use it, or run `muse login` on the host.
 
 ## Sign-in and API keys
 

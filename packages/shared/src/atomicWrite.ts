@@ -13,6 +13,11 @@ export const writeFileStringAtomically = <E = never, R = never>(input: {
   readonly contents: string;
   /** Runs once the new contents are on disk; a failure leaves the target untouched. */
   readonly beforeRename?: Effect.Effect<void, E, R>;
+  /**
+   * Waits until the disk has the new contents, so a power cut leaves the old file or the new one
+   * and never an empty one. Costs several milliseconds: for files nothing can rebuild.
+   */
+  readonly flush?: boolean;
 }) =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -35,6 +40,11 @@ export const writeFileStringAtomically = <E = never, R = never>(input: {
       const tempPath = path.join(tempDirectory, "contents.tmp");
 
       yield* fs.writeFileString(tempPath, input.contents);
+      if (input.flush) {
+        yield* Effect.scoped(
+          Effect.flatMap(fs.open(tempPath, { flag: "r+" }), (file) => file.sync),
+        );
+      }
       if (input.beforeRename !== undefined) yield* input.beforeRename;
       yield* fs.rename(tempPath, targetPath);
     }),

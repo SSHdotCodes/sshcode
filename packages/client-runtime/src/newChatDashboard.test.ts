@@ -363,6 +363,8 @@ describe("new chat activity", () => {
   it("formats resets in the viewer's 12-hour time and handles missing dates", () => {
     expect(formatQuotaReset("2026-07-01T16:05:00Z")).toBe("Jul 1, 12:05 PM");
     expect(formatQuotaReset("2026-12-01T16:05:00Z")).toBe("Dec 1, 11:05 AM");
+    // Claude's own check names 12:00 AM on Dec 28 like this.
+    expect(formatQuotaReset("2026-12-28T04:59:59.943Z")).toBe("Dec 28, 12:00 AM");
     expect(formatQuotaReset(undefined)).toBe("Not reported");
     expect(formatQuotaReset("invalid")).toBe("Not reported");
   });
@@ -423,6 +425,29 @@ describe("new chat activity", () => {
       "weekly",
       "session",
     ]);
+    const usedUp = {
+      ...config,
+      providers: config.providers.map((provider) => ({
+        ...provider,
+        usageLimits: {
+          ...provider.usageLimits,
+          windows: [
+            ...provider.usageLimits.windows,
+            {
+              id: "weekly",
+              kind: "weekly" as const,
+              label: "Weekly",
+              usedPercent: 9,
+              limited: true,
+            },
+          ],
+        },
+      })),
+    };
+    expect(
+      newChatUsageWindows(usedUp, environmentId, "codex").map((entry) => entry.id),
+      "the provider can call a limit used up before its percentage says so",
+    ).toEqual(["weekly", "session"]);
     expect(window?.resetsAt).toBe("2026-11-07T16:00:00Z");
     expect(newChatUsageWindows(config, environmentId, "claudeAgent")).toEqual([]);
     expect(newChatUsageWindows(null, environmentId, null)).toEqual([]);
@@ -591,6 +616,16 @@ describe("happening now", () => {
     );
     expect(result).toMatchObject({ needsYou: 2, working: 1 });
     expect(result.entries.at(-1)?.box).toMatchObject({ tone: "working", mascot: "working" });
+  });
+
+  it("keeps a chat whose failed turn is tried again by itself, until it gives up", () => {
+    const failed: ThreadRuntimeSummary = { ...running, status: "failed", lastError: "Overloaded" };
+    const result = select([
+      shell("gave up", { runtime: failed }),
+      shell("tries again", { runtime: { ...failed, retryAt: "2026-11-07T16:05:00.000Z" } }),
+    ]);
+    expect(result.entries.map((entry) => entry.thread.id)).toEqual(["tries again"]);
+    expect(result).toMatchObject({ needsYou: 0, working: 1 });
   });
 
   it("leaves out subagents, archived, deleted and snoozed chats", () => {

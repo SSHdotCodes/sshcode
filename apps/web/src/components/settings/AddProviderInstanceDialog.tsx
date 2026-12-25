@@ -125,6 +125,7 @@ export function AddProviderInstanceDialog({
   const [localEnvironment, setLocalEnvironment] = useState<
     ReadonlyArray<ProviderInstanceEnvironmentVariable>
   >([]);
+  const [localEnvironmentUnsaved, setLocalEnvironmentUnsaved] = useState(false);
   const [isManualAcpConfiguration, setIsManualAcpConfiguration] = useState(false);
   const [isRegistryLoading, setIsRegistryLoading] = useState(false);
   const [isPreparingRegistryAgent, setIsPreparingRegistryAgent] = useState(false);
@@ -179,9 +180,11 @@ export function AddProviderInstanceDialog({
     typeof configDraft.commandPath === "string" ? configDraft.commandPath.trim() : "";
   const manualAgentId = typeof configDraft.agentId === "string" ? configDraft.agentId.trim() : "";
   const acpSelectionError = isLocalAcp
-    ? localCommandPath.length > 0
-      ? null
-      : "Executable is required."
+    ? localCommandPath.length === 0
+      ? "Executable is required."
+      : localEnvironmentUnsaved
+        ? "Finish or remove the variable that is not saved yet."
+        : null
     : selectedAcp !== null || (isManualAcpConfiguration && manualAgentId.length > 0)
       ? null
       : "Select an ACP or configure one manually.";
@@ -302,6 +305,7 @@ export function AddProviderInstanceDialog({
       }),
     );
     setLocalEnvironment([]);
+    setLocalEnvironmentUnsaved(false);
     setHasAttemptedSubmit(false);
   };
 
@@ -506,6 +510,7 @@ export function AddProviderInstanceDialog({
                           <ProviderEnvironmentSection
                             environment={localEnvironment}
                             onChange={setLocalEnvironment}
+                            onUnsavedChange={setLocalEnvironmentUnsaved}
                           />
                         ) : null}
                       </SettingsGroup>

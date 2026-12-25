@@ -302,7 +302,7 @@ export function formatGenerationTokens(value: number): string {
   const rounded = Math.round(value);
   if (rounded < 1_000) return String(rounded);
   if (rounded < 10_000) return `${trimTenths(rounded / 1_000)}K`;
-  if (rounded < 1_000_000) return `${Math.round(rounded / 1_000)}K`;
+  if (rounded < 999_500) return `${Math.round(rounded / 1_000)}K`;
   return `${trimTenths(rounded / 1_000_000)}M`;
 }
 

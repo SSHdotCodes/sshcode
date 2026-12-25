@@ -183,6 +183,8 @@ const make = Effect.gen(function* () {
           relayPathMatches(req.url ?? "", secret),
       }).pipe(Effect.orDie);
       const queue = yield* Queue.unbounded<string>();
+      // The tab's old connection may close only after this one talks, so it is released here.
+      if (inbound.has(id)) yield* command({ type: "release", ...key });
       inbound.set(id, queue);
       // A detach before this registration shut down no queue, so check again.
       if (!attachedTabs.has(id)) {
@@ -191,8 +193,9 @@ const make = Effect.gen(function* () {
       }
       yield* Effect.addFinalizer(() =>
         Effect.gen(function* () {
-          if (inbound.get(id) === queue) inbound.delete(id);
           yield* Queue.shutdown(queue);
+          if (inbound.get(id) !== queue) return;
+          inbound.delete(id);
           yield* command({ type: "release", ...key });
         }),
       );

@@ -271,7 +271,7 @@ function ProviderSetupActions({
                         ? "Update Antigravity"
                         : "Reinstall Antigravity"
                       : installation?.phase === "failed" || installation?.phase === "cancelled"
-                        ? "Retry installation"
+                        ? "Try again"
                         : installed
                           ? "Install managed runtime"
                           : "Install Antigravity"}
@@ -325,7 +325,7 @@ function ProviderSetupActions({
                 installQuery.refresh();
               }}
             >
-              Retry setup status
+              Try again
             </Button>
           ) : null}
         </div>

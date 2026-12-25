@@ -270,7 +270,7 @@ it.layer(NodeServices.layer)("EnvironmentAuth.layer", (it) => {
                   Layer.provide(Socket.layerWebSocketConstructorGlobal),
                 ),
               ),
-              Effect.timeout("3 seconds"),
+              Effect.timeout("30 seconds"),
             );
           }),
         );

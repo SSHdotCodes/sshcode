@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import {
   CommandId,
   EventId,
@@ -571,6 +572,9 @@ it.effect("group emptied while waiting for SQL can still pass to a command", () 
 
 it.live("a command behind a slow group is saved before the event loop goes round", () => {
   const order: string[] = [];
+  // Only the slow save takes time, so a pause of a busy computer cannot use up the line's turn.
+  let now = performance.now();
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
   const layer = wrapped((store) => ({
     ...store,
     append: (input) => {
@@ -579,8 +583,7 @@ it.live("a command behind a slow group is saved before the event loop goes round
       if (name === "head") {
         setImmediate(() => order.push("event loop"));
         // Longer than a line of streamed text may keep other work out.
-        const until = performance.now() + 12;
-        while (performance.now() < until);
+        now += 12;
       }
       return store.append(input);
     },
@@ -597,7 +600,7 @@ it.live("a command behind a slow group is saved before the event loop goes round
     yield* Fiber.join(text);
     // Still behind the text that was written before it.
     assert.deepEqual(order, ["created:a", "head", "text", "stop"]);
-  }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(layer), Effect.ensuring(Effect.sync(() => clock.mockRestore())));
 });
 
 it.effect("throwing subscriber is not called again after its exception", () =>

@@ -158,7 +158,10 @@ const post = async (body: unknown): Promise<any> => {
       (error: unknown) => ({ status: 0, text: String(error) }),
     );
     if (response.status === 200) return JSON.parse(response.text);
-    if (attempt >= 3 || (response.status >= 400 && response.status < 500 && response.status !== 429))
+    if (
+      attempt >= 3 ||
+      (response.status >= 400 && response.status < 500 && response.status !== 429)
+    )
       throw new Error(`HTTP ${response.status}: ${response.text.slice(0, 300)}`);
     await new Promise((resolve) => setTimeout(resolve, 2000 * (attempt + 1)));
   }
@@ -213,7 +216,9 @@ const runOne = async (c: McpToolUseCase, arm: Arm) => {
           seen.add(target);
           lookups++;
           result =
-            (args.input === undefined ? "" : "Not run yet. Its definition is below; call again with input that follows it.\n") +
+            (args.input === undefined
+              ? ""
+              : "Not run yet. Its definition is below; call again with input that follows it.\n") +
             JSON.stringify({
               name: def.name,
               description: def.description,
@@ -243,9 +248,7 @@ if (process.argv.includes("--list")) {
 }
 NodeFS.mkdirSync(out, { recursive: true });
 const jobs = cases.flatMap((c) =>
-  arms.flatMap((arm) =>
-    Array.from({ length: samples }, () => () => runOne(c, arm)),
-  ),
+  arms.flatMap((arm) => Array.from({ length: samples }, () => () => runOne(c, arm))),
 );
 const results: any[] = [];
 let next = 0;

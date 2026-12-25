@@ -47,6 +47,7 @@ vi.mock("./pending-sends", async () => {
 vi.mock("react", () => ({
   useCallback: <A>(callback: A) => callback,
   useEffect: () => {},
+  useEffectEvent: <A>(callback: A) => callback,
   useLayoutEffect: () => {},
   useRef: <A>(current: A) => ({ current }),
   useMemo: <A>(factory: () => A) => factory(),

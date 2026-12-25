@@ -59,7 +59,7 @@ it("prefers the chat title's compound path, excluding dependencies, oversized fi
   );
   await NodeFSP.writeFile(NodePath.join(out, "logo.svg"), svg);
   await NodeFSP.symlink(out, NodePath.join(root, "AI-Tracker-Bot"));
-  expect(await detectThreadPicture(root, "AI Tracker Bot megathread")).toMatchObject({
+  expect(await detectThreadPicture(root, "AI Garden Bot megathread")).toMatchObject({
     relativePath: "aitracker-site/public/favicon.svg",
     color: "#ea1391",
   });

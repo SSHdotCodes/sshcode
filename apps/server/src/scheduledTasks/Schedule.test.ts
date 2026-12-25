@@ -7,6 +7,7 @@ import {
   nextScheduledRunAt,
   parseTimeOfDay,
   runAtAfterClockSetBack,
+  runAtAfterZoneChange,
 } from "./Schedule.ts";
 
 describe("scheduled task schedule calculation", () => {
@@ -57,6 +58,54 @@ describe("scheduled task schedule calculation", () => {
     );
     const once = { type: "once", runAt: "2026-07-09T09:00:00.000Z" } as const;
     expect(moved(once, "2026-07-09T09:00:00.000Z", "2026-07-01T08:00:00.000Z")).toBeNull();
+  });
+
+  it("keeps a fixed time on the clock of the zone the computer is in now", () => {
+    const moved = (
+      schedule: Parameters<typeof runAtAfterZoneChange>[0],
+      dueAt: string,
+      now: string,
+      timeZone: string,
+    ) => {
+      const next = runAtAfterZoneChange(
+        schedule,
+        DateTime.makeUnsafe(dueAt),
+        DateTime.makeZonedUnsafe(now, { timeZone }),
+      );
+      return next && DateTime.formatIso(DateTime.toUtc(next));
+    };
+    const daily = { type: "fixed_time", timeOfDay: "09:00" } as const;
+    const tomorrowInNewYork = "2026-07-02T13:00:00.000Z";
+    const noon = "2026-07-01T16:00:00.000Z";
+    expect(moved(daily, tomorrowInNewYork, noon, "America/New_York")).toBeNull();
+    // It ran at 9:00 in New York today: Los Angeles gets it tomorrow, not again today.
+    expect(moved(daily, tomorrowInNewYork, noon, "America/Los_Angeles")).toBe(
+      "2026-07-02T16:00:00.000Z",
+    );
+    expect(moved(daily, tomorrowInNewYork, noon, "Europe/London")).toBe("2026-07-02T08:00:00.000Z");
+    // Flown east past 9:00: today's run still comes, at the time it had.
+    expect(
+      moved(daily, "2026-07-01T16:00:00.000Z", "2026-07-01T14:00:00.000Z", "America/New_York"),
+    ).toBeNull();
+    // A Monday run stays on Monday.
+    const monday = { type: "fixed_time", timeOfDay: "00:30", weekdays: [1] } as const;
+    expect(moved(monday, "2026-07-06T04:30:00.000Z", noon, "America/Los_Angeles")).toBe(
+      "2026-07-06T07:30:00.000Z",
+    );
+    // Tokyo is 17 hours ahead of Los Angeles: its Monday comes first, not a week later.
+    const mondays = { type: "fixed_time", timeOfDay: "09:00", weekdays: [1] } as const;
+    const mondayInLosAngeles = "2026-07-06T16:00:00.000Z";
+    expect(moved(mondays, mondayInLosAngeles, "2026-07-05T03:00:00.000Z", "Asia/Tokyo")).toBe(
+      "2026-07-06T00:00:00.000Z",
+    );
+    // Landed after Monday 9:00 there: this week's run still comes, at the time it had.
+    expect(moved(mondays, mondayInLosAngeles, "2026-07-06T03:00:00.000Z", "Asia/Tokyo")).toBeNull();
+    // Clocks change between now and the run; its time was already right.
+    expect(
+      moved(daily, "2026-11-01T14:00:00.000Z", "2026-10-31T14:00:00.000Z", "America/New_York"),
+    ).toBeNull();
+    const hourly = { type: "interval", everyMs: 3_600_000 } as const;
+    expect(moved(hourly, tomorrowInNewYork, noon, "Europe/London")).toBeNull();
   });
 
   it("skips to the next matching fixed-time weekday", () => {

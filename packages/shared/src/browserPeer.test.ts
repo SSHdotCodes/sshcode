@@ -335,6 +335,72 @@ describe("SSHCode browser profile pairing", () => {
     await m.merge();
     expect(m.jar.get("auth")?.value).toBe("new");
   });
+  it("does not take a cookie that ran out for a sign-out that undoes a newer sign-in", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2026, 0, 1) });
+    try {
+      // Many sites set one for half an hour, signed in or not.
+      const guard = () =>
+        sample("guard", { name: "challenge", expires: Math.floor(Date.now() / 1000) + 1_800 });
+      for (const signedInBefore of [false, true]) {
+        const m = await machine("Mac"),
+          v = await machine("Remote");
+        m.set(guard());
+        if (signedInBefore) m.set(sample("old"));
+        await m.merge();
+        await v.get(await m.box());
+        await v.merge();
+        vi.setSystemTime(Date.now() + 3_600_000);
+        v.set(sample("new"));
+        await v.merge();
+        // The Mac looks at its browser again only now, with the sign-in already waiting.
+        vi.setSystemTime(Date.now() + 60_000);
+        await m.get(await v.box());
+        await m.merge();
+        await v.get(await m.box());
+        await v.merge();
+        expect(v.jar.get("auth")?.value).toBe("new");
+        expect(m.jar.get("auth")?.value).toBe("new");
+        // A real sign-out still counts, also beside a cookie that ran out.
+        m.set(guard());
+        await m.merge();
+        await v.get(await m.box());
+        await v.merge();
+        vi.setSystemTime(Date.now() + 3_600_000);
+        m.jar.delete("auth");
+        await m.merge();
+        await v.get(await m.box());
+        await v.merge();
+        expect(v.jar.has("auth")).toBe(false);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("does not answer a cookie that ran out on the way with a sign-out of its own", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2026, 0, 1) });
+    try {
+      const m = await machine("Mac"),
+        v = await machine("Remote");
+      v.set(sample("guard", { name: "challenge", expires: Math.floor(Date.now() / 1000) + 1_800 }));
+      await v.merge();
+      await m.get(await v.box());
+      vi.setSystemTime(Date.now() + 3_600_000);
+      // Signed in on Remote while the Mac only now reads the delivery from before.
+      v.set(sample("new"));
+      await v.merge();
+      vi.setSystemTime(Date.now() + 60_000);
+      await m.merge();
+      await v.get(await m.box());
+      await v.merge();
+      await m.get(await v.box());
+      await m.merge();
+      expect(v.jar.get("auth")?.value).toBe("new");
+      expect(m.jar.get("auth")?.value).toBe("new");
+      expect(m.jar.has("challenge")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("keeps temporary, untrusted, unrelated and local app data off the transport", async () => {
     const m = await machine("Mac");
     for (const changes of [

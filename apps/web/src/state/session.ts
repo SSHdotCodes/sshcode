@@ -1,7 +1,13 @@
 import { useAtomValue } from "@effect/atom-react";
-import { createEnvironmentSessionAtoms } from "@t3tools/client-runtime/state/session";
+import {
+  createEnvironmentSessionAtoms,
+  NO_SCOPE_ANSWER_MESSAGE,
+  sessionDeniesScope,
+  sessionLookupFailed,
+} from "@t3tools/client-runtime/state/session";
 import {
   type AuthEnvironmentScope,
+  AuthOrchestrationOperateScope,
   type AuthSessionState,
   type EnvironmentId,
   sessionGrantsScope,
@@ -31,11 +37,22 @@ export function useEnvironmentScope(
 }
 
 /**
- * Whether the environment has yet to say what this client may do, as after a start until it first
- * connects. Not a refusal, so an action can wait for the answer.
+ * Whether the environment has yet to say what this client may do: after a start until it first
+ * connects, and while the question does not get through. Not a refusal, so an action can wait
+ * for the answer.
  */
 export function useEnvironmentScopesPending(environmentId: EnvironmentId): boolean {
-  return AsyncResult.isInitial(useAtomValue(environmentSession.sessionStateAtom(environmentId)));
+  const result = useAtomValue(environmentSession.sessionStateAtom(environmentId));
+  return AsyncResult.isInitial(result) || sessionLookupFailed(result);
+}
+
+/**
+ * Whether this connection is refused the computer's own sign-ins and saved keys: a browser tab or
+ * T3 Connect, not the owner's app. Trying again does not help, so say where it does work.
+ */
+export function useOwnerActionsRefused(environmentId: EnvironmentId): boolean {
+  const access = useAtomValue(environmentSession.ownerAccessAtom(environmentId));
+  return access === "t3-connect" || access === "not-owner";
 }
 
 /** The scope check for an atom that reads session states itself. */
@@ -79,6 +96,19 @@ export function readEnvironmentScope(
   );
 }
 
+export const CANNOT_CHANGE_CHATS_MESSAGE = "This connection cannot change chats.";
+
+/** Why this client may not change chats: `refusal` once the environment said no, not before. */
+export function readOperateRefusal(
+  environmentId: EnvironmentId,
+  refusal: string = CANNOT_CHANGE_CHATS_MESSAGE,
+): string {
+  const result = appAtomRegistry.get(environmentSession.sessionStateAtom(environmentId));
+  return sessionDeniesScope(result, AuthOrchestrationOperateScope)
+    ? refusal
+    : NO_SCOPE_ANSWER_MESSAGE;
+}
+
 /** This client's session on one environment, or null until it is known. */
 export function readEnvironmentSession(environmentId: EnvironmentId): AuthSessionState | null {
   const result = appAtomRegistry.get(environmentSession.sessionStateAtom(environmentId));
@@ -89,11 +119,24 @@ const EMPTY_PREPARED_CONNECTION_ATOM = Atom.make(Option.none()).pipe(
   Atom.withLabel("web-prepared-connection:empty"),
 );
 
+const httpBaseUrlOf = (prepared: Option.Option<{ readonly httpBaseUrl: string }>) =>
+  Option.isSome(prepared) ? prepared.value.httpBaseUrl : null;
+
 export function usePreparedConnection(environmentId: EnvironmentId | null) {
   return useAtomValue(
     environmentId === null
       ? EMPTY_PREPARED_CONNECTION_ATOM
       : environmentSession.preparedConnectionValueAtom(environmentId),
+  );
+}
+
+/** Where the computer answers, for callers the rest of the connection does not concern. */
+export function usePreparedHttpBaseUrl(environmentId: EnvironmentId | null): string | null {
+  return useAtomValue(
+    environmentId === null
+      ? EMPTY_PREPARED_CONNECTION_ATOM
+      : environmentSession.preparedConnectionValueAtom(environmentId),
+    httpBaseUrlOf,
   );
 }
 

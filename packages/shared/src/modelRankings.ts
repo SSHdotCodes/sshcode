@@ -1,4 +1,5 @@
 import {
+  isProviderAvailable,
   ModelRankingTier,
   type ModelFamilyRankingEntry,
   type LegacyModelRankingEntry,
@@ -14,6 +15,7 @@ import { memoizeText } from "./memoizeText.ts";
 import { supersededModelVersions } from "./model.ts";
 import { MODEL_GENERATION_RULES, modelGeneration } from "./modelGenerations.ts";
 import { isModelSelectionProviderEnabled } from "./serverSettings.ts";
+import { billsPerToken } from "./subscriptionPlans.ts";
 
 export const BUILT_IN_MODEL_RANKING_CATEGORIES = [
   {
@@ -411,8 +413,11 @@ function readModelFamily(
   }
   const claudeRoute = !previous && provider.driver === "claudeAgent";
   const name = claudeRoute ? slug : `${model.subProvider?.toLowerCase() ?? ""}/${slug}`;
-  for (const [family, pattern] of FAMILY_PATTERNS)
-    if (pattern.test(name)) return modelRankingLineFamily(family, name);
+  // The model wins over the publisher, gateway or account before it: `google-vertex/zai-org/glm-5.4`,
+  // `custom:grok:qwen4-max`. A tag after it (`mistral:7b`) names nobody.
+  for (const part of previous ? [name] : name.split(/[/:]/).reverse())
+    for (const [family, pattern] of FAMILY_PATTERNS)
+      if (pattern.test(part)) return modelRankingLineFamily(family, name);
   if (claudeRoute) {
     const alias = /^(opus|sonnet|haiku|fable)(?:\[1m\])?$/.exec(slug);
     return alias
@@ -521,6 +526,21 @@ export function migrateModelRankings(
             vendorFamily(legacyModelRankingFamily(saved, instances, [], true)) === entry.family ||
             vendorFamily(legacyModelRankingFamily(saved, instances, [])) === entry.family,
       );
+      // A model that names no line (GPT-5.5) keeps the vendor's own family. Once every line of its
+      // old group is back, there is nothing left to recover: again on each read, the archive grew.
+      const familyOf = (saved: LegacyModelRankingEntry) =>
+        legacyModelRankingFamily(saved, instances, providers);
+      const isActive = (saved: LegacyModelRankingEntry) =>
+        category.entries.some(
+          (active) =>
+            active.id === saved.id || ("family" in active && active.family === familyOf(saved)),
+        );
+      if (
+        LINE_MARKERS[entry.family] &&
+        familyOf(original) === entry.family &&
+        members.every(isActive)
+      )
+        continue;
       if (
         !members.some((saved) => {
           if (legacyModelRankingFamily(saved, instances, providers) === entry.family) return false;
@@ -686,13 +706,11 @@ export function migrateModelRankings(
 
 /** Route namespaces identify transport, not a different release of a model line. */
 function normalizedFamilyModelId(slug: string): string {
-  return (
-    slug
-      .toLowerCase()
-      .split("/")
-      .at(-1)!
-      .replace(/^(?:openai|anthropic|google|xai|moonshot)[.:]/, "")
-  );
+  return slug
+    .toLowerCase()
+    .split("/")
+    .at(-1)!
+    .replace(/^(?:openai|anthropic|google|xai|moonshot)[.:]/, "");
 }
 
 /**
@@ -742,7 +760,11 @@ export type ModelFamilyReplacement = {
 };
 
 /** Compare releases across every instance/route in each family before ranking routes. */
-export function modelFamilySupersessions(providers: ReadonlyArray<ServerProvider>) {
+export function modelFamilySupersessions(
+  providers: ReadonlyArray<ServerProvider>,
+  /** Which listed models may retire an older one (default: all). */
+  mayReplace: (model: ServerProviderModel, provider: ServerProvider) => boolean = () => true,
+) {
   const inventory = providers
     .flatMap((provider) =>
       provider.models.map((model) => ({
@@ -753,7 +775,8 @@ export function modelFamilySupersessions(providers: ReadonlyArray<ServerProvider
         model: model.slug,
         isDefault: model.isDefault === true,
         // A user's custom id or an already-retired release never retires a current one.
-        canReplace: model.isCustom !== true && model.isLegacy !== true,
+        canReplace:
+          model.isCustom !== true && model.isLegacy !== true && mayReplace(model, provider),
       })),
     )
     .sort(
@@ -820,6 +843,49 @@ export function modelFamilySupersessions(providers: ReadonlyArray<ServerProvider
   return superseded;
 }
 
+/** OpenCode Go is a plan, on whichever harness it runs. */
+const paidPerToken = (model: ServerProviderModel, provider: ServerProvider) =>
+  (billsPerToken(provider) || provider.auth.type === "apiKey") &&
+  !/(?:^|[/:])opencode-go[/:]/i.test(model.slug);
+
+/**
+ * The models agents leave for a newer release. A release is often listed somewhere before the
+ * user's own accounts have it, so here it only counts where work could go: on an account that is
+ * switched on, installed and signed in, and does not call it gone. A limit or an outage passes, so
+ * neither brings an old model back. A route paid per token retires only others like it: a model
+ * the user has a plan for is not given up for the paid copy of the next one.
+ */
+export function supersessionsForAgents(
+  providers: ReadonlyArray<ServerProvider>,
+  /** Models the user keeps agents from using on this account. */
+  offLimits: (model: ServerProviderModel, provider: ServerProvider) => boolean = () => false,
+) {
+  const usable = (model: ServerProviderModel, provider: ServerProvider) =>
+    provider.enabled &&
+    provider.installed &&
+    isProviderAvailable(provider) &&
+    provider.auth.status !== "unauthenticated" &&
+    model.unavailableReason === undefined &&
+    !offLimits(model, provider);
+  const anywhere = modelFamilySupersessions(providers, usable);
+  const onPlans = modelFamilySupersessions(
+    providers,
+    (model, provider) => !paidPerToken(model, provider) && usable(model, provider),
+  );
+  return new Map(
+    providers.flatMap((provider) =>
+      provider.models.flatMap((model) => {
+        const key = modelRankingSelectionKey({
+          instanceId: provider.instanceId,
+          model: model.slug,
+        });
+        const newer = (paidPerToken(model, provider) ? anywhere : onPlans).get(key);
+        return newer === undefined ? [] : [[key, newer] as const];
+      }),
+    ),
+  );
+}
+
 /**
  * The shared generation id agents compare across tiers. Custom models are the user's
  * deliberate picks, so, as in the picker, they neither retire nor get retired here.
@@ -834,15 +900,55 @@ function sharedGeneration(
   return modelGeneration(maker, `${model.slug} ${model.name}`, line);
 }
 
+/** The program each maker made for its own models. */
+const OWN_PROGRAM: Readonly<Record<string, string>> = {
+  codex: "codex",
+  claude: "claudeAgent",
+  grok: "grok",
+  gemini: "antigravity",
+  composer: "cursor",
+  muse: "muse",
+  step: "stepCode",
+};
+
 /**
- * Marks every built-in model a newer release of its line replaces (on any
- * instance or route) as legacy, so pickers file it with older models and
- * defaults skip it, as agents already do. Custom models stay as the user set them.
+ * Marks every built-in model a newer release of its line replaces as legacy, so pickers file it
+ * with older models and defaults skip it, as agents already do. Custom models stay as the user set
+ * them. A release counts where work could go, on the same program or on its maker's own: Cursor and
+ * gateways often list one first, and the model the user has would vanish with nothing in its place.
  */
 export function markSupersededModelsLegacy(
   providers: ReadonlyArray<ServerProvider>,
 ): ReadonlyArray<ServerProvider> {
-  const superseded = modelFamilySupersessions(providers);
+  const programOf = (provider: ServerProvider) =>
+    provider.driver === "acpRegistry" ? provider.instanceId : provider.driver;
+  const superseded = new Set<string>();
+  for (const program of new Set(providers.map(programOf))) {
+    const own = providers.filter((provider) => programOf(provider) === program);
+    const makers = providers.flatMap((provider) => {
+      if (own.includes(provider)) return [];
+      const models = provider.models.filter(
+        (model) =>
+          OWN_PROGRAM[modelRankingFamily(model, provider).split(":")[0]!] === provider.driver,
+      );
+      return models.length === 0 ? [] : [{ ...provider, models }];
+    });
+    const newer = supersessionsForAgents([...own, ...makers]);
+    for (const provider of own) {
+      // An account that is signed out or off still files its own older ones.
+      const newerHere = modelFamilySupersessions(
+        [provider],
+        (model) => model.unavailableReason === undefined,
+      );
+      for (const model of provider.models) {
+        const key = modelRankingSelectionKey({
+          instanceId: provider.instanceId,
+          model: model.slug,
+        });
+        if (newer.has(key) || newerHere.has(key)) superseded.add(key);
+      }
+    }
+  }
   if (superseded.size === 0) return providers;
   return providers.map((provider) => {
     let changed = false;
@@ -1029,6 +1135,19 @@ function lineMajorVersion(vendor: string, slug: string): number | undefined {
   return release ? Number(release[1]) : undefined;
 }
 
+/**
+ * The generation of a model's line, read from its id, else its name ("opus" is "Claude Opus
+ * 5.6"), else the line itself: Gemini Helium belongs to Gemini 4 and carries no number.
+ */
+function lineGeneration(vendor: string, item: ModelRankingContender): number | undefined {
+  const named = MODEL_GENERATION_RULES[vendor]?.lineGenerations?.[item.family.split(":")[1] ?? ""];
+  return (
+    lineMajorVersion(vendor, item.selection.model) ??
+    lineMajorVersion(vendor, item.label) ??
+    (named === undefined ? undefined : Math.trunc(Number(named)))
+  );
+}
+
 /** Lined vendors' families from an older generation (GPT-3.5 Turbo beside GPT-6 lines) or unversioned. */
 function olderGenerationFamilies(
   catalog: ReadonlyArray<ModelRankingContender>,
@@ -1037,7 +1156,7 @@ function olderGenerationFamilies(
   for (const item of catalog) {
     const vendor = vendorFamily(item.family).split(":")[0]!;
     if (!LINE_MARKERS[vendor] || item.unavailableReason) continue;
-    const major = lineMajorVersion(vendor, item.selection.model);
+    const major = lineGeneration(vendor, item);
     if (major !== undefined) newest.set(item.family, Math.max(newest.get(item.family) ?? 0, major));
   }
   const vendorNewest = new Map<string, number>();

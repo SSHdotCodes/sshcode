@@ -1,3 +1,4 @@
+import { privateNameNow } from "../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import { sessionHasLegacyPermissions, type EnvironmentId } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
@@ -48,7 +49,7 @@ function EnvironmentPermissionNotice({
       toastManager.close(id);
     };
     const id = toastManager.add({
-      title: `Permissions have changed for ${label}`,
+      title: `Permissions have changed for ${privateNameNow("Computer", environmentId, label)}`,
       description:
         "This connection still uses the old permissions, so some actions may no longer be available. Pair again using a new link with the permissions you need.",
       timeout: 0,

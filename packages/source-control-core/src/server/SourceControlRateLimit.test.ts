@@ -48,7 +48,7 @@ it.effect("backs off repeated rate limits until a successful request", () =>
     });
     assert.equal(
       firstPause.detail,
-      "github requests to github.com are paused until the rate limit resets.",
+      "Requests to github.com are paused until its rate limit resets.",
     );
     assert.equal(firstPause.message, firstPause.detail);
 

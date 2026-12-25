@@ -46,6 +46,8 @@ export function ResetCredits(props: {
   });
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
+  // Two quick taps would put up two questions, and each answer spends a credit.
+  const asking = useRef(false);
   if (dense && credits.availableCount === 0 && status === null) return null;
 
   const expiresIn = credits.nextExpiresAt
@@ -76,14 +78,25 @@ export function ResetCredits(props: {
   };
 
   const confirm = () => {
-    if (!readEnvironmentScope(environmentId, AuthProvidersManageScope)) return;
+    if (asking.current || !readEnvironmentScope(environmentId, AuthProvidersManageScope)) return;
+    asking.current = true;
+    const answered = () => {
+      asking.current = false;
+    };
     Alert.alert(
       "Use a reset credit?",
       "This redeems one credit on your account and clears the current rate-limit windows. It cannot be undone.",
       [
-        { text: "Cancel", style: "cancel" },
-        { text: "Use credit", onPress: () => void redeem() },
+        { text: "Cancel", style: "cancel", onPress: answered },
+        {
+          text: "Use credit",
+          onPress: () => {
+            answered();
+            void redeem();
+          },
+        },
       ],
+      { onDismiss: answered },
     );
   };
 

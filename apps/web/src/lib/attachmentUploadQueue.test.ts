@@ -114,7 +114,15 @@ class TestXmlHttpRequest {
     this.listeners.set(event, listener);
   }
 
-  send(): void {}
+  body: Blob | null = null;
+
+  send(body: Blob): void {
+    this.body = body;
+  }
+
+  fail(): void {
+    this.listeners.get("error")?.();
+  }
 
   abort(): void {
     this.listeners.get("abort")?.();
@@ -229,12 +237,12 @@ describe("attachmentUploadQueue", () => {
     mocks.readPreparedConnection.mockReturnValue({ httpBaseUrl: origin });
     mocks.environmentFetch.mockReturnValue(response);
     startAttachmentUpload({ environmentId: firstEnvironment, image });
-    await Promise.resolve();
+    await vi.waitFor(() => expect(mocks.environmentFetch).toHaveBeenCalled());
     const settled = awaitAttachmentUploads([image.id]);
     try {
       expect(TestXmlHttpRequest.requests).toHaveLength(0);
       expect(mocks.environmentFetch).toHaveBeenCalledExactlyOnceWith(
-        `${origin}/api/attachments/upload/pending-environment-1-encrypted.png`,
+        `${origin}/api/attachments/upload/pending-environment-1-encrypted.png?offset=0`,
         expect.objectContaining({ method: "POST", signal: expect.any(AbortSignal) }),
       );
       expect(readAttachmentUpload(image.id)).toMatchObject({ status: "uploading", progress: 0 });
@@ -250,6 +258,66 @@ describe("attachmentUploadQueue", () => {
       await settled;
     }
     expect(readAttachmentUpload(image.id)).toMatchObject({ status: "ready" });
+  });
+
+  it.each(["drops", "stalls"])(
+    "goes on from the bytes the computer has when the connection %s",
+    async (breakage) => {
+      vi.useFakeTimers();
+      try {
+        const file = makeFile("large");
+        mocks.environmentFetch.mockImplementation(async () => Response.json({ receivedBytes: 2 }));
+        startAttachmentUpload({ environmentId: firstEnvironment, image: file });
+        await vi.advanceTimersByTimeAsync(0);
+        const first = TestXmlHttpRequest.requests[0]!;
+        expect(first.url).toMatch(/large\.pdf\?offset=0$/);
+        first.progress(1, 3);
+        if (breakage === "drops") first.fail();
+        else await vi.advanceTimersByTimeAsync(59_000);
+        // A slow connection that still takes bytes is left alone.
+        if (breakage === "stalls") {
+          first.progress(2, 3);
+          await vi.advanceTimersByTimeAsync(59_000);
+          expect(mocks.environmentFetch).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(1_000);
+        }
+        await vi.advanceTimersByTimeAsync(0);
+
+        const second = TestXmlHttpRequest.requests[1]!;
+        expect(second.url).toMatch(/large\.pdf\?offset=2$/);
+        expect(new Uint8Array(await second.body!.arrayBuffer())).toEqual(new Uint8Array([3]));
+        expect(readAttachmentUpload(file.id)?.status).toBe("uploading");
+        second.complete();
+        await awaitAttachmentUploads([file.id]);
+        expect(readAttachmentUpload(file.id)).toMatchObject({ status: "ready" });
+        expect(TestXmlHttpRequest.requests).toHaveLength(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  // regression: a browser reports a file changed or deleted on disk like a lost connection, and the
+  // upload tried for two minutes before it blamed the connection.
+  it("says at once that a file changed on disk", async () => {
+    const file = makeFile("changed");
+    const unreadable = (): Blob =>
+      Object.assign(new Blob(), {
+        slice: unreadable,
+        arrayBuffer: () => Promise.reject(new DOMException("changed", "NotReadableError")),
+      });
+    Object.assign(file.file!, { slice: unreadable });
+    mocks.environmentFetch.mockImplementation(async () => Response.json({ receivedBytes: 0 }));
+    startAttachmentUpload({ environmentId: firstEnvironment, image: file });
+    await vi.waitFor(() => expect(TestXmlHttpRequest.requests).toHaveLength(1));
+    TestXmlHttpRequest.requests[0]!.fail();
+    await vi.waitFor(() =>
+      expect(readAttachmentUpload(file.id)).toMatchObject({
+        status: "failed",
+        reason: "The attachment changed or can no longer be read.",
+      }),
+    );
+    expect(TestXmlHttpRequest.requests).toHaveLength(1);
   });
 
   it("reuploads an expired image while retaining other ready images", async () => {
@@ -435,14 +503,15 @@ describe("attachmentUploadQueue", () => {
       const firstSettled = awaitAttachmentUploads([image.id]);
       setConnected(firstEnvironment, false);
       if (lateFailure) setConnected(firstEnvironment, true);
-      TestXmlHttpRequest.requests[0]!.complete(503);
-      await firstSettled;
-      if (!lateFailure) setConnected(firstEnvironment, true);
-      await Promise.resolve();
-      await Promise.resolve();
-      expect(TestXmlHttpRequest.requests).toHaveLength(2);
+      TestXmlHttpRequest.requests[0]!.complete(500);
+      // After a late failure the second try starts by itself, and this still waits for it.
+      if (!lateFailure) {
+        await firstSettled;
+        setConnected(firstEnvironment, true);
+      }
+      await vi.waitFor(() => expect(TestXmlHttpRequest.requests).toHaveLength(2));
       const retrySettled = awaitAttachmentUploads([image.id]);
-      TestXmlHttpRequest.requests[1]!.complete(503);
+      TestXmlHttpRequest.requests[1]!.complete(500);
       await retrySettled;
       setConnected(firstEnvironment, true);
       await Promise.resolve();
@@ -466,12 +535,37 @@ describe("attachmentUploadQueue", () => {
     },
   );
 
+  it("waits for the second try of a file that failed just after a reconnect", async () => {
+    const image = makeFile("sent-while-reconnecting");
+    startAttachmentUpload({ environmentId: firstEnvironment, image });
+    await vi.waitFor(() => expect(TestXmlHttpRequest.requests).toHaveLength(1));
+    // The message is on its way and waits for its file.
+    let waiting = true;
+    const refreshed = refreshExpiredAttachmentUploads({
+      environmentId: firstEnvironment,
+      images: [image],
+    }).then(() => {
+      waiting = false;
+    });
+    setConnected(firstEnvironment, false);
+    setConnected(firstEnvironment, true);
+    TestXmlHttpRequest.requests[0]!.complete(500);
+    await vi.waitFor(() => expect(TestXmlHttpRequest.requests).toHaveLength(2));
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(waiting).toBe(true);
+    TestXmlHttpRequest.requests[1]!.complete();
+    await refreshed;
+    expect(
+      getUploadedAttachments({ environmentId: firstEnvironment, images: [image] }),
+    ).toHaveLength(1);
+  });
+
   it("does not retry for another environment or after the attachment is removed", async () => {
     const image = makeFile("removed");
     startAttachmentUpload({ environmentId: firstEnvironment, image });
     await Promise.resolve();
     const settled = awaitAttachmentUploads([image.id]);
-    TestXmlHttpRequest.requests[0]!.complete(503);
+    TestXmlHttpRequest.requests[0]!.complete(500);
     await settled;
     setConnected(secondEnvironment, false);
     setConnected(secondEnvironment, true);
@@ -609,7 +703,7 @@ describe("attachmentUploadQueue", () => {
     const request = TestXmlHttpRequest.requests[0]!;
     expect(request.method).toBe("POST");
     expect(request.url).toBe(
-      "https://environment.test/api/attachments/upload/pending-environment-1-image-1.png",
+      "https://environment.test/api/attachments/upload/pending-environment-1-image-1.png?offset=0",
     );
     request.progress(1, 3);
     expect(readAttachmentUpload(image.id)).toMatchObject({ status: "uploading", progress: 1 / 3 });
@@ -955,7 +1049,7 @@ describe("attachmentUploadQueue", () => {
       await awaitAttachmentUploads([file.id]);
       expect(readAttachmentUpload(file.id)).toMatchObject({
         status: "failed",
-        reason: "Uploaded file could not be verified. Retry when the server reconnects.",
+        reason: "This file could not be checked. Try again once the computer is connected.",
       });
       expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.files).toMatchObject([
         {
@@ -1147,7 +1241,7 @@ describe("attachmentUploadQueue", () => {
     await settled;
     expect(readAttachmentUpload(image.id)).toMatchObject({
       status: "failed",
-      reason: "Upload rejected (500)",
+      reason: "The computer did not take the file (error 500). Try again.",
     });
 
     retryAttachmentUpload({ environmentId: firstEnvironment, image });

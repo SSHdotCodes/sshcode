@@ -21,7 +21,7 @@ export function accountUnavailable(provider: ServerProvider, now: number, model?
     (failure.kind !== "usage_limit" && providerAccountFailureReason(failure.kind) === undefined)
   )
     return undefined;
-  if (failure.outOfCredit) return { reason: formatOutOfCredit(failure) };
+  if (failure.outOfCredit) return { reason: formatOutOfCredit(failure, now) };
   if (failure.kind === "authentication_error" && failure.resetAt === undefined)
     return { reason: failure.message };
   const recheckAt =

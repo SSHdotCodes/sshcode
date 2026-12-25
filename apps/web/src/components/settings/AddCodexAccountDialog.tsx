@@ -13,6 +13,7 @@ import { usesChatGptSharing } from "@t3tools/shared/usageLimits";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { randomUUID } from "../../lib/utils";
 import { serverEnvironment } from "../../state/server";
+import { toastCommandFailure } from "../../state/commandFailureToast";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { Dialog } from "../ui/dialog";
@@ -79,6 +80,7 @@ export function AddCodexAccountDialog({
         setInstanceId(id);
       }
     }
+    toastCommandFailure(result, "Could not add the ChatGPT account");
     setPending(false);
   };
 

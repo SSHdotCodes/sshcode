@@ -65,6 +65,18 @@ import * as AgentToolPolicy from "./AgentToolPolicy.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
 import { writeAgentQualityArtifact } from "../orchestration-v2/testkit/AgentQualityRecorder.ts";
 
+const idleDevices = Effect.succeed({
+  hostStatus: "idle",
+  hostStatuses: {},
+  hosts: [],
+  devices: [],
+  sessions: [],
+  onboardingCompleted: true,
+  agentAccessEnabled: true,
+  hubBasePath: "/devices",
+  revision: 0,
+} as const);
+
 const layerStubServices = Layer.mergeAll(
   Layer.mock(DebugLog.DebugLog)({}),
   Layer.mock(ComputerUseService.ComputerUseService)({}),
@@ -207,17 +219,8 @@ it.effect("filters and refuses tools on the same MCP session as settings change"
           Layer.provide(Layer.succeed(ServerSettings.ServerSettingsService, guardedSettings)),
           Layer.provide(
             Layer.mock(DeviceService.DeviceService)({
-              listSoon: Effect.succeed({
-                hostStatus: "idle",
-                hostStatuses: {},
-                hosts: [],
-                devices: [],
-                sessions: [],
-                onboardingCompleted: true,
-                agentAccessEnabled: true,
-                hubBasePath: "/devices",
-                revision: 0,
-              }),
+              listSoon: idleDevices,
+              state: idleDevices,
               sessionsForThread: () => Ref.set(screenshotRan, true).pipe(Effect.as([])),
             }),
           ),
@@ -350,6 +353,15 @@ it.effect("filters and refuses tools on the same MCP session as settings change"
       expect(initial).toContain("device_screenshot");
       expect(initial).toContain("computer_status");
       expect(initial).toContain("computer_screenshot");
+      // A wrong argument is named, so that the agent can put it right.
+      for (const [id, name, args, argument] of [
+        [201, "computer_screenshot", {}, "leaseId"],
+        [202, "device_screenshot", { deviceId: ["a", "b"] }, "deviceId"],
+      ] as const) {
+        const refused = yield* call(providerA, opened.sessionId, id, name, args);
+        expect(refused.result?.isError).toBe(true);
+        expect(resultText(refused)).toContain(argument);
+      }
       expect(initial.some((name) => name.startsWith("preview_"))).toBe(false);
       expect(initial).not.toContain("t3_worktree_handoff");
       expect(initial).not.toContain("team_board");
@@ -510,7 +522,9 @@ it.effect("filters and refuses tools on the same MCP session as settings change"
         providerInstanceId: "claudeAgent",
       });
       // Policy lets the call through, so the device handler supplies its recovery message.
-      expect(resultText(allowed)).toBe("No device is open in this thread. Call device_open first.");
+      expect(resultText(allowed)).toBe(
+        "No device is open in this thread. Call device_open first.\nNot an argument: providerInstanceId. device_screenshot takes deviceId, hostId.",
+      );
       expect(resultText(allowed)).not.toContain("SSHCode Tools settings");
       expect(yield* Ref.get(screenshotRan)).toBe(true);
       yield* Ref.set(screenshotRan, false);
@@ -545,7 +559,29 @@ it.effect("filters and refuses tools on the same MCP session as settings change"
         name: "device_list",
         inputSchema: { type: "object" },
       });
+      // With input under another program's name for it, or spread out, the tool runs.
+      for (const [id, args] of [
+        [812, { name: "device_list", input: {} }],
+        [813, { name: "device_list", arguments: {} }],
+        [814, { name: "mcp__t3-code__device_list", args: {} }],
+      ] as const) {
+        const ran = yield* call(providerA, opened.sessionId, id, "t3_tool", args);
+        expect(resultText(ran)).not.toContain("inputSchema");
+        expect(resultText(ran)).toContain("devices");
+      }
+      const providerC = (yield* issue("thread-c", "cursor", new Set(["device"])))
+        .authorizationHeader;
+      const openedC = yield* openSession(providerC);
+      expect(yield* list(providerC, openedC.sessionId, 815)).toContain("t3_tool");
       yield* settings.updateSettings({ agentBehavior: { tokens: "default" } });
+      // Cursor never reads its tool list again, so all it knows is t3_tool until its next start.
+      const afterRaise = { name: "device_list", input: {} };
+      expect(
+        resultText(yield* call(providerC, openedC.sessionId, 816, "t3_tool", afterRaise)),
+      ).toContain("devices");
+      expect(resultText(yield* call(providerA, opened.sessionId, 817, "t3_tool", afterRaise))).toBe(
+        "Your tools are listed directly now: call device_list itself.",
+      );
       expect(yield* list(providerA, opened.sessionId, 82)).toContain("device_list");
       expect(yield* discovery).toContain("device_list —");
 
@@ -1084,17 +1120,8 @@ it.effect(
           Layer.provide(Layer.succeed(ServerSettings.ServerSettingsService, settings)),
           Layer.provide(
             Layer.mock(DeviceService.DeviceService)({
-              listSoon: Effect.succeed({
-                hostStatus: "idle",
-                hostStatuses: {},
-                hosts: [],
-                devices: [],
-                sessions: [],
-                onboardingCompleted: true,
-                agentAccessEnabled: true,
-                hubBasePath: "/devices",
-                revision: 0,
-              }),
+              listSoon: idleDevices,
+              state: idleDevices,
             }),
           ),
           Layer.provide(
@@ -1265,6 +1292,12 @@ it.effect(
           "registry_claude_acp",
           "registry_claude_acp_path",
           "grok",
+          // Qwen Code defers MCP tools itself and shows only the names it is given, so every
+          // tool has to be in its list.
+          "registry_qwen",
+          "registry_qwen_code",
+          "registry_qwen_path",
+          "qwen_modelscope",
         ]) {
           const { tools } = yield* listFor(strippedFull);
           expect(outputBytes(tools), strippedFull).toBe(2);
@@ -1276,24 +1309,6 @@ it.effect(
             codexWithoutOutput,
           );
         }
-
-        // Qwen Code lists the core tools and t3_tool, still without output schemas.
-        const qwenCatalogs = new Set<string>();
-        for (const deferred of [
-          "registry_qwen",
-          "registry_qwen_code",
-          "registry_qwen_path",
-          "qwen_modelscope",
-        ]) {
-          const { tools } = yield* listFor(deferred);
-          expect(outputBytes(tools), deferred).toBe(2);
-          expect(
-            tools.some((tool) => tool.name === "t3_tool"),
-            deferred,
-          ).toBe(true);
-          qwenCatalogs.add(JSON.stringify(tools));
-        }
-        expect(qwenCatalogs.size).toBe(1);
 
         for (const strippedCompact of [
           "antigravity",

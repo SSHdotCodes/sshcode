@@ -973,7 +973,7 @@ export function ThemeLibrary({
             <AlertDialogDescription>
               {canRemoveCollection
                 ? "Select the variants you want to remove. You can restore them by importing the extension again."
-                : "You can bring it back anytime by importing its JSON file."}
+                : "Export its file first if you may want it back."}
             </AlertDialogDescription>
           </AlertDialogHeader>
           {canRemoveCollection ? (

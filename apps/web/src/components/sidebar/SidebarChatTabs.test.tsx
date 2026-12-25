@@ -179,3 +179,55 @@ it("resets the saved folder and releases Ctrl+Tab when chat list tabs are disabl
     vi.unstubAllGlobals();
   }
 });
+
+it("goes on naming a tab when Enter only ends a word in an input method", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("CSS", { escape: (value: string) => value });
+  HTMLElement.prototype.scrollIntoView = vi.fn();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const renamed = vi.fn();
+  const ended = vi.fn();
+  const tab = {
+    key: "one",
+    name: "one",
+    threadKeys: new Set<string>(),
+    attention: false,
+    working: false,
+  };
+  await act(() =>
+    root.render(
+      <SidebarChatTabs
+        enabled
+        ref={createRef()}
+        tabs={[tab]}
+        selected=""
+        dropTarget={null}
+        renaming="one"
+        onSelect={() => {}}
+        onContextMenu={() => {}}
+        onRename={renamed}
+        onRenameEnd={ended}
+      />,
+    ),
+  );
+  const input = container.querySelector<HTMLInputElement>('[aria-label="Tab name"]')!;
+  await act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "仕事");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const enter = (isComposing: boolean) =>
+    act(() => {
+      input.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, isComposing }),
+      );
+    });
+  await enter(true);
+  expect(ended).not.toHaveBeenCalled();
+  await enter(false);
+  expect(renamed).toHaveBeenCalledExactlyOnceWith(tab, "仕事");
+  await act(() => root.unmount());
+  container.remove();
+  vi.unstubAllGlobals();
+});

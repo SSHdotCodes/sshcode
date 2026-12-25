@@ -252,6 +252,12 @@ const cloneUrls = (raw: typeof RepositorySchema.Type) => ({
 const repositoryPath = (repository: string) =>
   `repos/${repository.split("/").map(encodeURIComponent).join("/")}`;
 
+/**
+ * Gitea and older Forgejo servers know no `head` filter and answer with every pull request. This
+ * lookup runs again and again for each branch, so it stops at the most recently updated ones.
+ */
+const MAX_UNFILTERED_PAGES = 5;
+
 export const make = Effect.gen(function* () {
   const cli = yield* ForgejoCli.ForgejoCli;
   const fs = yield* FileSystem.FileSystem;
@@ -268,7 +274,7 @@ export const make = Effect.gen(function* () {
               new ForgejoCli.ForgejoCliError({
                 command: "tea",
                 cwd: input.cwd,
-                detail: "Forgejo API returned an invalid response.",
+                detail: "Forgejo's answer could not be read. Try again.",
                 reason: "invalid-response",
                 cause,
               }),
@@ -301,10 +307,11 @@ export const make = Effect.gen(function* () {
         cwd: input.cwd,
         detail: "Specify a pull request number or Forgejo pull request URL.",
       });
-    return yield* request(
+    const pull = yield* request(
       { ...input, path: `${repositoryPath(repo.repository)}/pulls/${number}` },
       ForgejoPullRequestSchema,
     );
+    return { repo, pull };
   });
   return SourceControlProvider.SourceControlProvider.of({
     kind: SourceControlProviderKind.make("forgejo"),
@@ -323,25 +330,30 @@ export const make = Effect.gen(function* () {
               ...input,
               path: `${repositoryPath(repo.repository)}/pulls?state=${input.state === "merged" ? "closed" : input.state}&head=${encodeURIComponent(branch)}&sort=recentupdate&limit=50&page=${page}`,
             },
-            Schema.Array(ForgejoPullRequestSchema),
+            // The server sends null for a row it could not load.
+            Schema.Array(Schema.NullOr(ForgejoPullRequestSchema)),
           );
+          let ignoresHead = false;
           for (const item of items) {
+            if (item === null) continue;
+            const normalized = toForgejoChangeRequest(item, repo.repository);
+            ignoresHead ||= normalized.headRefName !== branch;
             if (
-              item.head.ref !== branch ||
-              (source?.repository && item.head.repo?.full_name !== source.repository) ||
-              (source?.owner && item.head.repo?.owner.login !== source.owner)
+              normalized.headRefName !== branch ||
+              (source?.repository &&
+                normalized.headRepositoryNameWithOwner !== source.repository) ||
+              (source?.owner && normalized.headRepositoryOwnerLogin !== source.owner)
             )
               continue;
-            const normalized = toForgejoChangeRequest(item);
             if (input.state === "all" || normalized.state === input.state) results.push(normalized);
           }
-          if (items.length === 0) break;
+          if (items.length === 0 || (ignoresHead && page >= MAX_UNFILTERED_PAGES)) break;
         }
         return results.slice(0, limit);
       }).pipe(mapError("listChangeRequests", input.cwd)),
     getChangeRequest: (input) =>
       getPull(input).pipe(
-        Effect.map(toForgejoChangeRequest),
+        Effect.map(({ repo, pull }) => toForgejoChangeRequest(pull, repo.repository)),
         mapError("getChangeRequest", input.cwd),
       ),
     createChangeRequest: (input) =>
@@ -382,7 +394,8 @@ export const make = Effect.gen(function* () {
             {
               ...input,
               path:
-                owner === user.login
+                // Names are the same in any letter case, and only the account's own is no organization.
+                owner?.toLowerCase() === user.login.toLowerCase()
                   ? "user/repos"
                   : `orgs/${encodeURIComponent(owner ?? "")}/repos`,
               method: "POST",
@@ -402,8 +415,7 @@ export const make = Effect.gen(function* () {
       }).pipe(mapError("getDefaultBranch", input.cwd)),
     checkoutChangeRequest: (input) =>
       Effect.gen(function* () {
-        const repo = yield* cli.resolveRepository(input);
-        const pull = yield* getPull(input);
+        const { repo, pull } = yield* getPull(input);
         if (repo.command === "fj") {
           // fj checkout cannot target a repository outside the local remotes.
           const urls = yield* request(

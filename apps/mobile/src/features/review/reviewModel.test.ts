@@ -270,6 +270,32 @@ describe("buildReviewParsedDiff", () => {
     ]);
   });
 
+  it("keeps the blank or space-ended line a diff ends with", () => {
+    const lastLines = [" ", "+const after = 2;  ", '+const mark = "[truncated]', "+[truncated]"];
+    for (const lastLine of lastLines) {
+      const parsed = buildReviewParsedDiff(
+        [
+          "diff --git a/a.ts b/a.ts",
+          "index 1111111..2222222 100644",
+          "--- a/a.ts",
+          "+++ b/a.ts",
+          lastLine === " " ? "@@ -1,2 +1,2 @@" : "@@ -1 +1,2 @@",
+          " const before = 1;",
+          lastLine,
+          "",
+        ].join("\n"),
+        "last-line",
+      );
+
+      const rows = parsed.kind === "files" ? (parsed.files[0]?.rows ?? []) : [];
+      expect(rows.flatMap((row) => (row.kind === "line" ? [row.content] : []))).toEqual([
+        "const before = 1;",
+        lastLine.slice(1),
+      ]);
+      expect(parsed).toMatchObject({ notice: null });
+    }
+  });
+
   it("treats truncated patches as partial diffs instead of failing", () => {
     const parsed = buildReviewParsedDiff(
       [

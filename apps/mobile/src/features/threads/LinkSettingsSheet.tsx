@@ -22,6 +22,7 @@ import { AppText as Text } from "../../components/AppText";
 import { ListChoiceRow } from "../../components/ListChoiceRow";
 import { ListRowLayout } from "../../components/ListRowLayout";
 import { ListSection } from "../../components/ListSection";
+import { formatTranscriptTimestamp } from "../../lib/time";
 import { uuidv4 } from "../../lib/uuid";
 import { useEnvironmentServerConfig, useThreadShell } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
@@ -200,7 +201,11 @@ export function LinkSettingsSheet({ route }: StaticScreenProps<LinkSettingsParam
               {peerModel ? `Model: ${peerModel}` : "Model hidden"}
             </Text>
             <Text className="text-sm text-foreground-muted">
-              {remote.peerWorking ? "Working" : "Idle"}
+              {remote.offlineSince !== undefined
+                ? `Offline since ${formatTranscriptTimestamp(remote.offlineSince)}`
+                : remote.peerWorking
+                  ? "Working"
+                  : "Idle"}
             </Text>
             <Text className="text-sm text-foreground-muted">
               {remote.peerFolder

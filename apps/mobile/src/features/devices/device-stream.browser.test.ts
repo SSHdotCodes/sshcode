@@ -118,3 +118,21 @@ it("bridges shared first-frame readiness, image failure, and a successful fresh 
   expect(replacement.src).toBe("");
   expect(vi.getTimerCount()).toBe(0);
 });
+
+it("lets go of a key that is held when the screen loses focus", async () => {
+  const { elements, sockets } = await setup();
+  const socket = sockets[0]!;
+  socket.onopen?.();
+  socket.onmessage?.({ data: new Uint8Array([0x83]).buffer });
+  socket.send.mockClear();
+  const frame = elements.filter((element) => element.tag === "div")[1]!;
+  frame.dispatchEvent(Object.assign(new Event("keydown"), { code: "ShiftLeft" }));
+  frame.dispatchEvent(new Event("blur"));
+  const keys = socket.send.mock.calls.map(
+    ([packet]) => JSON.parse(new TextDecoder().decode((packet as Uint8Array).slice(1))) as unknown,
+  );
+  expect(keys).toEqual([
+    { type: "down", usage: 225 },
+    { type: "up", usage: 225 },
+  ]);
+});

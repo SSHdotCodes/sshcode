@@ -11,6 +11,7 @@ import {
   isWorkspaceImagePreviewPath,
   isWorkspacePreviewEntryPath,
   isWorkspaceVideoPreviewPath,
+  linkedMediaKind,
   mediaKindFromPath,
 } from "./filePreview.ts";
 
@@ -83,6 +84,27 @@ describe("media path parsing", () => {
   ])("distinguishes authored URLs from literal filenames in %s", (source, kind, literalVideo) => {
     expect(mediaKindFromPath(source)).toBe(kind);
     expect(isWorkspaceVideoPreviewPath(source)).toBe(literalVideo);
+  });
+});
+
+describe("links to media", () => {
+  it.each([
+    "https://github.com/acme/app/blob/main/docs/logo.png",
+    "https://gitlab.com/acme/team/app/-/blob/main/logo.png",
+    "https://huggingface.co/datasets/acme/set/blob/main/plot.png",
+    "https://en.wikipedia.org/wiki/File:Logo.png",
+  ])("takes %s for the page it is", (href) => {
+    expect(linkedMediaKind(href)).toBeNull();
+  });
+
+  it.each([
+    "https://github.com/acme/app/blob/main/logo.png?raw=true",
+    "https://github.com/acme/app/raw/main/logo.png",
+    "https://cdn.example.com/blob/logo.png",
+    "/repo/web/blob/main/logo.png",
+    "logo.png",
+  ])("takes %s for a picture", (href) => {
+    expect(linkedMediaKind(href)).toBe("image");
   });
 });
 

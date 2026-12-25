@@ -63,7 +63,7 @@ export function PullRequestsUnavailableState({
               aria-busy={refreshing}
             >
               <RefreshIcon size="sm" refreshing={refreshing} />
-              Retry
+              Try again
             </Button>
           ) : null}
           {gitHubUrl ? (

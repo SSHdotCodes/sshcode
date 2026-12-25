@@ -28,7 +28,8 @@ export interface ProbedOpenCode {
   readonly channel?: string;
 }
 
-const OPENCODE_VERSION_PROBE_TIMEOUT = "4 seconds";
+/** A busy computer needs many seconds to start a program for the first time (as for Claude). */
+const OPENCODE_VERSION_PROBE_TIMEOUT = "20 seconds";
 const OPENCODE_SERVER_PROBE_TIMEOUT = "5 seconds";
 // 2.x's own CLI decodes `{version, pid}` from `/api/info`; requiring both keeps unrelated JSON out.
 const decodeApiInfo = Schema.decodeUnknownOption(
@@ -110,7 +111,7 @@ const probeOpenCodeBinary = Effect.fn("probeOpenCodeBinary")(function* (
           Effect.fail(
             new OpenCodeRuntime.OpenCodeRuntimeError({
               operation: "probeOpenCodeBinary",
-              detail: `OpenCode CLI version probe timed out after ${OPENCODE_VERSION_PROBE_TIMEOUT}.`,
+              detail: "OpenCode took too long to say its version. Try again.",
             }),
           ),
       }),
@@ -119,7 +120,7 @@ const probeOpenCodeBinary = Effect.fn("probeOpenCodeBinary")(function* (
   if (result) return result;
   return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
     operation: "probeOpenCodeBinary",
-    detail: `Unable to determine OpenCode version from \`opencode --version\` output. SSHCode requires OpenCode v${OpenCodeRuntime.MINIMUM_OPENCODE_VERSION} or newer.`,
+    detail: `OpenCode did not say its version. SSHCode needs OpenCode v${OpenCodeRuntime.MINIMUM_OPENCODE_VERSION} or newer.`,
   });
 });
 
@@ -134,7 +135,7 @@ const probeOpenCodeServer = Effect.fn("probeOpenCodeServer")(function* (
   if (baseUrl?.protocol !== "http:" && baseUrl?.protocol !== "https:") {
     return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
       operation: "probeOpenCodeServer",
-      detail: "The OpenCode server URL is not a valid http:// or https:// URL.",
+      detail: "The OpenCode server address must start with http:// or https://.",
     });
   }
   // UTF-8, as the 1.x SDK client sends it; `HttpClientRequest.basicAuth` uses Latin-1 `btoa`.
@@ -176,7 +177,7 @@ const probeOpenCodeServer = Effect.fn("probeOpenCodeServer")(function* (
             Effect.fail(
               new OpenCodeRuntime.OpenCodeRuntimeError({
                 operation: "probeOpenCodeServer",
-                detail: "Timed out while checking the OpenCode server version.",
+                detail: "OpenCode took too long to say its version. Try again.",
               }),
             ),
         }),
@@ -184,14 +185,14 @@ const probeOpenCodeServer = Effect.fn("probeOpenCodeServer")(function* (
     if (result === "unauthorized") {
       return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
         operation: "probeOpenCodeServer",
-        detail: "401 Unauthorized: the OpenCode server rejected the password.",
+        detail: "The OpenCode server did not accept the password (401).",
       });
     }
     if (result !== undefined) return result;
   }
   return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
     operation: "probeOpenCodeServer",
-    detail: `The server did not identify itself as OpenCode. SSHCode requires OpenCode v${OpenCodeRuntime.MINIMUM_OPENCODE_VERSION} or newer.`,
+    detail: `The server did not identify itself as OpenCode. SSHCode needs OpenCode v${OpenCodeRuntime.MINIMUM_OPENCODE_VERSION} or newer.`,
   });
 });
 
@@ -219,7 +220,8 @@ export const OPENCODE_BINARY_PROBE_CACHE_MAX_AGE_MS = 60 * 60_000;
  * One instance's runtime, remembered after the first successful probe. Settings changes rebuild
  * the driver; `refresh` re-probes when `statKey` changed or `maxAgeMs` elapsed (so an in-place
  * upgrade re-routes without spawning `opencode --version` on every idle check). A failed probe
- * is never remembered. `lastSuccess` never probes, for calls too hot to wait on one.
+ * is never remembered, and leaves what is known of an unchanged binary. `lastSuccess` never
+ * probes, for calls too hot to wait on one.
  */
 export const makeOpenCodeRuntimeProbe = <E>(
   probe: Effect.Effect<ProbedOpenCode, E>,
@@ -250,7 +252,12 @@ export const makeOpenCodeRuntimeProbe = <E>(
       ) {
         return cached.value;
       }
-      const value = yield* probe;
+      const known = cached !== undefined && cached.fingerprint === fingerprint ? cached : undefined;
+      const value = yield* probe.pipe(
+        // The same file is the same version: a check that timed out on a busy machine must not
+        // send a 2.x instance to the 1.x runtime.
+        Effect.catch((error) => (known ? Effect.succeed(known.value) : Effect.fail(error))),
+      );
       cached = fingerprint !== null ? { fingerprint, probedAt: now, value } : undefined;
       return value;
     });

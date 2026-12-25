@@ -161,15 +161,27 @@ export function parseNewThreadLink(search: string): PromptLinkResult<NewThreadLi
   if (pr !== null) {
     const pullRequest = parsePromptLinkPullRequest(pr);
     if (pullRequest === null) {
-      return { ok: false, error: "This link names a pull request SSHCode cannot read." };
+      return {
+        ok: false,
+        error:
+          "This link names a pull request SSHCode cannot read. Check the link, or ask for a new one.",
+      };
     }
     return { ok: true, value: { kind: "pull-request", pullRequest, prompt: prompt.value } };
   }
-  if (prompt.value === null) return { ok: false, error: "This link has no prompt." };
+  if (prompt.value === null)
+    return {
+      ok: false,
+      error: "This link has no message to start a chat with. Ask for a new one.",
+    };
   const repo = params.get("repo");
   const repository = repo === null ? null : parsePromptLinkRepository(repo);
   if (repo !== null && repository === null) {
-    return { ok: false, error: "This link names a repository SSHCode cannot read." };
+    return {
+      ok: false,
+      error:
+        "This link names a repository SSHCode cannot read. Check the link, or ask for a new one.",
+    };
   }
   return {
     ok: true,

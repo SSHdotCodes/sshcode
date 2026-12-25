@@ -5,8 +5,10 @@ import {
   type ServerProvider,
 } from "@t3tools/contracts";
 import { isModelUnusable } from "@t3tools/provider-core/server/failure";
+import { isDiskFullMessage } from "@t3tools/shared/diskFull";
 import { modelRankingFamily } from "@t3tools/shared/modelRankings";
 import * as DateTime from "effect/DateTime";
+import { readDelegatedFailureHandoff } from "../orchestration-v2/NotificationMailbox.ts";
 import { inferTaskKind, type RunRecord } from "./records.ts";
 
 /**
@@ -33,29 +35,71 @@ export function isAccountFailure(failure: OrchestrationV2ProviderFailure): boole
   );
 }
 
+/** Codes SSHCode itself gives a turn that the computer or the app ended. */
+const APP_FAILURE_CODES = new Set([
+  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+  "oom_kill",
+  "ANTIGRAVITY_MEDIA_LIMIT_STRANDED",
+  "unread_steer_restore_failed",
+]);
+
 /**
  * Failures outside the model and its account: the provider's own filter refusing the prompt,
- * a workspace SSHCode could not prepare, or a harness that crashed before the model said
- * anything.
+ * a workspace SSHCode could not prepare, a computer out of memory or disk space, a program that is missing,
+ * too old or killed, or a harness that crashed or went quiet before the model said anything.
  */
 export function isInfrastructureFailure(
   failure: OrchestrationV2ProviderFailure,
   hasAssistantOutput: boolean | undefined,
 ): boolean {
-  if (failure.code === ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE) return true;
+  if (failure.code !== null && APP_FAILURE_CODES.has(failure.code)) return true;
   const text = `${failure.code ?? ""} ${failure.message}`;
-  if (/flagged as potentially violating|violat\w* (?:our |the )?usage polic/iu.test(text))
+  if (
+    isDiskFullMessage(text) ||
+    /flagged as potentially violating|violat\w* (?:our |the )?usage polic|blocked by content safety filters|\bout of memory\b|\bkilled by signal\b|\bstopped unexpectedly after signal\b|\bserver stopped before it finished\b|\bcould not read what the agent.s program sent\b|^\s*could not start .* check that it is installed|^\s*this version of .* is too old\b/iu.test(
+      text,
+    )
+  )
     return true;
-  // A JSON-RPC internal error is the harness failing, unless the model had already answered.
-  return hasAssistantOutput === false && failure.code === "-32603";
+  // Before the model answered, a crash, a silent provider, or a turn SSHCode could not
+  // start is not the model's work. Once it has answered, the same end may be its own doing.
+  return (
+    hasAssistantOutput === false &&
+    (failure.code === "-32603" ||
+      failure.class === "validation_error" ||
+      // A checkout that could not be restored carries its error's own name.
+      (failure.class === "unknown" && /^\w+Error$/u.test(failure.code ?? "")) ||
+      /exited unexpectedly|stopped unexpectedly|\bprocess exited\b|stopped sending responses|did not answer|\bsent nothing for\b|event stream was lost/iu.test(
+        text,
+      ))
+  );
 }
 
 /** A provider outage before any assistant output is not a model result. */
 function isProviderOutage(failure: OrchestrationV2ProviderFailure): boolean {
   if (/^\D{0,12}5\d{2}(?![0-9])/u.test(failure.code ?? "")) return true;
-  return /api[ _-]?error|(?:retry[ _-]?exhausted|retries exhausted|exhausted retries|retry limit|maximum retries|max retries)|overloaded|\b(?:status(?:[ _]?code)?|http(?:\/\d(?:\.\d)?)?|code)"?\s*[:=]?\s*5\d{2}(?![0-9])|\berror"?\s*[:=]\s*5\d{2}(?![0-9])|^\s*5\d{2}\b/iu.test(
+  return /api[ _-]?error|(?:retry[ _-]?exhausted|retries exhausted|exhausted retries|retry limit|maximum retries|max retries)|overloaded|\b(?:at|out of) capacity\b|internal server error|service (?:is )?(?:temporarily )?unavailable|bad gateway|gateway time-?out|\b(?:status(?:[ _]?code)?|http(?:\/\d(?:\.\d)?)?|code)"?\s*[:=]?\s*5\d{2}(?![0-9])|\berror"?\s*[:=]\s*5\d{2}(?![0-9])|^\s*5\d{2}\b/iu.test(
     `${failure.code ?? ""} ${failure.message}`,
   );
+}
+
+/**
+ * A task on the other computer keeps its error in that computer's records. Its card here holds
+ * only the text for the lead, which starts with the reason.
+ */
+function remoteFailure(task: OrchestrationV2Subagent): {
+  readonly failure?: OrchestrationV2ProviderFailure;
+  readonly hasAssistantOutput?: boolean;
+} {
+  const handoff =
+    task.remote === undefined || task.status !== "failed" || task.result === null
+      ? undefined
+      : readDelegatedFailureHandoff(task.result);
+  if (handoff === undefined) return {};
+  return {
+    failure: { class: "unknown", message: handoff.failure, code: null, retryable: null },
+    hasAssistantOutput: handoff.hasPartialWork,
+  };
 }
 
 /** Titles, workspace isolation and workflow labels are metadata; prompts never enter rankings. */
@@ -71,15 +115,19 @@ export function terminalRunRecord(
     readonly providerFailure?: OrchestrationV2ProviderFailure;
   },
 ): RunRecord | undefined {
+  const { failure, hasAssistantOutput } =
+    metadata.providerFailure === undefined
+      ? remoteFailure(task)
+      : { failure: metadata.providerFailure, hasAssistantOutput: metadata.hasAssistantOutput };
   if (
     task.origin !== "app_owned" ||
     task.title?.startsWith("Council: ") ||
     metadata.title?.startsWith("Council: ") ||
     (task.status === "failed" &&
-      metadata.providerFailure !== undefined &&
-      (isAccountFailure(metadata.providerFailure) ||
-        isInfrastructureFailure(metadata.providerFailure, metadata.hasAssistantOutput) ||
-        (metadata.hasAssistantOutput === false && isProviderOutage(metadata.providerFailure)))) ||
+      failure !== undefined &&
+      (isAccountFailure(failure) ||
+        isInfrastructureFailure(failure, hasAssistantOutput) ||
+        (hasAssistantOutput === false && isProviderOutage(failure)))) ||
     (task.status !== "completed" &&
       task.status !== "failed" &&
       task.status !== "cancelled" &&
@@ -120,6 +168,7 @@ export function terminalRunRecord(
         `${task.title ?? ""} ${metadata.title ?? ""} ${task.workflow?.name ?? ""}`,
         metadata.isolated,
       ),
+    ...(task.autoModel?.domain === undefined ? {} : { domain: task.autoModel.domain }),
     outcome: task.status,
     elapsedMs:
       task.startedAt === null

@@ -14,6 +14,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { processEnds } from "@t3tools/shared/testing/processEnds";
 import { useTempDirs } from "@t3tools/shared/testing/tempDirs";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
@@ -21,9 +22,11 @@ import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
@@ -558,7 +561,7 @@ it.effect(
     }),
 );
 
-it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
   "ruling 12 verification: ProcessRunner with forceKillAfter escalates SIGTERM to SIGKILL for a stubborn process group",
   () =>
     Effect.gen(function* () {
@@ -572,25 +575,31 @@ it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
         `exec sleep 60`,
       ].join("\n");
       const runner = yield* ProcessRunner.ProcessRunner;
-      const result = yield* runner.run({
-        command: "/bin/sh",
-        args: ["-c", script],
-        cwd: dir,
-        timeout: "300 millis",
-        timeoutBehavior: "timedOutResult",
-        forceKillAfter: "250 millis",
-      });
+      const running = yield* runner
+        .run({
+          command: "/bin/sh",
+          args: ["-c", script],
+          cwd: dir,
+          timeout: "300 millis",
+          timeoutBehavior: "timedOutResult",
+          forceKillAfter: "250 millis",
+        })
+        .pipe(Effect.forkChild);
+      const aMoment = TestClock.withLive(Effect.sleep("10 millis"));
+      // The test's clock stands still until both real programs run.
+      while (!NodeFS.existsSync(childPidFile) || NodeFS.readFileSync(childPidFile).length === 0) {
+        yield* aMoment;
+      }
+      while (running.pollUnsafe() === undefined) {
+        yield* TestClock.adjust("50 millis");
+        yield* aMoment;
+      }
+      const result = yield* Fiber.join(running);
       assert.isTrue(result.timedOut);
-      assert.isTrue(NodeFS.existsSync(childPidFile));
       const grandchildPid = Number(NodeFS.readFileSync(childPidFile, "utf8").trim());
       assert.isAbove(grandchildPid, 1);
       // Confirm grandchild was killed by SIGKILL to the process group.
-      let alive = true;
-      try {
-        process.kill(grandchildPid, 0);
-      } catch {
-        alive = false;
-      }
-      assert.isFalse(alive, `Grandchild pid ${grandchildPid} survived forceKillAfter`);
+      const ended = yield* Effect.promise(() => processEnds(grandchildPid));
+      assert.isTrue(ended, `Grandchild pid ${grandchildPid} survived forceKillAfter`);
     }).pipe(Effect.provide(ProcessRunner.layer.pipe(Layer.provide(NodeServices.layer)))),
 );

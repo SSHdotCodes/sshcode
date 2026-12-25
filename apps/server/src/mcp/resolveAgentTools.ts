@@ -25,6 +25,26 @@ export function providerReadsSkillSwitches(driver: string) {
   return driver === "claudeAgent" || driver === "codex" || driver === "opencode";
 }
 
+function serversOf(
+  effective: Pick<ServerSettings, "mcpServers">,
+): ReadonlyArray<ResolvedMcpServer> {
+  return Object.entries(effective.mcpServers)
+    .filter(([name, server]) => server.enabled && isUserServer(name))
+    .map(([name, server]) => ({ name, transport: server.transport }))
+    .toSorted((left, right) => left.name.localeCompare(right.name));
+}
+
+/** The servers that are on for a thread, or for a new one without overrides. */
+export function enabledMcpServers(
+  settings: ServerSettings,
+  projectId: ProjectId | null,
+  threadOverrides: ThreadToolOverrides | undefined,
+) {
+  return serversOf(
+    applyThreadToolOverrides(resolveProjectSettings(settings, projectId).settings, threadOverrides),
+  );
+}
+
 /** The fingerprint covers enabled servers and the switches the driver reads, including rotated credentials. */
 export function resolveAgentTools(
   settings: ServerSettings,
@@ -36,11 +56,10 @@ export function resolveAgentTools(
     resolveProjectSettings(settings, projectId).settings,
     threadOverrides,
   );
-  const servers: ResolvedMcpServer[] = Object.entries(effective.mcpServers)
-    .filter(([name, server]) => server.enabled && isUserServer(name))
-    .map(([name, server]) => ({ name, transport: server.transport }))
-    .toSorted((left, right) => left.name.localeCompare(right.name));
-  return agentTools(servers, providerReadsSkillSwitches(driver) ? effective.disabledSkills : []);
+  return agentTools(
+    serversOf(effective),
+    providerReadsSkillSwitches(driver) ? effective.disabledSkills : [],
+  );
 }
 
 export function agentTools(

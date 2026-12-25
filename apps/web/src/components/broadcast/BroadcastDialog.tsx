@@ -22,7 +22,7 @@ import {
 } from "@t3tools/client-runtime/broadcast";
 import { parseThreadKey } from "@t3tools/client-runtime/state/entities";
 import type { EnvironmentId, ServerProvider } from "@t3tools/contracts";
-import { ChevronRightIcon, LoaderCircleIcon } from "lucide-react";
+import { ChevronRightIcon } from "lucide-react";
 import { memo, useCallback, useMemo, useRef, useState, type KeyboardEvent } from "react";
 
 import { usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
@@ -54,6 +54,7 @@ import {
 import { ListState } from "../ui/list-state";
 import { Textarea } from "../ui/textarea";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { Spinner } from "../ui/spinner";
 
 const ROW_HEIGHT = 36;
 const FAILED_ROW_HEIGHT = 48;
@@ -491,7 +492,7 @@ export function BroadcastDialog() {
             aria-keyshortcuts="Meta+Enter Control+Enter"
             onClick={send}
           >
-            {sending ? <LoaderCircleIcon aria-hidden className="animate-spin" /> : null}
+            {sending ? <Spinner aria-hidden /> : null}
             {sendLabel}
           </Button>
         </DialogFooter>

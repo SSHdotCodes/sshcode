@@ -31,6 +31,7 @@ import {
   type VcsStatusResult,
 } from "@t3tools/contracts";
 
+import * as GitActionRuns from "./GitActionRuns.ts";
 import * as GitManager from "./GitManager.ts";
 import * as WarmWorktreePool from "../project/WarmWorktreePool.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -72,6 +73,8 @@ export class GitWorkflowService extends Context.Service<
       input: GitRunStackedActionInput,
       options?: GitManager.GitRunStackedActionOptions,
     ) => Effect.Effect<GitRunStackedActionResult, GitManagerServiceError>;
+    /** Runs a window's git action so that it outlives the window (`GitActionRuns`). */
+    readonly followStackedAction: GitActionRuns.GitActionRuns["follow"];
     readonly resolvePullRequest: (
       input: GitPullRequestRefInput,
     ) => Effect.Effect<GitResolvePullRequestResult, GitManagerServiceError>;
@@ -109,13 +112,15 @@ export class GitWorkflowService extends Context.Service<
       { readonly commitSha: string; readonly remoteRefName: string },
       GitCommandError
     >;
+    readonly resolveCommit: GitVcsDriver.GitVcsDriver["Service"]["resolveCommit"];
     readonly removeWorktree: (
       input: VcsRemoveWorktreeInput,
       options?: { readonly abandon?: boolean },
     ) => Effect.Effect<void, GitCommandError>;
-    readonly pruneWorktrees: (input: {
+    readonly countLooseCommits: (input: {
       readonly cwd: string;
-    }) => Effect.Effect<void, GitCommandError>;
+    }) => Effect.Effect<number, GitCommandError>;
+    readonly pruneWorktrees: GitVcsDriver.GitVcsDriver["Service"]["pruneWorktrees"];
     readonly deleteLocalBranch: (
       input: GitVcsDriver.GitDeleteLocalBranchInput,
     ) => Effect.Effect<void, GitCommandError>;
@@ -171,6 +176,12 @@ function nonRepositoryListRefs(): VcsListRefsResult {
 }
 
 /** @public Service construction is part of the canonical Effect module API. */
+/** Fixed words: what the lookup itself says can hold private details, and stays in the cause. */
+const undetectedDetail = (cause: { readonly _tag: string }) =>
+  cause._tag === "VcsUnsupportedOperationError"
+    ? "This folder is not a Git repository."
+    : "Git could not look at this folder. Check that it is there and that Git is installed.";
+
 export const make = Effect.gen(function* () {
   const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
   const git = yield* GitVcsDriver.GitVcsDriver;
@@ -178,6 +189,8 @@ export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const warm = yield* Effect.serviceOption(WarmWorktreePool.WarmWorktreePool);
+
+  const actionRuns = yield* GitActionRuns.make;
 
   // Nested projects and path aliases must share the checkout's branch-mutation lease.
   const withCheckoutLease = <A, E, R>(rootPath: string, effect: Effect.Effect<A, E, R>) =>
@@ -196,7 +209,7 @@ export const make = Effect.gen(function* () {
           new GitManagerError({
             operation,
             cwd,
-            detail: "Failed to resolve the VCS driver for this Git workflow.",
+            detail: undetectedDetail(cause),
             cause,
           }),
       ),
@@ -205,7 +218,7 @@ export const make = Effect.gen(function* () {
       return yield* new GitManagerError({
         operation,
         cwd,
-        detail: `The ${operation} workflow currently supports Git repositories only; detected ${handle.kind}. (${cwd})`,
+        detail: `This works only with Git, and this folder uses ${handle.kind}.`,
       });
     }
     return handle;
@@ -222,7 +235,7 @@ export const make = Effect.gen(function* () {
             operation,
             command: "vcs-route",
             cwd,
-            detail: "Failed to resolve the VCS driver for this Git command.",
+            detail: undetectedDetail(cause),
             cause,
           }),
       ),
@@ -232,7 +245,7 @@ export const make = Effect.gen(function* () {
         operation,
         command: "vcs-route",
         cwd,
-        detail: `The ${operation} command currently supports Git repositories only; detected ${handle.kind}.`,
+        detail: `This works only with Git, and this folder uses ${handle.kind}.`,
       });
     }
     return handle;
@@ -246,7 +259,7 @@ export const make = Effect.gen(function* () {
             new GitManagerError({
               operation,
               cwd,
-              detail: "Failed to detect a VCS repository for this Git workflow.",
+              detail: undetectedDetail(cause),
               cause,
             }),
         ),
@@ -258,7 +271,7 @@ export const make = Effect.gen(function* () {
         return yield* new GitManagerError({
           operation,
           cwd,
-          detail: `The ${operation} workflow currently supports Git repositories only; detected ${handle.kind}. (${cwd})`,
+          detail: `This works only with Git, and this folder uses ${handle.kind}.`,
         });
       }
       return true;
@@ -275,7 +288,7 @@ export const make = Effect.gen(function* () {
             operation,
             command: "vcs-route",
             cwd,
-            detail: "Failed to detect a VCS repository for this Git command.",
+            detail: undetectedDetail(cause),
             cause,
           }),
       ),
@@ -288,7 +301,7 @@ export const make = Effect.gen(function* () {
         operation,
         command: "vcs-route",
         cwd,
-        detail: `The ${operation} command currently supports Git repositories only; detected ${handle.kind}.`,
+        detail: `This works only with Git, and this folder uses ${handle.kind}.`,
       });
     }
     return true;
@@ -312,7 +325,7 @@ export const make = Effect.gen(function* () {
             new GitManagerError({
               operation: "GitWorkflowService.isRepository",
               cwd,
-              detail: "Failed to detect a VCS repository for this Git workflow.",
+              detail: undetectedDetail(cause),
               cause,
             }),
         ),
@@ -386,6 +399,7 @@ export const make = Effect.gen(function* () {
             : gitManager.runStackedAction(input, options),
         ),
       ),
+    followStackedAction: actionRuns.follow,
     resolvePullRequest: routeGitManager(
       "GitWorkflowService.resolvePullRequest",
       gitManager.resolvePullRequest,
@@ -431,6 +445,10 @@ export const make = Effect.gen(function* () {
       ensureGitCommand("GitWorkflowService.resolveRemoteTrackingCommit", input.cwd).pipe(
         Effect.andThen(git.resolveRemoteTrackingCommit(input)),
       ),
+    resolveCommit: (input) =>
+      ensureGitCommand("GitWorkflowService.resolveCommit", input.cwd).pipe(
+        Effect.andThen(git.resolveCommit(input)),
+      ),
     removeWorktree: (input, options) =>
       ensureGitCommand("GitWorkflowService.removeWorktree", input.cwd).pipe(
         Effect.andThen(
@@ -448,13 +466,17 @@ export const make = Effect.gen(function* () {
                     operation: "GitWorkflowService.removeWorktree",
                     command: "git worktree remove",
                     cwd: input.cwd,
-                    detail: "A thread or running task still uses this worktree.",
+                    detail: "A chat or a running task still uses this worktree.",
                   });
               }
               yield* git.removeWorktree(input);
             }),
           ),
         ),
+      ),
+    countLooseCommits: (input) =>
+      ensureGitCommand("GitWorkflowService.countLooseCommits", input.cwd).pipe(
+        Effect.andThen(git.countLooseCommits(input)),
       ),
     pruneWorktrees: (input) =>
       ensureGitCommand("GitWorkflowService.pruneWorktrees", input.cwd).pipe(

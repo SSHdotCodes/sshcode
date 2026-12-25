@@ -46,6 +46,7 @@ import { usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { useServerConfigs, useTopLevelThreadShells } from "../../state/entities";
 import { useEnvironments } from "../../state/environments";
 import { buildThreadRouteParams } from "../../threadRoutes";
+import { useUiStateStore } from "../../uiStateStore";
 import styles from "./NewChatDashboard.module.css";
 import { ChatDither, type ChatDitherActivity, type ChatDitherMode } from "./ChatDither";
 import { useNowMinute } from "../../hooks/useNowMinute";
@@ -251,10 +252,12 @@ function HappeningNow({
   const hiddenWorkflowChats = useHiddenWorkflowChatKeys();
   const serverConfigs = useServerConfigs();
   const { presentationById } = useEnvironments();
+  const visits = useUiStateStore((state) => state.threadLastVisitedAtById);
   const { entries, needsYou, working } = useMemo(
     () =>
       selectHappeningNow(threads, {
         now,
+        visits,
         connectionPhase: (environmentId) => presentationById.get(environmentId)?.connection.phase,
         snoozes: (environmentId) =>
           serverConfigs.get(environmentId)?.environment.capabilities.threadSnooze === true,
@@ -263,7 +266,7 @@ function HappeningNow({
           (thread.source.creationSource === "workflows" ||
             hiddenWorkflowChats.has(`${thread.environmentId}:${thread.id}`)),
       }),
-    [threads, now, presentationById, serverConfigs, hiddenWorkflowChats],
+    [threads, now, visits, presentationById, serverConfigs, hiddenWorkflowChats],
   );
   const connectedEnvironmentIds = useMemo(
     () =>
@@ -553,6 +556,7 @@ export function NewChatDashboard({
       <div
         className={styles.dashboard}
         data-no-usage={hasUsage ? undefined : true}
+        role="group"
         aria-label="Your chat activity"
       >
         {config ? (
@@ -723,6 +727,7 @@ export function NewChatDashboard({
                       <strong>{count.toLocaleString()}</strong>
                       <span
                         className={styles.delta}
+                        role="img"
                         aria-label={`${formatChatDelta(delta)} versus the same days last month`}
                       >
                         {formatChatDelta(delta)}

@@ -46,6 +46,7 @@ export function filterCommandPaletteItems(
                 about: false,
                 literal: false,
                 matchStrength: 0,
+                closeness: 0,
                 activityAt: null,
               },
             ];
@@ -73,6 +74,8 @@ export function filterCommandPaletteItems(
           literal:
             item.kind === "thread" && (match?.literal === true || matchesContext(item.title)),
           matchStrength: match?.matchStrength ?? (about ? 1 + titleStrength(item.title) : 0),
+          // The typed letters themselves are closer than any meaning.
+          closeness: match ? (match.closeness ?? 0) : 1_000,
           activityAt: item.activityAt ?? match?.activityAt ?? null,
         },
       ];

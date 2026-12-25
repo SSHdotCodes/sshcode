@@ -211,6 +211,12 @@ export function make() {
       changed([input.threadId]);
     },
 
+    /** Drops the places of chats that were deleted, and a tab that held nothing else. */
+    forget(threadIds: ReadonlyArray<string>) {
+      const known = threadIds.filter((threadId) => chats.delete(threadId));
+      if (known.length > 0) changed([]);
+    },
+
     /** Whether the one-off pass over the chats there were before tabs has run. */
     looksPicked: () => looksPicked,
     markLooksPicked() {

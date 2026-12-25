@@ -28,6 +28,7 @@ const queried = vi.hoisted(() => ({
   sessionsError: null as string | null,
   watchData: null as ClaudeRcState | null,
   allowed: true,
+  hidden: false,
   commandResult: { _tag: "Success" as const, value: undefined } as
     | { _tag: "Success"; value: undefined }
     | { _tag: "Failure"; cause: Cause.Cause<unknown> },
@@ -48,6 +49,11 @@ vi.mock("../../state/environments", () => ({
   }),
 }));
 vi.mock("../../hooks/useTheme", () => ({ useUiMode: () => [queried.uiMode] }));
+vi.mock("../../hooks/useSettings", async (original) => ({
+  ...(await original<typeof import("../../hooks/useSettings")>()),
+  useClientSettings: () => queried.hidden,
+  useClientSettingsHydrated: () => true,
+}));
 vi.mock("../ui/sidebar", () => ({
   useSidebar: () => ({ setOpenMobile: vi.fn() }),
   SidebarInset: ({ children }: { children: import("react").ReactNode }) => <main>{children}</main>,
@@ -145,6 +151,7 @@ afterEach(() => {
   queried.sessionsError = null;
   queried.watchData = null;
   queried.allowed = true;
+  queried.hidden = false;
   queried.uiMode = "default";
   queried.watchError = null;
   queried.commandResult = { _tag: "Success", value: undefined };
@@ -327,6 +334,7 @@ it("reloads directly into the chat, sends with Enter, and offers a way back on d
   );
   expect(queried.commands.at(-1)?.input).toEqual({
     action: "send",
+    requestId: expect.any(String),
     sessionId: session.id,
     text: "hello",
   });
@@ -365,4 +373,15 @@ it("keeps terminal-only controls in both layouts", async () => {
     [...main.querySelectorAll("button")].map((b) => b.getAttribute("aria-label") ?? b.textContent),
   ).toEqual(["Ran 1 command and read 1 file", "Allow", "Deny", "Send"]);
   expect(main.querySelector('input[type="file"], select, [role="combobox"]')).toBeNull();
+});
+
+it("shows no session title or computer name while names are hidden", async () => {
+  queried.hidden = true;
+  queried.sessionsData = [session];
+  queried.watchData = transcript;
+  await render({}, "/terminal/mac/cse_fixture");
+  expect(container!.querySelectorAll("li, header, h2").length).toBeGreaterThan(1);
+  expect(container!.textContent).toMatch(/Chat [0-9a-z]{7}/u);
+  expect(container!.textContent).not.toContain("Review the login");
+  expect(container!.textContent).not.toContain("Fixture Mac");
 });

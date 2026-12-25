@@ -1,5 +1,8 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
@@ -31,6 +34,31 @@ const probeServer = (serverUrl: string, serverPassword: string, http: HttpClient
 const SERVER_URL = "http://127.0.0.1:4096/";
 
 describe("OpenCode version probe", () => {
+  it.effect("waits for a program that a busy computer starts slowly, but not for ever", () =>
+    Effect.gen(function* () {
+      const probe = (seconds: number) =>
+        probeOpenCodeRuntime({ binaryPath: "opencode", serverUrl: "", serverPassword: "" }).pipe(
+          Effect.provideService(HttpClient.HttpClient, {} as HttpClient.HttpClient),
+          Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, {
+            runOpenCodeCommand: () =>
+              Effect.succeed({ stdout: "1.18.32\n", stderr: "", code: 0 }).pipe(
+                Effect.delay(`${seconds} seconds`),
+              ),
+          } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"]),
+          Effect.exit,
+          Effect.forkChild,
+        );
+      const slow = yield* probe(15);
+      const stuck = yield* probe(600);
+      yield* TestClock.adjust("30 seconds");
+      assert.deepStrictEqual(
+        yield* Fiber.join(slow),
+        Exit.succeed({ generation: "v1" as const, version: "1.18.32" }),
+      );
+      assert.strictEqual((yield* Fiber.join(stuck))._tag, "Failure");
+    }),
+  );
+
   it("classifies the recorded `opencode --version` output of both versions", () => {
     assert.deepStrictEqual(classifyOpenCodeCliVersion("1.18.32\n"), {
       generation: "v1",
@@ -113,7 +141,7 @@ describe("OpenCode version probe", () => {
         const error = yield* Effect.flip(
           probeServer(SERVER_URL, "wrong", replayOpenCodeServer(responses, "pw", paths)),
         );
-        assert.match(error.detail, /401 Unauthorized/);
+        assert.match(error.detail, /did not accept the password \(401\)/);
         assert.deepStrictEqual(paths, ["/api/info"]);
       }
     }),
@@ -259,6 +287,32 @@ describe("OpenCode version probe", () => {
         assert.strictEqual((yield* probe.refresh).version, "2.1.0");
         assert.strictEqual(calls, 3);
       }),
+  );
+
+  it.effect("keeps the runtime of an unchanged binary when checking it again fails", () =>
+    Effect.gen(function* () {
+      let fingerprint = "/bin/opencode:100:50:1";
+      let busy = false;
+      const probe = yield* makeOpenCodeRuntimeProbe(
+        Effect.suspend(() =>
+          busy
+            ? Effect.fail("timed out")
+            : Effect.succeed({ generation: "v2" as const, version: "2.0.18" }),
+        ),
+        { statKey: Effect.sync(() => fingerprint) },
+      );
+      yield* probe.refresh;
+
+      busy = true;
+      yield* TestClock.adjust(`${OPENCODE_BINARY_PROBE_CACHE_MAX_AGE_MS} millis`);
+      assert.strictEqual((yield* probe.refresh).generation, "v2");
+      assert.strictEqual((yield* probe.get).generation, "v2");
+
+      // Another binary may be the other major version, so its failure counts.
+      fingerprint = "/bin/opencode:200:52:2";
+      assert.strictEqual(yield* Effect.flip(probe.refresh), "timed out");
+      assert.isTrue(Option.isNone(yield* probe.lastSuccess));
+    }),
   );
 
   it.effect(

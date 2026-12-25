@@ -4,6 +4,7 @@ import {
   IsoDateTime,
   NonNegativeInt,
   PositiveInt,
+  ProjectId,
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
@@ -305,6 +306,10 @@ export const WorkflowStartRequest = Schema.Struct({
   task: TrimmedNonEmptyString.check(Schema.isMaxLength(20_000)),
   /** Set when a normal chat uses the workflow: that chat becomes the lead. */
   chatThreadId: Schema.optionalKey(ThreadId),
+  /** Project of the lead's new chat; without it the lead gets its own folder. */
+  projectId: Schema.optionalKey(ProjectId),
+  /** Names this start: asked again under it, after a lost answer, the server gives the same run. */
+  startKey: Schema.optionalKey(Text(128)),
 });
 export type WorkflowStartRequest = typeof WorkflowStartRequest.Type;
 

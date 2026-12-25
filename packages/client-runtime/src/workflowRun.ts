@@ -1,4 +1,5 @@
 import type {
+  ProjectId,
   ThreadId,
   WorkflowAgentNode,
   WorkflowAgentStatus,
@@ -6,6 +7,7 @@ import type {
   WorkflowRun,
   WorkflowRunAgent,
   WorkflowRunStatus,
+  WorkflowStartRequest,
 } from "@t3tools/contracts";
 
 export const WORKFLOW_AGENT_STATUS_LABEL: Record<WorkflowAgentStatus, string> = {
@@ -31,6 +33,19 @@ export const WORKFLOW_RUN_STATUS_LABEL: Record<WorkflowRunStatus, string> = {
 /** A live run can be cancelled; one that ended can be removed. */
 export function isRunLive(status: WorkflowRunStatus): boolean {
   return status === "starting" || status === "running" || status === "waiting";
+}
+
+/** "Run again": the same workflow, in the project the first run worked in. */
+export function workflowRunAgainRequest(
+  run: Pick<WorkflowRun, "workflowId">,
+  task: string,
+  leadProjectId: ProjectId | undefined,
+): WorkflowStartRequest {
+  return {
+    workflowId: run.workflowId,
+    task,
+    ...(leadProjectId === undefined ? {} : { projectId: leadProjectId }),
+  };
 }
 
 export function firstLine(text: string): string {
@@ -146,7 +161,7 @@ export type AgentChatTarget =
  * connected to that environment, else as a web link.
  */
 export function agentChatTarget(
-  agent: Pick<WorkflowRunAgent, "threadId" | "threadLink">,
+  agent: { readonly threadId: string; readonly threadLink?: string | null | undefined },
   environmentId: string,
   isConnected: (environmentId: string) => boolean,
 ): AgentChatTarget {

@@ -38,10 +38,11 @@ export const ANTIGRAVITY_USAGE_PROBE_FAILED_MESSAGE = "Antigravity could not rep
 
 const MINUTE_MS = 60_000;
 /**
- * A good reading is reused this long before agy runs again. These windows move slowly, and
- * each run leaves a log and a state file in agy's home that SSHCode must not delete.
+ * A good reading is reused this long before agy runs again: each run leaves a log and a state
+ * file in agy's home that SSHCode must not delete. Shorter than the ten minutes after which a
+ * reading counts as old.
  */
-export const AGY_USAGE_FRESH_MS = 15 * MINUTE_MS;
+export const AGY_USAGE_FRESH_MS = 8 * MINUTE_MS;
 /** An unsupported verdict is rechecked this often; agy updates itself. */
 export const AGY_USAGE_UNSUPPORTED_RECHECK_MS = 30 * MINUTE_MS;
 /** Waits after consecutive failures. */
@@ -292,12 +293,11 @@ interface ProbeState {
 
 /**
  * One instance's `/usage` reader: at most one run at a time, a good reading
- * reused for fifteen minutes, growing waits after failures, and no run while
- * the app says background work should wait (the last reading is kept).
+ * reused for a while, and growing waits after failures. Whether anybody needs a
+ * reading is the caller's question: a phone asks too, and says nothing about itself.
  */
 export const makeAgyUsageProbe = Effect.fn("makeAgyUsageProbe")(function* (input: {
   readonly read: Effect.Effect<AgyUsageRead>;
-  readonly mayRunInBackground: Effect.Effect<boolean>;
 }) {
   const semaphore = yield* Semaphore.make(1);
   const state = yield* Ref.make<ProbeState | null>(null);
@@ -312,7 +312,7 @@ export const makeAgyUsageProbe = Effect.fn("makeAgyUsageProbe")(function* (input
           last !== null &&
           last !== observed &&
           last.read._tag !== "SignInRequired" &&
-          (now < last.nextAt || !(yield* input.mayRunInBackground))
+          now < last.nextAt
         ) {
           return { read: last.read, checkedAt: last.checkedAt };
         }

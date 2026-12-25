@@ -62,6 +62,10 @@ export function useAvailableSettingsSearchItems(scopeSearch: SettingsScopeSearch
         hasThreadAutoSettlement:
           getThreadAutoSettlementSearchAvailability(environments).eligibleEnvironmentIds.length > 0,
         managedTunnelActive,
+        hasSeveralComputers:
+          environments.filter(
+            ({ environmentId, entry }) => environmentId === primaryEnvironmentId || entry.enabled,
+          ).length > 1,
       }),
     [
       managedTunnelActive,
@@ -70,6 +74,7 @@ export function useAvailableSettingsSearchItems(scopeSearch: SettingsScopeSearch
       desktopWsl.error,
       environments,
       localEnvironmentDisabled,
+      primaryEnvironmentId,
       scopeSearch.machine,
     ],
   );

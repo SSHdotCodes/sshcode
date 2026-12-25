@@ -1,5 +1,5 @@
 import { assert, it } from "@effect/vitest";
-import { ThreadId } from "@t3tools/contracts";
+import { CommandId, MessageId, NodeId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import { makeNeedsYouTracker, NeedsYouTracker } from "../overview/NeedsYouTracker.ts";
@@ -10,6 +10,8 @@ import {
   createProject,
   createThread,
   makeFaultFolder,
+  promptsWith,
+  timesHeard,
   userMessage,
 } from "./testkit/FaultHarness.ts";
 import {
@@ -211,6 +213,53 @@ it.effect("a clean stop on a full disk ends in time, and the next start goes on"
   }),
 );
 
+it.effect("news on its way into a turn that the crash cut is told after that turn went on", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("thread:chat");
+    const line = "Subagent t1 did not start.";
+    const news: FaultScenario = {
+      name: "news-into-turn",
+      jobs: { work: [{ gate: "work" }, { say: "worked" }] },
+      drive: Effect.fnUntraced(function* (server) {
+        yield* server.send(createThread(threadId));
+        yield* server.send(userMessage(threadId, ask("work")));
+        yield* server.settle(5);
+        yield* server.send({
+          type: "message.dispatch",
+          threadId,
+          commandId: CommandId.make("task-1-unstarted"),
+          messageId: MessageId.make("task-1-unstarted"),
+          text: line,
+          attachments: [],
+          notification: {
+            source: { kind: "delegated_task", taskIds: [NodeId.make("task-1")] },
+            outcome: "failed",
+            summary: line,
+          },
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        });
+        yield* server.settle(5);
+        yield* server.openGate("work");
+      }),
+      afterRestart: (server) => server.openGate("work"),
+      check: (server) =>
+        Effect.sync(() => {
+          const told = timesHeard(server.world.state, promptsWith(server.world.state, line));
+          return told === 1 ? [] : [`the news was told ${told} times`];
+        }),
+    };
+    const { crashed, found } = yield* sweepCrashes(news, {
+      pick: firstCommitWhere(
+        `EXISTS (SELECT 1 FROM ${EFFECTS} WHERE effect_type = 'provider-turn.steer')`,
+      ),
+    });
+    assert.equal(crashed, 1);
+    assert.deepEqual(found, []);
+  }),
+);
+
 it.effect("a power cut that loses the newest commits leaves no chat stuck", () =>
   Effect.gen(function* () {
     const { crashed, found } = yield* sweepPowerCuts(scenario("message-and-wake"), 8, {
@@ -288,6 +337,23 @@ it.effect("a message steered in while the database is locked is not steered in a
 
 it.effect("a subagent's result steered in while the database is locked comes once", () =>
   outageWhere("child-first", "busy", STEERING, 1),
+);
+
+it.effect("a retried or interrupted lead does not get a subagent's result again", () =>
+  crashWhere(
+    "result-retry",
+    `EXISTS (SELECT 1 FROM ${RUNS} WHERE thread_id = 'thread:chat' AND status = 'failed')`,
+  ),
+);
+
+it.effect("a result the restarted turn failed too early to read goes with its retry", () =>
+  crashWhere(
+    "result-retry",
+    `EXISTS (SELECT 1 FROM ${RUNS} WHERE thread_id <> 'thread:chat' AND status = 'completed')
+      AND NOT EXISTS (
+        SELECT 1 FROM ${ITEMS} WHERE thread_id = 'thread:chat' AND type = 'notification'
+      )`,
+  ),
 );
 
 const STARTING_RETRY = `EXISTS (

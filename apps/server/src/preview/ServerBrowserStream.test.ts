@@ -357,11 +357,12 @@ it.effect("passes uploaded files to the page's open picker and needs operate sco
         }),
       attachViewer: () => Effect.die("unused"),
     });
-    const upload = (scopes: ReadonlyArray<AuthEnvironmentScope>, chooser: string) =>
+    const upload = (scopes: ReadonlyArray<AuthEnvironmentScope>, chooser: string, count = 1) =>
       Effect.gen(function* () {
         const client = yield* mediaClient(browser, scopes);
         const body = new FormData();
-        body.append("file", new File(["hello"], "notes.txt", { type: "text/plain" }));
+        for (let index = 0; index < count; index += 1)
+          body.append("file", new File(["hello"], "notes.txt", { type: "text/plain" }));
         return yield* client.post(
           `/api/preview-stream/upload?threadId=thread&tabId=tab&chooser=${chooser}`,
           { body: HttpBody.formData(body) },
@@ -375,6 +376,11 @@ it.effect("passes uploaded files to the page's open picker and needs operate sco
       { chooserId: "chooser-1", files: [{ name: "notes.txt", text: "hello" }] },
     ]);
     expect((yield* upload([AuthPreviewOperateScope], "stale")).status).toBe(409);
+    answers.length = 0;
+    const tooMany = yield* upload([AuthPreviewOperateScope], "chooser-1", 21);
+    expect(tooMany.status).toBe(413);
+    expect(yield* tooMany.text).toBe("A page can take up to 20 files and 100 MB at once.");
+    expect(answers).toEqual([]);
   }).pipe(Effect.scoped),
 );
 

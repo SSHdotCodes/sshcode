@@ -23,6 +23,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import { createAttachmentId } from "../attachmentStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
@@ -267,6 +268,27 @@ it.effect.each(["sqlite", "memory"] as const)(
         const sql = yield* SqlClient.SqlClient;
         yield* sql`UPDATE orchestration_v2_projection_messages SET payload_json = json_object('text', ${"x".repeat(512_000)}, 'attachments', json_array(json_object('id', 'attachment:old'))) WHERE message_id = 'obsolete-history'`;
         assert.deepEqual(yield* store.getThreadAttachmentIds(threadId), ["attachment:old"]);
+        // A file the user added to a live question's answer is on the card only.
+        const answerFile = createAttachmentId(threadId)!;
+        const card = JSON.stringify({
+          type: "user_input_request",
+          questions: [{ id: "q1", question: "Which logo?" }],
+          questionAnswer: {
+            requestId: "request:logo",
+            answers: { q1: "This one" },
+            attachmentsByQuestionId: { q1: [{ id: answerFile, type: "image" }] },
+          },
+        });
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_turn_items
+            (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+          VALUES ('answered-card', ${threadId}, ${runId}, 0, 'user_input_request', 'completed', '2026-01-01', ${card})
+        `;
+        assert.deepEqual(yield* store.getThreadAttachmentIds(threadId), [
+          "attachment:old",
+          answerFile,
+        ]);
+        yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id = 'answered-card'`;
       }
       const page = yield* store.getTimelinePage(threadId, { view: "activity", limit: 1 });
       assert.deepEqual(

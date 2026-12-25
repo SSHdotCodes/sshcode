@@ -7,6 +7,7 @@ import {
 
 export {
   splitPullRequestBody,
+  withUploadAddresses,
   type PullRequestBodySegment,
 } from "@t3tools/client-runtime/pull-request-markdown";
 

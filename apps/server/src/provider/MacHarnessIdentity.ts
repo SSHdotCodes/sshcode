@@ -23,6 +23,14 @@ export type Codesign = (
   signal: AbortSignal,
 ) => Promise<{ readonly code: number; readonly output: string }>;
 
+/** codesign gave no answer (it did not start, or took too long): nothing is known about a signer. */
+export class NoSignatureVerdictError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : "codesign gave no answer.", { cause });
+    this.name = "NoSignatureVerdictError";
+  }
+}
+
 type Spec =
   | {
       readonly kind: "team";
@@ -332,14 +340,18 @@ async function keepSigner(
 /**
  * Two native binaries at any local paths, with no harness pin or stage layout: the candidate
  * keeps the installed copy's signer (see `keepSigner`) and, when signed, its identifier.
- * Neither file runs.
+ * Neither file runs. Fails with `NoSignatureVerdictError` when codesign could not be asked.
  */
 export async function verifyMacNativeIdentity(
   installedPath: string,
   candidatePath: string,
   signal: AbortSignal,
-  codesign: Codesign = systemCodesign,
+  ask: Codesign = systemCodesign,
 ): Promise<"team" | "adhoc"> {
+  const codesign: Codesign = (args, stop) =>
+    ask(args, stop).catch((cause: unknown) => {
+      throw new NoSignatureVerdictError(cause);
+    });
   const installed = await resolveEntry(installedPath);
   const candidate = await resolveEntry(candidatePath);
   if (installed.head !== "macho" || candidate.head !== "macho")

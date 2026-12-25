@@ -8,7 +8,7 @@ import remarkMath from "remark-math";
 import type { PluggableList } from "unified";
 import { describe, expect, it } from "vite-plus/test";
 
-import { splitMarkdownBlocks } from "./markdownStreamBlocks";
+import { numberFragments, splitMarkdownBlocks } from "./markdownStreamBlocks";
 import { rehypeHeadingIds } from "../ChatMarkdown";
 
 const MATH_PLUGINS: PluggableList = [[remarkMath, { singleDollarTextMath: true }]];
@@ -26,7 +26,17 @@ const renderMarkdown = (source: string, math = false) =>
     .replace(/>\s+</g, "><")
     .trim();
 
-const html = (source: string) => renderMarkdown(source);
+const HEADING_ID = / id="user-content-([^"]*)"(?: data-heading-name="([^"]*)")?/g;
+const renderWhole = (source: string, math = false) =>
+  renderMarkdown(source, math).replace(HEADING_ID, ' id="$1"');
+// A repeated heading's number is counted across the blocks when a link to it is clicked.
+const renderBlocks = (blocks: readonly string[], math = false) => {
+  const html = blocks.map((block) => renderMarkdown(block, math)).join("");
+  const fragments = numberFragments(
+    [...html.matchAll(HEADING_ID)].map(([, id, name]) => ({ id: id!, name })),
+  );
+  return html.replace(HEADING_ID, () => ` id="${fragments.shift()}"`);
+};
 
 const punctuatedHeadings = ["Step 1: Install", "Done:", "apps/web", "Fix (web)", "What's next?"];
 
@@ -57,15 +67,15 @@ describe("splitMarkdownBlocks", () => {
     "- a\n\n  ```\n  x\n\n```\n\nb",
     "- a\n\n  ```\n  x\n\ny\n\n  ```\n\nb",
     "```a``` is inline.\n\nprose\n\n```\none\n\ntwo\n```\n\nafter",
+    "Before\n\n<details>\n<summary>More</summary>\n\nbody\n\n</details>\n\nAfter **it**",
+    "Before\n\n$$\na\n\nb\n$$\n\nAfter\n\n\\[\nc\n\\]\n\nend",
   ])("renders each block as the whole text renders it, at every streamed prefix: %j", (text) => {
     for (let end = 0; end <= text.length; end++) {
       const source = text.slice(0, end);
       const blocks = splitMarkdownBlocks(source) ?? [source];
       expect(blocks.join("")).toBe(source);
-      expect(blocks.map(html).join("")).toBe(html(source));
-      expect(blocks.map((block) => renderMarkdown(block, true)).join("")).toBe(
-        renderMarkdown(source, true),
-      );
+      expect(renderBlocks(blocks)).toBe(renderWhole(source));
+      expect(renderBlocks(blocks, true)).toBe(renderWhole(source, true));
     }
   });
 
@@ -85,14 +95,31 @@ describe("splitMarkdownBlocks", () => {
     expect(splitMarkdownBlocks("a\n\n---\n\nb")).toEqual(["a\n\n", "---\n\n", "b"]);
   });
 
+  it.each(["[ref]\n\n[ref]: /later", "a[^x]\n\n[^x]: note", "a\r\n\r\nb"])(
+    "keeps text with document-wide syntax whole: %j",
+    (text) => {
+      expect(splitMarkdownBlocks(text)).toBeNull();
+    },
+  );
+
+  it.each(["<details>\n\nbody\n\n</details>", ":::note\n\ncontent\n\n:::", "$$\na\n\nb\n$$"])(
+    "cuts before syntax that can hold blank lines, and never after it: %j",
+    (text) => {
+      expect(splitMarkdownBlocks(text)).toEqual([text]);
+      expect(splitMarkdownBlocks(`a\n\n${text}\n\nb`)).toEqual(["a\n\n", `${text}\n\nb`]);
+    },
+  );
+
   it.each([
-    "[ref]\n\n[ref]: /later",
-    "a[^x]\n\n[^x]: note",
-    "<details>\n\nbody\n\n</details>",
-    ":::note\n\ncontent\n\n:::",
-    "$$\na\n\nb\n$$",
-    "a\r\n\r\nb",
-  ])("keeps text with document-wide syntax whole: %j", (text) => {
-    expect(splitMarkdownBlocks(text)).toBeNull();
+    "One\n\n## The `code` heading\n\nTwo\n\n## Same\n\nThree\n\n## Same\n\nFour",
+    "One\n\nTitle\n---\n\nTwo\n\n<b>Note</b> three\n\nfour\n\n$$\nx\n$$",
+  ])("never moves a cut while text is added: %j", (text) => {
+    let settled: string[] = [];
+    for (let end = 0; end <= text.length; end++) {
+      const blocks = splitMarkdownBlocks(text.slice(0, end))!;
+      expect(blocks.slice(0, settled.length)).toEqual(settled);
+      settled = blocks.slice(0, -1);
+    }
+    expect(settled.length).toBeGreaterThan(1);
   });
 });

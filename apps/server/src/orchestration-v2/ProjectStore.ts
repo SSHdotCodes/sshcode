@@ -6,6 +6,7 @@ import {
   StoredProjectIcon,
   ProjectId,
   ProjectScript,
+  StoredWord,
   ThreadEnvMode,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -50,7 +51,15 @@ const ProjectDbRow = Schema.Struct({
   defaultModelSelection: Schema.NullOr(Schema.fromJsonString(ModelSelection)),
   autoPull: Schema.BooleanFromBit,
   projectIcon: Schema.NullOr(Schema.fromJsonString(StoredProjectIcon)),
-  scripts: Schema.fromJsonString(Schema.Array(ProjectScript)),
+  scripts: Schema.fromJsonString(
+    Schema.Array(
+      // Only a picture: one of a newer version must not cost the whole project list.
+      Schema.Struct({
+        ...ProjectScript.fields,
+        icon: StoredWord(ProjectScript.fields.icon, "play"),
+      }),
+    ),
+  ),
 });
 
 /** Shell fields without workspace-derived enrichment such as repository identity. */

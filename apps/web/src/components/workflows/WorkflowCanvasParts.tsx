@@ -28,7 +28,17 @@ import {
   PauseIcon,
   UsersIcon,
 } from "lucide-react";
-import { createContext, memo, use, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  createContext,
+  memo,
+  use,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 
 import { cn } from "../../lib/utils";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -175,6 +185,18 @@ function accentStyle(color: string | undefined) {
   return css ? ({ "--wf-accent": css } as React.CSSProperties) : undefined;
 }
 
+/**
+ * A shortcut to another page takes a text field away without a blur. The page saves after this,
+ * so what was typed by then goes along.
+ */
+function useCommitOnLeaving(id: string, text: string, value: string) {
+  const { onCommitText } = useCanvas();
+  const commit = useEffectEvent(() => {
+    if (value !== text) onCommitText(id, value);
+  });
+  useLayoutEffect(() => () => commit(), []);
+}
+
 function InlineTextEditor({
   id,
   text,
@@ -187,6 +209,7 @@ function InlineTextEditor({
   const canvas = useCanvas();
   const ref = useRef<HTMLTextAreaElement>(null);
   const [value, setValue] = useState(text);
+  useCommitOnLeaving(id, text, value);
   useEffect(() => {
     const element = ref.current;
     if (!element) return;
@@ -710,6 +733,7 @@ function TextMarkEditor({ id, text }: { readonly id: string; readonly text: stri
   const canvas = useCanvas();
   const ref = useRef<HTMLTextAreaElement>(null);
   const [value, setValue] = useState(text);
+  useCommitOnLeaving(id, text, value);
   useEffect(() => {
     ref.current?.focus();
     ref.current?.select();

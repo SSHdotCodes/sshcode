@@ -2,11 +2,10 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   buildCollapsedProposedPlanPreviewMarkdown,
-  buildPlanImplementationThreadTitle,
   buildPlanImplementationPrompt,
-  buildProposedPlanMarkdownFilename,
-  resolvePlanFollowUpSubmission,
-} from "./proposedPlan";
+  buildPlanImplementationThreadTitle,
+} from "@t3tools/shared/proposedPlanText";
+import { buildProposedPlanMarkdownFilename, resolvePlanFollowUpSubmission } from "./proposedPlan";
 
 describe("buildPlanImplementationPrompt", () => {
   it("formats the plan exactly like the Codex follow-up handoff prompt", () => {

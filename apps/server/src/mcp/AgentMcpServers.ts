@@ -19,6 +19,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import { parse as parseToml } from "smol-toml";
+import { parse as parseYaml } from "yaml";
 
 const parseJsonc = Schema.decodeUnknownSync(fromLenientJson(Schema.Unknown));
 
@@ -109,6 +110,7 @@ function found(
 // The `mcpServers` shape Claude, Cursor (Grok Build), Kiro, Antigravity and fx share.
 const JSON_ENTRY_KEYS = new Set([
   "type",
+  "transport",
   "command",
   "args",
   "env",
@@ -144,7 +146,8 @@ function jsonEntry(name: string, entry: unknown, project?: string): FoundMcpServ
   }
   const url = stringOf(entry.url) ?? stringOf(entry.serverUrl) ?? stringOf(entry.httpUrl);
   if (url === undefined) return undefined;
-  if (entry.type === "sse") return found(name, undefined, { ...common, unsupported: "sse" });
+  if (entry.type === "sse" || entry.transport === "sse")
+    return found(name, undefined, { ...common, unsupported: "sse" });
   const headers = variables(entry.headers, valuesToEnter, (header) => `${header} header`);
   return found(name, { type: "http", url, headers }, common);
 }
@@ -200,6 +203,8 @@ const CODEX_ENTRY_KEYS = new Set([
   "url",
   "bearer_token_env_var",
   "http_headers",
+  "headers",
+  "type",
   "env_http_headers",
   "enabled",
 ]);
@@ -218,7 +223,7 @@ function firstByName<A extends { readonly name: string }>(
   });
 }
 
-/** Codex's `config.toml` `[mcp_servers.<name>]` tables. */
+/** The `[mcp_servers.<name>]` tables in Codex's `config.toml`, and in Grok's with its own `headers`. */
 export function parseCodexToml(text: string): ReadonlyArray<FoundMcpServer> {
   const file: unknown = parseToml(text);
   if (!isRecord(file) || !isRecord(file.mcp_servers)) return [];
@@ -246,10 +251,16 @@ export function parseCodexToml(text: string): ReadonlyArray<FoundMcpServer> {
     }
     const url = stringOf(entry.url);
     if (url === undefined) return [];
+    if (entry.type === "sse")
+      return found(name, undefined, { ...common, unsupported: "sse" }) ?? [];
     const bearer = stringOf(entry.bearer_token_env_var);
     const headers = firstByName(
       [
-        ...variables(entry.http_headers, valuesToEnter, (header) => `${header} header`),
+        ...variables(
+          entry.http_headers ?? entry.headers,
+          valuesToEnter,
+          (header) => `${header} header`,
+        ),
         ...(bearer === undefined ? [] : [{ name: "Authorization", value: `Bearer \${${bearer}}` }]),
         ...(isRecord(entry.env_http_headers)
           ? Object.entries(entry.env_http_headers).flatMap(([header, variable]) =>
@@ -260,6 +271,23 @@ export function parseCodexToml(text: string): ReadonlyArray<FoundMcpServer> {
       (header) => header.toLowerCase(),
     );
     return found(name, { type: "http", url, headers }, common) ?? [];
+  });
+}
+
+/** Hermes' `config.yaml` keeps the common shape under `mcp_servers`. */
+function parseHermesYaml(text: string): ReadonlyArray<FoundMcpServer> {
+  const file: unknown = parseYaml(text);
+  return isRecord(file) ? jsonServers(file.mcp_servers) : [];
+}
+
+/** Vibe's `config.toml` lists its servers as `[[mcp_servers]]`, each with a name. */
+function parseVibeToml(text: string): ReadonlyArray<FoundMcpServer> {
+  const file: unknown = parseToml(text);
+  if (!isRecord(file) || !Array.isArray(file.mcp_servers)) return [];
+  return file.mcp_servers.flatMap((entry: unknown) => {
+    if (!isRecord(entry) || typeof entry.name !== "string") return [];
+    const { name, ...server } = entry;
+    return jsonEntry(name, server) ?? [];
   });
 }
 
@@ -300,8 +328,32 @@ const configFiles = Effect.gen(function* () {
     {
       agent: "Grok",
       driver: ProviderDriverKind.make("grok"),
-      path: path.join(home, ".grok", "mcp.json"),
+      path: path.join(dir("GROK_HOME", ".grok"), "config.toml"),
+      parse: parseCodexToml,
+    },
+    {
+      agent: "Kimi Code",
+      driver: ProviderDriverKind.make("acpRegistry"),
+      path: path.join(dir("KIMI_CODE_HOME", ".kimi-code"), "mcp.json"),
       parse: parseMcpServersJson,
+    },
+    {
+      agent: "Devin",
+      driver: ProviderDriverKind.make("acpRegistry"),
+      path: path.join(dir("XDG_CONFIG_HOME", ".config"), "devin", "mcp_config.json"),
+      parse: parseMcpServersJson,
+    },
+    {
+      agent: "Mistral Vibe",
+      driver: ProviderDriverKind.make("acpRegistry"),
+      path: path.join(dir("VIBE_HOME", ".vibe"), "config.toml"),
+      parse: parseVibeToml,
+    },
+    {
+      agent: "Hermes",
+      driver: ProviderDriverKind.make("acpRegistry"),
+      path: path.join(dir("HERMES_HOME", ".hermes"), "config.yaml"),
+      parse: parseHermesYaml,
     },
     {
       agent: "Qwen Code",

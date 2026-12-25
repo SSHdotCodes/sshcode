@@ -6,9 +6,10 @@ import * as Option from "effect/Option";
 import * as Tracer from "effect/Tracer";
 
 /**
- * High-frequency client wrapper spans that are forwarded only when they fail
- * (not interrupt), take at least `ROUTINE_CLIENT_TRACE_SPAN_MIN_DURATION_MS`,
- * or contain a span that is forwarded (so its parent id still resolves).
+ * High-frequency client spans that are forwarded only when they fail (not
+ * interrupt), take at least `ROUTINE_CLIENT_TRACE_SPAN_MIN_DURATION_MS`, carry
+ * a log line, or contain a span that is forwarded (so its parent id still
+ * resolves). Each batch that is forwarded is a request and a file write.
  */
 export const ROUTINE_CLIENT_TRACE_SPANS: ReadonlySet<string> = new Set([
   "EnvironmentRegistry.withLeaseLock",
@@ -21,6 +22,10 @@ export const ROUTINE_CLIENT_TRACE_SPANS: ReadonlySet<string> = new Set([
   "EnvironmentThreadState.applyEventsLocked",
   "EnvironmentThreadState.applyItems",
   "EnvironmentShellState.applyItems",
+  // What every open window asks for by itself, all day.
+  "web.backgroundActivity.report",
+  "web.backgroundActivity.reportEnvironment",
+  "server.reportClientActivity",
 ]);
 
 export const ROUTINE_CLIENT_TRACE_SPAN_MIN_DURATION_MS = 50;
@@ -45,6 +50,7 @@ class FilteredSpan implements Tracer.Span {
   private readonly routine: boolean;
   private readonly minDurationNanos: bigint;
   private hasKeptDescendant = false;
+  private hasEvent = false;
 
   constructor(
     options: Parameters<Tracer.Tracer["span"]>[0],
@@ -91,6 +97,7 @@ class FilteredSpan implements Tracer.Span {
     if (
       this.routine &&
       !this.hasKeptDescendant &&
+      !this.hasEvent &&
       !isFailure &&
       durationNanos < this.minDurationNanos
     ) {
@@ -107,6 +114,7 @@ class FilteredSpan implements Tracer.Span {
   }
 
   event(name: string, startTime: bigint, attributes?: Record<string, unknown>): void {
+    this.hasEvent = true;
     this.inner.event(name, startTime, attributes);
   }
 

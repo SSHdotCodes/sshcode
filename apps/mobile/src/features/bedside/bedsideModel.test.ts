@@ -104,6 +104,19 @@ describe("buildBedsideSnapshot", () => {
     expect(result).toMatchObject({ more: 2, needsYou: 1, working: 6 });
   });
 
+  it("counts a plan that waits for a look, but not while the agent works on", () => {
+    const plan = { hasActionableProposedPlan: true, latestRun: finishedRun(90) };
+    const result = snapshot([
+      thread("plan", plan),
+      thread("plan-replaced", { ...plan, runtime: runtime("running") }),
+    ]);
+    expect(result.rows.map((row) => [row.thread.title, row.state])).toEqual([
+      ["plan", "needsYou"],
+      ["plan-replaced", "working"],
+    ]);
+    expect(result).toMatchObject({ needsYou: 1, working: 1 });
+  });
+
   it("leaves out old, opened, hidden and disconnected chats", () => {
     const result = snapshot(
       [

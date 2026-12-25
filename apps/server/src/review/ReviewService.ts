@@ -56,7 +56,7 @@ export const make = Effect.gen(function* () {
                 new VcsRepositoryDetectionError({
                   operation: "ReviewService.assertWorkspaceBoundCwd.canonicalizePath",
                   cwd: resolvedPath,
-                  detail: "Failed to resolve a path while validating the review workspace.",
+                  detail: "The project folder could not be read. Check that it is still there.",
                   cause,
                 }),
               ),
@@ -144,7 +144,7 @@ export const make = Effect.gen(function* () {
       return yield* new VcsUnsupportedOperationError({
         operation: "ReviewService.getDiffPreview",
         kind: handle.kind,
-        detail: `The ${handle.kind} VCS driver does not support review diff previews.`,
+        detail: "Changes cannot be shown for this kind of repository.",
       });
     }
 

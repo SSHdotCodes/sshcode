@@ -245,8 +245,11 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
             '{"models":["shared"]}\n',
           );
           yield* writeTextFile(path.join(sharedHome, "auth.json"), '{"shared":true}\n');
+          // Both accounts have signed in before, so both have Codex's lock beside their login.
+          yield* writeTextFile(path.join(sharedHome, "auth.json.lock"), "");
           yield* fileSystem.makeDirectory(shadowHome, { recursive: true });
           yield* writeTextFile(path.join(shadowHome, "auth.json"), '{"shadow":true}\n');
+          yield* writeTextFile(path.join(shadowHome, "auth.json.lock"), "");
           yield* fileSystem.symlink(
             path.join(sharedHome, "models_cache.json"),
             path.join(shadowHome, "models_cache.json"),
@@ -345,6 +348,40 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
         }),
     );
 
+    // What Codex 0.180 leaves in each account's folder when the other did not have it yet.
+    it.effect.skipIf(!symlinksSupported)(
+      "keeps a second account working once Codex wrote its own new files into both folders",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const sharedHome = yield* makeTempDir("t3code-codex-shared-");
+          const shadowHome = path.join(yield* makeTempDir("t3code-codex-shadow-root-"), "shadow");
+          for (const [home, id] of [
+            [sharedHome, "first"],
+            [shadowHome, "second"],
+          ] as const) {
+            yield* writeTextFile(path.join(home, "installation_id"), id);
+            yield* writeTextFile(path.join(home, ".sandbox_migration"), "v1");
+            yield* writeTextFile(path.join(home, ".tmp", "plugins.sync.lock"), "");
+            yield* writeTextFile(path.join(home, "thread-writer-locks", ".coordination.lock"), "");
+          }
+          const layout = yield* resolveCodexHomeLayout(
+            decodeCodexSettings({ homePath: sharedHome, shadowHomePath: shadowHome }),
+          );
+
+          yield* materializeCodexShadowHome(layout);
+
+          expect(yield* fileSystem.readFileString(path.join(shadowHome, "installation_id"))).toBe(
+            "second",
+          );
+          // These guard the chats, which both accounts share.
+          expect(yield* fileSystem.readLink(path.join(shadowHome, "thread-writer-locks"))).toBe(
+            path.join(sharedHome, "thread-writer-locks"),
+          );
+        }),
+    );
+
     it.effect.skipIf(!symlinksSupported)(
       "accepts Codex-created shadow-local runtime directories",
       () =>
@@ -409,7 +446,7 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           effectiveHomePath: sharedHome,
         });
         expect(error.message).toBe(
-          `Codex shadow home path '${sharedHome}' must be different from the shared home path '${sharedHome}'.`,
+          `The shadow home path and the CODEX_HOME path are the same folder ('${sharedHome}'). Change one of them.`,
         );
       }),
     );
@@ -443,7 +480,7 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
             targetPath: path.join(sharedHome, "config.toml"),
           });
           expect(error.message).toBe(
-            `Cannot create Codex shadow home entry 'config.toml' because '${path.join(shadowHome, "config.toml")}' already exists and is not a symlink.`,
+            `'${path.join(shadowHome, "config.toml")}' is in the way: SSHCode needs a link to '${path.join(sharedHome, "config.toml")}' there. Move it somewhere else, then try again.`,
           );
         }),
     );
@@ -478,7 +515,7 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
         expect(error.path.startsWith(sharedHome)).toBe(true);
         expect(error.cause).toBeInstanceOf(PlatformError.PlatformError);
         expect(error.message).toBe(
-          `Codex shadow home filesystem operation 'makeDirectory' failed for '${error.path}'.`,
+          `The shadow home of this Codex account could not be set up at '${error.path}'. Check that this folder can be written to.`,
         );
       }),
     );

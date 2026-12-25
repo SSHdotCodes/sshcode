@@ -134,7 +134,7 @@ describe("browser target resolver", () => {
         kind: "environment-port",
         port: 5173,
       }),
-    ).toThrow(/authenticated preview gateway/);
+    ).toThrow(/cannot be reached directly/);
     expect(
       resolveBrowserNavigationTarget(EnvironmentId.make("environment-1"), {
         kind: "url",

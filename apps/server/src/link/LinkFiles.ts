@@ -308,7 +308,7 @@ export function linkFileErrorMessage(code: LinkFileErrorCode, writing = false): 
     case "rate_limited":
       return "Too many folder requests on this link; try again shortly.";
     case "offline":
-      return "The other computer is offline.";
+      return "The other computer is offline. A message to its chat arrives when it is back.";
     case "invalid":
       return "Invalid folder request.";
   }

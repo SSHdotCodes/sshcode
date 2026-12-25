@@ -11,7 +11,7 @@ export function AudioPreview(props: {
 }) {
   const playback = useMediaSource(props.src, props.revision ?? null);
   const { url, error, encrypted } = useEnvironmentObjectUrl(playback.src);
-  if (error) return <p role="alert">Unable to load audio.</p>;
+  if (error) return <p role="alert">Could not load audio.</p>;
   if (url === null) return <p role="status">Loading audio…</p>;
   const Player = encrypted ? "video" : "audio";
   return (

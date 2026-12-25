@@ -65,7 +65,7 @@ import { MergeTaskToolkit, OrchestratorToolkit } from "./toolkits/orchestrator/t
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
 import { McpServerManagementToolkit } from "./toolkits/environment/tools.ts";
 import { ProjectListToolkit } from "./toolkits/project/tools.ts";
-import { PendingRequestToolkit } from "./toolkits/thread/tools.ts";
+import { PendingRequestToolkit, ThreadSearchToolkit } from "./toolkits/thread/tools.ts";
 
 const namesIn = (...toolkits: ReadonlyArray<{ readonly tools: Record<string, unknown> }>) =>
   toolkits.flatMap((toolkit) => Object.keys(toolkit.tools)).toSorted();
@@ -124,7 +124,7 @@ const agentToolListVisible = (
 it("derives the agent catalog from the registered toolkits", () => {
   const names = agentToolCatalog.map((tool) => tool.name);
   expect(names).toEqual([
-    ...namesIn(OrchestratorToolkit, MergeTaskToolkit),
+    ...namesIn(OrchestratorToolkit, MergeTaskToolkit, ThreadSearchToolkit),
     ...namesIn(CardToolkit),
     ...namesIn(WorkflowToolkit),
     ...namesIn(ModelPreferencesToolkit),
@@ -381,7 +381,7 @@ it("uses the compact catalog for the eager harnesses by driver and registry iden
 
 it("maps synthesized ModelScope instance IDs to their harness rules", () => {
   const empty = {};
-  expect(deferredMcpHarness(empty, MODELSCOPE_QWEN_INSTANCE_ID)).toBe("qwenCode");
+  expect(deferredMcpHarness(empty, MODELSCOPE_QWEN_INSTANCE_ID)).toBeUndefined();
 
   const overrideSettings = {
     [MODELSCOPE_QWEN_INSTANCE_ID]: { driver: "acpRegistry", config: { agentId: "other" } },

@@ -39,6 +39,9 @@ export interface WebAutocorrectEngine extends AutocorrectEngine {
   readonly subscribeStatus: (listener: (status: AutocorrectBackendStatus) => void) => () => void;
 }
 
+/** How long a model that failed is left alone, before the next word tries it again. */
+const RETRY_FAILED_AFTER_MS = 5 * 60_000;
+
 function normalizeBackend(device: string): AutocorrectBackendStatus["backend"] {
   if (device === "webgpu") return "webgpu";
   if (device === "wasm") return "wasm";
@@ -54,7 +57,11 @@ class LiveUpgradingAutocorrectEngine implements WebAutocorrectEngine {
   private status: AutocorrectBackendStatus = { backend: "dictionary-only" };
   private readonly statusListeners = new Set<(status: AutocorrectBackendStatus) => void>();
 
-  constructor(dictionary: ReadonlyMap<string, number>) {
+  private readonly onWord: () => void;
+
+  /** `onWord` is called for every word, also those the dictionary answers alone. */
+  constructor(dictionary: ReadonlyMap<string, number>, onWord: () => void) {
+    this.onWord = onWord;
     this.dictionary = dictionary;
     this.dictOnlyEngine = createAutocorrectEngine({ dictionary, scorer: null });
     this.activeEngine = this.dictOnlyEngine;
@@ -94,6 +101,7 @@ class LiveUpgradingAutocorrectEngine implements WebAutocorrectEngine {
   }
 
   correct(request: AutocorrectRequest, signal?: AbortSignal): Promise<AutocorrectFix | null> {
+    this.onWord();
     return this.activeEngine.correct(request, signal);
   }
 
@@ -248,6 +256,12 @@ class WorkerScorerClient {
     });
   }
 
+  /** Ends the worker and the words it still had. */
+  stop(): void {
+    this.worker.terminate();
+    this.failAll(new Error("Autocorrect worker was stopped"));
+  }
+
   private failAll(error: Error): void {
     this.disposed = true;
     for (const entry of this.pending.values()) {
@@ -304,6 +318,8 @@ export function createAutocorrectLoader(deps: AutocorrectLoaderDeps = {}) {
   let workerStarted = false;
   let model: Promise<AutocorrectScorer> | null = null;
   let stopModel = (): void => {};
+  let failedAt: number | null = null;
+  let restartedAt = -Infinity;
   let checking = 0;
   let restTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -317,13 +333,41 @@ export function createAutocorrectLoader(deps: AutocorrectLoaderDeps = {}) {
     }, deps.restAfterMs);
   };
 
+  /** The dictionary goes on alone until a word comes `RETRY_FAILED_AFTER_MS` later. */
+  const modelFailed = (status: AutocorrectBackendStatus): void => {
+    stopModel();
+    model = null;
+    failedAt = Date.now();
+    readyScorer = null;
+    readyStatus = status;
+    liveEngine?.downgradeToDictionaryOnly(status);
+  };
+
+  /**
+   * A loaded model that cannot score a word cannot score any: the GPU was reset under it. The next
+   * word gets a fresh one, unless that has just been tried.
+   */
+  const modelBroke = (error: unknown): void => {
+    if (Date.now() - restartedAt < RETRY_FAILED_AFTER_MS) {
+      const message = error instanceof Error ? error.message : String(error);
+      return modelFailed({ backend: "dictionary-only", error: message });
+    }
+    restartedAt = Date.now();
+    stopModel();
+    model = null;
+  };
+
   /** What the engine asks, whether or not the model is loaded right now. */
   const scorer: AutocorrectScorer = {
     logProbs: async (texts, signal) => {
       checking += 1;
+      const asked = (model ??= startModel());
       try {
-        model ??= startModel();
-        return await (await model).logProbs(texts, signal);
+        const loaded = await asked;
+        return await loaded.logProbs(texts, signal).catch((error: unknown) => {
+          if (!signal?.aborted && model === asked) modelBroke(error);
+          throw error;
+        });
       } finally {
         checking -= 1;
         restLater();
@@ -335,8 +379,6 @@ export function createAutocorrectLoader(deps: AutocorrectLoaderDeps = {}) {
     new Promise((resolve, reject) => {
       const worker = createWorker();
       if (!worker) return reject(new Error("Autocorrect worker is not available"));
-      stopModel = () => worker.terminate();
-
       const client = new WorkerScorerClient(worker, {
         onReady: (loaded, status) => {
           resolve(loaded);
@@ -351,22 +393,29 @@ export function createAutocorrectLoader(deps: AutocorrectLoaderDeps = {}) {
         },
         onFailure: (status) => {
           reject(new Error(status.error));
-          readyScorer = null;
-          readyStatus = status;
-          if (liveEngine) {
-            liveEngine.downgradeToDictionaryOnly(status);
-          }
+          modelFailed(status);
         },
       });
+      stopModel = () => client.stop();
       client.init(resolveOrigin(deps.origin));
     });
+
+  const startModelAhead = (): void => {
+    model = startModel();
+    // The engine hears of a failure through its status and goes on without the model.
+    model.catch(() => {});
+  };
 
   const ensureWorkerStarted = (): void => {
     if (workerStarted) return;
     workerStarted = true;
-    model = startModel();
-    // The engine hears of a failure through its status and goes on without the model.
-    model.catch(() => {});
+    startModelAhead();
+  };
+
+  const retryFailedModel = (): void => {
+    if (failedAt === null || Date.now() - failedAt < RETRY_FAILED_AFTER_MS) return;
+    failedAt = null;
+    startModelAhead();
   };
 
   const getAutocorrectEngine = (): Promise<WebAutocorrectEngine> => {
@@ -376,7 +425,7 @@ export function createAutocorrectLoader(deps: AutocorrectLoaderDeps = {}) {
       enginePromise = fetchDictionary()
         .then((text) => runWhileIdle(prepareAutocorrectDictionary(text)))
         .then((dictionary) => {
-          const engine = new LiveUpgradingAutocorrectEngine(dictionary);
+          const engine = new LiveUpgradingAutocorrectEngine(dictionary, retryFailedModel);
           liveEngine = engine;
           if (readyScorer && readyStatus) {
             engine.upgrade(readyScorer, readyStatus);

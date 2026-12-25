@@ -404,3 +404,79 @@ it.effect(
       assert.isFalse(yield* fs.exists(indexFile));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
 );
+
+it.effect("a key whose value one or both computers lost does not hold back the others", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const machine = (name: Writer) =>
+      Effect.gen(function* () {
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "api-key-lost-test-" });
+        const inner = yield* ApiKeyVault.ApiKeyVault.pipe(
+          Effect.provide(Layer.fresh(ApiKeyVault.layerMemory)),
+        );
+        const state = { locked: false };
+        const vault = ApiKeyVault.ApiKeyVault.of({
+          ...inner,
+          get: (id) =>
+            Effect.suspend(() => (state.locked ? Effect.succeed(undefined) : inner.get(id))),
+        });
+        const store = yield* ApiKeyStore.ApiKeyStore.pipe(
+          Effect.provide(
+            ApiKeyStore.layerForDevice(name).pipe(
+              Layer.provide(Layer.succeed(ApiKeyVault.ApiKeyVault, vault)),
+              Layer.provide(ServerConfig.layerTest(dir, dir)),
+            ),
+          ),
+        );
+        return { store, mirror: store.mirror!, vault, state, files: dir + "/userdata/secrets/" };
+      });
+    const mac = yield* machine("Mac");
+    const remote = yield* machine("Remote");
+    yield* fs.makeDirectory(remote.files, { recursive: true, mode: 0o700 });
+    const outbox = remote.files + "api-key-out.bin";
+    let stamp = "";
+    const exchange = Effect.gen(function* () {
+      const batch = yield* mac.mirror.mac(stamp);
+      if (batch.enrollment)
+        yield* fs.writeFileString(
+          remote.files + "api-key-enroll.bin",
+          "fixture:" + Redacted.value(batch.enrollment),
+          { mode: 0o600 },
+        );
+      yield* fs.writeFileString(remote.files + "api-key-in.bin", batch.box, { mode: 0o600 });
+      yield* remote.mirror.remote;
+      const box = yield* fs.readFileString(outbox);
+      stamp = JSON.parse(Buffer.from(box.split(".")[0]!, "base64url").toString("utf8")).kid + ":";
+      yield* mac.mirror.accept(box);
+      return batch.revision;
+    });
+    const reads = (store: typeof mac.store, name: string) =>
+      store.shared(name).pipe(Effect.map((value) => value !== undefined && Redacted.value(value)));
+    const lost = yield* mac.store.save({ ...example, name: "LOST_KEY" });
+    yield* exchange;
+
+    // Gone on the Mac alone: Remote's copy brings it back.
+    yield* mac.vault.remove(lost.id);
+    yield* exchange;
+    assert.equal(yield* reads(mac.store, "LOST_KEY"), fixt);
+
+    // Gone on both: every other key still travels, in both directions.
+    yield* mac.vault.remove(lost.id);
+    yield* remote.vault.remove(lost.id);
+    yield* mac.store.save({ ...example, name: "FROM_MAC" });
+    yield* remote.store.save({ ...example, name: "FROM_REMOTE" });
+    const revision = yield* exchange;
+    assert.equal(yield* reads(remote.store, "FROM_MAC"), fixt);
+    assert.equal(yield* reads(mac.store, "FROM_REMOTE"), fixt);
+    assert.isTrue((yield* mac.store.list()).some((key) => key.name === "LOST_KEY"));
+    // It counts as sent, so neither side packs and sends again and again.
+    assert.include(revision, "LOST_KEY");
+    const packed = yield* fs.readFileString(outbox);
+    yield* remote.mirror.remote;
+    assert.equal(yield* fs.readFileString(outbox), packed);
+
+    // A locked keychain shows nothing at all. That sends nothing, instead of a list without keys.
+    mac.state.locked = true;
+    assert.equal((yield* mac.mirror.mac(stamp).pipe(Effect.flip)).reason, "storage");
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
+);

@@ -5,7 +5,11 @@ import {
 } from "@t3tools/client-runtime/state/composer-sync";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useEffect } from "react";
-import { applySyncedNewDraft, useComposerDraftStore } from "../composerDraftStore";
+import {
+  applySyncedNewDraft,
+  applySyncedThreadDraft,
+  useComposerDraftStore,
+} from "../composerDraftStore";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useEnvironments } from "./environments";
@@ -43,7 +47,7 @@ function EnvironmentDrafts({ environmentId }: { environmentId: EnvironmentId }) 
         typeof target === "string" ? environmentId + ":" + target : target.draftId,
       apply: (target, text) => {
         if (typeof target === "string")
-          useComposerDraftStore.getState().setPrompt({ environmentId, threadId: target }, text);
+          applySyncedThreadDraft({ environmentId, threadId: target }, text);
         else applySyncedNewDraft(environmentId, target, text);
       },
       watch: (change) =>

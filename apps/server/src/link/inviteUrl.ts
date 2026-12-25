@@ -41,7 +41,9 @@ const stripIpv6Brackets = (hostname: string) =>
  * Validates the authority segment of an `https://` URL before WHATWG normalization
  * hides empty userinfo (`https://@host`) or explicit `:443` anomalies.
  */
-const parseStrictHttpsAuthority = (trimmed: string): { readonly url: URL; readonly rest: string } | undefined => {
+const parseStrictHttpsAuthority = (
+  trimmed: string,
+): { readonly url: URL; readonly rest: string } | undefined => {
   if (hasControlChar(trimmed)) return undefined;
   if (!/^https:\/\//i.test(trimmed)) return undefined;
   const afterScheme = trimmed.slice("https://".length);

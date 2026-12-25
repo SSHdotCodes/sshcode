@@ -5,9 +5,7 @@ import * as DateTime from "effect/DateTime";
 import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
 
 import {
-  commandDetailRepeatsCommand,
   contextCompactionLabel,
-  extractCommandOutputText,
   latestThoughtParagraph,
   liveThoughtLine,
   resolveViewedImageAsset,
@@ -157,6 +155,21 @@ describe("workEntryIndicatesToolFailure", () => {
     // Older activities can store output in this field, so that path stays separate.
     expect(workEntryIndicatesToolFailure(entry)).toBe(true);
     expect(workEntryDisplayIndicatesToolFailure({ ...entry, detail: "File not found" })).toBe(true);
+  });
+
+  it.each([
+    ["web_search", "tool", "node ENOENT no such file or directory"],
+    ["file_search", "tool", "command not found"],
+    ["reasoning", "thinking", "The log says file not found, so I look at the path first."],
+    ["subagent", "tool", "Fixed: the script no longer ends with exit code 1."],
+    ["approval_request", "tool", "Search the web for command not found"],
+  ] as const)("does not read a %s's own words as a failure", (itemType, tone, detail) => {
+    const entry = { ...base, tone, itemType, detail, toolLifecycleStatus: "completed" } as const;
+    expect(workEntryDisplayIndicatesToolFailure(entry)).toBe(false);
+    expect(workEntryIndicatesToolFailure(entry)).toBe(false);
+    expect(workEntryDisplayIndicatesToolFailure({ ...entry, toolLifecycleStatus: "failed" })).toBe(
+      true,
+    );
   });
 
   it("treats successful tool rows as success candidates", () => {
@@ -562,6 +575,18 @@ describe("resolveWorkEntryToolPresentation", () => {
     ).toEqual({ displayName, icon: "browser" });
   });
 
+  it.each([
+    ["t3_workflow_stop", "Cancelled stopping a workflow"],
+    ["unwatch_pull_request", "Cancelled stopping watching a pull request"],
+  ])("does not say that %s stopped stopping", (tool, displayName) => {
+    expect(
+      resolveWorkEntryToolPresentation({
+        label: `T3-code.${tool}`,
+        toolLifecycleStatus: "stopped",
+      })?.displayName,
+    ).toBe(displayName);
+  });
+
   it("uses the summary's state only when the provider omitted a lifecycle status", () => {
     const entry = { label: "T3-code.preview_click" };
     expect(resolveWorkEntryToolPresentation(entry, "inProgress")?.displayName).toBe(
@@ -701,6 +726,28 @@ describe("browser group summaries", () => {
     );
   });
 
+  it("counts a file read in several parts once", () => {
+    const read = (path: string, offset: number): WorkLogPresentationEntry => ({
+      ...browserEntry,
+      label: "Read",
+      toolData: { toolName: "Read", input: { file_path: path, offset, limit: 200 } },
+    });
+    const parts = [read("src/a.ts", 0), read("src/a.ts", 200), read("src/a.ts", 400)];
+    expect(summarizeGroupLabel(parts)).toBe("Read 1 file");
+    expect(summarizeGroupLabel([...parts, read("src/b.ts", 0), commandEntry])).toBe(
+      "Read 2 files and ran 1 command",
+    );
+    // An ACP agent names the file in its locations; a read that names no file counts as one.
+    const acp = (locations: ReadonlyArray<{ path: string }>): WorkLogPresentationEntry => ({
+      ...browserEntry,
+      label: "Read File",
+      toolData: { kind: "read", rawInput: {}, locations },
+    });
+    expect(
+      summarizeGroupLabel([acp([{ path: "a.ts" }]), acp([{ path: "a.ts" }]), acp([]), acp([])]),
+    ).toBe("Read 3 files");
+  });
+
   it("preserves first-seen action ordering alongside non-browser tools", () => {
     expect(
       summarizeGroupLabel([
@@ -784,89 +831,6 @@ describe("browser group summaries", () => {
     };
     expect(toolGroupAction(entry)).toBe("other");
     expect(workEntryViewedImagePath(entry)).toBe("/workspace/generated.png");
-  });
-});
-
-describe("command work-log details", () => {
-  it("extracts Claude result blocks and projected output", () => {
-    expect(
-      extractCommandOutputText({
-        result: {
-          content: [
-            { type: "text", text: "first" },
-            { type: "text", text: "second" },
-          ],
-        },
-      }),
-    ).toBe("first\nsecond");
-    expect(extractCommandOutputText({ rawOutput: { content: "projected summary" } })).toBe(
-      "projected summary",
-    );
-  });
-
-  it("only removes a detail with the matching tool-name prefix", () => {
-    expect(
-      commandDetailRepeatsCommand({
-        detail: "Bash: printf hello",
-        command: "printf hello",
-        rawCommand: null,
-        toolName: "Bash",
-        data: { toolName: "Bash", command: "printf hello" },
-      }),
-    ).toBe(true);
-    expect(
-      commandDetailRepeatsCommand({
-        detail: "warning: printf hello",
-        command: "printf hello",
-        rawCommand: null,
-        toolName: "Bash",
-        data: { toolName: "Bash", command: "printf hello" },
-      }),
-    ).toBe(false);
-  });
-
-  it("treats an ingestion-truncated echo of a long command as a repeat", () => {
-    const command = `git add -A && git commit -m "${"x".repeat(200)}"`;
-    const truncated = `Bash: ${command}`.slice(0, 177) + "...";
-    expect(
-      commandDetailRepeatsCommand({
-        detail: truncated,
-        command,
-        rawCommand: null,
-        toolName: "Bash",
-        data: { toolName: "Bash", command },
-      }),
-    ).toBe(true);
-    expect(
-      commandDetailRepeatsCommand({
-        detail: "Bash: printf hello...",
-        command: "printf goodbye",
-        rawCommand: null,
-        toolName: "Bash",
-        data: { toolName: "Bash", command: "printf goodbye" },
-      }),
-    ).toBe(false);
-  });
-
-  it("treats ACP command echoes as synthetic even without a tool kind", () => {
-    expect(
-      commandDetailRepeatsCommand({
-        detail: "pnpm test",
-        command: "pnpm test",
-        rawCommand: null,
-        toolName: undefined,
-        data: { toolCallId: "tool-1", command: "pnpm test" },
-      }),
-    ).toBe(true);
-    expect(
-      commandDetailRepeatsCommand({
-        detail: "pnpm test",
-        command: "pnpm test",
-        rawCommand: null,
-        toolName: undefined,
-        data: { command: "pnpm test" },
-      }),
-    ).toBe(false);
   });
 });
 
@@ -1193,6 +1157,19 @@ describe("liveThoughtLine", () => {
     );
     expect(liveThoughtLine("   ")).toBe("");
   });
+
+  it("keeps multiplication signs", () => {
+    expect(liveThoughtLine("3 * 4 * 5 is 60. Next step.")).toBe("3 * 4 * 5 is 60.");
+  });
+
+  it("does not end at an abbreviation", () => {
+    expect(liveThoughtLine("Let me check e.g. the queue file. Then the rest.")).toBe(
+      "Let me check e.g. the queue file.",
+    );
+    expect(liveThoughtLine("The cache, i.e. the map, is stale. Next step.")).toBe(
+      "The cache, i.e. the map, is stale.",
+    );
+  });
 });
 
 describe("latestThoughtParagraph", () => {
@@ -1204,6 +1181,9 @@ describe("latestThoughtParagraph", () => {
     ).toBe("Then lensing.");
     expect(latestThoughtParagraph("One paragraph. Two sentences.")).toBe(
       "One paragraph. Two sentences.",
+    );
+    expect(latestThoughtParagraph("Read [page.tsx](app/(auth)/page.tsx) and [b.ts](b")).toBe(
+      "Read page.tsx and b.ts",
     );
     expect(latestThoughtParagraph("Done.\n\n   \n")).toBe("Done.");
     expect(latestThoughtParagraph("First.\r\n\r\nNewest.\r\n  \r\n")).toBe("Newest.");

@@ -9,6 +9,7 @@ import type { ServerProviderResetCredits, ServerProviderUsageWindow } from "@t3t
 import * as DateTime from "effect/DateTime";
 
 import {
+  currentResetCredits,
   formatDuration,
   isUsageWindowAlmostOut,
   isUsageWindowLimited,
@@ -212,11 +213,12 @@ export const LIMIT_WARNING_MIN_USED_PERCENT = 70;
 
 /**
  * Names a window's current period: its id and the hour it resets. Reported resets wobble by
- * seconds between readings, so the hour is what tells one period from the next.
+ * seconds between readings, so the hour is what tells one period from the next. That hour turns
+ * at :37:30, where no round time falls: at :30 the wobble alone would name a new period.
  */
 export function limitPeriodKey(window: ServerProviderUsageWindow): string | null {
   const reset = resetMillis(window);
-  return reset === null ? null : `${window.id}:${Math.round(reset / HOUR)}`;
+  return reset === null ? null : `${window.id}:${Math.round((reset - 7.5 * MINUTE) / HOUR)}`;
 }
 
 /**
@@ -388,15 +390,6 @@ export type BankedResetTip =
   | { readonly kind: "beforeExpiry"; readonly expiresAt: number; readonly resetsAt: number }
   | { readonly kind: "notNeeded"; readonly resetsAt: number; readonly out: boolean }
   | { readonly kind: "notNeeded"; readonly resetsAt: number; readonly runsOutAt?: number };
-
-/**
- * Only the next credit has a reported expiry. Once it passes, even a larger
- * cached balance cannot establish that another credit is still redeemable.
- */
-export function currentResetCredits(credits: ServerProviderResetCredits | undefined, now: number) {
-  if (credits?.nextExpiresAt && Date.parse(credits.nextExpiresAt) <= now) return undefined;
-  return credits;
-}
 
 export function bankedResetTip(
   limits: {

@@ -1,5 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off - the phone's shell is played by a real one.
+import * as NodeChildProcess from "node:child_process";
 import { describe, expect, it } from "@effect/vitest";
 import type { DeviceActionInput } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 
@@ -129,6 +132,88 @@ describe("runDeviceAction", () => {
       }),
   );
 
+  it.effect("hands typed addresses and app names to Android whole", () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const { ready, calls } = makeReady();
+      const deviceId = "emulator-5554";
+      const url = "https://example.com/?a=1&b=2";
+      const appId = "com.example.app;echo";
+      yield* runDeviceAction(ready, "android", { type: "openUrl", deviceId, url });
+      yield* runDeviceAction(ready, "android", { type: "launchApp", deviceId, appId });
+      yield* runDeviceAction(ready, "android", { type: "terminateApp", deviceId, appId });
+      yield* runDeviceAction(ready, "android", {
+        type: "setPermission",
+        deviceId,
+        appId,
+        permission: "camera",
+        decision: "grant",
+      });
+      // `adb shell` joins its arguments with spaces, and the device's shell runs the result.
+      const received = calls.map(({ args }) =>
+        NodeChildProcess.execFileSync(
+          "/bin/sh",
+          [
+            "-c",
+            `am() { printf '%s\\n' "$@"; }; monkey() { am "$@"; }; pm() { am "$@"; }; ${args.slice(3).join(" ")}`,
+          ],
+          { encoding: "utf8" },
+        ).split("\n"),
+      );
+      expect(received[0]).toEqual(["start", "-a", "android.intent.action.VIEW", "-d", url, ""]);
+      expect(received[1]!.slice(0, 2)).toEqual(["-p", appId]);
+      expect(received[2]).toEqual(["force-stop", appId, ""]);
+      expect(received[3]).toEqual(["grant", appId, "android.permission.CAMERA", ""]);
+    }),
+  );
+
+  it.effect("hands a whole link and app id to an Android phone", () =>
+    Effect.gen(function* () {
+      // Like adb: the arguments are joined with spaces and a shell on the phone reads the line.
+      const received: string[][] = [];
+      const { ready } = makeReady((call) => {
+        const line = call.args.slice(call.args.indexOf("shell") + 1).join(" ");
+        const script = `am() { printf '%s\\n' "$@"; }; monkey() { am "$@"; }; pm() { am "$@"; }; ${line}`;
+        const result = NodeChildProcess.spawnSync("sh", ["-c", script], { encoding: "utf8" });
+        received.push(result.stdout.trimEnd().split("\n"));
+        return { code: result.status ?? 1, stdout: result.stdout };
+      });
+      const deviceId = "emulator-5554";
+      const url = "myapp://login?user=1&next=/a b;c#it's $HOME (new)";
+      yield* runDeviceAction(ready, "android", { type: "openUrl", deviceId, url });
+      expect(received).toEqual([["start", "-a", "android.intent.action.VIEW", "-d", url]]);
+      received.length = 0;
+      const appId = "com.example.app; echo more";
+      yield* runDeviceAction(ready, "android", { type: "launchApp", deviceId, appId });
+      yield* runDeviceAction(ready, "android", { type: "terminateApp", deviceId, appId });
+      expect(received).toEqual([
+        ["-p", appId, "-c", "android.intent.category.LAUNCHER", "1"],
+        ["force-stop", appId],
+      ]);
+    }),
+  );
+
+  it.effect("says so when an Android app has none of the permissions of a group", () =>
+    Effect.gen(function* () {
+      const input = {
+        type: "setPermission",
+        deviceId: "emulator-5554",
+        appId: "com.example.app",
+        permission: "location",
+        decision: "grant",
+      } as const;
+      const none = makeReady(() => ({ code: 255, stderr: "has not requested permission" }));
+      const error = yield* Effect.flip(runDeviceAction(none.ready, "android", input));
+      expect(error.operation).toBe("permission");
+      expect(none.calls).toHaveLength(2);
+      const one = makeReady((call) =>
+        call.args.at(-1) === "android.permission.ACCESS_FINE_LOCATION" ? { code: 255 } : {},
+      );
+      yield* runDeviceAction(one.ready, "android", input);
+      expect(one.calls).toHaveLength(2);
+    }),
+  );
+
   it.effect("runs accessibility toggles through the bundled helper via simctl spawn", () =>
     Effect.gen(function* () {
       const { ready, calls } = makeReady();
@@ -166,7 +251,7 @@ describe("runDeviceAction", () => {
         }),
       );
       expect(error._tag).toBe("DeviceActionUnavailableError");
-      expect(error.message).toContain("requires a helper");
+      expect(error.message).toContain("device support is missing");
     }),
   );
 
@@ -181,7 +266,7 @@ describe("runDeviceAction", () => {
           payload: "hi",
         }),
       );
-      expect(error.message).toContain("not supported on android");
+      expect(error.message).toContain("cannot do this");
       expect(calls).toEqual([]);
     }),
   );
@@ -193,7 +278,7 @@ describe("runDeviceAction", () => {
         runDeviceAction(ready, "ios", { type: "setAppearance", deviceId: udid, value: "dark" }),
       );
       expect(error.operation).toBe("appearance");
-      expect(error.message).toContain("exit code 1");
+      expect(error.message).toContain("error 1");
       expect(error.message).not.toContain("Invalid device: SIM-1");
       expect(error._tag === "DeviceOperationError" && error.cause).toMatchObject({
         stderr: "Invalid device: SIM-1",
@@ -212,6 +297,35 @@ describe("runDeviceAction", () => {
       });
       expect(calls[0]?.args).toEqual(["simctl", "push", udid, "com.example.app", "-"]);
       expect(calls[0]?.stdin).toBe('{"aps":{"alert":"Hello"}}');
+    }),
+  );
+});
+
+describe("runDeviceAction on Android's shell", () => {
+  it.live("opens the whole link, though adb hands it to the device's shell as one line", () =>
+    Effect.gen(function* () {
+      const { ready, calls } = makeReady();
+      const url = "https://example.com/find?q=it's&page=2;x=$HOME#top";
+      yield* runDeviceAction(ready, "android", {
+        type: "openUrl",
+        deviceId: "emulator-5554",
+        url,
+      });
+      const [, , , ...line] = calls[0]!.args;
+      const printed = yield* Effect.sync(() =>
+        NodeChildProcess.execFileSync(
+          "sh",
+          ["-c", `am() { printf '%s\\n' "$@"; }; ${line.join(" ")}`],
+          { encoding: "utf8" },
+        ),
+      );
+      expect(printed.trimEnd().split("\n")).toEqual([
+        "start",
+        "-a",
+        "android.intent.action.VIEW",
+        "-d",
+        url,
+      ]);
     }),
   );
 });
@@ -244,6 +358,24 @@ describe("readDeviceDetail", () => {
         liquidGlass: "tinted",
         colorFilter: "grayscale",
       });
+    }),
+  );
+
+  it.effect.each([
+    ["extra-small", "small"],
+    ["medium", "small"],
+    ["large", "default"],
+    ["extra-large", "large"],
+    ["extra-extra-extra-large", "large"],
+    ["accessibility-extra-large", "extra-large"],
+    ["unknown", "default"],
+  ] as const)("shows the iOS text size %s as %s", ([category, textSize]) =>
+    Effect.gen(function* () {
+      const { ready } = makeReady((call) =>
+        call.args.includes("content_size") ? { stdout: `${category}\n` } : { code: 1 },
+      );
+      const detail = yield* readDeviceDetail(ready, "ios", udid);
+      expect(detail.settings).toEqual({ textSize });
     }),
   );
 

@@ -5,7 +5,7 @@ import {
   withRunLabels,
   workflowHiddenThreadIds,
 } from "@t3tools/shared/workflows";
-import { planWorkflowDelegation } from "./delegation.ts";
+import { planWorkflowDelegation, precedingResults } from "./delegation.ts";
 import { runFixture, selection } from "./fixtures.ts";
 
 describe("workflow delegation policy", () => {
@@ -185,10 +185,53 @@ describe("workflow delegation policy", () => {
       { ...input, title: "helper" },
       selection,
     );
-    expect(accepted).toMatchObject({
-      node: { id: "helper" },
-      input: { task: expect.stringContaining("Read worker's result") },
-    });
+    expect(accepted).toMatchObject({ node: { id: "helper" }, predecessors: [previous] });
+    // A box that did not finish blocks its successor until its own agent goes on.
+    const failed = { ...previous, status: "failed" as const };
+    for (const title of ["helper", "worker"])
+      expect(
+        planWorkflowDelegation(
+          { ...run, snapshot, agents: [...run.agents, failed] },
+          run.leadThreadId,
+          { ...input, title },
+          selection,
+        ),
+      ).toMatchObject({
+        error: expect.stringContaining(
+          "worker did not finish; continue it with t3_thread_send and its taskId.",
+        ),
+      });
+  });
+  it("never cuts a preceding result through an emoji", () => {
+    for (const lead of ["", "x"]) {
+      const threadId = ThreadId.make("one");
+      const text = precedingResults(
+        [{ threadId, title: "Reviewer" }],
+        new Map([[threadId, lead + "🚀".repeat(20_000)]]),
+      )!;
+      expect(text).toContain("the rest is in thread one");
+      expect(text.isWellFormed()).toBe(true);
+    }
+  });
+  it("hands on every preceding result, cutting only the long ones", () => {
+    const agents = ["one", "two", "three"].map((id) => ({
+      threadId: ThreadId.make(id),
+      title: `Reviewer ${id}`,
+    }));
+    const text = precedingResults(
+      agents,
+      new Map([
+        [agents[0]!.threadId, "x".repeat(40_000)],
+        [agents[1]!.threadId, "Short finding."],
+      ]),
+    )!;
+    expect(text.length).toBeLessThan(16_500);
+    expect(text).toContain(
+      "Reviewer one (first 15986 of 40000 characters; the rest is in thread one):\nxxx",
+    );
+    expect(text).toContain("Reviewer two:\nShort finding.");
+    expect(text).toContain("Reviewer three: read thread three.");
+    expect(precedingResults([], new Map())).toBeUndefined();
   });
   it("rolls status up and hides dedicated leads while preserving existing chats", () => {
     const run = runFixture(),

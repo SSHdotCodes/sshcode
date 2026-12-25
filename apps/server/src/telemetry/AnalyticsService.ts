@@ -282,9 +282,13 @@ export const make = Effect.gen(function* () {
     },
   );
 
-  yield* Effect.forever(Effect.sleep(FLUSH_INTERVAL_MS).pipe(Effect.flatMap(() => flushWhenDue)), {
-    disableYield: true,
-  }).pipe(Effect.forkScoped);
+  // Off, nothing is ever recorded, so nothing wakes the server every second.
+  if (enabled && identifier) {
+    yield* Effect.forever(
+      Effect.sleep(FLUSH_INTERVAL_MS).pipe(Effect.flatMap(() => flushWhenDue)),
+      { disableYield: true },
+    ).pipe(Effect.forkScoped);
+  }
 
   yield* Effect.addFinalizer(() => flush);
 

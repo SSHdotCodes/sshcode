@@ -1,8 +1,11 @@
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -19,7 +22,7 @@ import * as Settings from "../serverSettings.ts";
 const RELEASE_GRACE = Duration.seconds(60);
 
 /** Each command holds its inhibitor until it exits, and exits on its own if the server dies. */
-function inhibitorCommand(
+export function inhibitorCommand(
   platform: NodeJS.Platform,
   serverPid: number,
 ): { readonly command: string; readonly args: ReadonlyArray<string> } | undefined {
@@ -28,8 +31,13 @@ function inhibitorCommand(
       return { command: "caffeinate", args: ["-i", "-w", String(serverPid)] };
     case "linux":
       return {
-        command: "systemd-inhibit",
+        command: "sh",
         args: [
+          "-c",
+          // systemd 257+ lets polkit ask for a password unless told not to. Older versions never ask
+          // and exit on the unknown option.
+          'case "$(systemd-inhibit --help 2>/dev/null)" in *--no-ask-password*) set -- --no-ask-password "$@" ;; esac; exec systemd-inhibit "$@"',
+          "sh",
           "--what=idle:sleep",
           "--who=SSHCode",
           "--why=Agents are working",
@@ -100,8 +108,52 @@ const retryWithBackoff =
 
 class KeepAwakeInhibitorExited extends Schema.TaggedError<KeepAwakeInhibitorExited>()(
   "KeepAwakeInhibitorExited",
-  { exitCode: Schema.Number },
+  { exitCode: Schema.Number, stderr: Schema.String },
 ) {}
+
+// systemd-inhibit prints these when polkit refuses the lock; every other failure is worth a retry.
+const POLKIT_DENIAL = /^Failed to inhibit: (?:Access denied|Interactive authentication required)/m;
+
+/**
+ * Holds one inhibitor until interrupted, restarting it if it exits. A refusal ends the hold: the
+ * next stretch of work asks once more, because a login or a new polkit rule can allow it.
+ */
+export const holdInhibitor = (
+  spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
+  command: { readonly command: string; readonly args: ReadonlyArray<string> },
+  refusalLogged: Ref.Ref<boolean>,
+) =>
+  Effect.gen(function* () {
+    const child = yield* spawner.spawn(
+      ChildProcess.make(command.command, command.args, {
+        detached: false,
+        shell: false,
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "pipe",
+      }),
+    );
+    yield* Effect.logInfo("keep-awake holding sleep inhibitor", { pid: Number(child.pid) });
+    yield* Effect.addFinalizer(() => Effect.logInfo("keep-awake released sleep inhibitor"));
+    const stderr = yield* child.stderr.pipe(
+      Stream.decodeText(),
+      Stream.mkString,
+      Effect.forkScoped,
+    );
+    const exitCode = Number(yield* child.exitCode);
+    // The command the inhibitor ran can keep stderr open after it, so the wait is short.
+    const reason = yield* Fiber.join(stderr).pipe(
+      Effect.timeoutOption("1 second"),
+      Effect.map((text) => Option.getOrElse(text, () => "").trim()),
+    );
+    if (POLKIT_DENIAL.test(reason)) {
+      if (yield* Ref.getAndSet(refusalLogged, true)) return;
+      return yield* Effect.logWarning(
+        "keep-awake is on, but this computer does not let SSHCode block sleep without a password, so it can sleep while agents work. Add a polkit rule that allows org.freedesktop.login1.inhibit-block-sleep for this user, or turn off Keep awake while agents work.",
+      );
+    }
+    return yield* new KeepAwakeInhibitorExited({ exitCode, stderr: reason });
+  }).pipe(Effect.scoped, retryWithBackoff("keep-awake sleep inhibitor stopped"), Effect.ignore);
 
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -134,15 +186,13 @@ export const layer = Layer.effectDiscard(
         Effect.map((afterSequence) =>
           Stream.concat(
             Stream.succeed(undefined),
-            events
-              .streamApplicationEvents({ afterSequence })
-              .pipe(
-                Stream.filter(
-                  (stored) =>
-                    "event" in stored &&
-                    (stored.event.type === "run.created" || stored.event.type === "run.updated"),
-                ),
-              ),
+            events.streamProjectedApplicationEvents({
+              afterSequence,
+              filter: (stored) =>
+                "event" in stored &&
+                (stored.event.type === "run.created" || stored.event.type === "run.updated"),
+              project: ({ sequence }) => ({ sequence }),
+            }),
           ),
         ),
       ),
@@ -168,33 +218,7 @@ export const layer = Layer.effectDiscard(
       }),
     );
 
-    const holdOnce = spawner
-      .spawn(
-        ChildProcess.make(command.command, command.args, {
-          detached: false,
-          shell: false,
-          stdin: "ignore",
-          stdout: "ignore",
-          stderr: "ignore",
-        }),
-      )
-      .pipe(
-        Effect.tap((child) =>
-          Effect.logInfo("keep-awake holding sleep inhibitor", { pid: Number(child.pid) }),
-        ),
-        Effect.tap(() =>
-          Effect.addFinalizer(() => Effect.logInfo("keep-awake released sleep inhibitor")),
-        ),
-        Effect.flatMap((child) => child.exitCode),
-        Effect.flatMap((exitCode) =>
-          Effect.fail(new KeepAwakeInhibitorExited({ exitCode: Number(exitCode) })),
-        ),
-        Effect.scoped,
-      );
-    const hold = holdOnce.pipe(
-      retryWithBackoff("keep-awake sleep inhibitor stopped"),
-      Effect.ignore,
-    );
+    const hold = holdInhibitor(spawner, command, yield* Ref.make(false));
 
     yield* forkParked(
       holdWhileWanted(

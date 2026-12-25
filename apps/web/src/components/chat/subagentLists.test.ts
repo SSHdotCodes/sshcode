@@ -83,7 +83,7 @@ describe("subagentChatState", () => {
     });
     const key = { id: "turn-item:secret-request:child:token", kind: "user_input" };
     expect(subagentChatState(shell("running", {}, key))).toMatchObject({
-      label: "Needs your answer",
+      label: "Needs a key",
       tone: "needs-you",
     });
     // A plain question is the lead's to answer.
@@ -105,5 +105,15 @@ describe("subagentChatState", () => {
       subagentChatState(shell("completed", { runtime: { waitingOnBackgroundWork: true } })),
     ).toMatchObject({ label: "Waiting", at: null });
     expect(subagentChatState(shell("interrupted"))).toMatchObject({ label: "Stopped" });
+  });
+
+  it("calls a failed turn that is about to be tried again by itself running, not failed", () => {
+    expect(
+      subagentChatState(shell("failed", { runtime: { retryAt: "2026-01-01T00:12:30.000Z" } })),
+    ).toMatchObject({ label: "Running", tone: "working", since: run.startedAt, at: null });
+    expect(subagentChatState(shell("failed", { runtime: {} }))).toMatchObject({
+      label: "Failed",
+      at: run.completedAt,
+    });
   });
 });

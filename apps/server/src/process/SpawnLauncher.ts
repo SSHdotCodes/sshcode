@@ -43,6 +43,12 @@ const MAX_FAILED_STARTS = 8;
 /** A start takes about a millisecond. One this late means the launcher hangs. */
 const ANSWER_TIMEOUT_MS = 30_000;
 const ORPHAN_POLL_MS = 100;
+const STDIO_NAMES = ["stdin", "stdout", "stderr"];
+/**
+ * How many connections of each stdio stream wait for the next processes. Opening one takes a
+ * whole turn of the event loop, 10 to 40 ms on a busy server, and Git commands run ten in a row.
+ */
+const READY_CONNECTIONS = 8;
 
 /**
  * Runs with `node -e`, so one text serves the source tree, the bundle and Electron. Connections
@@ -425,27 +431,62 @@ const startLauncher = (events: {
     control.unref();
   };
 
+  const connect = (index: number) => {
+    const id = nextConnection++;
+    const socket = new StdioSocket({ readable: index !== 0 });
+    socket.connect({ path });
+    socket.write(`${token}${String(id).padStart(CONNECTION_ID_LENGTH, "0")}`, "latin1");
+    return { id, socket };
+  };
+
+  /** Connections of stdin, stdout and stderr that wait for a process, the oldest first. */
+  const ready = STDIO_NAMES.map(() => new Map<StdioSocket, { id: number; drop: () => void }>());
+
+  const keepReady = (index: number) => {
+    const waiting = ready[index]!;
+    while (waiting.size < READY_CONNECTIONS) {
+      const { id, socket } = connect(index);
+      const drop = () => void waiting.delete(socket);
+      socket.on("error", drop).on("close", drop).unref();
+      waiting.set(socket, { id, drop });
+    }
+  };
+
+  const takeConnection = (index: number) => {
+    for (const [socket, { id, drop }] of ready[index]!) {
+      drop();
+      if (socket.destroyed) continue;
+      socket.off("error", drop).off("close", drop).ref();
+      return { id, socket };
+    }
+    return connect(index);
+  };
+
+  const closeReady = () => {
+    for (const waiting of ready) for (const socket of waiting.keys()) socket.destroy();
+  };
+
   const launch: Launcher["launch"] = (file, args, options) => {
     const id = nextId++;
-    const connections = options.stdio.map((mode) => (mode === "pipe" ? nextConnection++ : null));
-    const sockets = connections.map((connection, index) => {
-      if (connection === null) return null;
-      const socket = new StdioSocket({ readable: index !== 0 });
-      socket.connect({ path });
-      socket.write(`${token}${String(connection).padStart(CONNECTION_ID_LENGTH, "0")}`, "latin1");
-      return socket;
-    });
+    const connections = options.stdio.map((mode, index) =>
+      mode === "pipe" ? takeConnection(index) : null,
+    );
+    const sockets = connections.map((connection) => connection?.socket ?? null);
+    const stdio = connections.map((connection) => connection?.id ?? null);
     const launched = new LaunchedProcess(file, [file, ...args], sockets, {
       onSocketError: () => {
         if (!processes.delete(id)) return;
-        send({ cancel: id, stdio: connections.filter((connection) => connection !== null) });
+        send({ cancel: id, stdio: stdio.filter((connection) => connection !== null) });
         launched.onFailed(new LauncherLostError());
       },
       onReferenceChange: updateReference,
     });
     processes.set(id, launched);
     control.ref();
-    send({ id, file, args, detached: options.detached, env: options.env, stdio: connections });
+    send({ id, file, args, detached: options.detached, env: options.env, stdio });
+    for (const [index, connection] of connections.entries()) {
+      if (connection !== null) keepReady(index);
+    }
     const timer = setTimeout(() => {
       // After a stall of the server itself, its answer may be waiting to be read.
       setImmediate(() => {
@@ -483,6 +524,7 @@ const startLauncher = (events: {
   const onLost = () => {
     if (over) return;
     over = true;
+    closeReady();
     control.destroy();
     child.kill("SIGKILL");
     const orphans = new Set<LaunchedProcess>();
@@ -499,6 +541,7 @@ const startLauncher = (events: {
   const stop = () => {
     if (over) return;
     over = true;
+    closeReady();
     control.end();
   };
 
@@ -523,8 +566,6 @@ let current: Launcher | undefined;
 
 /** The launcher's pid while it runs. Processes it started have it as their parent. */
 export const launcherPid = () => current?.pid;
-
-const STDIO_NAMES = ["stdin", "stdout", "stderr"];
 
 // The launcher covers what the server's commands use. Anything else keeps Node's own spawn.
 const launchable = (options: NodeChildProcess.SpawnOptions) => {

@@ -1,6 +1,7 @@
 import type { FileDiffMetadata } from "@pierre/diffs";
 import { describe, expect, it } from "vite-plus/test";
 
+import { buildFileDiffRenderKey, getRenderablePatch } from "~/lib/diffRendering";
 import { orderDiffFiles } from "./pullRequestFileOrder.logic";
 
 /** Only the path and the patch's own lines matter here; the viewer fills the rest in. */
@@ -35,6 +36,32 @@ describe("orderDiffFiles", () => {
     expect(
       order([...generated, ...tests, ...source].toReversed().map((path) => file(path))),
     ).toEqual([...source, ...tests, ...generated]);
+  });
+
+  it("keeps both diffs of a link that became a file", () => {
+    const parsed = getRenderablePatch(
+      `diff --git a/link b/link
+deleted file mode 120000
+index 1de5659..0000000
+--- a/link
++++ /dev/null
+@@ -1 +0,0 @@
+-target
+\\ No newline at end of file
+diff --git a/link b/link
+new file mode 100644
+index 0000000..ce01362
+--- /dev/null
++++ b/link
+@@ -0,0 +1 @@
++hello
+`,
+      "pull-request",
+    );
+    if (parsed?.kind !== "files") throw new Error("the patch was not read");
+    const ordered = orderDiffFiles(parsed.files);
+    expect(ordered.map((entry) => entry.type)).toEqual(["deleted", "new"]);
+    expect(new Set(ordered.map(buildFileDiffRenderKey)).size).toBe(2);
   });
 
   it("answers an empty diff with an empty order", () => {

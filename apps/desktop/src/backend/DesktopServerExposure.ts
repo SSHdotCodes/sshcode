@@ -217,7 +217,7 @@ export class DesktopServerExposureNoNetworkAddressError extends Schema.TaggedErr
   },
 ) {
   override get message(): string {
-    return `No reachable network address is available for desktop network access on port ${this.port}.`;
+    return "This computer has no network address that others can reach. Connect it to a network, then try again.";
   }
 }
 
@@ -229,7 +229,7 @@ export class DesktopServerExposureModePersistenceError extends Schema.TaggedErro
   },
 ) {
   override get message(): string {
-    return `Failed to persist desktop server exposure mode ${this.mode}.`;
+    return "The change was not saved. Check that the disk is not full, then try again.";
   }
 }
 
@@ -242,7 +242,7 @@ export class DesktopTailscaleServePersistenceError extends Schema.TaggedError<De
   },
 ) {
   override get message(): string {
-    return `Failed to persist desktop Tailscale Serve settings (enabled: ${this.enabled}, port: ${this.port ?? "unchanged"}).`;
+    return "The Tailscale setting was not saved. Check that the disk is not full, then try again.";
   }
 }
 
@@ -445,7 +445,28 @@ export const make = Effect.gen(function* () {
 
   const readNetworkInterfaces = networkInterfaces.read;
 
-  const getState = Ref.get(stateRef).pipe(Effect.map(toContractState));
+  // The server listens on every network, while the address others reach it at changes when the
+  // computer moves to another one, so that is looked up whenever it is shown.
+  const shownState = Effect.gen(function* () {
+    const state = yield* Ref.get(stateRef);
+    if (state.mode !== "network-accessible") return state;
+    const { endpointUrl, advertisedHost } = resolveDesktopServerExposure({
+      mode: state.mode,
+      port: state.port,
+      networkInterfaces: yield* readNetworkInterfaces,
+      ...Option.match(config.desktopLanHostOverride, {
+        onNone: () => ({}),
+        onSome: (advertisedHostOverride) => ({ advertisedHostOverride }),
+      }),
+    });
+    return {
+      ...state,
+      endpointUrl: Option.fromNullishOr(endpointUrl),
+      advertisedHost: Option.fromNullishOr(advertisedHost),
+    };
+  });
+
+  const getState = shownState.pipe(Effect.map(toContractState));
   const backendConfig = Ref.get(stateRef).pipe(Effect.map(toBackendConfig));
 
   const configureFromSettings = Effect.fn("desktop.serverExposure.configureFromSettings")(
@@ -542,7 +563,7 @@ export const make = Effect.gen(function* () {
   );
 
   const getAdvertisedEndpoints = Effect.gen(function* () {
-    const state = yield* Ref.get(stateRef);
+    const state = yield* shownState;
     const currentNetworkInterfaces = yield* readNetworkInterfaces;
     const coreEndpoints = resolveDesktopCoreAdvertisedEndpoints({
       port: state.port,

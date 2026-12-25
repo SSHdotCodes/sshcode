@@ -408,7 +408,7 @@ const startServer = Effect.gen(function* () {
     .withIdentity((identity) => identity.publicKey())
     .pipe(Effect.orDie);
   const identity = new NoiseIdentity(primitives, primitives.randomBytes(32));
-  yield* store
+  const device = yield* store
     .addDevice(
       identity.publicKey(),
       { label: "Fixture device", kind: "ios", enrolledVia: "key" },
@@ -422,6 +422,7 @@ const startServer = Effect.gen(function* () {
     services,
     serverKey,
     identity,
+    deviceId: device.id,
     rpcInside,
     attachmentsDir: Context.get(services, Config.ServerConfig).attachmentsDir,
   };
@@ -454,7 +455,16 @@ interface Gate {
   owed: number;
 }
 
-const connect = async (server: Server) => {
+const connect = async (
+  server: Server,
+  options?: {
+    readonly identity?: NoiseIdentity;
+    readonly interceptCiphertext?: (
+      bytes: Uint8Array,
+      deliver: (bytes: Uint8Array) => void,
+    ) => void;
+  },
+) => {
   const ws = new WebSocket(server.url);
   ws.binaryType = "arraybuffer";
   const inbox: Uint8Array[] = [];
@@ -462,8 +472,10 @@ const connect = async (server: Server) => {
   let deliver: ((bytes: Uint8Array) => void) | undefined;
   ws.addEventListener("message", (event) => {
     const bytes = new Uint8Array(event.data as ArrayBuffer);
-    if (deliver) deliver(bytes);
-    else inbox.push(bytes);
+    if (deliver) {
+      if (options?.interceptCiphertext) options.interceptCiphertext(bytes, deliver);
+      else deliver(bytes);
+    } else inbox.push(bytes);
     wake?.();
   });
   await new Promise((resolve, reject) => {
@@ -476,7 +488,7 @@ const connect = async (server: Server) => {
   };
   const handshake = createNoiseHandshake(primitives, {
     role: "initiator",
-    identity: server.identity,
+    identity: options?.identity ?? server.identity,
     prologue: sshCodeNoisePrologue("XX", environmentId),
     expectedRemoteStaticKey: server.serverKey,
     pattern: "XX",
@@ -1019,12 +1031,12 @@ it.live("returns only allowed response headers; Location stays on the pseudo-ori
 );
 
 /** Mints a URL inside a session, as the E2E RPC session does. */
-const insideSession = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+const insideSession = <A, E, R>(effect: Effect.Effect<A, E, R>, deviceId = "fixture") =>
   effect.pipe(
     Effect.provideService(E2eRequestSession, {
       session: {
-        sessionId: "e2e-device:fixture" as never,
-        subject: "e2e-device:fixture",
+        sessionId: `e2e-device:${deviceId}` as never,
+        subject: `e2e-device:${deviceId}`,
         method: "bearer-access-token",
         scopes: [],
       },
@@ -1033,6 +1045,174 @@ const insideSession = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
 
 const plainFetch = (server: Server, path: string, init?: RequestInit) =>
   fetch(`http://127.0.0.1:${server.port}${path}`, init);
+
+it.live(
+  "saves a linked file whole inside the session and not outside, and resets when it changes on the way",
+  () =>
+    withServer((server) =>
+      Effect.gen(function* () {
+        const path = NodePath.join(server.attachmentsDir, "report.xlsx");
+        // Several pieces of the file, no two places in it alike.
+        const contents = new Uint8Array(new Uint32Array(500_003).map((_, index) => index).buffer);
+        NodeFS.writeFileSync(path, contents);
+        const ticket = insideSession(
+          issueAssetUrl({
+            resource: { _tag: "media-file", threadId: thread.id, path, save: true },
+            ownerSaves: true,
+          }),
+          server.deviceId,
+        ).pipe(Effect.orDie, Effect.provide(Layer.succeedContext(server.services)));
+        const client = yield* Effect.promise(() => connect(server));
+
+        const { relativeUrl } = yield* ticket;
+        // Outside E2E and another enrolled E2E device are refused before the owner redeems.
+        expect((yield* Effect.promise(() => plainFetch(server, relativeUrl))).status).toBe(404);
+
+        // Attack: another enrolled E2E device cannot use the first device's file-save ticket.
+        const store = Context.get(server.services, Devices.E2eDeviceStore);
+        const otherIdentity = new NoiseIdentity(primitives, primitives.randomBytes(32));
+        yield* store
+          .addDevice(
+            otherIdentity.publicKey(),
+            { label: "Other device", kind: "ios", enrolledVia: "key" },
+            { hasLiveGrant: () => false },
+          )
+          .pipe(Effect.orDie);
+        const otherClient = yield* Effect.promise(() =>
+          connect(server, { identity: otherIdentity }),
+        );
+        const stolen = yield* Effect.promise(() => otherClient.request({ p: relativeUrl }));
+        expect(stolen.head?.s).toBe(404);
+        expect(new TextDecoder().decode(stolen.body)).toBe("Not Found");
+        otherClient.close();
+
+        const whole = yield* Effect.promise(() => client.request({ p: relativeUrl }));
+        expect(whole.head).toMatchObject({ s: 200, z: false });
+        expect(header(whole, "content-disposition")).toContain(
+          'attachment; filename="report.xlsx"',
+        );
+        expect(header(whole, "content-type")).toBe("application/octet-stream");
+        expect(header(whole, "x-content-type-options")).toBe("nosniff");
+        expect(Buffer.from(whole.body).equals(contents)).toBe(true);
+        // Attack: reusing the spent ticket on the same E2E device is refused.
+        const replay = yield* Effect.promise(() => client.request({ p: relativeUrl }));
+        expect(replay.head?.s).toBe(404);
+
+        const resumed = yield* ticket;
+        const rest = yield* Effect.promise(() =>
+          client.request({ p: resumed.relativeUrl, h: [["range", "bytes=1000000-"]] }),
+        );
+        expect(rest.head?.s).toBe(206);
+        expect(Buffer.from(rest.body).equals(contents.subarray(1_000_000))).toBe(true);
+
+        const changing = yield* ticket;
+        const broken = yield* Effect.promise(() =>
+          client.request(
+            { p: changing.relativeUrl },
+            { onBody: () => NodeFS.truncateSync(path, 1000) },
+          ),
+        );
+        expect(broken.end.kind).toBe("reset");
+        expect(broken.bytes).toBeLessThan(contents.length);
+        expect(client.closed.reason).toBeUndefined();
+        client.close();
+      }),
+    ),
+  60_000,
+);
+
+it.live(
+  "attack: E2E file-save never exposes plaintext on the wire and fails if ciphertext frames are dropped, repeated, or reordered",
+  () =>
+    withServer((server) =>
+      Effect.gen(function* () {
+        const sentinel = "SUPER-SECRET-FILE-SAVE-MARKER-9876543210";
+        const filePath = NodePath.join(server.attachmentsDir, "secret.txt");
+        const contents = encoder.encode(`${sentinel}\n`.repeat(4_000));
+        NodeFS.writeFileSync(filePath, contents);
+        const sentinelBytes = Buffer.from(sentinel);
+        const mint = () =>
+          insideSession(
+            issueAssetUrl({
+              resource: { _tag: "media-file", threadId: thread.id, path: filePath, save: true },
+              ownerSaves: true,
+            }),
+            server.deviceId,
+          ).pipe(Effect.orDie, Effect.provide(Layer.succeedContext(server.services)));
+
+        // 1. Plaintext never appears in ciphertext frames on the wire.
+        let sawPlaintext = false;
+        const clean = yield* Effect.promise(() =>
+          connect(server, {
+            interceptCiphertext: (bytes, deliver) => {
+              if (Buffer.from(bytes).includes(sentinelBytes)) sawPlaintext = true;
+              deliver(bytes);
+            },
+          }),
+        );
+        const cleanTicket = yield* mint();
+        const ok = yield* Effect.promise(() => clean.request({ p: cleanTicket.relativeUrl }));
+        expect(ok.head?.s).toBe(200);
+        expect(ok.bytes).toBe(contents.byteLength);
+        expect(sawPlaintext).toBe(false);
+        clean.close();
+
+        // 2. Dropping, repeating, or swapping ciphertext frames breaks the session and fails the save.
+        for (const mode of ["drop", "repeat", "reorder"] as const) {
+          let seenFrames = 0;
+          let held: Uint8Array | undefined;
+          const tampered = yield* Effect.promise(() =>
+            connect(server, {
+              interceptCiphertext: (bytes, deliver) => {
+                seenFrames++;
+                // Let `ready` (1) and response head (2) through, then tamper with body frames.
+                if (mode === "drop" && seenFrames === 4) return;
+                if (mode === "repeat" && seenFrames === 4) {
+                  deliver(bytes);
+                  deliver(bytes);
+                  return;
+                }
+                if (mode === "reorder" && seenFrames === 4) {
+                  held = new Uint8Array(bytes);
+                  return;
+                }
+                if (mode === "reorder" && seenFrames === 5 && held !== undefined) {
+                  deliver(bytes);
+                  deliver(held);
+                  held = undefined;
+                  return;
+                }
+                deliver(bytes);
+              },
+            }),
+          );
+          const ticket = yield* mint();
+          const result = yield* Effect.promise(
+            () =>
+              new Promise<"failed" | "completed">((resolve) => {
+                void tampered.request({ p: ticket.relativeUrl }).then((res) => {
+                  resolve(
+                    res.end.kind === "complete" && res.bytes === contents.byteLength
+                      ? "completed"
+                      : "failed",
+                  );
+                });
+                const check = setInterval(() => {
+                  if (tampered.closed.reason !== undefined) {
+                    clearInterval(check);
+                    resolve("failed");
+                  }
+                }, 10);
+              }),
+          );
+          expect(result, mode).toBe("failed");
+          expect(tampered.closed.reason, mode).toBe("transport");
+          tampered.close();
+        }
+      }),
+    ),
+  60_000,
+);
 
 it.live(
   "attack: a session-minted asset or upload URL leaked outside the session is refused; upload, HTML, HEAD and ranged reads work inside",

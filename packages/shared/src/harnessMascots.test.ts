@@ -8,7 +8,6 @@ import {
   createHarnessMascotPlayer,
   harnessMascotCompletedTurnDuration,
   harnessMascotVariants,
-  defaultHarnessMascotDriver,
   defaultHarnessMascotProvider,
   harnessMascotAgentId,
   harnessMascotAnimation,
@@ -131,17 +130,6 @@ describe("harness mascots", () => {
       harnessMascotForDriver("acpRegistry", harnessMascotAgentId("acpRegistry", copy))?.id,
     ).toBe(harnessMascotForDriver("acpRegistry", "mistral-vibe")?.id);
     expect(harnessMascotAgentId("acpRegistry", { ...copy, copyOfRegistryAgent: "yes" })).toBeNull();
-  });
-  it("follows the user's default harness", () => {
-    const providers = [
-      { instanceId: "codex", driver: "codex", enabled: true, models: [{ isDefault: true }] },
-      { instanceId: "my-muse", driver: "muse", enabled: true, isHarnessDefault: true, models: [] },
-      { instanceId: "cursor", driver: "cursor", enabled: true, models: [] },
-    ];
-    expect(defaultHarnessMascotDriver(providers, null)).toBe("muse");
-    expect(defaultHarnessMascotDriver(providers, "cursor")).toBe("cursor");
-    expect(defaultHarnessMascotDriver(providers, "missing")).toBeNull();
-    expect(defaultHarnessMascotDriver([], null)).toBeNull();
   });
   it("retains instance identity when two registry agents share the same driver", () => {
     const providers = [
@@ -364,4 +352,24 @@ describe("pets by model maker", () => {
     expect(harnessMascotForModel("nvidia/nemotron-4-ultra")).toBeNull();
     expect(harnessMascotForModel("amused-model")).toBeNull();
   });
+});
+
+it("draws each frame once, also on a clock with fractions of a millisecond", () => {
+  for (const state of ["idle", "working"] as const) {
+    const player = createHarnessMascotPlayer("codex", { random: () => 0.3 });
+    let drawn = 0;
+    let again = 0;
+    let previous = "";
+    // A browser's timer: whole milliseconds, a little late.
+    for (let clock = 0.37; clock < 60_000;) {
+      const { state: playing, file, row, column, nextMs } = player.frame(state, clock);
+      const frame = JSON.stringify([playing, file, row, column]);
+      drawn += 1;
+      if (frame === previous && nextMs < 5) again += 1;
+      previous = frame;
+      clock += Math.trunc(nextMs) + 0.13;
+    }
+    expect(drawn).toBeGreaterThan(20);
+    expect(again).toBe(0);
+  }
 });

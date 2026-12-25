@@ -102,7 +102,7 @@ const McpServersReadTool = Tool.make("t3_mcp_servers_read", {
 const McpServerUpdateTool = Tool.make("t3_mcp_server_update", {
   ...mcpShared,
   description:
-    "Set command/args/env or url/headers/oauth. Full-access, default interaction mode, unshared/unlinked. Credentials: ${ENV} or all-chats {{KEY}}. null removes; projectId scopes; {enabled} switches inherited.",
+    "Set command/args/env or url/headers/oauth. Full-access, default interaction mode, unshared/unlinked. Credentials: ${ENV}. null removes; projectId scopes; {enabled} switches inherited.",
   parameters: Schema.Struct({
     projectId: Schema.optional(ProjectId),
     name: McpServerName,
@@ -110,6 +110,8 @@ const McpServerUpdateTool = Tool.make("t3_mcp_server_update", {
   }),
   success: Schema.Struct({
     servers: Schema.Record(McpServerName, mcpServerFields),
+    /** Why chats start without the saved server, such as a variable that isn't set here. */
+    notLoaded: Schema.optionalKey(Schema.String),
   }),
 }).annotate(Tool.Destructive, true);
 export const EnvironmentToolkit = Toolkit.make(EnvironmentReadTool, EnvironmentPreferencesTool);

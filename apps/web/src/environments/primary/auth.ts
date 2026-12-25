@@ -62,7 +62,10 @@ export class PrimaryEnvironmentRequestError extends Schema.TaggedError<PrimaryEn
   }
 
   override get message(): string {
-    return `Primary environment request failed during ${this.operation} (HTTP ${this.status}).`;
+    if (this.status === 401 || this.status === 403)
+      return "This browser may not do that here. Open a new pairing link from this computer.";
+    if (this.status === 429) return "That was too many tries. Wait a minute, then try again.";
+    return "This computer did not answer. Check that SSHCode runs there, then try again.";
   }
 }
 
@@ -76,7 +79,7 @@ export class PrimaryEnvironmentPairingCredentialRejectedError extends Schema.Tag
   },
 ) {
   override get message(): string {
-    return "Invalid pairing token. Check the token and try again.";
+    return "This link does not work any more. Each one works once and for a short time: run `t3 pair` on the computer for a new one.";
   }
 }
 
@@ -92,7 +95,7 @@ export class PrimaryEnvironmentAuthSessionTimeoutError extends Schema.TaggedErro
   },
 ) {
   override get message(): string {
-    return "Timed out waiting for authenticated session after bootstrap.";
+    return "This computer did not confirm the sign-in in time. Reload the page to try again.";
   }
 }
 
@@ -411,6 +414,7 @@ async function bootstrapServerAuth(): Promise<ServerAuthGateState> {
   }
   const currentSession = await fetchSessionState();
   if (currentSession.authenticated) {
+    rememberPrimarySignInEnded(false);
     return { status: "authenticated" };
   }
 
@@ -419,6 +423,7 @@ async function bootstrapServerAuth(): Promise<ServerAuthGateState> {
     return {
       status: "requires-auth",
       auth: currentSession.auth,
+      ...(hasPrimarySignInEnded() ? { errorMessage: SIGN_IN_ENDED_MESSAGE } : {}),
     };
   }
 
@@ -435,6 +440,51 @@ async function bootstrapServerAuth(): Promise<ServerAuthGateState> {
   }
 }
 
+const SIGN_IN_ENDED_MESSAGE =
+  "This browser is no longer signed in. Pair it again to go on. Words you have not sent are kept.";
+const PRIMARY_SIGN_IN_ENDED_KEY = "t3code:primary-sign-in-ended";
+let signInEnded = false;
+let signInCheck: Promise<boolean> | null = null;
+
+function rememberPrimarySignInEnded(ended: boolean): void {
+  try {
+    if (ended) window.sessionStorage?.setItem(PRIMARY_SIGN_IN_ENDED_KEY, "1");
+    else window.sessionStorage?.removeItem(PRIMARY_SIGN_IN_ENDED_KEY);
+  } catch {
+    // Storage is unavailable; the in-memory flag still covers the current page.
+  }
+}
+
+function hasPrimarySignInEnded(): boolean {
+  if (signInEnded) return true;
+  try {
+    return window.sessionStorage?.getItem(PRIMARY_SIGN_IN_ENDED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether this browser's sign-in ended while the window was open: its access was removed, or it
+ * ran out. A browser is not told why its socket is refused, so a failed connection asks here.
+ * After `true` the gate asks to pair again and says why.
+ */
+export function primarySignInEnded(): Promise<boolean> {
+  return (signInCheck ??= fetchSessionState()
+    .then((session) => {
+      if (session.authenticated || resolvedAuthenticatedGateState?.status !== "authenticated") {
+        return false;
+      }
+      resolvedAuthenticatedGateState = null;
+      signInEnded = true;
+      rememberPrimarySignInEnded(true);
+      return true;
+    })
+    .finally(() => {
+      signInCheck = null;
+    }));
+}
+
 export async function submitServerAuthCredential(credential: string): Promise<void> {
   const trimmedCredential = credential.trim();
   if (!trimmedCredential) {
@@ -447,6 +497,8 @@ export async function submitServerAuthCredential(credential: string): Promise<vo
   await exchangeBootstrapCredential(trimmedCredential);
   await waitForAuthenticatedSessionAfterBootstrap();
   resolvedAuthenticatedGateState = { status: "authenticated" };
+  signInEnded = false;
+  rememberPrimarySignInEnded(false);
   bootstrapPromise = null;
   pendingUrlPairing = null;
   pendingUrlPairingPromise = null;
@@ -659,10 +711,17 @@ export async function resolveInitialServerAuthGateState(): Promise<ServerAuthGat
     });
 }
 
-export function __resetServerAuthBootstrapForTests() {
+export function __resetServerAuthBootstrapForTests(options?: {
+  readonly preserveSessionStorage?: boolean;
+}) {
   bootstrapPromise = null;
   resolvedAuthenticatedGateState = null;
   pendingUrlPairing = null;
   pendingUrlPairingPromise = null;
   desktopSignInConfirmation = null;
+  signInEnded = false;
+  if (!options?.preserveSessionStorage) {
+    rememberPrimarySignInEnded(false);
+  }
+  signInCheck = null;
 }

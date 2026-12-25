@@ -1,3 +1,4 @@
+import { isMacPlatform } from "../../lib/utils";
 import {
   type GhosttyKeyboardLayoutMap,
   ghosttyConsumedMods,
@@ -9,7 +10,11 @@ import { GhosttyRuntime, loadGhosttyRuntime } from "./runtime";
 
 const GHOSTTY_SUCCESS = 0;
 const GHOSTTY_OUT_OF_SPACE = -3;
-const MAX_SCROLLBACK_ROWS = 10_000;
+/**
+ * Ghostty counts `max_scrollback` in bytes, whatever its header says. This is the app's own
+ * default: about 9,000 rows at 80 columns and 3,700 at 200. Pages are only taken as they fill.
+ */
+const MAX_SCROLLBACK_BYTES = 10_000_000;
 // wasm32 C ABI layout for GhosttyTerminalSelectionFormatOptions at the
 // libghostty-vt revision pinned alongside this module.
 const SELECTION_FORMAT_OPTIONS_SIZE = 16;
@@ -201,6 +206,25 @@ export function ghosttyCellText(
   return text;
 }
 
+/**
+ * On many Mac keyboards Option is how "@", "|" or "\\" is typed, so there it is part of the
+ * character and no Alt. Characters beyond ASCII stay Alt chords: a US keyboard has only those.
+ */
+function isMacOptionCharacter(
+  event: KeyboardEvent,
+  layoutMap: GhosttyKeyboardLayoutMap | undefined,
+): boolean {
+  if (!event.altKey || event.ctrlKey || event.metaKey || !/^[!-~]$/u.test(event.key)) return false;
+  if (!isMacPlatform(navigator.platform)) return false;
+  const plain = layoutMap?.get(event.code) ?? event.code.replace(/^(?:Key|Digit)/u, "");
+  return event.key.toLowerCase() !== plain.toLowerCase();
+}
+
+/** A cell's share of its row's text: an unwritten cell is a space, half of a wide one nothing. */
+export function ghosttyCellRowText(cell: Pick<GhosttyCell, "text" | "wide">): string {
+  return cell.text || (cell.wide >= GHOSTTY_CELL_WIDE.spacerTail ? "" : " ");
+}
+
 export class GhosttyTerminalCore {
   private readonly runtime: GhosttyRuntime;
   private terminalSlot = 0;
@@ -266,7 +290,12 @@ export class GhosttyTerminalCore {
     const options = this.runtime.alloc(optionsSize);
     this.runtime.setField(options, "GhosttyTerminalOptions", "cols", cols);
     this.runtime.setField(options, "GhosttyTerminalOptions", "rows", rows);
-    this.runtime.setField(options, "GhosttyTerminalOptions", "max_scrollback", MAX_SCROLLBACK_ROWS);
+    this.runtime.setField(
+      options,
+      "GhosttyTerminalOptions",
+      "max_scrollback",
+      MAX_SCROLLBACK_BYTES,
+    );
     this.terminalSlot = this.runtime.allocOpaque();
     const terminalResult = this.runtime.call("ghostty_terminal_new", 0, this.terminalSlot, options);
     this.runtime.free(options, optionsSize);
@@ -512,8 +541,21 @@ export class GhosttyTerminalCore {
     );
   }
 
+  /** Whether a program asked for Kitty's key reports, which name every modifier. */
+  hasKittyKeyboard(): boolean {
+    this.ensureActive();
+    this.runtime.bytes(this.scratch, 1)[0] = 0;
+    return (
+      this.runtime.call("ghostty_terminal_get", this.terminal, 8, this.scratch) ===
+        GHOSTTY_SUCCESS && this.runtime.bytes(this.scratch, 1)[0] !== 0
+    );
+  }
+
   encodeKey(event: KeyboardEvent, action: "press" | "release" = "press"): string {
     this.ensureActive();
+    const text = event.key.length === 1 ? event.key : "";
+    // Cmd with a letter is a shortcut. The plain encoding drops Cmd and would type the letter.
+    if (event.metaKey && text.length > 0 && !this.hasKittyKeyboard()) return "";
     this.runtime.call("ghostty_key_encoder_setopt_from_terminal", this.keyEncoder, this.terminal);
     this.runtime.call(
       "ghostty_key_event_set_action",
@@ -521,10 +563,11 @@ export class GhosttyTerminalCore {
       action === "release" ? 0 : event.repeat ? 2 : 1,
     );
     this.runtime.call("ghostty_key_event_set_key", this.keyEvent, ghosttyKeyForCode(event.code));
+    const typedWithOption = isMacOptionCharacter(event, this.keyboardLayoutMap);
     const mods =
-      (event.shiftKey ? 1 : 0) |
+      (event.shiftKey && !typedWithOption ? 1 : 0) |
       (event.ctrlKey ? 1 << 1 : 0) |
-      (event.altKey ? 1 << 2 : 0) |
+      (event.altKey && !typedWithOption ? 1 << 2 : 0) |
       (event.metaKey ? 1 << 3 : 0) |
       (event.getModifierState("CapsLock") ? 1 << 4 : 0) |
       (event.getModifierState("NumLock") ? 1 << 5 : 0);
@@ -541,7 +584,6 @@ export class GhosttyTerminalCore {
       ghosttyUnshiftedCodepoint(event, this.keyboardLayoutMap),
     );
 
-    const text = event.key.length === 1 ? event.key : "";
     const textBytes = encoder.encode(text);
     const textPointer = textBytes.length === 0 ? 0 : this.runtime.alloc(textBytes.length);
     if (textPointer !== 0) this.runtime.bytes(textPointer, textBytes.length).set(textBytes);
@@ -1048,7 +1090,8 @@ export class GhosttyTerminalCore {
         }
       }
       let wide = 0;
-      if (text.length === 0 && cells.at(-1)?.text.length) {
+      const previous = cells.at(-1);
+      if (text.length === 0 && previous && (previous.text.length > 0 || previous.wide !== 0)) {
         this.assertSuccess(
           "ghostty_render_state_row_cells_get(raw)",
           this.runtime.call(
@@ -1091,10 +1134,7 @@ export class GhosttyTerminalCore {
     while (cells.length < cols) cells.push(this.emptyCell(defaultForeground, defaultBackground));
     return {
       cells,
-      text: cells
-        .map((cell) => cell.text || " ")
-        .join("")
-        .trimEnd(),
+      text: cells.map(ghosttyCellRowText).join("").trimEnd(),
       isWrapContinuation,
       wrapsToNext,
     };

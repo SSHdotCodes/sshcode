@@ -40,6 +40,8 @@ export const AGENT_BEHAVIOR_TITLE = "Agents";
 export const AGENT_BEHAVIOR_NOTE =
   "How agents work in every chat. Changes apply to new turns and sync to all your devices.";
 export const AGENT_BEHAVIOR_RESET_LABEL = "Reset all to Default";
+export const HEAVY_COMMANDS_TITLE = "Heavy commands at once";
+export const HEAVY_COMMANDS_NOTE = "Typechecks and test suites from all agents share these slots.";
 /** Shown on a chat's Subagents switch while the Subagents level is None. */
 export const SUBAGENTS_OFF_IN_SETTINGS = "Off in Settings › Agents";
 

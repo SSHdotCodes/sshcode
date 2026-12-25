@@ -3,6 +3,7 @@ import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as EffectAcpErrors from "effect-acp/errors";
@@ -120,6 +121,20 @@ export function isXAiTaskCompletedWakeNotification(
   return typeof promptId === "string" && promptId.startsWith(XAI_TASK_COMPLETED_PROMPT_ID_PREFIX);
 }
 
+/**
+ * Turns Grok opens itself with something to say: a report on finished work, or the answer to
+ * a message steered in after a turn's last step. Its turns on monitor events are not among them.
+ */
+const isWakeReportPromptId = (promptId: unknown): boolean =>
+  typeof promptId === "string" &&
+  /^(?:(?:task|subagent|workflow)-completed|interject-fallback)-/u.test(promptId);
+
+export function isXAiWakeReportNotification(
+  notification: EffectAcpSchema.SessionNotification,
+): boolean {
+  return isWakeReportPromptId(notification._meta?.promptId);
+}
+
 interface PendingXAiPromptCompletion {
   readonly lastResponseTokens?: number;
   readonly sessionId: string;
@@ -136,7 +151,7 @@ export interface XAiAcpSubagentUpdate {
   readonly title: string | null;
   readonly model: string | null;
   readonly nativeType?: string;
-  readonly status: "running" | "completed" | "failed";
+  readonly status: "running" | "completed" | "failed" | "cancelled";
   readonly childSessionId: string | null;
   readonly result: string | null;
   /**
@@ -375,11 +390,19 @@ export function extractXAiBackgroundTaskCompletion(toolCall: AcpToolCallState): 
   readonly appendOutput: string;
 }> {
   const rawInput = unknownRecord(toolCall.data.rawInput);
-  if (!isXAiGetSubagentOutputTool(toolCall, rawInput)) return [];
+  if (!isXAiGetSubagentOutputTool(toolCall, rawInput) || isRefusedPoll(toolCall)) return [];
   // Caller matches taskId against registered background tools (monitors).
   // Subagent hydration stays on extractXAiAcpSubagentUpdate.
+  const several = polledTaskResults(toolCall);
+  if (several !== undefined) {
+    return several.map(({ taskId, status, result }) => ({
+      taskId,
+      status: backgroundTaskStatus(status),
+      appendOutput: result ?? "",
+    }));
+  }
   const text = xAiToolOutputText(toolCall);
-  const status = statusFromGetOutputTool(toolCall, text);
+  const status = backgroundTaskStatus(statusFromGetOutputTool(toolCall, text));
   const appendOutput = resultFromGetOutputTool(toolCall, text) ?? "";
   // Prefer the completed identity from the result/header over the request list
   // (one call can poll multiple task_ids).
@@ -482,6 +505,8 @@ const XAiTaskLifecycleNotification = Schema.Struct({
         task_id: Schema.optional(Schema.String),
         output: Schema.optional(Schema.String),
         exit_code: Schema.optional(Schema.NullOr(Schema.Number)),
+        signal: Schema.optional(Schema.NullOr(Schema.String)),
+        explicitly_killed: Schema.optional(Schema.Boolean),
         command: Schema.optional(Schema.String),
         display_command: Schema.optional(Schema.NullOr(Schema.String)),
         description: Schema.optional(Schema.NullOr(Schema.String)),
@@ -534,6 +559,22 @@ function xAiBackgroundTaskReport(
   return { kind: "command", ...named, ...(typeof exitCode === "number" ? { exitCode } : {}) };
 }
 
+/**
+ * A task that ended by itself has an exit code. One that crashed, or that Grok cut off after ten
+ * hours or 5 GB of output, has a signal instead. So has a stopped one, which ended as intended, and
+ * one that Grok finds dead when it opens a session again. Older builds do not say who stopped it.
+ */
+function xAiTaskFailed(
+  snapshot: NonNullable<XAiTaskLifecycleNotification["update"]["task_snapshot"]>,
+): boolean {
+  if (typeof snapshot.exit_code === "number") return snapshot.exit_code !== 0;
+  return (
+    nonEmptyString(snapshot.signal) !== undefined &&
+    snapshot.signal !== "session_restart" &&
+    snapshot.explicitly_killed === false
+  );
+}
+
 export function xAiBackgroundTaskLifecycleMutation(
   notification: XAiTaskLifecycleNotification,
   status: "running" | "completed",
@@ -544,14 +585,16 @@ export function xAiBackgroundTaskLifecycleMutation(
     nonEmptyString(update.task_id) ??
     nonEmptyString(update.tool_call_id);
   if (taskId === undefined) return null;
-  const exitCode = update.task_snapshot?.exit_code;
-  const output = update.task_snapshot?.output;
+  const snapshot = update.task_snapshot;
+  const output = snapshot?.output;
   const report = xAiBackgroundTaskReport(update);
   return {
     sessionId: notification.sessionId,
     taskId,
     status:
-      status === "completed" && typeof exitCode === "number" && exitCode !== 0 ? "failed" : status,
+      status === "completed" && snapshot !== undefined && xAiTaskFailed(snapshot)
+        ? "failed"
+        : status,
     ...(output === undefined ? {} : { output }),
     ...(report === undefined ? {} : { report }),
   };
@@ -582,6 +625,41 @@ export const registerXAiBackgroundTaskTracking = (
         const mutation = xAiBackgroundTaskLifecycleMutation(notification, status);
         return mutation === null ? Effect.void : apply(mutation);
       }),
+    { discard: true },
+  );
+
+const xAiMcpServerStatusMethods = ["x.ai/mcp/server_status", "_x.ai/mcp/server_status"] as const;
+
+const XAiMcpServerStatus = Schema.Struct({
+  name: Schema.String,
+  status: Schema.String,
+  reason: Schema.optional(Schema.NullOr(Schema.String)),
+  detail: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
+/** Grok calls a server "unavailable" as well when a person switched it off or removed it. */
+const xAiMcpServerTakenAway = (reason: string | null | undefined) =>
+  reason === "config_removed" || reason === "disabled";
+
+/** Grok says when an MCP server fails, once per try, and goes on without its tools. */
+export const registerXAiMcpServerStatus = (
+  runtime: Pick<AcpSessionRuntime.AcpSessionRuntime["Service"], "handleExtNotification">,
+  report: AcpAdapterV2ExtensionContext["reportMcpServer"],
+): Effect.Effect<void, EffectAcpErrors.AcpError> =>
+  Effect.forEach(
+    xAiMcpServerStatusMethods,
+    (method) =>
+      runtime.handleExtNotification(
+        method,
+        XAiMcpServerStatus,
+        ({ name, status, reason, detail }) =>
+          report({
+            name,
+            error:
+              status === "unavailable" && !xAiMcpServerTakenAway(reason) ? (detail ?? "") : null,
+            signInCommand: `grok mcp login ${name}`,
+          }),
+      ),
     { discard: true },
   );
 
@@ -676,7 +754,12 @@ export function xAiCompactionReport(
 export const registerXAiSessionUpdates = (
   context: Pick<
     AcpAdapterV2ExtensionContext,
-    "endReply" | "finishSubagent" | "reportCompaction" | "reportNotice" | "reportProviderRetry"
+    | "endOwnTurn"
+    | "endReply"
+    | "finishSubagent"
+    | "reportCompaction"
+    | "reportNotice"
+    | "reportProviderRetry"
   > & {
     readonly runtime: Pick<AcpSessionRuntime.AcpSessionRuntime["Service"], "handleExtNotification">;
   },
@@ -708,6 +791,17 @@ export const registerXAiSessionUpdates = (
             });
           }
           if (update.sessionUpdate === "response_completed") return context.endReply({ sessionId });
+          if (
+            update.sessionUpdate === "turn_completed" &&
+            isWakeReportPromptId(update.prompt_id ?? update.promptId)
+          ) {
+            const cause = xAiPromptFailure({
+              sessionId,
+              stopReason: update.stop_reason ?? update.stopReason,
+              agentResult: update.agent_result,
+            });
+            return context.endOwnTurn({ sessionId, ...(cause === null ? {} : { cause }) });
+          }
           if (update.sessionUpdate === "hook_annotation") {
             const message = textOrUndefined(update.message)
               ?.replace(/^\u26a0\ufe0f?\s*/u, "")
@@ -967,11 +1061,18 @@ export function extractXAiAcpSubagentEndNotice(text: string): XAiAcpSubagentEndN
   // Skip the parenthesized descriptor (subagent type and title) so its words
   // cannot masquerade as the outcome verb. Balance parens so nested titles
   // like `(general-purpose: "Check (backend) failed")` do not leak.
-  const tail = stripLeadingBalancedParenGroup(text.slice((match.index ?? 0) + match[0].length));
+  // The lines after the sentence can carry the subagent's own output.
+  const [tail = ""] = stripLeadingBalancedParenGroup(
+    text.slice((match.index ?? 0) + match[0].length),
+  ).split("\n", 1);
   if (/completed successfully/i.test(tail)) {
     return { childSessionId: match[1], status: "completed" };
   }
-  if (/\b(failed|errored|error|crashed|cancelled|canceled|interrupted|timed out)\b/i.test(tail)) {
+  if (
+    /\b(failed|failure|errored|error|crashed|cancelled|canceled|interrupted|timed out)\b/i.test(
+      tail,
+    )
+  ) {
     return { childSessionId: match[1], status: "failed" };
   }
   if (/\b(completed|finished|ended)\b/i.test(tail)) {
@@ -1034,25 +1135,95 @@ function resultTaskIdFromGetOutputTool(
   return taskHeader;
 }
 
+/**
+ * A message sent while Grok waits on tasks ends the wait, not the tasks. Grok words that as a
+ * "cancelled" result for the first task it waited on (grok-build `interrupted_wait_tool_result`).
+ */
+function isInterruptedWait(result: Record<string, unknown> | undefined): boolean {
+  return typeof result?.output === "string" && result.output.startsWith("Wait interrupted: ");
+}
+
+/** What a structured poll result says about its task, when it says so. */
+function polledStatus(
+  result: Record<string, unknown> | undefined,
+): "running" | "completed" | "failed" | "cancelled" | undefined {
+  switch (nonEmptyString(result?.status)?.toLowerCase()) {
+    case "completed":
+    case "success":
+      return "completed";
+    case "failed":
+    case "error":
+    case "timed_out":
+      return "failed";
+    case "cancelled":
+      return isInterruptedWait(result) ? "running" : "cancelled";
+    case "initializing":
+    case "running":
+    case "pending":
+      return "running";
+    default:
+      return undefined;
+  }
+}
+
+/** A command or monitor the agent stopped itself ended as intended, like one it killed. */
+const backgroundTaskStatus = (status: "running" | "completed" | "failed" | "cancelled") =>
+  status === "cancelled" ? "completed" : status;
+
+function polledOutput(result: Record<string, unknown> | undefined): string | null | undefined {
+  if (isInterruptedWait(result)) return null;
+  const structured =
+    nonEmptyString(result?.output) ??
+    nonEmptyString(result?.text) ??
+    decodeByteText(result?.output);
+  if (structured === undefined) return undefined;
+  // Drop trailing machine meta blocks when present.
+  const cleaned = structured
+    .replace(/<subagent_meta>[\s\S]*?<\/subagent_meta>/gi, "")
+    .replace(/<subagent_result>[\s\S]*?<\/subagent_result>/gi, "")
+    .trim();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/**
+ * A poll that failed by itself (unusable arguments, a hook's refusal) says nothing about the tasks
+ * it names: they go on. "Not found" is an answer, because nothing will ever report on that task.
+ */
+function isRefusedPoll(toolCall: AcpToolCallState): boolean {
+  return (
+    toolCall.status === "failed" &&
+    unknownRecord(toolCall.data.rawOutput)?.TaskNotFound === undefined
+  );
+}
+
+/**
+ * A poll or wait that names several tasks answers with
+ * `{ MultiResult: { results: [{ task_id, status, output }] } }` and no text. A task Grok does not
+ * know ("not_found") is left out. Undefined for any other answer.
+ */
+function polledTaskResults(toolCall: AcpToolCallState) {
+  const rawOutput = unknownRecord(toolCall.data.rawOutput);
+  const batch = unknownRecord(rawOutput?.MultiResult) ?? unknownRecord(rawOutput?.multiResult);
+  if (!Array.isArray(batch?.results)) return undefined;
+  return batch.results.flatMap((entry) => {
+    const result = unknownRecord(entry);
+    const taskId = nonEmptyString(result?.task_id);
+    const status = polledStatus(result);
+    return taskId === undefined || status === undefined
+      ? []
+      : [{ taskId, status, result: polledOutput(result) ?? null }];
+  });
+}
+
 function resultFromGetOutputTool(
   toolCall: AcpToolCallState,
   output: string | undefined,
 ): string | null {
   const rawOutput = unknownRecord(toolCall.data.rawOutput);
-  const result = unknownRecord(rawOutput?.Result) ?? unknownRecord(rawOutput?.result);
-  const structured =
-    nonEmptyString(result?.output) ??
-    nonEmptyString(result?.text) ??
-    decodeByteText(result?.output);
-  if (structured !== undefined) {
-    // Drop trailing machine meta blocks when present.
-    const cleaned = structured
-      .replace(/<subagent_meta>[\s\S]*?<\/subagent_meta>/gi, "")
-      .replace(/<subagent_result>[\s\S]*?<\/subagent_result>/gi, "")
-      .trim();
-    if (cleaned.length > 0) return cleaned;
-    return null;
-  }
+  const structured = polledOutput(
+    unknownRecord(rawOutput?.Result) ?? unknownRecord(rawOutput?.result),
+  );
+  if (structured !== undefined) return structured;
   if (output === undefined) return null;
   const marker = output.match(/=== Output ===\s*([\s\S]*)$/i);
   const body = (marker?.[1] ?? output).trim();
@@ -1062,14 +1233,12 @@ function resultFromGetOutputTool(
 function statusFromGetOutputTool(
   toolCall: AcpToolCallState,
   output: string | undefined,
-): "running" | "completed" | "failed" {
+): "running" | "completed" | "failed" | "cancelled" {
   if (toolCall.status === "failed") return "failed";
   const rawOutput = unknownRecord(toolCall.data.rawOutput);
   const result = unknownRecord(rawOutput?.Result) ?? unknownRecord(rawOutput?.result);
-  const structuredStatus = nonEmptyString(result?.status)?.toLowerCase();
-  if (structuredStatus === "completed" || structuredStatus === "success") return "completed";
-  if (structuredStatus === "failed" || structuredStatus === "error") return "failed";
-  if (structuredStatus === "running" || structuredStatus === "pending") return "running";
+  const structuredStatus = polledStatus(result);
+  if (structuredStatus !== undefined) return structuredStatus;
   if (typeof result?.exit_code === "number") {
     return result.exit_code === 0 ? "completed" : "failed";
   }
@@ -1105,6 +1274,28 @@ export function extractXAiAcpSubagentUpdate(
   const output = xAiToolOutputText(toolCall);
 
   if (isXAiGetSubagentOutputTool(toolCall, rawInput)) {
+    // Its own step shows why it was refused.
+    if (isRefusedPoll(toolCall)) return undefined;
+    const several = polledTaskResults(toolCall);
+    if (several !== undefined) {
+      const children = several.filter(({ taskId }) =>
+        new RegExp(`^${XAI_UUID_RE}$`, "i").test(taskId),
+      );
+      // One update names one child. Each child's own end also arrives as `subagent_finished`.
+      const child = children.find(({ status }) => status !== "running") ?? children[0];
+      if (child === undefined) return undefined;
+      return {
+        nativeTaskId: toolCall.toolCallId,
+        prompt: "",
+        title: null,
+        model: null,
+        status: child.status,
+        childSessionId: child.taskId,
+        result: child.result,
+        // A command in the same poll keeps the step that shows its result.
+        suppressNormalTool: children.length === several.length,
+      };
+    }
     // A mixed poll can request a child first but return a command. Trust the result.
     const returned = structuredTaskIdFromGetOutputTool(toolCall);
     if (returned !== undefined && !new RegExp(`^${XAI_UUID_RE}$`, "i").test(returned))
@@ -1432,20 +1623,28 @@ function unwrapAskUserQuestionParams(
   return "params" in params ? params.params : params;
 }
 
+type XAiQuestion = XAiAskUserQuestionRequestParams["questions"][number];
+
+// A card keeps no blank text and trims the rest, so answers are matched on the same trimmed text.
+const xAiQuestionId = (question: XAiQuestion): string =>
+  trimmed(question.id) ?? trimmed(question.question) ?? "question";
+const xAiOptionLabel = (option: XAiQuestion["options"][number], index: number): string =>
+  trimmed(option.label) ?? `Option ${index + 1}`;
+
 export function extractXAiAskUserQuestions(
   params: XAiAskUserQuestionRequest,
 ): ReadonlyArray<UserInputQuestion> {
   return unwrapAskUserQuestionParams(params).questions.map((question) => ({
-    id: question.id ?? question.question,
+    id: xAiQuestionId(question),
     header: "Question",
-    question: question.question,
+    question: trimmed(question.question) ?? "Choose an answer.",
     multiSelect: question.multiSelect === true,
     options:
       question.options.length > 0
-        ? question.options.map((option) => ({
-            label: option.label,
-            description: option.description ?? option.label,
-          }))
+        ? question.options.map((option, index) => {
+            const label = xAiOptionLabel(option, index);
+            return { label, description: trimmed(option.description) ?? label };
+          })
         : [{ label: "OK", description: "Continue" }],
   }));
 }
@@ -1494,7 +1693,7 @@ function answerValues(answer: unknown): ReadonlyArray<string> {
 }
 
 function normalizeAnswerForXAi(
-  question: XAiAskUserQuestionRequestParams["questions"][number],
+  question: XAiQuestion,
   answer: unknown,
 ): NormalizedXAiAnswer | undefined {
   const values = answerValues(answer);
@@ -1502,7 +1701,9 @@ function normalizeAnswerForXAi(
     return undefined;
   }
 
-  const optionByLabel = new Map(question.options.map((option) => [option.label, option]));
+  const optionByLabel = new Map(
+    question.options.map((option, index) => [xAiOptionLabel(option, index), option]),
+  );
   const resolvedValues = values.map((value) => ({
     value,
     option: optionByLabel.get(value),
@@ -1529,12 +1730,8 @@ function normalizeAnswerForXAi(
   };
 }
 
-function findQuestionAnswer(
-  answers: ProviderUserInputAnswers,
-  question: XAiAskUserQuestionRequestParams["questions"][number],
-): unknown {
-  const key = question.id ?? question.question;
-  return answers[key] ?? answers[question.question];
+function findQuestionAnswer(answers: ProviderUserInputAnswers, question: XAiQuestion): unknown {
+  return answers[xAiQuestionId(question)] ?? answers[question.question];
 }
 
 export function makeXAiAskUserQuestionResponse(
@@ -1800,6 +1997,175 @@ const rememberCompletedXAiPromptId = (
   });
 };
 
+const XAiMcpProgress = Schema.Struct({
+  sessionId: Schema.String,
+  total: Schema.Number,
+  connected: Schema.Number,
+});
+const decodeXAiMcpServerName = Schema.decodeUnknownOption(
+  Schema.Struct({ sessionId: Schema.String, name: Schema.String }),
+);
+const XAiMcpInitialized = Schema.Struct({ sessionId: Schema.String });
+
+/** Longest wait of a prompt for SSHCode's tools. Grok says when a server failed, too. */
+const TOOL_SERVER_WAIT = "30 seconds";
+
+/**
+ * Grok answers session/new and session/load before its tool servers are connected, and tells a
+ * prompt sent meanwhile "Do not attempt to use tools from these servers yet". It takes that back
+ * at the next prompt at the earliest, and not at all in a resumed session. Returns the wait that
+ * a prompt makes for `server`.
+ */
+const trackXAiToolServer = Effect.fn("trackXAiToolServer")(function* (
+  runtime: Pick<AcpSessionRuntime.AcpSessionRuntime["Service"], "handleExtNotification">,
+  server: string,
+  /** Gives a server's status to whoever else asked for it: the client keeps one handler. */
+  passOn: (method: string, params: unknown) => Effect.Effect<void, EffectAcpErrors.AcpError>,
+) {
+  const connecting = new Map<
+    string,
+    { readonly ready: Deferred.Deferred<void>; readonly named: Set<string>; connected: number }
+  >();
+  const settle = (sessionId: string) =>
+    Effect.suspend(() => {
+      const waiting = connecting.get(sessionId);
+      connecting.delete(sessionId);
+      return waiting === undefined
+        ? Effect.void
+        : Deferred.succeed(waiting.ready, undefined).pipe(Effect.asVoid);
+    });
+  // A server is named once it is ready or has failed, and counted once its tools are listed,
+  // in either order. Prompts are told to leave it alone until both happened.
+  const settleOnceCounted = (sessionId: string) =>
+    Effect.suspend(() => {
+      const waiting = connecting.get(sessionId);
+      return waiting?.named.has(server) === true && waiting.connected >= waiting.named.size
+        ? settle(sessionId)
+        : Effect.void;
+    });
+  yield* Effect.forEach(
+    ["x.ai", "_x.ai"] as const,
+    (prefix) =>
+      Effect.all(
+        [
+          runtime.handleExtNotification(
+            `${prefix}/mcp/init_progress`,
+            XAiMcpProgress,
+            ({ sessionId, total, connected }) =>
+              Effect.suspend(() => {
+                const waiting = connecting.get(sessionId);
+                if (waiting !== undefined) waiting.connected = connected;
+                else if (connected === 0 && total > 0)
+                  connecting.set(sessionId, {
+                    ready: Deferred.makeUnsafe<void>(),
+                    named: new Set(),
+                    connected,
+                  });
+                return settleOnceCounted(sessionId);
+              }),
+          ),
+          runtime.handleExtNotification(`${prefix}/mcp/server_status`, Schema.Unknown, (params) =>
+            Effect.suspend(() => {
+              const status = Option.getOrUndefined(decodeXAiMcpServerName(params));
+              if (status === undefined) return Effect.void;
+              connecting.get(status.sessionId)?.named.add(status.name);
+              return settleOnceCounted(status.sessionId);
+            }).pipe(Effect.andThen(passOn(`${prefix}/mcp/server_status`, params))),
+          ),
+          runtime.handleExtNotification(
+            `${prefix}/mcp_initialized`,
+            XAiMcpInitialized,
+            ({ sessionId }) => settle(sessionId),
+          ),
+        ],
+        { discard: true },
+      ),
+    { discard: true },
+  );
+  return (sessionId: string) =>
+    Effect.suspend(() => {
+      const waiting = connecting.get(sessionId);
+      return waiting === undefined
+        ? Effect.void
+        : Deferred.await(waiting.ready).pipe(
+            Effect.timeoutOption(TOOL_SERVER_WAIT),
+            Effect.andThen(settle(sessionId)),
+          );
+    });
+});
+
+const XAiScheduledTaskNotification = Schema.Struct({
+  sessionId: Schema.String,
+  update: Schema.Struct({ task_id: Schema.String }),
+});
+
+/**
+ * Grok's own schedules (`scheduler_create`, `/loop`) run inside its process and wake the agent
+ * each time. Reports them to the session as listed background work, so that its process is kept.
+ */
+const trackXAiSchedules = Effect.fn("trackXAiSchedules")(function* (
+  runtime: Pick<
+    AcpSessionRuntime.AcpSessionRuntime["Service"],
+    "handleExtNotification" | "handleSessionUpdate"
+  >,
+) {
+  type Handler = Parameters<typeof runtime.handleSessionUpdate>[0];
+  const schedules = new Map<string, Set<string>>();
+  let onSessionUpdate: Handler = () => Effect.void;
+  const list = (sessionId: string) =>
+    Effect.suspend(() =>
+      onSessionUpdate({
+        sessionId,
+        update: { sessionUpdate: "state_update", state: "running", background: [] },
+      }),
+    );
+  yield* Effect.forEach(
+    ["x.ai", "_x.ai"] as const,
+    (prefix) =>
+      Effect.all(
+        [
+          runtime.handleExtNotification(
+            `${prefix}/scheduled_task_created`,
+            XAiScheduledTaskNotification,
+            ({ sessionId, update }) => {
+              const ids = schedules.get(sessionId) ?? new Set();
+              schedules.set(sessionId, ids.add(update.task_id));
+              return list(sessionId);
+            },
+          ),
+          runtime.handleExtNotification(
+            `${prefix}/scheduled_task_deleted`,
+            XAiScheduledTaskNotification,
+            ({ sessionId, update }) =>
+              schedules.get(sessionId)?.delete(update.task_id) ? list(sessionId) : Effect.void,
+          ),
+        ],
+        { discard: true },
+      ),
+    { discard: true },
+  );
+  return {
+    /** Lists a session's schedules again: a resumed one names them before anyone listens for it. */
+    relist: (sessionId: string) =>
+      Effect.suspend(() => (schedules.get(sessionId)?.size ? list(sessionId) : Effect.void)),
+    // Every state update replaces the whole list, so each one carries the schedules.
+    handleSessionUpdate: (handler: Handler) =>
+      Effect.suspend(() => {
+        onSessionUpdate = (notification) => {
+          const { sessionId, update } = notification;
+          const ids = schedules.get(sessionId);
+          if (update.sessionUpdate !== "state_update" || !ids?.size) return handler(notification);
+          const scheduled = [...ids].map((taskId) => ({ type: "scheduled_task", taskId }));
+          return handler({
+            ...notification,
+            update: { ...update, background: [...(update.background ?? []), ...scheduled] },
+          });
+        };
+        return runtime.handleSessionUpdate(onSessionUpdate);
+      }),
+  };
+});
+
 /**
  * Grok-specific ACP runtime wrapper. Races `session/prompt` against root-matched
  * terminal notifications:
@@ -1811,15 +2177,31 @@ const rememberCompletedXAiPromptId = (
  * foreign/child sessions and `task-completed-*` ids do not settle the root turn.
  */
 export const makeXAiPromptCompletionRuntime = Effect.fn("makeXAiPromptCompletionRuntime")(
-  function* (runtime: AcpSessionRuntime.AcpSessionRuntime["Service"]) {
+  function* (
+    runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+    /** The tool server a prompt waits for; none when the session was given none. */
+    options?: { readonly waitForServer?: string | undefined },
+  ) {
     // Grok sends turn completion and other session updates (subagent_finished)
     // on the same extension methods, and the client keeps one handler per
-    // method. This wrapper owns those methods: it settles prompts itself, then
-    // passes each notification to the handler registered on the wrapped runtime.
+    // method. This wrapper owns those methods, and a server's status while prompts
+    // wait for one: it settles prompts itself, then passes each notification to the
+    // handler registered on the wrapped runtime.
     const sessionNotificationHandlers = new Map<
       string,
       (params: unknown) => Effect.Effect<void, EffectAcpErrors.AcpError>
     >();
+    const passOn = (method: string, params: unknown) =>
+      Effect.suspend(() => sessionNotificationHandlers.get(method)?.(params) ?? Effect.void);
+    const toolsReady =
+      options?.waitForServer === undefined
+        ? () => Effect.void
+        : yield* trackXAiToolServer(runtime, options.waitForServer, passOn);
+    const schedules = yield* trackXAiSchedules(runtime);
+    const ownedMethods = new Set<string>([
+      ...xAiSessionNotificationMethods,
+      ...(options?.waitForServer === undefined ? [] : xAiMcpServerStatusMethods),
+    ]);
     let nextPromptFallbackId = 0;
     const allocatePromptFallbackId = Effect.sync(() => {
       nextPromptFallbackId += 1;
@@ -1881,11 +2263,7 @@ export const makeXAiPromptCompletionRuntime = Effect.fn("makeXAiPromptCompletion
               return complete === null ? Effect.void : settleFromPromptComplete(complete);
             }),
             Effect.ignore,
-            Effect.andThen(
-              Effect.suspend(
-                () => sessionNotificationHandlers.get(method)?.(params) ?? Effect.void,
-              ),
-            ),
+            Effect.andThen(passOn(method, params)),
           ),
         ),
       { discard: true },
@@ -1894,7 +2272,7 @@ export const makeXAiPromptCompletionRuntime = Effect.fn("makeXAiPromptCompletion
     return {
       ...runtime,
       handleExtNotification: (method, payload, handler) =>
-        xAiSessionNotificationMethods.some((owned) => owned === method)
+        ownedMethods.has(method)
           ? Effect.sync(() => {
               sessionNotificationHandlers.set(method, (params) =>
                 Schema.decodeUnknownEffect(payload)(params).pipe(
@@ -1910,9 +2288,11 @@ export const makeXAiPromptCompletionRuntime = Effect.fn("makeXAiPromptCompletion
               );
             })
           : runtime.handleExtNotification(method, payload, handler),
+      handleSessionUpdate: schedules.handleSessionUpdate,
       prompt: (payload, promptOptions?) =>
         Effect.gen(function* () {
           const started = yield* runtime.start();
+          yield* schedules.relist(started.sessionId);
           const promptId = yield* allocatePromptFallbackId;
           const fallback = yield* registerXAiPromptCompletionFallback(
             pendingXAiPromptCompletionsRef,
@@ -1925,19 +2305,22 @@ export const makeXAiPromptCompletionRuntime = Effect.fn("makeXAiPromptCompletion
             stopReason: "cancelled",
             agentResult: null,
           });
-          const promptRpcFiber = yield* runtime
-            .prompt(
-              {
-                ...payload,
-                _meta: {
-                  ...payload._meta,
-                  promptId: fallback.promptId,
-                  requestId: fallback.promptId,
+          const promptRpcFiber = yield* toolsReady(started.sessionId).pipe(
+            Effect.andThen(
+              runtime.prompt(
+                {
+                  ...payload,
+                  _meta: {
+                    ...payload._meta,
+                    promptId: fallback.promptId,
+                    requestId: fallback.promptId,
+                  },
                 },
-              },
-              promptOptions,
-            )
-            .pipe(Effect.forkChild);
+                promptOptions,
+              ),
+            ),
+            Effect.forkChild,
+          );
           return yield* Effect.raceFirst(
             Fiber.join(promptRpcFiber).pipe(
               Effect.catchCause((cause) =>
@@ -1977,8 +2360,3 @@ export const makeXAiPromptCompletionRuntime = Effect.fn("makeXAiPromptCompletion
     } satisfies AcpSessionRuntime.AcpSessionRuntime["Service"];
   },
 );
-
-function promptResponseHasMissingXAiStopReason(response: EffectAcpSchema.PromptResponse): boolean {
-  const meta = response._meta;
-  return meta !== null && typeof meta === "object" && meta[xAiStopReasonMissingMetaKey] === true;
-}

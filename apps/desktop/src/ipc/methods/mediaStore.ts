@@ -8,8 +8,9 @@ import { DESKTOP_MEDIA_MAX_BYTES } from "@t3tools/contracts";
 import { mediaMimeTypeFromExtension } from "@t3tools/shared/filePreview";
 
 export const MAX_DESKTOP_MEDIA_BYTES = DESKTOP_MEDIA_MAX_BYTES;
-const MAX_TEMP_MEDIA_BYTES = 128 * 1024 * 1024;
-const MAX_TEMP_MEDIA_FILES = 64;
+/** Hovering a picture prepares it, so the oldest makes room instead of blocking the next one. */
+const MAX_TEMP_MEDIA_BYTES = 512 * 1024 * 1024;
+export const MAX_TEMP_MEDIA_FILES = 256;
 const MEDIA_LIFETIME_MS = 10 * 60 * 1000;
 
 export function validateDesktopMediaInput(
@@ -47,17 +48,21 @@ function safeMediaName(name: string, mimeType: string): string {
       .replace(/^\.+/, "")
       .slice(0, 180) || "media";
   const extension = NodePath.extname(safe).toLowerCase();
-  if (mediaMimeTypeFromExtension(extension)) return safe;
+  // Finder and Quick Look read an iPhone's HEIC photo, which the app itself cannot show.
+  if (mediaMimeTypeFromExtension(extension) || extension === ".heic" || extension === ".heif")
+    return safe;
   const fallback =
-    mimeType === "image/jpeg"
-      ? ".jpg"
-      : mimeType === "image/gif"
-        ? ".gif"
-        : mimeType === "image/webp"
-          ? ".webp"
-          : mimeType.startsWith("video/")
-            ? ".mp4"
-            : ".png";
+    mimeType === "image/heic" || mimeType === "image/heif"
+      ? `.${mimeType.slice("image/".length)}`
+      : mimeType === "image/jpeg"
+        ? ".jpg"
+        : mimeType === "image/gif"
+          ? ".gif"
+          : mimeType === "image/webp"
+            ? ".webp"
+            : mimeType.startsWith("video/")
+              ? ".mp4"
+              : ".png";
   return safe + fallback;
 }
 
@@ -99,15 +104,11 @@ export class DesktopMediaStore {
     return this.serialized(async () => {
       if (this.disposed) throw new Error("Media preparation is unavailable.");
       await this.cleanExpired();
-      const total = [...this.entries.values()].reduce((sum, entry) => sum + entry.size, 0);
-      if (
-        this.entries.size >= MAX_TEMP_MEDIA_FILES ||
-        total + input.bytes.byteLength > MAX_TEMP_MEDIA_BYTES
-      )
-        throw new Error("Too much media is being prepared. Try again later.");
+      await this.makeRoom(input.bytes.byteLength);
       const token = NodeCrypto.randomUUID();
       const directory = NodePath.join(this.root, token);
-      await NodeFSP.mkdir(directory, { mode: 0o700 });
+      // Recursive: macOS removes the root itself once it lay unused for some days.
+      await NodeFSP.mkdir(directory, { mode: 0o700, recursive: true });
       const filePath = NodePath.join(directory, safeMediaName(input.name, input.mimeType));
       try {
         await NodeFSP.writeFile(filePath, input.bytes, { mode: 0o600, flag: "wx" });
@@ -138,12 +139,24 @@ export class DesktopMediaStore {
     this.scheduleCleanup();
     return true;
   }
+  private async remove(token: string, entry: FileEntry) {
+    this.entries.delete(token);
+    await NodeFSP.rm(entry.directory, { recursive: true, force: true });
+  }
   private async cleanExpired() {
     const now = Date.now();
     for (const [token, entry] of this.entries) {
       if (token === this.previewToken || entry.expiresAt > now) continue;
-      this.entries.delete(token);
-      await NodeFSP.rm(entry.directory, { recursive: true, force: true });
+      await this.remove(token, entry);
+    }
+  }
+  private async makeRoom(size: number) {
+    let total = [...this.entries.values()].reduce((sum, entry) => sum + entry.size, 0);
+    for (const [token, entry] of this.entries) {
+      if (this.entries.size < MAX_TEMP_MEDIA_FILES && total + size <= MAX_TEMP_MEDIA_BYTES) return;
+      if (token === this.previewToken) continue;
+      total -= entry.size;
+      await this.remove(token, entry);
     }
   }
   private scheduleCleanup() {

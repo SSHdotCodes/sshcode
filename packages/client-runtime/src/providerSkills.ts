@@ -154,7 +154,7 @@ function claudePluginPlainName(name: string): string | undefined {
 }
 
 function resolveProviderWorkspaceSnapshot(
-  provider: ServerProvider,
+  provider: Pick<ServerProvider, "workspaceSnapshots">,
   cwd: string | null | undefined,
 ) {
   if (!cwd) return undefined;
@@ -162,7 +162,7 @@ function resolveProviderWorkspaceSnapshot(
 }
 
 export function hasCompleteProviderWorkspaceSnapshot(
-  provider: ServerProvider | null | undefined,
+  provider: Pick<ServerProvider, "workspaceSnapshots"> | null | undefined,
   cwd: string | null | undefined,
 ): boolean {
   const snapshot = provider && resolveProviderWorkspaceSnapshot(provider, cwd);
@@ -171,7 +171,7 @@ export function hasCompleteProviderWorkspaceSnapshot(
 
 /** A complete snapshot young enough that opening a composer need not rescan. */
 export function hasCurrentProviderWorkspaceSnapshot(
-  provider: ServerProvider | null | undefined,
+  provider: Pick<ServerProvider, "workspaceSnapshots"> | null | undefined,
   cwd: string | null | undefined,
   nowMs: number,
 ): boolean {
@@ -184,7 +184,7 @@ export function hasCurrentProviderWorkspaceSnapshot(
 }
 
 export function resolveProviderSkillsForCwd(
-  provider: ServerProvider,
+  provider: Pick<ServerProvider, "driver" | "skills" | "workspaceSnapshots">,
   cwd: string | null | undefined,
   shared?: {
     readonly catalog: SharedSkillsList | null;
@@ -230,7 +230,7 @@ export function resolveProviderSkillsForCwd(
 }
 
 export function resolveProviderSlashCommandsForCwd(
-  provider: ServerProvider,
+  provider: Pick<ServerProvider, "slashCommands" | "workspaceSnapshots">,
   cwd: string | null | undefined,
 ): ServerProvider["slashCommands"] {
   const commands = resolveProviderWorkspaceSnapshot(provider, cwd)?.slashCommands;

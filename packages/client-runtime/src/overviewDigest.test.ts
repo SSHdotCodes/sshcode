@@ -293,6 +293,23 @@ describe("overviewDigest", () => {
     );
   });
 
+  it("keeps a chat whose failed turn is tried again by itself among the working ones", () => {
+    const digest = overviewDigest(
+      [
+        chat("tries again", {
+          status: "failed",
+          latestRunCompletedAt: ago(1),
+          lastError: "Overloaded",
+          providerRetryAt: DateTime.formatIso(ago(-1)),
+        }),
+      ],
+      since,
+      now,
+    );
+    expect(digest.stuck).toEqual([]);
+    expect(digest.working.map((row) => row.shell.title)).toEqual(["tries again"]);
+  });
+
   it("caps the summary at twenty single-line items with short details", () => {
     const shells = Array.from({ length: 25 }, (_, index) =>
       chat(`done-${index}`, {
@@ -310,11 +327,24 @@ describe("overviewDigest", () => {
 });
 
 describe("overviewSummaryPlainText", () => {
+  it("calls a chat without a title yet a new chat, as the chat list does", () => {
+    const shell = chat("untitled", { title: "New thread", status: "running", activeRunId: runId });
+    const summary = compactOverviewDigest(overviewDigest([shell], since, now), [], now);
+    expect(summary).toContain("New chat");
+    expect(summary).not.toContain("New thread");
+  });
+
   it("keeps link titles and drops markup and line breaks", () => {
     expect(
       overviewSummaryPlainText(
         "**[Fix login](t3-thread://v1/abc)** asks which `token` to keep.\n- [Docs](https://x.dev) finished.",
       ),
     ).toBe("Fix login asks which token to keep. Docs finished.");
+  });
+
+  it("drops all of a link to a file in a folder with parentheses", () => {
+    expect(overviewSummaryPlainText("[page.tsx](app/(auth)/page.tsx) is done.")).toBe(
+      "page.tsx is done.",
+    );
   });
 });

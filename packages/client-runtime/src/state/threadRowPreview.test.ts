@@ -61,6 +61,14 @@ describe("pendingQuestionLine", () => {
   it("puts the first decision on a single legible line", () => {
     expect(pendingQuestionLine([row], threadId, requestId)).toBe("Choose a submission?");
   });
+  it("names a linked file whose folder has parentheses", () => {
+    const questions = [
+      { id: "pick", question: "Keep [page.tsx](app/(auth)/page.tsx)?", options: [] },
+    ];
+    expect(pendingQuestionLine([{ ...row, questions }], threadId, requestId)).toBe(
+      "Keep page.tsx?",
+    );
+  });
   it("cannot leak a stale or unrelated prompt into the list", () => {
     expect(pendingQuestionLine([row], ThreadId.make("other"), requestId)).toBeNull();
     expect(pendingQuestionLine([row], threadId, RuntimeRequestId.make("r2"))).toBeNull();

@@ -400,6 +400,31 @@ describe("ModelManifest service", () => {
     );
   });
 
+  it.effect("asks an older remote once an hour, like a current one", () => {
+    let requests = 0;
+    return Effect.gen(function* () {
+      const service = yield* ModelManifest.make;
+      yield* service.refresh;
+      yield* TestClock.adjust("59 minutes");
+      yield* service.refresh;
+      assert.strictEqual(requests, 1);
+      yield* TestClock.adjust("1 minute");
+      yield* service.refresh;
+      assert.strictEqual(requests, 2);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        layerService({
+          prefix: "model-manifest-older-hourly-test",
+          response: () => {
+            requests += 1;
+            return Response.json({ ...REMOTE_MANIFEST, updatedAt: "2000-01-01T00:00:00Z" });
+          },
+        }),
+      ),
+    );
+  });
+
   it.live("keeps the bundled manifest when the remote payload is malformed", () =>
     Effect.gen(function* () {
       const service = yield* ModelManifest.make;

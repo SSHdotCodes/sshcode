@@ -18,10 +18,12 @@ import * as Effect from "effect/Effect";
 import {
   ConnectionBlockedError,
   ConnectionTransientError,
+  Wakeups,
 } from "@t3tools/client-runtime/connection";
 
 import {
   layerPlatformConnectionSource,
+  layerWakeups,
   canRetainCachedPlatformRegistrationAfterRefreshFailure,
   canReuseCachedPlatformRegistration,
   isRejectedBootstrapCredentialError,
@@ -129,6 +131,29 @@ describe("desktop SSH pairing", () => {
       ).pipe(Effect.flip);
 
       expect(calls).toEqual(["ensure", "descriptor"]);
+    }),
+  );
+
+  it.effect("tries a failed start again, and gives up only on a cancelled password question", () =>
+    Effect.gen(function* () {
+      const failWith = (message: string) =>
+        provisionDesktopSshEnvironment(
+          { ...makeBridge([]), ensureSshEnvironment: () => Promise.reject(new Error(message)) },
+          TARGET,
+        ).pipe(Effect.flip);
+
+      const failedStart = yield* failWith(
+        "SSH command failed (exit 1). Remote server log: 2 scheduled runs cancelled",
+      );
+      expect(failedStart._tag).toBe("ConnectionTransientError");
+
+      for (const message of [
+        "SSH authentication cancelled for devbox.",
+        "SSH authentication was cancelled because the app window closed.",
+        "SSH authentication cancelled.",
+      ]) {
+        expect((yield* failWith(message))._tag).toBe("ConnectionBlockedError");
+      }
     }),
   );
 
@@ -254,6 +279,9 @@ describe("desktop-local bearer cache", () => {
     ).toBe(true);
     expect(
       canRetainCachedPlatformRegistrationAfterRefreshFailure(cached, cached.signature, 70_000),
+    ).toBe(false);
+    expect(
+      canRetainCachedPlatformRegistrationAfterRefreshFailure(cached, "other-signature", 69_999),
     ).toBe(false);
   });
 
@@ -381,6 +409,9 @@ describe("desktop-local bearer cache across token changes", () => {
     expect(
       canRetainCachedPlatformRegistrationAfterRefreshFailure(cached, "http://a|ws://a", 16_000),
     ).toBe(true);
+    expect(
+      canRetainCachedPlatformRegistrationAfterRefreshFailure(cached, "http://b|ws://b", 16_000),
+    ).toBe(false);
     expect(canReuseCachedPlatformRegistration(cached, "http://b|ws://b", 10_000)).toBe(false);
   });
 });
@@ -818,6 +849,132 @@ describe("platform startup isolation", { concurrent: false }, () => {
     },
   );
 
+  it.effect("keeps a WSL computer while its server starts again without an address", () => {
+    const wslAt = (port: number, bootstrapToken: string) => ({
+      id: "wsl:ubuntu",
+      label: "WSL (Ubuntu)",
+      httpBaseUrl: `http://127.0.0.1:${port}/`,
+      wsBaseUrl: `ws://127.0.0.1:${port}/`,
+      bootstrapToken,
+    });
+    // What the app reports until WSL itself is up again.
+    const wslStarting = {
+      id: "wsl:ubuntu",
+      label: "WSL (default distro)",
+      httpBaseUrl: null,
+      wsBaseUrl: null,
+    };
+    let wsl: ReturnType<typeof wslAt> | typeof wslStarting | undefined = wslAt(4773, "first");
+    let failPort4775 = false;
+    let notifyBootstrapsChanged = () => {};
+    vi.stubGlobal("window", {
+      location: { href: "http://127.0.0.1:3773/", origin: "http://127.0.0.1:3773" },
+      desktopBridge: {
+        getClientPlatform: () => "win32",
+        getLocalEnvironmentBootstraps: () => [
+          {
+            id: PRIMARY_LOCAL_ENVIRONMENT_ID,
+            label: "Windows",
+            httpBaseUrl: "http://127.0.0.1:3773/",
+            wsBaseUrl: "ws://127.0.0.1:3773/",
+          },
+          ...(wsl === undefined ? [] : [wsl]),
+        ],
+        onLocalEnvironmentBootstrapsChanged: (listener: () => void) => {
+          notifyBootstrapsChanged = listener;
+          return () => undefined;
+        },
+        getLocalEnvironmentBearerToken: async () => "fake-primary-bearer",
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (failPort4775 && url.startsWith("http://127.0.0.1:4775/")) {
+          throw new TypeError("connection refused");
+        }
+        const isPrimary = url.startsWith("http://127.0.0.1:3773/");
+        if (url.includes("/.well-known/t3/environment") || isPrimary) {
+          return Response.json({
+            environmentId: isPrimary ? "local-win" : "wsl-ubuntu-env",
+            label: isPrimary ? "Windows" : "Ubuntu",
+            platform: { os: isPrimary ? "windows" : "linux", arch: "x64" },
+            serverVersion: "0.0.0-test",
+            capabilities: { repositoryIdentity: true },
+          });
+        }
+        return Response.json({
+          access_token: "wsl-bearer",
+          issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+          token_type: "Bearer",
+          expires_in: 3600,
+          scope: AuthStandardClientScopes.join(" "),
+        });
+      }),
+    );
+    return Effect.gen(function* () {
+      const source = yield* PlatformConnectionSource.PlatformConnectionSource;
+      const seen: Array<string | undefined> = [];
+      yield* source.registrations.pipe(
+        Stream.runForEach((entries) =>
+          Effect.sync(() => {
+            const entry = entries.find(
+              ({ target }) => String(target.environmentId) === "wsl-ubuntu-env",
+            );
+            seen.push(
+              entry?._tag === "BearerConnectionRegistration"
+                ? entry.profile.httpBaseUrl
+                : entry === undefined
+                  ? undefined
+                  : "offline",
+            );
+          }),
+        ),
+        Effect.forkChild,
+      );
+      const settle = Effect.gen(function* () {
+        for (let step = 0; step < 10; step++) {
+          yield* TestClock.adjust("500 millis");
+          yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+        }
+      });
+      yield* settle;
+      expect(seen.at(-1)).toBe("http://127.0.0.1:4773/");
+
+      seen.length = 0;
+      wsl = wslStarting;
+      notifyBootstrapsChanged();
+      yield* settle;
+      // Kept registered so saved chats and drafts stay intact, but without the abandoned
+      // address or bearer token so another program on port 4773 cannot receive it.
+      expect(seen.at(-1)).toBe("offline");
+
+      wsl = wslAt(4774, "second");
+      notifyBootstrapsChanged();
+      yield* settle;
+      expect(seen.at(-1)).toBe("http://127.0.0.1:4774/");
+
+      // Moving to a new port that has not started answering yet must also drop the old port.
+      seen.length = 0;
+      failPort4775 = true;
+      wsl = wslAt(4775, "third");
+      notifyBootstrapsChanged();
+      yield* settle;
+      expect(seen.at(-1)).toBe("offline");
+
+      // Switched off in Settings, it does leave.
+      wsl = undefined;
+      notifyBootstrapsChanged();
+      yield* settle;
+      expect(seen.at(-1)).toBeUndefined();
+    }).pipe(
+      Effect.provide(layerPlatformConnectionSource),
+      Effect.provideService(FetchHttpClient.Fetch, globalThis.fetch),
+    );
+  });
+
   it.effect(
     "a renewal that fails keeps the 3-second cadence instead of reading ten times a second",
     () => {
@@ -940,7 +1097,7 @@ describe("the desktop app's own server at launch", { concurrent: false }, () => 
         JSON.stringify({ environmentId: "environment-mine", label: "This Mac" }),
       ],
     ]);
-    const world = { up: false, saved };
+    const world = { up: false, port: 42123, saved, addresses: [] as string[] };
     vi.stubGlobal("window", {
       location: { href: "t3code://app/", origin: "t3code://app" },
       localStorage: {
@@ -954,8 +1111,8 @@ describe("the desktop app's own server at launch", { concurrent: false }, () => 
           {
             id: PRIMARY_LOCAL_ENVIRONMENT_ID,
             label: "This Mac",
-            httpBaseUrl: "http://127.0.0.1:42123/",
-            wsBaseUrl: "ws://127.0.0.1:42123/",
+            httpBaseUrl: `http://127.0.0.1:${world.port}/`,
+            wsBaseUrl: `ws://127.0.0.1:${world.port}/`,
           },
         ],
       },
@@ -980,6 +1137,11 @@ describe("the desktop app's own server at launch", { concurrent: false }, () => 
         Stream.runForEach((entries) =>
           Effect.sync(() => {
             seen.push(entries.map(({ target }) => `${target.environmentId} ${target.label}`));
+            for (const { target } of entries) {
+              if (target._tag === "PrimaryConnectionTarget") {
+                world.addresses.push(target.httpBaseUrl);
+              }
+            }
           }),
         ),
         Effect.forkChild,
@@ -1009,6 +1171,31 @@ describe("the desktop app's own server at launch", { concurrent: false }, () => 
         yield* TestClock.adjust("4 seconds");
         expect(seen.at(-1)).toEqual(["environment-mine Renamed Mac"]);
         expect(world.saved.get("t3code:desktop-primary-identity")).toContain("Renamed Mac");
+      }),
+    );
+  });
+
+  it.effect("stays while it starts again on another port", () => {
+    const { world, seen, follow, provide } = launch({
+      hostId: () => "environment-mine",
+      answer: "environment-mine",
+    });
+    return provide(
+      Effect.gen(function* () {
+        world.up = true;
+        yield* follow;
+        yield* TestClock.adjust("4 seconds");
+        expect(seen.at(-1)).toEqual(["environment-mine Renamed Mac"]);
+        world.up = false;
+        world.port = 42125;
+        yield* TestClock.adjust("70 seconds");
+        // An empty list would delete its saved chats and the drafts typed for it.
+        expect(seen).not.toContainEqual([]);
+        expect(world.addresses.at(-1)).toBe("http://127.0.0.1:42123/");
+        world.up = true;
+        yield* TestClock.adjust("4 seconds");
+        expect(seen).not.toContainEqual([]);
+        expect(world.addresses.at(-1)).toBe("http://127.0.0.1:42125/");
       }),
     );
   });
@@ -1051,6 +1238,11 @@ describe("the desktop app's own server at launch", { concurrent: false }, () => 
 });
 
 describe("desktop and visibility wakeups", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
   it("maps OS resume, screen unlock, and network changes to fast supervisor wakeups", () => {
     expect(mapDesktopConnectionWakeup("resume")).toBe("application-active-reconnect");
     expect(mapDesktopConnectionWakeup("unlock-screen")).toBe("application-active-probe");
@@ -1068,4 +1260,33 @@ describe("desktop and visibility wakeups", () => {
     // A hidden Mac window keeps its sockets; sleep and network changes come from the OS.
     expect(webVisibilityWakeup(1_000, 1_000 + 60 * 60_000, true)).toBe("application-active");
   });
+
+  it.effect("counts the hours a laptop slept as time away from the tab", () =>
+    Effect.gen(function* () {
+      const listening = yield* Deferred.make<void>();
+      const page = Object.assign(new EventTarget(), { visibilityState: "visible" });
+      const addEventListener = page.addEventListener.bind(page);
+      page.addEventListener = (...args: Parameters<EventTarget["addEventListener"]>) => {
+        addEventListener(...args);
+        Deferred.doneUnsafe(listening, Effect.void);
+      };
+      vi.stubGlobal("document", page);
+      vi.stubGlobal("window", new EventTarget());
+      // Outside Windows this clock stands still while the computer sleeps.
+      vi.spyOn(performance, "now").mockReturnValue(1_000);
+      const show = (visibilityState: "visible" | "hidden") => {
+        page.visibilityState = visibilityState;
+        page.dispatchEvent(new Event("visibilitychange"));
+      };
+
+      const wakeups = yield* Wakeups.ConnectionWakeups;
+      const first = yield* wakeups.changes.pipe(Stream.runHead, Effect.forkChild);
+      yield* Deferred.await(listening);
+      show("hidden");
+      yield* TestClock.adjust("8 hours");
+      show("visible");
+
+      expect(yield* Fiber.join(first)).toEqual(Option.some("application-active-reconnect"));
+    }).pipe(Effect.provide(layerWakeups)),
+  );
 });

@@ -59,6 +59,14 @@ import { TestClock } from "effect/testing";
 
 The id allocator can still expose domain-specific helpers such as `newRunId` or `newNodeId`, but those helpers should be implemented on top of `Random` so test layers can produce deterministic values without mocking orchestration logic.
 
+## Faults
+
+A test that kills, stops or starves the server boots the real one from `testkit/FaultHarness.ts` with a scripted model, on a copy of the database as it was at one exact commit. A command-line runner looks for what no single test does. It takes minutes, so the suite holds only the moments that once went wrong.
+
+- `runFaultSweep.ts` plays one scenario and breaks it after every commit in turn: `node src/orchestration-v2/testkit/runFaultSweep.ts kill delegate`, from `apps/server`. Its header lists the faults.
+
+Put `TMPDIR` on a fast disk. Not covered: real provider programs, account limits, and the look of a client. Its clients follow chats, not the sidebar.
+
 ## Generic Replay Runtime
 
 Replay must be provider-neutral. Codex NDJSON fixtures are one provider's transcript format, not the framework itself.

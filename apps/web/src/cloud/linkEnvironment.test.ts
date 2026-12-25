@@ -561,13 +561,18 @@ describe("web cloud link environment client", () => {
     "the wizard's explicit Turn on action includes a missing relay client without another confirmation",
     () =>
       Effect.gen(function* () {
-        const fetchMock = vi.fn().mockResolvedValue(Response.json({ malformed: true }));
+        const steps: string[] = [];
+        const fetchMock = vi.fn().mockImplementation(async () => {
+          steps.push("link");
+          return Response.json({ malformed: true });
+        });
         vi.stubGlobal("fetch", fetchMock);
         yield* withServices(
           linkPrimaryEnvironmentToCloud({
             target: TARGET,
             clerkToken: "clerk-token",
             installRelayClient: true,
+            onInstalling: (installing) => steps.push(installing ? "installing" : "installed"),
           }),
           {
             status: { status: "missing", version: "test-version" },
@@ -586,8 +591,50 @@ describe("web cloud link environment client", () => {
         ).pipe(Effect.flip);
         expect(relayClientInstallDialog.requestConfirmation).not.toHaveBeenCalled();
         expect(relayClientInstallDialog.finish).toHaveBeenCalledOnce();
+        // The controller's time limit stands still in between.
         // Reaching the relay challenge proves installation finished; no real network is used.
-        expect(fetchMock).toHaveBeenCalledOnce();
+        expect(steps).toEqual(["installing", "installed", "link"]);
       }),
+  );
+
+  it.effect("does not start downloading the relay client if cancelled during confirmation", () =>
+    Effect.gen(function* () {
+      const confirmStarted = deferred<void>();
+      const confirm = deferred<boolean>();
+      relayClientInstallDialog.requestConfirmation.mockImplementationOnce(() => {
+        confirmStarted.resolve();
+        return confirm.promise;
+      });
+      let current = true;
+      const fiber = yield* Effect.forkChild(
+        withServices(
+          linkPrimaryEnvironmentToCloud({
+            target: TARGET,
+            clerkToken: "clerk-token",
+            isCurrent: () => current,
+          }),
+          {
+            status: { status: "missing", version: "test-version" },
+            installEvents: [
+              {
+                type: "complete",
+                status: {
+                  status: "available",
+                  version: "test-version",
+                  executablePath: "/test/relay-client",
+                  source: "managed",
+                },
+              },
+            ],
+          },
+        ),
+      );
+      yield* Effect.promise(() => confirmStarted.promise);
+      current = false;
+      confirm.resolve(true);
+      const exit = yield* Fiber.await(fiber);
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect(relayClientInstallDialog.finish).not.toHaveBeenCalled();
+    }),
   );
 });

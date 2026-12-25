@@ -57,6 +57,8 @@ export class HarnessDefaultsError extends Schema.TaggedError<HarnessDefaultsErro
   },
 ) {
   override get message(): string {
-    return `Could not ${this.operation} harness defaults.`;
+    return this.operation === "write"
+      ? "The harness defaults could not be saved. Check that the disk is not full, then try again."
+      : "The harness defaults could not be read. Try again.";
   }
 }

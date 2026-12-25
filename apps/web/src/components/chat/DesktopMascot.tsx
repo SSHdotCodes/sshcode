@@ -3,6 +3,7 @@ import type { HarnessMascotState } from "@t3tools/shared/harnessMascots";
 import { HarnessMascot } from "../HarnessMascot";
 import { MascotCompanion } from "../MascotCompanion";
 import type { MascotMoment } from "@t3tools/client-runtime/mascot-moments";
+import { useChatCanvas } from "./ChatCanvasContext";
 import styles from "../MascotCompanion.module.css";
 
 const KEY = "sshcode.desktop-mascot";
@@ -45,7 +46,8 @@ export function DesktopMascot({
   readonly moment?: MascotMoment | null;
 }) {
   const { enabled } = useDesktopMascotPreference();
-  return enabled ? (
+  const covered = useChatCanvas()?.mascotCovered ?? false;
+  return enabled && !covered ? (
     // Global hook for the existing gutter and Discord skin styles.
     <div className={`desktop-harness-mascot ${styles.gutter}`}>
       {moment ? (

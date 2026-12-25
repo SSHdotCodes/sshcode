@@ -80,19 +80,23 @@ describe("requestLatencyState", () => {
     expect(getSlowRpcAckRequests()).toEqual([]);
   });
 
-  it("gives provider updates a longer threshold before warning", () => {
-    trackRpcRequestSent("1", WS_METHODS.serverUpdateProvider, "server.updateProvider · env-1");
+  it("gives a check of all agents a longer threshold before warning", () => {
+    const tag = "server.refreshProviders · env-1";
+    trackRpcRequestSent("1", WS_METHODS.serverRefreshProviders, tag);
     vi.advanceTimersByTime(LONG_RUNNING_RPC_ACK_THRESHOLD_MS - 1);
     expect(getSlowRpcAckRequests()).toEqual([]);
 
     vi.advanceTimersByTime(1);
     expect(getSlowRpcAckRequests()).toMatchObject([
-      {
-        requestId: "1",
-        tag: "server.updateProvider · env-1",
-        thresholdMs: LONG_RUNNING_RPC_ACK_THRESHOLD_MS,
-      },
+      { requestId: "1", tag, thresholdMs: LONG_RUNNING_RPC_ACK_THRESHOLD_MS },
     ]);
+  });
+
+  it("never calls an update slow: it answers when the install is done and shows its own progress", () => {
+    trackRpcRequestSent("1", WS_METHODS.serverUpdateProvider, "server.updateProvider · env-1");
+    trackRpcRequestSent("2", WS_METHODS.serverUpdateServer);
+    vi.advanceTimersByTime(LONG_RUNNING_RPC_ACK_THRESHOLD_MS * 10);
+    expect(getSlowRpcAckRequests()).toEqual([]);
   });
 
   it("evicts the oldest pending requests once the tracker reaches capacity", () => {

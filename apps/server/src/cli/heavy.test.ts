@@ -87,6 +87,11 @@ const spawnCli = (
 };
 
 const nodeScript = (script: string) => [process.execPath, "-e", script] as const;
+/** A command that writes `ready` once it can see `release`, and ends when that file is there. */
+const holdUntil = (ready: string, release: string) =>
+  nodeScript(
+    `const fs=require("fs");const done=()=>{if(fs.existsSync(${JSON.stringify(release)}))process.exit(0)};fs.watch(${JSON.stringify(NodePath.dirname(release))},done);done();fs.writeFileSync(${JSON.stringify(ready)},"");setInterval(()=>{},1000)`,
+  );
 // oxlint-disable-next-line t3code/no-global-process-runtime -- process-boundary test is host-specific.
 const isLinux = process.platform === "linux";
 
@@ -315,15 +320,7 @@ describe("t3 heavy lock-file CLI", () => {
 
     const ready = NodePath.join(root, "ready");
     const release = NodePath.join(root, "release");
-    const holder = spawnCli(
-      [
-        "--",
-        ...nodeScript(
-          `const fs=require("fs");fs.writeFileSync(${JSON.stringify(ready)},"");fs.watch(${JSON.stringify(root)},(e,f)=>{if(f==="release")process.exit(0)});setInterval(()=>{},1000)`,
-        ),
-      ],
-      env,
-    );
+    const holder = spawnCli(["--", ...holdUntil(ready, release)], env);
     await waitForFile(ready);
     const waiter = spawnCli(["--", ...nodeScript("process.exit(0)")], env);
     const waiterSawWait = new Promise<void>((resolve) => {
@@ -354,15 +351,7 @@ describe("t3 heavy lock-file CLI", () => {
     const ready = NodePath.join(root, "ready");
     const release = NodePath.join(root, "release");
     const marker = NodePath.join(root, "waiter-ran");
-    const holder = spawnCli(
-      [
-        "--",
-        ...nodeScript(
-          `const fs=require("fs");fs.writeFileSync(${JSON.stringify(ready)},"");fs.watch(${JSON.stringify(root)},(e,f)=>{if(f==="release")process.exit(0)});setInterval(()=>{},1000)`,
-        ),
-      ],
-      env,
-    );
+    const holder = spawnCli(["--", ...holdUntil(ready, release)], env);
     await waitForFile(ready);
     const waiter = spawnCli(
       ["--", ...nodeScript(`require("fs").writeFileSync(${JSON.stringify(marker)},"ran")`)],
@@ -411,15 +400,7 @@ describe("t3 heavy lock-file CLI", () => {
       const env = cliEnv(root, 1);
       const ready = NodePath.join(root, "ready");
       const release = NodePath.join(root, "release");
-      const holder = spawnCli(
-        [
-          "--",
-          ...nodeScript(
-            `const fs=require("fs");fs.writeFileSync(${JSON.stringify(ready)},"");fs.watch(${JSON.stringify(root)},(e,f)=>{if(f==="release")process.exit(0)});setInterval(()=>{},1000)`,
-          ),
-        ],
-        env,
-      );
+      const holder = spawnCli(["--", ...holdUntil(ready, release)], env);
       await waitForFile(ready);
       const waiter = spawnCli(["--", ...nodeScript("process.exit(0)")], env);
       const waiting = new Promise<string>((resolve) => {
@@ -482,15 +463,7 @@ describe("t3 heavy lock-file CLI", () => {
 
     const ready = NodePath.join(root, "held-ready");
     const release = NodePath.join(root, "release-holder");
-    const holder = spawnCli(
-      [
-        "--",
-        ...nodeScript(
-          `const fs=require("fs");fs.writeFileSync(${JSON.stringify(ready)},"");fs.watch(${JSON.stringify(root)},(e,f)=>{if(f==="release-holder")process.exit(0)});setInterval(()=>{},1000)`,
-        ),
-      ],
-      cliEnv(root, 1),
-    );
+    const holder = spawnCli(["--", ...holdUntil(ready, release)], cliEnv(root, 1));
     await waitForFile(ready);
     const missingPath = NodePath.join(root, "no-such-command");
     const missing = await spawnCli(["--", missingPath], cliEnv(root, 1)).closed;

@@ -1,11 +1,21 @@
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
-import { EnvironmentId, type KeybindingRule, type ServerConfig } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  type KeybindingRule,
+  type ServerConfig,
+} from "@t3tools/contracts";
 import { compileResolvedKeybindingsConfig } from "@t3tools/shared/keybindings";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { resolveShortcutCommand } from "../keybindings";
-import { createShortcutKeybindingsAtom } from "./server";
+import { pendingSettingsAtom } from "./pendingSettings";
+import {
+  chatListTabsEnabledAtom,
+  createShortcutKeybindingsAtom,
+  environmentServerConfigsAtom,
+} from "./server";
 
 const PRIMARY = EnvironmentId.make("primary");
 const A = EnvironmentId.make("a");
@@ -154,4 +164,29 @@ describe("createShortcutKeybindingsAtom", () => {
       }
     },
   );
+});
+
+it("chat list tabs follow the switch before any computer has answered", () => {
+  const withTabs = (chatListTabsEnabled: boolean, chatListTabsChangedAt: number) =>
+    ({
+      settings: { ...DEFAULT_SERVER_SETTINGS, chatListTabsEnabled, chatListTabsChangedAt },
+    }) as ServerConfig;
+  const registry = AtomRegistry.make({
+    initialValues: [
+      [
+        environmentServerConfigsAtom,
+        new Map([
+          [A, withTabs(true, 5)],
+          [B, withTabs(false, 2)],
+        ]),
+      ],
+    ],
+  });
+  registries.push(registry);
+  const edits = pendingSettingsAtom(B);
+  expect(registry.get(chatListTabsEnabledAtom)).toBe(true);
+  registry.set(edits, [{ chatListTabsEnabled: false }]);
+  expect(registry.get(chatListTabsEnabledAtom)).toBe(false);
+  registry.set(edits, [{ chatListTabsEnabled: false }, { chatListTabsEnabled: true }]);
+  expect(registry.get(chatListTabsEnabledAtom)).toBe(true);
 });

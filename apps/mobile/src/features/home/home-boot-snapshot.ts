@@ -63,12 +63,28 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+/**
+ * What a Home row draws straight from its source: without them the first frame lacks each
+ * row's reply line, name and picture, and the list grows once the stored chats load. Plain
+ * JSON values only; a date would come back as text.
+ */
+const ROW_SOURCE_FIELDS = [
+  "replyPreview",
+  "replyAttention",
+  "latestRequest",
+  "boxName",
+  "boxFace",
+  "comparison",
+] as const satisfies ReadonlyArray<keyof EnvironmentThreadShell["source"]>;
+
 function compactThreadShell(thread: EnvironmentThreadShell): EnvironmentThreadShell {
   // Strip heavy source payload so Frame-1 boot snapshot stays compact.
-  const { source: _source, ...rest } = thread;
+  const { source, ...rest } = thread;
   return {
     ...rest,
-    source: {} as EnvironmentThreadShell["source"],
+    source: Object.fromEntries(
+      ROW_SOURCE_FIELDS.flatMap((field) => (source[field] == null ? [] : [[field, source[field]]])),
+    ) as unknown as EnvironmentThreadShell["source"],
   };
 }
 
@@ -196,6 +212,7 @@ export function homeFirstScreenSignature(snapshot: BootSnapshotHomeFirstScreen):
       raw.branch ?? "",
       runtime?.status ?? "",
       latestRun?.status ?? "",
+      JSON.stringify(raw.source),
     ].join(":");
   });
   return [

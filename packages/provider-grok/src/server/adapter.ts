@@ -3,6 +3,7 @@ import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import {
   XAiPromptFailureText,
   isXAiTaskCompletedWakeNotification,
+  isXAiWakeReportNotification,
   xAiRateLimitedErrorCode,
 } from "./xaiAcpExtension.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -61,6 +62,7 @@ import {
   makeXAiExitPlanModeCapturedResponse,
   normalizeXAiAcpToolCallState,
   registerXAiBackgroundTaskTracking,
+  registerXAiMcpServerStatus,
   XAiAskUserQuestionRequest,
   XAiExitPlanModeRequest,
 } from "./xaiAcpExtension.ts";
@@ -159,6 +161,7 @@ const registerGrokAcpExtensions: NonNullable<AcpAdapterV2Flavor["registerExtensi
   const { runtime, requestUserInput, captureProposedPlan, lastProposedPlanMarkdown } = context;
   return registerXAiBackgroundTaskTracking(runtime, context.applyBackgroundTaskMutation).pipe(
     Effect.andThen(registerXAiSessionUpdates(context)),
+    Effect.andThen(registerXAiMcpServerStatus(runtime, context.reportMcpServer)),
     Effect.andThen(registerGrokAskUserQuestionExtensions({ runtime, requestUserInput })),
     Effect.andThen(
       registerGrokExitPlanModeExtensions({
@@ -200,7 +203,8 @@ const registerGrokExitPlanModeExtensions = ({
     { discard: true },
   );
 
-const registerGrokAskUserQuestionExtensions = ({
+/** Shows Grok's own question tool as a question card and hands the answer back. */
+export const registerGrokAskUserQuestionExtensions = ({
   runtime,
   requestUserInput,
 }: Pick<AcpAdapterV2ExtensionContext, "runtime" | "requestUserInput">) =>
@@ -209,17 +213,11 @@ const registerGrokAskUserQuestionExtensions = ({
     (method) =>
       runtime.handleExtRequest(method, XAiAskUserQuestionRequest, (params, requestContext) => {
         const identity = extractXAiAskUserQuestionIdentity(params);
-        const questions = extractXAiAskUserQuestions(params).map((question) => ({
-          id: question.id,
-          header: question.header,
-          question: question.question,
-          options: [...question.options],
-        }));
         return requestUserInput(
           {
             nativeItemId: `${identity.sessionId}:xai-question:${identity.toolCallId}`,
             nativeRequestId: identity.toolCallId,
-            questions,
+            questions: extractXAiAskUserQuestions(params),
           },
           requestContext,
         ).pipe(
@@ -438,6 +436,7 @@ export function makeGrokAcpAdapterFlavor(
     // fire-and-forget subagents survive the steer (E1 harness confirmed the
     // Grok CLI accepts a concurrent session/prompt in that state).
     preserveRuntimeOnSettledInterrupt: true,
+    reportsQuietModel: true,
     // Grok ACP initialize reports promptCapabilities.image:false but the agent
     // still accepts image content blocks (verified with real screenshots).
     extractContextUsage(notification, session) {
@@ -528,6 +527,9 @@ export function makeGrokAcpAdapterFlavor(
     ],
     isPersistentBackgroundTool: isXAiPersistentMonitor,
     isProviderWakeNotification: isXAiTaskCompletedWakeNotification,
+    isProviderWakeReport: isXAiWakeReportNotification,
+    wakeOnDetachedRequest: true,
+    subagentsAskUnderOwnSession: true,
     deferFinalizeForBackgroundWork: true,
     enablePostSettleContinuation: true,
     waitForWakeOutput: true,

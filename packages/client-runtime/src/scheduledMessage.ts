@@ -31,7 +31,7 @@ export function scheduledTaskRunAction(
   if (task.schedule.type !== "once") return { label: "Run now", done: false };
   if (task.lastRunStatus === "succeeded" && task.nextRunAt === null)
     return { label: "Already sent", done: true };
-  return { label: task.lastRunStatus === "failed" ? "Retry delivery" : "Send now", done: false };
+  return { label: task.lastRunStatus === "failed" ? "Send again" : "Send now", done: false };
 }
 
 /** What is still scheduled in its own order, and one-time tasks that are over, newest first. */

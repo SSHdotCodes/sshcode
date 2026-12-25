@@ -135,6 +135,13 @@ export const ConnectionRegistration = Schema.Union([
 ]);
 export type ConnectionRegistration = typeof ConnectionRegistration.Type;
 
+export class OfflinePlatformRegistration extends Schema.TaggedClass<OfflinePlatformRegistration>()(
+  "OfflinePlatformRegistration",
+  {
+    target: BearerConnectionTarget,
+  },
+) {}
+
 /**
  * Platform-managed registrations are reconciled from the host (the desktop
  * bootstrap IPC) rather than persisted by the user. They cover the primary
@@ -142,20 +149,25 @@ export type ConnectionRegistration = typeof ConnectionRegistration.Type;
  * alongside it (e.g. a parallel WSL backend). The primary stays on same-origin
  * cookie auth (`PrimaryConnectionRegistration`); secondary local backends live
  * on a separate loopback origin and authenticate with a bearer token minted
- * from their bootstrap credential (`BearerConnectionRegistration`).
+ * from their bootstrap credential (`BearerConnectionRegistration`), or stay
+ * registered without an address or credential (`OfflinePlatformRegistration`)
+ * while restarting or moving ports so saved chats and drafts are kept without
+ * dialing an abandoned port.
  */
 export const PlatformConnectionRegistration = Schema.Union([
   PrimaryConnectionRegistration,
   BearerConnectionRegistration,
+  OfflinePlatformRegistration,
 ]);
 export type PlatformConnectionRegistration = typeof PlatformConnectionRegistration.Type;
 
 export function connectionRegistrationCatalogEntry(
-  registration: ConnectionRegistration | PrimaryConnectionRegistration,
+  registration: ConnectionRegistration | PlatformConnectionRegistration,
 ): ConnectionCatalogEntry {
   switch (registration._tag) {
     case "PrimaryConnectionRegistration":
     case "RelayConnectionRegistration":
+    case "OfflinePlatformRegistration":
       return {
         target: registration.target,
         profile: Option.none(),

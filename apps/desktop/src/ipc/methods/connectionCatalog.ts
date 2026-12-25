@@ -13,7 +13,7 @@ export const getConnectionCatalog = DesktopIpc.makeIpcMethod({
   result: Schema.NullOr(Schema.String),
   handler: Effect.fn("desktop.ipc.connectionCatalog.get")(function* () {
     const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
-    return Option.getOrNull(yield* store.get);
+    return Option.getOrNull(yield* store.getForWindow);
   }),
 });
 

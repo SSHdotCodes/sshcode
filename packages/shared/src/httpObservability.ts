@@ -2,41 +2,19 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Headers from "effect/http/Headers";
 
+import { redactUrls } from "./secretText.ts";
+
 export const layer = Layer.effect(
   Headers.CurrentRedactedNames,
   Effect.map(Headers.CurrentRedactedNames, (names) => [...names, "dpop"]),
 );
 
-const sensitiveQueryName = (name: string) => {
-  let decoded = name;
-  try {
-    decoded = decodeURIComponent(name.replace(/\+/g, " "));
-  } catch {
-    return true;
-  }
-  return /(?:token|ticket|signature|credential|secret|password|authorization|proof|api.?key|^sig$|^code$|^dpop$|^auth$|^key$)/i.test(
-    decoded,
-  );
-};
-
-const URL_MARKER = /\/api\/|:\/\/|[?&]/iu;
+const URL_MARKER = /\/api\/|:\/\/|[?&#]|hooks\.slack\.com|api\.telegram\.org/iu;
 
 /** Safe for relative request targets and absolute outgoing signed URLs. */
-export const redactHttpUrl = (value: string): string => {
-  // Span names, IDs and most SQL carry none of what the replacements below look for.
-  if (!URL_MARKER.test(value)) return value;
-  return value
-    .replace(
-      /(\/api\/(?:assets|attachments\/upload|webhooks|debug-log)\/)[^/?#\s]+/gi,
-      "$1[REDACTED]",
-    )
-    .replace(/(\/api\/debug-log\/)[^?#\s]+/gi, "$1[REDACTED]")
-    .replace(/(\/api\/hooks\/[^/?#\s]+\/)[^/?#\s]+/gi, "$1[REDACTED]")
-    .replace(/(https?:\/\/)[^/@\s]+@/gi, "$1[REDACTED]@")
-    .replace(/([?&])([^=&#\s]+)=([^&#\s]*)/g, (match, separator: string, name: string) =>
-      sensitiveQueryName(name) ? `${separator}${name}=[REDACTED]` : match,
-    );
-};
+export const redactHttpUrl = (value: string): string =>
+  // Span names, IDs and most SQL carry none of what the rules look for.
+  URL_MARKER.test(value) ? redactUrls(value) : value;
 
 /** Redact before handing attributes to either the local tracer or its OTLP delegate. */
 export const redactHttpAttribute = (

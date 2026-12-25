@@ -121,7 +121,7 @@ describe("sending while attachments upload", () => {
       readImage: async () => "unused",
       readFileBlockReason: () => reason,
     });
-    reason = "This server does not support file attachments.";
+    reason = "This computer does not take files yet. Update SSHCode on it.";
     gate.resolve();
     const result = await prepared;
     expect(result._tag).toBe("Failure");
@@ -165,7 +165,7 @@ describe("sends that need uploads first", () => {
           [file.id]: { status: "failed", environmentId, reason: "Upload failed" },
         },
       }),
-    ).toBe("Retry or remove the failed attachment");
+    ).toBe("Try the failed attachment again or remove it");
     expect(
       composerSendUploadBlockReason({
         ...input,

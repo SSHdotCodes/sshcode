@@ -113,6 +113,7 @@ async function setup(h264 = false, { unauthorized = 0 } = {}) {
     primes++;
     return Promise.resolve(new Response("prime"));
   });
+  const sent: Uint8Array[] = [];
   const sockets: Array<{ onmessage?: (event: { data: ArrayBuffer }) => void }> = [];
   vi.stubGlobal(
     "WebSocket",
@@ -123,7 +124,9 @@ async function setup(h264 = false, { unauthorized = 0 } = {}) {
         sockets.push(this);
       }
       onmessage?: (event: { data: ArrayBuffer }) => void;
-      send() {}
+      send(message: Uint8Array) {
+        sent.push(message);
+      }
       close() {}
     },
   );
@@ -164,6 +167,11 @@ async function setup(h264 = false, { unauthorized = 0 } = {}) {
   return {
     images,
     view,
+    keysSent: () =>
+      sent.flatMap((message) => {
+        const { type, usage } = JSON.parse(new TextDecoder().decode(message.subarray(1)));
+        return usage === undefined ? [] : [`${type} ${usage}`];
+      }),
     configure() {
       const json = new TextEncoder().encode(
         JSON.stringify({ width: 400, height: 800, orientation: "portrait" }),
@@ -300,4 +308,31 @@ it("recovers from an expired ticket at once and without an error", async () => {
   });
   expect(renderer!.root.findAllByProps({ role: "alert" })).toHaveLength(0);
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it("releases held keys when the window loses the keyboard and when Command is let go", async () => {
+  const { configure, keysSent } = await setup();
+  await act(async () => configure());
+  const surface = renderer!.root.findByProps({ role: "application" }).props;
+  const key = (code: string, key: string, metaKey = false) => ({
+    target: surface,
+    currentTarget: surface,
+    code,
+    key,
+    metaKey,
+    nativeEvent: { code, key },
+    preventDefault() {},
+  });
+
+  // Control and an arrow switch to another desktop, which gets the release instead.
+  surface.onKeyDown(key("ControlLeft", "Control"));
+  surface.onBlur({ target: surface, currentTarget: surface });
+  expect(keysSent()).toEqual(["down 224", "up 224"]);
+  surface.onBlur({ target: surface, currentTarget: surface });
+  expect(keysSent()).toHaveLength(2);
+
+  // macOS never reports the release of a letter that was pressed with Command.
+  surface.onKeyDown(key("KeyR", "r", true));
+  surface.onKeyUp(key("MetaLeft", "Meta"));
+  expect(keysSent().slice(2)).toEqual(["down 21", "up 21", "up 227"]);
 });

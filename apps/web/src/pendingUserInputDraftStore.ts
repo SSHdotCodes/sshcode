@@ -29,7 +29,7 @@ type SavedDrafts = Pick<
   "answersByRequestKey" | "questionIndexByRequestKey"
 >;
 
-/** A card answered on another device never reports back here, so only the latest are saved. */
+/** A card answered elsewhere stays until its chat is opened here, so only the latest are saved. */
 const MAX_SAVED_REQUESTS = 50;
 
 const latest = <T>(byRequestKey: Record<string, T>): Record<string, T> =>

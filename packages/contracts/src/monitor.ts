@@ -65,9 +65,21 @@ export const MonitorStartResult = Schema.Struct({
   warning: Schema.optionalKey(Schema.String),
 });
 export const MonitorStopResult = Schema.Struct({ stopped: Schema.Boolean });
+/** For an agent: when nothing was stopped, what does run in its chat. */
+export const MonitorStopAnswer = Schema.Struct({
+  ...MonitorStopResult.fields,
+  running: Schema.optionalKey(Schema.Array(Schema.String)),
+});
+/** The caller's own monitors, without the options left at their defaults. */
 export const MonitorListResult = Schema.Struct({
   monitors: Schema.Array(
-    MonitorInfo.mapFields((fields) => ({ ...fields, threadId: Schema.optionalKey(ThreadId) })),
+    MonitorInfo.mapFields(({ threadId: _threadId, startedAt: _startedAt, ...fields }) => ({
+      ...fields,
+      /** Time since it started, such as "45s", "12m" or "3h". */
+      age: Schema.String,
+      timeoutMs: Schema.optionalKey(Schema.Number),
+      persistent: Schema.optionalKey(Schema.Boolean),
+    })),
   ),
   /** Set when the list is unchanged since the caller's last check. */
   notice: Schema.optional(Schema.String),

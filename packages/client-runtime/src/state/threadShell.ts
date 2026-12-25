@@ -13,9 +13,10 @@ import {
   isLiveSubagentShell,
   isModelManagerThreadId,
   isProviderNativeSubagentThread,
-  SECRET_REQUEST_TURN_ITEM_ID_PREFIX,
 } from "@t3tools/contracts";
+import { subagentWaitsOn } from "@t3tools/shared/agentAwareness";
 import { nativeSubagentActivity } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { shownRunStatus } from "@t3tools/shared/orchestrationV2ThreadError";
 import { isPersonMessage } from "@t3tools/shared/teamBoardNote";
 import * as DateTime from "effect/DateTime";
 import { Atom } from "effect/reactivity";
@@ -117,46 +118,7 @@ const EMPTY_THREAD_REFS_BY_PROJECT: ReadonlyMap<
   ReadonlyArray<ScopedThreadRef>
 > = new Map();
 
-// An async question outlives the subagent's run, but once that run ends the
-// parent is no longer waiting on the answer, so it stops counting as input.
-// The activity run stays set when a follow-up is queued behind a blocked run;
-// older servers omit it, so fall back to the latest run's status.
-const isChildRunLive = (
-  thread: Pick<OrchestrationV2ThreadShell, "activityRunStatus" | "status">,
-) =>
-  thread.activityRunStatus !== undefined
-    ? thread.activityRunStatus !== null
-    : thread.status === "preparing" ||
-      thread.status === "starting" ||
-      thread.status === "running" ||
-      thread.status === "waiting";
-
-/**
- * Who a subagent's live run waits on, for every place that says so. An approval or
- * a key is the user's to give. A delegated subagent's question (forked from a
- * workflow node, or running on another computer) goes to its lead, which answers
- * it or asks the user itself. Provider-native subagents ask on their parent.
- */
-export function subagentWaitsOn(
-  thread: OrchestrationV2ThreadShell,
-): PendingSubagentRequest | "lead" | null {
-  const request = thread.pendingRuntimeRequest;
-  if (
-    request == null ||
-    request.kind === "auth_refresh" ||
-    thread.lineage.relationshipToParent !== "subagent" ||
-    isProviderNativeSubagentThread(thread) ||
-    !isChildRunLive(thread)
-  ) {
-    return null;
-  }
-  if (request.kind !== "user_input") return "approval";
-  const delegated =
-    thread.forkedFrom?.type === "node" || thread.lineage.parentEnvironmentId !== undefined;
-  return delegated && !request.id.startsWith(SECRET_REQUEST_TURN_ITEM_ID_PREFIX)
-    ? "lead"
-    : "user_input";
-}
+export { subagentWaitsOn };
 
 function subagentRequest(thread: OrchestrationV2ThreadShell): PendingSubagentRequest | null {
   const waitsOn = subagentWaitsOn(thread);
@@ -871,7 +833,7 @@ export function createEnvironmentThreadShellAtoms(input: {
             (lineage.parentEnvironmentId ?? environmentId) === lead.environmentId &&
             thread.archivedAt === null &&
             thread.deletedAt === null &&
-            isLiveSubagentShell(thread)
+            isLiveSubagentShell({ ...thread, status: shownRunStatus(thread) })
           )
             next.push({
               environmentId,

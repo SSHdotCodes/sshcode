@@ -1,3 +1,4 @@
+import { privateNameNow, usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { findErrorTraceId } from "@t3tools/client-runtime/errors";
 import {
   type EnvironmentConnectionPresentation,
@@ -120,6 +121,7 @@ export function CloudEnvironmentConnectRows({
   };
 }) {
   const environmentsState = useRelayEnvironmentDiscovery();
+  const privateLabel = usePrivacyLabel();
   const registerEnvironment = useAtomCommand(environmentCatalog.register, {
     reportFailure: false,
   });
@@ -174,6 +176,7 @@ export function CloudEnvironmentConnectRows({
     environment: RelayClientEnvironmentRecord,
     options?: { readonly quiet?: boolean },
   ) => {
+    const name = privateNameNow("Computer", environment.environmentId, environment.label);
     if (
       discoveredCompatibilityError(
         environmentsState.environments.get(environment.environmentId)?.status,
@@ -194,8 +197,8 @@ export function CloudEnvironmentConnectRows({
           ? "T3 Connect route added"
           : "Computer added",
         description: savedWithoutRelay.has(environment.environmentId)
-          ? `${environment.label} falls back to T3 Connect when its other routes are unreachable.`
-          : `Connecting to ${environment.label} through T3 Connect.`,
+          ? `${name} falls back to T3 Connect when its other routes are unreachable.`
+          : `Connecting to ${name} through T3 Connect.`,
       });
       return true;
     }
@@ -460,7 +463,9 @@ export function CloudEnvironmentConnectRows({
             kind={machineKind}
             className="size-4 shrink-0 text-muted-foreground"
           />
-          <span className="min-w-0 flex-1 truncate text-sm font-medium">{environment.label}</span>
+          <span className="min-w-0 flex-1 truncate text-sm font-medium">
+            {privateLabel("Computer", environment.environmentId, environment.label)}
+          </span>
           <Tooltip>
             <TooltipTrigger
               render={<span tabIndex={0} />}
@@ -521,7 +526,9 @@ export function CloudEnvironmentConnectRows({
                 kind={machineKind}
                 className="size-4 shrink-0 text-muted-foreground"
               />
-              <p className="truncate text-sm font-medium">{environment.label}</p>
+              <p className="truncate text-sm font-medium">
+                {privateLabel("Computer", environment.environmentId, environment.label)}
+              </p>
             </div>
             <p
               className={cn(

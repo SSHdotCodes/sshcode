@@ -685,6 +685,9 @@ function LazyTooltipTrigger({
   // A lazy root has one trigger, so its open state is this trigger's.
   const open = use(LazyTooltipOpenContext) !== null;
   const state = { open };
+  // Only while open: a menu or popover on the same button marks it too, and an undefined here
+  // would take that mark away.
+  const openMark = open ? { "data-popup-open": "" } : undefined;
 
   const resolvedClassName = typeof className === "function" ? className(state) : className;
   const resolvedStyle = typeof style === "function" ? style(state) : style;
@@ -745,7 +748,7 @@ function LazyTooltipTrigger({
       ...restProps,
       ...elementProps,
       "data-slot": "tooltip-trigger",
-      "data-popup-open": open ? "" : undefined,
+      ...openMark,
       "data-trigger-disabled": disabled ? "" : undefined,
       [TOOLTIP_TRIGGER_ATTRIBUTE]: disabled ? undefined : "",
       ref: composeRefs(ref as Ref<HTMLElement> | undefined, elementProps.ref),
@@ -782,7 +785,7 @@ function LazyTooltipTrigger({
   const triggerProps = {
     ...restProps,
     "data-slot": "tooltip-trigger",
-    "data-popup-open": open ? "" : undefined,
+    ...openMark,
     "data-trigger-disabled": disabled ? "" : undefined,
     [TOOLTIP_TRIGGER_ATTRIBUTE]: disabled ? undefined : "",
     ref,

@@ -15,9 +15,17 @@ import {
 } from "./composer-editor-mentions";
 
 import { resolveShortcutCommand, type ShortcutEventLike } from "./keybindings";
-import { detectChatMentionTrigger, isComposerWhitespace } from "@t3tools/shared/composerTrigger";
+import {
+  detectComposerTokenTrigger as detectComposerTrigger,
+  type ComposerTokenTrigger as ComposerTrigger,
+} from "@t3tools/shared/composerTrigger";
 
-export type ComposerTriggerKind = "path" | "chat" | "pull-request" | "slash-command" | "skill";
+export {
+  parseStandaloneComposerSlashCommand,
+  replaceTextRange,
+} from "@t3tools/shared/composerTrigger";
+export { detectComposerTrigger, type ComposerTrigger };
+export type ComposerTriggerKind = ComposerTrigger["kind"];
 export type ComposerSlashCommand =
   | "model"
   | "secret"
@@ -27,13 +35,6 @@ export type ComposerSlashCommand =
   | "workflow"
   | "fork";
 export type ComposerSubmissionIntent = "foreground" | "background" | "alternate";
-
-export interface ComposerTrigger {
-  kind: ComposerTriggerKind;
-  query: string;
-  rangeStart: number;
-  rangeEnd: number;
-}
 
 export function isPathSuggestionCurrent(
   searchTarget: ComposerPathSearchTarget,
@@ -102,11 +103,21 @@ export function isComposerEnterShortcut(input: ComposerKeyInput): boolean {
   return input.event.key === "Enter" && composerShortcutCommand(input) !== null;
 }
 
+/** What a key would send. A key that is held down sends once: see `isHeldComposerSendKey`. */
 export function composerSubmissionIntentForKey(
   input: ComposerKeyInput,
 ): ComposerSubmissionIntent | null {
+  return input.event.repeat ? null : submissionIntentForPress(input);
+}
+
+/** Whether this is a send key still held down, whose repeats must not type into the next message. */
+export function isHeldComposerSendKey(input: ComposerKeyInput): boolean {
+  return input.event.repeat === true && submissionIntentForPress(input) !== null;
+}
+
+function submissionIntentForPress(input: ComposerKeyInput): ComposerSubmissionIntent | null {
   const { event } = input;
-  if (event.isComposing || event.keyCode === 229 || event.repeat) return null;
+  if (event.isComposing || event.keyCode === 229) return null;
   if (input.isSoftwareKeyboardOpen && event.key === "Enter" && !event.metaKey && !event.ctrlKey)
     return null;
   const command = composerShortcutCommand(input);
@@ -128,14 +139,6 @@ const isInlineTokenSegment = (segment: ComposerPromptSegment): boolean => segmen
 function clampCursor(text: string, cursor: number): number {
   if (!Number.isFinite(cursor)) return text.length;
   return Math.max(0, Math.min(text.length, Math.floor(cursor)));
-}
-
-function tokenStartForCursor(text: string, cursor: number): number {
-  let index = cursor - 1;
-  while (index >= 0 && !isComposerWhitespace(text[index] ?? "")) {
-    index -= 1;
-  }
-  return index + 1;
 }
 
 export function expandCollapsedComposerCursor(
@@ -307,51 +310,6 @@ export function isCollapsedCursorAdjacentToInlineToken(
   return false;
 }
 
-export function detectComposerTrigger(text: string, cursorInput: number): ComposerTrigger | null {
-  const cursor = clampCursor(text, cursorInput);
-  // `@[words with spaces]` describes a chat; its brackets outrank the word-sized tokens below.
-  const chat = detectChatMentionTrigger(text, cursor);
-  if (chat) return { ...chat, kind: "chat" };
-  const tokenStart = tokenStartForCursor(text, cursor);
-  const token = text.slice(tokenStart, cursor);
-  if (token.startsWith("/")) {
-    return {
-      kind: "slash-command",
-      query: token.slice(1),
-      rangeStart: tokenStart,
-      rangeEnd: cursor,
-    };
-  }
-  const pullRequestMatch = /^#([\p{L}\p{N}][\p{L}\p{N}_-]*)?$/u.exec(token);
-  if (pullRequestMatch) {
-    return {
-      kind: "pull-request",
-      query: pullRequestMatch[1] ?? "",
-      rangeStart: tokenStart,
-      rangeEnd: cursor,
-    };
-  }
-  const skillPrefix = /^\p{Sc}/u.exec(token);
-  if (skillPrefix) {
-    return {
-      kind: "skill",
-      query: token.slice(skillPrefix[0].length),
-      rangeStart: tokenStart,
-      rangeEnd: cursor,
-    };
-  }
-  if (!token.startsWith("@")) {
-    return null;
-  }
-
-  return {
-    kind: "path",
-    query: token.slice(1),
-    rangeStart: tokenStart,
-    rangeEnd: cursor,
-  };
-}
-
 /**
  * Length of the leading part of `pasted` that continues an `@` path query
  * typed at the end of `lineBefore`, the line's plain text up to the caret. A
@@ -383,26 +341,4 @@ export function composerStateAtPromptEnd(
       ? null
       : detectComposerTrigger(text, expandCollapsedComposerCursor(text, cursor)),
   };
-}
-
-export function parseStandaloneComposerSlashCommand(text: string): "plan" | "default" | null {
-  const match = /^\/(plan|default)\s*$/i.exec(text.trim());
-  if (!match) {
-    return null;
-  }
-  const command = match[1]?.toLowerCase();
-  if (command === "plan") return "plan";
-  return "default";
-}
-
-export function replaceTextRange(
-  text: string,
-  rangeStart: number,
-  rangeEnd: number,
-  replacement: string,
-): { text: string; cursor: number } {
-  const safeStart = Math.max(0, Math.min(text.length, rangeStart));
-  const safeEnd = Math.max(safeStart, Math.min(text.length, rangeEnd));
-  const nextText = `${text.slice(0, safeStart)}${replacement}${text.slice(safeEnd)}`;
-  return { text: nextText, cursor: safeStart + replacement.length };
 }

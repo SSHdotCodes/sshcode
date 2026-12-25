@@ -5,11 +5,13 @@ import {
   createRouter,
   RouterContextProvider,
 } from "@tanstack/react-router";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 import { makeThreadFixture, makeThreadProjectionFixture } from "../test-fixtures";
+import { whileSwitchingBranch } from "../state/branchSwitches";
 import ChatView from "./ChatView";
 
 const thread = makeThreadFixture();
@@ -115,4 +117,19 @@ it("still says so when the computer refuses", async () => {
   expect(composer.props.sendDisabledReason).toBe("This connection cannot change chats.");
   await act(async () => composer.props.onSend());
   expect(composer.props.isSendBusy).toBe(false);
+});
+
+it("keeps a message in the box while Git switches the chat's branch", async () => {
+  await render({ granted: true, pending: false, phase: "connected" });
+  expect(composer.props.sendDisabledReason).toBeNull();
+  let switched = () => {};
+  const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+  const switching = whileSwitchingBranch(key, () => new Promise((resolve) => (switched = resolve)));
+  await act(async () => {});
+  expect(composer.props.sendDisabledReason).toBe("Git is still switching the branch");
+  await act(async () => {
+    switched();
+    await switching;
+  });
+  expect(composer.props.sendDisabledReason).toBeNull();
 });

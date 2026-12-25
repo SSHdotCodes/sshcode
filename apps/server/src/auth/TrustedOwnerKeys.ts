@@ -76,12 +76,12 @@ function announceRemoved(keys: Iterable<string>): void {
 }
 
 /** Every change of the trusted keys: whoever lost trust is disconnected, then listeners run. */
-function adopt(next: Map<string, Trusted>): void {
+function adopt(next: Map<string, Trusted>, forceNotify = false): void {
   const before = trusted;
   trusted = next;
   const removed = [...before.keys()].filter((key) => !next.has(key));
   announceRemoved(removed);
-  if (removed.length > 0 || next.size !== before.size) changeListener?.();
+  if (forceNotify || removed.length > 0 || next.size !== before.size) changeListener?.();
 }
 
 function watchWhileListening(): void {
@@ -133,14 +133,18 @@ const fileStamp = (path: string) => {
 function readTrusted(path: string): Map<string, Trusted> {
   const next = new Map<string, Trusted>();
   let text: string;
+  const wasUnreadable = unreadable;
   unreadable = false;
+  const failed = (cause: unknown) => {
+    unreadable = true;
+    // Said once, although it is read again until it works.
+    if (!wasUnreadable)
+      process.emitWarning(`Trusted phone keys unreadable; none are trusted: ${String(cause)}`);
+  };
   try {
     text = NodeFS.readFileSync(path, "utf8");
   } catch (cause) {
-    if ((cause as { code?: unknown }).code !== "ENOENT") {
-      unreadable = true;
-      process.emitWarning(`Trusted phone keys unreadable; none are trusted: ${String(cause)}`);
-    }
+    if ((cause as { code?: unknown }).code !== "ENOENT") failed(cause);
     return next;
   }
   try {
@@ -170,8 +174,7 @@ function readTrusted(path: string): Map<string, Trusted> {
     }
     fileKnown = true;
   } catch (cause) {
-    unreadable = true;
-    process.emitWarning(`Trusted phone keys unreadable; none are trusted: ${String(cause)}`);
+    failed(cause);
   }
   return next;
 }
@@ -183,15 +186,21 @@ function readTrusted(path: string): Map<string, Trusted> {
 function refresh(force = false): void {
   if (file === undefined) return;
   const now = Date.now();
-  if (!force && now - checkedAt < RELOAD_CHECK_MS) return;
+  // Either way round: with the clock set back, a removal would wait until it caught up.
+  if (!force && Math.abs(now - checkedAt) < RELOAD_CHECK_MS) return;
   checkedAt = now;
   const stamp = fileStamp(file);
   if (unsaved && stamp === "missing") return;
   if (!force && stamp === loadedStamp) return;
   unsaved = false;
-  loadedStamp = stamp;
-  // Deleted or edited by hand: its live owner connections end too.
-  adopt(readTrusted(file));
+  const wasUnreadable = unreadable;
+  const next = readTrusted(file);
+  // A file that couldn't be read (too many open files, say) looks unchanged once it can be:
+  // without a stamp it is read again, or the phone would stay locked out.
+  loadedStamp = unreadable ? "" : stamp;
+  // Deleted or edited by hand: its live owner connections end too. Also notify when recovering
+  // from unreadable to empty, so listeners learn that the phone is gone.
+  adopt(next, wasUnreadable && !unreadable);
 }
 
 export const trustedOwnerKeysFile = (stateDir: string) => `${stateDir}/trusted-owner-keys.json`;
@@ -482,6 +491,8 @@ export function clearOwnerKeys(): boolean {
 
 /** Saves a list that trusts fewer phones. False when the file still holds the old one. */
 function writeFewer(next: Map<string, Trusted>): boolean {
+  // Listeners heard nothing while the file could not be read, so they hear of an empty list too.
+  const wasUnreadable = unreadable;
   // A missing file trusts nothing, so when the shorter list can't be written, deleting the file
   // still removes the phone.
   if (!write(next)) {
@@ -490,7 +501,7 @@ function writeFewer(next: Map<string, Trusted>): boolean {
     // list holds for as long as the server runs.
     if (!write(next)) unsaved = true;
   }
-  adopt(next);
+  adopt(next, wasUnreadable);
   return true;
 }
 

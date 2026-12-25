@@ -19,6 +19,11 @@ import * as MonitorService from "./MonitorService.ts";
  * monitor printing every minute or two cost a turn each time.
  */
 export const MONITOR_IDLE_WAKE_INTERVAL_MS = 120_000;
+/**
+ * Output that keeps coming, and that no wakeOn asked for, doubles the time to the next wake up to
+ * this: a job printing every minute overnight cost 30 turns an hour, all to read "still running".
+ */
+const MONITOR_LONGEST_WAKE_INTERVAL_MS = 10 * 60_000;
 // An idle monitor often prints its answer just before exiting. Give its exit
 // two seconds to join that output before spending a turn on progress alone.
 const MONITOR_EXIT_GRACE_MS = 2_000;
@@ -32,10 +37,29 @@ const deliveryRetry = Schedule.exponential("2 seconds").pipe(
 
 interface MonitorDeliveryState {
   lastDeliveredAt: number | null;
+  /** Least time from the last wake of the idle thread to the next. */
+  interval: number;
   latestSequence: number;
   held: Array<MonitorService.MonitorEvent>;
   timer: Fiber.Fiber<void> | null;
   retrying: Set<ReadonlyArray<MonitorService.MonitorEvent>>;
+}
+
+/**
+ * An event without the half characters that a limit left where it cut through an emoji. Codex never
+ * answers a message with one, so its chat would hang.
+ */
+function wellFormed(event: MonitorService.MonitorEvent): MonitorService.MonitorEvent {
+  const { summary, detail } = event.notification;
+  return {
+    ...event,
+    text: event.text.toWellFormed(),
+    notification: {
+      ...event.notification,
+      summary: summary.toWellFormed(),
+      ...(detail === undefined ? {} : { detail: detail.toWellFormed() }),
+    },
+  };
 }
 
 /** The latest held outputs and the end, if any, as one event, keeping the last one's identity. */
@@ -57,14 +81,13 @@ function combineEvents(
       notification: { ...last.notification, detail: [end, progress].filter(Boolean).join("\n") },
     };
   }
-  let detail = (
-    last.durable === true
-      ? events.filter((event) => event.notification.detail !== undefined).slice(-1)
-      : events
-  )
+  const details = events
     .map((event) => event.notification.detail ?? "")
-    .filter((part) => part.length > 0)
-    .join("\n");
+    .filter((part) => part.length > 0);
+  let detail =
+    last.durable === true && details.length > 1
+      ? `[earlier matches in the log]\n${details.at(-1)}`
+      : details.join("\n");
   const maxDetail = last.durable === true ? 2_000 : MAX_COMBINED_DETAIL;
   if (detail.length > maxDetail) {
     const tail = detail.slice(-maxDetail);
@@ -84,7 +107,8 @@ function combineEvents(
  * with its active steering and idle queue promotion.
  *
  * Ends, urgent notices and output for a busy thread go out immediately.
- * Idle progress waits briefly for the exit and respects the per-monitor interval.
+ * Idle progress waits briefly for the exit and respects the monitor's interval, which grows
+ * while output nobody asked for keeps coming and starts over after a quiet spell.
  * Further output joins the pending wake without moving its deadline.
  */
 export const layer = Layer.effectDiscard(
@@ -102,7 +126,7 @@ export const layer = Layer.effectDiscard(
       events: ReadonlyArray<MonitorService.MonitorEvent>,
     ) => {
       if (events.length === 0) return Effect.void;
-      const event = combineEvents(events);
+      const event = wellFormed(combineEvents(events));
       const acknowledgeAll = monitors.acknowledge(
         events.length === 1
           ? event
@@ -212,6 +236,7 @@ export const layer = Layer.effectDiscard(
           const key = `${event.threadId}\u0000${event.monitorId}`;
           const state: MonitorDeliveryState = states.get(key) ?? {
             lastDeliveredAt: null,
+            interval: MONITOR_IDLE_WAKE_INTERVAL_MS,
             latestSequence: event.sequence,
             held: [],
             timer: null,
@@ -243,17 +268,22 @@ export const layer = Layer.effectDiscard(
           const delay =
             state.lastDeliveredAt === null
               ? MONITOR_EXIT_GRACE_MS
-              : Math.max(
-                  MONITOR_EXIT_GRACE_MS,
-                  state.lastDeliveredAt + MONITOR_IDLE_WAKE_INTERVAL_MS - now,
-                );
+              : Math.max(MONITOR_EXIT_GRACE_MS, state.lastDeliveredAt + state.interval - now);
           state.timer = yield* Effect.sleep(delay).pipe(
             Effect.andThen(
               lock.withLock(
                 event.threadId,
                 Effect.gen(function* () {
                   if (states.get(key) !== state || state.held.length === 0) return;
-                  yield* deliverHeld(state, yield* Clock.currentTimeMillis);
+                  const at = yield* Clock.currentTimeMillis;
+                  const keepsComing =
+                    state.lastDeliveredAt !== null &&
+                    at - state.lastDeliveredAt < 2 * state.interval &&
+                    state.held.every((entry) => entry.picked !== true);
+                  state.interval = keepsComing
+                    ? Math.min(state.interval * 2, MONITOR_LONGEST_WAKE_INTERVAL_MS)
+                    : MONITOR_IDLE_WAKE_INTERVAL_MS;
+                  yield* deliverHeld(state, at);
                 }),
               ),
             ),

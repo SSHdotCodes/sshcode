@@ -7,6 +7,7 @@ import { ListRowLayout } from "../../components/ListRowLayout";
 import { ThemedSwitch } from "../../components/ThemedSwitch";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { alertSettingsNotSaved } from "./settingsNotSavedAlert";
 
 const LABEL = "Link chats with other computers";
 const DESCRIPTION =
@@ -41,8 +42,12 @@ export function RemoteLinksSwitchRow({
   const toggle = async (next: boolean) => {
     if (disabled) return;
     setOptimistic(next);
-    await updateSettings({ environmentId, input: { patch: { remoteLinks: next } } });
+    const result = await updateSettings({
+      environmentId,
+      input: { patch: { remoteLinks: next } },
+    });
     setOptimistic(null);
+    alertSettingsNotSaved([{ label: config?.environment.label ?? "This computer", result }]);
   };
 
   return (

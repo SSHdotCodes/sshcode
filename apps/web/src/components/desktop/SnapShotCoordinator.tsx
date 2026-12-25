@@ -219,6 +219,8 @@ export function SnapShotCoordinator() {
   const rerunRequestedRef = useRef(false);
   const soundedCaptureIdsRef = useRef(new Set<string>());
   const pendingAnimationStartsRef = useRef(new Set<string>());
+  /** What the user was told about each capture still waiting: every return to the window tries again. */
+  const reportedProblemsRef = useRef(new Map<string, string>());
 
   const currentTarget = routeThreadRef ?? routeDraftId;
   if (currentTarget) lastTargetRef.current = currentTarget;
@@ -284,6 +286,12 @@ export function SnapShotCoordinator() {
     } catch {}
   }, []);
 
+  const reportProblem = useCallback((id: string, title: string, description: string) => {
+    if (reportedProblemsRef.current.get(id) === description) return;
+    reportedProblemsRef.current.set(id, description);
+    toastManager.add(stackedThreadToast({ type: "error", title, description }));
+  }, []);
+
   const drain = useCallback(async () => {
     const bridge = getDesktopSnapShotBridge();
     if (!bridge) return;
@@ -308,13 +316,10 @@ export function SnapShotCoordinator() {
             : null;
           if (!target) {
             await dismissSnapShotAnimation(item.id);
-            soundedCaptureIdsRef.current.delete(item.id);
-            toastManager.add(
-              stackedThreadToast({
-                type: "error",
-                title: "Snapshot taken, but there is no chat to receive it",
-                description: "Start a chat, then capture the window again.",
-              }),
+            reportProblem(
+              item.id,
+              "Snapshot taken, but there is no chat to receive it",
+              "Start a chat, then capture the window again.",
             );
             continue;
           }
@@ -323,17 +328,15 @@ export function SnapShotCoordinator() {
             await deliverSnapShot(bridge, item, target);
             captureTargetsRef.current.delete(item.id);
             soundedCaptureIdsRef.current.delete(item.id);
+            reportedProblemsRef.current.delete(item.id);
           } catch (error) {
             await dismissSnapShotAnimation(item.id);
-            soundedCaptureIdsRef.current.delete(item.id);
-            toastManager.add(
-              stackedThreadToast({
-                type: "error",
-                title: "Snapshot failed",
-                description: `Capture ${item.id}: ${
-                  error instanceof Error ? error.message : "Try the capture again."
-                }`,
-              }),
+            reportProblem(
+              item.id,
+              "Snapshot failed",
+              `Capture ${item.id}: ${
+                error instanceof Error ? error.message : "Try the capture again."
+              }`,
             );
           }
         }
@@ -354,7 +357,7 @@ export function SnapShotCoordinator() {
       });
     drainingRef.current = operation;
     return operation;
-  }, [playCaptureSound, resolveCaptureTarget]);
+  }, [playCaptureSound, reportProblem, resolveCaptureTarget]);
 
   useEffect(() => {
     const bridge = getDesktopSnapShotBridge();
@@ -409,7 +412,10 @@ export function SnapShotCoordinator() {
               stackedThreadToast({
                 type: "error",
                 title: "Snapshot failed",
-                description: state.message ?? "Try the capture again.",
+                description:
+                  state.message ??
+                  (state.shortcutRegistered ? null : state.shortcutMessage) ??
+                  "Try the capture again.",
               }),
             );
           });

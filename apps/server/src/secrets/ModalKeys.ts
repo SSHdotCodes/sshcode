@@ -91,10 +91,10 @@ export const editModal = Effect.fn("editModal")(function* (
         (machine === "Remote" && !item.revision) ||
         assigned.has(item.id) ||
         item.expiresAt !== ref.expiresAt ||
-        (assignedProjectKey(item) && !current.includes(item)) ||
-        !(yield* vault.get(item.id))
+        (assignedProjectKey(item) && !current.includes(item))
       )
         return yield* conflict();
+      if (!(yield* vault.get(item.id))) return yield* new ApiKeyError({ reason: "storage" });
       row = item;
     } else {
       const value = provider === MODAL_ID ? selection.tokenId : selection.tokenSecret;

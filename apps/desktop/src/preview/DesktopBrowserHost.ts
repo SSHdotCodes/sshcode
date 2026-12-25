@@ -15,6 +15,7 @@ import {
   type DesktopBrowserEvent as DesktopBrowserEventType,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -69,6 +70,10 @@ interface AttachedTab {
   downloadDirectory: string | null;
   /** The guid CDP gave the download that is about to start. */
   pendingDownloadGuid: string | null;
+  /** The agent's downloads still arriving, by guid. The person's own go on without the tab. */
+  readonly agentDownloads: Map<unknown, Electron.DownloadItem>;
+  /** Gives the person and the server a file each once the person's download of that guid ends. */
+  readonly personDownloads: Map<unknown, () => void>;
   /** When the server last sent this page input, which only an agent does. */
   agentInputAt: number;
   readonly onMessage: (
@@ -101,8 +106,14 @@ export class DesktopBrowserHost extends Context.Service<
      * the server sent the page no input just before it started.
      */
     readonly humanStartedDownload: (source: Electron.WebContents) => boolean;
-    /** Points a server tab's download at the server; false for any other download. */
-    readonly placeDownload: (source: Electron.WebContents, item: Electron.DownloadItem) => boolean;
+    /**
+     * Points a server tab's download at the server and says who started it; null for any other
+     * download. A person's own is the caller's to keep and to remove.
+     */
+    readonly placeDownload: (
+      source: Electron.WebContents,
+      item: Electron.DownloadItem,
+    ) => "person" | "agent" | null;
     /**
      * Whether a server tab has a screenshot in flight. The web app keeps such a
      * guest composited behind the app, since an offscreen one sends no frame.
@@ -229,6 +240,7 @@ export const make = Effect.gen(function* () {
         setDownloadDirectory: (directory) => {
           tab.downloadDirectory = directory;
         },
+        cancelDownload: (guid) => tab.agentDownloads.get(guid)?.cancel(),
       },
       // A released relay's late replies belong to a connection that is gone.
       (message) => {
@@ -262,10 +274,36 @@ export const make = Effect.gen(function* () {
     const tab = [...tabs.values()].find(
       (candidate) => candidate.debuggee.webContents === source && candidate.downloadDirectory,
     );
-    if (!tab?.downloadDirectory || !tab.pendingDownloadGuid) return false;
-    item.setSavePath(NodePath.join(tab.downloadDirectory, tab.pendingDownloadGuid));
+    if (!tab?.downloadDirectory || !tab.pendingDownloadGuid) return null;
+    const guid = tab.pendingDownloadGuid;
     tab.pendingDownloadGuid = null;
-    return true;
+    const serverPath = NodePath.join(tab.downloadDirectory, guid);
+    if (humanStartedDownload(source)) {
+      // Beside the server's folder, which goes with the tab while this may still arrive.
+      const ownPath = `${tab.downloadDirectory}-${guid}`;
+      item.setSavePath(ownPath);
+      const share = () => {
+        if (!tab.personDownloads.delete(guid)) return;
+        // Chromium moves a finished file to the server's path itself while the server is attached.
+        for (const [from, to] of [
+          [serverPath, ownPath],
+          [ownPath, serverPath],
+        ] as const) {
+          try {
+            return NodeFS.linkSync(from, to);
+          } catch {
+            // Not there, or the server's folder is gone and nobody waits for the file.
+          }
+        }
+      };
+      tab.personDownloads.set(guid, share);
+      item.once("done", share);
+      return "person";
+    }
+    item.setSavePath(serverPath);
+    tab.agentDownloads.set(guid, item);
+    item.once("done", () => tab.agentDownloads.delete(guid));
+    return "agent";
   };
 
   const detach = (key: DesktopBrowserTabKey) => {
@@ -275,6 +313,8 @@ export const make = Effect.gen(function* () {
     if (tab.screenshotsInFlight > 0) publishCapturing(tab, false);
     tabs.delete(id);
     tab.relay = null;
+    // Electron would download on with nobody left to read the file.
+    for (const item of tab.agentDownloads.values()) item.cancel();
     tab.debuggee.debugger.off("message", tab.onMessage);
     tab.debuggee.webContents.off("did-navigate", tab.onNewDocument);
     emit({ type: "detached", ...key });
@@ -293,11 +333,16 @@ export const make = Effect.gen(function* () {
       screenshotsInFlight: 0,
       downloadDirectory: null,
       pendingDownloadGuid: null,
+      agentDownloads: new Map(),
+      personDownloads: new Map(),
       agentInputAt: Number.NEGATIVE_INFINITY,
       onMessage: (_event, method, params, sessionId) => {
         if (method === "Browser.downloadWillBegin") {
           const guid = (params as { guid?: unknown } | undefined)?.guid;
           tab.pendingDownloadGuid = typeof guid === "string" ? guid : null;
+        } else if (method === "Browser.downloadProgress") {
+          const progress = params as { guid?: unknown; state?: unknown } | undefined;
+          if (progress?.state === "completed") tab.personDownloads.get(progress.guid)?.();
         }
         tab.relay?.event(method, params, sessionId);
       },

@@ -7,11 +7,14 @@ import { ComposerPromptEditor, type ComposerPromptEditorHandle } from "./Compose
 
 const corrector = vi.hoisted(() => ({
   learned: [] as string[],
+  /** What the model waits for before it answers. */
+  ready: Promise.resolve(),
   learnWord(word: string) {
     this.learned.push(word);
   },
   async correct(request: { text: string; wordStart: number; wordEnd: number }) {
     const original = request.text.slice(request.wordStart, request.wordEnd);
+    await corrector.ready;
     const replacement = ({ swiycjed: "switched", nacl: "back" } as Record<string, string>)[
       original
     ];
@@ -68,11 +71,14 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function mount(autocorrectEnabled: boolean) {
+async function mount(
+  autocorrectEnabled: boolean,
+  editorRef = createRef<ComposerPromptEditorHandle>(),
+) {
   await act(async () =>
     root.render(
       <ComposerPromptEditor
-        editorRef={createRef<ComposerPromptEditorHandle>()}
+        editorRef={editorRef}
         value=""
         cursor={0}
         richTextEnabled
@@ -119,6 +125,22 @@ describe("composer autocorrect", () => {
       expect.any(Boolean),
       [],
     );
+  });
+
+  // The held message was no longer the one Enter was pressed for, so it was never sent.
+  it("leaves a message alone that waits to be sent, and goes on with the words after it", async () => {
+    let answer = () => {};
+    corrector.ready = new Promise((resolve) => (answer = resolve));
+    const editorRef = createRef<ComposerPromptEditorHandle>();
+    const editor = await mount(true, editorRef);
+    await type(editor, "i swiycjed it");
+    act(() => editorRef.current?.keepWordsAsTyped());
+    answer();
+    await type(editor, "");
+    expect(editor.getText()).toBe("i swiycjed it");
+
+    await type(editor, " nacl ");
+    expect(editor.getText()).toBe("i swiycjed it back ");
   });
 
   it("leaves typing alone when the setting is off", async () => {

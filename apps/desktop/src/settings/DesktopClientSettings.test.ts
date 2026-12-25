@@ -36,7 +36,6 @@ const clientSettings: ClientSettings = {
   confirmThreadUnpin: false,
   contextWindowMeterEnabled: false,
   composerCollapseOnScroll: true,
-  dismissedProviderUpdateNotificationKeys: [],
   diffFilesCollapsed: true,
   diffIgnoreWhitespace: true,
   diffLayout: "stacked",
@@ -245,7 +244,7 @@ describe("DesktopClientSettings", () => {
         assert.isString(error.cause.stack);
         assert.equal(
           error.message,
-          `Desktop client settings write failed during replace-settings-file at ${environment.clientSettingsPath}.`,
+          "The settings of this app could not be saved. Check that the disk is not full, then try again.",
         );
         assert.notInclude(error.message, error.cause.message);
       }),

@@ -22,7 +22,13 @@ type WorkingThreadInput = Pick<
 export function isThreadWorking(thread: WorkingThreadInput): boolean {
   if (thread.hasPendingApprovals || thread.hasPendingUserInput) return false;
   if (thread.pendingSubagentRequest != null) return false;
-  if (!threadRuntimeIsActive(thread.runtime) && thread.runtime?.status !== "idle") return false;
+  if (
+    !threadRuntimeIsActive(thread.runtime) &&
+    thread.runtime?.status !== "idle" &&
+    // A failed turn that is tried again by itself still counts as work.
+    thread.runtime?.retryAt === undefined
+  )
+    return false;
   // A plan prompt outranks lingering background work: the user has to act on it.
   const run = thread.latestRun;
   const runSettled =
@@ -49,10 +55,11 @@ export const UNOPENED_FAILURE_ATTENTION_MS = 24 * 60 * 60 * 1_000;
     in "Needs you" filters, badges and machine chips; otherwise every failure
     ever recorded stays in those counts for good. A chat nobody has opened
     asks for a day, then goes quiet like the rest of unvisited history. A
+    turn that is about to be tried again by itself does not ask yet. A
     subagent's failure goes to the agent that started it, never to the user.
     Pass the visit time the client resolved, server or local. */
 export function failureNeedsYou(thread: FailureAttentionInput, now: number): boolean {
-  if (thread.runtime?.status !== "failed") return false;
+  if (thread.runtime?.status !== "failed" || thread.runtime.retryAt !== undefined) return false;
   if (thread.lineage.relationshipToParent === "subagent") return false;
   const failedAt = Date.parse(thread.latestRun?.completedAt ?? thread.updatedAt);
   if (Number.isNaN(failedAt)) return false;

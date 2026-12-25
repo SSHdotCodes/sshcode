@@ -147,6 +147,8 @@ describe("autoModelNote", () => {
     expect(note({ modelSelection: selection("xhigh") }, [])).toBe(
       "Auto picked Opus 5.6 · Extra high",
     );
+    const onGateway = { ...selection(), model: "openrouter/anthropic/claude-opus-5.6" };
+    expect(note({ modelSelection: onGateway }, [])).toBe("Auto picked Opus 5.6");
   });
 });
 

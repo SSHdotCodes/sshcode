@@ -188,6 +188,8 @@ const replayChunks = process.env.T3_ACP_REPLAY_RESPONSE_CHUNKS;
 const initialGrokReasoningEffort =
   process.env.T3_ACP_INITIAL_GROK_REASONING_EFFORT?.trim() || undefined;
 const promptDelayMs = Number(process.env.T3_ACP_PROMPT_DELAY_MS ?? "0");
+/** From this prompt on the agent takes its prompts and never answers, and logs each it holds. */
+const holdFromPrompt = Number(process.env.T3_ACP_HOLD_FROM_PROMPT ?? "Infinity");
 const terminalOutputBytes = Number(process.env.T3_ACP_EMIT_TERMINAL_OUTPUT_BYTES ?? "0");
 const supportsSessionLifecycle = process.env.T3_ACP_SESSION_LIFECYCLE === "1";
 const supportsAcpMcp = qaFixture || process.env.T3_ACP_MCP_ACP === "1";
@@ -269,6 +271,21 @@ const QA_MARKDOWN_REPLY = [
   "",
   "> Saved on this device.",
   "```",
+].join("\n");
+
+/** "qa:stream-table": a table of 60 rows with links and code, for checking one while it is written. */
+const QA_LONG_TABLE = [
+  "Every file I looked at:",
+  "",
+  "| File | Lines | What it does | Checked |",
+  "| :-- | --: | :-- | :-: |",
+  ...Array.from(
+    { length: 60 },
+    (_, row) =>
+      `| [module-${row + 1}.ts](https://example.com/module-${row + 1}) | ${(row * 137) % 900} | Keeps \`state${row}\` and **tells** the ${row % 7 === 0 ? "window, the phone and every other computer that shows it" : "window"} | ${row % 3 === 0 ? "yes" : "no"} |`,
+  ),
+  "",
+  "That is all of them.",
 ].join("\n");
 
 function promptMentions(prompt: AcpSchema.PromptRequest["prompt"], word: string): boolean {
@@ -1190,6 +1207,11 @@ const program = Effect.gen(function* () {
       }
       beginAcpMockPrompt(cancelledSessions, requestedSessionId);
       promptCount += 1;
+      if (promptCount >= holdFromPrompt) {
+        if (requestLogPath)
+          NodeFS.appendFileSync(requestLogPath, `{"held":"${request.sessionId}"}\n`);
+        return yield* Effect.never;
+      }
       if (antigravityWakeSteer) {
         if (promptCount === 1) {
           yield* agent.client.sessionUpdate({
@@ -1351,6 +1373,10 @@ const program = Effect.gen(function* () {
       if (xaiSessionUpdates !== undefined) {
         const updates = decodeXaiSessionUpdates(xaiSessionUpdates);
         for (const update of updates) {
+          if (update.sessionUpdate === undefined) {
+            yield* Effect.sync(() => writeJsonRpcNotification("_x.ai/mcp/server_status", update));
+            continue;
+          }
           yield* Effect.sync(() =>
             writeJsonRpcNotification(
               update.sessionUpdate === "agent_message_chunk"
@@ -3029,6 +3055,23 @@ const program = Effect.gen(function* () {
       // QA: "qa:stream" streams a long reply in small chunks for about 30 seconds, the way
       // a model writes, so a profile can see what each streamed chunk costs the UI.
       // "qa:stream-fast" writes many paragraphs per chunk, faster than the chat view scrolls.
+      // "qa:stream-table" writes a long table a few characters at a time.
+      if (qaFixture && promptMentions(request.prompt, "qa:stream-table")) {
+        for (let at = 0; at < QA_LONG_TABLE.length; at += 24) {
+          if (cancelledSessions.has(requestedSessionId))
+            return yield* finishPrompt(requestedSessionId, "cancelled");
+          yield* agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: "qa-stream-table-message",
+              content: { type: "text", text: QA_LONG_TABLE.slice(at, at + 24) },
+            },
+          });
+          yield* Effect.sleep("50 millis");
+        }
+        return yield* finishPrompt(requestedSessionId, "end_turn");
+      }
       if (qaFixture && promptMentions(request.prompt, "qa:stream")) {
         const paragraphs = promptMentions(request.prompt, "qa:stream-fast") ? 12 : 0;
         for (let chunk = 0; chunk < 600; chunk += 1) {
@@ -3210,6 +3253,10 @@ const program = Effect.gen(function* () {
         });
         if (exitAfterRunningCommandLaunch) {
           yield* Effect.sleep("100 millis");
+          // On a busy machine the command needs longer to start and name its processes.
+          if (runningCommandPidPath !== undefined)
+            while (NodeFS.readFileSync(runningCommandPidPath, "utf8").trim() === "")
+              yield* Effect.sleep("10 millis");
           return yield* Effect.sync(() => process.exit(0));
         }
         // Stay open until session/cancel so interrupt tests can observe a running tool.

@@ -9,6 +9,7 @@
  *
  * @module WorkspaceFileSystem
  */
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 
@@ -23,6 +24,7 @@ import type {
 } from "@t3tools/contracts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -37,6 +39,16 @@ import * as WorkspacePaths from "./WorkspacePaths.ts";
 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
 
 const PROJECT_READ_FILE_MAX_BYTES = 1024 * 1024;
+
+const revisionOf = (contents: string | Uint8Array) =>
+  NodeCrypto.createHash("sha256").update(contents).digest("base64url");
+
+/** Windows programs start text files with it. `readFile` leaves it out of the text, so a save keeps it. */
+const BYTE_ORDER_MARK = Buffer.from("\uFEFF");
+const withByteOrderMark = (bytes: Uint8Array) =>
+  BYTE_ORDER_MARK.equals(bytes.subarray(0, BYTE_ORDER_MARK.length))
+    ? bytes
+    : Buffer.concat([BYTE_ORDER_MARK, bytes]);
 
 export class WorkspaceFileSystemOperationError extends Schema.TaggedError<WorkspaceFileSystemOperationError>()(
   "WorkspaceFileSystemOperationError",
@@ -103,11 +115,25 @@ export class WorkspaceBinaryFileError extends Schema.TaggedError<WorkspaceBinary
   }
 }
 
+export class WorkspaceFileChangedError extends Schema.TaggedError<WorkspaceFileChangedError>()(
+  "WorkspaceFileChangedError",
+  {
+    workspaceRoot: Schema.String,
+    relativePath: Schema.String,
+    resolvedPath: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Workspace file '${this.relativePath}' in '${this.workspaceRoot}' changed since it was read.`;
+  }
+}
+
 export const WorkspaceFileSystemError = Schema.Union([
   WorkspaceFileSystemOperationError,
   WorkspaceFilePathEscapeError,
   WorkspacePathNotFileError,
   WorkspaceBinaryFileError,
+  WorkspaceFileChangedError,
 ]);
 export type WorkspaceFileSystemError = typeof WorkspaceFileSystemError.Type;
 
@@ -144,12 +170,57 @@ export class WorkspaceFileSystem extends Context.Service<
   }
 >()("t3/workspace/WorkspaceFileSystem") {}
 
+/**
+ * Writes over a file where it is, so its hard links and permissions stay. The
+ * room a longer text needs is taken before any old byte changes, and a failed
+ * write puts the old bytes back: a full disk must not cost the file.
+ *
+ * Gives the revision it wrote. With `ifRevision` it gives null, and writes
+ * nothing, for a file that somebody changed since that was checked.
+ */
+async function overwriteFile(target: string, text: Uint8Array, ifRevision?: string) {
+  const { O_RDWR, O_CREAT, O_NOFOLLOW } = NodeFS.constants;
+  // A symlink swapped in after the check is not followed. Windows lacks O_NOFOLLOW.
+  const handle = await NodeFSP.open(
+    target,
+    O_RDWR | (ifRevision === undefined ? O_CREAT : 0) | (O_NOFOLLOW ?? 0),
+  );
+  try {
+    const previous = await handle.readFile();
+    if (ifRevision !== undefined && revisionOf(previous) !== ifRevision) return null;
+    const next = previous.subarray(0, BYTE_ORDER_MARK.length).equals(BYTE_ORDER_MARK)
+      ? withByteOrderMark(text)
+      : text;
+    const writeRange = async (bytes: Uint8Array, from: number, to: number) => {
+      for (let at = from; at < to;) {
+        at += (await handle.write(bytes, at, to - at, at)).bytesWritten;
+      }
+    };
+    try {
+      await writeRange(next, previous.length, next.length);
+      await writeRange(next, 0, Math.min(previous.length, next.length));
+      await handle.truncate(next.length);
+    } catch (error) {
+      await writeRange(previous, 0, previous.length).catch(() => undefined);
+      await handle.truncate(previous.length).catch(() => undefined);
+      throw error;
+    }
+    return revisionOf(next);
+  } finally {
+    await handle.close();
+  }
+}
+
 /** @public Service construction is part of the canonical Effect module API. */
 export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
   const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+
+  // Two windows can save the same file at the same moment. Together they would both find it
+  // unchanged, and their bytes would mix.
+  const writeLocks = yield* KeyedLock.make<string>();
 
   // Stalled iCloud downloads can occupy libuv workers even after cancellation.
   // Leave two of the default four available for other server work.
@@ -364,7 +435,14 @@ export const make = Effect.gen(function* () {
               new TextDecoder("utf-8", { fatal: true }).decode(fileBytes, { stream: truncated }),
             catch: binaryFileError,
           });
-          return { relativePath: target.relativePath, contents, byteLength: stat.size, truncated };
+          return {
+            relativePath: target.relativePath,
+            contents,
+            byteLength: stat.size,
+            truncated,
+            // A part of a file cannot be written back.
+            ...(truncated ? {} : { revision: revisionOf(fileBytes) }),
+          };
         }),
       (handle) =>
         Effect.tryPromise({
@@ -464,11 +542,53 @@ export const make = Effect.gen(function* () {
     return { relativePath: target.relativePath, realTargetPath };
   });
 
-  const writeFile: WorkspaceFileSystem["Service"]["writeFile"] = Effect.fn(
-    "WorkspaceFileSystem.writeFile",
-  )(function* (input) {
-    const target = yield* resolveWriteTarget(input);
-    const realTargetPath = target.realTargetPath;
+  /**
+   * Null for a file that is gone, or replaced by a link or special file. Read in pieces: an
+   * editor's own save can be longer than what it can open.
+   */
+  const revisionOnDisk = async (filePath: string): Promise<string | null> => {
+    let handle: NodeFSP.FileHandle | undefined;
+    try {
+      handle = await NodeFSP.open(
+        filePath,
+        NodeFS.constants.O_RDONLY |
+          (NodeFS.constants.O_NONBLOCK ?? 0) |
+          (NodeFS.constants.O_NOFOLLOW ?? 0),
+      );
+      const stat = await handle.stat();
+      if (!stat.isFile()) return null;
+      const hash = NodeCrypto.createHash("sha256");
+      // One byte past the size is enough to tell that the file is growing.
+      for await (const chunk of handle.createReadStream({ autoClose: false, end: stat.size }))
+        hash.update(chunk);
+      return hash.digest("base64url");
+    } catch {
+      return null;
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  };
+
+  /** Gives the revision now on disk. Holds the file's lock. */
+  const writeResolved = Effect.fnUntraced(function* (
+    input: ProjectWriteFileInput,
+    realTargetPath: string,
+  ) {
+    const text = Buffer.from(input.contents);
+    const changed = () =>
+      new WorkspaceFileChangedError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+        resolvedPath: realTargetPath,
+      });
+
+    if (input.ifRevision !== undefined) {
+      const current = yield* Effect.promise(() => revisionOnDisk(realTargetPath));
+      // A write sent again after a lost answer finds its own contents there.
+      if (current === revisionOf(text) || current === revisionOf(withByteOrderMark(text)))
+        return current;
+      if (current !== input.ifRevision) return yield* changed();
+    }
 
     yield* fileSystem.makeDirectory(path.dirname(realTargetPath), { recursive: true }).pipe(
       Effect.mapError(
@@ -483,16 +603,8 @@ export const make = Effect.gen(function* () {
           }),
       ),
     );
-    yield* Effect.tryPromise({
-      // A symlink swapped in after the check is not followed. Windows lacks O_NOFOLLOW.
-      try: () =>
-        NodeFSP.writeFile(realTargetPath, input.contents, {
-          flag:
-            NodeFS.constants.O_WRONLY |
-            NodeFS.constants.O_CREAT |
-            NodeFS.constants.O_TRUNC |
-            (NodeFS.constants.O_NOFOLLOW ?? 0),
-        }),
+    const revision = yield* Effect.tryPromise({
+      try: () => overwriteFile(realTargetPath, text, input.ifRevision),
       catch: (cause) =>
         new WorkspaceFileSystemOperationError({
           workspaceRoot: input.cwd,
@@ -503,8 +615,20 @@ export const make = Effect.gen(function* () {
           cause,
         }),
     });
+    return revision ?? (yield* changed());
+  });
+
+  const writeFile: WorkspaceFileSystem["Service"]["writeFile"] = Effect.fn(
+    "WorkspaceFileSystem.writeFile",
+  )(function* (input) {
+    const target = yield* resolveWriteTarget(input);
+    // A write that started goes on when its window leaves, and keeps the lock until it is done.
+    const writing = yield* writeLocks
+      .withLock(target.realTargetPath, writeResolved(input, target.realTargetPath))
+      .pipe(Effect.forkDetach({ startImmediately: true }));
+    const revision = yield* Fiber.join(writing);
     yield* workspaceEntries.refresh(input.cwd);
-    return { relativePath: target.relativePath };
+    return { relativePath: target.relativePath, revision };
   });
 
   return WorkspaceFileSystem.of({ getMetadata, readFile, writeFile });

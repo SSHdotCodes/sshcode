@@ -1,9 +1,11 @@
 import { safeErrorLogAttributes } from "@t3tools/client-runtime/errors";
 import { Persistence } from "@t3tools/client-runtime/platform";
+import { draftReceiptsKey } from "@t3tools/client-runtime/state/composer-sync";
 import type { EnvironmentId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import Storage from "expo-sqlite/kv-store";
 
 import { removeRecentThreadShortcutsForEnvironment } from "../persistence/imperative";
 import { pendingSends } from "../state/pending-sends";
@@ -41,7 +43,11 @@ export const layer = Layer.succeed(
         [
           settle("outbox", clearThreadOutboxEnvironment),
           settle("pending-sends", (id) => pendingSends.clearEnvironment(id)),
-          settle("drafts", clearComposerDraftsEnvironment),
+          settle("drafts", async (id) => {
+            await clearComposerDraftsEnvironment(id);
+            // Left behind, they would say the drafts were cleared by hand once it is added again.
+            Storage.removeItemSync(draftReceiptsKey(id));
+          }),
           settle("recent-shortcuts", removeRecentThreadShortcutsForEnvironment),
           Effect.sync(() => clearThreadComposerErrorsForEnvironment(environmentId)),
         ],

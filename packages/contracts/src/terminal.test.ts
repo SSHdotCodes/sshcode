@@ -49,7 +49,7 @@ describe("TerminalProviderEnvironmentError", () => {
       cause,
     });
     expect(decoded.message).toBe(
-      "Could not prepare the terminal environment for provider instance: codex_work",
+      "The terminal could not be set up for this provider. Check its settings, then try again.",
     );
     expect(decoded.message).not.toContain("secret backend unavailable");
   });

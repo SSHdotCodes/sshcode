@@ -29,7 +29,7 @@ import { formatRelativeTimeLabel, getRelativeTimeState } from "../../timestampFo
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
-import { Button } from "../ui/button";
+import { Button, InlineButton } from "../ui/button";
 import { MorphIcon } from "~/components/MorphIcon";
 import { ScrollArea } from "../ui/scroll-area";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
@@ -37,6 +37,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { toastManager } from "../ui/toast";
 import { ExpandableText } from "./ExpandableText";
 import { ResourceTelemetryDiagnostics } from "./ResourceTelemetryDiagnostics";
+import { processEndedToast, saysProcessEnded } from "./ResourceTelemetryDiagnostics.logic";
 import { SettingsPageContainer, SettingsSection, useRelativeTimeTick } from "./settingsLayout";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useSettingsScope } from "./SettingsScopeContext";
@@ -74,13 +75,29 @@ function formatRelativeNoWrap(value: DateTime.Utc | null, nowMs: number): string
   return formatRelative(value, nowMs).replaceAll(" ", "\u00a0");
 }
 
+/**
+ * Rows with their React keys. A trace file can hold the same span or log line twice, and of two
+ * rows with one key React leaves one on screen for good.
+ */
+function keyedRows<Row>(
+  rows: ReadonlyArray<Row>,
+  keyOf: (row: Row) => string,
+): ReadonlyArray<readonly [key: string, row: Row]> {
+  const seen = new Map<string, number>();
+  return rows.map((row) => {
+    const key = keyOf(row);
+    const count = seen.get(key) ?? 0;
+    seen.set(key, count + 1);
+    return [`${key}:${count}`, row];
+  });
+}
+
+const spanKey = (span: { readonly traceId: string; readonly spanId: string }) =>
+  `${span.traceId}:${span.spanId}`;
+
 function shortenTraceId(traceId: string): string {
   if (traceId.length <= 32) return traceId;
   return `${traceId.slice(0, 18)}…${traceId.slice(-10)}`;
-}
-
-function isStaleProcessSignalMessage(message: string | undefined): boolean {
-  return message?.includes("not a live descendant") ?? false;
 }
 
 function StatBlock({
@@ -102,13 +119,9 @@ function StatBlock({
           <Tooltip>
             <TooltipTrigger
               render={
-                <button
-                  type="button"
-                  className="cursor-pointer inline-flex size-3.5 shrink-0 items-center justify-center rounded-sm text-muted-foreground/60 hover:text-foreground"
-                  aria-label={`${label} details`}
-                >
+                <InlineButton icon tone="muted" aria-label={`${label} details`}>
                   <InfoIcon className="size-3" />
-                </button>
+                </InlineButton>
               }
             />
             <TooltipPopup side="top">{tooltip}</TooltipPopup>
@@ -462,6 +475,7 @@ function ResourceHistoryProcessNameCell({
     <div
       className="grid min-w-0 grid-cols-[1.25rem_0.375rem_minmax(0,1fr)] items-center gap-2"
       style={{ paddingLeft: `${Math.min(visualDepth, 6) * 10}px` }}
+      role="group"
       aria-label={`${process.isServerRoot ? "Root" : "Child"} process ${name}`}
     >
       <span className="size-5 shrink-0" aria-hidden="true" />
@@ -507,6 +521,7 @@ function ProcessResourceHistoryChart({
                   <div className="flex h-full min-w-1 flex-1 items-end">
                     <div
                       className="relative h-full w-full"
+                      role="img"
                       aria-label={`Average CPU ${bucket.avgCpuPercent.toFixed(1)}%, peak CPU ${bucket.maxCpuPercent.toFixed(1)}%`}
                     >
                       <div
@@ -660,12 +675,20 @@ function ProcessResourceHistoryTable({
   );
 }
 
-function DiagnosticsLastChecked({ checkedAt }: { checkedAt: DateTime.Utc | null }) {
+function DiagnosticsLastChecked({
+  checkedAt,
+  failed,
+}: {
+  checkedAt: DateTime.Utc | null;
+  failed: boolean;
+}) {
   const nowMs = useRelativeTimeTick();
   const relative = getRelativeTimeState(checkedAt ? DateTime.formatIso(checkedAt) : null, nowMs);
 
   if (relative.status === "missing") {
-    return <span className="text-2xs text-muted-foreground">Checking</span>;
+    return (
+      <span className="text-2xs text-muted-foreground">{failed ? "Not checked" : "Checking"}</span>
+    );
   }
 
   if (relative.status === "invalid") {
@@ -803,12 +826,12 @@ export function DiagnosticsSettingsPanel() {
     setIsOpeningLogsDirectory(true);
     setOpenLogsDirectoryError(null);
     void (async () => {
-      const result = await openInEditor(logsDirectoryPath);
+      const result = await openInEditor(logsDirectoryPath, { folder: true });
       setIsOpeningLogsDirectory(false);
       if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
         setOpenLogsDirectoryError(
-          error instanceof Error ? error.message : "Unable to open logs folder.",
+          error instanceof Error ? error.message : "Could not open logs folder.",
         );
       }
     })();
@@ -851,7 +874,7 @@ export function DiagnosticsSettingsPanel() {
         let confirmed = false;
         try {
           confirmed = await ensureLocalApi().dialogs.confirm(
-            `Send SIGKILL to process ${pid}? This cannot be handled by the process.`,
+            `Send SIGKILL to ${formatProcessName(process.command)} (process ${pid})? This cannot be handled by the process.`,
             { variant: "destructive" },
           );
         } catch (error) {
@@ -859,7 +882,7 @@ export function DiagnosticsSettingsPanel() {
           toastManager.add({
             type: "error",
             title: "Could not confirm signal",
-            description: error instanceof Error ? error.message : `Failed to send ${signal}.`,
+            description: error instanceof Error ? error.message : `Could not send ${signal}.`,
           });
           return;
         }
@@ -882,6 +905,7 @@ export function DiagnosticsSettingsPanel() {
         process.startTimeMs
       ) {
         clearSignaling();
+        toastManager.add(processEndedToast(pid));
         return;
       }
 
@@ -896,7 +920,7 @@ export function DiagnosticsSettingsPanel() {
             toastManager.add({
               type: "error",
               title: `Could not send ${signal}`,
-              description: error instanceof Error ? error.message : `Failed to send ${signal}.`,
+              description: error instanceof Error ? error.message : `Could not send ${signal}.`,
             });
           }
           return;
@@ -904,19 +928,15 @@ export function DiagnosticsSettingsPanel() {
         if (!result.value.signaled) {
           const message = Option.getOrUndefined(result.value.message);
           refreshProcesses();
-          if (isStaleProcessSignalMessage(message)) {
-            toastManager.add({
-              type: "info",
-              title: "Process already exited",
-              description: `The process is not a child of the ${APP_BASE_NAME} server. It might already have exited.`,
-            });
+          if (saysProcessEnded(message)) {
+            toastManager.add(processEndedToast(pid));
             return;
           }
 
           toastManager.add({
             type: "error",
             title: `Could not send ${signal}`,
-            description: message ?? `Failed to send ${signal}.`,
+            description: message ?? `Could not send ${signal}.`,
           });
           return;
         }
@@ -934,6 +954,28 @@ export function DiagnosticsSettingsPanel() {
   const traceDiagnosticsPartialFailure = data
     ? Option.getOrElse(data.partialFailure, () => false)
     : false;
+  // An empty table says "nothing found" only when it was really read.
+  const processesUnread =
+    (processData === null && processError !== null) || processDiagnosticsError !== null;
+  const resourcesUnread =
+    (resourceData === null && resourceError !== null) || processResourceError !== null;
+  const tracesUnread =
+    (data === null && error !== null) ||
+    (traceDiagnosticsError !== null && !traceDiagnosticsPartialFailure);
+  // Neither does a zero. With older rows still on screen, the figures belong to those.
+  const figure = (read: string | null | undefined, unread: boolean) =>
+    unread ? "–" : (read ?? "…");
+  const processFigure = (read: (data: NonNullable<typeof processData>) => string) =>
+    figure(processData && read(processData), processesUnread && !processData?.processes.length);
+  const resourceFigure = (read: (data: NonNullable<typeof resourceData>) => string) =>
+    figure(
+      resourceData && read(resourceData),
+      resourcesUnread && !resourceData?.topProcesses.length,
+    );
+  const traceFigure = (read: (traces: NonNullable<typeof data>) => string) =>
+    figure(data && read(data), tracesUnread && !data?.recordCount);
+  const emptyTraceLabel = (loading: string, none: string) =>
+    isInitialLoading ? loading : tracesUnread ? "Traces could not be read." : none;
 
   if (!canReadDiagnostics) {
     return (
@@ -957,7 +999,10 @@ export function DiagnosticsSettingsPanel() {
         title="Live processes"
         headerAction={
           <div className="flex items-center gap-1.5">
-            <DiagnosticsLastChecked checkedAt={processData?.readAt ?? null} />
+            <DiagnosticsLastChecked
+              checkedAt={processData?.readAt ?? null}
+              failed={processesUnread}
+            />
             <DiagnosticsRefreshButton
               isPending={isProcessPending}
               label="Refresh process diagnostics"
@@ -969,19 +1014,25 @@ export function DiagnosticsSettingsPanel() {
         <StatsGrid>
           <StatBlock
             label="Child Processes"
-            value={processData ? formatCount(processData.processCount) : "…"}
+            value={processFigure(({ processCount }) => formatCount(processCount))}
           />
           <StatBlock
             label="CPU"
-            value={processData ? `${processData.totalCpuPercent.toFixed(1)}%` : "…"}
+            value={processFigure(({ totalCpuPercent }) => `${totalCpuPercent.toFixed(1)}%`)}
             tooltip="Total CPU across live child processes of the current server process. The desktop shell and other parent processes are not included."
           />
           <StatBlock
             label="Memory"
-            value={processData ? formatBytes(processData.totalRssBytes) : "…"}
+            value={processFigure(({ totalRssBytes }) => formatBytes(totalRssBytes))}
             tooltip="Total resident memory across live child processes of the current server process. The desktop shell and other parent processes are not included."
           />
-          <StatBlock label="Server PID" value={processData ? String(processData.serverPid) : "…"} />
+          <StatBlock
+            label="Server PID"
+            value={figure(
+              processData && String(processData.serverPid),
+              processData === null && processError !== null,
+            )}
+          />
         </StatsGrid>
         {processDiagnosticsError || processError ? (
           <div className="space-y-2 border-t border-border/60 px-4 py-3 text-xs text-muted-foreground sm:px-5">
@@ -1007,7 +1058,9 @@ export function DiagnosticsSettingsPanel() {
           emptyLabel={
             isProcessInitialLoading
               ? "Loading live processes…"
-              : "No live descendant processes found."
+              : processesUnread
+                ? "Live processes could not be read."
+                : "No live descendant processes found."
           }
         />
       </SettingsSection>
@@ -1020,7 +1073,10 @@ export function DiagnosticsSettingsPanel() {
               selectedWindowMs={resourceWindowMs}
               onSelect={setResourceWindowMs}
             />
-            <DiagnosticsLastChecked checkedAt={resourceData?.readAt ?? null} />
+            <DiagnosticsLastChecked
+              checkedAt={resourceData?.readAt ?? null}
+              failed={resourcesUnread}
+            />
             <DiagnosticsRefreshButton
               isPending={isResourcePending}
               label="Refresh resource history"
@@ -1032,27 +1088,25 @@ export function DiagnosticsSettingsPanel() {
         <StatsGrid>
           <StatBlock
             label="CPU Time"
-            value={resourceData ? formatCpuTime(resourceData.totalCpuSecondsApprox) : "…"}
+            value={resourceFigure(({ totalCpuSecondsApprox }) =>
+              formatCpuTime(totalCpuSecondsApprox),
+            )}
             tooltip={`Approximate active CPU time for the ${APP_BASE_NAME} server root process and its descendants during the selected window. It grows only while sampled processes use CPU and older samples leave as the window moves.`}
           />
           <StatBlock
             label="Samples"
-            value={resourceData ? formatCount(resourceData.retainedSampleCount) : "…"}
+            value={resourceFigure(({ retainedSampleCount }) => formatCount(retainedSampleCount))}
             tooltip="In-memory process samples retained by the server. The server samples only while diagnostics is open, and this resets when the server restarts."
           />
           <StatBlock
             label="Interval"
-            value={
-              resourceData
-                ? resourceData.sampleIntervalMs === 0
-                  ? "On demand"
-                  : formatDuration(resourceData.sampleIntervalMs)
-                : "…"
-            }
+            value={resourceFigure(({ sampleIntervalMs }) =>
+              sampleIntervalMs === 0 ? "On demand" : formatDuration(sampleIntervalMs),
+            )}
           />
           <StatBlock
             label="Processes"
-            value={resourceData ? formatCount(resourceData.topProcesses.length) : "…"}
+            value={resourceFigure(({ topProcesses }) => formatCount(topProcesses.length))}
           />
         </StatsGrid>
         {processResourceError || resourceError ? (
@@ -1077,7 +1131,9 @@ export function DiagnosticsSettingsPanel() {
           emptyLabel={
             isResourceInitialLoading
               ? "Collecting process resource samples…"
-              : "No process resource samples found for this window."
+              : resourcesUnread
+                ? "Resource samples could not be read."
+                : "No process resource samples found for this window."
           }
         />
       </SettingsSection>
@@ -1086,7 +1142,7 @@ export function DiagnosticsSettingsPanel() {
         title="Trace diagnostics"
         headerAction={
           <div className="flex items-center gap-1.5">
-            <DiagnosticsLastChecked checkedAt={data?.readAt ?? null} />
+            <DiagnosticsLastChecked checkedAt={data?.readAt ?? null} failed={tracesUnread} />
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -1116,15 +1172,18 @@ export function DiagnosticsSettingsPanel() {
         }
       >
         <StatsGrid>
-          <StatBlock label="Spans" value={data ? formatCount(data.recordCount) : "…"} />
+          <StatBlock
+            label="Spans"
+            value={traceFigure(({ recordCount }) => formatCount(recordCount))}
+          />
           <StatBlock
             label="Failures"
-            value={data ? formatCount(data.failureCount) : "…"}
+            value={traceFigure(({ failureCount }) => formatCount(failureCount))}
             tone={data && data.failureCount > 0 ? "danger" : "default"}
           />
           <StatBlock
             label="Slow Spans"
-            value={data ? formatCount(data.slowSpanCount) : "…"}
+            value={traceFigure(({ slowSpanCount }) => formatCount(slowSpanCount))}
             tooltip={
               data
                 ? `Spans with a duration of ${formatDuration(data.slowSpanThresholdMs)} or longer.`
@@ -1134,14 +1193,14 @@ export function DiagnosticsSettingsPanel() {
           />
           <StatBlock
             label="Parse Errors"
-            value={data ? formatCount(data.parseErrorCount) : "…"}
+            value={traceFigure(({ parseErrorCount }) => formatCount(parseErrorCount))}
             tone={data && data.parseErrorCount > 0 ? "warning" : "default"}
           />
         </StatsGrid>
         {openLogsDirectoryError || traceDiagnosticsError || error ? (
           <div className="space-y-2 border-t border-border/60 px-4 py-3 text-xs text-muted-foreground sm:px-5">
             {openLogsDirectoryError ? (
-              <div className="flex items-start gap-2 text-destructive">
+              <div role="alert" className="flex items-start gap-2 text-destructive">
                 <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
                 <span>{openLogsDirectoryError}</span>
               </div>
@@ -1174,8 +1233,8 @@ export function DiagnosticsSettingsPanel() {
       <SettingsSection title="Latest failures">
         {data && data.latestFailures.length > 0 ? (
           <DiagnosticsTable headers={["Span", "Cause", "Duration", "Ended"]}>
-            {data.latestFailures.map((failure) => (
-              <tr key={`${failure.traceId}:${failure.spanId}`}>
+            {keyedRows(data.latestFailures, spanKey).map(([key, failure]) => (
+              <tr key={key}>
                 <td className="px-4 py-3 align-top text-xs font-medium text-foreground first:sm:pl-5">
                   {failure.name}
                 </td>
@@ -1192,7 +1251,7 @@ export function DiagnosticsSettingsPanel() {
             ))}
           </DiagnosticsTable>
         ) : (
-          <EmptyRows label={isInitialLoading ? "Loading failures…" : "No failed spans found."} />
+          <EmptyRows label={emptyTraceLabel("Loading failures…", "No failed spans found.")} />
         )}
       </SettingsSection>
 
@@ -1221,7 +1280,7 @@ export function DiagnosticsSettingsPanel() {
           </DiagnosticsTable>
         ) : (
           <EmptyRows
-            label={isInitialLoading ? "Loading failure groups…" : "No repeated failures found."}
+            label={emptyTraceLabel("Loading failure groups…", "No repeated failures found.")}
           />
         )}
       </SettingsSection>
@@ -1233,8 +1292,8 @@ export function DiagnosticsSettingsPanel() {
             minTableWidth="min-w-[900px]"
             columnWidths={["w-[44%]", "w-[14%]", "w-[12%]", "w-[30%]"]}
           >
-            {data.slowestSpans.map((span) => (
-              <tr key={`${span.traceId}:${span.spanId}`}>
+            {keyedRows(data.slowestSpans, spanKey).map(([key, span]) => (
+              <tr key={key}>
                 <td className="px-4 py-3 align-top text-xs font-medium text-foreground first:sm:pl-5">
                   {span.name}
                 </td>
@@ -1251,7 +1310,7 @@ export function DiagnosticsSettingsPanel() {
             ))}
           </DiagnosticsTable>
         ) : (
-          <EmptyRows label={isInitialLoading ? "Loading slow spans…" : "No spans found."} />
+          <EmptyRows label={emptyTraceLabel("Loading slow spans…", "No spans found.")} />
         )}
       </SettingsSection>
 
@@ -1282,11 +1341,12 @@ export function DiagnosticsSettingsPanel() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/60">
-                {data.latestWarningAndErrorLogs.map((event) => (
-                  <tr
-                    key={`${event.traceId}:${event.spanId}:${DateTime.formatIso(event.seenAt)}:${event.message}`}
-                    className="hover:bg-muted/15"
-                  >
+                {keyedRows(
+                  data.latestWarningAndErrorLogs,
+                  (event) =>
+                    `${spanKey(event)}:${DateTime.formatIso(event.seenAt)}:${event.message}`,
+                ).map(([key, event]) => (
+                  <tr key={key} className="hover:bg-muted/15">
                     <td className="whitespace-nowrap px-4 py-3 align-top font-mono tabular-nums text-muted-foreground sm:pl-5">
                       {formatRelativeNoWrap(event.seenAt, nowMs)}
                     </td>
@@ -1315,7 +1375,7 @@ export function DiagnosticsSettingsPanel() {
           </ScrollArea>
         ) : (
           <EmptyRows
-            label={isInitialLoading ? "Loading recent logs…" : "No warnings or errors found."}
+            label={emptyTraceLabel("Loading recent logs…", "No warnings or errors found.")}
           />
         )}
       </SettingsSection>
@@ -1348,7 +1408,7 @@ export function DiagnosticsSettingsPanel() {
             ))}
           </DiagnosticsTable>
         ) : (
-          <EmptyRows label={isInitialLoading ? "Loading span names…" : "No spans found."} />
+          <EmptyRows label={emptyTraceLabel("Loading span names…", "No spans found.")} />
         )}
       </SettingsSection>
       {exportFormEnvironmentId === environmentId && <TelemetryExportSettings />}

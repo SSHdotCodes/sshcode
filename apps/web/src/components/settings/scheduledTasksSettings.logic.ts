@@ -15,6 +15,7 @@ import {
   type ServerSettings,
 } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
+import { SCHEDULED_TASK_WEEKDAY_LABELS } from "@t3tools/client-runtime/scheduled-task-form";
 import { parseMaxDeliveryAge } from "@t3tools/client-runtime/scheduled-task-webhook";
 
 import {
@@ -25,37 +26,6 @@ import type { ProviderInstanceEntry } from "../../providerInstances";
 
 import type { ResolvedSettingsScope } from "./settingsScope";
 import { formatClockTime, formatRelativeTime } from "../../timestampFormat";
-
-export const SCHEDULED_TASK_WEEKDAY_LABELS = [
-  "Sun",
-  "Mon",
-  "Tue",
-  "Wed",
-  "Thu",
-  "Fri",
-  "Sat",
-] as const;
-
-/** What a save is missing, named by the form's own labels in form order; null when complete. */
-export function missingScheduledTaskFieldsMessage(fields: {
-  readonly name: string;
-  readonly prompt: string;
-  readonly project: boolean;
-  readonly model: boolean;
-}): string | null {
-  const missing = [
-    fields.name.trim() ? null : "Name",
-    fields.project ? null : "Project",
-    fields.prompt.trim() ? null : "Prompt",
-    fields.model ? null : "Model",
-  ].filter((label) => label !== null);
-  if (missing.length === 0) return null;
-  const list =
-    missing.length <= 2
-      ? missing.join(" and ")
-      : `${missing.slice(0, -1).join(", ")}, and ${missing.at(-1)}`;
-  return `Fill in ${list}.`;
-}
 
 /** "Dec 17, 12:00 PM", with the year only when it isn't this one. */
 export function onceLabel(
@@ -72,9 +42,14 @@ export function onceLabel(
   return `${day}, ${formatClockTime(date.getTime(), timestampFormat)}`;
 }
 
+/**
+ * When a schedule runs. With its next run, a fixed time on a computer in another time zone also
+ * says when that is here: "Daily at 9:00 AM (6:00 AM here)".
+ */
 export function scheduleLabel(
   schedule: ScheduledTaskSchedule,
   timestampFormat: TimestampFormat,
+  nextRunAt: string | null = null,
 ): string {
   if (schedule.type === "webhook") return "On webhook";
   if (schedule.type === "once") return `Once · ${onceLabel(schedule.runAt, timestampFormat)}`;
@@ -97,7 +72,19 @@ export function scheduleLabel(
     Number.isInteger(hours) && Number.isInteger(minutes)
       ? formatClockTime(new Date(2026, 0, 1, hours, minutes).getTime(), timestampFormat)
       : schedule.timeOfDay;
-  return `${days} at ${time}`;
+  const here = nextRunAt === null ? time : formatClockTime(Date.parse(nextRunAt), timestampFormat);
+  return here === time ? `${days} at ${time}` : `${days} at ${time} (${here} here)`;
+}
+
+/** Why a daily run did not come, or null when none was missed. */
+export function missedRunLabel(
+  task: Pick<ScheduledTask, "missedRunAt">,
+  timestampFormat: TimestampFormat,
+  nowMs?: number,
+): string | null {
+  return task.missedRunAt === undefined
+    ? null
+    : `Missed ${onceLabel(task.missedRunAt, timestampFormat, nowMs)}: the computer was off or asleep`;
 }
 
 /**
@@ -113,12 +100,21 @@ export function relativeLabel(value: string | null, nowMs = Date.now()): string 
     if (!relative) return "Not scheduled";
     return relative.suffix ? `${relative.value} ${relative.suffix}` : relative.value;
   }
-  const minutes = Math.ceil(diffMs / 60_000);
-  if (minutes < 2) return "in under a minute";
+  // The page's clock stands at the start of the minute; rounding up would show 8 of every 7.
+  const minutes = Math.floor(diffMs / 60_000);
+  if (minutes < 1) return "in under a minute";
   if (minutes < 60) return `in ${minutes}m`;
   const hours = Math.round(minutes / 60);
   if (hours < 24) return `in ${hours}h`;
   return `in ${Math.round(hours / 24)}d`;
+}
+
+/**
+ * When something happened. The page's clock stands at the start of the minute, and another
+ * computer's may be behind, so a run a moment ago must not read as one still to come.
+ */
+export function pastLabel(value: string, nowMs: number): string {
+  return relativeLabel(value, Math.max(nowMs, Date.parse(value)));
 }
 
 /** Project IDs belong to an environment, including when a grouped project spans machines. */
@@ -228,7 +224,20 @@ export function createEmptyDraft(projectId: string, now = Date.now()): DraftStat
   };
 }
 
-/** Null when the draft's webhook age limit is invalid; the caller reports it and does not save. */
+type TaskWords = Pick<DraftState, "title" | "prompt">;
+let unfinishedTask: TaskWords | null = null;
+
+/** Keeps what was written in a new task that is closed unsaved; null once it is saved or given up. */
+export function keepUnfinishedTask(words: TaskWords | null): void {
+  unfinishedTask = words && { title: words.title, prompt: words.prompt };
+}
+
+/** A new task, with the words of one that was closed by Escape or a click beside the form. */
+export function createNewTaskDraft(projectId: string): DraftState {
+  return { ...createEmptyDraft(projectId), ...unfinishedTask };
+}
+
+/** Null when the draft's time, date or age limit is invalid; the caller reports it and does not save. */
 export function scheduleFromDraft(draft: DraftState): ScheduledTaskUpsertSchedule | null {
   if (draft.scheduleMode === "once") {
     const runAt = scheduledMessageInstant(draft.onceAt, 0);
@@ -257,10 +266,12 @@ export function scheduleFromDraft(draft: DraftState): ScheduledTaskUpsertSchedul
     const everyMs = Math.round(Number(draft.intervalMinutes) * 60_000);
     return { type: "interval", everyMs };
   }
+  // The time field reads "" while it is empty or half typed.
+  if (!draft.timeOfDay) return null;
   const selectedEveryDay = draft.weekdays.size === 0 || draft.weekdays.size === 7;
   return {
     type: "fixed_time",
-    timeOfDay: draft.timeOfDay || "09:00",
+    timeOfDay: draft.timeOfDay,
     ...(selectedEveryDay ? {} : { weekdays: [...draft.weekdays].toSorted() }),
   };
 }
@@ -368,4 +379,14 @@ export function scheduledTaskModelSelection(
   );
   const fallback = models.find(({ model }) => model.isDefault) ?? models[0];
   return fallback ? { instanceId: fallback.instanceId, model: fallback.model.slug } : null;
+}
+
+/**
+ * Where the address of a webhook task would be. A saved task comes without it on devices that may
+ * not see addresses, and saving again does not change that.
+ */
+export function missingWebhookUrlText(task: Pick<ScheduledTask, "schedule"> | null): string {
+  return task?.schedule.type === "webhook"
+    ? "This device may not see the URL. Open this task in the SSHCode app on its computer."
+    : "The URL appears after you save.";
 }

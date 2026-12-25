@@ -48,6 +48,7 @@ import {
   WorkflowsError,
   ThreadId,
   TurnItemId,
+  type OrchestrationV2Run,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2ThreadProjection,
@@ -76,6 +77,7 @@ import {
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
 import {
+  OrchestratorCommandPreviouslyRejectedError,
   OrchestratorDispatchError,
   OrchestratorProjectionError,
   OrchestratorSteerBlockedByQuestionError,
@@ -118,6 +120,7 @@ const mockProviderRegistry = (overrides: Partial<ProviderRegistry.ProviderRegist
 const layerNoScratchFolders = Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
   namedProjectsRoot: "/unused",
   folderForThread: () => Effect.succeedNone,
+  isScratchProject: () => Effect.succeed(false),
 });
 const layerOrchestratorMcpWithoutScratch = OrchestratorMcpService.layer.pipe(
   Layer.provide(Layer.mock(LocalFiles.LocalFileAttachments)({})),
@@ -125,7 +128,12 @@ const layerOrchestratorMcpWithoutScratch = OrchestratorMcpService.layer.pipe(
 );
 const layerWithProviderStubs = OrchestratorMcpService.layer.pipe(
   Layer.provide(Layer.mock(LocalFiles.LocalFileAttachments)({})),
-  Layer.provide(Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) })),
+  Layer.provide(
+    Layer.mock(UsageLimitSources.UsageLimitSources)({
+      current: Effect.succeed([]),
+      refreshStale: Effect.void,
+    }),
+  ),
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
   Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
 );
@@ -269,18 +277,24 @@ const makeHeldParentHarness = Effect.gen(function* () {
                   mode: "steer",
                 });
               }
-              yield* Ref.update(sent, (inputs) => [...inputs, input]);
-              yield* Queue.offer(accepted, input);
-            }).pipe(
-              Effect.as({
+              // As the server does, a used command id answers with its first message.
+              const first = (yield* Ref.get(sent)).find(
+                (earlier) => earlier.commandId === input.commandId,
+              );
+              if (first === undefined) {
+                yield* Ref.update(sent, (inputs) => [...inputs, input]);
+                yield* Queue.offer(accepted, input);
+              }
+              return {
                 message: {
                   id: input.messageId,
+                  text: (first ?? input).text,
                   notifySenderOnCompletion: input.notifySenderOnCompletion,
                 },
                 run: { id: RunId.make("run:mcp-held-parent"), status: "queued" },
                 delivery: "queued",
-              } as never),
-            ),
+              } as never;
+            }),
     }),
     ServerSettings.layerTest(),
     mockProviderRegistry({ getProviders: Effect.succeed([]) }),
@@ -644,6 +658,33 @@ describe("OrchestratorMcpService", () => {
     }),
   );
 
+  it.effect("a second message under a used clientRequestId says it was not sent", () =>
+    Effect.gen(function* () {
+      const { parentThreadId, childScope, sent, layer } = yield* makeHeldParentHarness;
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const send = (message: string, mode: "auto" | "queue") =>
+          service.sendToThread(childScope, {
+            threadId: parentThreadId,
+            message,
+            mode,
+            clientRequestId: `progress-${mode}`,
+          });
+        for (const mode of ["auto", "queue"] as const) {
+          const { delivery } = yield* send("Half done.", mode);
+          assert.equal((yield* send("Half done.", mode)).delivery, delivery);
+          assert.include(
+            (yield* send("All done.", mode).pipe(Effect.flip)).message,
+            "this one was not sent",
+          );
+        }
+        assert.notInclude(
+          (yield* Ref.get(sent)).map((input) => input.text),
+          "All done.",
+        );
+      }).pipe(Effect.provide(layer));
+    }),
+  );
   it.effect("records a receipt for a local subagent note steered directly into its parent", () =>
     Effect.gen(function* () {
       const { parentThreadId, childScope, parentRunning, sent, layer } =
@@ -1051,6 +1092,34 @@ describe("OrchestratorMcpService", () => {
         assert.equal(recovered.latestTerminalRunId, childProjection.runs[1]!.id);
         assert.equal(recovered.latestTerminalStatus, "completed");
         assert.isUndefined(recovered.latestTerminalSummary);
+        // Nor has a failed try that is being repeated.
+        const cut = childProjection.runs[0]!;
+        const failedTry = (status: "scheduled" | "started") => ({
+          ...cut,
+          status: "failed" as const,
+          automaticProviderRetry: { attempt: 1, status, scheduledAt: null },
+        });
+        childProjection = { ...childProjection, runs: [failedTry("scheduled")], messages: [] };
+        const scheduled = yield* service.taskStatus(scope, taskId);
+        assert.equal(scheduled.status, "running");
+        assert.isNotOk(scheduled.latestTerminalStatus);
+        childProjection = {
+          ...childProjection,
+          runs: [
+            failedTry("started"),
+            {
+              ...cut,
+              id: RunId.make("run:mcp-restart-retry"),
+              ordinal: 2,
+              status: "running",
+              completedAt: null,
+              providerRetryContinuationOfRunId: cut.id,
+            },
+          ],
+        };
+        const retrying = yield* service.taskStatus(scope, taskId);
+        assert.equal(retrying.status, "running");
+        assert.isNotOk(retrying.latestTerminalStatus);
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
     }),
   );
@@ -2951,6 +3020,124 @@ describe("OrchestratorMcpService provider resolution", () => {
     }),
   );
 
+  it.effect("create_threads starts nothing when an entry is wrong, and names what it started", () =>
+    Effect.gen(function* () {
+      const started: string[] = [];
+      let first: OrchestrationV2ThreadProjection["messages"][number] | undefined;
+      let failAt = Number.POSITIVE_INFINITY;
+      let unreadable = false;
+      let unreportable = false;
+      type CreateCommand = Extract<OrchestrationV2ServerCommand, { type: "thread.create" }>;
+      const created = new Map<ThreadId, CreateCommand>();
+      const parent = parentProjection([]);
+      const chat = (id: ThreadId) => {
+        const command = created.get(id)!;
+        return { ...childProjection, thread: { ...parent.thread, ...command, id } };
+      };
+      const dependencies = Layer.mergeAll(
+        NodeServices.layer,
+        layerThreadManagementMock({
+          mayHaveThreadLink: () => Effect.succeed(false),
+          hasReceipt: (id) =>
+            Effect.sync(() => [...created.values()].some((command) => command.commandId === id)),
+          getProjectThreadRecords: ({ threadId }) =>
+            Effect.sync(() => ({ ...chat(threadId), messages: [first!] })),
+          assertProviderInstanceEnabled: () => Effect.void,
+          getThreadEventSequence: () => Effect.succeed(0),
+          waitForThreadStartup: ({ threadId }) =>
+            unreadable
+              ? Effect.fail(new OrchestratorProjectionError({ threadId }))
+              : Effect.succeed({ startup: "started" as const }),
+          getThreadRecords: (id) =>
+            Effect.sync(() => (id === parentThreadId ? parent : chat(id as ThreadId))),
+          dispatch: (command) =>
+            Effect.gen(function* () {
+              if (command.type === "thread.created.report" && unreportable)
+                return yield* Effect.fail(
+                  new OrchestratorProjectionError({ threadId: command.threadId }),
+                );
+              if (command.type === "thread.create") {
+                if (created.size + 1 === failAt)
+                  return yield* Effect.fail(
+                    new OrchestratorProjectionError({ threadId: command.threadId }),
+                  );
+                created.set(command.threadId, command);
+              }
+              if (command.type === "message.dispatch") {
+                started.push(command.text);
+                first = { id: command.messageId, text: command.text } as typeof first;
+              }
+              return { sequence: 1, storedEvents: [] } as never;
+            }),
+        }),
+        ServerSettings.layerTest(),
+        providerRegistryLayer([
+          providerSnapshot({
+            instanceId: codexInstanceId,
+            driver: ProviderDriverKind.make("codex"),
+            model: "gpt-5.4",
+          }),
+        ]),
+        adapterRegistryLayer([codexInstanceId]),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const wrong = yield* service
+          .createThreads(scope, {
+            threads: [
+              { prompt: "First." },
+              { prompt: "Second.", target: { model: "no-such-model" } },
+            ],
+          })
+          .pipe(Effect.flip);
+        assert.include(wrong.message, "no-such-model");
+        assert.deepEqual(started, []);
+        assert.equal(created.size, 0);
+
+        failAt = 2;
+        const cut = yield* service
+          .createThreads(scope, { threads: [{ prompt: "First." }, { prompt: "Second." }] })
+          .pipe(Effect.flip);
+        assert.deepEqual(started, ["First."]);
+        assert.include(cut.message, "Unable to create thread 2");
+        assert.include(
+          cut.message,
+          `Already created: ${[...created.keys()].join()}. Don't create it again.`,
+        );
+
+        // They run, whatever goes wrong while looking how they start.
+        failAt = Number.POSITIVE_INFINITY;
+        for (const startup of ["still starting", "started"] as const) {
+          unreadable = startup === "still starting";
+          unreportable = !unreadable;
+          created.clear();
+          const { threads } = yield* service.createThreads(scope, {
+            threads: [{ prompt: "Third." }],
+          });
+          assert.deepEqual(
+            threads.map((thread) => [thread.threadId, thread.startup]),
+            [...created.keys()].map((id) => [id, startup]),
+          );
+        }
+
+        // A used key brings back its chats, but not for another prompt.
+        const create = (prompt: string) =>
+          service.createThreads(scope, { clientRequestId: "batch", threads: [{ prompt }] });
+        const { threads } = yield* create("Fourth.");
+        assert.equal((yield* create("Fourth.")).threads[0]?.threadId, threads[0]?.threadId);
+        started.length = 0;
+        assert.include(
+          (yield* create("Fifth.").pipe(Effect.flip)).message,
+          "clientRequestId already created",
+        );
+        assert.deepEqual(started, []);
+      }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+    }),
+  );
+
   describe("roomier sibling accounts", () => {
     const model = "gpt-5.4";
     const peerId = ProviderInstanceId.make("codex_work");
@@ -2983,6 +3170,11 @@ describe("OrchestratorMcpService provider resolution", () => {
         replay?: boolean;
         /** The first start was refused, for a reason that has passed since. */
         refusedOnce?: boolean;
+        /** The chat's turns, newest first, and the subagents they started before a restart. */
+        beforeRestart?: {
+          readonly runs: ReadonlyArray<Partial<OrchestrationV2Run>>;
+          readonly started: ReadonlyArray<{ readonly command: string; readonly runId: RunId }>;
+        };
         failedChild?: {
           task: { readonly childThreadId: ThreadId; readonly [key: string]: unknown };
           runs: OrchestrationV2ThreadProjection["runs"];
@@ -3042,16 +3234,49 @@ describe("OrchestratorMcpService provider resolution", () => {
           // Nothing steers this caller while it waits.
           getThreadShell: () => Effect.succeed(null),
           waitForThreadStartup: () => Effect.succeed({ startup: "started" as const }),
-          getThreadRecords: (id) =>
+          ...(input.beforeRestart === undefined
+            ? {}
+            : {
+                getOwnSubagentIds: () =>
+                  Effect.succeed([
+                    ...input.beforeRestart!.started.map(({ command, runId }) => ({
+                      id: NodeId.make(`node:delegated-task:${encodeURIComponent(command)}`),
+                      childThreadId,
+                      runId,
+                    })),
+                    ...(task === undefined
+                      ? []
+                      : [{ id: taskId, childThreadId, runId: parentRunId }]),
+                  ]),
+              }),
+          getThreadRecords: (id, _fields, filter) =>
             Effect.succeed(
               id === parentThreadId
-                ? parentProjection(
-                    [
-                      ...(task ? [task] : []),
-                      ...(input.failedChild ? [input.failedChild.task] : []),
-                    ],
-                    selection,
-                  )
+                ? {
+                    ...parentProjection(
+                      [
+                        ...(task ? [task] : []),
+                        ...(input.failedChild ? [input.failedChild.task] : []),
+                      ],
+                      selection,
+                    ),
+                    ...(input.beforeRestart === undefined
+                      ? {}
+                      : {
+                          runs: input.beforeRestart.runs.flatMap((run, index) =>
+                            filter?.runIds?.includes(run.id!) ||
+                            (filter?.activeRunsOnly && index === 0)
+                              ? [
+                                  {
+                                    ...parentProjection([], selection).runs[0]!,
+                                    ordinal: 10 - index,
+                                    ...run,
+                                  },
+                                ]
+                              : [],
+                          ),
+                        }),
+                  }
                 : {
                     ...childProjection,
                     ...(input.failedChild && id === input.failedChild.task.childThreadId
@@ -3077,6 +3302,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                 providerInstanceId: command.modelSelection.instanceId,
                 model: command.modelSelection.model,
                 modelSelection: command.modelSelection,
+                prompt: command.task,
                 status: "running",
               };
               return {
@@ -3091,7 +3317,9 @@ describe("OrchestratorMcpService provider resolution", () => {
               } as never;
             }),
         }),
-        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(ProjectService.ProjectService)({
+          getById: (id) => Effect.succeed(Option.some({ id, workspaceRoot: "/repo" } as never)),
+        }),
         Layer.mock(SecretRequests.SecretRequests)({}),
         Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
       );
@@ -3407,15 +3635,61 @@ describe("OrchestratorMcpService provider resolution", () => {
         }),
     );
 
+    it.effect.each([
+      { name: "the turn a restart continues", continues: true, sameTask: true },
+      { name: "an earlier turn", continues: false, sameTask: false },
+    ])(
+      "a start repeated by an agent's restarted program finds the subagent of $name",
+      ({ continues, sameTask }) =>
+        Effect.gen(function* () {
+          const cutOff = RunId.make("run:cut-off");
+          const middle = RunId.make("run:middle");
+          const command = "command:mcp:session-before:delegate-task:review%20it";
+          const { layer, commands } = harness({
+            from: account(codexInstanceId, 10),
+            beforeRestart: {
+              runs: [
+                { id: parentRunId, restartContinuationOfRunId: middle },
+                {
+                  id: middle,
+                  status: "cancelled",
+                  ...(continues ? { restartContinuationOfRunId: cutOff } : {}),
+                },
+                { id: cutOff, status: "cancelled" },
+              ],
+              started: [
+                { command: "command:mcp:session-before:delegate-task:it", runId: middle },
+                { command, runId: cutOff },
+              ],
+            },
+          });
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+            Effect.provide(layer),
+          );
+          yield* service.delegateTask(scope, {
+            task: "Review it.",
+            mode: "async",
+            clientRequestId: "review it",
+          });
+          const request = commands.find((sent) => sent.type === "delegated_task.request");
+          // The same command replays its receipt: nothing starts twice.
+          assert.equal(request?.commandId === command, sameTask);
+        }),
+    );
+
     it.effect("an auto subagent keeps why its model was picked", () =>
       Effect.gen(function* () {
+        const byAuto: Array<boolean | undefined> = [];
         const { layer, commands } = harness({
           from: account(codexInstanceId, 10),
           sibling: claude,
         });
         const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
           Effect.provide(layer),
-          Effect.provideService(ModelRoutingHook.ModelRoutingHook, autoRouter([])),
+          Effect.provideService(ModelRoutingHook.ModelRoutingHook, {
+            ...autoRouter([]),
+            observeSubagentDelegated: (input) => Effect.sync(() => void byAuto.push(input.byAuto)),
+          }),
         );
         yield* service.delegateTask(scope, {
           task: "Design the page.",
@@ -3436,9 +3710,12 @@ describe("OrchestratorMcpService provider resolution", () => {
           picked: true,
           modelSelection: { instanceId: peerId, model: "claude-opus-5-6" },
           ...why,
+          domain: "ui_design",
           runnerUps: [{ instanceId: codexInstanceId, model }],
         });
         assert.notProperty(named, "autoModel");
+        // The router learns nothing from its own pick.
+        assert.deepEqual(byAuto, [true, false]);
       }),
     );
 
@@ -3775,6 +4052,28 @@ describe("OrchestratorMcpService provider resolution", () => {
             assert.equal(current(yield* read()), "high");
           }
         }),
+    );
+
+    it.effect("a driver-only pick takes the account that has the requested model", () =>
+      Effect.gen(function* () {
+        const { layer, commands } = harness({
+          sibling: {
+            models: [{ slug: "only-here", name: "Only here", isCustom: false, capabilities: null }],
+          },
+        });
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(layer),
+        );
+        yield* service.delegateTask(scope, {
+          task: "Review.",
+          mode: "async",
+          target: { driverKind: driver, model: "only-here" },
+        });
+        assert.deepInclude(
+          commands.find((entry) => entry.type === "delegated_task.request")?.modelSelection ?? {},
+          { instanceId: peerId, model: "only-here" },
+        );
+      }),
     );
 
     it.effect("refuses a repeat spawn after a child hits its account quota at startup", () =>
@@ -4508,7 +4807,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.equal(result.threads[0]?.providerInstanceId, peerId);
           assert.equal(
             result.threads[0]?.notice,
-            "Started on Plus-2: Codex reached its usage limit. Plus-2 trains on what this subagent is sent.",
+            "Started on Plus-2: Codex reached its usage limit. Plus-2 trains on what this subagent is sent. Empty: it runs once you send it a message.",
           );
         }).pipe(Effect.provide(layer));
       }),
@@ -4687,13 +4986,13 @@ describe("OrchestratorMcpService provider resolution", () => {
           const usage = yield* service.usageLimits(scope, { providerInstanceId: codexInstanceId });
           assert.equal(
             usage.providers[0]?.accountUnavailable?.reason,
-            formatOutOfCredit(creditFailure),
+            formatOutOfCredit(creditFailure, 0),
           );
           const capabilities = yield* service.capabilities(scope, {
             providerInstanceId: codexInstanceId,
           });
           assert.deepEqual(capabilities.providers[0]?.accountUnavailable, {
-            reason: formatOutOfCredit(creditFailure),
+            reason: formatOutOfCredit(creditFailure, 0),
           });
           const result = yield* service.createThreads(scope, {
             threads: [
@@ -4708,7 +5007,10 @@ describe("OrchestratorMcpService provider resolution", () => {
             ],
           });
           assert.equal(result.threads[0]?.providerInstanceId, codexInstanceId);
-          assert.equal(result.threads[0]?.notice, formatOutOfCredit(creditFailure));
+          assert.equal(
+            result.threads[0]?.notice,
+            `${formatOutOfCredit(creditFailure, 0)} Empty: it runs once you send it a message.`,
+          );
           assert.include(dispatched, "thread.create");
         }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
       }),
@@ -5152,6 +5454,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                   driver: "codex",
                   childThreadId: ThreadId.make(`thread:council-${index}`),
                   providerInstanceId: codexInstanceId,
+                  prompt: command.task,
                   model: command.modelSelection.model,
                   status: index === 0 || intent === "ack failure" ? "completed" : "running",
                   result:
@@ -5285,6 +5588,227 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
+  /** What one council member is doing when the lead reads it. */
+  type CouncilMember =
+    | { readonly is: "answered"; readonly text: string }
+    | { readonly is: "failed"; readonly message: string }
+    | { readonly is: "paused"; readonly resetAt: string }
+    | { readonly is: "asking" };
+
+  const askCouncil = (members: ReadonlyArray<CouncilMember>) =>
+    Effect.gen(function* () {
+      const tasks: Array<
+        OrchestrationV2ThreadProjection["subagents"][number] & { readonly member: CouncilMember }
+      > = [];
+      const child = (task: (typeof tasks)[number]) => {
+        const runId = RunId.make(`run:${task.childThreadId}`);
+        const { member } = task;
+        const failure =
+          member.is === "failed"
+            ? { class: "provider_error", message: member.message }
+            : member.is === "paused"
+              ? { class: "usage_limit", message: "Limit reached.", resetAt: member.resetAt }
+              : undefined;
+        return {
+          ...childProjection,
+          thread: {
+            id: task.childThreadId,
+            worktreePath: null,
+            ...(member.is === "paused"
+              ? {
+                  limitRecovery: {
+                    runId,
+                    resetAt: member.resetAt,
+                    autoResume: true,
+                    delegated: { resetAt: member.resetAt, planName: "Codex Pro" },
+                  },
+                }
+              : {}),
+          },
+          runs: [
+            {
+              id: runId,
+              ordinal: 1,
+              status:
+                member.is === "asking"
+                  ? "running"
+                  : member.is === "answered"
+                    ? "completed"
+                    : "failed",
+              startedAt: DateTime.makeUnsafe(0),
+              completedAt: member.is === "asking" ? null : DateTime.makeUnsafe(1),
+            },
+          ],
+          turnItems:
+            failure === undefined
+              ? []
+              : [{ id: "error", type: "error", status: "failed", runId, ordinal: 1, failure }],
+          runtimeRequests:
+            member.is === "asking"
+              ? [
+                  {
+                    id: RuntimeRequestId.make("request:council"),
+                    kind: "user_input",
+                    status: "pending",
+                    nodeId: NodeId.make("node:council-question"),
+                    responseCapability: { type: "live" },
+                  },
+                ]
+              : [],
+        } as unknown as OrchestrationV2ThreadProjection;
+      };
+      const dependencies = Layer.mergeAll(
+        NodeServices.layer,
+        layerThreadManagementMock({
+          mayHaveThreadLink: () => Effect.succeed(false),
+          hasReceipt: () => Effect.succeed(false),
+          getThreadEventSequence: () => Effect.succeed(0),
+          getThreadShell: () =>
+            Effect.succeed(liveThreadShell(parentThreadId, { activeRunId: parentRunId })),
+          getThreadRecords: (id) =>
+            Effect.sync(() =>
+              id === parentThreadId
+                ? parentProjection(tasks)
+                : child(tasks.find((task) => task.childThreadId === id)!),
+            ),
+          recoverDelegatedTask: () => Effect.void,
+          delegatedTaskResultPending: () => Effect.succeed(false),
+          streamStoredEventsFrom: () => Stream.never,
+          dispatch: (command) =>
+            Effect.sync(() => {
+              if (command.type !== "delegated_task.request")
+                return { sequence: 1, storedEvents: [] } as never;
+              const index = tasks.length;
+              const member = members[index]!;
+              const task = {
+                id: NodeId.make(`node:council-${index}`),
+                threadId: parentThreadId,
+                runId: parentRunId,
+                parentNodeId,
+                origin: "app_owned",
+                driver: "codex",
+                childThreadId: ThreadId.make(`thread:council-${index}`),
+                providerInstanceId: codexInstanceId,
+                model: command.modelSelection.model,
+                status:
+                  member.is === "answered"
+                    ? "completed"
+                    : member.is === "failed"
+                      ? "failed"
+                      : "running",
+                result:
+                  member.is === "answered"
+                    ? member.text
+                    : member.is === "failed"
+                      ? member.message
+                      : null,
+                member,
+              } as unknown as (typeof tasks)[number];
+              tasks.push(task);
+              return {
+                sequence: 1,
+                storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+              } as never;
+            }),
+        }),
+        ServerSettings.layerTest(),
+        providerRegistryLayer([
+          providerSnapshot({
+            instanceId: codexInstanceId,
+            driver: ProviderDriverKind.make("codex"),
+            model: "gpt-5.4",
+          }),
+        ]),
+        adapterRegistryLayer([codexInstanceId]),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+      );
+      return yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const asked = yield* service
+          .council(scope, {
+            question: "Queue or direct calls?",
+            members: members.map(() => ({
+              providerInstanceId: codexInstanceId,
+              model: "gpt-5.4",
+            })),
+          })
+          .pipe(Effect.forkChild);
+        yield* Effect.repeat(Effect.yieldNow, { times: 200 });
+        // Longer than a council waits: a member it still waits for reads as timed out.
+        yield* TestClock.adjust("16 minutes");
+        return yield* Fiber.join(asked);
+      }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+    });
+
+  it.effect("a council does not wait for a member whose plan is used up, and says until when", () =>
+    Effect.gen(function* () {
+      const resetAt = "2999-01-01T05:00:00.000Z";
+      const { answers, note } = yield* askCouncil([
+        { is: "answered", text: "Use a queue." },
+        { is: "paused", resetAt },
+      ]);
+      assert.isFalse(answers[1]!.waitTimedOut);
+      assert.equal(answers[1]!.status, "paused");
+      assert.equal(
+        answers[1]!.error,
+        `Codex Pro is out of usage until ${resetAt}; it answers after that.`,
+      );
+      assert.include(note, "1 member is out of usage (see error)");
+      assert.notInclude(note, "still answering");
+    }),
+  );
+
+  it.effect("a council passes on a member's question instead of calling it still answering", () =>
+    Effect.gen(function* () {
+      const { answers, note } = yield* askCouncil([
+        { is: "answered", text: "Use a queue." },
+        { is: "asking" },
+      ]);
+      assert.isFalse(answers[1]!.waitTimedOut);
+      assert.deepEqual(answers[1]!.pendingRequests, [
+        { id: RuntimeRequestId.make("request:council"), kind: "user_input", label: "user_input" },
+      ]);
+      assert.include(note, "1 member asks something and waits for the reply");
+      assert.notInclude(note, "still answering");
+    }),
+  );
+
+  it.effect("a council never hands over a failure as a member's answer", () =>
+    Effect.gen(function* () {
+      const some = yield* askCouncil([
+        { is: "answered", text: "Use a queue." },
+        { is: "failed", message: "Model overloaded." },
+      ]);
+      assert.deepEqual(
+        some.answers.map(({ status, answer, error }) => [status, answer, error]),
+        [
+          ["completed", "Use a queue.", undefined],
+          ["failed", null, "Model overloaded."],
+        ],
+      );
+      assert.include(some.note, "1 member gave no answer; tell the user which.");
+      const none = yield* askCouncil([
+        { is: "failed", message: "Model overloaded." },
+        { is: "failed", message: "Signed out." },
+      ]);
+      assert.equal(none.note, "2 members gave no answer; tell the user which.");
+    }),
+  );
+
+  it.effect("a council pages an answer too long for the lead", () =>
+    Effect.gen(function* () {
+      const { answers } = yield* askCouncil([
+        { is: "answered", text: "é".repeat(100_000) },
+        { is: "answered", text: "Use a queue." },
+      ]);
+      assert.equal(answers[0]!.answer, "é".repeat(8_192));
+      assert.equal(answers[0]!.nextSummaryOffset, 8_192);
+      assert.isUndefined(answers[1]!.nextSummaryOffset);
+    }),
+  );
+
   it.effect.each([
     "steer",
     "promoted_queued_to_steer",
@@ -5338,8 +5862,15 @@ describe("OrchestratorMcpService provider resolution", () => {
               runs: [childRun],
             } as unknown as OrchestrationV2ThreadProjection),
           streamStoredEventsFrom: () => Stream.fromQueue(events),
-          waitForThread: () =>
+          waitForThread: ({ timeoutMs }) =>
             Effect.suspend(() => {
+              // Asks where the chat stands, as the real wait does when its time is up.
+              if (timeoutMs === 1)
+                return Effect.succeed({
+                  threadId: childThreadId,
+                  run: childRun,
+                  timedOut: true,
+                } as unknown as ThreadManagementService.ThreadManagementWaitResult);
               if (++waits === 1)
                 return Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never));
               return Deferred.await(completed).pipe(
@@ -5449,7 +5980,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           yield* OrchestratorMcpService.OrchestratorMcpService;
           yield* Deferred.succeed(completed, undefined);
           const first = yield* Deferred.await(firstSend).pipe(
-            Effect.timeout("1 second"),
+            Effect.timeout("30 seconds"),
             TestClock.withLive,
           );
           yield* TestClock.adjust("5 seconds");
@@ -5463,6 +5994,128 @@ describe("OrchestratorMcpService provider resolution", () => {
     }).pipe(
       Effect.provide(
         ServerConfig.layerTest(process.cwd(), { prefix: "thread-wait-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+  );
+
+  // A lead that stopped waiting for a chat, mostly because its user wrote, relies on this message.
+  it.effect.each([
+    "the chat is deleted",
+    "the message is refused once",
+    "the message is refused for good",
+  ])("the wake after a thread wait ends when %s", (end) =>
+    Effect.gen(function* () {
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const file = `${stateDir}/thread-completion-watches.json`;
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      const runId = RunId.make("run:watched");
+      const watch = {
+        callerThreadId: parentThreadId,
+        projectId: ProjectId.make("project:watched"),
+        threadId: childThreadId,
+        runId,
+      };
+      yield* fs.writeFileString(file, JSON.stringify([watch]));
+      const refused = new Set<string>();
+      const delivered: Array<ThreadManagementService.ThreadManagementSendInput> = [];
+      const attempts: string[] = [];
+      const dependencies = Layer.mergeAll(
+        NodeServices.layer,
+        layerThreadManagementMock({
+          mayHaveThreadLink: () => Effect.succeed(false),
+          hasReceipt: () => Effect.succeed(false),
+          getThreadShell: (id) =>
+            Effect.succeed(
+              id === childThreadId && end === "the chat is deleted"
+                ? null
+                : {
+                    ...liveThreadShell(id),
+                  },
+            ),
+          waitForThread: () =>
+            end === "the chat is deleted"
+              ? Effect.fail(
+                  new ThreadManagementService.ThreadManagementThreadNotFoundError({
+                    projectId: watch.projectId,
+                    threadId: childThreadId,
+                  }),
+                )
+              : Effect.succeed({
+                  threadId: childThreadId,
+                  run: { id: runId, ordinal: 1, status: "completed" },
+                  timedOut: false,
+                } as never),
+          sendToThread: (input) =>
+            Effect.suspend(() => {
+              attempts.push(input.commandId);
+              const always = end !== "the message is refused once" && end.includes("refused");
+              // The first refusal is recorded, so the same command is refused from then on.
+              if (end !== "the chat is deleted" && (always || attempts.length === 1))
+                refused.add(input.commandId);
+              if (refused.has(input.commandId))
+                return Effect.fail(
+                  new OrchestratorCommandPreviouslyRejectedError({
+                    commandId: input.commandId,
+                    commandType: "message.dispatch",
+                    detail: "refused",
+                  }),
+                );
+              delivered.push(input);
+              return Effect.succeed({} as never);
+            }),
+        }),
+        ServerSettings.layerTest(),
+        providerRegistryLayer([]),
+        adapterRegistryLayer([]),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+      );
+      yield* Effect.gen(function* () {
+        yield* OrchestratorMcpService.OrchestratorMcpService;
+        // The watch leaves the list once it is over, so a restart does not start it again.
+        for (let tries = 0; tries < 200; tries++) {
+          if ((yield* fs.readFileString(file)) === "[]") break;
+          yield* TestClock.adjust("5 seconds");
+          yield* TestClock.withLive(Effect.sleep("5 millis"));
+        }
+      }).pipe(
+        Effect.provide(
+          layerOrchestratorService.pipe(
+            Layer.provide(OrchestratorMcpService.layerThreadCompletionWatchStore),
+            Layer.provide(dependencies),
+          ),
+        ),
+        Effect.scoped,
+      );
+      assert.equal(yield* fs.readFileString(file), "[]");
+      assert.isAtMost(attempts.length, 3);
+      assert.deepEqual(
+        delivered.map(({ threadId, text, mode }) => ({ threadId, text, mode })),
+        end === "the chat is deleted"
+          ? [
+              {
+                threadId: parentThreadId,
+                text: `Thread ${childThreadId} is gone, so it won't finish.`,
+                mode: "auto",
+              },
+            ]
+          : end === "the message is refused once"
+            ? [
+                {
+                  threadId: parentThreadId,
+                  text: `Thread ${childThreadId} completed. Read it with t3_thread_read.`,
+                  mode: "queue",
+                },
+              ]
+            : [],
+      );
+    }).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "thread-wake-" }).pipe(
           Layer.provideMerge(NodeServices.layer),
         ),
       ),
@@ -5823,6 +6476,13 @@ describe("OrchestratorMcpService provider resolution", () => {
             assert.isUndefined(entry!.constraints);
           }
 
+          const guessed = yield* service
+            .capabilities(scope, { providerInstanceId: ProviderInstanceId.make("claude") })
+            .pipe(Effect.flip);
+          assert.include(guessed.message, 'No provider "claude". Use one of: ');
+          assert.include(guessed.message, "claudeAgent");
+          assert.notInclude(guessed.message, disabledAntigravityInstanceId);
+
           const disabled = byId.get(disabledAntigravityInstanceId);
           assert.isDefined(disabled);
           assert.isFalse(disabled!.canRunChildTask);
@@ -5907,6 +6567,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     const usageLayer = (
       providers: readonly ServerProvider[],
       sources: readonly UsageLimitSourceSnapshot[] = [],
+      refreshStale: Effect.Effect<void> = Effect.void,
     ) =>
       layerOrchestratorMcpWithoutScratch.pipe(
         Layer.provide(
@@ -5928,6 +6589,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             Layer.mock(UsageLimitSources.UsageLimitSources)({
               current: Effect.succeed(sources),
               refresh: Effect.die("usage_limits must not refresh sources"),
+              refreshStale,
             }),
             Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
             Layer.mock(ProjectService.ProjectService)({}),
@@ -5937,6 +6599,25 @@ describe("OrchestratorMcpService provider resolution", () => {
           ),
         ),
       );
+
+    it.effect("asks the sources for a new reading when theirs is old", () =>
+      Effect.gen(function* () {
+        const asked = yield* Ref.make(0);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.usageLimits(scope, {});
+        }).pipe(
+          Effect.provide(
+            usageLayer(
+              [codex],
+              [source],
+              Ref.update(asked, (count) => count + 1),
+            ),
+          ),
+        );
+        assert.equal(yield* Ref.get(asked), 1);
+      }),
+    );
 
     it.effect("reads cached windows, reset times and credits without credential identities", () =>
       Effect.gen(function* () {
@@ -6006,11 +6687,14 @@ describe("OrchestratorMcpService provider resolution", () => {
             [codexInstanceId],
           );
           assert.deepEqual(result.sources, []);
-          const missing = yield* service.usageLimits(scope, {
-            providerInstanceId: ProviderInstanceId.make("missing"),
-          });
-          assert.deepEqual(missing.providers, []);
-          assert.deepEqual(missing.sources, []);
+          // An empty answer would read like a provider without limits.
+          const missing = yield* service
+            .usageLimits(scope, { providerInstanceId: ProviderInstanceId.make("missing") })
+            .pipe(Effect.flip);
+          assert.equal(
+            missing.message,
+            `No provider "missing". Use one of: ${codexInstanceId}, ${unavailable.instanceId}, codex-work.`,
+          );
         }).pipe(
           Effect.provide(
             usageLayer(
@@ -6920,6 +7604,98 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
+  it.effect.each(["only on a paid route", "still on trial, so that Auto uses both"] as const)(
+    "a lead may name the user's model while its successor is %s",
+    (where) =>
+      Effect.gen(function* () {
+        const current = "gpt-6-sol";
+        const newer = "gpt-6.1-sol";
+        const onTrial = where !== "only on a paid route";
+        const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+        const codex = providerSnapshot({
+          instanceId: codexInstanceId,
+          driver: ProviderDriverKind.make("codex"),
+          model: current,
+        });
+        const providers = [
+          onTrial
+            ? { ...codex, models: [...codex.models, { ...codex.models[0]!, slug: newer }] }
+            : codex,
+          providerSnapshot({
+            instanceId: ProviderInstanceId.make("opencode"),
+            driver: ProviderDriverKind.make("opencode"),
+            model: `openrouter/openai/${newer}`,
+          }),
+        ];
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          layerThreadManagementMock({
+            mayHaveThreadLink: () => Effect.succeed(false),
+            getThreadRecords: () =>
+              Effect.succeed(parentProjection([], { instanceId: codexInstanceId, model: current })),
+            hasReceipt: () => Effect.succeed(false),
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            dispatch: (command) =>
+              Ref.update(dispatched, (all) => [...all, command]).pipe(
+                Effect.as({ sequence: 1, storedEvents: [] }),
+              ),
+          }),
+          ServerSettings.layerTest(),
+          providerRegistryLayer(providers),
+          adapterRegistryLayer(providers.map((provider) => provider.instanceId)),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const listed = yield* service.capabilities(scope, {
+            providerInstanceId: codexInstanceId,
+          });
+          assert.deepEqual(
+            listed.providers[0]!.models.map((model) => [model.id, model.supersededBy ?? null]),
+            onTrial
+              ? [
+                  [current, null],
+                  [newer, null],
+                ]
+              : [[current, null]],
+          );
+          // This mock keeps no task to report back, so what starts is what counts.
+          yield* service
+            .delegateTask(scope, {
+              task: "Review",
+              target: { providerInstanceId: codexInstanceId, model: current },
+              mode: "async",
+              clientRequestId: "current-on-plan",
+            })
+            .pipe(Effect.ignore);
+          assert.deepEqual(
+            (yield* Ref.get(dispatched)).map((command) =>
+              "modelSelection" in command ? command.modelSelection?.model : command.type,
+            ),
+            [current],
+          );
+        }).pipe(
+          Effect.provide(
+            layerOrchestratorService.pipe(
+              Layer.provide(dependencies),
+              Layer.provide(
+                onTrial
+                  ? Layer.succeed(ModelRoutingHook.ModelRoutingHook, {
+                      enabled: true,
+                      suggest: () => Effect.succeed(null),
+                      shadowAutoDecision: () => Effect.void,
+                      retiredVersions: () => new Map(),
+                    })
+                  : Layer.empty,
+              ),
+            ),
+          ),
+        );
+      }),
+  );
+
   it.effect("gives a recovery route for unadvertised models and mistaken task identifiers", () => {
     const requestId = "review-round";
     const recordedTaskId = NodeId.make(
@@ -6930,6 +7706,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       threadId: parentThreadId,
       origin: "app_owned",
       childThreadId,
+      title: "Review the parser",
     };
     const dependencies = Layer.mergeAll(
       NodeServices.layer,
@@ -6985,7 +7762,10 @@ describe("OrchestratorMcpService provider resolution", () => {
       const unknown = yield* service
         .taskStatus(scope, NodeId.make("unknown-task"))
         .pipe(Effect.flip);
-      assert.include(unknown.message, `Available taskIds: ${taskReference(recordedTaskId)}`);
+      assert.include(
+        unknown.message,
+        `Available taskIds: ${taskReference(recordedTaskId)} (Review the parser).`,
+      );
       assert.include(unknown.message, "unique clientRequestId");
       assert.include(unknown.message, "t3_thread_read");
       assert.notInclude(unknown.message, "native-task-id");
@@ -7154,11 +7934,11 @@ describe("OrchestratorMcpService provider resolution", () => {
           return Effect.die(new Error(`Unexpected git execute operation: ${input.operation}`));
         }
         assert.equal(input.cwd, expectedCwd);
-        assert.deepEqual(input.args, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+        assert.deepEqual(input.args, ["symbolic-ref", "--quiet", "HEAD"]);
         assert.equal(input.allowNonZeroExit, true);
         return Effect.succeed({
           exitCode: branch === undefined ? 1 : 0,
-          stdout: branch === undefined ? "" : `${branch}\n`,
+          stdout: branch === undefined ? "" : `refs/heads/${branch}\n`,
           stderr: "",
           stdoutTruncated: false,
           stderrTruncated: false,
@@ -7969,6 +8749,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           origin: "app_owned",
           childThreadId,
           providerInstanceId: codexInstanceId,
+          prompt: "Review the repository.",
           status: "running",
           result: null,
         };
@@ -8002,7 +8783,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           occurredAt: "2026-11-03T00:00:00.000Z",
           message: "Budget exhausted.",
         } as const;
-        const creditWarning = formatOutOfCredit(creditFailure);
+        const creditWarning = formatOutOfCredit(creditFailure, 0);
         const layerDependencies = Layer.mergeAll(
           NodeServices.layer,
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({
@@ -8055,14 +8836,15 @@ describe("OrchestratorMcpService provider resolution", () => {
                 return Effect.suspend(() => {
                   baseBranchChecks++;
                   baseBranchCwds.push(input.cwd);
-                  assert.deepEqual(input.args, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+                  assert.deepEqual(input.args, ["symbolic-ref", "--quiet", "HEAD"]);
                   assert.equal(input.allowNonZeroExit, true);
                   if (outOfCredit) {
                     return Effect.fail(new Error("symbolic-ref unavailable") as never);
                   }
                   return Effect.succeed({
                     exitCode: expectedBaseBranch === undefined ? 1 : 0,
-                    stdout: expectedBaseBranch === undefined ? "" : `${expectedBaseBranch}\n`,
+                    stdout:
+                      expectedBaseBranch === undefined ? "" : `refs/heads/${expectedBaseBranch}\n`,
                     stderr: "",
                     stdoutTruncated: false,
                     stderrTruncated: false,
@@ -8936,6 +9718,20 @@ describe("OrchestratorMcpService provider resolution", () => {
 
         const commands = yield* Ref.get(dispatched);
         assert.equal(commands.length, 2);
+
+        // The same key with another brief starts nothing: the lead must hear so.
+        const other = yield* service
+          .delegateTask(scope, {
+            task: "Review the diff.",
+            target: { driverKind: ProviderDriverKind.make("codex") },
+            mode: "async",
+            clientRequestId: "delegate-driver-retry-after-disable-1",
+          })
+          .pipe(Effect.flip);
+        assert.equal(
+          other.message,
+          `clientRequestId already started ${first.taskId} with another brief, so nothing was started. Use a new one.`,
+        );
         const retryCommand = commands[1] as {
           modelSelection: { instanceId: string; model: string };
         };
@@ -10778,7 +11574,9 @@ it.effect(
             waitForThread: (req) =>
               Effect.sync(() => {
                 lastLocalTimeout = req.timeoutMs;
-                return { threadId: req.threadId, run: null, timedOut: true };
+                // A failed turn whose retry is still due.
+                const run = { id: RunId.make("run-child-1"), status: "failed" } as never;
+                return { threadId: req.threadId, run, timedOut: true };
               }),
           }),
           ServerSettings.layerTest(),
@@ -10816,6 +11614,7 @@ it.effect(
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           return yield* service.waitForThread(scope, { threadId: childThreadId });
         }).pipe(Effect.provide(layerWithProviderStubs.pipe(Layer.provide(deps))));
+        assert.include(localRes, { status: "waiting", timedOut: true });
         observedWaits.push({
           driver,
           target: "local",

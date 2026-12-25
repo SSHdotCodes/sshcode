@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off - One test runs a script of its own.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeSqlite from "node:sqlite";
 import type * as NodeWorkerThreads from "node:worker_threads";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -11,6 +13,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
+import * as Scheduler from "effect/Scheduler";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import * as Statement from "effect/sql/Statement";
@@ -59,6 +62,19 @@ parentPort.on("message", ({ id }) => {
   parentPort.postMessage({ id, error: { operation: "open", message: "database reader is unavailable" } });
 });
 `;
+
+// Every database file this thread opened itself.
+const openedHere = vi.hoisted((): Array<string> => []);
+vi.mock("node:sqlite", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeSqlite>();
+  class RecordedDatabase extends actual.DatabaseSync {
+    constructor(...args: ConstructorParameters<typeof actual.DatabaseSync>) {
+      super(...args);
+      openedHere.push(String(args[0]));
+    }
+  }
+  return { ...actual, DatabaseSync: RecordedDatabase };
+});
 
 vi.mock("node:worker_threads", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeWorkerThreads>();
@@ -748,6 +764,155 @@ it.effect("keeps background reads behind the others and out of most reader worke
       assert.deepEqual(order, ["sweep", "chat", "first", "second", "queued chat", "later sweep"]);
     }).pipe(Effect.provide(SqliteClient.layer({ filename, readerWorker: true })));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("a read transaction waits for its rows alone, and once for reads made together", () =>
+  withReaderClient((sql) =>
+    Effect.gen(function* () {
+      yield* countEntries(sql).pipe(SqliteClient.readOnly);
+      const worker = startedWorkers.at(-1)!;
+      const seen: Array<string> = [];
+      const send = worker.postMessage.bind(worker);
+      const spy = vi.spyOn(worker, "postMessage").mockImplementation((message) => {
+        seen.push(message.sql.trim().split(/\s/)[0]);
+        send(message);
+      });
+      const record = () => seen.push("answer");
+      worker.prependListener("message", record);
+      const counts = yield* sql
+        .withTransaction(
+          SqliteClient.readTogether({ first: countEntries(sql), second: countEntries(sql) }),
+        )
+        .pipe(
+          SqliteClient.readOnly,
+          Effect.ensuring(
+            Effect.sync(() => {
+              spy.mockRestore();
+              worker.off("message", record);
+            }),
+          ),
+        );
+      assert.deepEqual(counts, { first: 1, second: 1 });
+      assert.deepEqual(seen, ["BEGIN", "SELECT", "SELECT", "answer", "answer", "COMMIT"]);
+      // The COMMIT nobody waited for ended the snapshot.
+      yield* sql`INSERT INTO entries VALUES ('second')`;
+      assert.equal(yield* sql.withTransaction(countEntries(sql)).pipe(SqliteClient.readOnly), 2);
+    }),
+  ),
+);
+
+it.effect("a read builds on the ids of the one before it without waiting for them", () =>
+  withReaderClient((sql) =>
+    Effect.gen(function* () {
+      yield* sql`CREATE TABLE steps(id TEXT, parent TEXT, name TEXT NOT NULL)`;
+      const long = "x".repeat(100_000);
+      yield* sql`INSERT INTO steps VALUES ('b', 'root', 'second'), ('a', 'root', 'first'),
+        ('c', NULL, 'alone'), (NULL, 'a', 'no id'), (${long}, 'b', 'long id')`;
+      const read = Effect.gen(function* () {
+        const steps = SqliteClient.keepRows(
+          sql<{
+            id: string | null;
+            parent: string | null;
+          }>`SELECT id, parent FROM steps ORDER BY name`,
+        );
+        const children = SqliteClient.keepRows(
+          sql<{ id: string | null }>`SELECT id FROM steps
+            WHERE parent IN (SELECT value FROM json_each(${steps.ids("id")})) ORDER BY id`,
+        );
+        return yield* SqliteClient.readTogether({
+          steps: steps.read,
+          parents: sql`SELECT key, value FROM json_each(${steps.ids("parent")})`,
+          children: children.read,
+          names: sql`SELECT name FROM steps
+            WHERE id IN (SELECT value FROM json_each(${children.ids("id")}))`,
+        });
+      });
+      yield* countEntries(sql).pipe(SqliteClient.readOnly);
+      const worker = startedWorkers.at(-1)!;
+      const seen: Array<string> = [];
+      const send = worker.postMessage.bind(worker);
+      const spy = vi.spyOn(worker, "postMessage").mockImplementation((message) => {
+        seen.push(message.sql.trim().split(/\s/)[0]);
+        send(message);
+      });
+      const record = () => seen.push("answer");
+      worker.prependListener("message", record);
+      const answer = yield* sql.withTransaction(read).pipe(
+        SqliteClient.readOnly,
+        Effect.ensuring(
+          Effect.sync(() => {
+            spy.mockRestore();
+            worker.off("message", record);
+          }),
+        ),
+      );
+      assert.deepEqual(seen, [
+        "BEGIN",
+        ...Array.from({ length: 4 }, () => "SELECT"),
+        ...Array.from({ length: 4 }, () => "answer"),
+        "COMMIT",
+      ]);
+      assert.deepEqual(answer.steps.length, 5);
+      assert.deepEqual(answer.parents, [
+        { key: 0, value: "root" },
+        { key: 1, value: "b" },
+        { key: 2, value: "a" },
+      ]);
+      assert.deepEqual(answer.children, [{ id: null }, { id: long }]);
+      assert.deepEqual(answer.names, [{ name: "long id" }]);
+      // The writer fills them in as well.
+      assert.deepEqual(yield* sql.withTransaction(read), answer);
+    }),
+  ),
+);
+
+it.effect("ids of a read from another transaction are refused", () =>
+  withReaderClient((sql) =>
+    Effect.gen(function* () {
+      const entries = SqliteClient.keepRows(sql<{ name: string }>`SELECT name FROM entries`);
+      yield* sql.withTransaction(entries.read).pipe(SqliteClient.readOnly);
+      const error = yield* sql
+        .withTransaction(sql`SELECT value FROM json_each(${entries.ids("name")})`)
+        .pipe(SqliteClient.readOnly, Effect.flip);
+      assert.include(String(error.reason.cause), "has not run in this transaction");
+    }),
+  ),
+);
+
+it.effect("ids of a read last until its transaction is rolled back, not just a part of it", () =>
+  withReaderClient((sql) =>
+    Effect.gen(function* () {
+      const entries = SqliteClient.keepRows(sql<{ name: string }>`SELECT name FROM entries`);
+      const names = sql<{ value: string }>`SELECT value FROM json_each(${entries.ids("name")})`;
+      const exit = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            yield* entries.read;
+            yield* sql.withTransaction(Effect.fail("part")).pipe(Effect.ignore);
+            assert.lengthOf(yield* names, 1);
+            return yield* Effect.fail("all of it");
+          }),
+        )
+        .pipe(SqliteClient.readOnly, Effect.exit);
+      assert.deepEqual(exit, Exit.fail("all of it"));
+      const error = yield* names.pipe(SqliteClient.readOnly, Effect.flip);
+      assert.include(String(error.reason.cause), "has not run in this transaction");
+    }),
+  ),
+);
+
+it.effect("reads fail when the reader refused the transaction's BEGIN", () =>
+  withReaderClient((sql) =>
+    Effect.gen(function* () {
+      yield* sql`BEGIN`.pipe(SqliteClient.readOnly);
+      const error = yield* sql
+        .withTransaction(countEntries(sql))
+        .pipe(SqliteClient.readOnly, Effect.flip);
+      assert.include(String(error.reason.cause), "cannot start a transaction within a transaction");
+      yield* sql`ROLLBACK`.pipe(SqliteClient.readOnly);
+      assert.equal(yield* sql.withTransaction(countEntries(sql)).pipe(SqliteClient.readOnly), 1);
+    }),
+  ),
 );
 
 it.effect("rejects a write in a read-only transaction", () =>
@@ -1514,6 +1679,41 @@ it.live("starts the WAL over under single writes that return rows", () =>
   ),
 );
 
+it.live("a script with nothing else open finishes its writes when the WAL starts over", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "sqlite-script-" });
+    const script = path.join(directory, "script.mts");
+    const module = (name: string) => JSON.stringify(import.meta.resolve(name));
+    yield* fs.writeFileString(
+      script,
+      `import * as Effect from ${module("effect/Effect")};
+      import * as SqlClient from ${module("effect/sql/SqlClient")};
+      import * as SqliteClient from ${module("./nodeSqliteClient.ts")};
+      const writes = Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql\`PRAGMA journal_mode = WAL\`;
+        yield* sql\`CREATE TABLE pages(id INTEGER PRIMARY KEY, payload BLOB)\`;
+        // Three times the length that starts it over.
+        for (let i = 0; i < 100; i += 1) {
+          yield* sql\`INSERT INTO pages(payload) VALUES (zeroblob(1048576))\`;
+          yield* Effect.yieldNow;
+        }
+        console.log("finished");
+      });
+      await Effect.runPromise(writes.pipe(Effect.provide(SqliteClient.layer({
+        filename: ${JSON.stringify(path.join(directory, "script.sqlite"))},
+        checkpointWorker: true,
+      }))));`,
+    );
+    const { status, stdout, stderr } = NodeChildProcess.spawnSync(process.execPath, [script], {
+      encoding: "utf8",
+    });
+    assert.deepEqual({ status, stdout, stderr }, { status: 0, stdout: "finished\n", stderr: "" });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("lets writes continue when the worker stops during a WAL restart", () =>
   withCheckpointClient((sql) =>
     Effect.gen(function* () {
@@ -1821,4 +2021,86 @@ it.live("direct statements use the writer inside a read-only effect", () =>
       Effect.provide(SqliteClient.layer({ filename, readerWorker: true, checkpointWorker: true })),
     );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live.each(["wal", "delete"])(
+  "a read-only client with workers never opens the file on this thread (%s)",
+  (mode) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const filename = `${directory}/another-program.db`;
+      const program = new NodeSqlite.DatabaseSync(filename);
+      program.exec(`PRAGMA journal_mode = ${mode}; CREATE TABLE entries(name TEXT NOT NULL);
+        INSERT INTO entries VALUES ('first')`);
+      program.close();
+      openedHere.length = 0;
+
+      const read = (file: string) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return {
+            marked: yield* countEntries(sql).pipe(SqliteClient.readOnly),
+            unmarked: yield* sql.withTransaction(countEntries(sql)),
+          };
+        }).pipe(
+          Effect.provide(
+            SqliteClient.layer({ filename: file, readonly: true, readerWorker: true }),
+          ),
+        );
+      assert.deepEqual(yield* read(filename), { marked: 1, unmarked: 1 });
+      const missing = yield* Effect.flip(read(`${directory}/missing.db`));
+      assert.equal(missing._tag, "SqlError");
+      assert.include(String(missing.reason.cause), "unable to open database file");
+      assert.deepEqual(openedHere, []);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("rows keep their form when the same SQL is read as rows and as values at once", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const read = sql`SELECT 1 AS one`;
+    const [rows] = yield* Effect.all(
+      [
+        Effect.forEach(Arr.range(1, 200), () => read),
+        Effect.forEach(Arr.range(1, 200), () => read.values),
+      ],
+      { concurrency: 2 },
+    ).pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, 7));
+    assert.deepEqual(
+      rows,
+      Arr.makeBy(200, () => [{ one: 1 }]),
+    );
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("a single write never lands inside somebody else's open transaction", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`CREATE TABLE kept (id INTEGER PRIMARY KEY)`;
+    yield* sql`CREATE TABLE undone (id INTEGER PRIMARY KEY)`;
+    const total = 200;
+    // Every few steps the scheduler lets another fiber go first, wherever that falls.
+    const writer = yield* Effect.forEach(
+      Arr.range(1, total),
+      (id) => sql`INSERT INTO kept (id) VALUES (${id})`,
+      { discard: true },
+    ).pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, 7), Effect.forkChild);
+    const undoing = yield* Effect.forEach(
+      Arr.range(1, total),
+      (id) =>
+        sql
+          .withTransaction(
+            sql`INSERT INTO undone (id) VALUES (${id})`.pipe(
+              Effect.andThen(Effect.yieldNow),
+              Effect.andThen(Effect.fail("undo" as const)),
+            ),
+          )
+          .pipe(Effect.ignore),
+      { discard: true },
+    ).pipe(Effect.forkChild);
+    yield* Fiber.join(writer);
+    yield* Fiber.join(undoing);
+    assert.deepEqual(yield* sql`SELECT COUNT(*) AS count FROM kept`, [{ count: total }]);
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );

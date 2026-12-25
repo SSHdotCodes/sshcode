@@ -1,6 +1,8 @@
 import {
   type CommandId,
   ProjectId,
+  PROVIDER_DISPLAY_NAMES,
+  type ProviderDriverKind,
   ProviderInstanceId,
   resolveProjectProviderInstanceEnabled,
   type ServerSettings,
@@ -22,7 +24,10 @@ export class ThreadManagementProviderInstanceDisabledError extends Schema.Tagged
   { projectId: ProjectId, instanceId: ProviderInstanceId },
 ) {
   override get message(): string {
-    return `Provider instance "${this.instanceId}" is disabled for project ${this.projectId}.`;
+    const provider =
+      PROVIDER_DISPLAY_NAMES[this.instanceId as string as ProviderDriverKind] ??
+      `The provider "${this.instanceId}"`;
+    return `${provider} is turned off for this project. Turn it on in Settings, or pick another model.`;
   }
 }
 

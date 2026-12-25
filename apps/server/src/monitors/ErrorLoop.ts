@@ -12,14 +12,18 @@ import * as Schema from "effect/Schema";
  * their failures never qualify; their exit notice already says enough.
  */
 
-// eslint-disable-next-line no-control-regex -- terminal escapes are control characters.
-const ANSI = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?/g;
+const ANSI =
+  // eslint-disable-next-line no-control-regex -- terminal escapes are control characters.
+  /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|\u001b[()][0-9A-Z]/g;
 const UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
 const TRACEBACK = /^Traceback \(most recent call last\):/;
 /** The exception line that ends a Python traceback: `pkg.Name` or `pkg.Name: message`. */
 const PYTHON_EXCEPTION = /^[A-Za-z_][\w.]*(?:: .*)?$/;
 const ERROR_LINE =
   /\b(?:[A-Z]\w*)?(?:Error|Exception)\b:|\berror(?:\[[\w-]+\])?:|\bERROR\b|\bFATAL\b|\bfatal:|\bpanic:|\bfailed (?:during|at|on) (?:startup|start|boot|launch)\b/;
+/** A result, not an error: a measured `error: 0.0123` or a count such as `ERROR=0` or `0 ERROR`. */
+const MEASURED =
+  /\berrors?\s*[:=]\s*(?:-?\d*\.\d+(?:e[-+]?\d+)?|\d+(?:\.\d+)?%|0)(?=$|\s*[,;|)\]}]|\s+\S+\s*[:=])|\b0 errors?\b(?!\s*:)/gi;
 
 export const REPEATS = 3;
 /** The error must still recur this long after its third occurrence. */
@@ -73,6 +77,32 @@ export const displayLine = (raw: string) => {
   return line.length > LINE_LIMIT ? `${line.slice(0, LINE_LIMIT - 1)}…` : line;
 };
 
+/**
+ * A line as a terminal shows it: a progress bar goes back with `\r` and writes over its last
+ * state. A `\r` at the end stays, as what follows it is not known yet.
+ */
+export const lastDrawn = (line: string) => {
+  let end = line.length;
+  while (end > 0 && line[end - 1] === "\r") end--;
+  return end === 0 ? "" : line.slice(line.lastIndexOf("\r", end - 1) + 1);
+};
+
+/** Text without the codes that colour it, which neither a `wakeOn` nor an agent expects. */
+export const uncoloured = (text: string) =>
+  text.includes("\u001b") ? text.replace(ANSI, "") : text;
+
+/**
+ * Text without zero bytes. A program goes on at its own place in a log that was emptied under it,
+ * so everything before that place reads as zeros.
+ */
+export const withoutZeroBytes = (text: string) => text.replaceAll("\0", "");
+
+/** Some output as a terminal shows it: `lastDrawn` for each line, uncoloured. */
+export const redrawn = (output: string) => {
+  const text = uncoloured(output);
+  return text.includes("\r") ? text.split("\n").map(lastDrawn).join("\n") : text;
+};
+
 /** The last non-empty line of some output, ready for a wake. */
 export const lastOutputLine = (output: string) => {
   const lines = output.split(/[\r\n]+/);
@@ -90,7 +120,7 @@ export interface ErrorLineContext {
 
 /** The error a line reports, as printed (escapes removed), or undefined. */
 export const errorLine = (raw: string, context: ErrorLineContext): string | undefined => {
-  const line = (raw.includes("\u001b") ? raw.replace(ANSI, "") : raw).trimEnd();
+  const line = uncoloured(lastDrawn(raw)).trimEnd();
   if (TRACEBACK.test(line.trimStart())) {
     context.traceback = true;
     return undefined;
@@ -100,7 +130,9 @@ export const errorLine = (raw: string, context: ErrorLineContext): string | unde
     context.traceback = false;
     if (PYTHON_EXCEPTION.test(line)) return line;
   }
-  return ERROR_LINE.test(line) ? line.trim() : undefined;
+  return ERROR_LINE.test(line) && ERROR_LINE.test(line.replace(MEASURED, ""))
+    ? line.trim()
+    : undefined;
 };
 
 /** One error line's history, saved with its monitor so a restart never wakes for it twice. */

@@ -206,7 +206,8 @@ function shellCommandArgumentIndex(
   for (let index = start; index < tokens.length; index += 1) {
     const option = tokens[index]!;
     if (option === "--" || !option.startsWith("-")) return null;
-    if (SHELL_OPTIONS_WITH_VALUE.has(option)) {
+    // `-euo pipefail`: the option name follows a cluster that ends in o.
+    if (SHELL_OPTIONS_WITH_VALUE.has(option) || /^-[abefhklmnptuvx]+[oO]$/.test(option)) {
       index += 1;
       continue;
     }
@@ -228,7 +229,8 @@ const COMMAND_WRAPPER_FLAGS: Record<CommandWrapper, ReadonlySet<string>> = {
   sudo: new Set(["-A", "--askpass", "-b", "--background", "-E", "-H", "-i", "-n", "-S"]),
 };
 
-function tokenizeShellCommand(command: string): string[] | null {
+/** The words of one command. With `readable`, those before quoting that cannot be followed. */
+function tokenizeShellCommand(command: string, readable = false): string[] | null {
   const input = command.trim();
   const tokens: string[] = [];
   let current = "";
@@ -355,7 +357,7 @@ function tokenizeShellCommand(command: string): string[] | null {
     substitutionDepth > 0 ||
     parameterExpansionDepth > 0
   ) {
-    return null;
+    return readable ? tokens : null;
   }
   if (tokenStarted) tokens.push(current);
   return tokens;
@@ -557,7 +559,11 @@ function splitFirstShellCommand(command: string): ShellCommandSplit {
     }
     if (substitutionDepth > 0 || parameterExpansionDepth > 0) continue;
 
-    if (character === "<" && command[index + 1] === "<" && command[index + 2] !== "<") {
+    if (character === "<" && command.startsWith("<<<", index)) {
+      index += 2;
+      continue;
+    }
+    if (character === "<" && command[index + 1] === "<") {
       const stripTabs = command[index + 2] === "-";
       const delimiter = readHeredocDelimiter(command, index + (stripTabs ? 3 : 2), stripTabs);
       if (delimiter === null) {
@@ -796,7 +802,7 @@ function powerShellAssignmentProgramName(
     return {
       matched: true,
       program: remainingCommand
-        ? commandProgramNameInternal(remainingCommand, depth, "shell", segmentsRemaining - 1)
+        ? laterCommandProgramName(remainingCommand, depth, "shell", segmentsRemaining - 1)
         : null,
     };
   }
@@ -819,7 +825,7 @@ function powerShellAssignmentProgramName(
   return {
     matched: true,
     program: remainingCommand
-      ? commandProgramNameInternal(remainingCommand, depth, "shell", segmentsRemaining - 1)
+      ? laterCommandProgramName(remainingCommand, depth, "shell", segmentsRemaining - 1)
       : null,
   };
 }
@@ -1071,7 +1077,7 @@ function wrappedShellCommandProgramName(
     !TERMINAL_SHELL_PROGRAMS.has(target) &&
     remainingCommand
   ) {
-    return commandProgramNameInternal(remainingCommand, depth, "shell", segmentsRemaining - 1);
+    return laterCommandProgramName(remainingCommand, depth, "shell", segmentsRemaining - 1);
   }
   return null;
 }
@@ -1099,7 +1105,7 @@ function parseCommandProgramName(
   const commandSplit = splitFirstShellCommand(commandWithoutComments);
   if (/^@["'](?:\r?\n)/u.test(commandSplit.firstCommand.trimStart())) {
     return commandSplit.remainingCommand
-      ? commandProgramNameInternal(
+      ? laterCommandProgramName(
           commandSplit.remainingCommand,
           depth,
           "shell",
@@ -1118,7 +1124,11 @@ function parseCommandProgramName(
     /^\s*((?:\.{1,2}|%[A-Za-z_][A-Za-z0-9_]*%|\$env:[A-Za-z_][A-Za-z0-9_]*)\\\S+)/iu,
   )?.[1];
   if (windowsPath) return staticProgramName(windowsPath);
-  const tokens = tokenizeShellCommand(withoutShellLineContinuations(commandSplit.firstCommand));
+  // Quotes inside `git commit -m "$(cat <<'EOF' …)"` often do not pair up; its program is plain.
+  const tokens = tokenizeShellCommand(
+    withoutShellLineContinuations(commandSplit.firstCommand),
+    true,
+  );
   if (tokens === null) return null;
   const firstCharacter = commandSplit.firstCommand.trimStart()[0];
   if (
@@ -1128,7 +1138,7 @@ function parseCommandProgramName(
     !/[\\/]/u.test(tokens[0] ?? "")
   ) {
     return commandSplit.remainingCommand
-      ? commandProgramNameInternal(
+      ? laterCommandProgramName(
           commandSplit.remainingCommand,
           depth,
           context,
@@ -1159,7 +1169,7 @@ function parseCommandProgramName(
     }
     if (executionContext === "shell" && token === ":") {
       return commandSplit.remainingCommand
-        ? commandProgramNameInternal(
+        ? laterCommandProgramName(
             commandSplit.remainingCommand,
             depth,
             executionContext,
@@ -1172,7 +1182,7 @@ function parseCommandProgramName(
       !(token.startsWith("$") && token.includes("/"))
     ) {
       return executionContext === "shell" && token.startsWith("[") && commandSplit.remainingCommand
-        ? commandProgramNameInternal(
+        ? laterCommandProgramName(
             commandSplit.remainingCommand,
             depth,
             executionContext,
@@ -1311,7 +1321,7 @@ function parseCommandProgramName(
         (tokenProgram === "false" && commandSplit.separator !== "&&")) &&
       commandSplit.remainingCommand
     ) {
-      return commandProgramNameInternal(
+      return laterCommandProgramName(
         commandSplit.remainingCommand,
         depth,
         "shell",
@@ -1325,7 +1335,7 @@ function parseCommandProgramName(
       POWERSHELL_SETUP_PROGRAMS.has(lowerTokenProgram) &&
       commandSplit.remainingCommand
     ) {
-      return commandProgramNameInternal(
+      return laterCommandProgramName(
         commandSplit.remainingCommand,
         depth,
         "shell",
@@ -1346,7 +1356,7 @@ function parseCommandProgramName(
   }
 
   if ((sawAssignment || sawRedirection) && wrapper === null && commandSplit.remainingCommand) {
-    return commandProgramNameInternal(
+    return laterCommandProgramName(
       commandSplit.remainingCommand,
       depth,
       executionContext,
@@ -1356,6 +1366,19 @@ function parseCommandProgramName(
   return null;
 }
 
+/** The program of what is left of a script. Only the whole script's reader looks up its aliases. */
+function laterCommandProgramName(
+  command: string,
+  depth: number,
+  context: CommandProgramContext,
+  segmentsRemaining: number,
+): string | null {
+  if (segmentsRemaining <= 0) return null;
+  const calledProgram = powerShellCallOperatorProgramName(command);
+  if (calledProgram !== undefined) return calledProgram;
+  return parseCommandProgramName(command, depth, context, segmentsRemaining);
+}
+
 function commandProgramNameInternal(
   command: string,
   depth: number,
@@ -1363,10 +1386,8 @@ function commandProgramNameInternal(
   segmentsRemaining = MAX_COMMAND_SEGMENTS,
 ): string | null {
   if (segmentsRemaining <= 0) return null;
-  const calledProgram = powerShellCallOperatorProgramName(command);
-  if (calledProgram !== undefined) return calledProgram;
   return (
-    parseCommandProgramName(command, depth, context, segmentsRemaining) ??
+    laterCommandProgramName(command, depth, context, segmentsRemaining) ??
     (context === "shell" ? literalCommandAliasProgramName(command) : null)
   );
 }

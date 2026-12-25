@@ -3,16 +3,18 @@ import { type ComponentType, lazy, Suspense, useEffect } from "react";
 
 import { hasCloudPublicConfig } from "../cloud/publicConfig";
 import { finishCustomSnooze, useCustomSnoozeRequest } from "./customSnoozeDialogStore";
+import { trackRequiredChunkLoad } from "../lib/chunkReloadGuard";
+import { lazyChunk } from "../lib/lazyWithPreload";
 import { useBroadcastRequest } from "../state/broadcast";
 import { mcpSetupRequestAtom } from "./mcp/mcpSetupState";
 
-const LazyCustomSnoozeDialog = lazy(() =>
+const LazyCustomSnoozeDialog = lazyChunk(() =>
   import("./CustomSnoozeDialog").then((module) => ({ default: module.CustomSnoozeDialog })),
 );
-const LazyBroadcastDialog = lazy(() =>
+const LazyBroadcastDialog = lazyChunk(() =>
   import("./broadcast/BroadcastDialog").then((module) => ({ default: module.BroadcastDialog })),
 );
-const LazyUseInAnotherAppDialog = lazy(() =>
+const LazyUseInAnotherAppDialog = lazyChunk(() =>
   import("./mcp/UseInAnotherAppDialog").then((module) => ({
     default: module.UseInAnotherAppDialog,
   })),
@@ -26,7 +28,9 @@ const LazyUseInAnotherAppDialog = lazy(() =>
 function deferred(load: () => Promise<ComponentType>) {
   // Tried again until it arrives: a server that restarts just then must not take the app down.
   const arrive = (): Promise<ComponentType> =>
-    load().catch(() => new Promise((resolve) => setTimeout(resolve, 5_000)).then(arrive));
+    trackRequiredChunkLoad(load).catch(() =>
+      new Promise((resolve) => setTimeout(resolve, 5_000)).then(arrive),
+    );
   const Host = lazy(() => arrive().then((component) => ({ default: component })));
   return function DeferredHost() {
     return (

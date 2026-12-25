@@ -9,9 +9,16 @@ import * as OtlpLogger from "effect/observability/OtlpLogger";
 
 import * as ServerConfig from "./config.ts";
 
+const ignoreLogError = () => {};
+
 export const layer = (traceSink: SharedObservability.TraceSink) =>
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
+    // The background service writes this log to a file. A full disk fails that write, and unheard
+    // the error would end the server with everything that runs in it.
+    for (const output of [process.stdout, process.stderr]) {
+      output.off("error", ignoreLogError).on("error", ignoreLogError);
+    }
     const hostName = yield* HostProcess.Hostname;
     const layerMinimumLogLevel = Layer.succeed(References.MinimumLogLevel, config.logLevel);
 
@@ -41,11 +48,15 @@ export const layer = (traceSink: SharedObservability.TraceSink) =>
     const layerLogger = Logger.layer(
       otlpLogger === undefined
         ? [
-            Logger.consolePretty(),
+            SharedObservability.consoleLogger(),
             Logger.tracerLogger,
             SharedObservability.makeTraceLogLogger(traceSink),
           ]
-        : [Logger.consolePretty(), otlpLogger, SharedObservability.makeTraceLogLogger(traceSink)],
+        : [
+            SharedObservability.consoleLogger(),
+            otlpLogger,
+            SharedObservability.makeTraceLogLogger(traceSink),
+          ],
       { mergeWithExisting: false },
     ).pipe(
       Layer.provide(OtlpExporter.layerFlusher),

@@ -15,6 +15,7 @@ import * as Schema from "effect/Schema";
 
 import * as ElectronSafeStorage from "../electron/ElectronSafeStorage.ts";
 import * as DesktopSavedEnvironments from "../settings/DesktopSavedEnvironments.ts";
+import { SettingsRepairs } from "../settings/settingsFile.ts";
 import * as DesktopConfig from "./DesktopConfig.ts";
 import * as DesktopConnectionCatalogStore from "./DesktopConnectionCatalogStore.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
@@ -29,9 +30,13 @@ const encodeLegacySavedEnvironments = Schema.encodeEffect(
     Schema.Struct({ version: Schema.Literal(1), records: Schema.Array(Schema.Unknown) }),
   ),
 );
-function layerSafeStorageFor(available: boolean, failDecrypt: Ref.Ref<boolean> | null = null) {
+function layerSafeStorageFor(
+  available: boolean | Ref.Ref<boolean>,
+  failDecrypt: Ref.Ref<boolean> | null = null,
+) {
   return Layer.succeed(ElectronSafeStorage.ElectronSafeStorage, {
-    isEncryptionAvailable: Effect.succeed(available),
+    isEncryptionAvailable:
+      typeof available === "boolean" ? Effect.succeed(available) : Ref.get(available),
     encryptString: (value) => Effect.succeed(textEncoder.encode(`encrypted:${value}`)),
     decryptString: (value) => {
       return Effect.gen(function* () {
@@ -53,7 +58,7 @@ function layerSafeStorageFor(available: boolean, failDecrypt: Ref.Ref<boolean> |
 
 function layerFor(
   baseDir: string,
-  encryptionAvailable = true,
+  encryptionAvailable: boolean | Ref.Ref<boolean> = true,
   failDecrypt: Ref.Ref<boolean> | null = null,
   fileSystemLayer: Layer.Layer<FileSystem.FileSystem> = NodeServices.layer,
 ) {
@@ -91,7 +96,7 @@ function layerFor(
 
 const withStore = <A, E, R>(
   effect: Effect.Effect<A, E, R | DesktopConnectionCatalogStore.DesktopConnectionCatalogStore>,
-  encryptionAvailable = true,
+  encryptionAvailable: boolean | Ref.Ref<boolean> = true,
 ) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -268,6 +273,144 @@ describe("DesktopConnectionCatalogStore", () => {
     ),
   );
 
+  it.effect("opens a window without the other computers when their list cannot be read", () =>
+    withStore(
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+        const repairs = yield* SettingsRepairs;
+        const catalogPath = path.join(environment.stateDir, "connection-catalog.json");
+        const undecryptable = `{"version":1,"encryptedCatalog":"${Base64.encode("another key")}"}`;
+        yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
+
+        for (const contents of ["{not-json", undecryptable]) {
+          yield* fileSystem.writeFileString(catalogPath, contents);
+          assert.deepStrictEqual(yield* store.getForWindow, Option.none());
+          assert.equal(yield* fileSystem.readFileString(catalogPath), contents);
+        }
+        const told = yield* Ref.getAndSet(repairs, []);
+        assert.lengthOf(told, 1);
+        assert.include(told[0], catalogPath);
+
+        // A computer added now is saved, and what could not be read stays beside it.
+        assert.isTrue(yield* store.set('{"schemaVersion":1,"targets":[]}'));
+        assert.deepStrictEqual(
+          yield* store.getForWindow,
+          Option.some('{"schemaVersion":1,"targets":[]}'),
+        );
+        const kept = (yield* fileSystem.readDirectory(environment.stateDir)).filter((name) =>
+          name.startsWith("connection-catalog.damaged-"),
+        );
+        assert.lengthOf(kept, 1);
+        assert.equal(
+          yield* fileSystem.readFileString(path.join(environment.stateDir, kept[0]!)),
+          undecryptable,
+        );
+      }),
+    ),
+  );
+
+  // What the window saves then is made from an empty list, so it must not replace the full one.
+  it.effect("keeps a list the window could not get, also when it can be read again by then", () =>
+    Effect.gen(function* () {
+      const keychainOpen = yield* Ref.make(true);
+      yield* withStore(
+        Effect.gen(function* () {
+          const environment = yield* DesktopEnvironment.DesktopEnvironment;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+          const catalogPath = path.join(environment.stateDir, "connection-catalog.json");
+          const keptAside = Effect.gen(function* () {
+            const names = yield* fileSystem.readDirectory(environment.stateDir);
+            const kept = names.filter((name) => name.startsWith("connection-catalog.damaged-"));
+            return yield* Effect.forEach(kept, (name) =>
+              fileSystem.readFileString(path.join(environment.stateDir, name)),
+            );
+          });
+
+          yield* store.set('{"schemaVersion":1,"targets":["first"]}');
+          const first = yield* fileSystem.readFileString(catalogPath);
+          yield* fileSystem.writeFileString(catalogPath, "{not-json");
+          assert.deepStrictEqual(yield* store.getForWindow, Option.none());
+          yield* fileSystem.writeFileString(catalogPath, first);
+          yield* store.set('{"schemaVersion":1,"targets":["second"]}');
+          assert.deepStrictEqual(yield* keptAside, [first]);
+
+          // The window has what is saved now, so the next saves replace it.
+          yield* store.set('{"schemaVersion":1,"targets":["second","third"]}');
+          assert.lengthOf(yield* keptAside, 1);
+
+          // The Mac asks for the keychain: refused at first, allowed later.
+          const second = yield* fileSystem.readFileString(catalogPath);
+          yield* Ref.set(keychainOpen, false);
+          assert.deepStrictEqual(yield* store.getForWindow, Option.none());
+          yield* Ref.set(keychainOpen, true);
+          // Two at once in the same instant as the copy above: neither replaces what was kept.
+          yield* Effect.all(
+            [
+              store.set('{"schemaVersion":1,"targets":["fourth"]}'),
+              store.set('{"schemaVersion":1,"targets":["fourth"]}'),
+            ],
+            { concurrency: "unbounded" },
+          );
+          assert.sameMembers([...(yield* keptAside)], [first, second]);
+
+          // Nothing is left to keep once the list was cleared.
+          yield* fileSystem.writeFileString(catalogPath, "{not-json");
+          assert.deepStrictEqual(yield* store.getForWindow, Option.none());
+          yield* store.clear;
+          assert.isTrue(yield* store.set('{"schemaVersion":1,"targets":["fifth"]}'));
+          assert.isTrue(yield* store.set('{"schemaVersion":1,"targets":["sixth"]}'));
+          assert.lengthOf(yield* keptAside, 2);
+        }),
+        keychainOpen,
+      );
+    }),
+  );
+
+  it.effect("leaves an unreadable list where it is while a new one can't be saved", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-desktop-connection-catalog-test-",
+      });
+      const full = Layer.succeed(FileSystem.FileSystem, {
+        ...fileSystem,
+        writeFileString: (file, ...rest) =>
+          file.endsWith(".tmp")
+            ? Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Unknown",
+                  module: "FileSystem",
+                  method: "writeFileString",
+                  description: "disk full",
+                  pathOrDescriptor: file,
+                }),
+              )
+            : fileSystem.writeFileString(file, ...rest),
+      });
+      yield* Effect.gen(function* () {
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+        const catalogPath = path.join(environment.stateDir, "connection-catalog.json");
+        yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
+        yield* fileSystem.writeFileString(catalogPath, "{not-json");
+        assert.deepStrictEqual(yield* store.getForWindow, Option.none());
+        yield* Effect.flip(store.set('{"schemaVersion":1,"targets":[]}'));
+        assert.equal(yield* fileSystem.readFileString(catalogPath), "{not-json");
+        const names = yield* fileSystem.readDirectory(environment.stateDir);
+        assert.lengthOf(
+          names.filter((name) => name.startsWith("connection-catalog.")),
+          1,
+        );
+      }).pipe(Effect.provide(layerFor(baseDir, true, null, full)));
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
   it.effect("surfaces catalog filesystem failures instead of treating them as missing", () =>
     Effect.gen(function* () {
       const path = yield* Path.Path;
@@ -300,7 +443,7 @@ describe("DesktopConnectionCatalogStore", () => {
       assert.strictEqual(error.cause, permissionError);
       assert.equal(
         error.message,
-        `Failed to read the desktop connection catalog at ${path.join(baseDir, "userdata", "connection-catalog.json")}.`,
+        "The list of your computers could not be read. Quit SSHCode and open it again.",
       );
       assert.notEqual(error.message, permissionError.message);
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
@@ -339,7 +482,7 @@ describe("DesktopConnectionCatalogStore", () => {
       assert.strictEqual(error.cause, permissionError);
       assert.equal(
         error.message,
-        `Desktop connection catalog write failed during create-directory at ${path.join(baseDir, "userdata")}.`,
+        "The list of your computers could not be saved. Check that the disk is not full, then try again.",
       );
       assert.notEqual(error.message, permissionError.message);
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
@@ -399,7 +542,7 @@ describe("DesktopConnectionCatalogStore", () => {
         assert.exists(error.cause);
         assert.equal(
           error.message,
-          `Failed to decode encryptedCatalog for the desktop connection catalog at ${catalogPath}.`,
+          "The list of your computers could not be read. Quit SSHCode and open it again.",
         );
         assert.notInclude(error.message, "%%%");
       }),
@@ -434,7 +577,7 @@ describe("DesktopConnectionCatalogStore", () => {
       assert.equal(decryptError.cause.message, "invalid encrypted catalog");
       assert.equal(
         error.message,
-        `Desktop connection catalog protection failed during decrypt-catalog at ${path.join(baseDir, "userdata", "connection-catalog.json")}.`,
+        "The list of your computers is locked with a key of this computer, and the key did not answer. Unlock your keychain, then try again.",
       );
       assert.notEqual(error.message, decryptError.message);
       yield* Ref.set(failDecrypt, false);

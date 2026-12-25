@@ -237,6 +237,16 @@ export const BackendProcessError = Schema.Union([
 ]);
 export type BackendProcessError = typeof BackendProcessError.Type;
 
+/** Why a run ended, for the log. A killed or crashed server has no exit code, only a signal. */
+const describeRunFailure = (error: BackendProcessError): string => {
+  const { cause } = error;
+  const signal =
+    error._tag === "BackendProcessExitStatusError" && cause instanceof PlatformError.PlatformError
+      ? /signal: '(SIG\w+)'/.exec(String(cause.reason.cause))?.[1]
+      : undefined;
+  return signal === undefined ? error.message : `signal=${signal}`;
+};
+
 interface RunBackendProcessOptions extends DesktopBackendStartConfig {
   readonly desktopTelemetryStream: Stream.Stream<Uint8Array>;
   /** Events for the desktop's browser tabs, written to `desktopBrowserFd`. */
@@ -557,6 +567,9 @@ export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
   });
 
   const handle = yield* spawner.spawn(command).pipe(
+    // Node throws some spawn errors (ENOMEM, E2BIG) instead of reporting them.
+    // As a defect they would end the run without a restart.
+    Effect.catchDefect(Effect.fail),
     Effect.mapError(
       (cause) =>
         new BackendProcessSpawnError({
@@ -900,7 +913,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
         );
 
         if (!entryExists) {
-          yield* scheduleRestart(`missing server entry at ${config.value.entryPath}`);
+          yield* scheduleRestart(`a file of SSHCode is missing: ${config.value.entryPath}`);
           return;
         }
 
@@ -1095,7 +1108,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
           Effect.provideService(HttpClient.HttpClient, httpClient),
           Scope.provide(runScope),
           Effect.matchEffect({
-            onFailure: (error) => finalizeRun(error.message),
+            onFailure: (error) => finalizeRun(describeRunFailure(error)),
             onSuccess: (exit) => finalizeRun(exit.reason, Option.getOrUndefined(exit.code)),
           }),
           Effect.ensuring(Scope.close(runScope, Exit.void).pipe(Effect.ignore)),

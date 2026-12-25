@@ -4,7 +4,7 @@ import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import { DeviceToolkit } from "../mcp/toolkits/device/tools.ts";
 import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import { ProjectListToolkit } from "../mcp/toolkits/project/tools.ts";
-import { PendingRequestToolkit } from "../mcp/toolkits/thread/tools.ts";
+import { PendingRequestToolkit, ThreadSearchToolkit } from "../mcp/toolkits/thread/tools.ts";
 import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import {
   AGENT_SURFACE_T3_MCP_TOOLS,
@@ -23,6 +23,7 @@ describe("Overview agent", () => {
     const registered = [
       ...Object.values(OrchestratorToolkit.tools),
       ...Object.values(PendingRequestToolkit.tools),
+      ...Object.values(ThreadSearchToolkit.tools),
       ...Object.values(ProjectListToolkit.tools),
       ...Object.values(DeviceToolkit.tools),
     ]

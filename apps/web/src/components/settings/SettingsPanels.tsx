@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
 import {
   chatRowDetailsFor,
@@ -10,7 +11,9 @@ import {
   useUpdateEnvironmentSettings,
 } from "../../hooks/useSettings";
 import { chatListTabsEnabledAtom } from "../../state/server";
+import { WholeNumberInput } from "./WholeNumberInput";
 import { useNowMinuteMs } from "../../hooks/useNowMinute";
+import { IntervalSecondsField } from "./IntervalSecondsField";
 import { DiscordProfileSetting } from "../discord/DiscordProfile";
 import { useDesktopMascotPreference } from "../chat/DesktopMascot";
 import { SettingsGroup } from "./SettingsGroup";
@@ -30,7 +33,10 @@ import {
   type SidebarProjectGroupingMode,
 } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { presentThreadShell } from "@t3tools/client-runtime/state/shell";
+import {
+  type EnvironmentThreadShell,
+  presentThreadShell,
+} from "@t3tools/client-runtime/state/shell";
 import {
   isAtomCommandInterrupted,
   settlePromise,
@@ -39,6 +45,8 @@ import {
 import {
   DEFAULT_ENVIRONMENT_IDENTIFICATION_MODE,
   DEFAULT_UNIFIED_SETTINGS,
+  MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
+  MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
   type ChatWidth,
   type DiffLayout,
   type EnvironmentIdentificationMode,
@@ -48,7 +56,6 @@ import {
   MAX_INTERFACE_FONT_SIZE,
   MAX_PANEL_ANIMATION_DURATION_MS,
   MAX_PROMPT_FONT_SIZE,
-  MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
   MAX_TERMINAL_FONT_SIZE,
   MIN_CODE_FONT_SIZE,
   MIN_APPEARANCE_CONTRAST,
@@ -56,7 +63,6 @@ import {
   MIN_INTERFACE_FONT_SIZE,
   MIN_PANEL_ANIMATION_DURATION_MS,
   MIN_PROMPT_FONT_SIZE,
-  MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
   type ResponseStreamingMode,
   MIN_TERMINAL_FONT_SIZE,
   type QuitConfirmationMode,
@@ -102,6 +108,7 @@ import {
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useOverviewEnabled } from "../../hooks/useOverview";
 import {
+  useRestorableSettings,
   useScopedSettings,
   useScopedSettingsMixed,
   useUpdateScopedSettings,
@@ -162,13 +169,6 @@ import {
 } from "../../appearanceFonts";
 import { CodeFontPreview, PromptFontPreview, TerminalFontPreview } from "./SettingsFontPreviews";
 import { discoverInstalledFonts, FontFamilyPicker, useFontEnumeration } from "./FontFamilyPicker";
-import {
-  NumberField,
-  NumberFieldDecrement,
-  NumberFieldGroup,
-  NumberFieldIncrement,
-  NumberFieldInput,
-} from "../ui/number-field";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import { Checkbox } from "../ui/checkbox";
@@ -183,11 +183,8 @@ import {
   backgroundActivityOverrideSettings,
   backgroundActivitySharedPolicySettings,
   durationToSeconds,
-  getChangedBrowserSettingLabels,
-  getChangedTypographySettingLabels,
-  normalizeIntervalSeconds,
+  getChangedSettingLabels,
   PROVIDER_HEALTH_INTERVAL_STEP_SECONDS,
-  hasChangedBackgroundActivitySettings,
   isProjectGroupingEnabled,
   projectGroupingModeFromToggle,
   readLastEnabledProjectGroupingMode,
@@ -268,9 +265,10 @@ const BACKGROUND_ACTIVITY_PROFILE_OPTION_LABELS: Record<BackgroundActivityProfil
 };
 
 const BACKGROUND_ACTIVITY_PROFILE_DESCRIPTIONS: Record<BackgroundActivityProfile, string> = {
-  balanced: "Pauses probes for idle clients, locked hosts, or low power mode.",
-  performance: "Allows scoped background probes while any subscribed client remains connected.",
-  "battery-saver": "Also pauses background probes when the host or client is on battery.",
+  balanced:
+    "Pauses background checks while no app is in use, the computer is locked, or it saves power.",
+  performance: "Keeps background checks running while any app is connected.",
+  "battery-saver": "Also pauses background checks while the computer or your device is on battery.",
 };
 
 const ADVANCED_BACKGROUND_ACTIVITY_DESCRIPTION = "Uses custom intervals.";
@@ -284,9 +282,9 @@ const BACKGROUND_ACTIVITY_BOOLEAN_OVERRIDES: ReadonlyArray<{
     | "pauseWhenOnBattery";
   readonly label: string;
 }> = [
-  { key: "pauseWhenHostLocked", label: "Pause when host is locked" },
-  { key: "pauseWhenHostLowPower", label: "Pause on host low power" },
-  { key: "pauseWhenClientLowPower", label: "Pause on client low power" },
+  { key: "pauseWhenHostLocked", label: "Pause when the computer is locked" },
+  { key: "pauseWhenHostLowPower", label: "Pause when the computer saves power" },
+  { key: "pauseWhenClientLowPower", label: "Pause when your device saves power" },
   { key: "pauseWhenOnBattery", label: "Pause on battery" },
 ];
 
@@ -615,277 +613,22 @@ export function useSettingsRestore(onRestored?: () => void) {
     clearThemeHalves,
     themeHalves,
   } = useTheme();
-  const settings = useScopedSettings();
+  const targetSettings = useRestorableSettings();
   const updateSettings = useUpdateScopedSettings();
 
   const chatListTabsEnabled = useAtomValue(chatListTabsEnabledAtom);
   const updateSharedSettings = useUpdateEnvironmentSettings(null);
-
-  const isTextGenerationModelDirty = !Equal.equals(
-    settings.textGenerationModelSelection ?? null,
-    DEFAULT_UNIFIED_SETTINGS.textGenerationModelSelection ?? null,
-  );
-  const isBackgroundActivityDirty = hasChangedBackgroundActivitySettings(settings);
 
   const changedSettingLabels = useMemo(
     () => [
       ...(theme !== "system" ? ["Theme"] : []),
       ...(!followSystem ? ["Follow system"] : []),
       ...(themeHalves !== null ? ["Theme mix"] : []),
-      ...(settings.appearanceContrast !== DEFAULT_UNIFIED_SETTINGS.appearanceContrast
-        ? ["Contrast"]
-        : []),
-      ...(settings.glassOpacity !== DEFAULT_UNIFIED_SETTINGS.glassOpacity ? ["Glass opacity"] : []),
-      ...(settings.diffColorScheme !== DEFAULT_UNIFIED_SETTINGS.diffColorScheme
-        ? ["Diff colors"]
-        : []),
-      ...(settings.chatWidth !== DEFAULT_UNIFIED_SETTINGS.chatWidth ? ["Chat width"] : []),
-      ...(settings.chatRowLook !== DEFAULT_UNIFIED_SETTINGS.chatRowLook
-        ? ["Chat backgrounds"]
-        : []),
-      ...(settings.newChatDashboardEnabled !== DEFAULT_UNIFIED_SETTINGS.newChatDashboardEnabled
-        ? ["New chat dashboard"]
-        : []),
-      ...(settings.chatBackdropEnabled !== DEFAULT_UNIFIED_SETTINGS.chatBackdropEnabled
-        ? ["Chat backdrop"]
-        : []),
-      ...(settings.websiteIconsEnabled !== DEFAULT_UNIFIED_SETTINGS.websiteIconsEnabled
-        ? ["Website icons"]
-        : []),
-      ...(settings.sidebarPeekEnabled !== DEFAULT_UNIFIED_SETTINGS.sidebarPeekEnabled
-        ? ["Sidebar peek"]
-        : []),
-      ...(settings.panelAnimationDurationMs !== DEFAULT_UNIFIED_SETTINGS.panelAnimationDurationMs
-        ? ["Panel animations"]
-        : []),
-      ...(settings.environmentIdentificationMode !==
-      DEFAULT_UNIFIED_SETTINGS.environmentIdentificationMode
-        ? ["Computer label"]
-        : []),
-      ...(settings.timestampFormat !== DEFAULT_UNIFIED_SETTINGS.timestampFormat
-        ? ["Time format"]
-        : []),
-      ...(settings.notificationMode !== DEFAULT_UNIFIED_SETTINGS.notificationMode
-        ? ["Chat notifications"]
-        : []),
-      ...(settings.notificationSoundEvents !== DEFAULT_UNIFIED_SETTINGS.notificationSoundEvents
-        ? ["Sound for"]
-        : []),
-      ...(settings.inAppNotificationsEnabled !== DEFAULT_UNIFIED_SETTINGS.inAppNotificationsEnabled
-        ? ["In-app notifications"]
-        : []),
-      ...(settings.menuBarStatusEnabled !== DEFAULT_UNIFIED_SETTINGS.menuBarStatusEnabled
-        ? ["Menu bar status"]
-        : []),
-      ...(settings.keepAwakeWhileWorking !== DEFAULT_UNIFIED_SETTINGS.keepAwakeWhileWorking
-        ? ["Keep awake while agents work"]
-        : []),
-      ...(settings.sidebarThreadPreviewCount !== DEFAULT_UNIFIED_SETTINGS.sidebarThreadPreviewCount
-        ? ["Visible chats"]
-        : []),
-      ...(settings.sidebarProjectGroupingMode !==
-      DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode
-        ? ["Project Grouping"]
-        : []),
-      ...(settings.sidebarProjectSortOrder !== DEFAULT_UNIFIED_SETTINGS.sidebarProjectSortOrder
-        ? ["Project order"]
-        : []),
       ...(chatListTabsEnabled === false ? ["Chat list tabs"] : []),
-      ...(settings.sidebarWorkingShelfEnabled !==
-      DEFAULT_UNIFIED_SETTINGS.sidebarWorkingShelfEnabled
-        ? ["Working section"]
-        : []),
-      ...(settings.hiddenChatRowDetails.length > 0 ? ["Row details"] : []),
-      ...(settings.sidebarAutoSettleAfterDays !==
-      DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays
-        ? ["Auto-settle inactive chats"]
-        : []),
-      ...(settings.sidebarAutoSettleKeepPullRequests !==
-      DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleKeepPullRequests
-        ? ["Keep chats with a PR"]
-        : []),
-      ...(settings.sidebarAutoSettleOnMerge !== DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge
-        ? ["Auto-settle merged chats"]
-        : []),
-      ...(settings.autoResumeLimitedThreads !== DEFAULT_UNIFIED_SETTINGS.autoResumeLimitedThreads
-        ? ["Continue stopped chats"]
-        : []),
-      ...(settings.snoozeLimitedThreads !== DEFAULT_UNIFIED_SETTINGS.snoozeLimitedThreads
-        ? ["Snooze limited chats"]
-        : []),
-      ...(settings.wordWrap !== DEFAULT_UNIFIED_SETTINGS.wordWrap ? ["Word wrap"] : []),
-      ...(settings.persistComposerContextStrip !==
-      DEFAULT_UNIFIED_SETTINGS.persistComposerContextStrip
-        ? ["Composer context"]
-        : []),
-      ...(settings.sharedPanelWidth !== DEFAULT_UNIFIED_SETTINGS.sharedPanelWidth
-        ? ["Shared panel width"]
-        : []),
-      ...getChangedTypographySettingLabels(settings),
-      ...(settings.diffFilesCollapsed !== DEFAULT_UNIFIED_SETTINGS.diffFilesCollapsed
-        ? ["Diff files"]
-        : []),
-      ...(settings.diffIgnoreWhitespace !== DEFAULT_UNIFIED_SETTINGS.diffIgnoreWhitespace
-        ? ["Diff whitespace changes"]
-        : []),
-      ...(settings.diffLayout !== DEFAULT_UNIFIED_SETTINGS.diffLayout ? ["Diff layout"] : []),
-      ...(settings.proactivePanelsEnabled !== DEFAULT_UNIFIED_SETTINGS.proactivePanelsEnabled
-        ? ["Proactive panels"]
-        : []),
-      ...(settings.showSkillsInSlashMenu !== DEFAULT_UNIFIED_SETTINGS.showSkillsInSlashMenu
-        ? ["Show skills in slash menu"]
-        : []),
-      ...(settings.composerCollapseOnScroll !== DEFAULT_UNIFIED_SETTINGS.composerCollapseOnScroll
-        ? ["Collapse composer on scroll"]
-        : []),
-      ...(settings.composerAutocorrectEnabled !==
-      DEFAULT_UNIFIED_SETTINGS.composerAutocorrectEnabled
-        ? ["Fix typos as you type"]
-        : []),
-      ...(settings.composerRichTextEnabled !== DEFAULT_UNIFIED_SETTINGS.composerRichTextEnabled
-        ? ["Rich text composer"]
-        : []),
-      ...(settings.sendShortcut !== DEFAULT_UNIFIED_SETTINGS.sendShortcut ? ["Send shortcut"] : []),
-      ...(settings.followUpBehavior !== DEFAULT_UNIFIED_SETTINGS.followUpBehavior
-        ? ["Follow-up messages"]
-        : []),
-      ...(settings.contextWindowMeterEnabled !== DEFAULT_UNIFIED_SETTINGS.contextWindowMeterEnabled
-        ? ["Context window indicator"]
-        : []),
-      ...(settings.responseStreamingMode !== DEFAULT_UNIFIED_SETTINGS.responseStreamingMode
-        ? ["Response streaming"]
-        : []),
-      ...(settings.backgroundCompactionEnabled !==
-      DEFAULT_UNIFIED_SETTINGS.backgroundCompactionEnabled
-        ? ["Background compaction"]
-        : []),
-      ...(settings.keepIdleClaudeChatsWarm !== DEFAULT_UNIFIED_SETTINGS.keepIdleClaudeChatsWarm
-        ? ["Keep idle Claude chats warm"]
-        : []),
-      ...(settings.keepAwakeWhileAgentsWork !== DEFAULT_UNIFIED_SETTINGS.keepAwakeWhileAgentsWork
-        ? ["Keep the server awake while agents work"]
-        : []),
-      ...(settings.balanceAccounts !== DEFAULT_UNIFIED_SETTINGS.balanceAccounts
-        ? ["Pick the account for new chats"]
-        : []),
-      ...(settings.enableProviderUpdateChecks !==
-      DEFAULT_UNIFIED_SETTINGS.enableProviderUpdateChecks
-        ? ["Provider update checks"]
-        : []),
-      ...(settings.providerIncidentsEnabled !== DEFAULT_UNIFIED_SETTINGS.providerIncidentsEnabled
-        ? ["Provider incident checks"]
-        : []),
-      ...(settings.continueThreadsAfterServerUpdate !==
-      DEFAULT_UNIFIED_SETTINGS.continueThreadsAfterServerUpdate
-        ? ["Continue chats after restarts"]
-        : []),
-      ...(isBackgroundActivityDirty ? ["Background activity"] : []),
-      ...(settings.defaultThreadEnvMode !== DEFAULT_UNIFIED_SETTINGS.defaultThreadEnvMode
-        ? ["New chat mode"]
-        : []),
-      ...(settings.newWorktreesStartFromOrigin !==
-      DEFAULT_UNIFIED_SETTINGS.newWorktreesStartFromOrigin
-        ? ["New worktrees start from origin"]
-        : []),
-      ...(settings.addProjectBaseDirectory !== DEFAULT_UNIFIED_SETTINGS.addProjectBaseDirectory
-        ? ["Add project base directory"]
-        : []),
-      ...(settings.confirmThreadUnpin !== DEFAULT_UNIFIED_SETTINGS.confirmThreadUnpin
-        ? ["Unpin confirmation"]
-        : []),
-      ...(settings.confirmThreadArchive !== DEFAULT_UNIFIED_SETTINGS.confirmThreadArchive
-        ? ["Archive confirmation"]
-        : []),
-      ...(settings.confirmThreadDelete !== DEFAULT_UNIFIED_SETTINGS.confirmThreadDelete
-        ? ["Delete confirmation"]
-        : []),
-      ...(settings.confirmQuit !== DEFAULT_UNIFIED_SETTINGS.confirmQuit ? ["Quit shortcut"] : []),
-      ...(isTextGenerationModelDirty ? ["Text generation model"] : []),
-      ...getChangedBrowserSettingLabels(settings),
-      ...(settings.enableAgentBrowserAccess !== DEFAULT_UNIFIED_SETTINGS.enableAgentBrowserAccess
-        ? ["Agent browser access"]
-        : []),
+      // Every selected computer is reset, so a setting changed on any of them is named.
+      ...new Set(targetSettings.flatMap(getChangedSettingLabels)),
     ],
-    [
-      isTextGenerationModelDirty,
-      isBackgroundActivityDirty,
-      settings.browserDefaultViewport,
-      settings.browserDefaultZoomFactor,
-      settings.browserDefaultAppearance,
-      settings.browserRecordingFrameRate,
-      settings.browserRecordingShowKeyPresses,
-      settings.browserRecordingShowMousePresses,
-      settings.browserLinkTarget,
-      settings.browserAutoShowFloatingPreview,
-      settings.pullRequestLinksOpenInApp,
-      settings.appearanceContrast,
-      settings.diffColorScheme,
-      settings.chatWidth,
-      settings.chatRowLook,
-      settings.enableAgentBrowserAccess,
-      settings.confirmQuit,
-      settings.confirmThreadArchive,
-      settings.confirmThreadDelete,
-      settings.confirmThreadUnpin,
-      settings.composerCollapseOnScroll,
-      settings.composerAutocorrectEnabled,
-      settings.composerRichTextEnabled,
-      settings.sendShortcut,
-      settings.followUpBehavior,
-      settings.addProjectBaseDirectory,
-      settings.defaultThreadEnvMode,
-      settings.newWorktreesStartFromOrigin,
-      settings.diffFilesCollapsed,
-      settings.diffIgnoreWhitespace,
-      settings.diffLayout,
-      settings.proactivePanelsEnabled,
-      settings.environmentIdentificationMode,
-      settings.contextWindowMeterEnabled,
-      settings.fontFamilyCode,
-      settings.fontFamilyComposer,
-      settings.fontFamilySans,
-      settings.fontFamilyTerminal,
-      settings.fontSizeCode,
-      settings.fontSizeInterface,
-      settings.fontSizePrompt,
-      settings.fontSizeTerminal,
-      settings.glassOpacity,
-      settings.panelAnimationDurationMs,
-      settings.sidebarPeekEnabled,
-      settings.websiteIconsEnabled,
-      settings.responseStreamingMode,
-      settings.persistComposerContextStrip,
-      settings.sharedPanelWidth,
-      settings.backgroundCompactionEnabled,
-      settings.keepIdleClaudeChatsWarm,
-      settings.keepAwakeWhileAgentsWork,
-      settings.balanceAccounts,
-      settings.enableProviderUpdateChecks,
-      settings.providerIncidentsEnabled,
-      settings.continueThreadsAfterServerUpdate,
-      settings.sidebarAutoSettleAfterDays,
-      settings.sidebarAutoSettleKeepPullRequests,
-      settings.sidebarAutoSettleOnMerge,
-      settings.autoResumeLimitedThreads,
-      settings.snoozeLimitedThreads,
-      settings.sidebarProjectGroupingMode,
-      settings.sidebarProjectSortOrder,
-      chatListTabsEnabled,
-      settings.sidebarWorkingShelfEnabled,
-      settings.hiddenChatRowDetails,
-      settings.sidebarThreadPreviewCount,
-      settings.showSkillsInSlashMenu,
-      settings.timestampFormat,
-      settings.notificationMode,
-      settings.notificationSoundEvents,
-      settings.inAppNotificationsEnabled,
-      settings.menuBarStatusEnabled,
-      settings.keepAwakeWhileWorking,
-      settings.wordWrap,
-      followSystem,
-      theme,
-      themeHalves,
-    ],
+    [chatListTabsEnabled, followSystem, targetSettings, theme, themeHalves],
   );
 
   const restoreDefaults = useCallback(async () => {
@@ -1087,7 +830,7 @@ function BackgroundActivityAdvancedDialog({
         <DialogHeader>
           <DialogTitle>Background Activity</DialogTitle>
           <DialogDescription>
-            Tune the shared power policy and the background intervals that feed it.
+            When SSHCode may work in the background, and how often it checks things.
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
@@ -1097,9 +840,9 @@ function BackgroundActivityAdvancedDialog({
           >
             <div className="flex flex-col gap-3 border-b px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0 space-y-1">
-                <div className="text-sm font-medium">Shared policy</div>
+                <div className="text-sm font-medium">When to run</div>
                 <p className="text-xs leading-relaxed text-muted-foreground">
-                  Controls whether background work may run after a subscribed interval fires.
+                  Decides whether a check that is due may run now.
                 </p>
               </div>
               <Select
@@ -1119,7 +862,7 @@ function BackgroundActivityAdvancedDialog({
                 <SelectTrigger
                   size="sm"
                   className="w-full sm:w-40"
-                  aria-label="Shared background policy"
+                  aria-label="When background checks run"
                 >
                   <SelectValue>{BACKGROUND_ACTIVITY_PROFILE_LABELS[activeProfile]}</SelectValue>
                 </SelectTrigger>
@@ -1143,153 +886,95 @@ function BackgroundActivityAdvancedDialog({
                   {searchableSetting("git-fetch-interval").title}
                 </div>
                 <p className="text-xs leading-relaxed text-muted-foreground">
-                  Refresh remote branch status in the background.
+                  How often to check remote branches. 0 turns it off.
                 </p>
               </div>
-              <div className="flex shrink-0 items-center gap-2">
-                <NumberField
-                  value={automaticGitFetchIntervalSeconds}
-                  min={0}
-                  step={5}
-                  size="sm"
-                  className="w-32"
-                  onValueChange={(value) =>
-                    updateSettings(
-                      backgroundActivityOverrideSettings(
-                        settings.backgroundActivity,
-                        resolvedBackgroundActivity,
-                        {
-                          automaticGitFetchInterval: Duration.seconds(
-                            normalizeIntervalSeconds(value),
-                          ),
-                        },
-                      ),
-                    )
-                  }
-                >
-                  <NumberFieldGroup>
-                    <NumberFieldDecrement aria-label="Decrease Git fetch interval" />
-                    <NumberFieldInput aria-label="Git fetch interval in seconds" />
-                    <NumberFieldIncrement aria-label="Increase Git fetch interval" />
-                  </NumberFieldGroup>
-                </NumberField>
-                <span className="text-xs text-muted-foreground">seconds</span>
-              </div>
+              <IntervalSecondsField
+                label="Git fetch interval"
+                value={automaticGitFetchIntervalSeconds}
+                step={5}
+                onCommit={(seconds) =>
+                  updateSettings(
+                    backgroundActivityOverrideSettings(
+                      settings.backgroundActivity,
+                      resolvedBackgroundActivity,
+                      { automaticGitFetchInterval: Duration.seconds(seconds) },
+                    ),
+                  )
+                }
+              />
             </div>
 
             <div className="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0 space-y-1">
                 <div className="text-sm font-medium">Provider health interval</div>
                 <p className="text-xs leading-relaxed text-muted-foreground">
-                  Refresh provider availability, versions, and auth state. Model catalog updates
-                  follow Provider update checks.
+                  How often to check that providers work, their version and sign-in. 0 turns it off.
+                  Model lists follow Check provider versions.
                 </p>
               </div>
-              <div className="flex shrink-0 items-center gap-2">
-                <NumberField
-                  value={providerHealthRefreshIntervalSeconds}
-                  min={0}
-                  step={PROVIDER_HEALTH_INTERVAL_STEP_SECONDS}
-                  size="sm"
-                  className="w-32"
-                  onValueChange={(value) =>
-                    updateSettings(
-                      backgroundActivityOverrideSettings(
-                        settings.backgroundActivity,
-                        resolvedBackgroundActivity,
-                        {
-                          providerHealthRefreshInterval: Duration.seconds(
-                            normalizeIntervalSeconds(value),
-                          ),
-                        },
-                      ),
-                    )
-                  }
-                >
-                  <NumberFieldGroup>
-                    <NumberFieldDecrement aria-label="Decrease provider health interval" />
-                    <NumberFieldInput aria-label="Provider health interval in seconds" />
-                    <NumberFieldIncrement aria-label="Increase provider health interval" />
-                  </NumberFieldGroup>
-                </NumberField>
-                <span className="text-xs text-muted-foreground">seconds</span>
-              </div>
+              <IntervalSecondsField
+                label="Provider health interval"
+                value={providerHealthRefreshIntervalSeconds}
+                step={PROVIDER_HEALTH_INTERVAL_STEP_SECONDS}
+                onCommit={(seconds) =>
+                  updateSettings(
+                    backgroundActivityOverrideSettings(
+                      settings.backgroundActivity,
+                      resolvedBackgroundActivity,
+                      { providerHealthRefreshInterval: Duration.seconds(seconds) },
+                    ),
+                  )
+                }
+              />
             </div>
 
             <div className="flex flex-col gap-3 border-t px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0 space-y-1">
-                <div className="text-sm font-medium">Host power monitor</div>
+                <div className="text-sm font-medium">Power check while in use</div>
                 <p className="text-xs leading-relaxed text-muted-foreground">
-                  Poll host power state while clients are active.
+                  How often to check the computer's power state while an app is in use.
                 </p>
               </div>
-              <div className="flex shrink-0 items-center gap-2">
-                <NumberField
-                  value={hostPowerMonitorActiveIntervalSeconds}
-                  min={5}
-                  step={5}
-                  size="sm"
-                  className="w-32"
-                  onValueChange={(value) =>
-                    updateSettings(
-                      backgroundActivityOverrideSettings(
-                        settings.backgroundActivity,
-                        resolvedBackgroundActivity,
-                        {
-                          hostPowerMonitorActiveInterval: Duration.seconds(
-                            normalizeIntervalSeconds(value, 5),
-                          ),
-                        },
-                      ),
-                    )
-                  }
-                >
-                  <NumberFieldGroup>
-                    <NumberFieldDecrement aria-label="Decrease active host power interval" />
-                    <NumberFieldInput aria-label="Active host power interval in seconds" />
-                    <NumberFieldIncrement aria-label="Increase active host power interval" />
-                  </NumberFieldGroup>
-                </NumberField>
-                <span className="text-xs text-muted-foreground">seconds</span>
-              </div>
+              <IntervalSecondsField
+                label="Power check interval while in use"
+                value={hostPowerMonitorActiveIntervalSeconds}
+                min={5}
+                step={5}
+                onCommit={(seconds) =>
+                  updateSettings(
+                    backgroundActivityOverrideSettings(
+                      settings.backgroundActivity,
+                      resolvedBackgroundActivity,
+                      { hostPowerMonitorActiveInterval: Duration.seconds(seconds) },
+                    ),
+                  )
+                }
+              />
             </div>
 
             <div className="flex flex-col gap-3 border-t px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0 space-y-1">
-                <div className="text-sm font-medium">Idle host monitor</div>
+                <div className="text-sm font-medium">Power check while idle</div>
                 <p className="text-xs leading-relaxed text-muted-foreground">
-                  Poll host power state when no foreground client is active.
+                  How often to check the computer's power state while no app is in use.
                 </p>
               </div>
-              <div className="flex shrink-0 items-center gap-2">
-                <NumberField
-                  value={hostPowerMonitorIdleIntervalSeconds}
-                  min={5}
-                  step={30}
-                  size="sm"
-                  className="w-32"
-                  onValueChange={(value) =>
-                    updateSettings(
-                      backgroundActivityOverrideSettings(
-                        settings.backgroundActivity,
-                        resolvedBackgroundActivity,
-                        {
-                          hostPowerMonitorIdleInterval: Duration.seconds(
-                            normalizeIntervalSeconds(value, 5),
-                          ),
-                        },
-                      ),
-                    )
-                  }
-                >
-                  <NumberFieldGroup>
-                    <NumberFieldDecrement aria-label="Decrease idle host power interval" />
-                    <NumberFieldInput aria-label="Idle host power interval in seconds" />
-                    <NumberFieldIncrement aria-label="Increase idle host power interval" />
-                  </NumberFieldGroup>
-                </NumberField>
-                <span className="text-xs text-muted-foreground">seconds</span>
-              </div>
+              <IntervalSecondsField
+                label="Power check interval while idle"
+                value={hostPowerMonitorIdleIntervalSeconds}
+                min={5}
+                step={30}
+                onCommit={(seconds) =>
+                  updateSettings(
+                    backgroundActivityOverrideSettings(
+                      settings.backgroundActivity,
+                      resolvedBackgroundActivity,
+                      { hostPowerMonitorIdleInterval: Duration.seconds(seconds) },
+                    ),
+                  )
+                }
+              />
             </div>
 
             <div className="grid gap-0 border-t sm:grid-cols-2">
@@ -2062,7 +1747,12 @@ function TypographySection() {
   // the still-set target immediately re-expanding the section.
   const lastExpandedTargetRef = useRef<string | null>(null);
   useEffect(() => {
-    if (searchTargetId === null || !ADVANCED_TYPOGRAPHY_TARGET_IDS.has(searchTargetId)) return;
+    if (searchTargetId === null) {
+      // The jump was handled; a later one to the same row expands it again.
+      lastExpandedTargetRef.current = null;
+      return;
+    }
+    if (!ADVANCED_TYPOGRAPHY_TARGET_IDS.has(searchTargetId)) return;
     if (lastExpandedTargetRef.current === searchTargetId) return;
     lastExpandedTargetRef.current = searchTargetId;
     setAdvanced(true);
@@ -2281,48 +1971,6 @@ export function FontFamilySettingsRow({
 
 const AUTO_SETTLE_DEFAULT_DAYS = DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays ?? 3;
 
-function AutoSettleDaysInput({
-  value,
-  onCommit,
-}: {
-  value: number;
-  onCommit: (days: number) => void;
-}) {
-  // Local draft so the field can be emptied mid-edit; the setting only moves
-  // on valid input and snaps back to the persisted value on blur.
-  const [draft, setDraft] = useState(String(value));
-  useEffect(() => {
-    setDraft(String(value));
-  }, [value]);
-
-  return (
-    <Input
-      size="sm"
-      type="number"
-      min={MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS}
-      max={MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS}
-      className="w-full sm:w-24"
-      value={draft}
-      onChange={(event) => {
-        setDraft(event.target.value);
-        // Number(), not parseInt: "3.5" must be rejected (not truncated to a
-        // committed 3 while the field shows 3.5) — commit only when the
-        // persisted value matches the displayed one.
-        const parsed = Number(event.target.value);
-        if (
-          Number.isInteger(parsed) &&
-          parsed >= MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS &&
-          parsed <= MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS
-        ) {
-          onCommit(parsed);
-        }
-      }}
-      onBlur={() => setDraft(String(value))}
-      aria-label="Days of inactivity before auto-settle"
-    />
-  );
-}
-
 // The legacy rows sit behind the fold, so a settings-search jump has to
 // expand the section before its target can mount and scroll.
 const LEGACY_FEATURE_TARGET_IDS: ReadonlySet<string> = new Set([
@@ -2438,7 +2086,7 @@ export function GeneralSettingsPanel() {
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
   const navigate = useNavigate();
-  const { scope, environment, connectedEnvironments, target } = useSettingsScope();
+  const { scope, environment, connectedEnvironments, target, targets } = useSettingsScope();
   // The representative environment supplies the provider list for pickers;
   // a fanned-out model choice is validated against every target before it
   // is written. Per-machine tuning (background activity overrides) still
@@ -2503,6 +2151,10 @@ export function GeneralSettingsPanel() {
   const mixedBackgroundActivity = useScopedSettingsMixed(["backgroundActivity"]);
   const mixedAddProjectBaseDirectory = useScopedSettingsMixed(["addProjectBaseDirectory"]);
   const mixedTextGenerationModel = useScopedSettingsMixed(["textGenerationModelSelection"]);
+  // Never chosen (null) counts as off.
+  const mixedWorkflowsBeta = targets.some(
+    (item) => (item.settings.workflowsBeta === true) !== settings.workflowsBeta,
+  );
   const backgroundActivityDescription =
     backgroundActivityProfileOption === "advanced"
       ? `${ADVANCED_BACKGROUND_ACTIVITY_DESCRIPTION} Shared policy: ${
@@ -2885,8 +2537,7 @@ export function GeneralSettingsPanel() {
             <span className="inline-flex items-center gap-1.5">
               {searchableSetting("background-activity").title}
               <PolicyTooltip>
-                This shared policy gates background work such as Git refreshes and provider health
-                probes after their individual intervals elapse.
+                Decides whether checks that are due, such as Git and provider checks, may run now.
               </PolicyTooltip>
             </span>
           }
@@ -2977,7 +2628,8 @@ export function GeneralSettingsPanel() {
           description="Draw a team of agents, then run it from a chat or the Workflows page. Saved on this server."
           control={
             <Switch
-              checked={settings.workflowsBeta}
+              mixed={mixedWorkflowsBeta}
+              checked={mixedWorkflowsBeta ? false : settings.workflowsBeta}
               disabled={
                 !canWriteSettings ||
                 (scope.kind !== "environment" && scope.kind !== "all") ||
@@ -3051,6 +2703,7 @@ export function ChatsSettingsPanel() {
   const updateSettings = useUpdateScopedSettings();
   const { connectedEnvironments } = useSettingsScope();
   const mixedResponseStreamingMode = useScopedSettingsMixed(["responseStreamingMode"]);
+  const mixedAutoSettleDays = useScopedSettingsMixed(["sidebarAutoSettleAfterDays"]);
   const lastEnabledProjectGroupingMode = useRef<SidebarProjectGroupingMode>(
     readLastEnabledProjectGroupingMode(),
   );
@@ -3291,6 +2944,7 @@ export function ChatsSettingsPanel() {
             "composer-rich-text",
             "composer-collapse",
             "composer-context",
+            "shared-panel-width",
             "skills-in-slash-menu",
           ]}
         >
@@ -3723,7 +3377,7 @@ export function ChatsSettingsPanel() {
         <SettingsRow
           serverScoped
           {...searchableSetting("auto-resume-limited-threads")}
-          description="Resume chats stopped by a usage limit at the reset time, or by a Claude sign-out once it works again. Each chat can cancel its own."
+          description="Resume chats stopped by a usage limit at the reset time, or by a sign-out once the account works again. Each chat can cancel its own."
           settingKeys={["autoResumeLimitedThreads"]}
           control={
             <ScopedSwitch
@@ -3826,8 +3480,12 @@ export function ChatsSettingsPanel() {
                 title={searchableSetting("days-before-auto-settle").title}
                 description="New activity un-settles a chat."
                 control={
-                  <AutoSettleDaysInput
-                    value={settings.sidebarAutoSettleAfterDays}
+                  <WholeNumberInput
+                    label={searchableSetting("days-before-auto-settle").title}
+                    value={mixedAutoSettleDays ? null : settings.sidebarAutoSettleAfterDays}
+                    min={MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS}
+                    max={MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS}
+                    className="w-full sm:w-24"
                     onCommit={(days) => updateSettings({ sidebarAutoSettleAfterDays: days })}
                   />
                 }
@@ -3837,7 +3495,7 @@ export function ChatsSettingsPanel() {
               <SettingsRow
                 serverScoped
                 settingKeys={["sidebarAutoSettleKeepPullRequests"]}
-                title="Keep chats with a PR"
+                title={searchableSetting("auto-settle-keep-pull-requests").title}
                 description="Inactivity won't settle chats with a pull request. Merge and close still do."
                 control={
                   <ScopedSwitch
@@ -3983,6 +3641,7 @@ export function ChatsSettingsPanel() {
 export function ArchivedThreadsPanel() {
   const nowMs = useNowMinuteMs();
   const { scope } = useSettingsScope();
+  const privateLabel = usePrivacyLabel();
   const { unarchiveThread, confirmAndDeleteThread } = useThreadActions();
   const [searchQuery, setSearchQuery] = useState("");
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -4015,10 +3674,13 @@ export function ArchivedThreadsPanel() {
             .map((environment) => environment.environmentId),
         ),
         labels: Object.fromEntries(
-          environments.map((environment) => [environment.environmentId, environment.label]),
+          environments.map((environment) => [
+            environment.environmentId,
+            privateLabel("Computer", environment.environmentId, environment.label),
+          ]),
         ),
       }),
-    [environments, failedArchiveEnvironmentIds],
+    [environments, failedArchiveEnvironmentIds, privateLabel],
   );
   const archiveError = archiveNotice.error;
 
@@ -4090,7 +3752,7 @@ export function ArchivedThreadsPanel() {
       threadRef: ScopedThreadRef,
       position: { x: number; y: number },
       canUnarchive: boolean,
-      title: string,
+      thread: EnvironmentThreadShell,
     ) => {
       const api = readLocalApi();
       if (!api) return;
@@ -4111,7 +3773,7 @@ export function ArchivedThreadsPanel() {
           toastManager.add(
             stackedThreadToast({
               type: "error",
-              title: "Failed to unarchive chat",
+              title: "Could not unarchive chat",
               description: error instanceof Error ? error.message : "An error occurred.",
             }),
           );
@@ -4120,7 +3782,7 @@ export function ArchivedThreadsPanel() {
       }
 
       if (clicked === "delete") {
-        const result = await confirmAndDeleteThread(threadRef, title);
+        const result = await confirmAndDeleteThread(threadRef, thread.title, thread);
         if (result._tag === "Success") {
           refreshArchivedThreads();
         } else if (!isAtomCommandInterrupted(result)) {
@@ -4128,7 +3790,7 @@ export function ArchivedThreadsPanel() {
           toastManager.add(
             stackedThreadToast({
               type: "error",
-              title: "Failed to delete chat",
+              title: "Could not delete chat",
               description: error instanceof Error ? error.message : "An error occurred.",
             }),
           );
@@ -4217,7 +3879,7 @@ export function ArchivedThreadsPanel() {
           <SettingsSection
             key={`${project.environmentId}:${project.id}`}
             id={index === 0 ? searchableSetting("archive").id : undefined}
-            title={project.title}
+            title={privateLabel("Project", project.id, project.title)}
             icon={<ProjectFavicon project={project} />}
           >
             {projectThreads.map((thread) => (
@@ -4234,7 +3896,7 @@ export function ArchivedThreadsPanel() {
                           y: event.clientY,
                         },
                         thread.source.movedTo === undefined,
-                        thread.title,
+                        thread,
                       ),
                     );
                     if (result._tag === "Failure") {
@@ -4242,7 +3904,7 @@ export function ArchivedThreadsPanel() {
                       toastManager.add(
                         stackedThreadToast({
                           type: "error",
-                          title: "Archived chat action failed",
+                          title: "Could not change this archived chat",
                           description:
                             error instanceof Error ? error.message : "An error occurred.",
                         }),
@@ -4253,7 +3915,7 @@ export function ArchivedThreadsPanel() {
                 title={
                   <span className="flex min-w-0 items-center gap-2.5">
                     <ChatRowPictureOf thread={thread} now={nowMs} size={22} />
-                    <span className="min-w-0">{displayThreadTitle(thread.title)}</span>
+                    <span className="min-w-0">{privateLabel("Chat", thread.id, thread.title)}</span>
                   </span>
                 }
                 description={
@@ -4302,7 +3964,7 @@ export function ArchivedThreadsPanel() {
                             toastManager.add(
                               stackedThreadToast({
                                 type: "error",
-                                title: "Failed to unarchive chat",
+                                title: "Could not unarchive chat",
                                 description:
                                   error instanceof Error ? error.message : "An error occurred.",
                               }),
@@ -4319,6 +3981,12 @@ export function ArchivedThreadsPanel() {
           </SettingsSection>
         ))
       )}
+      {/* Without any group the list's own state says it. */}
+      {archivedGroups.length > 0 && archiveError ? (
+        <p role="alert" className="px-1 text-xs text-destructive">
+          {archiveError}
+        </p>
+      ) : null}
       {archivedGroups.length > 0 && archiveNotice.offline ? (
         <p className="px-1 text-xs text-muted-foreground">{archiveNotice.offline}</p>
       ) : null}

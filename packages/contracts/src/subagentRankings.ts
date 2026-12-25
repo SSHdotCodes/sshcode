@@ -17,6 +17,15 @@ export type SubagentThumb = typeof SubagentThumb.Type;
 export const SubagentTaskKind = Schema.Literals(["code", "ui", "review", "research", "other"]);
 export type SubagentTaskKind = typeof SubagentTaskKind.Type;
 
+const SubagentModelStats = Schema.Struct({
+  runs: Schema.Int,
+  /** Runs with a lead's grade or the user's thumb. */
+  rated: Schema.Int,
+  /** Weighted mean on the 1–10 scale; absent without rated runs. */
+  average: Schema.optionalKey(Schema.Number),
+  completed: Schema.Int,
+});
+
 export const SubagentRankingsSnapshot = Schema.Struct({
   models: Schema.Array(
     Schema.Struct({
@@ -26,20 +35,16 @@ export const SubagentRankingsSnapshot = Schema.Struct({
       yourRuns: Schema.String,
       byKind: Schema.Array(Schema.Struct({ kind: SubagentTaskKind, yourRuns: Schema.String })),
       /** The figures behind `yourRuns`, for clients that compute with them. */
-      stats: Schema.optionalKey(
-        Schema.Struct({
-          runs: Schema.Int,
-          /** Runs with a lead's grade or the user's thumb. */
-          rated: Schema.Int,
-          /** Weighted mean on the 1–10 scale; absent without rated runs. */
-          average: Schema.optionalKey(Schema.Number),
-          completed: Schema.Int,
-        }),
-      ),
+      stats: Schema.optionalKey(SubagentModelStats),
+      /**
+       * This computer's part of `stats`, where the user's other computer's runs count in it. A
+       * client that adds up several computers uses this one, so no run counts twice.
+       */
+      statsHere: Schema.optionalKey(SubagentModelStats),
     }),
   ),
   /**
-   * Every retained task is eligible for feedback, including those without a thumb yet.
+   * Every task retained here is eligible for feedback, including those without a thumb yet.
    * `grade` is the lead's score for it; its note stays on the server.
    */
   thumbs: Schema.Array(

@@ -16,6 +16,7 @@ export class FileSaveCoordinator<A = unknown, E = unknown> {
   private confirmedRevision = 0;
   private lastChangeAt = 0;
   private saving = false;
+  private currentSave: Promise<void> = Promise.resolve();
   private disposed = false;
   private retryFailedWrite = false;
 
@@ -30,6 +31,33 @@ export class FileSaveCoordinator<A = unknown, E = unknown> {
     this.lastChangeAt = Date.now();
     this.options.onPendingChange(true);
     this.schedule(this.options.debounceMs);
+  }
+
+  /** Saves at once, also after the editor has closed. */
+  saveNow(contents: string): void {
+    this.clearTimer();
+    this.latestContents = contents;
+    this.latestRevision += 1;
+    this.options.onPendingChange(true);
+    void this.persistLatest();
+  }
+
+  /** The edit was given up, so nothing is left to save. */
+  discard(): void {
+    this.clearTimer();
+    this.confirmedRevision = this.latestRevision;
+    this.options.onPendingChange(false);
+  }
+
+  /** Saves the latest edit without waiting for a pause in the typing. Ends once that was tried. */
+  async flush(): Promise<void> {
+    let tried = -1;
+    while (tried !== this.latestRevision) {
+      while (this.saving) await this.currentSave;
+      this.clearTimer();
+      tried = this.latestRevision;
+      await this.persistLatest();
+    }
   }
 
   dispose(): void {
@@ -60,6 +88,11 @@ export class FileSaveCoordinator<A = unknown, E = unknown> {
     }
 
     this.saving = true;
+    this.currentSave = this.save();
+    await this.currentSave;
+  }
+
+  private async save(): Promise<void> {
     const contents = this.latestContents;
     const revision = this.latestRevision;
     const result = await this.options.persist(contents);

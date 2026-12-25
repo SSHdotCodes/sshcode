@@ -114,7 +114,7 @@ it.layer(NodeServices.layer)("desktop app update", (it) => {
       const noFd = yield* makeHarness({ controlFd: undefined });
       expect(noFd.service.available).toBe(false);
       expect((yield* noFd.service.run(() => Effect.void).pipe(Effect.flip)).reason).toContain(
-        "not started by the SSHCode desktop app",
+        "not started by the desktop app",
       );
       const desktop = yield* makeHarness();
       expect(desktop.service.available).toBe(true);
@@ -150,7 +150,7 @@ it.layer(NodeServices.layer)("desktop app update", (it) => {
       // refusing until restart. (The second run fails differently because
       // the stub report stream is exhausted.)
       const retry = yield* service.run(() => Effect.void).pipe(Effect.flip);
-      expect(retry.reason).not.toBe("A desktop app update is already in progress.");
+      expect(retry.reason).not.toBe("This computer is already being updated.");
     }),
   );
 
@@ -162,7 +162,7 @@ it.layer(NodeServices.layer)("desktop app update", (it) => {
         ],
       });
       expect((yield* upToDate.service.run(() => Effect.void).pipe(Effect.flip)).reason).toBe(
-        "The SSHCode desktop app on this machine is already up to date on 1.2.3.",
+        "SSHCode on this computer is already up to date (1.2.3).",
       );
 
       const failed = yield* makeHarness({
@@ -212,7 +212,7 @@ it.layer(NodeServices.layer)("desktop app update", (it) => {
         reports: (requestId) => [report(requestId, makeState({ status: "checking" }))],
       });
       expect((yield* service.run(() => Effect.void).pipe(Effect.flip)).reason).toBe(
-        "The desktop app stopped reporting its update.",
+        "The desktop app stopped answering during the update. Try again.",
       );
     }),
   );
@@ -227,7 +227,7 @@ it.layer(NodeServices.layer)("desktop app update", (it) => {
         },
       );
       expect((yield* service.run(() => Effect.void).pipe(Effect.flip)).reason).toBe(
-        "A desktop app update is already in progress.",
+        "This computer is already being updated.",
       );
       yield* Fiber.interrupt(first);
 
@@ -239,7 +239,7 @@ it.layer(NodeServices.layer)("desktop app update", (it) => {
       );
       yield* Effect.yieldNow;
       expect((yield* service.run(() => Effect.void).pipe(Effect.flip)).reason).toBe(
-        "A desktop app update is already in progress.",
+        "This computer is already being updated.",
       );
       yield* Fiber.interrupt(retry);
     }),

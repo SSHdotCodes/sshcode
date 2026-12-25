@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { ChevronDownIcon } from "lucide-react";
 import * as Duration from "effect/Duration";
@@ -35,13 +36,7 @@ import {
   EmptyTitle,
 } from "../ui/empty";
 import { Skeleton } from "../ui/skeleton";
-import {
-  NumberField,
-  NumberFieldDecrement,
-  NumberFieldGroup,
-  NumberFieldIncrement,
-  NumberFieldInput,
-} from "../ui/number-field";
+import { IntervalSecondsField } from "./IntervalSecondsField";
 import { Switch } from "../ui/switch";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
@@ -84,13 +79,6 @@ type BackgroundActivityOverridePatch = Partial<{
 
 function durationToSeconds(duration: Duration.Duration): number {
   return Math.round(Duration.toMillis(duration) / 1_000);
-}
-
-function normalizeFetchIntervalSeconds(value: number | null): number {
-  if (value === null || !Number.isFinite(value)) {
-    return 0;
-  }
-  return Math.max(0, Math.round(value));
 }
 
 function backgroundActivityOverrideSettings(
@@ -411,9 +399,8 @@ function GitFetchIntervalSettings() {
           <div className="flex min-w-0 items-center gap-1">
             <span className="text-xs font-medium text-foreground">{setting.title}</span>
             <PolicyTooltip>
-              This interval is configured for Git only. The shared Background activity policy still
-              decides whether Git refreshes may run when the timer fires. Custom intervals appear as
-              Advanced in General settings.
+              Background activity in General decides whether a check that is due may run. Your own
+              interval shows there as Advanced.
             </PolicyTooltip>
             <span
               className={cn(
@@ -426,8 +413,8 @@ function GitFetchIntervalSettings() {
                 <SettingResetButton
                   label="fetch interval"
                   onClick={() =>
-                    updateSettings(
-                      backgroundActivityOverrideSettings(settings.backgroundActivity, {
+                    updateSettings((current) =>
+                      backgroundActivityOverrideSettings(current.backgroundActivity, {
                         automaticGitFetchInterval: undefined,
                       }),
                     )
@@ -440,29 +427,18 @@ function GitFetchIntervalSettings() {
             Refresh remote branches in the background. Set to 0 to avoid automatic Git prompts.
           </p>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <NumberField
-            value={automaticGitFetchIntervalSeconds}
-            min={0}
-            step={GIT_FETCH_INTERVAL_STEP_SECONDS}
-            size="sm"
-            className="w-32"
-            onValueChange={(value) =>
-              updateSettings(
-                backgroundActivityOverrideSettings(settings.backgroundActivity, {
-                  automaticGitFetchInterval: Duration.seconds(normalizeFetchIntervalSeconds(value)),
-                }),
-              )
-            }
-          >
-            <NumberFieldGroup>
-              <NumberFieldDecrement aria-label="Decrease fetch interval" />
-              <NumberFieldInput aria-label="Automatic Git fetch interval in seconds" />
-              <NumberFieldIncrement aria-label="Increase fetch interval" />
-            </NumberFieldGroup>
-          </NumberField>
-          <span className="text-xs text-muted-foreground">seconds</span>
-        </div>
+        <IntervalSecondsField
+          label="Automatic Git fetch interval"
+          value={automaticGitFetchIntervalSeconds}
+          step={GIT_FETCH_INTERVAL_STEP_SECONDS}
+          onCommit={(seconds) =>
+            updateSettings((current) =>
+              backgroundActivityOverrideSettings(current.backgroundActivity, {
+                automaticGitFetchInterval: Duration.seconds(seconds),
+              }),
+            )
+          }
+        />
       </div>
     </SettingsSearchTarget>
   );
@@ -546,13 +522,17 @@ function EmptySourceControlDiscovery({
 
 export function SourceControlSettingsPanel() {
   const { scope, environment, connectedEnvironments } = useSettingsScope();
+  const privateLabel = usePrivacyLabel();
   // Discovery scans one machine's tools, so it shows the representative
   // environment (named in the section title when several are selected);
   // the settings rows above it fan out like everywhere else.
   const environmentId =
     environment?.connection.phase === "connected" ? environment.environmentId : null;
   const aggregate = scope.environmentIds.length !== 1 && connectedEnvironments.length > 1;
-  const environmentSuffix = aggregate && environment ? ` · ${environment.label}` : "";
+  const environmentSuffix =
+    aggregate && environment
+      ? ` · ${privateLabel("Computer", environment.environmentId, environment.label)}`
+      : "";
   const discovery = useEnvironmentQuery(
     environmentId === null
       ? null

@@ -11,6 +11,11 @@ import type { EnvironmentConnectionSummary as WorkspaceEnvironment } from "@t3to
 export { projectEnvironmentConnectionSummary as projectWorkspaceEnvironment } from "@t3tools/client-runtime/state/presentation";
 export type { EnvironmentConnectionSummary as WorkspaceEnvironment } from "@t3tools/client-runtime/state/presentation";
 
+/** A computer, as the search's notice about the ones it could not reach wants it. */
+export const searchedComputer = (
+  environment: Pick<WorkspaceEnvironment, "environmentLabel" | "connectionState">,
+) => ({ label: environment.environmentLabel, phase: environment.connectionState });
+
 export interface WorkspaceConnectionState {
   readonly isLoadingConnections: boolean;
   readonly hasConnections: boolean;

@@ -48,7 +48,7 @@ describe("available cloud environment presentation", () => {
       }),
     ).toMatchObject({
       connectionState: "unsupported",
-      statusText: expect.stringContaining("Update your app"),
+      statusText: expect.stringContaining("Update SSHCode on this device"),
     });
   });
 

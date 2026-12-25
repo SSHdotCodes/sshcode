@@ -68,7 +68,7 @@ effectIt.layer(Layer.succeed(HostProcess.HomeDirectory, home))(
         assert.equal(error._tag, "OrchestrationGetWorkflowScriptError");
         assert.equal(error.scriptPath, "run.js");
         assert.equal(error.reason, "invalid-path");
-        assert.equal(error.message, "Workflow scripts must be absolute .js paths.");
+        assert.equal(error.message, "This is not a workflow script.");
         assert.instanceOf(error.cause, OrchestrationWorkflowFileError);
       }),
     );

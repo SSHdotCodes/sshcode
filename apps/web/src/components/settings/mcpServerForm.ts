@@ -1,4 +1,9 @@
-import { McpServerConfig, McpServerName, type McpServerTransport } from "@t3tools/contracts";
+import {
+  McpServerConfig,
+  McpServerName,
+  type McpServerProjectOverride,
+  type McpServerTransport,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 const record = (values: ReadonlyArray<{ name: string; value: string }>) =>
@@ -32,7 +37,7 @@ const decodeConfig = Schema.decodeUnknownSync(McpServerConfig);
 export function readMcpForm(name: string, text: string, enabled: boolean): McpServerConfig {
   if (!isServerName(name))
     throw new Error(
-      "Use a lowercase name starting with a letter. Avoid double or trailing underscores. SSHCode reserves the t3-code, t3_code, t3u- and t3u_ prefixes.",
+      "Use a lowercase name starting with a letter, 48 characters at most, with letters, digits, - and _. Avoid double or trailing underscores. SSHCode reserves the t3-code, t3_code, t3u- and t3u_ prefixes.",
     );
   let raw: unknown;
   try {
@@ -77,7 +82,29 @@ export function readMcpForm(name: string, text: string, enabled: boolean): McpSe
     return decodeConfig({ enabled, transport });
   } catch {
     throw new Error(
-      "Check the command or HTTP URL. Use ${ENV_VAR} or {{SAVED_KEY}} for credential fields. URLs must omit login details, query strings and fragments.",
+      "Check the command or HTTP URL. Use ${ENV_VAR} for credential fields. URLs must omit login details, query strings and fragments.",
     );
   }
+}
+
+/**
+ * Projects keep their own on or off for a server under its name. This moves those choices to a
+ * new name, so a server that is off in a project does not turn on there by being renamed.
+ */
+export function renamedProjectChoices(
+  overrides: Readonly<
+    Record<string, { readonly mcpServers?: Readonly<Record<string, McpServerProjectOverride>> }>
+  >,
+  from: string,
+  to: string,
+): Record<string, { readonly mcpServers: Readonly<Record<string, McpServerProjectOverride>> }> {
+  return Object.fromEntries(
+    Object.entries(overrides).flatMap(([projectId, { mcpServers }]) => {
+      const { [from]: choice, ...rest } = mcpServers ?? {};
+      // An entry with its own transport is the project's own server of that name.
+      return choice === undefined || choice.transport !== undefined || Object.hasOwn(rest, to)
+        ? []
+        : [[projectId, { mcpServers: { ...rest, [to]: choice } }]];
+    }),
+  );
 }

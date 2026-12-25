@@ -59,6 +59,7 @@ import * as EventLogCompaction from "./orchestration-v2/EventLogCompaction.ts";
 import * as ChatTabs from "./sessionBoxes/chatTabs.ts";
 import * as ScheduledTaskShells from "./scheduledTasks/ScheduledTaskShells.ts";
 import {
+  announceBoxChange,
   boxNamerCache,
   lookupBoxNaming,
   shellDecorationCursor,
@@ -1323,6 +1324,14 @@ it.live(
         [child1Id, child2Id],
       );
 
+      // A new name comes without an event, seconds after that event's row was read.
+      currentShells.set(child2Id, makeChildShell(child2Id, "Child 2, named", laterNow));
+      announceBoxChange(child2Id);
+      const afterNaming = yield* readFamily(rootId);
+      assert.equal(snapshotReads, 1);
+      assert.equal(afterNaming.threads[1]?.title, "Child 2, named");
+      const readsBeforeArchive = shellReads;
+
       // Archiving child1 removes it incrementally without triggering a full snapshot read.
       const archiveNow = "2026-12-22T01:06:00.000Z";
       currentShells.set(child1Id, makeChildShell(child1Id, "Child 1", archiveNow, archiveNow));
@@ -1338,11 +1347,53 @@ it.live(
 
       const afterArchive = yield* readFamily(rootId);
       assert.equal(snapshotReads, 1);
-      assert.equal(shellReads, 2);
+      assert.equal(shellReads, readsBeforeArchive + 1);
       assert.deepEqual(
         afterArchive.threads.map((t) => t.id),
         [child2Id],
       );
+    }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
+);
+
+it.live(
+  "readCachedThreadFamily shows a subagent's newest name when it changes twice in a row",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
+      const rootId = ThreadId.make("thread:family-names-root");
+      const childId = ThreadId.make("thread:family-names-child");
+      let child: OrchestrationV2ThreadShell = {
+        ...v2ThreadShell,
+        id: childId,
+        lineage: {
+          rootThreadId: rootId,
+          parentThreadId: rootId,
+          relationshipToParent: "subagent",
+        },
+      };
+      const threadManagement = {
+        readShellSnapshot: () => Effect.succeed(Effect.sync(() => ({ threads: [child] }))),
+        getThreadShell: () => Effect.sync(() => child),
+      } as unknown as ThreadManagement.ThreadManagementService["Service"];
+      const nameInFamily = readCachedThreadFamily({
+        sql,
+        threadManagement,
+        applicationEvents,
+        options: { subagentFamilyOf: rootId },
+        message: "Failed to read family",
+      }).pipe(Effect.map((family) => family.threads[0]?.boxName));
+      const rename = (boxName: string) =>
+        Effect.sync(() => {
+          child = { ...child, boxName };
+          announceBoxChange(childId);
+        });
+
+      yield* nameInFamily;
+      yield* rename("First name");
+      assert.equal(yield* nameInFamily, "First name");
+      yield* rename("Second name");
+      assert.equal(yield* nameInFamily, "Second name");
     }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 

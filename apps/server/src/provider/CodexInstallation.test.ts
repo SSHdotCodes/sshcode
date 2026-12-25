@@ -16,7 +16,7 @@ import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
 import * as CodexInstallation from "./CodexInstallation.ts";
@@ -37,12 +37,14 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
     manifestCurrent?: Effect.Effect<ModelManifest.ModelManifestData>;
     body?: Stream.Stream<Uint8Array>;
     baseDir?: string;
-    local?: { version: string; appServerFails?: boolean; versionFails?: boolean };
+    // A `busy` file beside the program stands for a computer too loaded to start it.
+    local?: { version: string; appServerFails?: boolean; versionFails?: boolean; busy?: boolean };
     platform?: NodeJS.Platform;
     spawner?: ChildProcessSpawner.ChildProcessSpawner["Service"];
     // Fails this many renames of an extracted runtime before letting one through.
     runtimeRenameFailures?: number;
     responses?: Readonly<Record<string, () => Response>>;
+    offline?: boolean;
   } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -55,10 +57,11 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
     yield* fs.makeDirectory(localDirectory, { recursive: true });
     yield* fs.writeFileString(
       localBinaryPath,
-      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${probeLog}'\ncase "$1" in\n--version) ${input.local.versionFails ? "exit 1" : `printf '%s\\n' 'codex-cli ${input.local.version}'`};;\napp-server) exit ${input.local.appServerFails ? "1" : "0"};;\nesac\n`,
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${probeLog}'\n[ -e '${localDirectory}/busy' ] && exit 1\ncase "$1" in\n--version) ${input.local.versionFails ? "exit 1" : `printf '%s\\n' 'codex-cli ${input.local.version}'`};;\napp-server) exit ${input.local.appServerFails ? "1" : "0"};;\nesac\n`,
       { mode: 0o755 },
     );
   }
+  if (input.local?.busy) yield* fs.writeFileString(`${localDirectory}/busy`, "");
   let downloads = 0;
   const crypto = yield* Crypto.Crypto;
   const sha256 = Hex.encode(yield* crypto.digest("SHA-256", archive).pipe(Effect.orDie));
@@ -109,8 +112,12 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
     Effect.provideService(
       HttpClient.HttpClient,
       HttpClient.make((request) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
           downloads++;
+          if (input.offline)
+            return yield* new HttpClientError.HttpClientError({
+              reason: new HttpClientError.TransportError({ request }),
+            });
           const respond = input.responses?.[request.url];
           if (respond) return HttpClientResponse.fromWeb(request, respond());
           return Object.defineProperty(
@@ -203,6 +210,19 @@ it.effect("falls back to a managed download when the reused local executable dis
     expect((yield* terminalState(h.installation)).phase).toBe("succeeded");
     expect((yield* h.installation.resolve()).source).toBe("managed");
     expect(h.downloads()).toBe(1);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("finds a local Codex again that could not answer once on a busy computer", () =>
+  Effect.gen(function* () {
+    const h = yield* makeHarness({ local: { version: "0.156.1", busy: true } });
+    expect((yield* Effect.exit(h.installation.resolve()))._tag).toBe("Failure");
+    yield* h.fs.remove(`${h.baseDir}/local/busy`);
+    // Not at every look: a program that really is broken would be started each time.
+    expect((yield* Effect.exit(h.installation.resolve()))._tag).toBe("Failure");
+    expect((yield* h.fs.readFileString(h.probeLog)).trim()).toBe("--version");
+    yield* TestClock.adjust("1 minute");
+    expect((yield* h.installation.resolve()).source).toBe("local");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -325,7 +345,7 @@ it.effect("requires an update before running an older activated managed installa
     );
     const restarted = yield* makeHarness({ baseDir: first.baseDir });
     expect((yield* Effect.flip(restarted.installation.resolve())).detail).toContain(
-      "outside the supported range",
+      "not supported",
     );
     yield* restarted.installation.start;
     expect((yield* terminalState(restarted.installation)).phase).toBe("succeeded");
@@ -345,6 +365,44 @@ it.effect("rejects corrupted downloads without publishing a runtime", () =>
     expect(state.message).toContain("SHA-256");
     expect(yield* fs.exists(`${installation.managedDirectory}/active.json`)).toBe(false);
     expect(yield* fs.exists(`${installation.managedDirectory}/0.156.1`)).toBe(false);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("blames the network, not the disk, when Codex cannot be downloaded", () =>
+  Effect.gen(function* () {
+    for (const input of [
+      { offline: true },
+      { responses: { [asset.url]: () => new Response(null, { status: 503 }) } },
+    ]) {
+      const { installation } = yield* makeHarness(input);
+      yield* installation.start;
+      const state = yield* terminalState(installation);
+      expect(state.phase).toBe("failed");
+      expect(state.message).toContain("Check the network connection");
+      expect(state.message).not.toContain("disk");
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("names the disk when a download cannot be unpacked", () =>
+  Effect.gen(function* () {
+    const real = yield* ChildProcessSpawner.ChildProcessSpawner;
+    // What tar does when the disk fills up on the way.
+    const spawner = ChildProcessSpawner.make((command) =>
+      "args" in command && command.args[0] === "-xzf"
+        ? Effect.succeed({
+            ...processHandle(""),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(2)),
+          })
+        : real.spawn(command),
+    );
+    const { installation } = yield* makeHarness({ spawner });
+    yield* installation.start;
+    expect(yield* terminalState(installation)).toMatchObject({
+      phase: "failed",
+      message:
+        "The Codex download could not be unpacked. Check that the disk is not full, then try again.",
+    });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -374,7 +432,7 @@ it.effect("protects active process leases and removes the runtime after release"
     yield* terminalState(installation);
     const leaseScope = yield* Scope.make();
     yield* installation.acquire().pipe(Effect.provideService(Scope.Scope, leaseScope));
-    expect((yield* Effect.flip(installation.remove())).detail).toContain("Stop Codex sessions");
+    expect((yield* Effect.flip(installation.remove())).detail).toContain("still in use");
     yield* Scope.close(leaseScope, Exit.void);
     yield* installation.remove();
     expect(yield* fs.exists(installation.managedDirectory)).toBe(false);
@@ -428,9 +486,7 @@ it.effect("prunes older packages on startup while another installation holds a r
     expect(yield* first.fs.exists(`${root}/0.154.0`)).toBe(false);
     expect(yield* first.fs.exists(`${root}/0.155.0`)).toBe(true);
     expect(yield* first.fs.exists(`${root}/0.156.0`)).toBe(true);
-    expect((yield* Effect.flip(second.installation.remove())).detail).toContain(
-      "Stop Codex sessions",
-    );
+    expect((yield* Effect.flip(second.installation.remove())).detail).toContain("still in use");
     yield* Scope.close(processScope, Exit.void);
     expect(yield* first.fs.exists(`${root}/0.156.0`)).toBe(false);
     expect(yield* first.fs.exists(`${root}/${asset.version}`)).toBe(true);
@@ -486,6 +542,37 @@ it.live("startup removes only stale staging directories", () =>
     const fresh = yield* makeHarness({ baseDir });
     expect(yield* fs.readDirectory(managed)).toEqual([]);
     expect((yield* fresh.installation.state).canRemove).toBe(false);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("installs over a version folder that was only half removed", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-install-test-" });
+    // What a power cut leaves of a release on its way out.
+    yield* fs.makeDirectory(`${baseDir}/tools/codex/0.156.1/bin`, { recursive: true });
+    const h = yield* makeHarness({ baseDir });
+    yield* h.installation.start;
+    expect(yield* terminalState(h.installation)).toMatchObject({
+      phase: "succeeded",
+      installedVersion: "0.156.1",
+    });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("finds what is installed also when old releases cannot be tidied up", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-install-test-" });
+    // Stands for a full or read-only disk: the lock for tidying up cannot be made here.
+    yield* fs.writeFileString(`${baseDir}/tools`, "");
+    const h = yield* makeHarness({ baseDir, local: { version: "0.156.1" } });
+    expect(yield* h.installation.state).toMatchObject({
+      phase: "succeeded",
+      source: "local",
+      installedVersion: "0.156.1",
+      message: null,
+    });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

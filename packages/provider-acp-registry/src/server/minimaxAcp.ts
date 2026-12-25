@@ -29,13 +29,26 @@ export const isMiniMaxCode = (settings: Pick<AcpRegistrySettings, "agentId">) =>
 export const MINIMAX_DATA_DIR_ENV = "MINIMAX_DATA_DIR";
 
 /**
+ * How long mcode waits for the next piece of an answer that has begun. Its own limit is an hour,
+ * so an answer that stopped halfway kept its chat on "working" that long. The time only runs while
+ * mcode reads from the model, never during a command or a subagent. Five minutes is what mcode
+ * itself allows for the first piece.
+ */
+const MINIMAX_STREAM_IDLE_ENV = {
+  name: "MCODE_LLM_STREAM_IDLE_TIMEOUT_MS",
+  value: "300000",
+  sensitive: false,
+};
+
+/**
  * Every MiniMax Code launch runs with usage telemetry, diagnostic uploads and eval-step
  * reports off (mcode 0.8.2 reads these three), whatever the instance's own variables say,
  * and in a data folder SSHCode knows: the instance's own `MINIMAX_DATA_DIR`, or
  * `defaultDataDir`. SSHCode keeps data contribution off in that folder's `config.yaml`
  * (`ensureMiniMaxDataContributionOff`), which it could not do for a folder it cannot name.
+ * An instance may set its own limit for an answer that stopped.
  */
-export function withMiniMaxPrivacyEnvironment(
+export function withMiniMaxEnvironment(
   environment: ProviderInstanceEnvironment | undefined,
   defaultDataDir: string,
 ): ProviderInstanceEnvironment {
@@ -50,6 +63,9 @@ export function withMiniMaxPrivacyEnvironment(
     ...(kept.some((variable) => variable.name === MINIMAX_DATA_DIR_ENV)
       ? []
       : [{ name: MINIMAX_DATA_DIR_ENV, value: defaultDataDir, sensitive: false }]),
+    ...(kept.some((variable) => variable.name === MINIMAX_STREAM_IDLE_ENV.name)
+      ? []
+      : [MINIMAX_STREAM_IDLE_ENV]),
     ...forced.map((name) => ({ name, value: "1", sensitive: false })),
   ];
 }
@@ -119,6 +135,62 @@ export function miniMaxKeySignIn(
     ? { authenticateEagerly: true }
     : {};
 }
+
+const decodeTaskInput = Schema.decodeUnknownOption(
+  Schema.Struct({
+    prompt: Schema.String,
+    agent_name: Schema.String,
+    description: Schema.optional(Schema.String),
+  }),
+);
+const decodeTaskOutput = Schema.decodeUnknownOption(
+  Schema.Struct({
+    content: Schema.optional(Schema.Array(Schema.Struct({ text: Schema.optional(Schema.String) }))),
+    details: Schema.Struct({
+      status: Schema.optional(Schema.String),
+      final_text: Schema.optional(Schema.String),
+      error_message: Schema.optional(Schema.String),
+    }),
+  }),
+);
+
+/**
+ * MiniMax Code's `task` tool, in the background unless the model asks otherwise. Such a call ends
+ * at launch, and the turn lasts until its answer is in, so the end of the turn idles it.
+ */
+export const extractMiniMaxSubagentUpdate: NonNullable<
+  AcpAdapterV2Flavor["extractSubagentUpdate"]
+> = (tool) => {
+  const input = Option.getOrUndefined(decodeTaskInput(tool.data.rawInput));
+  if (tool.title !== "task" || input === undefined) return undefined;
+  const output = Option.getOrUndefined(decodeTaskOutput(tool.data.rawOutput));
+  const { status, final_text, error_message } = output?.details ?? {};
+  const launched = status === "started" || status === "background_started";
+  const text = output?.content?.map((part) => part.text ?? "").join("");
+  const said = /^<(task_result|task_error)\b[^>]*>\n?([\s\S]*?)\n?<\/\1>$/u.exec(text ?? "")?.[2];
+  return {
+    nativeTaskId: tool.toolCallId,
+    childSessionId: null,
+    prompt: input.prompt,
+    title: input.description ?? null,
+    model: null,
+    nativeType: input.agent_name,
+    status:
+      tool.status === "failed"
+        ? "failed"
+        : tool.status === "completed" && !launched
+          ? "completed"
+          : "running",
+    result: launched ? null : (final_text ?? error_message ?? said ?? null),
+  };
+};
+
+/** The same call while the model still writes it. */
+export const isUnfinishedMiniMaxTask: NonNullable<AcpAdapterV2Flavor["omitToolCall"]> = (tool) =>
+  tool.title === "task" &&
+  tool.data.rawInput === undefined &&
+  tool.status !== "completed" &&
+  tool.status !== "failed";
 
 const decodeMiniMaxRetry = Schema.decodeUnknownOption(
   Schema.fromJsonString(

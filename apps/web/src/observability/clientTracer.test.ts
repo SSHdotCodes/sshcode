@@ -10,10 +10,7 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 import { OtlpExporter, OtlpSerialization, OtlpTracer } from "effect/observability";
 import * as TestClock from "effect/testing/TestClock";
 
-import {
-  ROUTINE_CLIENT_TRACE_SPANS,
-  filterRoutineSpans,
-} from "./clientTracer";
+import { ROUTINE_CLIENT_TRACE_SPANS, filterRoutineSpans } from "./clientTracer";
 
 function makeRecordingTracer() {
   const ended: Array<{
@@ -46,72 +43,74 @@ function makeRecordingTracer() {
 }
 
 describe("filterRoutineSpans", () => {
-  it.effect("drops fast successful and interrupted routine spans, keeps failures and >=50ms spans", () =>
-    Effect.gen(function* () {
-      const { ended, tracer } = makeRecordingTracer();
-      const filtered = filterRoutineSpans(tracer);
-      const run = <A, E>(effect: Effect.Effect<A, E>) =>
-        effect.pipe(Effect.provideService(Tracer.Tracer, filtered), Effect.exit);
+  it.effect(
+    "drops fast successful and interrupted routine spans, keeps failures and >=50ms spans",
+    () =>
+      Effect.gen(function* () {
+        const { ended, tracer } = makeRecordingTracer();
+        const filtered = filterRoutineSpans(tracer);
+        const run = <A, E>(effect: Effect.Effect<A, E>) =>
+          effect.pipe(Effect.provideService(Tracer.Tracer, filtered), Effect.exit);
 
-      // Fast success on every routine wrapper span is dropped.
-      for (const name of ROUTINE_CLIENT_TRACE_SPANS) {
-        yield* run(Effect.void.pipe(Effect.withSpan(name)));
-      }
+        // Fast success on every routine wrapper span is dropped.
+        for (const name of ROUTINE_CLIENT_TRACE_SPANS) {
+          yield* run(Effect.void.pipe(Effect.withSpan(name)));
+        }
 
-      // Fast interrupt-only exit on a routine span is also dropped.
-      const interrupted = yield* Effect.never.pipe(
-        Effect.withSpan("EnvironmentRegistry.withLeaseLock"),
-        Effect.provideService(Tracer.Tracer, filtered),
-        Effect.forkChild,
-      );
-      yield* Fiber.interrupt(interrupted);
+        // Fast interrupt-only exit on a routine span is also dropped.
+        const interrupted = yield* Effect.never.pipe(
+          Effect.withSpan("EnvironmentRegistry.withLeaseLock"),
+          Effect.provideService(Tracer.Tracer, filtered),
+          Effect.forkChild,
+        );
+        yield* Fiber.interrupt(interrupted);
 
-      // Fast Failure (typed error) on a routine span is kept.
-      yield* run(Effect.fail("boom").pipe(Effect.withSpan("EnvironmentRpc.request")));
+        // Fast Failure (typed error) on a routine span is kept.
+        yield* run(Effect.fail("boom").pipe(Effect.withSpan("EnvironmentRpc.request")));
 
-      // Fast Failure (defect) on a routine span is kept.
-      yield* run(Effect.die("crash").pipe(Effect.withSpan("EnvironmentRegistry.run")));
+        // Fast Failure (defect) on a routine span is kept.
+        yield* run(Effect.die("crash").pipe(Effect.withSpan("EnvironmentRegistry.run")));
 
-      // Slow (>= 50 ms) successful routine span is kept.
-      const slowSuccess = yield* Effect.sleep("50 millis").pipe(
-        Effect.withSpan("EnvironmentThreadState.applyItems"),
-        Effect.provideService(Tracer.Tracer, filtered),
-        Effect.forkChild,
-      );
-      yield* TestClock.adjust("50 millis");
-      yield* Fiber.join(slowSuccess);
+        // Slow (>= 50 ms) successful routine span is kept.
+        const slowSuccess = yield* Effect.sleep("50 millis").pipe(
+          Effect.withSpan("EnvironmentThreadState.applyItems"),
+          Effect.provideService(Tracer.Tracer, filtered),
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("50 millis");
+        yield* Fiber.join(slowSuccess);
 
-      // Slow (>= 50 ms) interrupted routine span is kept.
-      const slowInterrupt = yield* Effect.never.pipe(
-        Effect.withSpan("EnvironmentShellState.applyItems"),
-        Effect.provideService(Tracer.Tracer, filtered),
-        Effect.forkChild,
-      );
-      yield* TestClock.adjust("50 millis");
-      yield* Fiber.interrupt(slowInterrupt);
+        // Slow (>= 50 ms) interrupted routine span is kept.
+        const slowInterrupt = yield* Effect.never.pipe(
+          Effect.withSpan("EnvironmentShellState.applyItems"),
+          Effect.provideService(Tracer.Tracer, filtered),
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("50 millis");
+        yield* Fiber.interrupt(slowInterrupt);
 
-      // Non-routine fast success is always kept.
-      yield* run(Effect.void.pipe(Effect.withSpan("web.chat.switch")));
+        // Non-routine fast success is always kept.
+        yield* run(Effect.void.pipe(Effect.withSpan("web.chat.switch")));
 
-      expect(ended.map((entry) => entry.name)).toEqual([
-        "EnvironmentRpc.request",
-        "EnvironmentRegistry.run",
-        "EnvironmentThreadState.applyItems",
-        "EnvironmentShellState.applyItems",
-        "web.chat.switch",
-      ]);
-      expect(Exit.isFailure(ended[0]!.exit) && !Cause.hasInterruptsOnly(ended[0]!.exit.cause)).toBe(
-        true,
-      );
-      expect(Exit.isFailure(ended[1]!.exit) && !Cause.hasInterruptsOnly(ended[1]!.exit.cause)).toBe(
-        true,
-      );
-      expect(Exit.isSuccess(ended[2]!.exit)).toBe(true);
-      expect(ended[2]!.durationNanos).toBeGreaterThanOrEqual(50_000_000n);
-      expect(Exit.isFailure(ended[3]!.exit) && Cause.hasInterruptsOnly(ended[3]!.exit.cause)).toBe(
-        true,
-      );
-    }),
+        expect(ended.map((entry) => entry.name)).toEqual([
+          "EnvironmentRpc.request",
+          "EnvironmentRegistry.run",
+          "EnvironmentThreadState.applyItems",
+          "EnvironmentShellState.applyItems",
+          "web.chat.switch",
+        ]);
+        expect(
+          Exit.isFailure(ended[0]!.exit) && !Cause.hasInterruptsOnly(ended[0]!.exit.cause),
+        ).toBe(true);
+        expect(
+          Exit.isFailure(ended[1]!.exit) && !Cause.hasInterruptsOnly(ended[1]!.exit.cause),
+        ).toBe(true);
+        expect(Exit.isSuccess(ended[2]!.exit)).toBe(true);
+        expect(ended[2]!.durationNanos).toBeGreaterThanOrEqual(50_000_000n);
+        expect(
+          Exit.isFailure(ended[3]!.exit) && Cause.hasInterruptsOnly(ended[3]!.exit.cause),
+        ).toBe(true);
+      }),
   );
 
   it.effect("preserves parent-child spanId linkage when a routine span is kept", () =>
@@ -176,13 +175,53 @@ describe("filterRoutineSpans", () => {
     }),
   );
 
+  it.effect("sends nothing for what an open window asks by itself, unless it logs or fails", () =>
+    Effect.gen(function* () {
+      const { ended, tracer } = makeRecordingTracer();
+      const filtered = filterRoutineSpans(tracer);
+      const ask = <A, E>(name: string, reply: Effect.Effect<A, E>) =>
+        reply.pipe(
+          Effect.withSpan(name),
+          Effect.withSpan("EnvironmentRpc.request"),
+          Effect.withSpan("EnvironmentRegistry.run"),
+          Effect.provideService(Tracer.Tracer, filtered),
+          Effect.exit,
+        );
+
+      // Ten quiet minutes.
+      for (let second = 0; second < 600; second += 5) {
+        if (second % 25 === 0) {
+          yield* ask("server.reportClientActivity", Effect.void).pipe(
+            Effect.withSpan("web.backgroundActivity.reportEnvironment"),
+            Effect.withSpan("web.backgroundActivity.report"),
+            Effect.provideService(Tracer.Tracer, filtered),
+          );
+        }
+        yield* TestClock.adjust("5 seconds");
+      }
+      expect(ended).toEqual([]);
+
+      yield* ask("server.reportClientActivity", Effect.fail("offline"));
+      yield* ask(
+        "server.reportClientActivity",
+        Effect.tap(Effect.currentSpan, (span) => Effect.sync(() => span.event("Asked again", 0n))),
+      );
+      expect(ended.map((span) => span.name).filter((name) => name.startsWith("server."))).toEqual([
+        "server.reportClientActivity",
+        "server.reportClientActivity",
+      ]);
+    }),
+  );
+
   it.effect("stops dropped routine spans from reaching the OTLP HTTP exporter", () =>
     Effect.gen(function* () {
       const payloads: Array<OtlpTracer.TraceData> = [];
       const httpClient = HttpClient.make((request) =>
         Effect.sync(() => {
           if (request.body._tag === "Uint8Array") {
-            const parsed = JSON.parse(new TextDecoder().decode(request.body.body)) as OtlpTracer.TraceData;
+            const parsed = JSON.parse(
+              new TextDecoder().decode(request.body.body),
+            ) as OtlpTracer.TraceData;
             payloads.push(parsed);
           }
           return HttpClientResponse.fromWeb(request, new Response(null, { status: 204 }));
@@ -217,7 +256,7 @@ describe("filterRoutineSpans", () => {
         Effect.exit,
       );
       yield* Effect.void.pipe(
-        Effect.withSpan("web.backgroundActivity.report"),
+        Effect.withSpan("web.connectionStorage.loadCatalog"),
         Effect.provideService(Tracer.Tracer, filtered),
       );
 
@@ -230,7 +269,7 @@ describe("filterRoutineSpans", () => {
       );
       expect(exportedNames).toEqual([
         "EnvironmentRpc.authorize",
-        "web.backgroundActivity.report",
+        "web.connectionStorage.loadCatalog",
       ]);
     }),
   );

@@ -23,9 +23,9 @@
       "types": "./src/server/clientTerminals.ts",
       "import": "./src/server/clientTerminals.ts"
     },
-    "./server/coreRuntimeEvents": {
-      "types": "./src/server/coreRuntimeEvents.ts",
-      "import": "./src/server/coreRuntimeEvents.ts"
+    "./server/elicitationForm": {
+      "types": "./src/server/elicitationForm.ts",
+      "import": "./src/server/elicitationForm.ts"
     },
     "./server/mcpOverAcpBridge": {
       "types": "./src/server/mcpOverAcpBridge.ts",

@@ -107,6 +107,10 @@
       "types": "./src/overview.ts",
       "default": "./src/overview.ts"
     },
+    "./workspace-basename-lookup": {
+      "types": "./src/workspaceBasenameLookup.ts",
+      "default": "./src/workspaceBasenameLookup.ts"
+    },
     "./thread-links": {
       "types": "./src/threadLinks.ts",
       "default": "./src/threadLinks.ts"
@@ -126,6 +130,10 @@
     "./secret-request": {
       "types": "./src/secretRequest.ts",
       "default": "./src/secretRequest.ts"
+    },
+    "./scheduled-task-form": {
+      "types": "./src/scheduledTaskForm.ts",
+      "default": "./src/scheduledTaskForm.ts"
     },
     "./scheduled-task-history": {
       "types": "./src/scheduledTaskHistory.ts",
@@ -403,10 +411,6 @@
       "types": "./src/state/threads.ts",
       "default": "./src/state/threads.ts"
     },
-    "./state/first-subagent-ask": {
-      "types": "./src/state/firstSubagentAsk.ts",
-      "default": "./src/state/firstSubagentAsk.ts"
-    },
     "./state/subagent-rankings": {
       "types": "./src/state/subagentRankings.ts",
       "default": "./src/state/subagentRankings.ts"
@@ -419,9 +423,17 @@
       "types": "./src/state/teamBoardFixture.ts",
       "default": "./src/state/teamBoardFixture.ts"
     },
+    "./state/subagent-list": {
+      "types": "./src/state/subagentList.ts",
+      "default": "./src/state/subagentList.ts"
+    },
     "./state/subagent-display": {
       "types": "./src/state/subagentDisplay.ts",
       "default": "./src/state/subagentDisplay.ts"
+    },
+    "./state/proposed-plan": {
+      "types": "./src/state/proposedPlan.ts",
+      "default": "./src/state/proposedPlan.ts"
     },
     "./state/restart-agent": {
       "types": "./src/state/restartAgent.ts",
@@ -486,6 +498,10 @@
     "./state/send-once": {
       "types": "./src/state/sendOnce.ts",
       "default": "./src/state/sendOnce.ts"
+    },
+    "./state/approval-redirect": {
+      "types": "./src/state/approvalRedirect.ts",
+      "default": "./src/state/approvalRedirect.ts"
     },
     "./state/composer-dispatch": {
       "types": "./src/state/composerDispatch.ts",
@@ -571,6 +587,14 @@
       "types": "./src/threadPullRequestCompatibility.ts",
       "default": "./src/threadPullRequestCompatibility.ts"
     },
+    "./file-read-error": {
+      "types": "./src/fileReadError.ts",
+      "default": "./src/fileReadError.ts"
+    },
+    "./file-save": {
+      "types": "./src/fileSave.ts",
+      "default": "./src/fileSave.ts"
+    },
     "./file-preview": {
       "types": "./src/filePreview.ts",
       "default": "./src/filePreview.ts"
@@ -627,6 +651,10 @@
       "types": "./src/reviewGuideTour.ts",
       "default": "./src/reviewGuideTour.ts"
     },
+    "./state/query-error": {
+      "types": "./src/state/queryError.ts",
+      "default": "./src/state/queryError.ts"
+    },
     "./state/query-persistence": {
       "types": "./src/state/queryPersistence.ts",
       "default": "./src/state/queryPersistence.ts"
@@ -638,10 +666,6 @@
     "./pull-request-actions": {
       "types": "./src/pullRequestActions.ts",
       "default": "./src/pullRequestActions.ts"
-    },
-    "./project-entry-path": {
-      "types": "./src/projectEntryPath.ts",
-      "default": "./src/projectEntryPath.ts"
     },
     "./image-markup": {
       "types": "./src/imageMarkup.ts",

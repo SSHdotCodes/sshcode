@@ -3,7 +3,11 @@ import {
   PrimaryConnectionTarget,
 } from "@t3tools/client-runtime/connection";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
-import { ConnectionCatalogDocument, Persistence } from "@t3tools/client-runtime/platform";
+import {
+  ConnectionCatalogDocument,
+  Persistence,
+  StoredOrchestrationShellSnapshot,
+} from "@t3tools/client-runtime/platform";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
@@ -14,6 +18,23 @@ import { afterEach, vi } from "vite-plus/test";
 
 import * as ConnectionStorage from "./storage";
 
+const compiledReads = vi.hoisted(() => ({ results: [] as Array<unknown> }));
+vi.mock("@t3tools/client-runtime/rpc/fast-codec", async (original) => {
+  const actual = await original<typeof import("@t3tools/client-runtime/rpc/fast-codec")>();
+  return {
+    ...actual,
+    makeFastEffectDecoder: (schema: typeof StoredOrchestrationShellSnapshot) => {
+      const compiled = actual.compileFastJsonDecoder(schema);
+      const decode = actual.makeFastEffectDecoder(schema);
+      return (raw: unknown) => {
+        const read = compiled?.(raw);
+        compiledReads.results.push(read === actual.FAST_DECODE_FAILED ? "refused" : "read");
+        return decode(raw);
+      };
+    },
+  };
+});
+
 const emptyCatalog = {
   schemaVersion: 1,
   targets: [],
@@ -23,6 +44,9 @@ const emptyCatalog = {
   disabledEnvironmentIds: [],
 } as const;
 const decodeCatalog = Schema.decodeUnknownSync(Schema.fromJsonString(ConnectionCatalogDocument));
+const readSavedListWithSchema = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(StoredOrchestrationShellSnapshot),
+);
 const encodeCatalog = Schema.encodeSync(Schema.fromJsonString(ConnectionCatalogDocument));
 
 afterEach(() => {
@@ -301,6 +325,33 @@ describe("ConnectionStorage.makeCatalogBackend", () => {
     }),
   );
 
+  it.effect("keeps every change a chat's own window makes until it closes", () =>
+    Effect.gen(function* () {
+      vi.stubGlobal("window", {
+        desktopBridge: {
+          chatWindow: {},
+          getConnectionCatalog: vi.fn().mockResolvedValue(JSON.stringify(emptyCatalog)),
+          setConnectionCatalog: vi.fn(),
+        },
+      });
+      const store = yield* ConnectionStorage.makeCatalogStore(
+        ConnectionStorage.makeCatalogBackend(fixedHandle({} as IDBDatabase)),
+      );
+      const [mac, tower] = [EnvironmentId.make("mac"), EnvironmentId.make("tower")];
+
+      yield* store.update((catalog) => ({
+        ...catalog,
+        disabledEnvironmentIds: [...catalog.disabledEnvironmentIds, mac],
+      }));
+      yield* store.update((catalog) => ({
+        ...catalog,
+        disabledEnvironmentIds: [...catalog.disabledEnvironmentIds, tower],
+      }));
+
+      expect((yield* store.read).disabledEnvironmentIds).toEqual([mac, tower]);
+    }),
+  );
+
   it.effect("fails IndexedDB writes whose commit aborts", () =>
     Effect.gen(function* () {
       vi.stubGlobal("window", {});
@@ -337,6 +388,14 @@ describe("environment cache removal", () => {
           const transaction = Object.assign(new EventTarget(), {
             error: new DOMException("Commit aborted", "AbortError"),
             objectStore: () => ({
+              get: () => {
+                const request = Object.assign(new EventTarget(), {
+                  result: { version: 1, clock: 0, entries: {} },
+                });
+                queueMicrotask(() => request.dispatchEvent(new Event("success")));
+                return request;
+              },
+              put: () => {},
               delete: () => queueMicrotask(() => transaction.dispatchEvent(new Event("abort"))),
               openCursor: () => {
                 queueMicrotask(() => transaction.dispatchEvent(new Event("abort")));
@@ -633,9 +692,81 @@ describe("cached thread previews", () => {
     return store;
   };
 
+  it.effect("reads the saved chat list with the compiled decoder, and drops a broken one", () =>
+    Effect.gen(function* () {
+      const store = installMemoryIndexedDb();
+      const environmentId = EnvironmentId.make("env");
+      const at = "2026-06-20T00:00:00.000Z";
+      const text = JSON.stringify({
+        schemaVersion: 3,
+        environmentId,
+        snapshot: {
+          schemaVersion: 1,
+          snapshotSequence: 7,
+          projects: [],
+          threads: Array.from({ length: 3 }, (_, index) => ({
+            id: `chat-${index}`,
+            projectId: "project",
+            title: `Chat ${index}`,
+            providerInstanceId: "codex",
+            modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: {
+              rootThreadId: `chat-${index}`,
+              parentThreadId: null,
+              relationshipToParent: null,
+            },
+            forkedFrom: null,
+            createdBy: "user",
+            creationSource: "web",
+            latestRunId: null,
+            activeRunId: null,
+            status: "idle",
+            pendingRuntimeRequest: null,
+            latestVisibleMessage: null,
+            latestUserMessageAt: null,
+            hasActionableProposedPlan: false,
+            itemCount: 0,
+            visibleItemCount: 0,
+            createdAt: at,
+            updatedAt: at,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          })),
+          archivedThreads: [],
+        },
+      });
+      const { snapshot } = yield* readSavedListWithSchema(text);
+      yield* Effect.gen(function* () {
+        const cache = yield* Persistence.EnvironmentCacheStore;
+        yield* cache.saveShell(environmentId, snapshot);
+        compiledReads.results.length = 0;
+        expect(Option.getOrThrow(yield* cache.loadShell(environmentId))).toEqual(snapshot);
+        expect(snapshot.threads).toHaveLength(3);
+        // One the compiled decoder refuses would go through the slow one after all.
+        expect(compiledReads.results).toEqual(["read"]);
+
+        const saved = store("shell").get(environmentId) as string;
+        store("shell").set(environmentId, saved.replace('"chat-1"', "1"));
+        expect(Option.isNone(yield* cache.loadShell(environmentId))).toBe(true);
+        expect(store("shell").has(environmentId)).toBe(false);
+        store("shell").set(environmentId, saved.slice(0, -5));
+        expect(Option.isNone(yield* cache.loadShell(environmentId))).toBe(true);
+      }).pipe(Effect.provide(ConnectionStorage.layer));
+    }),
+  );
+
   it.effect("reads the last message of a thread cached before previews, then keeps it", () =>
     Effect.gen(function* () {
       const store = installMemoryIndexedDb();
+      vi.stubGlobal("IDBKeyRange", { bound: () => ({}) });
       const environmentId = EnvironmentId.make("env");
       const threadId = ThreadId.make("thread");
       const item = (type: string, text: string) => ({ item: { type, text } });
@@ -673,6 +804,28 @@ describe("cached thread previews", () => {
         yield* cache.removeThread(environmentId, threadId);
         expect(Option.isNone(yield* cache.loadThreadPreview!(environmentId, threadId))).toBe(true);
       }).pipe(Effect.provide(ConnectionStorage.layer));
+    }),
+  );
+
+  it.effect("keeps the sizes and last reads of the other chats when one is deleted", () =>
+    Effect.gen(function* () {
+      const store = installMemoryIndexedDb();
+      const environmentId = EnvironmentId.make("env");
+      const kept = { bytes: 40, usedAt: 7 };
+      store("thread").set("env:gone", "history");
+      store("thread").set("env:gone#preview", { version: 1, preview: null });
+      store("thread").set("env:#cache-index", {
+        version: 1,
+        clock: 8,
+        entries: { "env:kept": kept, "env:gone": { bytes: 30, usedAt: 8 } },
+      });
+      yield* Effect.gen(function* () {
+        const cache = yield* Persistence.EnvironmentCacheStore;
+        yield* cache.removeThread(environmentId, ThreadId.make("gone"));
+      }).pipe(Effect.provide(ConnectionStorage.layer));
+      expect([...store("thread")]).toEqual([
+        ["env:#cache-index", { version: 1, clock: 8, entries: { "env:kept": kept } }],
+      ]);
     }),
   );
 

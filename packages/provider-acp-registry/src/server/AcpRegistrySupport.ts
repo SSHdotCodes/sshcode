@@ -26,6 +26,7 @@ import {
   resolveSpawnCommand,
   SpawnExecutableResolution,
 } from "@t3tools/shared/shell";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Equal from "effect/Equal";
 import {
@@ -42,6 +43,7 @@ import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
+import { identity } from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -54,6 +56,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { sha256 } from "@noble/hashes/sha2";
 import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as ChildProcess from "effect/process/ChildProcess";
@@ -66,6 +69,7 @@ import {
   npmRuntimes,
   onlyDropsArguments,
   pairedNpmAgent,
+  UNVERIFIED_NPM_RELEASE,
   verifiedNpmStage,
 } from "./verifiedNpmStage.ts";
 import type {
@@ -95,6 +99,8 @@ const ARCHIVE_REQUEST_TIMEOUT = "20 minutes";
 const PACKAGE_INSTALL_TIMEOUT = "20 minutes";
 const PACKAGE_QUERY_TIMEOUT = "30 seconds";
 const NATIVE_ADDON_TIMEOUT = "2 minutes";
+/** Without it, one that ignores the first signal holds its agent's installation for good. */
+const COMMAND_FORCE_KILL_AFTER = "2 seconds";
 
 const BoundedAgentId = Schema.String.check(
   Schema.isMaxLength(128),
@@ -227,29 +233,6 @@ export interface AcpRegistryIndex {
 const decodeRegistryIndexEnvelope = Schema.decodeUnknownEffect(AcpRegistryIndexEnvelope);
 const decodeRegistryAgent = Schema.decodeUnknownOption(AcpRegistryAgent);
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
-
-/** Read a recently fetched entry from disk without making a registry request. */
-export const readFreshAcpRegistryAgent = Effect.fn("readFreshAcpRegistryAgent")(function* (
-  cacheDir: string,
-  agentId: string,
-) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const registry = path.join(cacheDir, "acp-registry", "registry.json");
-  return yield* Effect.gen(function* () {
-    const info = yield* fs.stat(registry);
-    if (info.type !== "File" || info.size > MAX_REGISTRY_BYTES || Option.isNone(info.mtime)) return;
-    const age = (yield* Clock.currentTimeMillis) - info.mtime.value.getTime();
-    if (age < 0 || age >= REGISTRY_SEARCH_MAX_AGE_MS) return;
-    const envelope = yield* fs
-      .readFileString(registry)
-      .pipe(Effect.flatMap(decodeJson), Effect.flatMap(decodeRegistryIndexEnvelope));
-    for (const candidate of envelope.agents) {
-      const agent = decodeRegistryAgent(candidate);
-      if (Option.isSome(agent) && agent.value.id === agentId) return agent.value;
-    }
-  }).pipe(Effect.orElseSucceed(() => undefined));
-});
 
 const decodeNpmPackageManifest = Schema.decodeUnknownEffect(
   Schema.fromJsonString(NpmPackageManifest),
@@ -946,7 +929,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         (cause) =>
           new AcpRegistryError({
             reason: "registry_unavailable",
-            detail: "ACP Registry returned invalid JSON.",
+            detail: "The list of agents could not be read. Try again later.",
             cause,
           }),
       ),
@@ -956,7 +939,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         (cause) =>
           new AcpRegistryError({
             reason: "registry_unavailable",
-            detail: "ACP Registry returned an invalid index.",
+            detail: "The list of agents could not be read. Try again later.",
             cause,
           }),
       ),
@@ -999,7 +982,8 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         (cause) =>
           new AcpRegistryError({
             reason: "registry_unavailable",
-            detail: `Could not fetch ACP Registry index from ${registryUrl}.`,
+            detail:
+              "The list of agents could not be loaded. Check the internet connection of this computer, then try again.",
             cause,
           }),
       ),
@@ -1009,7 +993,8 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
           Effect.fail(
             new AcpRegistryError({
               reason: "registry_unavailable",
-              detail: "Timed out fetching ACP Registry index.",
+              detail:
+                "Loading the list of agents took too long. Check the internet connection of this computer, then try again.",
             }),
           ),
       }),
@@ -1022,7 +1007,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         (cause) =>
           new AcpRegistryError({
             reason: "registry_unavailable",
-            detail: "Could not read ACP Registry response body.",
+            detail: "The list of agents could not be read. Try again.",
             cause,
           }),
       ),
@@ -1032,7 +1017,8 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
           Effect.fail(
             new AcpRegistryError({
               reason: "registry_unavailable",
-              detail: "Timed out reading ACP Registry response body.",
+              detail:
+                "Loading the list of agents took too long. Check the internet connection of this computer, then try again.",
             }),
           ),
       }),
@@ -1040,13 +1026,13 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     if (collected.truncated || collected.bytes > MAX_REGISTRY_BYTES) {
       return yield* new AcpRegistryError({
         reason: "registry_unavailable",
-        detail: `ACP Registry index exceeds ${MAX_REGISTRY_BYTES} bytes.`,
+        detail: "The list of agents is larger than SSHCode accepts.",
       });
     }
     if (collected.invalidUtf8) {
       return yield* new AcpRegistryError({
         reason: "registry_unavailable",
-        detail: "ACP Registry index is not valid UTF-8.",
+        detail: "The list of agents could not be read. Try again later.",
       });
     }
     const registry = yield* decodeRegistryText(collected.text);
@@ -1066,13 +1052,14 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
       if (Number(stat.size) > MAX_REGISTRY_BYTES)
         return yield* new AcpRegistryError({
           reason: "install_failed",
-          detail: "The selected ACP agent record is too large.",
+          detail: "The details of this agent are larger than SSHCode accepts.",
         });
       const agent = yield* fileSystem.readFileString(file).pipe(Effect.flatMap(decodeActiveAgent));
       if (agent.id !== id)
         return yield* new AcpRegistryError({
           reason: "install_failed",
-          detail: "Invalid selected ACP agent record.",
+          detail:
+            "The details of this agent could not be read. Add it again in Settings › Providers.",
         });
       return Option.some(agent);
     }).pipe(
@@ -1082,14 +1069,17 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
           : new AcpRegistryError({
               reason: "install_failed",
               detail:
-                "Could not read the selected ACP agent. Prepare it again in provider settings.",
+                "The details of this agent could not be read. Add it again in Settings › Providers.",
               cause,
             }),
       ),
     );
   const saveActiveAgent = (agent: AcpRegistryAgent) =>
     Effect.gen(function* () {
-      const previous = yield* readActiveAgent(agent.id);
+      // An unreadable file is what this replaces; only its rollback version is lost.
+      const previous = yield* readActiveAgent(agent.id).pipe(
+        Effect.orElseSucceed(() => Option.none<typeof ActiveAcpRegistryAgent.Type>()),
+      );
       const rollbackVersion = Option.isSome(previous)
         ? previous.value.version === agent.version
           ? previous.value.rollbackVersion
@@ -1115,7 +1105,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         (cause) =>
           new AcpRegistryError({
             reason: "install_failed",
-            detail: "Could not select the installed ACP Registry release.",
+            detail: "The new release was installed, but SSHCode could not switch to it. Try again.",
             cause,
           }),
       ),
@@ -1262,7 +1252,8 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     if (Option.isNone(cached)) {
       return yield* new AcpRegistryError({
         reason: "registry_unavailable",
-        detail: "No valid cached ACP Registry index is available.",
+        detail:
+          "The list of agents has not been loaded on this computer yet. Check its internet connection, then try again.",
       });
     }
     yield* Ref.set(registryRef, cached.value);
@@ -1295,9 +1286,14 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
           ...(options.cwd ? { cwd: options.cwd } : {}),
           ...(options.env === undefined ? {} : { env: options.env }),
           shell: resolved.shell,
+          // Nobody can answer a question here, so a program that asks one must not wait for it.
+          stdin: "ignore",
+          forceKillAfter: COMMAND_FORCE_KILL_AFTER,
         }),
       );
-      yield* Effect.addFinalizer(() => child.kill().pipe(Effect.ignore));
+      yield* Effect.addFinalizer(() =>
+        child.kill({ forceKillAfter: COMMAND_FORCE_KILL_AFTER }).pipe(Effect.ignore),
+      );
       const [stdout, stderr, exitCode] = yield* Effect.all(
         [
           collectUint8StreamText({
@@ -1318,7 +1314,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
       if (Number(exitCode) !== 0) {
         return yield* new AcpRegistryError({
           reason: "install_failed",
-          detail: `ACP Registry install command '${command}' exited with code ${Number(exitCode)}: ${stderr.trim()}`,
+          detail: `${command} stopped with an error (code ${Number(exitCode)}): ${stderr.trim()}`,
         });
       }
       // Archive listings feed validateArchiveEntries; a truncated listing would let
@@ -1326,7 +1322,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
       if (stdout.truncated) {
         return yield* new AcpRegistryError({
           reason: options.truncatedOutputReason ?? "archive_invalid",
-          detail: `ACP Registry install command '${command}' produced more output than expected.`,
+          detail: `${command} printed more than SSHCode accepts, so the agent was not installed.`,
         });
       }
       return stdout.text;
@@ -1338,7 +1334,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
           ? cause
           : new AcpRegistryError({
               reason: "install_failed",
-              detail: `Could not run ACP Registry install command '${command}'.`,
+              detail: `${command} could not be started, so the agent was not installed. Check that it works in a terminal.`,
               cause,
             }),
       ),
@@ -1352,7 +1348,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
               Effect.fail(
                 new AcpRegistryError({
                   reason: "install_failed",
-                  detail: `Timed out running ACP Registry install command '${command}'.`,
+                  detail: `${command} took too long, so the agent was not installed. Try again.`,
                 }),
               ),
           }),
@@ -1434,7 +1430,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         ? cause
         : new AcpRegistryError({
             reason: "install_failed",
-            detail: "Could not record the globally installed ACP Registry command.",
+            detail: "The agent was installed, but SSHCode could not remember where. Try again.",
             cause,
           }),
     ),
@@ -1449,7 +1445,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
       if (lines.length !== 1 || !path.isAbsolute(lines[0]!)) {
         return yield* new AcpRegistryError({
           reason: "install_failed",
-          detail: `ACP Registry package manager '${managerPath}' returned an invalid global path.`,
+          detail: `${managerPath} did not say where it installs programs. Check that it works in a terminal.`,
         });
       }
       return lines[0]!;
@@ -1502,7 +1498,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
       if (!(yield* isSamePath(globalPrefix, managedPrefix))) {
         return yield* new AcpRegistryError({
           reason: "install_failed",
-          detail: `'${managerPath}' reported global prefix ${globalPrefix} instead of T3's managed prefix ${managedPrefix}. It may be a shim that ignores --prefix; put a real npm first on PATH.`,
+          detail: `'${managerPath}' reported global prefix ${globalPrefix} instead of SSHCode's own folder ${managedPrefix}. It may be a shim that ignores --prefix; put a real npm first on PATH.`,
         });
       }
       const packageRoot = path.join(globalRoot, ...packageIdentity.name.split("/"));
@@ -1591,6 +1587,21 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     },
   );
 
+  /** The runtime of an installed release that lacks its database part. */
+  const incompletePairedRuntime = Effect.fn("AcpRegistryCatalog.incompletePairedRuntime")(
+    function* (receipt: AcpRegistryPackageInstallReceipt) {
+      const { name } = parseNpxPackageSpec(receipt.packageSpec);
+      const runtime = npmRuntimes[name];
+      if (runtime === undefined || receipt.packageRoot === undefined) return undefined;
+      const modules = path.join(receipt.packageRoot, ...name.split("/").map(() => ".."));
+      const addon = path.join(modules, "better-sqlite3");
+      return (yield* fileSystem.exists(path.join(addon, "package.json"))) &&
+        !(yield* fileSystem.exists(path.join(addon, "build/Release/better_sqlite3.node")))
+        ? { modules, runtime }
+        : undefined;
+    },
+  );
+
   /**
    * Fetches the database part an installed release lacks because it was staged before the stage
    * did so. Such a release starts, then fails every chat, and as the newest one it is never
@@ -1598,16 +1609,9 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
    */
   const completePairedRuntime = Effect.fn("AcpRegistryCatalog.completePairedRuntime")(
     function* (receipt: AcpRegistryPackageInstallReceipt, environment: NodeJS.ProcessEnv) {
-      const { name } = parseNpxPackageSpec(receipt.packageSpec);
-      const runtime = npmRuntimes[name];
-      if (runtime === undefined || receipt.packageRoot === undefined) return;
-      const modules = path.join(receipt.packageRoot, ...name.split("/").map(() => ".."));
-      const addon = path.join(modules, "better-sqlite3");
-      if (
-        !(yield* fileSystem.exists(path.join(addon, "package.json"))) ||
-        (yield* fileSystem.exists(path.join(addon, "build/Release/better_sqlite3.node")))
-      )
-        return;
+      const incomplete = yield* incompletePairedRuntime(receipt);
+      if (incomplete === undefined) return;
+      const { modules, runtime } = incomplete;
       const node = resolveExecutable("node", platform, environment);
       if (node === undefined) return;
       const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-acp-native-addon-" });
@@ -1638,7 +1642,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     if (managerPath === undefined) {
       return yield* new AcpRegistryError({
         reason: "runner_unavailable",
-        detail: `ACP Registry agent ${agent.id} requires '${managerName}', but it is not available on this environment's PATH.`,
+        detail: `${agent.id} needs '${managerName}', which was not found on this computer. Install it, then try again.`,
       });
     }
     const receipt = yield* readPackageReceipt(agent, distribution, packageSpec, managerPath);
@@ -1653,7 +1657,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         (cause) =>
           new AcpRegistryError({
             reason: "install_failed",
-            detail: `Could not create the managed install directory for ${agent.id}.`,
+            detail: `No folder could be made for ${agent.id}. Check that the disk is not full, then try again.`,
             cause,
           }),
       ),
@@ -1724,7 +1728,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
       if (Option.isNone(installed)) {
         return yield* new AcpRegistryError({
           reason: "install_failed",
-          detail: `ACP Registry installed ${packageSpec}, but could not resolve its global command.`,
+          detail: `${packageSpec} was installed, but its program was not found. Try again.`,
         });
       }
       yield* writePackageReceipt(installed.value);
@@ -1740,7 +1744,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     if (Option.isNone(installed)) {
       return yield* new AcpRegistryError({
         reason: "install_failed",
-        detail: `ACP Registry installed ${packageSpec}, but could not resolve its global command.`,
+        detail: `${packageSpec} was installed, but its program was not found. Try again.`,
       });
     }
     yield* writePackageReceipt(installed.value);
@@ -1786,7 +1790,8 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     }
     return yield* new AcpRegistryError({
       reason: "install_failed",
-      detail: `Timed out waiting for ACP Registry install lock ${lockPath}.`,
+      detail:
+        "Another installation of this agent is still running. Wait until it is done, then try again.",
     });
   });
 
@@ -1801,7 +1806,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     if (relative.startsWith("..") || path.isAbsolute(relative)) {
       return yield* new AcpRegistryError({
         reason: "archive_invalid",
-        detail: "ACP Registry archive command resolves outside its installation directory.",
+        detail: "This download is not safe to use: its program lies outside its own folder.",
       });
     }
     // chmod follows symlinks, so only change the mode once the real path is known to be inside.
@@ -1813,7 +1818,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     if (info.type !== "File" || !hasExecutableMode) {
       return yield* new AcpRegistryError({
         reason: "archive_invalid",
-        detail: "ACP Registry archive command is not a regular executable file.",
+        detail: "This download cannot be used: its program is not a file that can run.",
       });
     }
     return executableRealPath;
@@ -1842,14 +1847,14 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     if (platformTarget === undefined) {
       return yield* new AcpRegistryError({
         reason: "unsupported_platform",
-        detail: `ACP Registry does not support platform ${platform}-${architecture}.`,
+        detail: `These agents do not run on this kind of computer (${platform}-${architecture}).`,
       });
     }
     const paths = binaryPaths(agent, target);
     if (paths === undefined) {
       return yield* new AcpRegistryError({
         reason: "archive_invalid",
-        detail: `ACP Registry agent ${agent.id} declares an unsafe command path '${target.cmd}'.`,
+        detail: `${agent.id} is not safe to install: its program lies outside its own folder ('${target.cmd}').`,
       });
     }
     const { commandSegments, installRoot, executablePath } = paths;
@@ -1860,7 +1865,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
             ? cause
             : new AcpRegistryError({
                 reason: "install_failed",
-                detail: `Could not validate cached ACP Registry agent ${agent.id}.`,
+                detail: `The installed ${agent.id} could not be checked. Try again.`,
                 cause,
               }),
         ),
@@ -1872,7 +1877,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         (cause) =>
           new AcpRegistryError({
             reason: "install_failed",
-            detail: `Could not create ACP Registry cache for ${agent.id}.`,
+            detail: `No folder could be made for ${agent.id}. Check that the disk is not full, then try again.`,
             cause,
           }),
       ),
@@ -1885,7 +1890,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
             ? cause
             : new AcpRegistryError({
                 reason: "install_failed",
-                detail: `Could not acquire install lock for ACP Registry agent ${agent.id}.`,
+                detail: `The installation of ${agent.id} could not start. Try again.`,
                 cause,
               }),
         ),
@@ -1907,7 +1912,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
           (cause) =>
             new AcpRegistryError({
               reason: "download_failed",
-              detail: `Could not download ACP Registry agent ${agent.id} ${agent.version}.`,
+              detail: `${agent.id} ${agent.version} could not be downloaded. Check the internet connection of this computer, then try again.`,
               cause,
             }),
         ),
@@ -1917,7 +1922,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
             Effect.fail(
               new AcpRegistryError({
                 reason: "download_failed",
-                detail: `Timed out downloading ACP Registry agent ${agent.id} ${agent.version}.`,
+                detail: `Downloading ${agent.id} ${agent.version} took too long. Try again.`,
               }),
             ),
         }),
@@ -1932,7 +1937,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
             return Effect.fail(
               new AcpRegistryError({
                 reason: "archive_invalid",
-                detail: `ACP Registry agent ${agent.id} archive exceeds ${MAX_ARCHIVE_BYTES} bytes.`,
+                detail: `The download of ${agent.id} is larger than SSHCode accepts.`,
               }),
             );
           }
@@ -1946,7 +1951,9 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
             ? cause
             : new AcpRegistryError({
                 reason: "download_failed",
-                detail: `Could not save ACP Registry agent ${agent.id} ${agent.version}.`,
+                detail: HttpClientError.isHttpClientError(cause)
+                  ? `The download of ${agent.id} ${agent.version} broke off. Check the internet connection of this computer, then try again.`
+                  : `${agent.id} ${agent.version} could not be saved. Check that the disk is not full, then try again.`,
                 cause,
               }),
         ),
@@ -1956,7 +1963,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
             Effect.fail(
               new AcpRegistryError({
                 reason: "download_failed",
-                detail: `Timed out reading ACP Registry agent ${agent.id} download.`,
+                detail: `Downloading ${agent.id} took too long. Try again.`,
               }),
             ),
         }),
@@ -1966,7 +1973,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         if (actual !== target.sha256.toLowerCase()) {
           return yield* new AcpRegistryError({
             reason: "checksum_mismatch",
-            detail: `ACP Registry agent ${agent.id} download did not match its declared SHA-256.`,
+            detail: `The download of ${agent.id} is not the file its maker published (wrong SHA-256), so it was not installed.`,
           });
         }
       }
@@ -2000,11 +2007,11 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         if (!validateArchiveEntries(entries)) {
           return yield* new AcpRegistryError({
             reason: "archive_invalid",
-            detail: `ACP Registry agent ${agent.id} archive contains an unsafe path.`,
+            detail: `The download of ${agent.id} is not safe to unpack, so it was not installed.`,
           });
         }
         if (kind === "zip" && platform !== "win32") {
-          yield* runCommand("unzip", ["-q", archivePath, "-d", extractionRoot]);
+          yield* runCommand("unzip", ["-q", "-o", archivePath, "-d", extractionRoot]);
         } else {
           const extractFlag = kind === "tar_gz" ? "-xzf" : kind === "tar_bz2" ? "-xjf" : "-xf";
           yield* runCommand(tarCommand, [extractFlag, archivePath, "-C", extractionRoot]);
@@ -2015,7 +2022,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
       if (!(yield* fileSystem.exists(stagedExecutable).pipe(Effect.orElseSucceed(() => false)))) {
         return yield* new AcpRegistryError({
           reason: "archive_invalid",
-          detail: `ACP Registry archive for ${agent.id} did not contain '${target.cmd}'.`,
+          detail: `The download of ${agent.id} does not contain its program ('${target.cmd}').`,
         });
       }
       yield* assertExecutableInRoot(extractionRoot, stagedExecutable, { makeExecutable: true });
@@ -2029,7 +2036,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
           ? cause
           : new AcpRegistryError({
               reason: "install_failed",
-              detail: `Could not install ACP Registry agent ${agent.id}.`,
+              detail: `${agent.id} could not be installed. Try again.`,
               cause,
             }),
       ),
@@ -2044,7 +2051,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     if (agent === undefined) {
       return yield* new AcpRegistryError({
         reason: "agent_not_found",
-        detail: `ACP Registry does not contain agent '${agentId.trim()}'.`,
+        detail: `The list of agents has no '${agentId.trim()}'. It may have been removed.`,
       });
     }
     return agent;
@@ -2062,7 +2069,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     if (distribution === undefined) {
       return yield* new AcpRegistryError({
         reason: platformTarget === undefined ? "unsupported_platform" : "unsupported_distribution",
-        detail: `ACP Registry agent ${agent.id} has no ${preference === "auto" ? "compatible" : preference} distribution for ${platform}-${architecture}.`,
+        detail: `${agent.id} has no ${preference === "auto" ? "" : `${preference} `}version for this kind of computer (${platform}-${architecture}).`,
       });
     }
     return distribution;
@@ -2151,7 +2158,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
           new AcpRegistryError({
             reason: "runner_unavailable",
             detail:
-              "Local ACP commands launch without a shell. For a Windows batch wrapper, configure the underlying executable (for example node.exe) and pass the script path as an argument.",
+              "This command is started without a shell, so a Windows batch file does not work. Enter the program itself, such as node.exe, and pass the script as an argument.",
           }),
         )
       : Effect.void;
@@ -2240,7 +2247,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
                   ? cause
                   : new AcpRegistryError({
                       reason: "install_failed",
-                      detail: `Could not validate cached ACP Registry agent ${agent.id}.`,
+                      detail: `The installed ${agent.id} could not be checked. Try again.`,
                       cause,
                     }),
               ),
@@ -2305,6 +2312,38 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     },
   );
 
+  /** Whether the selected release is complete on disk, so that starting it installs nothing. */
+  const isSelectedReleaseInstalled = Effect.fn("AcpRegistryCatalog.isSelectedReleaseInstalled")(
+    function* (agentId: string, settings: AcpRegistrySettings, environment: NodeJS.ProcessEnv) {
+      const active = yield* readActiveAgent(agentId);
+      if (Option.isNone(active)) return false;
+      const agent = active.value;
+      const distribution = yield* compatibleDistribution(agent, settings.distribution);
+      if (distribution.kind === "binary") {
+        const paths = binaryPaths(agent, distribution.binaryTarget!);
+        return paths !== undefined && (yield* fileSystem.exists(paths.executablePath));
+      }
+      const manager = resolveExecutable(
+        packageManagerFor(distribution.kind)!,
+        platform,
+        environment,
+      );
+      if (manager === undefined) return false;
+      const receipt = yield* readPackageReceipt(
+        agent,
+        distribution.kind,
+        distribution.packageName!,
+        manager,
+      );
+      if (Option.isNone(receipt)) return false;
+      return (
+        distribution.kind === "uvx" || (yield* incompletePairedRuntime(receipt.value)) === undefined
+      );
+    },
+    // The start itself reports what is wrong with the selected release.
+    Effect.orElseSucceed(() => false),
+  );
+
   const resolveLauncher: AcpRegistryCatalog["Service"]["resolve"] = (
     settings,
     cwd,
@@ -2318,7 +2357,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         if (!executable) {
           return yield* new AcpRegistryError({
             reason: "agent_not_configured",
-            detail: "Local ACP provider requires an executable.",
+            detail: "Enter the program that starts this agent.",
           });
         }
         const env = environment ?? hostEnvironment;
@@ -2326,7 +2365,8 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         if (command === undefined) {
           return yield* new AcpRegistryError({
             reason: "runner_unavailable",
-            detail: "Local ACP executable is not available on this environment's PATH.",
+            detail:
+              "The program of this agent was not found on this computer. Check its name or path.",
           });
         }
         yield* validateLocalExecutable(command);
@@ -2351,14 +2391,24 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
       if (agentId.length === 0) {
         return yield* new AcpRegistryError({
           reason: "agent_not_configured",
-          detail: "ACP Registry provider requires a registry agent ID.",
+          detail: "Pick an agent from the list first.",
         });
       }
-      return yield* withInstallPermit(agentId)(
+      // An update holds the permit for its whole download. The selected release stays on disk
+      // meanwhile, so a chat starts on it instead of waiting for the update.
+      const permit: ReturnType<typeof withInstallPermit> = (yield* isSelectedReleaseInstalled(
+        agentId,
+        settings,
+        environment ?? hostEnvironment,
+      ))
+        ? identity
+        : withInstallPermit(agentId);
+      return yield* permit(
         Effect.gen(function* () {
-          const registry = yield* loadRegistry();
           const active = yield* readActiveAgent(agentId);
-          const agent = Option.isSome(active) ? active.value : yield* findAgent(registry, agentId);
+          const agent = Option.isSome(active)
+            ? active.value
+            : yield* findAgent(yield* loadRegistry(), agentId);
           const distribution = yield* compatibleDistribution(agent, settings.distribution);
 
           let command: string;
@@ -2375,7 +2425,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
             if (resolvedOverride === undefined) {
               return yield* new AcpRegistryError({
                 reason: "runner_unavailable",
-                detail: `ACP Registry agent ${agent.id} requires '${commandOverride}', but it is not available on this provider instance's PATH.`,
+                detail: `${agent.id} needs '${commandOverride}', which was not found on this computer. Install it, then try again.`,
               });
             }
             command = resolvedOverride;
@@ -2530,8 +2580,11 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
             latest.website ?? latest.repository ?? "Review this agent in ACP Registry settings.",
         };
       let checkedSource: ReadonlyArray<ProviderSourceCheck> = [];
+      // Whether this attempt ran the new release and it did not start.
+      let startFailed = false;
       const update = Effect.gen(function* () {
         checkedSource = [];
+        startFailed = false;
         // Re-read official metadata at click time.
         const next = yield* findAgent(yield* refreshRegistry(), settings.agentId);
         if (next.version !== latestVersion)
@@ -2610,7 +2663,19 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
                   },
                 );
               });
-              const proof = yield* stage.pipe(Effect.scoped, Effect.mapError(refuse));
+              const proof = yield* stage.pipe(
+                Effect.scoped,
+                Effect.mapError((cause) =>
+                  isAcpRegistryError(cause) && cause.detail.includes(UNVERIFIED_NPM_RELEASE)
+                    ? refuse()
+                    : new AcpRegistryError({
+                        reason: "install_failed",
+                        detail:
+                          "The new release could not be downloaded and checked. Check the internet connection of this computer, then try again.",
+                        cause,
+                      }),
+                ),
+              );
               // The stage only renames into an absent or empty root, so it is ours now.
               published = root;
               if (proof !== "provenance" && proof !== "npm") return yield* refuse();
@@ -2633,7 +2698,8 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
               if (!selected.binaryTarget?.sha256)
                 return yield* new AcpRegistryError({
                   reason: "install_failed",
-                  detail: "This registry release has no SHA-256 checksum. Update it manually.",
+                  detail:
+                    "This release cannot be checked (it has no SHA-256), so SSHCode does not install it. Update it yourself.",
                 });
               command = yield* installBinary(next, selected.binaryTarget);
             } else {
@@ -2664,10 +2730,9 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
                   : commandEnv,
               extendEnv: false,
             };
-            if (input.validateUpdate) {
-              yield* input.validateUpdate(spawn);
-            } else {
-              yield* Effect.gen(function* () {
+            const starts =
+              input.validateUpdate?.(spawn) ??
+              Effect.gen(function* () {
                 const cwd = yield* fileSystem.makeTempDirectoryScoped({
                   prefix: "t3-acp-update-check-",
                 });
@@ -2690,13 +2755,20 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
                   (cause) =>
                     new AcpRegistryError({
                       reason: "install_failed",
-                      detail:
-                        "The updated ACP agent could not start. The previous release is still selected.",
+                      detail: Cause.isTimeoutError(cause)
+                        ? "The new release took too long to start, so the old one is still used."
+                        : "The new release did not start, so the old one is still used.",
                       cause,
                     }),
                 ),
               );
-            }
+            yield* starts.pipe(
+              Effect.tapError((error) =>
+                Effect.sync(() => {
+                  startFailed = !Cause.isTimeoutError(error.cause);
+                }),
+              ),
+            );
             yield* saveActiveAgent(next);
             yield* pruneAgent(next.id);
           }).pipe(
@@ -2737,6 +2809,8 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
                 installation: {
                   key: settings.agentId,
                   sourceChecks: () => checkedSource,
+                  // The connection, npm or a busy computer can be better the next time.
+                  retryLater: () => !startFailed,
                   root: path.join(activeAgentsDirectory, ".checked"),
                   entry: activeAgentPath(settings.agentId),
                   // update() initializes ACP before atomically publishing the exact
@@ -2771,7 +2845,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
                 (cause) =>
                   new AcpRegistryError({
                     reason: "install_failed",
-                    detail: "ACP Registry managed binary uninstall received an invalid agent ID.",
+                    detail: "This agent could not be removed, because its name is not valid.",
                     cause,
                   }),
               ),
@@ -2803,7 +2877,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
                 (cause) =>
                   new AcpRegistryError({
                     reason: "install_failed",
-                    detail: `Could not inspect the managed binary cache for ACP Registry agent ${safeAgentId}.`,
+                    detail: `The files of ${safeAgentId} could not be read. Try again.`,
                     cause,
                   }),
               ),
@@ -2832,7 +2906,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
                 (cause) =>
                   new AcpRegistryError({
                     reason: "install_failed",
-                    detail: `Could not remove managed binaries for ACP Registry agent ${safeAgentId}.`,
+                    detail: `The files of ${safeAgentId} could not be removed. Try again.`,
                     cause,
                   }),
               ),
@@ -2846,8 +2920,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
           ServerSettingsError: (cause) =>
             new AcpRegistryError({
               reason: "install_failed",
-              detail:
-                "Could not read provider settings while checking managed ACP binary references.",
+              detail: "The provider settings could not be read, so nothing was removed. Try again.",
               cause,
             }),
         }),

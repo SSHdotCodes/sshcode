@@ -1,6 +1,6 @@
 import {
-  loadXPostPreview,
   rememberedXPostPreview,
+  watchXPostPreview,
 } from "@t3tools/client-runtime/state/xPostPreviews";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { xPostLinks, type XPostLink } from "@t3tools/shared/xPostLinks";
@@ -10,6 +10,7 @@ import { Pressable, View } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
 import { SymbolView } from "../../components/AppSymbol";
+import { useShownConnectionPhase } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { MarkdownImageAvailableWidthContext } from "./ThreadMarkdownImage";
@@ -42,20 +43,19 @@ function XPostCard(props: {
   const [imageFailed, setImageFailed] = useState(false);
   const preview = rememberedXPostPreview(key) ?? null;
 
+  // A lookup that failed is made again once the computer is back.
+  const connected = useShownConnectionPhase(environmentId) === "connected";
   useEffect(() => {
-    if (rememberedXPostPreview(key) !== undefined) return;
-    let cancelled = false;
-    void loadXPostPreview(key, () =>
-      read({ environmentId, input: { url: link.url } }).then((result) =>
-        result._tag === "Success" ? result.value : undefined,
-      ),
-    ).then((value) => {
-      if (!cancelled && value) redraw((count) => count + 1);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [environmentId, key, link.url, read]);
+    if (!connected) return;
+    return watchXPostPreview(
+      key,
+      () =>
+        read({ environmentId, input: { url: link.url } }).then((result) =>
+          result._tag === "Success" ? result.value : undefined,
+        ),
+      () => redraw((count) => count + 1),
+    ).stop;
+  }, [connected, environmentId, key, link.url, read]);
 
   if (preview === null) return null;
   const date = postDate(preview.createdAt);

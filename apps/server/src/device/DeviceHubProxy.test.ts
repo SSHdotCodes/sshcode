@@ -6,10 +6,12 @@ import {
   LOCAL_DEVICE_HOST_ID,
   type AuthEnvironmentScope,
 } from "@t3tools/contracts";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import * as Layer from "effect/Layer";
 import { HttpClient, HttpClientResponse, HttpRouter } from "effect/http";
+import * as SessionInvalidation from "../auth/SessionInvalidation.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as DeviceService from "./DeviceService.ts";
@@ -108,6 +110,16 @@ describe("device hub proxy", () => {
     expect(response.headers.get("set-cookie")).toBeNull();
     expect(response.headers.get("x-hub")).toBe("kept");
     expect(JSON.stringify([...response.headers])).not.toContain("hub-token");
+    expect(await response.text()).toBe("frame");
+  });
+
+  it("answers a device paired by code inside its encrypted session", async () => {
+    // `SessionStore` has no row for such a device, so its `awaitInvalidation` returns at once.
+    const { handler } = fixture([AuthOrchestrationReadScope], false, undefined, Effect.void);
+    const response = await handler(
+      new Request("http://t3.test/api/device-hub/api/devices"),
+      Context.make(SessionInvalidation.SessionInvalidation, { await: Effect.never }) as never,
+    );
     expect(await response.text()).toBe("frame");
   });
 

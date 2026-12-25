@@ -17,6 +17,7 @@ import type {
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 
 import { useEnvironmentQuery } from "../../state/query";
+import { sendOnce } from "../../state/sendOnce";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { workflowsFixture } from "./workflowsFixture";
@@ -114,7 +115,12 @@ export function useWorkflowCommands(environmentId: EnvironmentId | null) {
     async (input: WorkflowStartRequest): Promise<WorkflowResult<WorkflowStartResult>> => {
       if (fixture) return fixture.start(input);
       if (environmentId === null) return offline();
-      return toResult(await start({ environmentId, input }), "Couldn't start the run.");
+      return toResult(
+        await sendOnce([environmentId, "workflow", input], (startKey) =>
+          start({ environmentId, input: { ...input, startKey } }),
+        ),
+        "Couldn't start the run.",
+      );
     },
     [environmentId, fixture, start],
   );

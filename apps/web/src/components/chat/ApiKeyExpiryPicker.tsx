@@ -28,8 +28,9 @@ export function ApiKeyExpiryPicker(props: {
   const selectedPreset = preset?.value === props.value ? preset.label : null;
   const showCustom = custom || selectedPreset === null;
   const date = props.value === null ? null : new Date(props.value);
+  // While a year is typed it runs through 0002 and 0020: written any shorter, the field empties itself.
   const dateValue = date
-    ? `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`
+    ? `${String(date.getFullYear()).padStart(4, "0")}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`
     : "";
   return (
     <div className="flex flex-col gap-2">

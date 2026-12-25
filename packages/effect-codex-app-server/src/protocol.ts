@@ -21,8 +21,12 @@ const isCodexAppServerError = Schema.is(CodexError.CodexAppServerError);
 const MAX_BUFFERED_RAW_MESSAGES = 32;
 // Bound JSONL lines before joining and parsing; the LF delimiter is excluded.
 const MAX_INCOMING_MESSAGE_BYTES = 128 * 1024 * 1024;
-const MAX_CONSECUTIVE_STRAY_LINES = 100;
-const EXIT_STATUS_GRACE = "250 millis";
+/** A program that writes more lines than this before its first message is no app server. */
+const MAX_LEADING_STRAY_LINES = 100;
+/** A bare `{` is an object some code printed over several lines, not the start of a message. */
+const MESSAGE_START = /^\s*\{\s*"/u;
+// On a busy computer the exit of a crashed process is reported over 250 ms after its output ends.
+const EXIT_STATUS_GRACE = "2 seconds";
 
 export interface CodexAppServerProtocolLogEvent {
   readonly direction: "incoming" | "outgoing";
@@ -114,11 +118,22 @@ function isIncomingResponse(value: unknown): value is typeof JsonRpcResponseEnve
 const encodeJsonString = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeJsonString = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
+/**
+ * Codex drops a message it cannot parse without an answer, and it cannot parse half an emoji, which
+ * text that was cut to a length can end in. JSON writes such a half as an escape of its own.
+ */
+const withoutHalfCharacters = (encoded: string) =>
+  encoded.includes("\\ud")
+    ? encoded.replace(/\\(?:\\|ud[89a-f][0-9a-f]{2})/g, (escape) =>
+        escape === "\\\\" ? escape : "\uFFFD",
+      )
+    : encoded;
+
 const encodeWireMessage = (
   message: Record<string, unknown>,
 ): Effect.Effect<string, CodexError.CodexAppServerProtocolParseError> =>
   encodeJsonString(message).pipe(
-    Effect.map((encoded) => `${encoded}\n`),
+    Effect.map((encoded) => `${withoutHalfCharacters(encoded)}\n`),
     Effect.mapError((cause) => {
       const method = typeof message.method === "string" ? message.method : undefined;
       const requestId =
@@ -419,24 +434,25 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
 
     // A wrapper may write warnings to the shared stream. A broken RPC frame must still
     // fail its pending requests instead of leaving a caller waiting for a lost reply.
+    // Counted up to the first message; from then on any number of stray lines is skipped.
     let strayLines = 0;
     const skipStrayLine = (error: CodexError.CodexAppServerProtocolParseError) =>
-      ++strayLines > MAX_CONSECUTIVE_STRAY_LINES ? Effect.fail(error) : Effect.void;
+      ++strayLines > MAX_LEADING_STRAY_LINES ? Effect.fail(error) : Effect.void;
 
     const routeMessage = (
       message: unknown,
     ): Effect.Effect<void, CodexError.CodexAppServerError> => {
       if (Option.isSome(Ref.getUnsafe(terminationFailure))) return Effect.void;
       if (isIncomingNotification(message)) {
-        strayLines = 0;
+        strayLines = Number.NEGATIVE_INFINITY;
         return handleNotification(message);
       }
       if (isIncomingRequest(message)) {
-        strayLines = 0;
+        strayLines = Number.NEGATIVE_INFINITY;
         return handleRequest(message);
       }
       if (isIncomingResponse(message)) {
-        strayLines = 0;
+        strayLines = Number.NEGATIVE_INFINITY;
         return handleResponse(message);
       }
       const error = CodexError.CodexAppServerProtocolParseError.fromUnroutableMessage(message);
@@ -472,7 +488,7 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
         ),
         Effect.matchEffect({
           onFailure: (error) =>
-            line.trimStart().startsWith("{") ? Effect.fail(error) : skipStrayLine(error),
+            MESSAGE_START.test(line) ? Effect.fail(error) : skipStrayLine(error),
           onSuccess: routeMessage,
         }),
       );
@@ -535,7 +551,9 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
           }).pipe(
             Effect.flatMap(handleLine),
             Effect.matchEffect({
-              onFailure: (error) => handleTermination(() => Effect.succeed(error)),
+              // A process that dies while it writes cuts its last line; how it ended says more.
+              onFailure: (error) =>
+                handleTermination(() => exitStatusOr(error, "read-input-stream")),
               onSuccess: () =>
                 handleTermination(() =>
                   exitStatusOr(

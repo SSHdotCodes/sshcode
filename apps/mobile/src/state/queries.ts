@@ -328,6 +328,12 @@ export function usePaginatedBranches(target: VcsRefTarget) {
     if (targetKey === null || data?.nextCursor === null || data?.nextCursor === undefined) {
       return;
     }
+    // The page asked for last did not arrive: ask for it once more.
+    const lastPage = pageAtoms.at(-1);
+    if (lastPage !== undefined && results.at(-1)?._tag === "Failure") {
+      appAtomRegistry.refresh(lastPage);
+      return;
+    }
     setPagination((current) => {
       const currentCursors =
         current.targetKey === targetKey ? current.cursors : INITIAL_BRANCH_CURSORS;
@@ -335,7 +341,7 @@ export function usePaginatedBranches(target: VcsRefTarget) {
         ? { targetKey, cursors: currentCursors }
         : { targetKey, cursors: [...currentCursors, data.nextCursor!] };
     });
-  }, [data?.nextCursor, targetKey]);
+  }, [data?.nextCursor, pageAtoms, results, targetKey]);
 
   return {
     data,

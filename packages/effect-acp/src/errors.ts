@@ -185,6 +185,7 @@ export const AcpProtocolParseOperation = Schema.Literals([
   "encode-message",
   "decode-wire-message",
   "decode-notification-payload",
+  "decode-response",
 ]);
 export type AcpProtocolParseOperation = typeof AcpProtocolParseOperation.Type;
 

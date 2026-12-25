@@ -49,6 +49,7 @@ import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -159,6 +160,26 @@ export const whyListIsNotCurrent = (
         ? status.detail.slice(0, -LIST_MAY_BE_OLD.length).trimEnd()
         : undefined;
 
+/** An emulator goes by its name while it is off and by a serial once it runs. Both find it. */
+export const findDevice = (
+  state: Pick<DeviceServiceState, "devices">,
+  hostId: DeviceHostId,
+  deviceId: DeviceId,
+): DeviceSummary | undefined => {
+  const onHost = state.devices.filter((device) => device.hostId === hostId);
+  return (
+    onHost.find((device) => device.id === deviceId) ??
+    onHost.find((device) => device.platform === "android" && device.name === deviceId)
+  );
+};
+
+/** Whether a session shows the device that goes by this id, or by this name. */
+export const isSessionOf = (
+  state: Pick<DeviceServiceState, "devices">,
+  session: DeviceSession,
+  deviceId: DeviceId,
+): boolean => session.deviceId === (findDevice(state, session.hostId, deviceId)?.id ?? deviceId);
+
 export interface DeviceScreenshot {
   readonly device: DeviceSummary;
   readonly png: Uint8Array;
@@ -196,6 +217,8 @@ export class DeviceService extends Context.Service<
      * done. The others carry on, and their status says so.
      */
     readonly listSoon: Effect.Effect<DeviceServiceState, DeviceError>;
+    /** `listSoon` for one host. */
+    readonly listHostSoon: (hostId: DeviceHostId) => Effect.Effect<DeviceServiceState, DeviceError>;
     /** Refreshes one host, without waiting for the others. */
     readonly listHost: (hostId: DeviceHostId) => Effect.Effect<DeviceServiceState, DeviceError>;
     readonly updateTool: (tool: "hub" | "agent") => Effect.Effect<DeviceServiceState, DeviceError>;
@@ -233,6 +256,11 @@ interface ServiceState {
   readonly state: DeviceServiceState;
 }
 
+const TURNED_OFF = {
+  support: "Device support was turned off.",
+  agent: "Agent access to devices was turned off.",
+};
+
 const vendorPrefix = (platform: DevicePlatform) =>
   platform === "ios" ? "/vendor/serve-sim" : "/vendor/serve-emu";
 
@@ -265,6 +293,15 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   // elsewhere. Each host queues its own starts.
   const withHostsKept = lifecycleLock.withPermits(1);
   const withLifecycleLock = lifecycleLock.withPermits(LIFECYCLE_PERMITS);
+  /**
+   * Done once device support or agent access is being turned off. A running start ends then:
+   * installing, or a computer that stopped answering, can take 20 minutes, and `configure` would
+   * wait for it.
+   */
+  const turningOff = {
+    support: yield* Deferred.make<void>(),
+    agent: yield* Deferred.make<void>(),
+  };
   const readDeviceSettings = settings.getSettings.pipe(
     Effect.map((value) => ({
       enabled: value.enableDeviceSupport,
@@ -331,6 +368,34 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           })),
     );
 
+  /** `start`, until it is turned off. The change that does so can fail, so the status is put right here. */
+  const untilTurnedOff = <A, E, R>(
+    kind: keyof typeof turningOff,
+    host: DeviceHost.DeviceHost["Service"],
+    start: Effect.Effect<A, E, R>,
+  ) =>
+    Effect.raceFirst(
+      Effect.map(start, Option.some),
+      Effect.as(Deferred.await(turningOff[kind]), Option.none<A>()),
+    ).pipe(
+      Effect.flatMap(
+        Option.match({
+          onSome: Effect.succeed,
+          onNone: () =>
+            host.current.pipe(
+              Effect.flatMap((ready) =>
+                setHostStatus(host.id, { status: ready ? "ready" : "idle" }),
+              ),
+              Effect.andThen(
+                Effect.fail(
+                  new DeviceHostUnavailableError({ hostId: host.id, reason: TURNED_OFF[kind] }),
+                ),
+              ),
+            ),
+        }),
+      ),
+    );
+
   const readiness: DeviceService["Service"]["readiness"] = Effect.fn("DeviceService.readiness")(
     function* (hostId) {
       const host = yield* resolveHost(hostId);
@@ -341,32 +406,36 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             "Device support is off. Enable it in the Device panel before installing or starting device tools.",
         });
       }
-      const ready = yield* host
-        .ensureReady((status, detail) =>
-          setHostStatus(host.id, { status, detail }).pipe(Effect.asVoid),
-        )
-        .pipe(
-          Effect.tapError((error) =>
-            setHostStatus(host.id, { status: "failed", detail: error.message }),
+      const ready = yield* untilTurnedOff(
+        "support",
+        host,
+        host
+          .ensureReady((status, detail) =>
+            setHostStatus(host.id, { status, detail }).pipe(Effect.asVoid),
+          )
+          .pipe(
+            Effect.tapError((error) =>
+              setHostStatus(host.id, { status: "failed", detail: error.message }),
+            ),
+            Effect.mapError(
+              (error) =>
+                new DeviceHostUnavailableError({
+                  hostId: host.id,
+                  reason:
+                    error._tag === "NodeRuntimeUnavailableError"
+                      ? nodeRuntimeUnavailableMessage("Local device support")
+                      : error.step === "probe"
+                        ? "Could not connect to this host over SSH."
+                        : `Device support failed during ${error.step}.`,
+                  cause: error,
+                }),
+            ),
           ),
-          Effect.mapError(
-            (error) =>
-              new DeviceHostUnavailableError({
-                hostId: host.id,
-                reason:
-                  error._tag === "NodeRuntimeUnavailableError"
-                    ? nodeRuntimeUnavailableMessage("Local device support")
-                    : error.step === "probe"
-                      ? "Could not connect to this host over SSH."
-                      : `Device support failed during ${error.step}.`,
-                cause: error,
-              }),
-          ),
-        );
+      );
       if (hosts.get(host.id) !== host)
         return yield* new DeviceHostUnavailableError({
           hostId: host.id,
-          reason: "Host configuration changed. Retry the operation.",
+          reason: "The device settings of this computer changed. Try again.",
         });
       const { state } = yield* SynchronizedRef.get(stateRef);
       if (state.hostStatuses[host.id]?.status !== "ready") {
@@ -396,32 +465,36 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       const summary = yield* host.summary;
       if (summary.kind === "local" && !summary.platforms.some((platform) => platform.available))
         return null;
-      const ready = yield* host
-        .ensureAgentReady((phase, detail) =>
-          setHostStatus(host.id, { status: phase, detail }).pipe(Effect.asVoid),
-        )
-        .pipe(
-          Effect.tapError((error) =>
-            setHostStatus(host.id, { status: "failed", detail: error.message }),
+      const ready = yield* untilTurnedOff(
+        "agent",
+        host,
+        host
+          .ensureAgentReady((phase, detail) =>
+            setHostStatus(host.id, { status: phase, detail }).pipe(Effect.asVoid),
+          )
+          .pipe(
+            Effect.tapError((error) =>
+              setHostStatus(host.id, { status: "failed", detail: error.message }),
+            ),
+            Effect.mapError(
+              (error) =>
+                new DeviceHostUnavailableError({
+                  hostId: host.id,
+                  reason:
+                    error._tag === "NodeRuntimeUnavailableError"
+                      ? nodeRuntimeUnavailableMessage("Local device support")
+                      : error._tag === "DeviceHostTimeoutError"
+                        ? `Agent tools did not start within ${error.timeoutMs} ms.`
+                        : error._tag === "AgentDeviceStartError"
+                          ? error.message
+                          : error.step === "probe"
+                            ? "Could not connect to this host over SSH."
+                            : `Device support failed during ${error.step}.`,
+                  cause: error,
+                }),
+            ),
           ),
-          Effect.mapError(
-            (error) =>
-              new DeviceHostUnavailableError({
-                hostId: host.id,
-                reason:
-                  error._tag === "NodeRuntimeUnavailableError"
-                    ? nodeRuntimeUnavailableMessage("Local device support")
-                    : error._tag === "DeviceHostTimeoutError"
-                      ? `Agent tools did not start within ${error.timeoutMs} ms.`
-                      : error._tag === "AgentDeviceStartError"
-                        ? error.message
-                        : error.step === "probe"
-                          ? "Could not connect to this host over SSH."
-                          : `Device support failed during ${error.step}.`,
-                cause: error,
-              }),
-          ),
-        );
+      );
       const hostSummaries = yield* Effect.forEach(hosts.values(), (candidate) => candidate.summary);
       yield* publish((state) => ({ ...state, hosts: hostSummaries }));
       yield* setHostStatus(host.id, { status: "ready" });
@@ -494,17 +567,17 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         }
       }
     }
+    const problems = list.errors?.map((error) => error.message) ?? [];
     if ((yield* host.platformAvailability("android")).available) {
       const avds = yield* ready.run("emulator", ["-list-avds"]);
       if (avds.code !== 0) {
-        return yield* new DeviceOperationError({
-          operation: "list",
-          reason: "command_failed",
-          exitCode: avds.code,
-          cause: avds,
-        });
+        // A broken Android tool says nothing about the iPhones and the emulators that run.
+        problems.push(
+          `The stopped Android emulators could not be listed (exit code ${avds.code}).`,
+        );
+        yield* Effect.logWarning("Listing Android virtual devices failed", { cause: avds });
       }
-      for (const name of avds.stdout
+      for (const name of (avds.code === 0 ? avds.stdout : "")
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter(Boolean)) {
@@ -521,7 +594,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         }
       }
     }
-    return { devices, detail: list.errors?.map((error) => error.message).join("\n") || undefined };
+    return { devices, detail: problems.join("\n") || undefined };
   });
 
   const currentState = SynchronizedRef.get(stateRef).pipe(Effect.map(({ state }) => state));
@@ -617,11 +690,12 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     readiness.pipe(
       Effect.matchEffect({
         onSuccess: (ready) => (ready ? refresh(ready).pipe(Effect.ignore) : Effect.void),
-        onFailure: (error) =>
-          setHostStatus(hostId, {
-            status: "failed",
-            detail: error._tag === "DeviceHostUnavailableError" ? error.reason : error.message,
-          }).pipe(Effect.asVoid),
+        onFailure: (error) => {
+          const detail = error._tag === "DeviceHostUnavailableError" ? error.reason : error.message;
+          return detail === TURNED_OFF.support || detail === TURNED_OFF.agent
+            ? Effect.void
+            : setHostStatus(hostId, { status: "failed", detail }).pipe(Effect.asVoid);
+        },
       }),
     );
 
@@ -644,9 +718,11 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
 
   // Callers share a host's next refresh, so asking again about one that hangs adds no more waits.
   const joinRefresh = yield* JoinNext.makeRead(refreshHost);
-  const listSoon: DeviceService["Service"]["listSoon"] = Effect.gen(function* () {
+  const refreshSoon = Effect.fn("DeviceService.listSoon")(function* (
+    hostIds: ReadonlyArray<DeviceHostId>,
+  ) {
     if (!(yield* readDeviceSettings).enabled) return yield* currentState;
-    const refreshes = yield* Effect.forEach([...hosts.keys()], (hostId) =>
+    const refreshes = yield* Effect.forEach(hostIds, (hostId) =>
       joinRefresh(hostId).pipe(
         Effect.forkIn(serviceScope),
         Effect.map((fiber) => ({ hostId, fiber })),
@@ -679,7 +755,12 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         ),
       },
     };
-  }).pipe(Effect.withSpan("DeviceService.listSoon"));
+  });
+  const listSoon: DeviceService["Service"]["listSoon"] = Effect.suspend(() =>
+    refreshSoon([...hosts.keys()]),
+  );
+  const listHostSoon: DeviceService["Service"]["listHostSoon"] = (hostId) =>
+    refreshSoon(hosts.has(hostId) ? [hostId] : []);
 
   const inspect = Effect.gen(function* () {
     yield* Effect.forEach(
@@ -729,11 +810,24 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
 
   const configure: DeviceService["Service"]["configure"] = Effect.fn("DeviceService.configure")(
     function* (input) {
-      const currentSettings = yield* readDeviceSettings;
-      const nextEnabled = input.enabled ?? currentSettings.enabled;
-      const nextAgentAccess = input.agentAccessEnabled ?? currentSettings.agentAccessEnabled;
-      yield* withLifecycleLock(
+      const ending = [
+        ...(input.enabled === false ? (["support", "agent"] as const) : []),
+        ...(input.agentAccessEnabled === false ? (["agent"] as const) : []),
+      ];
+      const signals = ending.map((kind) => [kind, turningOff[kind]] as const);
+      for (const [, signal] of signals) yield* Deferred.succeed(signal, undefined);
+      // Starts are allowed again once this change has its turn, or was given up before it.
+      const allowStarts = Effect.gen(function* () {
+        for (const [kind, signal] of signals)
+          if (turningOff[kind] === signal) turningOff[kind] = yield* Deferred.make<void>();
+      });
+      const { nextEnabled, nextAgentAccess } = yield* withLifecycleLock(
         Effect.gen(function* () {
+          yield* allowStarts;
+          // Read here: another change can have been saved while this one waited.
+          const currentSettings = yield* readDeviceSettings;
+          const nextEnabled = input.enabled ?? currentSettings.enabled;
+          const nextAgentAccess = input.agentAccessEnabled ?? currentSettings.agentAccessEnabled;
           yield* settings
             .updateSettings({
               ...(input.enabled === undefined ? {} : { enableDeviceSupport: input.enabled }),
@@ -770,27 +864,15 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             agentAccessEnabled: nextAgentAccess,
             onboardingCompleted: input.onboardingCompleted ?? state.onboardingCompleted,
           }));
+          return { nextEnabled, nextAgentAccess };
         }),
-      );
+      ).pipe(Effect.ensuring(allowStarts));
       if (nextEnabled && nextAgentAccess && input.agentAccessEnabled === true) {
         yield* agentReadinessIfSupported();
       }
       return yield* list;
     },
   );
-
-  /** An emulator goes by its name while it is off and by a serial once it runs. Both find it. */
-  const findDevice = (
-    state: DeviceServiceState,
-    hostId: DeviceHostId,
-    deviceId: DeviceId,
-  ): DeviceSummary | undefined => {
-    const onHost = state.devices.filter((device) => device.hostId === hostId);
-    return (
-      onHost.find((device) => device.id === deviceId) ??
-      onHost.find((device) => device.platform === "android" && device.name === deviceId)
-    );
-  };
 
   const ensurePlatform = Effect.fn("DeviceService.ensurePlatform")(function* (
     host: DeviceHost.DeviceHost["Service"],
@@ -923,7 +1005,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     if (hosts.get(host.id) !== host)
       return yield* new DeviceHostUnavailableError({
         hostId: host.id,
-        reason: "Host configuration changed. Retry the operation.",
+        reason: "The device settings of this computer changed. Try again.",
       });
     const openedAt = DateTime.formatIso(yield* DateTime.now);
     const session: DeviceSession = {
@@ -1033,7 +1115,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         (session) =>
           session.threadId === input.threadId &&
           (input.hostId === undefined || session.hostId === input.hostId) &&
-          (input.deviceId === undefined || session.deviceId === input.deviceId),
+          (input.deviceId === undefined || isSessionOf(state, session, input.deviceId)),
       );
       if (closing.length === 0) return;
       yield* publish((current) => ({
@@ -1117,7 +1199,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   const action: DeviceService["Service"]["action"] = Effect.fn("DeviceService.action")(
     function* (input) {
       const { ready, device } = yield* resolveDevice(input.hostId, input.deviceId);
-      yield* runDeviceAction(ready, device.platform, input);
+      yield* runDeviceAction(ready, device.platform, { ...input, deviceId: device.id });
       return yield* detail({ hostId: ready.hostId, deviceId: device.id });
     },
   );
@@ -1166,7 +1248,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
               if (hosts.get(host.id) !== host)
                 return yield* new DeviceHostUnavailableError({
                   hostId: host.id,
-                  reason: "Host configuration changed. Retry the operation.",
+                  reason: "The device settings of this computer changed. Try again.",
                 });
               return yield* configureAgent(input.hostId, ready);
             }),
@@ -1183,6 +1265,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       configure,
       list,
       listSoon,
+      listHostSoon,
       listHost,
       open,
       close,

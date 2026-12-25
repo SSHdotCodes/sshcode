@@ -97,6 +97,29 @@ describe("ssh config", () => {
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 
+  it.effect("lists the hosts beside a folder an include matches, and one in quotes", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const homeDir = yield* makeTempHomeDir();
+      const sshDir = path.join(homeDir, ".ssh");
+      yield* fs.makeDirectory(path.join(sshDir, "config.d", "archive"), { recursive: true });
+      yield* fs.makeDirectory(path.join(sshDir, "my hosts"));
+      const write = (name: string, text: string) =>
+        fs.writeFileString(path.join(sshDir, name), text);
+      yield* write("config", 'Include config.d/* "my hosts/home"\nHost "devbox"\n');
+      yield* write("config.d/work", "Host work\n");
+      yield* write("config.d/.work.swp", "Host leftover\n");
+      yield* write("my hosts/home", "Host nas\n");
+
+      const hosts = yield* discoverSshHosts({ homeDir });
+      assert.deepEqual(
+        hosts.map((host) => host.alias),
+        ["devbox", "nas", "work"],
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
   it.effect("parses known_hosts entries without returning hashed hosts", () =>
     Effect.sync(() => {
       assert.deepEqual(

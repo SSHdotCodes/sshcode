@@ -147,10 +147,12 @@ const environment = Layer.succeed(Environment.ServerEnvironment, {
   getDescriptor: Effect.die("Unexpected descriptor request."),
 });
 
+const deviceStoreLayer = Devices.layer.pipe(Layer.provide(Secrets.layer));
+
 const startServer = (
   options: {
     readonly grants?: E2eChannelGrants["Service"];
-    readonly store?: Layer.Layer<Devices.E2eDeviceStore>;
+    readonly store?: typeof deviceStoreLayer;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -201,9 +203,7 @@ const startServer = (
         return HttpServerResponse.empty();
       }),
     );
-    const core = Enrollment.layer.pipe(
-      Layer.provideMerge(options.store ?? Devices.layer.pipe(Layer.provide(Secrets.layer))),
-    );
+    const core = Enrollment.layer.pipe(Layer.provideMerge(options.store ?? deviceStoreLayer));
     const services = yield* Layer.build(
       HttpRouter.serve(Layer.mergeAll(route, plain), {
         disableListenLog: true,
@@ -845,6 +845,99 @@ it.live("removing an allowed web origin closes that origin's live session within
   ),
 );
 
+it.live.each(["checked", "opened"] as const)(
+  "a web origin removed while its session is being %s does not leave it open",
+  (step) =>
+    live(
+      Effect.gen(function* () {
+        const origin = "https://web.example.invalid";
+        let armed = false;
+        // The store runs `remove` where the socket has just looked, or is about to say `ready`.
+        const store = Layer.effect(
+          Devices.E2eDeviceStore,
+          Effect.map(Devices.E2eDeviceStore, (base) => {
+            const remove = Effect.suspend(() => {
+              if (!armed) return Effect.void;
+              armed = false;
+              return Effect.orDie(base.updatePolicy(() => ({ allowedWebOrigins: [] })));
+            });
+            return Devices.E2eDeviceStore.of({
+              ...base,
+              ...(step === "checked"
+                ? { findDevice: (key) => Effect.tap(base.findDevice(key), () => remove) }
+                : { requireState: Effect.tap(base.requireState, () => remove) }),
+            });
+          }),
+        ).pipe(Layer.provide(deviceStoreLayer));
+        const server = yield* startServer({ store });
+        yield* server.store.updatePolicy(() => ({ allowedWebOrigins: [origin] }));
+        const { identity } = yield* addPhone(server, "web", origin);
+        armed = true;
+        const client = yield* Effect.promise(() =>
+          connect(server.url, {
+            identity,
+            pin: server.serverKey,
+            origin,
+            payload: payload3({
+              client: { surface: "web", appVersion: "fixture", codeOrigin: origin },
+            }),
+          }),
+        );
+        expect((yield* Effect.promise(() => client.control("close", 2_000)))?.reason).toBe(
+          "web-origin-not-allowed",
+        );
+      }),
+    ),
+);
+
+it.live(
+  "a web origin removed while opening is refused before ready even amid a burst of other notices",
+  () =>
+    live(
+      Effect.gen(function* () {
+        const origin = "https://web.example.invalid";
+        let armed = false;
+        const store = Layer.effect(
+          Devices.E2eDeviceStore,
+          Effect.map(Devices.E2eDeviceStore, (base) =>
+            Devices.E2eDeviceStore.of({
+              ...base,
+              requireState: Effect.tap(base.requireState, () =>
+                Effect.gen(function* () {
+                  if (!armed) return;
+                  armed = false;
+                  yield* Effect.orDie(base.updatePolicy(() => ({ allowedWebOrigins: [] })));
+                  // More notices than the forwarding queue holds must never evict origin removal.
+                  for (let i = 0; i < 140; i += 1) {
+                    yield* base.outsideAgentsEnabled;
+                  }
+                }),
+              ),
+            }),
+          ),
+        ).pipe(Layer.provide(deviceStoreLayer));
+        const server = yield* startServer({ store });
+        yield* server.store.updatePolicy(() => ({ allowedWebOrigins: [origin] }));
+        const { identity } = yield* addPhone(server, "web", origin);
+        armed = true;
+        const client = yield* Effect.promise(() =>
+          connect(server.url, {
+            identity,
+            pin: server.serverKey,
+            origin,
+            payload: payload3({
+              client: { surface: "web", appVersion: "fixture", codeOrigin: origin },
+            }),
+          }),
+        );
+        expect((yield* Effect.promise(() => client.control("close", 2_000)))?.reason).toBe(
+          "web-origin-not-allowed",
+        );
+        expect(yield* Effect.promise(() => client.control("ready", 50))).toBeUndefined();
+      }),
+    ),
+);
+
 it.live("an Origin header that is not the device's code origin is refused", () =>
   live(
     Effect.gen(function* () {
@@ -956,23 +1049,20 @@ it.live(
   30_000,
 );
 
-it.live(
-  "closes a socket that sends no message 1 within 3 s",
-  () =>
-    live(
-      Effect.gen(function* () {
-        const server = yield* startServer();
-        const socket = openSocket(server.url);
-        yield* Effect.promise(() => socket.opened);
-        const started = performance.now();
-        yield* Effect.promise(() => socket.closed);
-        const elapsed = performance.now() - started;
-        expect(elapsed).toBeGreaterThan(2_500);
-        expect(elapsed).toBeLessThan(4_500);
-        expect(server.tables.size("loopback")).toBe(0);
-      }),
-    ),
-  10_000,
+it.live("closes a socket that sends no message 1 within 10 s", () =>
+  live(
+    Effect.gen(function* () {
+      const server = yield* startServer();
+      const socket = openSocket(server.url);
+      yield* Effect.promise(() => socket.opened);
+      const started = performance.now();
+      yield* Effect.promise(() => socket.closed);
+      const elapsed = performance.now() - started;
+      expect(elapsed).toBeGreaterThan(9_000);
+      expect(elapsed).toBeLessThan(20_000);
+      expect(server.tables.size("loopback")).toBe(0);
+    }),
+  ),
 );
 
 it.live("drops a socket that sends more than message 1 allows, and text frames", () =>
@@ -980,7 +1070,7 @@ it.live("drops a socket that sends more than message 1 allows, and text frames",
     Effect.gen(function* () {
       const server = yield* startServer();
       // A header announcing 60,000 bytes is refused from the header alone: the
-      // socket goes long before message 1's 3 s timer, without the payload.
+      // socket goes long before message 1's 10 s timer, without the payload.
       const socket = yield* Effect.promise(() => rawUpgrade(server.port));
       const started = performance.now();
       const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));

@@ -13,6 +13,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
+import { resolveChatStatus } from "./chatOrder.ts";
 import {
   InvalidScopedProjectRefCollectionKeyError,
   InvalidScopedThreadKeyError,
@@ -79,9 +80,9 @@ describe("V2 client presentation", () => {
   it("shows a title seeded from a chip-only message as the chip's label", () => {
     const shell = presentThreadShell(environmentId, {
       ...v2ThreadShell,
-      title: "[AI Tracker Bot megathread](t3-context://v1/thread...",
+      title: "[AI Garden Bot megathread](t3-context://v1/thread...",
     });
-    expect(shell.title).toBe("AI Tracker Bot megathread");
+    expect(shell.title).toBe("AI Garden Bot megathread");
     expect(presentThreadShell(environmentId, v2ThreadShell).title).toBe(v2ThreadShell.title);
   });
 
@@ -184,6 +185,19 @@ describe("V2 client presentation", () => {
         pendingBackgroundTasks: [],
       }).runtime,
     ).toBeNull();
+  });
+
+  it("does not call an imported session that never ran here Waiting", () => {
+    const imported = presentThreadShell(environmentId, {
+      ...v2ThreadShell,
+      latestRunId: null,
+      activeProviderThreadId: ProviderThreadId.make("provider-thread-imported"),
+      status: "idle",
+      pendingBackgroundTasks: [],
+    });
+    // It has a session to continue, and nothing in it is out working.
+    expect(imported.runtime).not.toBeNull();
+    expect(resolveChatStatus(imported)).toBe("ready");
   });
 
   it.each([

@@ -17,6 +17,7 @@ import { fitComposerImage } from "../../lib/composerImageFit";
 import type {
   createComposerVideoAttachment,
   DraftComposerAttachment,
+  DraftComposerImageAttachment,
   persistComposerImageOriginal,
 } from "../../lib/composerImages";
 import { estimateBase64ByteSize } from "../../lib/base64";
@@ -261,6 +262,23 @@ function fallbackName(uri: string, index: number, mimeType: string): string {
   return `shared-${kind}-${index + 1}.${extension}`;
 }
 
+/** The JPEG or PNG a model takes, from a HEIC or an oversized picture. Null if it cannot be read. */
+async function renderSharedPhoto(photo: {
+  readonly uri: string;
+  readonly name: string;
+  readonly mimeType: string;
+}): Promise<DraftComposerImageAttachment | null> {
+  try {
+    // Loaded on demand: the composer module pulls in Expo, which this model avoids at import.
+    const { createComposerImageAttachment } = await import("../../lib/composerImages");
+    const image = await createComposerImageAttachment(photo);
+    // The rendered file is a cache entry; the inline bytes keep the preview valid.
+    return image.dataUrl === undefined ? image : { ...image, previewUri: image.dataUrl };
+  } catch {
+    return null;
+  }
+}
+
 export async function buildIncomingShareDraft(input: {
   readonly payloads: ReadonlyArray<SharePayload>;
   readonly resolvedPayloads: ReadonlyArray<ResolvedSharePayload>;
@@ -305,7 +323,27 @@ export async function buildIncomingShareDraft(input: {
       payload.mimeType ??
       (payload.shareType === "image" ? "image/png" : "application/octet-stream")
     ).toLowerCase();
-    if (payload.shareType !== "image") {
+    const sharedImage = payload.shareType === "image" && mimeType.startsWith("image/");
+    const sendableImage = isProviderSendTurnSupportedImageMimeType(mimeType);
+    if (
+      sharedImage &&
+      uri &&
+      (/^image\/hei[cf]$/.test(mimeType) ||
+        (sendableImage && (resolved?.contentSize ?? 0) > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES))
+    ) {
+      const photo = await renderSharedPhoto({
+        uri,
+        name: resolved?.originalName ?? fallbackName(uri, index, mimeType),
+        mimeType,
+      });
+      if (photo !== null) {
+        attachments.push({ ...photo, id: `${input.id}-image-${index}` });
+        await releaseOwnedFiles(input.fileReader, [uri, payload.value]);
+        continue;
+      }
+    }
+    // A picture no model takes (SVG, TIFF) goes along as a file the agent can open.
+    if (payload.shareType !== "image" || (sharedImage && !sendableImage)) {
       // The patched native module never emits a blank display name, but keep
       // the guard: an empty name would fail the attachment name contract.
       const sharedFileName =
@@ -409,13 +447,6 @@ export async function buildIncomingShareDraft(input: {
     }
     if (!uri || !mimeType.startsWith("image/")) {
       warnings.push("One shared item was not a supported image.");
-      await releaseOwnedFiles(input.fileReader, [uri, payload.value]);
-      continue;
-    }
-    if (!isProviderSendTurnSupportedImageMimeType(mimeType)) {
-      warnings.push(
-        `'${resolved?.originalName ?? fallbackName(uri, index, mimeType)}' is not a supported image type.`,
-      );
       await releaseOwnedFiles(input.fileReader, [uri, payload.value]);
       continue;
     }

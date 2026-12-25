@@ -47,6 +47,7 @@ import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
 import {
   LINK_PEER_RESTART_DENIED,
   LINK_PEER_WRITE_DENIED,
+  LINK_REMOTE_SEND_ONLY,
   LINK_SUBAGENT_DENIED,
   threadLinkAwareness,
 } from "../orchestration-v2/ThreadLinks.ts";
@@ -1020,7 +1021,8 @@ describe("SSHCode Link (MCP)", () => {
           expect(read.structuredContent).toMatchObject({ thread: { threadId: rightId } });
           const wait = yield* invokeAsLeft("t3_thread_wait", { threadId: shown, timeoutMs: 1 });
           expect(declaredFailure(wait)).toBeUndefined();
-          expect(wait.structuredContent).toMatchObject({ threadId: rightId });
+          // The peer is idle while the caller itself is running.
+          expect(wait.structuredContent).toEqual({ status: "idle" });
           const send = yield* invokeAsLeft("t3_thread_send", {
             threadId: shown,
             message: "Reached by the short id.",
@@ -1123,7 +1125,7 @@ describe("SSHCode Link (MCP)", () => {
         Effect.gen(function* () {
           const harness = yield* makeHarness({ holdTurns: true });
           const transport = yield* makeMemoryRemoteLinkTransport;
-          const layer = RemoteLinkService.layer().pipe(
+          const layer = RemoteLinkService.layer({ offlineAfterMs: 0 }).pipe(
             Layer.provide(transport.layer),
             // A missing switch means remote links are off; this test wants them on.
             Layer.provide(layerRemoteLinksFixed("on")),
@@ -1185,11 +1187,25 @@ describe("SSHCode Link (MCP)", () => {
               clientRequestId: "remote-1",
             });
             expect(sent.isError).not.toBe(true);
-            expect(sent.structuredContent).toMatchObject({
-              threadId: address,
+            expect(sent.structuredContent).toEqual({
+              status: null,
               delivery: "queued",
               notice: "Replies come through explicit peer sends.",
             });
+            // Not sent yet: away, or there but taking no more for now.
+            const noticeOf = (message: string) =>
+              Effect.map(
+                invoke(scopeFor(leftId), { threadId: address, message }),
+                ({ structuredContent }) => (structuredContent as { notice: string }).notice,
+              );
+            yield* transport.setOnline(remoteId, false);
+            const paused = yield* noticeOf("Answer while it takes no more");
+            expect(paused).not.toContain("offline");
+            expect(paused).toContain("goes out by itself");
+            yield* remote.connection(remoteId, false);
+            expect(yield* noticeOf("Answer while it sleeps")).toContain("offline");
+            yield* remote.connection(remoteId, true);
+            yield* transport.setOnline(remoteId, true);
             // Restart, attachments-free oversize text and a link the chat does not hold.
             expect(
               declaredFailure(
@@ -1213,7 +1229,44 @@ describe("SSHCode Link (MCP)", () => {
                   message: "Not my link.",
                 }),
               ),
-            ).toMatchObject({ code: "capability_denied", message: LINK_SUBAGENT_DENIED });
+            ).toMatchObject({
+              code: "capability_denied",
+              message: `Unknown link. This chat's: ${address}.`,
+            });
+            // The short address every message from there shows works too, as an agent copies it.
+            const short = remoteId.slice(-8);
+            for (const [index, reference] of [
+              `link:${short}`,
+              `[link:${short}]`,
+              `[${address}]`,
+              short,
+            ].entries())
+              expect(
+                (yield* invoke(scopeFor(leftId), {
+                  threadId: reference,
+                  message: `Answer ${index}`,
+                })).structuredContent,
+              ).toMatchObject({ delivery: "queued" });
+            // Any other tool says what does reach that chat, instead of "only its own tree".
+            for (const [name, args] of [
+              ["t3_thread_read", { threadId: address }],
+              ["t3_thread_wait", { threadId: `link:${short}` }],
+              ["t3_thread_interrupt", { threadId: address }],
+              ["t3_thread_update", { action: "list_queued", threadId: address }],
+            ] as const)
+              expect(
+                declaredFailure(
+                  yield* server
+                    .callTool({ name, arguments: args })
+                    .pipe(
+                      Effect.provideService(McpSchema.McpServerClient, client),
+                      Effect.provideService(
+                        McpInvocationContext.McpInvocationContext,
+                        scopeFor(leftId),
+                      ),
+                    ),
+                ),
+              ).toMatchObject({ code: "capability_denied", message: LINK_REMOTE_SEND_ONLY });
             // Attack: the linked chat's subagent speaks across the link.
             yield* decodeDelegateResult(
               (yield* server
@@ -1233,14 +1286,15 @@ describe("SSHCode Link (MCP)", () => {
               (s) => s.childThreadId !== null,
             )?.childThreadId;
             if (childId == null) return expect.unreachable("no subagent thread");
-            expect(
-              declaredFailure(
-                yield* invoke(scopeFor(childId), {
-                  threadId: address,
-                  message: "From the subagent.",
-                }),
-              ),
-            ).toMatchObject({ code: "capability_denied", message: LINK_SUBAGENT_DENIED });
+            for (const reference of [address, `link:${short}`, short])
+              expect(
+                declaredFailure(
+                  yield* invoke(scopeFor(childId), {
+                    threadId: reference,
+                    message: "From the subagent.",
+                  }),
+                ),
+              ).toMatchObject({ code: "capability_denied", message: LINK_SUBAGENT_DENIED });
             // Attack: an outside MCP client speaks across the link.
             const outside = {
               ...scopeFor(leftId),
@@ -1256,6 +1310,12 @@ describe("SSHCode Link (MCP)", () => {
             const frames = yield* transport.framesFor(remoteId, "msg");
             expect(frames.map((entry) => entry.frame.t === "msg" && entry.frame.text)).toEqual([
               "Can you check the build?",
+              "Answer while it takes no more",
+              "Answer while it sleeps",
+              "Answer 0",
+              "Answer 1",
+              "Answer 2",
+              "Answer 3",
             ]);
             yield* Deferred.succeed(harness.releaseFirstTurn!, undefined);
           }).pipe(Effect.provide(layer));

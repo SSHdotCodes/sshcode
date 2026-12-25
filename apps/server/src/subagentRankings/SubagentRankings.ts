@@ -161,7 +161,7 @@ const make = Effect.gen(function* () {
         (cause) =>
           new SubagentRankingsError({
             operation: "write",
-            message: "Could not encode subagent rankings.",
+            message: "The rankings could not be saved. Try again.",
             cause,
           }),
       ),
@@ -239,7 +239,11 @@ const make = Effect.gen(function* () {
           const checked = yield* decodeGrades(grades).pipe(
             Effect.mapError(
               (cause) =>
-                new SubagentRankingsError({ operation: "grade", message: "Invalid grade.", cause }),
+                new SubagentRankingsError({
+                  operation: "grade",
+                  message: "This rating could not be saved. Try again.",
+                  cause,
+                }),
             ),
           );
           const retained = new Set(current.runs.map((run) => run.taskId));

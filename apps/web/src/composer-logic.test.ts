@@ -17,6 +17,7 @@ import {
   clampCollapsedComposerCursor,
   collapseExpandedComposerCursor,
   composerSubmissionIntentForKey,
+  isHeldComposerSendKey,
   isComposerEnterShortcut,
   composerStateAtPromptEnd,
   detectComposerTrigger,
@@ -293,6 +294,16 @@ describe("composerSubmissionIntentForKey", () => {
     { event: { ...enter, repeat: true } },
   ])("does not submit with %j", (override) => {
     expect(composerSubmissionIntentForKey({ ...input, event: enter, ...override })).toBeNull();
+  });
+
+  it("tells a send key that is held down from one that adds lines", () => {
+    const held = { ...input, event: { ...enter, repeat: true } };
+    expect(isHeldComposerSendKey(held)).toBe(true);
+    expect(isHeldComposerSendKey({ ...input, event: enter })).toBe(false);
+    expect(isHeldComposerSendKey({ ...held, sendShortcut: "mod-enter" })).toBe(false);
+    expect(isHeldComposerSendKey({ ...held, event: { ...held.event, shiftKey: true } })).toBe(
+      false,
+    );
   });
 });
 

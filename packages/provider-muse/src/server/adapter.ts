@@ -34,6 +34,7 @@ import {
 } from "@t3tools/shared/model";
 import { resolveT3McpDispatch } from "@t3tools/shared/t3McpToolPresentation";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -82,8 +83,11 @@ import {
 } from "./protocol.ts";
 import {
   createMuseSdkHostEffect,
+  isHarmlessMuseOutput,
+  isUnreadableMuseMessage,
   museApprovalMode,
   musePermissionProfile,
+  museReadableParams,
   museWorkspaceRoot,
   type createMuseSdkHost,
   type MuseSdkHost,
@@ -103,6 +107,9 @@ import type * as ProviderContinuationRequests from "@t3tools/provider-core/serve
 import {
   makeProviderFailure,
   makeProviderRetryTurnItem,
+  PROVIDER_QUIET_MS,
+  providerQuietFailure,
+  UNREADABLE_OUTPUT,
 } from "@t3tools/provider-core/server/failure";
 import {
   makeSubagentChildThread,
@@ -280,7 +287,9 @@ interface ActiveTurn {
   flushScheduled: boolean;
   interruptRequested: boolean;
   compact: boolean;
-  /** The request Muse is trying again, until it answers or the turn ends. */
+  /** When Muse last reported on this turn or asked something. */
+  lastEventAt: number;
+  /** The request Muse is trying again or waits for in silence, until it answers or the turn ends. */
   retry?: Pick<
     Parameters<typeof makeProviderRetryTurnItem>[0],
     "failure" | "retry" | "startedAt" | "itemOrdinal"
@@ -296,6 +305,8 @@ interface PendingRequest {
   item: OrchestrationV2TurnItem;
   /** What T3 answered, recorded on the request once Muse confirms it. */
   response?: Pick<OrchestrationV2RuntimeRequest, "decision" | "answers">;
+  /** Whether Muse took the answers too long for its question as a message. Asked once. */
+  longAnswersSent?: boolean;
 }
 
 /**
@@ -338,7 +349,45 @@ const MUSE_MODEL_OUTPUT = new Set([
   "subagent",
   "workflow",
 ]);
-const TOOLS_WITH_NATIVE_ROWS = new Set(["write_todos", "request_user_input", "workflow"]);
+/** Items the model is still writing. While any other item runs, silence means work. */
+const MUSE_MODEL_TEXT = new Set(["userMessage", "agentMessage", "reasoning"]);
+const TOOLS_WITH_NATIVE_ROWS = new Set([
+  "write_todos",
+  "request_user_input",
+  "workflow",
+  "subagent_spawn",
+]);
+/** Items that repeat what the row of the subagent or command they belong to says. */
+const REPEATED_ITEMS = new Set(["subagentResult", "backgroundTerminalCompletion"]);
+/** Tool calls that go on after their turn: a command that takes longer, and a watch. */
+const LASTING_TOOLS = new Set(["bash", "monitor"]);
+const decodeLastingArgs = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      command: Schema.optional(Schema.String),
+      description: Schema.optional(Schema.String),
+    }),
+  ),
+);
+/** What a piece of Muse's background work is, and what it is called while the chat waits for it. */
+const backgroundWork = (item: MuseItem) => {
+  if (item.kind !== "toolCall")
+    return {
+      kind: item.kind === "subagent" ? ("subagent" as const) : ("background_task" as const),
+      label: item.objective ?? item.entryId ?? item.fallbackText,
+    };
+  const { command, description } = Option.getOrElse(decodeLastingArgs(item.args), () => ({
+    command: undefined,
+    description: undefined,
+  }));
+  return item.tool === "monitor"
+    ? { kind: "monitor" as const, label: description ?? command }
+    : { kind: "command" as const, label: command };
+};
+/** Muse refuses a longer text of the user's own in an answer. */
+const MUSE_FREE_TEXT_LIMIT = 500;
+const LONG_ANSWER_SENT_NOTE = "… (cut here; my full answer is in the message I just sent)";
+const LONG_ANSWER_CUT_NOTE = "… (cut here; ask me for the rest)";
 const responseAnswerSchema = Schema.Union([Schema.String, Schema.Array(Schema.String)]);
 
 /** One scoped Muse host owns one native session; the orchestrator owns app runs and queuing. */
@@ -479,6 +528,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         | {
             readonly nativeId: string;
             readonly startedAt: DateTime.Utc;
+            /** Turns Muse started after it, before a run took it. Their events wait here too. */
+            readonly later: Set<string>;
             readonly events: Array<[string, unknown]>;
           }
         | undefined;
@@ -499,7 +550,10 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             command
               ? host.connection.command(
                   method,
-                  { ...(nativeSessionId ? { sessionId: nativeSessionId } : {}), ...params },
+                  {
+                    ...(nativeSessionId ? { sessionId: nativeSessionId } : {}),
+                    ...museReadableParams(params),
+                  },
                   {
                     ...(method === "turn/start" ? {} : { maxAttempts: 1 }),
                     ...(commandId ? { commandId } : {}),
@@ -507,7 +561,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 )
               : host.connection.request(method, {
                   ...(nativeSessionId ? { sessionId: nativeSessionId } : {}),
-                  ...params,
+                  ...museReadableParams(params),
                 }),
           catch: (cause) =>
             protocolError(
@@ -831,20 +885,15 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           }
         }
       });
-      /** Lists running workflows and subagents on the thread, so it shows it still waits on them. */
+      /** Lists the running background work on the thread, so it shows it still waits on it. */
       const syncBackground = Effect.fnUntraced(function* () {
         yield* updateThread({
           pendingBackgroundTasks: [...observedChildren].flatMap(([itemId, owner]) => {
             const item = owner.items.get(itemId);
-            const description = item?.objective ?? item?.entryId ?? item?.fallbackText;
-            return [
-              {
-                taskId: itemId,
-                kind:
-                  item?.kind === "subagent" ? ("subagent" as const) : ("background_task" as const),
-                ...(description ? { description } : {}),
-              },
-            ];
+            if (item === undefined) return [];
+            const { kind, label } = backgroundWork(item);
+            const wakes = kind === "command" ? { wakesAgent: true as const } : {};
+            return [{ taskId: itemId, kind, ...wakes, ...(label ? { description: label } : {}) }];
           }),
         });
       });
@@ -887,24 +936,28 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         terminal?: OrchestrationV2TurnItem["status"],
       ) {
         // Muse's skill-reminder child runs on every model step; it is housekeeping, not work.
-        if (item.kind === "userMessage" || item.kind === "reminderChild") return;
+        if (
+          item.kind === "userMessage" ||
+          item.kind === "reminderChild" ||
+          REPEATED_ITEMS.has(item.kind)
+        )
+          return;
         // A failed call keeps its row: it may have no native row to show its error.
         if (
           item.kind === "toolCall" &&
           item.tool &&
           TOOLS_WITH_NATIVE_ROWS.has(item.tool) &&
-          item.status !== "failed"
+          itemStatus(item) !== "failed"
         )
           return;
         const time = yield* DateTime.now;
         const status = terminal ?? itemStatus(item);
-        if (item.kind === "subagent" || item.kind === "workflow") {
-          const wasRunning = observedChildren.has(item.itemId);
+        const wasRunning = observedChildren.has(item.itemId);
+        if (item.kind === "subagent" || item.kind === "workflow" || wasRunning) {
           if (status === "running") observedChildren.set(item.itemId, turn);
           else if (observedChildren.delete(item.itemId) && active !== turn)
             finishedBackground.push({
-              kind: item.kind === "subagent" ? "subagent" : "background_task",
-              label: item.objective ?? item.entryId ?? item.fallbackText,
+              ...backgroundWork(item),
               outcome:
                 status === "completed"
                   ? "completed"
@@ -1176,6 +1229,41 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         });
         if (status !== "running") delete turn.retry;
       });
+      const reportQuietModel = Effect.fnUntraced(function* (turn: ActiveTurn) {
+        if (
+          active !== turn ||
+          turn.interruptRequested ||
+          turn.retry !== undefined ||
+          pending.size > 0 ||
+          turn.items
+            .values()
+            .some((item) => item.status === "inProgress" && !MUSE_MODEL_TEXT.has(item.kind))
+        )
+          return;
+        turn.retry = {
+          failure: providerQuietFailure(),
+          startedAt: DateTime.makeUnsafe(turn.lastEventAt),
+          itemOrdinal: turn.nextOrdinal++,
+        };
+        yield* emitRetry(turn, "running");
+      });
+      /** Tells the chat each time Muse waits for its model without a word. It ends nothing. */
+      const followQuietModel = Effect.fnUntraced(function* (turn: ActiveTurn) {
+        while (true) {
+          const before = yield* Clock.currentTimeMillis;
+          const left = turn.lastEventAt + PROVIDER_QUIET_MS - before;
+          if (left > 0) {
+            yield* Effect.sleep(left);
+            // The computer slept meanwhile, which says nothing about Muse.
+            const now = yield* Clock.currentTimeMillis;
+            if (now - before > left + 10_000) turn.lastEventAt = now;
+            continue;
+          }
+          const quietSince = turn.lastEventAt;
+          yield* eventPermit.withPermits(1)(reportQuietModel(turn));
+          while (turn.lastEventAt === quietSince) yield* Effect.sleep(4_000);
+        }
+      });
       const finish = Effect.fnUntraced(function* (
         turn: ActiveTurn,
         status: "completed" | "cancelled" | "interrupted" | "failed",
@@ -1189,15 +1277,23 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         if (disposition === "broken") markInstructionsCompacted();
         const completedAt = yield* DateTime.now;
         for (const item of turn.items.values()) {
-          // Workflows and subagents outlive a completed turn. A stopped or failed
-          // turn ends them in T3 too, as the orchestrator stops following them.
+          // Workflows, subagents, commands and watches outlive a completed turn. A stopped or
+          // failed turn ends them in T3 too, as the orchestrator stops following them.
           if (
-            (item.kind === "subagent" || item.kind === "workflow") &&
             item.status === "inProgress" &&
             status === "completed" &&
-            disposition === "reusable"
-          )
+            disposition === "reusable" &&
+            (item.kind === "subagent" ||
+              item.kind === "workflow" ||
+              LASTING_TOOLS.has(item.tool ?? ""))
+          ) {
+            if (item.kind === "toolCall") {
+              observedChildren.set(item.itemId, turn);
+              yield* publishItem(turn, item);
+              yield* syncBackground();
+            }
             continue;
+          }
           if (turn.dirty.has(item.itemId) || item.status === "inProgress")
             yield* publishItem(turn, item, item.status === "inProgress" ? status : undefined);
         }
@@ -1245,7 +1341,10 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             failureItemOrdinal: turn.retry?.itemOrdinal ?? turn.nextOrdinal++,
             ...(turn.retry === undefined
               ? {}
-              : { retry: turn.retry.retry, retryStartedAt: turn.retry.startedAt }),
+              : {
+                  ...(turn.retry.retry === undefined ? {} : { retry: turn.retry.retry }),
+                  retryStartedAt: turn.retry.startedAt,
+                }),
             threadDisposition: disposition,
           });
         } else {
@@ -1269,9 +1368,11 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         const failure = isOpenSessionError(rootCause) ? rootCause.cause : rootCause;
         const detail = isProtocolError(failure)
           ? failure.detail
-          : failure instanceof Error
-            ? failure.message
-            : "Muse transport failed.";
+          : isUnreadableMuseMessage(failure)
+            ? UNREADABLE_OUTPUT
+            : failure instanceof Error
+              ? failure.message
+              : "Muse transport failed.";
         if (active) yield* finish(active, "failed", detail, "broken");
         else {
           yield* updateThread({ status: "error" });
@@ -1579,9 +1680,18 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           params.turnId !== active?.nativeId &&
           params.turnId !== wake?.nativeId
         ) {
-          if (active && !active.compact) active.joined.add(params.turnId);
-          else if (!active && !wake) {
-            const held = { nativeId: params.turnId, startedAt: yield* DateTime.now, events: [] };
+          if (active && !active.compact) {
+            active.joined.add(params.turnId);
+            // This run shows the report, so no later one names that work again.
+            finishedBackground.length = 0;
+          } else if (!active && wake) wake.later.add(params.turnId);
+          else if (!active) {
+            const held = {
+              nativeId: params.turnId,
+              startedAt: yield* DateTime.now,
+              later: new Set<string>(),
+              events: [],
+            };
             wake = held;
             const notification = backgroundWorkNotification(finishedBackground.splice(0));
             if (thread?.appThreadId && options.continuationRequests)
@@ -1602,7 +1712,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         }
         if (wake && active?.nativeId !== wake.nativeId) {
           const turnId = typeof params.turnId === "string" ? params.turnId : itemEvent?.turnId;
-          if (turnId === wake.nativeId) {
+          if (turnId && (turnId === wake.nativeId || wake.later.has(turnId))) {
             wake.events.push([method, data]);
             return;
           }
@@ -1614,6 +1724,13 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         // Muse reporting on the turn proves it took the prompt, even before `turn/start` answers.
         if (params.turnId === turn.nativeId || itemEvent?.turnId === turn.nativeId)
           yield* markPromptAccepted(turn);
+        turn.lastEventAt = yield* Clock.currentTimeMillis;
+        if (
+          turn.retry !== undefined &&
+          turn.retry.retry === undefined &&
+          MUSE_MODEL_OUTPUT.has((itemEvent ?? turn.items.get(String(params.itemId)))?.kind ?? "")
+        )
+          yield* emitRetry(turn, "completed");
         switch (method) {
           case "item/started":
           case "item/updated":
@@ -1992,7 +2109,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           });
         });
         created.connection.onProtocolError((cause) => {
-          Queue.offerUnsafe(inbox, { type: "failure", cause, epoch });
+          if (!isHarmlessMuseOutput(cause))
+            Queue.offerUnsafe(inbox, { type: "failure", cause, epoch });
         });
         // These are presentation receipts only. The matching notifications drive the UI,
         // and decisions travel as `approval/decide` and `userInput/answer` commands.
@@ -2001,14 +2119,27 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             return {};
           throw new Error(`Unsupported Muse server request: ${request.method}`);
         });
-        void created.connection.closed.then(() => {
-          if (!closed && epoch === hostEpoch)
-            Queue.offerUnsafe(inbox, {
-              type: "failure",
-              cause: new Error("Muse connection closed unexpectedly"),
-              epoch,
-            });
-        });
+        // The output of a program that died closes before its exit is known, which says more.
+        yield* Effect.promise(() => created.connection.closed).pipe(
+          Effect.andThen(
+            Effect.promise(() => created.exited).pipe(
+              Effect.timeoutOption("2 seconds"),
+              Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+            ),
+          ),
+          Effect.tap((exit) =>
+            Effect.sync(() => {
+              if (Option.isNone(exit) && !closed && epoch === hostEpoch)
+                Queue.offerUnsafe(inbox, {
+                  type: "failure",
+                  // Words of an outage would make the app retry it for hours, as one of the network.
+                  cause: new Error("Muse stopped sending responses."),
+                  epoch,
+                });
+            }),
+          ),
+          Effect.forkIn(scope),
+        );
         const reportExit = (exit: ProcessExit) => {
           if (!closed && epoch === hostEpoch) {
             const reason = created
@@ -2018,7 +2149,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             Queue.offerUnsafe(inbox, {
               type: "failure",
               cause: new Error(
-                `Muse exited unexpectedly (${exit.code ?? exit.signal})${reason ? `: ${reason}` : ""}`,
+                `${exit.signal ? `Muse was killed by signal ${exit.signal}` : `Muse exited unexpectedly with code ${exit.code}`}${reason ? `: ${reason}` : "."}`,
               ),
               epoch,
             });
@@ -2463,6 +2594,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           flushScheduled: false,
           interruptRequested: false,
           compact,
+          lastEventAt: DateTime.toEpochMillis(startedAt),
         };
         const built = compact || continuation ? undefined : yield* instructionText(turnInput);
         const recordBefore = instructionRecord;
@@ -2511,6 +2643,11 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           for (const [method, data] of held?.events ?? [])
             yield* handleNotification(method, data).pipe(Effect.catch(failHost));
         }).pipe(eventPermit.withPermits(1));
+        if (!compact)
+          yield* followQuietModel(turn).pipe(
+            Effect.raceFirst(Deferred.await(turn.done)),
+            Effect.forkIn(scope),
+          );
         if (continuation) return;
         yield* Effect.gen(function* () {
           if (compact) {
@@ -2623,7 +2760,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         providerSession: session,
         ...(routeBinding === undefined ? {} : { routeBinding }),
         events: Stream.fromQueue(events),
-        // Workflows and subagents run in this session's own `muse` host.
+        // Workflows, subagents and commands run in this session's own `muse` host.
         backgroundTasksEndWithProcess: true,
         backgroundJobs: Effect.sync(() => {
           const jobs = Array.from(observedChildren, ([id, owner]) => {
@@ -2798,26 +2935,49 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             if (entry.native.type === "approval") yield* decideApproval(entry, args.decision);
             else {
               const questionRequest = entry.native.value;
-              const answers = [];
+              const parsed = [];
               for (const question of questionRequest.questions) {
                 const raw = yield* decode(responseAnswerSchema, args.answers?.[question.id]);
                 const values = typeof raw === "string" ? [raw] : [...new Set(raw)];
-                const selected = values.filter((value) =>
+                const picked = values.filter((value) =>
                   question.options.some((option) => option.label === value),
                 );
-                const freeText = values.filter((value) => !selected.includes(value)).join("\n");
-                if (freeText.length > 500 || (!freeText && !selected.length))
-                  return yield* protocolError(
-                    "Muse needs a nonempty answer with at most 500 custom characters",
-                  );
-                if (
-                  (question.selection.mode === "single" && selected.length > 1) ||
-                  (selected.length > 0 &&
-                    (selected.length < (question.selection.minSelections ?? 0) ||
-                      selected.length > (question.selection.maxSelections ?? Infinity)))
-                )
+                if (question.selection.mode === "single" && picked.length > 1)
                   return yield* protocolError("Muse question selection count is invalid");
-                answers.push({
+                // The card cannot show Muse's selection limits. Picks outside them go as text:
+                // refusing here would leave the agent waiting on a card that is already closed.
+                const fits =
+                  picked.length >= (question.selection.minSelections ?? 0) &&
+                  picked.length <= (question.selection.maxSelections ?? Infinity);
+                const selected = fits ? picked : [];
+                const text = [
+                  ...(fits || !picked.length ? [] : [picked.join(", ")]),
+                  ...values.filter((value) => !picked.includes(value)),
+                ].join("\n");
+                if (!text && !selected.length)
+                  return yield* protocolError("Muse needs a nonempty answer");
+                parsed.push({ question, selected, text });
+              }
+              const long = parsed.filter(({ text }) => text.length > MUSE_FREE_TEXT_LIMIT);
+              // The whole text goes first, so it is there when the answer lets the turn go on.
+              if (long.length && entry.longAnswersSent === undefined && active)
+                entry.longAnswersSent = yield* request("turn/steer", {
+                  expectedTurnId: active.nativeId,
+                  input: long.map(({ question, text }) => ({
+                    type: "text",
+                    text: `My full answer to "${question.question}":\n${text}`,
+                  })),
+                }).pipe(
+                  Effect.as(true),
+                  Effect.orElseSucceed(() => false),
+                );
+              const note = entry.longAnswersSent ? LONG_ANSWER_SENT_NOTE : LONG_ANSWER_CUT_NOTE;
+              const answers = parsed.map(({ question, selected, text }) => {
+                const freeText =
+                  text.length > MUSE_FREE_TEXT_LIMIT
+                    ? `${text.slice(0, MUSE_FREE_TEXT_LIMIT - note.length).replace(/[\uD800-\uDBFF]$/u, "")}${note}`
+                    : text;
+                return {
                   questionId: question.id,
                   ...(selected.length
                     ? question.selection.mode === "single"
@@ -2825,8 +2985,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                       : { selectedLabels: selected }
                     : {}),
                   ...(freeText ? (selected.length ? { note: freeText } : { freeText }) : {}),
-                });
-              }
+                };
+              });
               if (args.answers) entry.response = { answers: args.answers };
               yield* request("userInput/answer", {
                 userInputId: questionRequest.userInputId,

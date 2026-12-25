@@ -7,6 +7,7 @@ import {
   applyHistoryPageMeta,
   clearActiveHistoryLoading,
   createHistoryPrefetch,
+  EMPTY_THREAD_HISTORY_META,
   isActiveHistoryRequestCursor,
   keepOlderHistory,
   mergeOlderHistoryIntoProjection,
@@ -94,6 +95,43 @@ describe("threadHistoryMerge", () => {
     expect(prefetch("a", { ...page, historyCursor: null }, 450, 500, true)).toBe(false);
     expect(prefetch("a", page, 10, 0, true)).toBe(false);
     expect(prefetch("a", page, -4, 500, true)).toBe(true);
+  });
+  it("keeps the changed files of older turns, also through a reconnect", () => {
+    const turnRow = (index: number): OrchestrationV2ProjectedTurnItem => ({
+      ...row(index),
+      item: {
+        ...row(index).item,
+        type: "checkpoint",
+        checkpointId: `checkpoint-${index}` as never,
+        scopeId: "scope" as never,
+        files: [],
+      } as never,
+    });
+    const checkpoint = (index: number, additions: number) =>
+      ({
+        id: `checkpoint-${index}`,
+        files: [{ path: "a.ts", kind: "modified", additions, deletions: 0 }],
+      }) as unknown as (typeof v2Projection.checkpoints)[number];
+    const newest = checkpoint(2, 2);
+    const live = {
+      ...v2Projection,
+      turnItems: [turnRow(2).item],
+      visibleTurnItems: [turnRow(2)],
+      checkpoints: [newest],
+    };
+    const older = [checkpoint(0, 1), checkpoint(2, 99)];
+    const merged = mergeOlderHistoryIntoProjection(live, [turnRow(0), row(1)], older);
+    expect(merged.checkpoints).toEqual([older[0], newest]);
+    expect(mergeOlderHistoryIntoProjection(merged, [turnRow(0), row(1)], older)).toBe(merged);
+
+    const again = keepOlderHistory(live, null, {
+      projection: merged,
+      history: applyHistoryPageMeta(EMPTY_THREAD_HISTORY_META, {
+        nextCursor: null,
+        hasMoreHistory: false,
+      }),
+    });
+    expect(again?.projection.checkpoints).toEqual([older[0], newest]);
   });
   it("fills activity around partial messages in canonical order and preserves live edits", () => {
     const initial = { ...v2Projection, turnItems: [row(4).item], visibleTurnItems: [row(4)] };

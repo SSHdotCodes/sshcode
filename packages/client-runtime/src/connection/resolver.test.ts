@@ -427,7 +427,7 @@ describe("ConnectionResolver", () => {
       const error = yield* Effect.flip(broker.prepare(catalogEntry(target)));
 
       expect(error).toMatchObject({ reason: "unsupported" });
-      expect(error.message).toContain("This client is not supported");
+      expect(error.message).toContain("Update SSHCode on this device.");
     }),
   );
 

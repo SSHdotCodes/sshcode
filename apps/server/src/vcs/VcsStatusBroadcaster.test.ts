@@ -334,6 +334,42 @@ describe("VcsStatusBroadcaster", () => {
     }).pipe(Effect.provide(layerTestFor(state)));
   });
 
+  it.effect("forgets old folders nobody watches, and keeps watched ones", () => {
+    const state = {
+      currentLocalStatus: baseLocalStatus,
+      currentRemoteStatus: baseRemoteStatus,
+      localStatusCalls: 0,
+      remoteStatusCalls: 0,
+      localInvalidationCalls: 0,
+      remoteInvalidationCalls: 0,
+    };
+
+    return Effect.gen(function* () {
+      const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+      yield* broadcaster.getStatus({ cwd: "/watched" });
+      yield* broadcaster.getStatus({ cwd: "/finished" });
+      const opened = yield* Deferred.make<void>();
+      yield* Stream.runForEach(
+        broadcaster.streamStatus({ cwd: "/watched", includeRemote: false }),
+        () => Deferred.succeed(opened, undefined),
+      ).pipe(Effect.forkScoped);
+      yield* Deferred.await(opened);
+
+      // Every agent that works in its own workspace leaves one folder behind.
+      yield* Effect.forEach(
+        Array.from({ length: 300 }, (_, index) => `/workspace-${index}`),
+        (cwd) => broadcaster.refreshLocalStatus(cwd),
+        { discard: true },
+      );
+
+      const reads = state.localStatusCalls;
+      yield* broadcaster.getStatus({ cwd: "/watched" });
+      assert.equal(state.localStatusCalls, reads);
+      yield* broadcaster.getStatus({ cwd: "/finished" });
+      assert.equal(state.localStatusCalls, reads + 1);
+    }).pipe(Effect.scoped, Effect.provide(layerTestFor(state)));
+  });
+
   it.effect("refreshes a loaded cwd without reusing a previous branch's PR", () => {
     const state = {
       currentLocalStatus: baseLocalStatus,
@@ -437,6 +473,7 @@ describe("VcsStatusBroadcaster", () => {
               }
               return remoteStatusWithPr;
             }),
+          invalidateLocalStatus: () => Effect.void,
           invalidateStatus: () => Effect.void,
         }),
       ),
@@ -574,7 +611,8 @@ describe("VcsStatusBroadcaster", () => {
       });
       assert.equal(state.localStatusCalls, 2);
       assert.equal(state.remoteStatusCalls, 2);
-      assert.equal(state.localInvalidationCalls, 1);
+      // Before the fetch, and again after it.
+      assert.equal(state.localInvalidationCalls, 2);
       assert.equal(state.remoteInvalidationCalls, 1);
     }).pipe(Effect.provide(layerTestFor(state)));
   });
@@ -1018,6 +1056,116 @@ describe("VcsStatusBroadcaster", () => {
     }).pipe(Effect.provide(Layer.merge(layerTestFor(state), TestClock.layer())));
   });
 
+  it.effect("brings a checkout up to date at once when a full follower comes back", () => {
+    const state = {
+      currentLocalStatus: baseLocalStatus,
+      currentRemoteStatus: baseRemoteStatus,
+      localStatusCalls: 0,
+      remoteStatusCalls: 0,
+      automaticFetchInterval: Effect.succeed(Duration.minutes(1)),
+      localInvalidationCalls: 0,
+      remoteInvalidationCalls: 0,
+    };
+
+    return Effect.gen(function* () {
+      const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+      const follow = Effect.fnUntraced(function* (includeRemote: boolean) {
+        const scope = yield* Scope.make();
+        const following = yield* Deferred.make<void>();
+        yield* Stream.runForEach(broadcaster.streamStatus({ cwd: "/repo", includeRemote }), () =>
+          Deferred.succeed(following, undefined),
+        ).pipe(Effect.forkIn(scope));
+        yield* Deferred.await(following);
+        return Scope.close(scope, Exit.void);
+      });
+      const seconds = Effect.fnUntraced(function* (count: number) {
+        for (let second = 0; second < count; second++) yield* TestClock.adjust("1 second");
+      });
+      const leave = yield* follow(true);
+      yield* seconds(121);
+      assert.equal(state.remoteStatusCalls, 3);
+
+      // The chat leaves the screen: it keeps hearing of local changes, and nothing is polled.
+      const leaveHidden = yield* follow(false);
+      yield* leave;
+      yield* seconds(600);
+      assert.equal(state.remoteStatusCalls, 3);
+
+      const leaveAgain = yield* follow(true);
+      yield* leaveHidden;
+      yield* TestClock.adjust(0);
+      assert.equal(state.remoteStatusCalls, 4);
+
+      // A refresh follows the status anew. That neither polls more nor puts the poll off.
+      yield* seconds(40);
+      const leaveLast = yield* follow(true);
+      yield* leaveAgain;
+      yield* seconds(19);
+      assert.equal(state.remoteStatusCalls, 4);
+      yield* seconds(1);
+      assert.equal(state.remoteStatusCalls, 5);
+      yield* leaveLast;
+    }).pipe(Effect.provide(Layer.merge(layerTestFor(state), TestClock.layer())));
+  });
+
+  it.effect("a chat opened again shows files edited outside the app while nobody looked", () => {
+    const state = {
+      currentLocalStatus: baseLocalStatus,
+      currentRemoteStatus: baseRemoteStatus,
+      localStatusCalls: 0,
+      remoteStatusCalls: 0,
+      automaticFetchInterval: Effect.succeed(Duration.minutes(1)),
+      localInvalidationCalls: 0,
+      remoteInvalidationCalls: 0,
+    };
+
+    return Effect.gen(function* () {
+      const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+      const follow = Effect.fnUntraced(function* () {
+        const scope = yield* Scope.make();
+        const events: Array<VcsStatusStreamEvent> = [];
+        const following = yield* Deferred.make<void>();
+        yield* Stream.runForEach(broadcaster.streamStatus({ cwd: "/repo" }), (event) =>
+          Effect.sync(() => void events.push(event)).pipe(
+            Effect.andThen(Deferred.succeed(following, undefined)),
+          ),
+        ).pipe(Effect.forkIn(scope));
+        yield* Deferred.await(following);
+        return { events, leave: Scope.close(scope, Exit.void) };
+      });
+      const first = yield* follow();
+      yield* TestClock.adjust(0);
+      yield* first.leave;
+      const reads = state.localStatusCalls;
+
+      // Back a moment later: what was read then still counts.
+      yield* TestClock.adjust("20 seconds");
+      const second = yield* follow();
+      yield* TestClock.adjust(0);
+      yield* second.leave;
+      assert.equal(state.localStatusCalls, reads);
+
+      state.currentLocalStatus = {
+        ...baseLocalStatus,
+        hasWorkingTreeChanges: true,
+        workingTree: {
+          files: [{ path: "a.ts", insertions: 3, deletions: 0 }],
+          insertions: 3,
+          deletions: 0,
+        },
+      };
+      yield* TestClock.adjust("2 minutes");
+      const third = yield* follow();
+      yield* TestClock.adjust(0);
+      assert.deepEqual(
+        third.events.filter((event) => event._tag === "localUpdated"),
+        [{ _tag: "localUpdated", local: state.currentLocalStatus }],
+      );
+      assert.equal(state.localStatusCalls, reads + 1);
+      yield* third.leave;
+    }).pipe(Effect.provide(Layer.merge(layerTestFor(state), TestClock.layer())));
+  });
+
   // A push from a terminal moves ahead; a PR merged on the host moves ahead-of-default.
   it.effect.each([
     ["a push", { ...baseRemoteStatus, aheadCount: 1, aheadOfDefaultCount: 0 }],
@@ -1065,6 +1213,52 @@ describe("VcsStatusBroadcaster", () => {
     }).pipe(Effect.provide(Layer.merge(layerTestFor(state), TestClock.layer())));
   });
 
+  it.effect("tells an open chat that its folder is gone, and reads it once for that", () => {
+    const state = {
+      currentLocalStatus: baseLocalStatus,
+      currentRemoteStatus: baseRemoteStatus as VcsStatusRemoteResult | null,
+      localStatusCalls: 0,
+      remoteStatusCalls: 0,
+      automaticFetchInterval: Effect.succeed(Duration.minutes(1)),
+      localInvalidationCalls: 0,
+      remoteInvalidationCalls: 0,
+    };
+    return Effect.gen(function* () {
+      const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+      yield* broadcaster.getStatus({ cwd: "/repo" });
+      // Deleted before the chat is opened again: what is remembered still names its branch.
+      const gone: VcsStatusLocalResult = {
+        isRepo: false,
+        hasPrimaryRemote: false,
+        isDefaultRef: false,
+        refName: null,
+        hasWorkingTreeChanges: false,
+        workingTree: { files: [], insertions: 0, deletions: 0 },
+      };
+      state.currentLocalStatus = gone;
+      state.currentRemoteStatus = null;
+      const scope = yield* Scope.make();
+      const opened = yield* Deferred.make<void>();
+      const told = yield* Deferred.make<VcsStatusStreamEvent>();
+      yield* Stream.runForEach(broadcaster.streamStatus({ cwd: "/repo" }), (event) =>
+        event._tag === "snapshot"
+          ? Deferred.succeed(opened, undefined)
+          : event._tag === "localUpdated"
+            ? Deferred.succeed(told, event)
+            : Effect.void,
+      ).pipe(Effect.forkIn(scope));
+      yield* Deferred.await(opened);
+      yield* TestClock.adjust(Duration.minutes(1));
+      assert.isTrue(yield* Deferred.isDone(told));
+      assert.deepStrictEqual(yield* Deferred.await(told), { _tag: "localUpdated", local: gone });
+
+      const calls = state.localStatusCalls;
+      yield* TestClock.adjust(Duration.minutes(5));
+      assert.equal(state.localStatusCalls, calls);
+      yield* Scope.close(scope, Exit.void);
+    }).pipe(Effect.provide(Layer.merge(layerTestFor(state), TestClock.layer())));
+  });
+
   it.effect("publishes a switched branch without the previous branch's PR or a fetch", () => {
     const state = {
       currentLocalStatus: baseLocalStatus,
@@ -1099,6 +1293,56 @@ describe("VcsStatusBroadcaster", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTestFor(state)));
   });
 
+  it.effect("a poll that began before a branch switch never shows the old branch's PR", () =>
+    Effect.gen(function* () {
+      let local = baseLocalStatus;
+      const other: VcsStatusRemoteResult = { ...baseRemoteStatus, aheadCount: 2 };
+      const started = yield* Deferred.make<void>();
+      const finish = yield* Deferred.make<void>();
+      let polls = 0;
+      const layerTest = VcsStatusBroadcaster.layer.pipe(
+        Layer.provideMerge(NodeServices.layer),
+        Layer.provide(layerBackgroundPolicy(() => true)),
+        Layer.provide(
+          Layer.mock(GitWorkflowService.GitWorkflowService)({
+            localStatus: () => Effect.sync(() => local),
+            remoteStatus: () =>
+              Effect.suspend(() => {
+                polls += 1;
+                const status = local === baseLocalStatus ? remoteStatusWithPr : other;
+                return polls === 1
+                  ? Deferred.succeed(started, undefined).pipe(
+                      Effect.andThen(Deferred.await(finish)),
+                      Effect.as(status),
+                    )
+                  : Effect.succeed(status);
+              }),
+            invalidateLocalStatus: () => Effect.void,
+            invalidateRemoteStatus: () => Effect.void,
+          }),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+        const remotes: Array<VcsStatusRemoteResult | null> = [];
+        const updated = yield* Deferred.make<void>();
+        yield* Stream.runForEach(broadcaster.streamStatus({ cwd: "/repo" }), (event) => {
+          if (event._tag === "localUpdated") return Effect.void;
+          remotes.push(event.remote);
+          return event._tag === "remoteUpdated"
+            ? Deferred.succeed(updated, undefined)
+            : Effect.void;
+        }).pipe(Effect.forkScoped);
+        yield* Deferred.await(started);
+        local = { ...baseLocalStatus, refName: "feature/other" };
+        yield* broadcaster.publishSwitchedRef("/repo");
+        yield* Deferred.succeed(finish, undefined);
+        yield* Deferred.await(updated);
+        assert.deepEqual(remotes, [null, null, other]);
+      }).pipe(Effect.provide(layerTest));
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("an explicit refresh reads local totals after the fetch", () => {
     const state: Parameters<typeof layerTestFor>[0] = {
       currentLocalStatus: baseLocalStatus,
@@ -1131,6 +1375,69 @@ describe("VcsStatusBroadcaster", () => {
       assert.deepStrictEqual(status.branchChanges, fetchedLocal.branchChanges);
     }).pipe(Effect.provide(layerTestFor(state)));
   });
+
+  it.effect.each(["an explicit refresh", "a branch switch"] as const)(
+    "%s that read the files before an agent's last edit does not hide that edit",
+    (reader) =>
+      Effect.gen(function* () {
+        const changed = (insertions: number): VcsStatusLocalResult => ({
+          ...baseLocalStatus,
+          hasWorkingTreeChanges: insertions > 0,
+          workingTree: { files: [], insertions, deletions: 0 },
+        });
+        const slowStarted = yield* Deferred.make<void>();
+        const finishSlow = yield* Deferred.make<void>();
+        let insertions = 0;
+        let holdNext = false;
+        const layerTest = VcsStatusBroadcaster.layer.pipe(
+          Layer.provideMerge(NodeServices.layer),
+          Layer.provide(layerBackgroundPolicy(() => true)),
+          Layer.provide(
+            Layer.mock(GitWorkflowService.GitWorkflowService)({
+              localStatus: () =>
+                Effect.suspend(() => {
+                  const status = changed(insertions);
+                  if (!holdNext) return Effect.succeed(status);
+                  holdNext = false;
+                  return Deferred.succeed(slowStarted, undefined).pipe(
+                    Effect.andThen(Deferred.await(finishSlow)),
+                    Effect.as(status),
+                  );
+                }),
+              remoteStatus: () => Effect.succeed(baseRemoteStatus),
+              invalidateLocalStatus: () => Effect.void,
+              invalidateRemoteStatus: () => Effect.void,
+              invalidateStatus: () => Effect.void,
+            }),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+          const shown = broadcaster.streamStatus({ cwd: "/repo", includeRemote: false }).pipe(
+            Stream.runHead,
+            Effect.map((event) =>
+              Option.isSome(event) && event.value._tag === "snapshot"
+                ? event.value.local.workingTree.insertions
+                : undefined,
+            ),
+          );
+          assert.equal(yield* shown, 0);
+          holdNext = true;
+          const slow = yield* (
+            reader === "a branch switch"
+              ? broadcaster.publishSwitchedRef("/repo")
+              : broadcaster.refreshStatus("/repo")
+          ).pipe(Effect.forkScoped);
+          yield* Deferred.await(slowStarted);
+          insertions = 7;
+          yield* broadcaster.refreshLocalStatus("/repo");
+          assert.equal(yield* shown, 7);
+          yield* Deferred.succeed(finishSlow, undefined);
+          yield* Fiber.join(slow);
+          assert.equal(yield* shown, 7);
+        }).pipe(Effect.provide(layerTest));
+      }).pipe(Effect.scoped),
+  );
 
   it("backs off remote refresh failures exponentially and honors larger configured intervals", () => {
     assert.equal(
@@ -1175,6 +1482,54 @@ describe("VcsStatusBroadcaster", () => {
       interruptionCount: 0,
     });
   });
+
+  it.effect(
+    "an explicit refresh does not take totals an agent's turn end read during the fetch",
+    () =>
+      Effect.gen(function* () {
+        const fetchStarted = yield* Deferred.make<void>();
+        const finishFetch = yield* Deferred.make<void>();
+        const beforeFetch: VcsStatusLocalResult = {
+          ...baseLocalStatus,
+          branchChanges: { baseRef: "origin/main", insertions: 7, deletions: 0 },
+        };
+        const afterFetch: VcsStatusLocalResult = {
+          ...baseLocalStatus,
+          branchChanges: { baseRef: "origin/main", insertions: 0, deletions: 0 },
+        };
+        let current = beforeFetch;
+        // Git status answers are kept for a second.
+        let kept: VcsStatusLocalResult | undefined;
+        const forget = Effect.sync(() => {
+          kept = undefined;
+        });
+        const layerTest = VcsStatusBroadcaster.layer.pipe(
+          Layer.provideMerge(NodeServices.layer),
+          Layer.provide(layerBackgroundPolicy(() => true)),
+          Layer.provide(
+            Layer.mock(GitWorkflowService.GitWorkflowService)({
+              localStatus: () => Effect.sync(() => (kept ??= current)),
+              remoteStatus: () =>
+                Deferred.succeed(fetchStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(finishFetch)),
+                  Effect.as(baseRemoteStatus),
+                ),
+              invalidateLocalStatus: () => forget,
+              invalidateStatus: () => forget,
+            }),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+          const refresh = yield* broadcaster.refreshStatus("/repo").pipe(Effect.forkScoped);
+          yield* Deferred.await(fetchStarted);
+          yield* broadcaster.refreshLocalStatus("/repo");
+          current = afterFetch;
+          yield* Deferred.succeed(finishFetch, undefined);
+          assert.deepEqual((yield* Fiber.join(refresh)).branchChanges, afterFetch.branchChanges);
+        }).pipe(Effect.provide(layerTest));
+      }).pipe(Effect.scoped),
+  );
 
   it.effect("does not start automatic remote refreshes without foreground client demand", () => {
     const state = {

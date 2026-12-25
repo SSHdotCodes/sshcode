@@ -1,6 +1,8 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as PlatformError from "effect/PlatformError";
@@ -164,6 +166,42 @@ describe("DesktopShellEnvironment", () => {
         assert.deepEqual(commands, ["/usr/local/bin/fish"]);
         assert.equal(env.PATH, "/home/test/.local/bin:/usr/bin");
       }),
+  );
+
+  it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "keeps the login shell PATH when a startup file leaves a program running",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-shell-env-" });
+        const shell = `${directory}/shell`;
+        // Called as `shell -ilc <command>`; the program keeps the shell's output open.
+        yield* fileSystem.writeFileString(
+          shell,
+          '#!/bin/sh\nPATH="/from/startup-file:$PATH"\nexport PATH\nsleep 30 &\neval "$2"\n',
+        );
+        yield* fileSystem.chmod(shell, 0o755);
+        const env: NodeJS.ProcessEnv = { SHELL: shell, PATH: "/usr/bin:/bin" };
+        const layerEnvironment = Layer.succeed(
+          DesktopEnvironment.DesktopEnvironment,
+          DesktopEnvironment.DesktopEnvironment.of({
+            platform: "linux",
+          } as DesktopEnvironment.DesktopEnvironment["Service"]),
+        );
+
+        yield* withProcessEnv(
+          env,
+          Effect.gen(function* () {
+            const shellEnvironment = yield* DesktopShellEnvironment.DesktopShellEnvironment;
+            yield* shellEnvironment.installIntoProcess;
+          }).pipe(
+            Effect.provide(DesktopShellEnvironment.layer.pipe(Layer.provide(layerEnvironment))),
+          ),
+        );
+
+        assert.equal(env.PATH, "/from/startup-file:/usr/bin:/bin");
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    20_000,
   );
 
   it.effect("tries the account shell before the platform fallback when SHELL has no PATH", () =>

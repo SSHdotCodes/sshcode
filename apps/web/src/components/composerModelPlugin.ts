@@ -1,11 +1,17 @@
+import { Extension } from "@tiptap/core";
 import { Plugin, type EditorState } from "@tiptap/pm/state";
 import { collectComposerPromptInlineTokens } from "~/composer-editor-mentions";
 import { serializeEditorDoc } from "~/composer-rich-text-doc";
 
-export function modelMentionTransaction(
-  state: EditorState,
-  exists: (instanceId: string, model: string) => boolean,
-) {
+type ModelExists = (instanceId: string, model: string) => boolean;
+
+declare module "@tiptap/core" {
+  interface Storage {
+    composerModelMentions: { exists: ModelExists };
+  }
+}
+
+export function modelMentionTransaction(state: EditorState, exists: ModelExists) {
   const type = state.schema.nodes["composer-model"];
   if (!type) return null;
   const tr = state.tr;
@@ -56,12 +62,33 @@ export function modelMentionTransaction(
   return tr.docChanged ? tr : null;
 }
 
-export function composerModelPlugin(exists: (instanceId: string, model: string) => boolean) {
-  return new Plugin({
-    appendTransaction(transactions, _, state) {
-      return transactions.some((tr) => tr.docChanged)
-        ? modelMentionTransaction(state, exists)
-        : null;
-    },
-  });
+/** Turns the name of a model into its chip, and a chip whose model is gone back into its name. */
+export const ComposerModelMentionsExtension = Extension.create<
+  Record<string, never>,
+  { exists: ModelExists }
+>({
+  name: "composerModelMentions",
+  addStorage() {
+    return { exists: () => false };
+  },
+  addProseMirrorPlugins() {
+    const { storage } = this;
+    return [
+      new Plugin({
+        appendTransaction(transactions, _, state) {
+          return transactions.some((tr) => tr.docChanged)
+            ? modelMentionTransaction(state, storage.exists)
+            : null;
+        },
+      }),
+    ];
+  },
+});
+
+/** Which models there are now, for an editor that stays while its computer changes. */
+export function setComposerModelExists(
+  editor: { readonly storage: { composerModelMentions: { exists: ModelExists } } },
+  exists: ModelExists,
+): void {
+  editor.storage.composerModelMentions.exists = exists;
 }

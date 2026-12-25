@@ -41,9 +41,14 @@ it("has the main window's corrector check a chat window's words", async () => {
 });
 
 it("leaves a word unchecked when no main window answers", async () => {
-  mainCorrector = null;
+  main.correct.mockReturnValueOnce(new Promise(() => {}));
   const givingUp = new AbortController();
   const answer = mainWindowCorrector().correct(request, givingUp.signal);
   givingUp.abort();
   expect(await answer).toBeNull();
+});
+
+it("goes on at once while the main window's corrector still loads", async () => {
+  mainCorrector = null;
+  expect(await mainWindowCorrector().correct(request)).toBeNull();
 });

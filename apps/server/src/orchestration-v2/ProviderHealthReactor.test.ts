@@ -10,6 +10,7 @@ import {
   type ServerProvider,
   type ServerProviderRecentFailure,
   activeProviderFailure,
+  failureModels,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -568,6 +569,64 @@ it.effect(
     }),
 );
 
+// With many chats on one account, others still write their answers and run their commands when
+// one of them is told that the limit is reached.
+it.effect("only work that began after a failure shows that it is over", () =>
+  Effect.gen(function* () {
+    const done = yield* Deferred.make<void>();
+    // The kind of each failure marked, and the run whose work cleared it.
+    const calls: Array<string | undefined> = [];
+    let recorded: string | undefined;
+    let provider = {
+      instanceId,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      enabled: true,
+      models: [],
+    } as unknown as ServerProvider;
+    const began = (seconds: number) => DateTime.add(at, { seconds });
+    const work = (type: string, startedAt: DateTime.Utc, run: string) =>
+      ({
+        ...errorItem({ class: "usage_limit" }),
+        runId: RunId.make(run),
+        payload: {
+          ...errorItem({ class: "usage_limit" }).payload,
+          runId: RunId.make(run),
+          type,
+          status: "running",
+          text: "working...",
+          startedAt,
+        },
+      }) as unknown as OrchestrationV2DomainEvent;
+    const completed = runUpdated("completed");
+    const dependencies = Layer.mergeAll(
+      Layer.mock(Orchestrator.OrchestratorV2)({
+        streamDomainEvents: Stream.fromIterable([
+          runUpdated("running"),
+          errorItem({ class: "usage_limit" }),
+          work("command_execution", began(-600), "a"),
+          work("assistant_message", began(-3), "b"),
+          { ...completed, payload: { ...completed.payload, startedAt: began(-600) } } as never,
+          work("reasoning", began(2), "c"),
+        ]).pipe(Stream.ensuring(Deferred.succeed(done, undefined))),
+      }),
+      Layer.mock(ProviderRegistry)({
+        getProviders: Effect.sync(() => [provider]),
+        recordModelHealthEvent: (event) => Effect.sync(() => void (recorded = event.runId)),
+        setModelUnavailable: () => Effect.void,
+        setProviderRecentFailure: ({ failure }) =>
+          Effect.sync(() => {
+            calls.push(failure?.kind ?? recorded);
+            const { recentFailure: _before, ...rest } = provider;
+            provider = failure === null ? rest : { ...rest, recentFailure: failure };
+          }),
+      }),
+    );
+    yield* Layer.build(healthLayer.pipe(Layer.provide(dependencies)));
+    yield* Deferred.await(done);
+    expect(calls).toEqual(["usage_limit", "c"]);
+  }),
+);
+
 describe("providerHealthUpdate", () => {
   it.each([
     ["billing_error", "Budget exhausted.", "2026-11-04T02:00:00.000Z"],
@@ -598,6 +657,89 @@ describe("providerHealthUpdate", () => {
     expect(
       providerHealthUpdate(errorItem({ class: failure.class, message: failure.message })),
     ).toBeNull();
+  });
+
+  describe("a failure about some models only", () => {
+    const providerOf = (driver: string, slugs: ReadonlyArray<string>) =>
+      ({
+        instanceId,
+        driver: ProviderDriverKind.make(driver),
+        models: slugs.map((slug) => ({ slug, name: slug, isCustom: false, capabilities: null })),
+      }) as unknown as ServerProvider;
+    const makers = ["deepseek/chat", "deepseek/reasoner", "openrouter/qwen/coder"];
+    const refused = { class: "authentication_error", message: "Invalid API key" } as const;
+
+    it.each([
+      ["a refused key", refused],
+      ["an empty balance", { class: "provider_error", message: "Insufficient balance" }],
+      ["a rate limit", { class: "usage_limit", message: "Too many requests" }],
+    ] as const)("leaves a program's other makers working after %s", (_name, failure) => {
+      const update = providerHealthUpdate(errorItem(failure), {
+        provider: providerOf("opencode", makers),
+        model: "deepseek/chat",
+      });
+      expect(failureModels(update!.failure!)).toEqual(["deepseek/chat", "deepseek/reasoner"]);
+      const snapshot = { recentFailure: update!.failure! };
+      const now = DateTime.toEpochMillis(at);
+      expect(activeProviderFailure(snapshot, now, "deepseek/reasoner")).not.toBeNull();
+      expect(activeProviderFailure(snapshot, now, "openrouter/qwen/coder")).toBeNull();
+      expect(activeProviderFailure(snapshot, now)).toBeNull();
+    });
+
+    it("names the maker whose key was refused, and asks for another key", () => {
+      const provider = providerOf("opencode", makers);
+      const named = {
+        ...provider,
+        models: provider.models.map((model) => ({ ...model, subProvider: "DeepSeek" })),
+      };
+      for (const [from, maker] of [
+        [provider, "deepseek"],
+        [named, "DeepSeek"],
+      ] as const)
+        expect(
+          providerHealthUpdate(errorItem(refused), { provider: from, model: "deepseek/chat" })
+            ?.failure,
+        ).toMatchObject({ keyRefused: true, message: `${maker}: API key refused. Replace it.` });
+      // A sign-in that ended is not a refused key.
+      expect(
+        providerHealthUpdate(errorItem({ class: "authentication_error", message: "Unauthorized" }))
+          ?.failure,
+      ).not.toHaveProperty("keyRefused");
+    });
+
+    it("stops the whole program when all its models share the key", () => {
+      for (const provider of [
+        providerOf("opencode", ["deepseek/chat", "deepseek/reasoner"]),
+        // A slash in another program's model id names no key of its own.
+        providerOf("cursor", makers),
+      ])
+        expect(
+          failureModels(
+            providerHealthUpdate(errorItem(refused), { provider, model: "deepseek/chat" })!
+              .failure!,
+          ),
+        ).toBeUndefined();
+    });
+
+    it("keeps the account for its other models when the plan lacks one", () => {
+      const context = { provider: providerOf("codex", ["gpt-a", "gpt-b"]), model: "gpt-a" };
+      expect(
+        providerHealthUpdate(
+          errorItem({
+            class: "subscription_error",
+            message: "The 'gpt-a' model is not supported when using Codex with a ChatGPT account.",
+          }),
+          context,
+        )?.failure?.onlyModels,
+      ).toEqual(["gpt-a"]);
+      // No plan at all says nothing about a model.
+      expect(
+        providerHealthUpdate(
+          errorItem({ class: "subscription_error", message: "Paid plan required." }),
+          context,
+        )?.failure,
+      ).not.toHaveProperty("onlyModels");
+    });
   });
 
   it("uses a reported billing reset and bounds failures with no reset", () => {

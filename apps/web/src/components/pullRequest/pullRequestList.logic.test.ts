@@ -1,4 +1,4 @@
-import { SourceControlProviderKind } from "@t3tools/contracts";
+import { pullRequestAuthorFilterValue, SourceControlProviderKind } from "@t3tools/contracts";
 import type {
   EnvironmentId,
   ProjectId,
@@ -548,6 +548,16 @@ describe("narrowing rows by the filters a host may not have applied", () => {
     expect(narrow({ author: "hubot" })).toEqual([4]);
   });
 
+  it("keeps an app's rows under the name its author filter carries", () => {
+    const actor = { login: "dependabot", name: null, avatarUrl: null };
+    const byApp = entry({ number: 28, author: { ...actor, isBot: true } });
+    const byPerson = entry({ number: 29, author: { ...actor, login: "octocat" } });
+    expect(pullRequestAuthorFilterValue(byApp.author!)).toBe("app/dependabot");
+    expect(pullRequestAuthorFilterValue(byPerson.author!)).toBe("octocat");
+    expect(matchesPullRequestFilters(byApp, { author: "app/dependabot" })).toBe(true);
+    expect(matchesPullRequestFilters(byPerson, { author: "app/dependabot" })).toBe(false);
+  });
+
   it("resolves author:me to the given viewer, case-insensitively", () => {
     const mine = entry({ number: 30, author: { login: "Bilal", name: null, avatarUrl: null } });
     const theirs = entry({ number: 31, author: { login: "Hubot", name: null, avatarUrl: null } });
@@ -647,6 +657,14 @@ describe("reading qualifiers out of a typed query", () => {
     });
   });
 
+  it("takes GitHub's own is:draft and is:pr instead of looking for labels of that name", () => {
+    expect(parsePullRequestQuery("is:pr is:draft parser")).toEqual({
+      text: "parser",
+      filters: { draft: "only" },
+    });
+    expect(parsePullRequestQuery("-is:draft").filters).toEqual({ draft: "hide" });
+  });
+
   it("leaves an unknown value and a stray colon as text, and reads an unknown key as a label", () => {
     const parsed = parsePullRequestQuery("milestone:v2 draft:maybe status: parser");
     expect(parsed.filters).toEqual({ labels: [["milestone:v2"]] });
@@ -739,6 +757,15 @@ describe("ranking what a search found", () => {
   it("answers a number with the pull request that has it, and nothing else", () => {
     expect(scorePullRequestMatch(row({ number: 42 }), "#42")).toBe(100);
     expect(scorePullRequestMatch(row({ number: 42 }), "43")).toBe(0);
+  });
+
+  it("knows a number the row shows from one the host found elsewhere", () => {
+    // Rows at 10 or below say they matched in the description.
+    const titled = row({ number: 7, title: "Holidays for 2027" });
+    expect(scorePullRequestMatch(titled, "2027")).toBeGreaterThan(10);
+    expect(scorePullRequestMatch(row({ number: 420 }), "#42")).toBeGreaterThan(10);
+    const exact = row({ number: 2027, title: "Something else" });
+    expect(rankPullRequestMatches([titled, exact], "2027")).toEqual([exact, titled]);
   });
 
   it("keeps recency where nothing tells two results apart", () => {

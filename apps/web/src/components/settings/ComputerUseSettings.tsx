@@ -1,3 +1,4 @@
+import { privateNameNow } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import {
   computerUseAvailabilityLabel,
@@ -49,7 +50,7 @@ export function ComputerUseSettingsPanel() {
       <SettingsPageContainer>
         <p className="px-3 py-6 text-sm text-muted-foreground sm:px-4">
           {scope.kind === "environment"
-            ? `Reconnect ${scope.label} to manage computer use.`
+            ? `Reconnect ${privateNameNow("Computer", scope.environmentId, scope.label)} to manage computer use.`
             : "Connect a computer to manage computer use."}
         </p>
       </SettingsPageContainer>
@@ -266,6 +267,7 @@ function ComputerUseEnvironmentSettings({
 
       <SettingsSection {...searchableSetting("computer-use")}>
         <SettingsRow
+          serverScoped
           title="Enable Computer use"
           description="Agents can control apps on this computer. Off until you turn it on."
           control={
@@ -295,7 +297,7 @@ function ComputerUseEnvironmentSettings({
             disabled={busy}
             onClick={() => void runAction("refresh")}
           >
-            Retry
+            Try again
           </Button>
         </div>
       ) : null}
@@ -383,6 +385,7 @@ function ComputerUseEnvironmentSettings({
 
           <SettingsSection title="App access">
             <SettingsRow
+              serverScoped
               title="Blocked apps"
               description="Agents never touch these apps. One app identifier per line, or empty to allow every app."
               control={

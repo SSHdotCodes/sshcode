@@ -68,3 +68,31 @@ export const revertCodexThread = Effect.fn("revertCodexThread")(function* (
     ? yield* client.request("thread/read", { threadId, includeTurns: false })
     : yield* client.request("thread/revert", { threadId, beforeTurnId });
 });
+
+/** The turn a thread held before one of its turns, or its newest when none is given. */
+export const codexTurnBefore = Effect.fn("codexTurnBefore")(function* (
+  client: Pick<CodexClient.CodexAppServerClient["Service"], "request">,
+  threadId: string,
+  turnId: string | undefined,
+) {
+  let found = turnId === undefined;
+  let cursor: string | null = null;
+  const visited = new Set<string | null>();
+  while (!visited.has(cursor)) {
+    visited.add(cursor);
+    const page: CodexSchema.V2ThreadTurnsListResponse = yield* client.request("thread/turns/list", {
+      threadId,
+      cursor,
+      limit: 100,
+      sortDirection: "desc",
+      itemsView: "summary",
+    });
+    for (const turn of page.data) {
+      if (found) return turn.id;
+      found = turn.id === turnId;
+    }
+    cursor = page.nextCursor ?? null;
+    if (cursor === null) break;
+  }
+  return undefined;
+});

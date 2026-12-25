@@ -7,8 +7,9 @@ import {
   FILL_PREVIEW_VIEWPORT,
   ThreadId,
 } from "@t3tools/contracts";
-import { act, createElement, Profiler } from "react";
+import { act, Activity, createElement, Profiler } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import * as Cause from "effect/Cause";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const mocks = vi.hoisted(() => ({
@@ -19,6 +20,17 @@ const mocks = vi.hoisted(() => ({
   setAnnotationSendEnabled: vi.fn(async (): Promise<void> => undefined),
   cancelPickElement: vi.fn(async () => undefined),
   submittedUrl: null as ((url: string) => void) | null,
+  openExternal: vi.fn(async (_url: string): Promise<void> => undefined),
+  openInBrowser: null as (() => void) | null,
+  openDownload: null as (() => void) | null,
+  zoomIn: null as (() => void) | null,
+  adjust: vi.fn((_request: { input: { zoomFactor?: number } }) => new Promise<never>(() => {})),
+  deviceToolbar: null as {
+    readonly aspectRatio: number | null;
+    readonly onAspectRatioChange: (ratio: number | null) => void;
+  } | null,
+  /** The tab runs in the computer's own browser and streams here. */
+  serverPage: null as { readonly url: string; readonly download?: object } | null,
   emptyStateUrl: null as ((url: string) => void) | null,
   togglePictureInPicture: null as (() => void) | null,
   toggleNativePictureInPicture: null as (() => void) | null,
@@ -33,6 +45,7 @@ const mocks = vi.hoisted(() => ({
   addPreviewAnnotation: vi.fn(),
   addImage: vi.fn(),
   toggleAnnotation: null as (() => void) | null,
+  pickPressed: false,
   pictureInPicture: false,
   showEmptyState: false,
   loading: false,
@@ -40,6 +53,10 @@ const mocks = vi.hoisted(() => ({
   recordingTabIds: new Set<string>(),
   recordingRuntimeTabId: null as string | null,
   recordVisitForThread: vi.fn(),
+  unreachable: false,
+  moveTab: null as (() => void) | null,
+  openSession: vi.fn(),
+  openBrowser: vi.fn(),
 }));
 
 const EMPTY_HISTORY: never[] = [];
@@ -105,7 +122,7 @@ vi.mock("~/composerDraftStore", () => ({
 }));
 
 vi.mock("~/localApi", () => ({
-  ensureLocalApi: vi.fn(),
+  readLocalApi: () => ({ shell: { openExternal: mocks.openExternal } }),
 }));
 
 vi.mock("~/previewStateStore", () => ({
@@ -135,15 +152,46 @@ vi.mock("~/previewStateStore", () => ({
           "tab-1": {
             threadId: "thread-1",
             tabId: "tab-1",
-            navStatus: {
-              _tag: "Success",
-              url: "http://example.com/",
-              title: "Example",
-            },
+            ...(mocks.serverPage
+              ? {
+                  runtime: "server",
+                  viewport: { _tag: "freeform", width: 800, height: 400 },
+                }
+              : {}),
+            navStatus: mocks.serverPage
+              ? {
+                  _tag: mocks.serverPage.download ? "LoadFailed" : "Success",
+                  title: "",
+                  ...mocks.serverPage,
+                }
+              : mocks.unreachable
+                ? {
+                    _tag: "LoadFailed",
+                    url: "http://example.com/",
+                    title: "",
+                    code: -105,
+                    description: "ERR_NAME_NOT_RESOLVED",
+                  }
+                : {
+                    _tag: "Success",
+                    url: "http://example.com/",
+                    title: "Example",
+                  },
             canGoBack: false,
             canGoForward: false,
             updatedAt: "2026-07-13T00:00:00.000Z",
           },
+          ...(mocks.serverPage
+            ? {
+                "tab-2": {
+                  threadId: "thread-1",
+                  tabId: "tab-2",
+                  runtime: "server",
+                  viewport: { _tag: "freeform", width: 500, height: 500 },
+                  navStatus: { _tag: "Success", title: "", ...mocks.serverPage },
+                },
+              }
+            : {}),
         },
   }),
 }));
@@ -155,11 +203,11 @@ vi.mock("~/state/environments", () => ({
 }));
 
 vi.mock("~/state/preview", () => ({
-  previewEnvironment: { open: {}, close: {}, resize: {} },
+  previewEnvironment: { open: {}, close: {}, resize: {}, adjust: "adjust" },
 }));
 
 vi.mock("~/state/use-atom-command", () => ({
-  useAtomCommand: () => vi.fn(),
+  useAtomCommand: (command: unknown) => (command === "adjust" ? mocks.adjust : vi.fn()),
 }));
 
 vi.mock("~/browser/browserRecording", () => ({
@@ -207,9 +255,16 @@ vi.mock("~/previewMiniPlayerStore", () => {
 
 vi.mock("~/rightPanelStore", () => ({
   useRightPanelStore: {
-    getState: () => ({ close: mocks.closeRightPanel }),
+    getState: () => ({ close: mocks.closeRightPanel, openBrowser: mocks.openBrowser }),
   },
 }));
+
+vi.mock("~/browser/previewRuntime", () => ({
+  alternatePreviewRuntime: () => (mocks.unreachable ? "server" : null),
+  useRendersServerTabNatively: () => false,
+}));
+vi.mock("./openPreviewSession", () => ({ openPreviewSession: mocks.openSession }));
+vi.mock("./closePreviewSession", () => ({ closePreviewSession: vi.fn(async () => undefined) }));
 
 vi.mock("~/components/ui/toast", () => ({
   stackedThreadToast: vi.fn(),
@@ -232,19 +287,24 @@ vi.mock("./previewBridge", () => ({
 vi.mock("./PreviewChromeRow", () => ({
   PreviewChromeRow: (props: {
     onSubmit: (url: string) => void;
+    onOpenInBrowser?: () => void;
     onPickElement?: () => void;
+    pickActive?: boolean;
     onPictureInPicture?: () => void;
     pictureInPicture?: boolean;
     trailingActions?: {
-      props: { actions?: { toggleNativePictureInPicture?: () => void } };
+      props: { actions?: { toggleNativePictureInPicture?: () => void; zoomIn?: () => void } };
     };
   }) => {
     mocks.submittedUrl = props.onSubmit;
+    mocks.openInBrowser = props.onOpenInBrowser ?? null;
     mocks.toggleAnnotation = props.onPickElement ?? null;
+    mocks.pickPressed = props.pickActive ?? false;
     mocks.togglePictureInPicture = props.onPictureInPicture ?? null;
     mocks.toggleNativePictureInPicture =
       props.trailingActions?.props.actions?.toggleNativePictureInPicture ?? null;
     mocks.pictureInPicturePressed = props.pictureInPicture ?? false;
+    mocks.zoomIn = props.trailingActions?.props.actions?.zoomIn ?? null;
     return null;
   },
 }));
@@ -261,7 +321,24 @@ vi.mock("./PreviewMoreMenu", () => ({
     return null;
   },
 }));
-vi.mock("./PreviewUnreachable", () => ({ PreviewUnreachable: () => null }));
+vi.mock("~/state/previewStream", () => ({ usePreviewStreamAccess: () => null }));
+vi.mock("~/browser/BrowserDeviceToolbar", () => ({
+  BrowserDeviceToolbar: (props: NonNullable<typeof mocks.deviceToolbar>) => {
+    mocks.deviceToolbar = props;
+    return null;
+  },
+}));
+vi.mock("~/browser/ServerBrowserSurface", () => ({ ServerBrowserSurface: () => null }));
+vi.mock("./PreviewUnreachable", () => ({
+  PreviewFileNotShown: (props: { onOpen: () => void }) => {
+    mocks.openDownload = props.onOpen;
+    return null;
+  },
+  PreviewUnreachable: (props: { move?: { onMove: () => void } }) => {
+    mocks.moveTab = props.move?.onMove ?? null;
+    return null;
+  },
+}));
 vi.mock("./ZoomIndicator", () => ({ ZoomIndicator: () => null }));
 vi.mock("./AgentBrowserCursor", () => ({
   AgentBrowserCursor: () => createElement("agent-cursor"),
@@ -365,6 +442,15 @@ describe("PreviewView navigation", () => {
     vi.mocked(toastManager.add).mockClear();
     mocks.addImage.mockClear();
     mocks.toggleAnnotation = null;
+    mocks.pickPressed = false;
+    mocks.unreachable = false;
+    mocks.openExternal.mockClear();
+    mocks.openInBrowser = null;
+    mocks.openDownload = null;
+    mocks.serverPage = null;
+    mocks.moveTab = null;
+    mocks.openSession.mockReset();
+    mocks.openBrowser.mockClear();
     mocks.pictureInPicture = false;
     mocks.showEmptyState = false;
     mocks.loading = false;
@@ -681,6 +767,108 @@ describe("PreviewView navigation", () => {
       await act(async () => finishUpdate!());
       expect(mocks.pickElement).not.toHaveBeenCalled();
       expect(mocks.addPreviewAnnotation).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("releases the pick button when the chat is left in the middle of a pick", async () => {
+    mocks.pickElement.mockImplementation(() => new Promise(() => undefined));
+    const document = installTestDom();
+    const { createRoot } = await import("react-dom/client");
+    const root = createRoot(document.createElement("div") as unknown as Element);
+    // A chat that is left stays mounted but hidden, and shows its old state on return.
+    const view = (mode: "visible" | "hidden") => (
+      <Activity mode={mode}>
+        <PreviewView threadRef={TEST_THREAD_REF} tabId="tab-1" visible={mode === "visible"} />
+      </Activity>
+    );
+    try {
+      await act(async () => root.render(view("visible")));
+      await act(async () => mocks.toggleAnnotation?.());
+      expect(mocks.pickPressed).toBe(true);
+
+      await act(async () => root.render(view("hidden")));
+      expect(mocks.cancelPickElement).toHaveBeenCalledWith(TEST_RUNTIME_TAB_ID);
+      await act(async () => root.render(view("visible")));
+      expect(mocks.pickPressed).toBe(false);
+    } finally {
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("moves a page that cannot be reached only once on a double click", async () => {
+    mocks.unreachable = true;
+    const opened: Array<(result: unknown) => void> = [];
+    mocks.openSession.mockImplementation(() => new Promise((resolve) => opened.push(resolve)));
+    renderToStaticMarkup(<PreviewView threadRef={TEST_THREAD_REF} tabId="tab-1" visible />);
+
+    mocks.moveTab?.();
+    mocks.moveTab?.();
+    expect(mocks.openSession).toHaveBeenCalledTimes(1);
+
+    // A move that failed can be tried again.
+    opened[0]!({ _tag: "Failure", cause: Cause.fail(new Error("no browser")) });
+    await vi.waitFor(() => expect(toastManager.add).toHaveBeenCalled());
+    mocks.moveTab?.();
+    expect(mocks.openSession).toHaveBeenCalledTimes(2);
+  });
+
+  it("opens another computer's own page at that computer's address in the system browser", () => {
+    const show = () =>
+      renderToStaticMarkup(<PreviewView threadRef={TEST_THREAD_REF} tabId="tab-1" visible />);
+
+    mocks.serverPage = { url: "http://localhost:5173/app?x=1#top" };
+    show();
+    mocks.openInBrowser?.();
+    expect(mocks.openExternal).toHaveBeenLastCalledWith("http://172.25.85.75:5173/app?x=1#top");
+
+    mocks.serverPage = {
+      url: "http://localhost:5173/report.pdf",
+      download: { id: "download-1", fileName: "report.pdf" },
+    };
+    show();
+    mocks.openDownload?.();
+    expect(mocks.openExternal).toHaveBeenLastCalledWith("http://172.25.85.75:5173/report.pdf");
+
+    mocks.serverPage = { url: "https://example.com/" };
+    show();
+    mocks.openInBrowser?.();
+    expect(mocks.openExternal).toHaveBeenLastCalledWith("https://example.com/");
+  });
+
+  it("counts each zoom step of a streamed tab, also those pressed before the first is through", () => {
+    mocks.adjust.mockClear();
+    mocks.serverPage = { url: "https://example.com/" };
+    renderToStaticMarkup(<PreviewView threadRef={TEST_THREAD_REF} tabId="tab-1" visible />);
+
+    mocks.zoomIn?.();
+    mocks.zoomIn?.();
+    mocks.zoomIn?.();
+    expect(mocks.adjust.mock.calls.map(([request]) => request.input.zoomFactor)).toEqual([
+      1.1, 1.25, 1.5,
+    ]);
+  });
+
+  it("keeps the proportions of only the streamed tab they were locked in", async () => {
+    mocks.serverPage = { url: "https://example.com/" };
+    const document = installTestDom();
+    const { createRoot } = await import("react-dom/client");
+    const root = createRoot(document.createElement("div") as unknown as Element);
+    const show = (tabId: string) =>
+      act(async () =>
+        root.render(<PreviewView threadRef={TEST_THREAD_REF} tabId={tabId} visible />),
+      );
+    try {
+      await show("tab-1");
+      await act(async () => mocks.deviceToolbar?.onAspectRatioChange(2));
+      expect(mocks.deviceToolbar?.aspectRatio).toBe(2);
+      await show("tab-2");
+      expect(mocks.deviceToolbar?.aspectRatio).toBeNull();
+      await show("tab-1");
+      expect(mocks.deviceToolbar?.aspectRatio).toBe(2);
     } finally {
       await act(async () => root.unmount());
       vi.unstubAllGlobals();

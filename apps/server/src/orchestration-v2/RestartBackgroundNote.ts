@@ -1,5 +1,6 @@
 import { MessageId, type RunId } from "@t3tools/contracts";
 import type {
+  OrchestrationV2ConversationMessage,
   OrchestrationV2PendingBackgroundTask,
   OrchestrationV2ProviderTurn,
   OrchestrationV2RestartCancelledBackgroundWork,
@@ -9,6 +10,7 @@ import type {
 } from "@t3tools/contracts";
 import { truncateWorkLabel } from "@t3tools/provider-core/server/notification";
 import { latestExecutedRun, runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
+import { isProviderStartedTurn } from "./NotificationMailbox.ts";
 
 export const restartContinuationMessageId = (sourceRunId: RunId) =>
   MessageId.make(`message:restart-continuation:${sourceRunId}`);
@@ -325,18 +327,43 @@ export function isRestartNoteContinuation(
 }
 
 /**
+ * Whether a message is a slash command, which works only at the start of a prompt: /review or
+ * /apps/web:deploy, but no path like /home/me/app.log:12.
+ */
+export const isSlashCommand = (text: string) =>
+  /^\s*\/(?:[^\s/]+|\S+:[a-z][\w-]*)(?:\s|$)/i.test(text);
+
+/**
+ * The messages nothing told once went along with: a command reaches the agent as typed, and the
+ * text of a turn the agent began itself never reaches it.
+ */
+export const messageIdsWithoutNotes = (
+  messages: ReadonlyArray<OrchestrationV2ConversationMessage>,
+): ReadonlySet<string> =>
+  new Set(
+    messages.flatMap((message) =>
+      isProviderStartedTurn(message) ||
+      (isSlashCommand(message.text) &&
+        message.linkedPeer === undefined &&
+        message.senderLabel === undefined)
+        ? [message.id]
+        : [],
+    ),
+  );
+
+/**
  * Work cancelled by a restart that the run's provider thread has not been told
  * about yet. The note belongs to the provider thread that lost the work: turns
  * on another provider (after a switch) neither owe it nor deliver it. A later
  * completed turn on the same provider thread proves delivery, so the pending
- * set is derived rather than cleared. Compactions and
- * resumed turns carry no note, and a rolled-back run left native history, so
+ * set is derived rather than cleared. Commands,
+ * turns the agent began itself and resumed turns carry no note, and a rolled-back run left native history, so
  * none of them counts as delivery. A note continuation's own prompt is the note.
  */
 export function pendingRestartCancelledBackgroundWork(input: {
   readonly runs: ReadonlyArray<OrchestrationV2Run>;
   readonly providerTurns: ReadonlyArray<ProviderTurnState>;
-  readonly compactionMessageIds: ReadonlySet<string>;
+  readonly messageIdsWithoutNotes: ReadonlySet<string>;
   readonly run: Pick<
     OrchestrationV2Run,
     | "id"
@@ -350,8 +377,8 @@ export function pendingRestartCancelledBackgroundWork(input: {
   /** Include earlier attempts: a steer replaces the attempt but not the run. */
   readonly attempts: ReadonlyArray<Attempt>;
 }): ReadonlyArray<Work> {
-  const isCompaction = (run: typeof input.run) => input.compactionMessageIds.has(run.userMessageId);
-  if (input.run.providerThreadId === null || isCompaction(input.run)) return [];
+  const tookNoNote = (run: typeof input.run) => input.messageIdsWithoutNotes.has(run.userMessageId);
+  if (input.run.providerThreadId === null || tookNoNote(input.run)) return [];
   const providerThreadId = input.run.providerThreadId;
   const deliveredAttemptIds = new Set(
     input.providerTurns
@@ -368,7 +395,7 @@ export function pendingRestartCancelledBackgroundWork(input: {
         input.attempts.some(
           (attempt) => attempt.runId === candidate.id && deliveredAttemptIds.has(attempt.id),
         )) &&
-      !isCompaction(candidate) &&
+      !tookNoNote(candidate) &&
       (candidate.restartContinuationOfRunId === undefined ||
         isRestartNoteContinuation(candidate, input.runs, input.providerTurns, input.attempts)),
   );

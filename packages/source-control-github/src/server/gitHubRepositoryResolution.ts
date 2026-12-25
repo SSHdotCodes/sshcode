@@ -15,11 +15,14 @@ export interface GitHubRepositoryLocator {
 export function parseFetchRemotes(
   remotes: string,
 ): ReadonlyArray<{ readonly name: string; readonly url: string }> {
-  return remotes
-    .split("\n")
-    .map((line) => /^(\S+)\s+(\S+)\s+\(fetch\)$/u.exec(line.trim()))
-    .filter((match): match is RegExpExecArray => match !== null)
-    .map((match) => ({ name: match[1]!, url: match[2]! }));
+  return (
+    remotes
+      .split("\n")
+      // A partial clone names its filter behind the address: `(fetch) [blob:none]`.
+      .map((line) => /^(\S+)\s+(\S+)\s+\(fetch\)(?: \[[^\]]*\])?$/u.exec(line.trim()))
+      .filter((match): match is RegExpExecArray => match !== null)
+      .map((match) => ({ name: match[1]!, url: match[2]! }))
+  );
 }
 
 /**

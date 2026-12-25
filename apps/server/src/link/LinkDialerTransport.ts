@@ -352,7 +352,8 @@ export const makeLiveLinkDialerTransport = (
       catch: () =>
         new LinkDialError({
           reason: "blocked-address",
-          message: "Could not verify remote address.",
+          message:
+            "The other computer's address could not be found. Check the connection, then try again.",
         }),
     }).pipe(
       Effect.flatMap((addresses) =>
@@ -361,7 +362,8 @@ export const makeLiveLinkDialerTransport = (
           : Effect.fail(
               new LinkDialError({
                 reason: "blocked-address",
-                message: "Refused to connect to a local or private address.",
+                message:
+                  "This address belongs to a private network, so SSHCode did not connect. Ask for a new link.",
               }),
             ),
       ),
@@ -420,7 +422,8 @@ export const makeLiveLinkDialerTransport = (
                 new LinkDialError({
                   reason: "redirect",
                   statusCode: status,
-                  message: "Redirects are not allowed for link connections.",
+                  message:
+                    "The address of the other computer leads somewhere else, so SSHCode did not connect. Ask for a new link.",
                 }),
               ),
             );
@@ -433,7 +436,8 @@ export const makeLiveLinkDialerTransport = (
                 new LinkDialError({
                   reason: "unauthorized",
                   statusCode: status,
-                  message: "The invite was rejected or expired.",
+                  message:
+                    "The other computer did not take the invite. It may have expired: ask for a new one.",
                 }),
               ),
             );
@@ -446,7 +450,7 @@ export const makeLiveLinkDialerTransport = (
                 new LinkDialError({
                   reason: "http-error",
                   statusCode: status,
-                  message: `Invite redemption failed with HTTP ${status}.`,
+                  message: `The other computer did not take the invite (error ${status}). Ask for a new one.`,
                 }),
               ),
             );
@@ -462,7 +466,8 @@ export const makeLiveLinkDialerTransport = (
                 Effect.fail(
                   new LinkDialError({
                     reason: "invalid-response",
-                    message: "Token response exceeded size limit.",
+                    message:
+                      "The other computer's answer could not be read. Update SSHCode on both computers.",
                   }),
                 ),
               );
@@ -478,7 +483,8 @@ export const makeLiveLinkDialerTransport = (
                 Effect.fail(
                   new LinkDialError({
                     reason: "invalid-response",
-                    message: "Invalid bearer token response from host.",
+                    message:
+                      "The other computer's answer could not be read. Update SSHCode on both computers.",
                   }),
                 ),
               );
@@ -501,7 +507,7 @@ export const makeLiveLinkDialerTransport = (
               Effect.fail(
                 new LinkDialError({
                   reason: "network",
-                  message: "Failed reading invite redemption response.",
+                  message: "The other computer stopped answering. Try again.",
                 }),
               ),
             );
@@ -514,7 +520,8 @@ export const makeLiveLinkDialerTransport = (
             Effect.fail(
               new LinkDialError({
                 reason: "network",
-                message: "Timed out redeeming link invite.",
+                message:
+                  "The other computer did not answer in time. Check that it is on and online.",
               }),
             ),
           );
@@ -524,7 +531,7 @@ export const makeLiveLinkDialerTransport = (
             Effect.fail(
               new LinkDialError({
                 reason: "network",
-                message: "Could not reach the remote host.",
+                message: "The other computer did not answer. Check that it is on and online.",
               }),
             ),
           );
@@ -535,7 +542,19 @@ export const makeLiveLinkDialerTransport = (
           if (!settled) req.destroy();
         });
       });
-    });
+    }).pipe(
+      // `setTimeout` above only counts silence: an address that keeps dripping bytes ends here.
+      Effect.timeoutOrElse({
+        duration: Duration.millis(2 * handshakeTimeoutMs),
+        orElse: () =>
+          Effect.fail(
+            new LinkDialError({
+              reason: "network",
+              message: "The other computer did not answer in time. Check that it is on and online.",
+            }),
+          ),
+      }),
+    );
 
   const openSocket: LinkDialerTransport["openSocket"] = (origin, token) =>
     Effect.gen(function* () {
@@ -544,7 +563,8 @@ export const makeLiveLinkDialerTransport = (
         return yield* Effect.fail(
           new LinkDialError({
             reason: "invalid-origin",
-            message: "Invalid link origin.",
+            message:
+              "The saved link to this computer is damaged. Remove it, then link the computer again.",
           }),
         );
       }
@@ -552,7 +572,8 @@ export const makeLiveLinkDialerTransport = (
         return yield* Effect.fail(
           new LinkDialError({
             reason: "invalid-response",
-            message: "Invalid link bearer token.",
+            message:
+              "The saved link to this computer is damaged. Remove it, then link the computer again.",
           }),
         );
       }
@@ -602,7 +623,7 @@ export const makeLiveLinkDialerTransport = (
             Effect.fail(
               new LinkDialError({
                 reason: "invalid-response",
-                message: "Could not initialize link socket.",
+                message: "The link to the other computer did not open. Try again.",
               }),
             ),
           );
@@ -632,7 +653,8 @@ export const makeLiveLinkDialerTransport = (
                 new LinkDialError({
                   reason: "redirect",
                   statusCode: status,
-                  message: "Redirects are not allowed for link connections.",
+                  message:
+                    "The address of the other computer leads somewhere else, so SSHCode did not connect. Ask for a new link.",
                 }),
               ),
             );
@@ -643,7 +665,7 @@ export const makeLiveLinkDialerTransport = (
               new LinkDialError({
                 reason: "http-error",
                 statusCode: status,
-                message: `Link socket rejected with HTTP ${status}.`,
+                message: `The other computer refused the link (error ${status}). Try again later.`,
               }),
             ),
           );
@@ -658,7 +680,8 @@ export const makeLiveLinkDialerTransport = (
             Effect.fail(
               new LinkDialError({
                 reason: "network",
-                message: "Could not open link socket.",
+                message:
+                  "The link to the other computer did not open. Check that it is on and online.",
               }),
             ),
           );

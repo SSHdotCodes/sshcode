@@ -1,6 +1,8 @@
 import * as ApiKeyStore from "./ApiKeyStore.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- mkfifo has no Node API; the test makes one.
 import * as NodeChildProcess from "node:child_process";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- ToolGate guards Node duplex streams directly.
+import * as NodeStream from "node:stream";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -39,8 +41,10 @@ const withStore = <A, E, R>(
     directory: string,
     removed: Queue.Queue<string>,
   ) => Effect.Effect<A, E, R>,
-  beforeGet: () => Effect.Effect<void> = () => Effect.void,
+  beforeGet: () => Effect.Effect<void, ApiKeyError> = () => Effect.void,
   afterSet: () => Effect.Effect<void, ApiKeyError> = () => Effect.void,
+  beforeRemove: () => Effect.Effect<void, ApiKeyError> = () => Effect.void,
+  machine?: "Mac" | "Remote",
 ) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -53,7 +57,11 @@ const withStore = <A, E, R>(
           ...inner,
           get: (id) => beforeGet().pipe(Effect.andThen(inner.get(id))),
           set: (id, value) => inner.set(id, value).pipe(Effect.andThen(Effect.suspend(afterSet))),
-          remove: (id) => inner.remove(id).pipe(Effect.tap(() => Queue.offer(removed, id))),
+          remove: (id) =>
+            Effect.suspend(beforeRemove).pipe(
+              Effect.andThen(inner.remove(id)),
+              Effect.tap(() => Queue.offer(removed, id)),
+            ),
         });
       }),
     ).pipe(Layer.provide(ApiKeyVault.layerMemory));
@@ -62,7 +70,7 @@ const withStore = <A, E, R>(
       return yield* body(yield* ApiKeyStore.ApiKeyStore, `${directory}/userdata`, removed);
     }).pipe(
       Effect.provide(
-        ApiKeyStore.layer.pipe(
+        ApiKeyStore.layerForDevice(machine).pipe(
           Layer.provide(vault),
           Layer.provideMerge(ServerConfig.layerTest(directory, directory)),
         ),
@@ -387,6 +395,379 @@ it.effect("request-bound replacements retain the previous key until accepted and
         [accepted.id],
       );
       yield* store.redeem(yield* store.prepare("FAKE_API_KEY", other));
+    }),
+  ),
+);
+
+it.effect("an old value the vault does not delete yet stands in no other key's way", () => {
+  let refuses = false;
+  return withStore(
+    (store, _, removed) =>
+      Effect.gen(function* () {
+        const first = yield* save(store, "all");
+        yield* store.save({
+          name: "OPENAI_API_KEY",
+          label: "Other",
+          scope: "all",
+          threadId: null,
+          expiresAt: null,
+          value: Redacted.make("other-fake"),
+        });
+        refuses = true;
+        const second = yield* save(store, "all");
+        const third = yield* save(store, "all");
+        assert.deepEqual(
+          (yield* store.list()).map((key) => key.id).filter((id) => id !== third.id).length,
+          1,
+        );
+        assert.equal(
+          Redacted.value(
+            (yield* store.redeem(yield* store.prepare("OPENAI_API_KEY", thread))).value,
+          ),
+          "other-fake",
+        );
+        assert.deepEqual(yield* Queue.clear(removed), []);
+        // The vault answers again: every replaced value goes, and the key in use stays.
+        refuses = false;
+        yield* store.sweep;
+        assert.sameMembers(yield* Queue.clear(removed), [first.id, second.id]);
+        assert.isDefined(yield* store.shared("FAKE_API_KEY"));
+      }),
+    undefined,
+    undefined,
+    () => (refuses ? Effect.fail(new ApiKeyError({ reason: "storage" })) : Effect.void),
+  );
+});
+
+it.effect("deleting a key succeeds while the vault still holds its value, which goes later", () => {
+  let refuses = false;
+  return withStore(
+    (store, _, removed) =>
+      Effect.gen(function* () {
+        const { id } = yield* save(store, "all");
+        refuses = true;
+        assert.deepEqual(yield* store.manage({ action: "delete", id }), []);
+        assert.isUndefined(yield* store.shared("FAKE_API_KEY"));
+        assert.deepEqual(yield* Queue.clear(removed), []);
+        refuses = false;
+        yield* store.sweep;
+        assert.deepEqual(yield* Queue.clear(removed), [id]);
+      }),
+    undefined,
+    undefined,
+    () => (refuses ? Effect.fail(new ApiKeyError({ reason: "storage" })) : Effect.void),
+    "Mac",
+  );
+});
+
+it.effect("a synced key cut off between its value and the list leaves nothing in the vault", () => {
+  let cut: Deferred.Deferred<void> | undefined;
+  return withStore(
+    (store, _, removed) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-25T12:00:00Z"));
+        const { id } = yield* save(store, "all");
+        const [change] = yield* store.peer!.snapshot;
+        yield* store.manage({ action: "delete", id });
+        yield* Queue.clear(removed);
+        // The same kind of change as the other computer would send, for keys not known here.
+        const incoming = (name: string, newId: string) => ({
+          item: {
+            ...change!.item,
+            id: newId,
+            name,
+            revision: { Mac: 0, Remote: 1, deleted: false, at: 1, by: "Remote" as const },
+          },
+          value: Redacted.make(`${fake}-${newId}`),
+        });
+        const changes = [
+          incoming("ONE_API_KEY", "11111111-1111-4111-8111-111111111111"),
+          // As a request card names its key.
+          incoming("TWO_API_KEY", "request:card"),
+        ];
+        for (const one of changes) {
+          cut = yield* Deferred.make<void>();
+          const receiving = yield* store.peer!.receive([one]).pipe(Effect.forkChild);
+          yield* Deferred.await(cut);
+          // As when the server ends: the value is in the vault, and no list names it yet.
+          yield* Fiber.interrupt(receiving);
+          cut = undefined;
+          yield* store.sweep;
+          assert.deepEqual(yield* Queue.clear(removed), [one.item.id]);
+          assert.deepEqual(yield* store.list(), []);
+        }
+        // The next sync brings them in, and they stay.
+        yield* store.peer!.receive(changes);
+        yield* store.sweep;
+        assert.deepEqual(yield* Queue.clear(removed), []);
+        assert.lengthOf(yield* store.list(), 2);
+        assert.equal(Redacted.value((yield* store.shared("TWO_API_KEY"))!), `${fake}-request:card`);
+      }),
+    undefined,
+    () => (cut ? Deferred.succeed(cut, undefined).pipe(Effect.andThen(Effect.never)) : Effect.void),
+    undefined,
+    "Mac",
+  );
+});
+
+it.effect("an expired key the vault does not delete yet is gone for everyone at once", () => {
+  let refuses = true;
+  return withStore(
+    (store, _, removed) =>
+      Effect.gen(function* () {
+        const expiring = yield* save(store, "chat", 60_000);
+        const shared = yield* store.save({
+          name: "OPENAI_API_KEY",
+          label: "Other",
+          scope: "all",
+          threadId: null,
+          expiresAt: 60_000,
+          value: Redacted.make("other-fake"),
+        });
+        const lasting = yield* save(store, "all");
+        yield* TestClock.adjust("61 seconds");
+        for (const list of [store.list(), store.list(thread), store.list(other)])
+          assert.deepEqual(
+            (yield* list).map((key) => key.id),
+            [lasting.id],
+          );
+        const ticket = yield* store.prepare("FAKE_API_KEY", thread);
+        assert.equal((yield* store.redeem(ticket)).item.id, lasting.id);
+        assert.isUndefined(yield* store.shared("OPENAI_API_KEY"));
+        assert.equal(
+          (yield* store.readSaved(shared.id, () => true).pipe(Effect.flip)).reason,
+          "unavailable",
+        );
+        // Its name is free again, while both old values still wait in the vault.
+        yield* store.save({
+          name: "OPENAI_API_KEY",
+          label: "Other",
+          scope: "all",
+          threadId: null,
+          expiresAt: null,
+          value: Redacted.make("new-fake"),
+        });
+        assert.equal(Redacted.value((yield* store.shared("OPENAI_API_KEY"))!), "new-fake");
+        assert.deepEqual(yield* Queue.clear(removed), []);
+        refuses = false;
+        yield* store.sweep;
+        assert.sameMembers(yield* Queue.clear(removed), [expiring.id, shared.id]);
+        yield* store.sweep;
+        assert.deepEqual(yield* Queue.clear(removed), []);
+      }),
+    undefined,
+    undefined,
+    () => (refuses ? Effect.fail(new ApiKeyError({ reason: "storage" })) : Effect.void),
+  );
+});
+
+it.effect(
+  "a staged key whose 24 hours passed while the vault refused delete cannot be finalized",
+  () => {
+    let refuses = true;
+    return withStore(
+      (store, _, removed) =>
+        Effect.gen(function* () {
+          const staged = yield* store.save({
+            name: "OPENAI_API_KEY",
+            label: "Card key",
+            scope: "chat",
+            threadId: thread,
+            expiresAt: null,
+            requestId: "api-key:expired-staged-card",
+            value: Redacted.make("staged-secret"),
+          });
+          yield* TestClock.adjust("25 hours");
+          yield* store.sweep;
+          assert.deepEqual(yield* store.list(), []);
+          // Retrying finalize after expiry must fail instead of activating the ended row.
+          assert.equal((yield* store.finalize(staged.id).pipe(Effect.flip)).reason, "unavailable");
+          assert.deepEqual(yield* store.list(), []);
+          refuses = false;
+          yield* store.sweep;
+          assert.sameMembers(yield* Queue.clear(removed), [staged.id]);
+        }),
+      undefined,
+      undefined,
+      () => (refuses ? Effect.fail(new ApiKeyError({ reason: "storage" })) : Effect.void),
+    );
+  },
+);
+
+it.effect("a saved key whose value a locked keychain hides is not reported as missing", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "sshcode-api-key-locked-" });
+    const inner = yield* ApiKeyVault.ApiKeyVault.pipe(Effect.provide(ApiKeyVault.layerMemory));
+    let locked = false;
+    // The library answers "nothing there" for a keychain that refuses.
+    const vault = ApiKeyVault.ApiKeyVault.of({
+      ...inner,
+      get: (id) => Effect.suspend(() => (locked ? Effect.succeed(undefined) : inner.get(id))),
+    });
+    const store = yield* ApiKeyStore.ApiKeyStore.pipe(
+      Effect.provide(
+        ApiKeyStore.layer.pipe(
+          Layer.provide(Layer.succeed(ApiKeyVault.ApiKeyVault, vault)),
+          Layer.provide(ServerConfig.layerTest(directory, directory)),
+        ),
+      ),
+    );
+    const key = yield* save(store, "all");
+    const card = yield* store.save({
+      name: "CARD_API_KEY",
+      label: "Card",
+      scope: "all",
+      threadId: null,
+      expiresAt: null,
+      requestId: "card-request",
+      value: Redacted.make(fake),
+    });
+    const ticket = yield* store.prepare("FAKE_API_KEY", thread);
+    const chat = { id: thread, title: "Chat" };
+    locked = true;
+    const reasons = yield* Effect.all([
+      store.prepare("FAKE_API_KEY", thread).pipe(Effect.flip),
+      store.redeem(ticket).pipe(Effect.flip),
+      store.readSaved(key.id, () => true).pipe(Effect.flip),
+      store
+        .allowSaved({ id: key.id, thread: chat, name: "FAKE_API_KEY", fits: () => true })
+        .pipe(Effect.flip),
+      store.finalize(card.id).pipe(Effect.flip),
+    ]);
+    assert.deepEqual(
+      reasons.map((error) => error.reason),
+      ["storage", "storage", "storage", "storage", "storage"],
+    );
+    // A name nobody saved is still just missing.
+    assert.equal(
+      (yield* store.prepare("OTHER_API_KEY", thread).pipe(Effect.flip)).reason,
+      "unavailable",
+    );
+    locked = false;
+    yield* store.prepare("FAKE_API_KEY", thread);
+    assert.isTrue(yield* store.finalize(card.id));
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
+);
+
+it.effect("a save whose window disconnects halfway is finished, and the name stays free", () => {
+  let reached: Deferred.Deferred<void> | undefined;
+  let answer: Deferred.Deferred<void> | undefined;
+  return withStore(
+    (store) =>
+      Effect.gen(function* () {
+        const [first] = yield* store.manage(
+          decodeSave({ action: "save", name: "FAKE_API_KEY", secret: fake, replaceId: null }),
+        );
+        reached = yield* Deferred.make<void>();
+        answer = yield* Deferred.make<void>();
+        const replace = (replaceId: string, secret: string) =>
+          store.manage(decodeSave({ action: "save", name: "FAKE_API_KEY", secret, replaceId }));
+        const saving = yield* replace(first!.id, "second-fake").pipe(Effect.forkChild);
+        yield* Deferred.await(reached);
+        // The operating system is still asking whether SSHCode may write to its vault.
+        const cut = yield* Fiber.interrupt(saving).pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(answer, undefined);
+        yield* Fiber.join(cut);
+        reached = undefined;
+        assert.equal(Redacted.value((yield* store.shared("FAKE_API_KEY"))!), "second-fake");
+        const [second] = yield* store.list();
+        yield* replace(second!.id, "third-fake");
+        assert.equal(Redacted.value((yield* store.shared("FAKE_API_KEY"))!), "third-fake");
+      }),
+    undefined,
+    () =>
+      reached && answer
+        ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(answer)))
+        : Effect.void,
+    undefined,
+    "Mac",
+  );
+});
+
+it.effect("an expired key stops no other key while the list cannot be written", () =>
+  withStore((store, directory) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const expiring = yield* save(store, "all", 60_000);
+      yield* store.save({
+        name: "OPENAI_API_KEY",
+        label: "Other",
+        scope: "all",
+        threadId: null,
+        expiresAt: null,
+        value: Redacted.make("other-fake"),
+      });
+      const stream = new NodeStream.PassThrough();
+      yield* Effect.addFinalizer(() => Effect.sync(() => stream.destroy()));
+      store.gate!.guard(stream, {
+        thread,
+        valid: (rows) => rows.some((row) => row.id === expiring.id),
+      });
+      // As on a full disk: what is there can be read, and nothing new is taken.
+      yield* fs.chmod(directory, 0o500);
+      yield* Effect.addFinalizer(() => fs.chmod(directory, 0o700).pipe(Effect.ignore));
+      yield* TestClock.adjust("61 seconds");
+      assert.equal(Redacted.value((yield* store.shared("OPENAI_API_KEY"))!), "other-fake");
+      yield* store.redeem(yield* store.prepare("OPENAI_API_KEY", thread));
+      assert.isUndefined(yield* store.shared("FAKE_API_KEY"));
+      assert.deepEqual(
+        (yield* store.list()).map((key) => key.name),
+        ["OPENAI_API_KEY"],
+      );
+      // Even when the list cannot be written, open tool streams using the expired key must end.
+      assert.isTrue(stream.destroyed);
+      assert.isTrue(store.gate!.needsRefresh(thread));
+    }),
+  ),
+);
+
+it.effect("a save whose last step fails leaves its name free for the next try", () => {
+  let locked = false;
+  return withStore(
+    (store, _, removed) =>
+      Effect.gen(function* () {
+        const enter = (secret: string) =>
+          store.manage(
+            decodeSave({ action: "save", name: "FAKE_API_KEY", secret, replaceId: null }),
+          );
+        // The keychain took the value and then locked, so the key could not be put to use.
+        locked = true;
+        assert.equal((yield* enter("first-fake").pipe(Effect.flip)).reason, "storage");
+        locked = false;
+        assert.deepEqual(yield* store.list(), []);
+        const [saved] = yield* enter("second-fake");
+        assert.equal(Redacted.value((yield* store.shared("FAKE_API_KEY"))!), "second-fake");
+        const gone = yield* Queue.clear(removed);
+        assert.lengthOf(gone, 1);
+        assert.notInclude(gone, saved!.id);
+      }),
+    () => (locked ? Effect.fail(new ApiKeyError({ reason: "storage" })) : Effect.void),
+    undefined,
+    undefined,
+    "Mac",
+  );
+});
+
+it.effect("a staged card key with a UUID requestId survives a sweep until finalize", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      const requestId = "550e8400-e29b-41d4-a716-446655440000";
+      const staged = yield* store.save({
+        requestId,
+        name: "FAKE_API_KEY",
+        label: "Card key",
+        scope: "all",
+        threadId: null,
+        expiresAt: null,
+        value: Redacted.make(fake),
+      });
+      assert.equal(staged.id, requestId);
+      yield* store.sweep;
+      assert.deepEqual(yield* store.list(), []);
+      assert.isTrue(yield* store.finalize(requestId));
+      assert.equal(Redacted.value((yield* store.shared("FAKE_API_KEY"))!), fake);
     }),
   ),
 );

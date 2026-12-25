@@ -10,7 +10,8 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 vi.mock("../state/server", async () => {
   const { Atom } = await import("effect/reactivity");
-  return { primaryServerKeybindingsAtom: Atom.make([]) };
+  const { DEFAULT_RESOLVED_KEYBINDINGS } = await import("@t3tools/shared/keybindings");
+  return { primaryServerKeybindingsAtom: Atom.make(DEFAULT_RESOLVED_KEYBINDINGS) };
 });
 /** The palette's own chunk, which arrives when the test says so. */
 const chunk = vi.hoisted(() => {
@@ -24,9 +25,9 @@ vi.mock("../lib/lazyWithPreload", async () => {
   const Dialog = lazy(async () => {
     await chunk.arrived;
     return {
-      default: () => (
-        <CommandDialogPopup data-command-palette="true">
-          <input aria-label="Search" />
+      default: ({ opening }: { readonly opening: number }) => (
+        <CommandDialogPopup aria-label="Command palette" data-command-palette="true">
+          <input key={opening} aria-label="Search" />
         </CommandDialogPopup>
       ),
     };
@@ -34,9 +35,9 @@ vi.mock("../lib/lazyWithPreload", async () => {
   return {
     lazyWithPreload: () =>
       Object.assign(
-        () => (
+        (props: { readonly opening: number }) => (
           <Suspense fallback={null}>
-            <Dialog />
+            <Dialog {...props} />
           </Suspense>
         ),
         { preload: () => {} },
@@ -109,4 +110,45 @@ it("keeps the keyboard while the app behind it is not inert yet", async () => {
   );
   await settle();
   expect(container.querySelector("[inert]")).toBeNull();
+});
+
+it("starts with an empty search when it is opened again before it has faded out", async () => {
+  // jsdom has no animations, so the closed palette would be gone at once.
+  const fading = { finished: new Promise(() => {}), pending: false, playState: "running" };
+  Element.prototype.getAnimations = () => [fading as unknown as Animation];
+  await act(async () => chunk.arrive());
+  await act(() => openCommandPalette());
+  await settle();
+  const search = () => document.querySelector<HTMLInputElement>("[aria-label=Search]");
+  search()!.value = "old words";
+  await act(() => {
+    document.activeElement!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+  });
+  await act(() => openCommandPalette());
+  await settle();
+  expect(search()?.value).toBe("");
+  expect(document.activeElement).toBe(search());
+  Reflect.deleteProperty(Element.prototype, "getAnimations");
+});
+
+it("stays open while its shortcut is held", async () => {
+  await act(async () => chunk.arrive());
+  const press = (repeat: boolean) =>
+    act(async () =>
+      document.activeElement!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "k",
+          ctrlKey: true,
+          repeat,
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
+    );
+  await press(false);
+  await press(true);
+  await settle();
+  expect(document.querySelector("[data-command-palette]")).not.toBeNull();
 });

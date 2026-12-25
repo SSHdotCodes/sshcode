@@ -62,8 +62,8 @@ export class ProjectCloneTracker extends Context.Service<
     /** Restarts a failed or cancelled clone into the same destination. */
     readonly retry: (projectId: ProjectId) => Effect.Effect<boolean, SourceControlRepositoryError>;
     /**
-     * Stops tracking a project's clone, interrupting it if it still runs and
-     * removing an unfinished checkout. Called when the project is deleted.
+     * Stops tracking a project's clone, cancelling it if it still runs. A clone
+     * that already ended keeps its folder. Called when the project is deleted.
      */
     readonly discard: (projectId: ProjectId) => Effect.Effect<void>;
     readonly get: (projectId: ProjectId) => Effect.Effect<ProjectCloneSnapshot | null>;
@@ -277,15 +277,15 @@ export const make = Effect.gen(function* () {
         endedAt: null,
         sequence: ++sequence,
       };
-      const claimed = yield* Ref.modify(clones, (current) => {
+      const blockedBy = yield* Ref.modify(clones, (current) => {
         // A second start for the same project, or for a destination another
         // clone already owns, must not race two gits into one directory.
-        const conflict = Array.from(current.values()).some(
+        const conflict = Array.from(current.values()).find(
           (tracked) =>
             tracked.snapshot.projectId === input.projectId ||
             tracked.input.destinationPath === prepared.destinationPath,
         );
-        if (conflict) return [false, current] as const;
+        if (conflict) return [conflict.snapshot.phase, current] as const;
         const next = new Map(current);
         next.set(input.projectId, {
           snapshot,
@@ -297,13 +297,18 @@ export const make = Effect.gen(function* () {
             repository: prepared.repository,
           },
         });
-        return [true, next] as const;
+        return [null, next] as const;
       });
-      if (!claimed) {
+      if (blockedBy !== null) {
         return yield* new SourceControlRepositoryError({
           operation: "cloneRepository",
           provider: input.provider ?? SourceControlProviderKind.make("unknown"),
-          detail: "A clone into this destination is already in progress.",
+          detail:
+            blockedBy === "running"
+              ? "A clone into this destination is already in progress."
+              : blockedBy === "done"
+                ? "This destination was just cloned. Open its project."
+                : "An earlier clone into this folder did not finish. Try it again in its project, or remove that project.",
         });
       }
       // Everything after the claim runs to completion even if the requesting
@@ -367,9 +372,24 @@ export const make = Effect.gen(function* () {
       ) {
         return false;
       }
-      // A retry into leftover files would fail on the non-empty destination
-      // with a less useful message, so a cleanup failure is the error here.
-      yield* repositories.discardClone(tracked.input.destinationPath);
+      // git may have failed long ago, and the folder may since hold a clone the
+      // person or an agent made there, so Retry refuses instead of emptying it.
+      yield* repositories
+        .prepareClone({
+          remoteUrl: tracked.input.cloneUrl,
+          destinationPath: tracked.input.destinationPath,
+        })
+        .pipe(
+          Effect.mapError((error) =>
+            error.detail === SourceControlRepositoryService.DESTINATION_NOT_EMPTY
+              ? new SourceControlRepositoryError({
+                  ...error,
+                  detail:
+                    "The folder isn't empty. Empty it and try again, or remove this project and add the folder as a project.",
+                })
+              : error,
+          ),
+        );
       const startedAt = yield* nowIso;
       yield* modify(projectId, (entry) => ({
         ...entry,
@@ -395,9 +415,10 @@ export const make = Effect.gen(function* () {
       if (!tracked) return;
       if (tracked.fiber) yield* Fiber.interrupt(tracked.fiber);
       // Git may have finished while the interrupt was landing; the project
-      // is going away either way, but a complete checkout is the user's.
+      // is going away either way, but a complete checkout is the user's. A
+      // clone that ended earlier may since have their own files in its folder.
       const after = yield* get(projectId);
-      if (after?.phase !== "done") {
+      if (tracked.snapshot.phase === "running" && after?.phase !== "done") {
         yield* repositories.discardClone(tracked.input.destinationPath).pipe(Effect.ignore);
       }
       yield* clearRetention(projectId);
@@ -459,7 +480,7 @@ export const rejectCommandsDuringClone = (
       message:
         clone.phase === "running"
           ? "The repository is still being cloned."
-          : "The repository was not cloned. Retry the clone first.",
+          : "The repository was not cloned. Clone it again first.",
     });
   });
 

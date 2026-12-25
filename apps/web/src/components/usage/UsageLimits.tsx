@@ -20,8 +20,9 @@ import {
   remainingPercent,
   remainingPercentLabel,
 } from "@t3tools/shared/usageLimits";
+import { harnessMascotAgentId } from "@t3tools/shared/harnessMascots";
 import { GaugeIcon, TrendingDownIcon, TrendingUpIcon } from "lucide-react";
-import { Fragment, type ReactNode, useState } from "react";
+import { Fragment, type ReactNode, useRef, useState } from "react";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { environmentPresentations } from "../../state/presentation";
@@ -41,7 +42,7 @@ import {
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { UsageLimitsPooled } from "./UsageLimitsPooled";
-import { PROVIDER_PRESENTATION } from "./usageProviders";
+import { isUsageProgramHidden, PROVIDER_PRESENTATION } from "./usageProviders";
 
 const PACE: Record<LimitPace, { readonly label: string; readonly icon: typeof GaugeIcon }> = {
   ahead: { label: "Ahead of pace: spending faster than the window elapses", icon: TrendingUpIcon },
@@ -223,13 +224,17 @@ export function useResetCredit(
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
+  // The confirm fades out with its button, and a second click there would spend another credit.
+  const redeeming = useRef(false);
 
   const redeem = async () => {
     setConfirming(false);
-    if (!readEnvironmentScope(environmentId, AuthProvidersManageScope)) return;
+    if (redeeming.current || !readEnvironmentScope(environmentId, AuthProvidersManageScope)) return;
+    redeeming.current = true;
     setBusy(true);
     setStatus(null);
     const result = await consume({ environmentId, input });
+    redeeming.current = false;
     setBusy(false);
     if (result._tag === "Success") {
       setStatus(result.value.warning ?? OUTCOME_TEXT[result.value.outcome]);
@@ -360,17 +365,13 @@ export function UsageLimitsSection({
   readonly cursorPrompt?: ReactNode;
 }) {
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
-  const hiddenDrivers = new Set<ServerProvider["driver"]>(
-    [...hiddenProviders].map((provider) => PROVIDER_PRESENTATION[provider].driverKind),
-  );
-  const isVisible = (driver: ServerProvider["driver"]) => !hiddenDrivers.has(driver);
-  // Hidden drivers leave both native accounts and hub accounts, so their
+  // Hidden programs leave both native accounts and hub accounts, so their
   // bars, notices, and external links all drop out together.
   const selected = new Map(
     [...presentations].flatMap(([id, presentation]) => {
       if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(id)) return [];
       const config = presentation.serverConfig;
-      if (hiddenDrivers.size === 0 || config === null) return [[id, presentation] as const];
+      if (hiddenProviders.size === 0 || config === null) return [[id, presentation] as const];
       return [
         [
           id,
@@ -378,10 +379,22 @@ export function UsageLimitsSection({
             ...presentation,
             serverConfig: {
               ...config,
-              providers: config.providers.filter((provider) => isVisible(provider.driver)),
+              providers: config.providers.filter(
+                ({ driver, instanceId }) =>
+                  !isUsageProgramHidden(
+                    hiddenProviders,
+                    driver,
+                    harnessMascotAgentId(
+                      driver,
+                      config.settings.providerInstances[instanceId]?.config,
+                    ),
+                  ),
+              ),
               // A hub left with no visible accounts is dropped, not reported as empty.
               usageLimitSources: config.usageLimitSources?.flatMap((source) => {
-                const accounts = source.accounts.filter((account) => isVisible(account.driver));
+                const accounts = source.accounts.filter(
+                  (account) => !isUsageProgramHidden(hiddenProviders, account.driver),
+                );
                 return accounts.length === 0 && source.accounts.length > 0
                   ? []
                   : [{ ...source, accounts }];

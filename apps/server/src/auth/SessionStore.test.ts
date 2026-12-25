@@ -22,6 +22,8 @@ import { PersistenceSqlError } from "../persistence/Errors.ts";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
+import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
+import * as E2eRequire from "../e2e/E2eRequire.ts";
 import * as SessionStore from "./SessionStore.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import { base64UrlDecodeUtf8, base64UrlEncode, signPayload } from "./utils.ts";
@@ -161,6 +163,112 @@ it.layer(NodeServices.layer)("SessionStore.layer", (it) => {
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(layerSessionStore(), TestClock.layer()))),
   );
 
+  it.effect("ends an open connection whose session another process revoked", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const rows = yield* AuthSessions.AuthSessionRepository;
+      const client = yield* sessions.issue({ subject: "laptop", method: "bearer-access-token" });
+      const other = yield* sessions.issue({ subject: "tablet", method: "bearer-access-token" });
+      const watch = (session: typeof client) =>
+        sessions
+          .awaitInvalidation(session.sessionId)
+          .pipe(Effect.forkScoped({ startImmediately: true }));
+      const revokedSocket = yield* watch(client);
+      const otherSocket = yield* watch(other);
+      yield* TestClock.adjust(Duration.minutes(5));
+      expect(revokedSocket.pollUnsafe()).toBeUndefined();
+      // `auth session revoke` writes the database; this server's own store hears nothing.
+      yield* rows.revoke({ sessionId: client.sessionId, revokedAt: yield* DateTime.now });
+      yield* TestClock.adjust(Duration.minutes(1));
+      yield* Effect.yieldNow;
+      expect(revokedSocket.pollUnsafe()?._tag).toBe("Success");
+      expect(otherSocket.pollUnsafe()).toBeUndefined();
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(layerSessionStore(), TestClock.layer()))),
+  );
+
+  it.effect("keeps an open connection when a routine check finds the database busy", () => {
+    let busy = false;
+    const layerBusyRepository = Layer.effect(
+      AuthSessions.AuthSessionRepository,
+      Effect.map(AuthSessions.make, (rows) => ({
+        ...rows,
+        getById: (input) => (busy ? Effect.fail(repositoryFailure) : rows.getById(input)),
+      })),
+    );
+    return Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const client = yield* sessions.issue(relaySessionInput);
+      const socket = yield* sessions
+        .awaitInvalidation(client.sessionId)
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      busy = true;
+      yield* TestClock.adjust(Duration.minutes(5));
+      expect(socket.pollUnsafe()).toBeUndefined();
+      busy = false;
+      yield* sessions.revoke(client.sessionId);
+      yield* Fiber.join(socket);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.merge(
+          Layer.effect(SessionStore.SessionStore, SessionStore.make).pipe(
+            Layer.provide(layerBusyRepository),
+            Layer.provide(ServerSecretStore.layer),
+            Layer.provide(SqlitePersistence.layerMemory),
+            Layer.provide(layerServerEnvironment(EnvironmentId.make("test-environment"))),
+            Layer.provide(layerServerConfig()),
+          ),
+          TestClock.layer(),
+        ),
+      ),
+    );
+  });
+
+  it.effect(
+    "does not extend a revoked session onto its renewal when the expiry check cannot read the database",
+    () => {
+      let failId: string | undefined;
+      const layerFlakyRepository = Layer.effect(
+        AuthSessions.AuthSessionRepository,
+        Effect.map(AuthSessions.make, (rows) => ({
+          ...rows,
+          getById: (input) =>
+            input.sessionId === failId ? Effect.fail(repositoryFailure) : rows.getById(input),
+        })),
+      );
+      return Effect.gen(function* () {
+        const sessions = yield* SessionStore.SessionStore;
+        const rows = yield* AuthSessions.AuthSessionRepository;
+        const original = yield* sessions.issue(relaySessionInput);
+        const socket = yield* sessions
+          .awaitInvalidation(original.sessionId, relaySessionInput.proofKeyThumbprint)
+          .pipe(Effect.forkScoped({ startImmediately: true }));
+        yield* TestClock.adjust(Duration.minutes(59));
+        yield* sessions.issue({ ...relaySessionInput, ttl: Duration.hours(2) });
+        // Another process revokes the original session just before it expires.
+        yield* rows.revoke({ sessionId: original.sessionId, revokedAt: yield* DateTime.now });
+        failId = original.sessionId;
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* Effect.yieldNow;
+        expect(socket.pollUnsafe()).toBeDefined();
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.merge(
+            Layer.effect(SessionStore.SessionStore, SessionStore.make).pipe(
+              Layer.provideMerge(layerFlakyRepository),
+              Layer.provide(ServerSecretStore.layer),
+              Layer.provide(SqlitePersistence.layerMemory),
+              Layer.provide(layerServerEnvironment(EnvironmentId.make("test-environment"))),
+              Layer.provide(layerServerConfig()),
+            ),
+            TestClock.layer(),
+          ),
+        ),
+      );
+    },
+  );
+
   it.effect("expires a connected session at its credential deadline", () =>
     Effect.gen(function* () {
       const sessions = yield* SessionStore.SessionStore;
@@ -216,6 +324,66 @@ it.layer(NodeServices.layer)("SessionStore.layer", (it) => {
         "SessionTokenExpiredError",
       );
     }).pipe(Effect.scoped, Effect.provide(Layer.merge(layerSessionStore(), TestClock.layer()))),
+  );
+
+  it.effect.each([
+    { name: "same grant", renewal: {}, active: true },
+    { name: "another key", renewal: { proofKeyThumbprint: "other-key" }, active: false },
+    { name: "another subject", renewal: { subject: "other-subject" }, active: false },
+    { name: "fewer scopes", renewal: { scopes: ["orchestration:read"] as const }, active: false },
+    {
+      name: "broader scopes",
+      renewal: { scopes: [...AuthStandardClientScopes, "access:write"] as const },
+      active: false,
+    },
+  ])("a socket's first login counts as active through its renewal: $name", (testCase) =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const client = yield* sessions.issue(relaySessionInput);
+      const key = relaySessionInput.proofKeyThumbprint;
+      yield* TestClock.adjust(Duration.minutes(59));
+      const renewed = yield* sessions.issue({ ...relaySessionInput, ...testCase.renewal });
+      expect(yield* sessions.isSessionActive(client.sessionId, key)).toBe(true);
+      yield* TestClock.adjust(Duration.minutes(2));
+      expect(yield* sessions.isSessionActive(client.sessionId, key)).toBe(testCase.active);
+      expect(yield* sessions.isSessionActive(client.sessionId)).toBe(false);
+      yield* sessions.revoke(renewed.sessionId);
+      expect(yield* sessions.isSessionActive(client.sessionId, key)).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(layerSessionStore(), TestClock.layer()))),
+  );
+
+  it.effect(
+    "isSessionActive rejects broken renewal chains, gaps after expiry, and mismatched keys",
+    () =>
+      Effect.gen(function* () {
+        const sessions = yield* SessionStore.SessionStore;
+        const key = relaySessionInput.proofKeyThumbprint;
+        const otherKey = "other-phone-key";
+
+        // 1. Intermediate revocation in a multi-hop chain (original -> earlier -> latest).
+        const original = yield* sessions.issue(relaySessionInput);
+        yield* TestClock.adjust(Duration.minutes(59));
+        const earlier = yield* sessions.issue(relaySessionInput);
+        yield* TestClock.adjust(Duration.minutes(59));
+        yield* sessions.issue(relaySessionInput);
+        yield* TestClock.adjust(Duration.minutes(2));
+        expect(yield* sessions.isSessionActive(original.sessionId, key)).toBe(true);
+        yield* sessions.revoke(earlier.sessionId);
+        expect(yield* sessions.isSessionActive(original.sessionId, key)).toBe(false);
+
+        // 2. Gap after expiry: expired session must not be resurrected by a later login.
+        const gapped = yield* sessions.issue({ ...relaySessionInput, proofKeyThumbprint: "gap-k" });
+        yield* TestClock.adjust(Duration.minutes(65));
+        yield* sessions.issue({ ...relaySessionInput, proofKeyThumbprint: "gap-k" });
+        expect(yield* sessions.isSessionActive(gapped.sessionId, "gap-k")).toBe(false);
+
+        // 3. Mismatched key: an expired session of key A must not ride on key B's active login.
+        const ofKeyA = yield* sessions.issue({ ...relaySessionInput, proofKeyThumbprint: "key-a" });
+        yield* TestClock.adjust(Duration.minutes(59));
+        yield* sessions.issue({ ...relaySessionInput, proofKeyThumbprint: otherKey });
+        yield* TestClock.adjust(Duration.minutes(2));
+        expect(yield* sessions.isSessionActive(ofKeyA.sessionId, otherKey)).toBe(false);
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(layerSessionStore(), TestClock.layer()))),
   );
 
   it.effect.each(["original", "earlier", "latest"] as const)(
@@ -665,6 +833,77 @@ it.layer(NodeServices.layer)("SessionStore.layer", (it) => {
       }).pipe(Effect.provide(Layer.mergeAll(layerSessionStore(), SqlitePersistence.layerMemory))),
   );
 
+  // With encrypted-only connections on, a new login is also saved in the device store.
+  it.effect("keeps the previous session when the login replacing it can't be saved", () => {
+    let full = false;
+    const allowed = new Map<string, { issuedAt: number; expiresAt: number | null }>();
+    const layerRequire = Layer.succeed(E2eRequire.E2eRequire, {
+      current: () => ({ ...E2eRequire.OFF, enforced: true, sessions: allowed }),
+      recordSession: (entry) =>
+        full
+          ? Effect.fail(new E2eDeviceStore.DeviceStoreError({ reason: "persist" }))
+          : Effect.sync(() => void allowed.set(entry.id, { issuedAt: 0, expiresAt: null })),
+      recordLink: () => Effect.void,
+    });
+    return Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const previous = yield* sessions.issue({ subject: "one-time-token" });
+      const socket = yield* sessions
+        .awaitInvalidation(previous.sessionId)
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      const replacing = { subject: "one-time-token", replaceSessionId: previous.sessionId };
+
+      full = true;
+      expect((yield* Effect.flip(sessions.issue(replacing)))._tag).toBe(
+        "SessionCredentialIssueError",
+      );
+      expect((yield* sessions.verify(previous.token)).sessionId).toBe(previous.sessionId);
+      expect((yield* sessions.listActive()).map((session) => session.sessionId)).toEqual([
+        previous.sessionId,
+      ]);
+      expect(socket.pollUnsafe()).toBeUndefined();
+
+      full = false;
+      const next = yield* sessions.issue(replacing);
+      yield* Fiber.join(socket);
+      expect((yield* sessions.verify(next.token)).sessionId).toBe(next.sessionId);
+    }).pipe(Effect.scoped, Effect.provide(layerSessionStore().pipe(Layer.provide(layerRequire))));
+  });
+
+  it.effect(
+    "refuses a forbidden subject when encrypted-only mode turns on before allow-listing it",
+    () => {
+      let enforced = false;
+      const allowed = new Map<string, { issuedAt: number; expiresAt: number | null }>();
+      let checks = 0;
+      const layerRequire = Layer.succeed(E2eRequire.E2eRequire, {
+        current: () => {
+          checks += 1;
+          // Turns on after the initial subject check in issue(), right before recordSession().
+          if (checks === 2) enforced = true;
+          return enforced
+            ? {
+                ...E2eRequire.OFF,
+                enforced: true,
+                guestsAllowed: false,
+                notValidBefore: 0,
+                sessions: allowed,
+              }
+            : E2eRequire.OFF;
+        },
+        recordSession: (entry) =>
+          Effect.sync(() => void allowed.set(entry.id, { issuedAt: 0, expiresAt: null })),
+        recordLink: () => Effect.void,
+      });
+      return Effect.gen(function* () {
+        const sessions = yield* SessionStore.SessionStore;
+        const error = yield* Effect.flip(sessions.issue({ subject: "guest:share-1" }));
+        expect(error._tag).toBe("SessionCredentialIssueError");
+        expect(allowed.size).toBe(0);
+      }).pipe(Effect.scoped, Effect.provide(layerSessionStore().pipe(Layer.provide(layerRequire))));
+    },
+  );
+
   it.effect("rejects websocket tokens once the parent session has expired", () =>
     Effect.gen(function* () {
       const sessions = yield* SessionStore.SessionStore;
@@ -789,6 +1028,24 @@ it.layer(NodeServices.layer)("SessionStore.layer", (it) => {
     }).pipe(Effect.provide(layerSessionStore())),
   );
 
+  it.effect("counts only listed sessions when it revokes all others", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const administrative = yield* sessions.issue({ subject: "admin-test-subject" });
+      // A phone's login is renewed every hour, and the ones before it stay saved.
+      const first = yield* sessions.issue(relaySessionInput);
+      yield* sessions.markConnected(first.sessionId);
+      for (let hour = 0; hour < 5; hour += 1) {
+        yield* TestClock.adjust(Duration.minutes(61));
+        yield* sessions.issue(relaySessionInput);
+      }
+      const others = (yield* sessions.listActive()).length - 1;
+      expect(others).toBe(2);
+      expect(yield* sessions.revokeAllExcept(administrative.sessionId)).toBe(others);
+      expect(yield* sessions.listActive()).toHaveLength(1);
+    }).pipe(Effect.provide(Layer.merge(layerSessionStore(), TestClock.layer()))),
+  );
+
   it.effect("persists lastConnectedAt on first connect and updates it after reconnect", () =>
     Effect.gen(function* () {
       const sessions = yield* SessionStore.SessionStore;
@@ -869,6 +1126,61 @@ it.layer(NodeServices.layer)("SessionStore.layer", (it) => {
         ]),
       );
     }).pipe(Effect.provide(Layer.merge(layerSessionStore(), TestClock.layer()))),
+  );
+
+  it.effect("a month after they ended, only the hourly renewals leave the database", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const sql = yield* SqlClient.SqlClient;
+      const count = sql<{ rows: number }>`SELECT COUNT(*) AS rows FROM auth_sessions`.pipe(
+        Effect.map(([row]) => row!.rows),
+      );
+      const paired = yield* sessions.issue({
+        subject: "one-time-token",
+        method: "bearer-access-token",
+        ttl: Duration.hours(1),
+      });
+      const cookie = yield* sessions.issue({ ttl: Duration.hours(1) });
+      const old = yield* sessions.issue(relaySessionInput);
+      // More than one batch of them, as months of hourly renewals leave behind.
+      yield* sql`
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1200)
+        INSERT INTO auth_sessions (session_id, subject, scopes, method, issued_at, expires_at)
+        SELECT 'old-' || i, subject, scopes, method, issued_at, expires_at
+        FROM auth_sessions, n WHERE session_id = ${old.sessionId}
+      `;
+      yield* TestClock.adjust(Duration.days(29));
+      expect(yield* AuthSessions.pruneExpiredRenewals).toBe(0);
+      const recent = yield* sessions.issue(relaySessionInput);
+      yield* TestClock.adjust(Duration.days(2));
+      const live = yield* sessions.issue(relaySessionInput);
+
+      expect(yield* AuthSessions.pruneExpiredRenewals).toBe(1201);
+      expect(yield* count).toBe(4);
+      // Without its row an old token is refused all the same.
+      expect(yield* Effect.flip(sessions.verify(old.token))).toMatchObject({
+        _tag: "UnknownSessionTokenError",
+      });
+      expect(yield* Effect.flip(sessions.verify(recent.token))).toMatchObject({
+        _tag: "SessionTokenExpiredError",
+      });
+      // A phone that comes back after a month is still told that its pairing only expired.
+      expect(yield* Effect.flip(sessions.verify(paired.token))).toMatchObject({
+        _tag: "SessionTokenExpiredError",
+        pairedBearer: true,
+      });
+      expect(yield* Effect.flip(sessions.verify(cookie.token))).toMatchObject({
+        _tag: "SessionTokenExpiredError",
+      });
+      expect((yield* sessions.verify(live.token)).sessionId).toBe(live.sessionId);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          layerSessionStore().pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+          TestClock.layer(),
+        ),
+      ),
+    ),
   );
 
   it.effect.each([1, 2])(

@@ -23,7 +23,8 @@ const state = vi.hoisted(() => ({
   theme: {
     theme: "system",
     themeHalves: null,
-    setTheme: vi.fn(),
+    setTheme: vi.fn(() => true),
+    setThemeHalf: vi.fn(() => true),
     refreshTheme: vi.fn(),
   },
 }));
@@ -70,6 +71,7 @@ function renderEditor() {
     children: ReactElement<{
       editingTheme: ThemeDefinition | null;
       seedTheme: ThemeDefinition | null;
+      onSaved: (theme: ThemeDefinition, context: { created: boolean }) => boolean;
     }>;
   }> | null;
   return host?.props.children.props ?? null;
@@ -188,4 +190,34 @@ describe("ThemeEditorHost", () => {
 
     expect(editor?.editingTheme).toBeNull();
   });
+
+  it.each(["light", "dark"] as const)(
+    "makes a new %s theme the choice for that side only",
+    (appearance) => {
+      const theme = installCustomTheme(
+        parseThemeFile({
+          version: THEME_FILE_VERSION,
+          id: "one-sided",
+          name: "One sided",
+          appearance,
+          colors: { accent: "#1f6e4a" },
+        }),
+      );
+      state.session = {
+        id: 1,
+        editingThemeId: null,
+        seedThemeId: null,
+        seedName: null,
+        initialAppearance: appearance,
+      };
+      state.theme.setTheme.mockClear();
+      state.theme.setThemeHalf.mockClear();
+
+      expect(renderEditor()?.onSaved(theme, { created: true })).toBe(true);
+
+      expect(state.theme.setThemeHalf).toHaveBeenCalledExactlyOnceWith(appearance, theme.id);
+      // Choosing it as the whole theme would drop the other side's choice.
+      expect(state.theme.setTheme).not.toHaveBeenCalled();
+    },
+  );
 });

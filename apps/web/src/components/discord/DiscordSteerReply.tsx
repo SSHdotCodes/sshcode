@@ -143,7 +143,7 @@ export function DiscordSteerReply({
           data-timeline-row-kind="steer-reply"
           data-message-role="assistant"
         >
-          <div data-dc-reply-reference aria-label="Replying to your steer">
+          <div data-dc-reply-reference role="group" aria-label="Replying to your steer">
             <CornerUpRightIcon aria-hidden="true" size={14} />
             <span>{reply.steer.text.replace(/\s+/g, " ").trim().slice(0, 180)}</span>
           </div>

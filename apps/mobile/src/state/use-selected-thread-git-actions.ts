@@ -6,6 +6,7 @@ import {
   type GitActionRequestInput,
   type VcsActionOperation,
   type VcsRef,
+  gitFailureDescription,
 } from "@t3tools/client-runtime/state/vcs";
 import {
   AuthOrchestrationOperateScope,
@@ -215,7 +216,7 @@ export function useSelectedThreadGitActions({ observeRepository = true } = {}) {
           : await vcsActionManager.track(appAtomRegistry, target, { operation, label }, run);
       if (AsyncResult.isFailure(result)) {
         const error = Cause.squash(result.cause);
-        const message = error instanceof Error ? error.message : "Git action failed.";
+        const message = gitFailureDescription(error);
         setPendingConnectionError(message);
         showGitActionResult({ type: "error", title: "Git action failed", description: message });
         return null;

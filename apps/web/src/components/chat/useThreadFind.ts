@@ -14,10 +14,14 @@ import {
   type ThreadFindStart,
   stepThreadFindIndex,
 } from "./threadFind";
+import { useSplitChatPane } from "./SplitChatPaneContext";
 import { subscribeThreadFindOpen } from "./threadFindActionBus";
 import { toastManager } from "../ui/toast";
 
 const EMPTY_SKILLS: readonly InlineSkill[] = [];
+/** The limits of `OrchestrationV2SearchThreadInput`; a search beyond them is refused as a whole. */
+const MAX_SKILLS = 1_000;
+const MAX_SKILL_NAME_LENGTH = 200;
 
 const CLOSED_FIND = {
   threadKey: null as string | null,
@@ -64,8 +68,8 @@ export function useThreadFind({
     if (!enabled) {
       toastManager.add({
         id: "thread-find-unavailable",
-        title: "Chat search is unavailable on this server.",
-        description: "Update the server to enable it.",
+        title: "This computer cannot search in chats yet.",
+        description: "Update SSHCode on it.",
       });
       return;
     }
@@ -92,7 +96,9 @@ export function useThreadFind({
     });
   }, [enabled, state.query, state.threadKey, threadKey]);
   const close = useCallback(() => setState(CLOSED_FIND), []);
-  useEffect(() => subscribeThreadFindOpen(open), [open]);
+  // "Find in chat" names no chat: in split view it means the one in use.
+  const focused = useSplitChatPane()?.focused ?? true;
+  useEffect(() => (focused ? subscribeThreadFindOpen(open) : undefined), [focused, open]);
 
   const remote = useServerResults(
     isOpen ? thread : null,
@@ -330,7 +336,14 @@ function useServerResults(
   progressive: boolean,
 ) {
   const skillLabels = useMemo(
-    () => skills.map(({ name, displayName }) => ({ name, displayName })),
+    () =>
+      skills
+        .filter(
+          ({ name, displayName = "" }) =>
+            name.length <= MAX_SKILL_NAME_LENGTH && displayName.length <= MAX_SKILL_NAME_LENGTH,
+        )
+        .slice(0, MAX_SKILLS)
+        .map(({ name, displayName }) => ({ name, displayName })),
     [skills],
   );
   const normalizedQuery = query.trim();

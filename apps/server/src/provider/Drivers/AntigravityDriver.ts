@@ -173,7 +173,8 @@ export const AntigravityDriver: ProviderDriver<
             new ProviderDriverError({
               driver: DRIVER,
               instanceId,
-              detail: "Could not resolve the Antigravity profile directory.",
+              detail:
+                "The folder of this Antigravity account could not be found. Check it in Settings › Providers.",
               cause,
             }),
         ),
@@ -308,7 +309,8 @@ export const AntigravityDriver: ProviderDriver<
                   new ProviderSetupError({
                     instanceId,
                     operation: "start",
-                    detail: "Could not create an Antigravity runtime temp directory.",
+                    detail:
+                      "No folder could be made for Antigravity. Check that the disk is not full, then try again.",
                     cause,
                   }),
               ),
@@ -602,13 +604,7 @@ export const AntigravityDriver: ProviderDriver<
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.catch(() => Effect.succeed({ _tag: "Failed" } as const)),
       );
-      const usageProbe = yield* makeAgyUsageProbe({
-        read: readCliUsage,
-        mayRunInBackground: Effect.all([
-          host.shouldRunBackgroundWork({ type: "provider-status" }),
-          host.shouldRunBackgroundWork({ type: "provider-status", instanceId }),
-        ]).pipe(Effect.map(([generic, instance]) => generic || instance)),
-      });
+      const usageProbe = yield* makeAgyUsageProbe({ read: readCliUsage });
 
       // The managed release can be either the original ACP server or agy.
       // Resolve it before publishing status so an old login cannot restore shared limits.
@@ -637,7 +633,7 @@ export const AntigravityDriver: ProviderDriver<
             new ProviderDriverError({
               driver: DRIVER,
               instanceId,
-              detail: "Could not prepare the Antigravity provider status.",
+              detail: "SSHCode could not set up Antigravity. It tries again by itself.",
               cause,
             }),
         ),
@@ -752,7 +748,8 @@ export const AntigravityDriver: ProviderDriver<
               new ProviderDriverError({
                 driver: DRIVER,
                 instanceId,
-                detail: "Antigravity model refresh timed out. Try again or check Google sign-in.",
+                detail:
+                  "Antigravity took too long to list its models. Try again, or check the Google sign-in.",
               }),
             ),
         }),
@@ -798,7 +795,8 @@ export const AntigravityDriver: ProviderDriver<
                     new ProviderDriverError({
                       driver: DRIVER,
                       instanceId,
-                      detail: "Could not read Antigravity workspace skills.",
+                      detail:
+                        "The Antigravity skills of this project could not be read. Try again.",
                       cause,
                     }),
                 ),

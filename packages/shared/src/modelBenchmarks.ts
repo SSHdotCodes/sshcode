@@ -304,91 +304,163 @@ export const MODEL_BENCHMARKS: ModelBenchmarkTable = {
       id: "gpt-6.3-astra",
       label: "GPT-6.3 Astra",
       aaSlug: "gpt-6-3-astra",
-      scores: {},
+      scores: {
+        aaIntelligenceIndex: 64,
+      },
       outputTokensPerTask: 44633,
       efforts: {
         persistent: {
           aaSlug: "gpt-6-3-astra-persistent",
+          scores: {
+            aaIntelligenceIndex: 63,
+          },
           outputTokensPerTask: 83469,
         },
         max: {
           aaSlug: "gpt-6-3-astra",
+          scores: {
+            aaIntelligenceIndex: 64,
+          },
           outputTokensPerTask: 44633,
         },
         xhigh: {
           aaSlug: "gpt-6-3-astra-xhigh",
+          scores: {
+            aaIntelligenceIndex: 62,
+          },
           outputTokensPerTask: 20164,
         },
         high: {
           aaSlug: "gpt-6-3-astra-high",
+          scores: {
+            aaIntelligenceIndex: 61,
+          },
           outputTokensPerTask: 13992,
         },
         medium: {
           aaSlug: "gpt-6-3-astra-medium",
+          scores: {
+            aaIntelligenceIndex: 57,
+          },
           outputTokensPerTask: 7939,
         },
         low: {
           aaSlug: "gpt-6-3-astra-low",
+          scores: {
+            aaIntelligenceIndex: 43,
+          },
           outputTokensPerTask: 3128,
         },
+      },
+      price: {
+        inputPerMTok: 8,
+        outputPerMTok: 40,
+        cachedInputPerMTok: 0.4,
+        cacheWritePerMTok: 10,
       },
     },
     {
       id: "gpt-6.2-sol",
       label: "GPT-6.2 Sol",
       aaSlug: "gpt-6-2-sol",
-      scores: {},
+      scores: {
+        aaIntelligenceIndex: 57,
+      },
       outputTokensPerTask: 40360,
       efforts: {
         xhigh: {
           aaSlug: "gpt-6-2-sol-xhigh",
+          scores: {
+            aaIntelligenceIndex: 56,
+          },
           outputTokensPerTask: 24323,
         },
         max: {
           aaSlug: "gpt-6-2-sol",
+          scores: {
+            aaIntelligenceIndex: 57,
+          },
           outputTokensPerTask: 40360,
         },
         high: {
           aaSlug: "gpt-6-2-sol-high",
+          scores: {
+            aaIntelligenceIndex: 55,
+          },
           outputTokensPerTask: 20160,
         },
         medium: {
           aaSlug: "gpt-6-2-sol-medium",
+          scores: {
+            aaIntelligenceIndex: 52,
+          },
           outputTokensPerTask: 13651,
         },
         low: {
           aaSlug: "gpt-6-2-sol-low",
+          scores: {
+            aaIntelligenceIndex: 41,
+          },
           outputTokensPerTask: 5980,
         },
+      },
+      price: {
+        inputPerMTok: 2,
+        outputPerMTok: 10,
+        cachedInputPerMTok: 0.1,
+        cacheWritePerMTok: 2.5,
       },
     },
     {
       id: "gpt-6.2-astra",
       label: "GPT-6.2 Astra",
       aaSlug: "gpt-6-2-astra",
-      scores: {},
+      scores: {
+        aaIntelligenceIndex: 62,
+      },
       outputTokensPerTask: 41029,
       efforts: {
         xhigh: {
           aaSlug: "gpt-6-2-astra-xhigh",
+          scores: {
+            aaIntelligenceIndex: 62,
+          },
           outputTokensPerTask: 22238,
         },
         max: {
           aaSlug: "gpt-6-2-astra",
+          scores: {
+            aaIntelligenceIndex: 62,
+          },
           outputTokensPerTask: 41029,
         },
         high: {
           aaSlug: "gpt-6-2-astra-high",
+          scores: {
+            aaIntelligenceIndex: 60,
+          },
           outputTokensPerTask: 17828,
         },
         medium: {
           aaSlug: "gpt-6-2-astra-medium",
+          scores: {
+            aaIntelligenceIndex: 57,
+          },
           outputTokensPerTask: 13165,
         },
         low: {
           aaSlug: "gpt-6-2-astra-low",
+          scores: {
+            aaIntelligenceIndex: 46,
+          },
           outputTokensPerTask: 5216,
         },
+      },
+      price: {
+        inputPerMTok: 8,
+        outputPerMTok: 40,
+        cachedInputPerMTok: 0.4,
+        cacheWritePerMTok: 10,
       },
     },
     {

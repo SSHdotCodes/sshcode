@@ -108,11 +108,6 @@ const MAC_ACCESSIBILITY_PERMISSION_MESSAGE =
   "Allow Accessibility in System Settings, then restart SSHCode.";
 const MAC_BOTH_PERMISSIONS_MESSAGE =
   "Allow Accessibility and Screen Recording in System Settings, then restart SSHCode.";
-const MAC_PERMISSION_MESSAGES = new Set([
-  MAC_SCREEN_CAPTURE_PERMISSION_MESSAGE,
-  MAC_ACCESSIBILITY_PERMISSION_MESSAGE,
-  MAC_BOTH_PERMISSIONS_MESSAGE,
-]);
 
 const decodePendingCapture = Schema.decodeUnknownEffect(DesktopPendingSnapShot);
 
@@ -780,6 +775,8 @@ export const make = Effect.gen(function* () {
   let portalShortcut: PortalCaptureShortcut | undefined;
   let shortcutGeneration = 0;
   let shortcutSuppressed = false;
+  // A capture changes the shown message, so that cannot say why the shortcut is missing.
+  let shortcutAwaitsPermission = false;
   let lastShortcutAt: bigint | undefined;
   let stopShiftShortcut: (() => void) | undefined;
   const showCaptureWindow =
@@ -1025,7 +1022,7 @@ export const make = Effect.gen(function* () {
   ) {
     const mode = captureMode(environment.platform);
     if (mode === "unavailable") {
-      return { available: false, message: "SnapShots are not supported on this platform." };
+      return { available: false, message: "SnapShots do not work on this kind of computer." };
     }
     if (mode === "portal" && niriSocketPath()) {
       return {
@@ -1139,6 +1136,7 @@ export const make = Effect.gen(function* () {
     initialized = true;
     releaseShortcut();
     shortcutVerified = false;
+    shortcutAwaitsPermission = false;
     const generation = shortcutGeneration;
     const onCurrentShortcut = () => {
       if (generation === shortcutGeneration) return onShortcut();
@@ -1154,7 +1152,7 @@ export const make = Effect.gen(function* () {
           mode === "unavailable"
             ? environment.platform === "linux"
               ? "SnapShots require a Wayland session. X11 capture is not supported."
-              : "SnapShots are not supported on this platform."
+              : "SnapShots do not work on this kind of computer."
             : null,
       });
       return;
@@ -1166,6 +1164,7 @@ export const make = Effect.gen(function* () {
         ? currentMacSnapShotPermissionMessage(settings.snapShotIncludeAccessibility)
         : null);
     if (permissionMessage) {
+      shortcutAwaitsPermission = true;
       yield* Ref.set(stateRef, {
         mode,
         shortcut,
@@ -1202,7 +1201,7 @@ export const make = Effect.gen(function* () {
         shortcutActionRegistered: registered,
         shortcutMessage: registered
           ? "Set up the shortcut to add it to your Niri config."
-          : "Could not start the Niri capture endpoint. Another SSHCode instance may be using it.",
+          : "Could not start the Niri capture endpoint. Another SSHCode may be using it.",
         message: null,
       });
       return;
@@ -1289,7 +1288,11 @@ export const make = Effect.gen(function* () {
       );
     } else {
       const accelerator = toElectronAccelerator(shortcut);
-      registered = Electron.globalShortcut.register(accelerator, onCurrentShortcut);
+      try {
+        registered = Electron.globalShortcut.register(accelerator, onCurrentShortcut);
+      } catch {
+        // Electron throws for a key it has no name for, such as § or ü. The app starts with this.
+      }
       if (registered) registeredAccelerator = accelerator;
     }
 
@@ -1561,9 +1564,7 @@ export const make = Effect.gen(function* () {
                   ? macPermissionMessage(macPermissions, settings.snapShotIncludeAccessibility)
                   : null;
                 const recovered =
-                  message === null &&
-                  state.message !== null &&
-                  MAC_PERMISSION_MESSAGES.has(state.message)
+                  message === null && shortcutAwaitsPermission
                     ? yield* configurationMutex
                         .withPermits(1)(applySettings(settings, null, true))
                         .pipe(Effect.andThen(Ref.get(stateRef)))

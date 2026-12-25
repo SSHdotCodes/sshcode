@@ -101,7 +101,7 @@ export function ModelRowContent(
             <Text className="mt-1 text-xs text-warning-foreground">
               <Text className="font-t3-bold">Out of credit</Text>
               {"\n"}
-              {formatOutOfCredit(creditFailure)}
+              {formatOutOfCredit(creditFailure, Date.now())}
             </Text>
           ) : null}
           {props.option.isDefault ||

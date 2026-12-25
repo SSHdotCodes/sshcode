@@ -105,12 +105,17 @@ function stripTrailingExitCode(value: string | undefined): string | undefined {
   return output.length > 0 ? output : undefined;
 }
 
-function extractCommandFromTitle(title: string | undefined): string | undefined {
-  if (!title) {
-    return undefined;
-  }
-  const backtickMatch = /`([^`]+)`/u.exec(title);
-  return backtickMatch?.[1]?.trim() || undefined;
+const LABELLED_COMMAND_TITLE =
+  /^(?:run|running|ran|execut(?:e|ing|ed))(?:\s+(?:the\s+)?(?:(?:shell|terminal|bash)\s+)?command)?:?\s*(`+)([^`]+)\1$/iu;
+
+/**
+ * The command that a title is ("`npm test`") or names ("Run `npm test`"). Undefined for any other
+ * title with backticks: they can be part of the command, as in "rm -rf `cat list.txt`".
+ */
+export function commandFromToolTitle(title: string | undefined): string | undefined {
+  const text = title?.trim() ?? "";
+  const match = /^(`+)(?!`)([\s\S]+)\1$/u.exec(text) ?? LABELLED_COMMAND_TITLE.exec(text);
+  return match?.[2]?.trim() || undefined;
 }
 
 function extractToolCommand(data: Record<string, unknown> | undefined, title: string | undefined) {
@@ -137,7 +142,7 @@ function extractToolCommand(data: Record<string, unknown> | undefined, title: st
   if (executable) {
     return executable;
   }
-  return extractCommandFromTitle(title);
+  return commandFromToolTitle(title);
 }
 
 const PATH_KEYS = [

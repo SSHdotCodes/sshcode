@@ -1,3 +1,4 @@
+import { usePrivateComputers } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
@@ -27,6 +28,7 @@ import {
 import {
   clearSavedUpdateEverythingResult,
   saveUpdateEverythingResult,
+  serverUpdateFailure,
   setUpdateEverythingRun,
   settleUpdateRunMachine,
   showUpdateEverythingResult,
@@ -53,7 +55,7 @@ export type ReportLocalUpdateError = (title: string, description: string) => voi
  */
 export function useUpdateEverything(localUpdateVersion: string | null) {
   const targetVersion = localUpdateVersion ?? APP_VERSION;
-  const { environments } = useEnvironments();
+  const environments = usePrivateComputers(useEnvironments().environments);
   const machinesAtom = useMemo(
     () =>
       Atom.make((get) =>
@@ -208,15 +210,11 @@ export function useUpdateEverything(localUpdateVersion: string | null) {
           updateServers: async () => {
             const runs = servers.map(async (server) => {
               const serverOutcome = await updateServer(server, { quiet: true });
+              const providerFailure = providerFailures.get(server.environmentId) ?? null;
               settleUpdateRunMachine(
                 server.environmentId,
-                serverOutcome.status === "failed"
-                  ? serverOutcome.message
-                  : (providerFailures.get(server.environmentId) ?? null),
-                {
-                  serverUpdated: serverOutcome.status !== "failed",
-                  providerFailure: providerFailures.get(server.environmentId) ?? null,
-                },
+                serverUpdateFailure(serverOutcome) ?? providerFailure,
+                { serverUpdated: serverOutcome.status === "updated", providerFailure },
               );
               const finished = { label: server.serverLabel, outcome: serverOutcome };
               finishedServers.push(finished);

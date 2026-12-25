@@ -134,13 +134,14 @@ const MAX_MISSING_ROOTS = 512;
 const MAX_MISSING_ROOT_WATCHERS = 32;
 const MAX_ANCESTOR_WALK_DEPTH = 64;
 const UNWATCHED_MISSING_ROOT_TTL_MS = 15_000;
+/** A watcher says nothing when a folder further up is moved away, or a drive is mounted over it. */
+const WATCHED_MISSING_ROOT_TTL_MS = 60_000;
 
 interface MissingRootEntry {
   readonly normalizedRoot: string;
   readonly ancestor: string | null;
   readonly watchedChildPath: string | null;
-  watched: boolean;
-  expiresAt: number | null;
+  readonly expiresAt: number;
 }
 
 interface AncestorWatcher {
@@ -305,12 +306,15 @@ export const make = Effect.gen(function* () {
       for (const root of watcher.roots) {
         const entry = missingRoots.get(root);
         if (!entry) {
-          watcher.roots.delete(root);
+          // Still being checked. This event may be its folder, so its answer is not remembered.
+          invalidationEpoch += 1;
           continue;
         }
         if (
           changedPath === null ||
           pathsEqual(changedPath, ancestor) ||
+          // Linux names the watched folder itself when it is removed or moved: this watcher ends.
+          pathsEqual(event.path, path.basename(ancestor)) ||
           pathsEqual(changedPath, entry.normalizedRoot) ||
           (entry.watchedChildPath !== null && pathsEqual(changedPath, entry.watchedChildPath))
         ) {
@@ -402,14 +406,8 @@ export const make = Effect.gen(function* () {
       if (!entry) {
         return null;
       }
-      if (entry.watched) {
+      if ((yield* Clock.currentTimeMillis) < entry.expiresAt) {
         // Refresh LRU order.
-        missingRoots.delete(normalizedRoot);
-        missingRoots.set(normalizedRoot, entry);
-        return entry;
-      }
-      const now = yield* Clock.currentTimeMillis;
-      if (entry.expiresAt !== null && now < entry.expiresAt) {
         missingRoots.delete(normalizedRoot);
         missingRoots.set(normalizedRoot, entry);
         return entry;
@@ -470,7 +468,14 @@ export const make = Effect.gen(function* () {
           yield* clearMissingRootsAtOrAbove(normalizedRoot);
           return verified;
         }
-        if (invalidationEpoch !== startedEpoch || watchers.get(ancestor!)?.closed) {
+        // A folder on the way may have appeared too, and the root's own event comes from within it.
+        const now = yield* findWatchTarget(normalizedRoot);
+        if (
+          now.kind !== "ancestor" ||
+          now.ancestor !== ancestor ||
+          invalidationEpoch !== startedEpoch ||
+          watchers.get(ancestor!)?.closed
+        ) {
           if (ancestor !== null) {
             watchers.get(ancestor)?.roots.delete(normalizedRoot);
             yield* releaseWatcherIfEmpty(ancestor);
@@ -486,14 +491,13 @@ export const make = Effect.gen(function* () {
         return null;
       }
       yield* evictOldestMissingEntryIfFull;
-      const now = watched ? 0 : yield* Clock.currentTimeMillis;
+      const now = yield* Clock.currentTimeMillis;
       missingRoots.delete(normalizedRoot);
       missingRoots.set(normalizedRoot, {
         normalizedRoot,
         ancestor,
         watchedChildPath,
-        watched,
-        expiresAt: watched ? null : now + UNWATCHED_MISSING_ROOT_TTL_MS,
+        expiresAt: now + (watched ? WATCHED_MISSING_ROOT_TTL_MS : UNWATCHED_MISSING_ROOT_TTL_MS),
       });
       return null;
     });

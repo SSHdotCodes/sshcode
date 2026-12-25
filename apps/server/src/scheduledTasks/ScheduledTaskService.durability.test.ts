@@ -1,16 +1,29 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { MessageId, RunId, ScheduledTaskUpsertInput, ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  MessageId,
+  RunId,
+  ScheduledTaskId,
+  ScheduledTaskUpsertInput,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
+import { registerBotRoutineGate } from "../bots/botsRuntime.ts";
 import * as ServerConfig from "../config.ts";
 import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -79,71 +92,217 @@ const trigger = (
   body: new TextEncoder().encode('{"number":7}'),
 });
 
-it.effect.each(["deleted chat", "missing projection", "transient error"] as const)(
-  "records a webhook failure for a %s",
-  (scenario) =>
-    Effect.gen(function* () {
-      const nextDispatch = yield* Deferred.make<void>();
-      let attempts = 0;
-      const missingProjection = (threadId: ThreadId) =>
-        new Orchestrator.OrchestratorProjectionError({
-          threadId,
-          cause: new ProjectionStore.ProjectionStoreThreadNotFoundError({ threadId }),
-        });
-      const layer = serviceLayer(() => Effect.die("unexpected new chat"), {
-        getThreadRecords: (threadId) =>
-          scenario === "missing projection"
-            ? Effect.fail(missingProjection(threadId))
-            : Effect.succeed({ runs: [] } as never),
-        sendToThread: ({ projectId, threadId }) =>
-          Effect.gen(function* () {
-            if (++attempts === 2) {
-              yield* Deferred.succeed(nextDispatch, undefined);
-              return yield* Effect.never;
-            }
-            return yield* scenario === "deleted chat"
-              ? new Threads.ThreadManagementThreadNotFoundError({ projectId, threadId })
-              : new Threads.ThreadManagementProjectionLoadError({
-                  projectId,
-                  threadId,
-                  cause: scenario === "missing projection" ? missingProjection(threadId) : "busy",
-                });
-          }),
+it.effect.each([
+  "deleted chat",
+  "missing projection",
+  "archived chat",
+  "rejected message",
+  "transient error",
+] as const)("records a webhook failure for a %s", (scenario) =>
+  Effect.gen(function* () {
+    const nextDispatch = yield* Deferred.make<void>();
+    let attempts = 0;
+    const missingProjection = (threadId: ThreadId) =>
+      new Orchestrator.OrchestratorProjectionError({
+        threadId,
+        cause: new ProjectionStore.ProjectionStoreThreadNotFoundError({ threadId }),
       });
-      yield* Effect.gen(function* () {
-        const service = yield* Tasks.ScheduledTaskService;
-        const { task } = yield* service.upsert({ ...input, threadId: ThreadId.make("deleted") });
-        const first = yield* service.triggerWebhook(trigger(task, "first"));
-        assert(first._tag === "accepted");
-        yield* service.subscribeList().pipe(
-          Stream.filter(({ tasks }) =>
-            tasks.some((t) => t.id === task.id && t.lastRunStatus === "failed"),
-          ),
-          Stream.runHead,
-        );
-        yield* service.triggerWebhook(trigger(task, "second"));
-        // The per-task permit has passed to the next delivery, so the first worker finished.
-        yield* Deferred.await(nextDispatch);
-        const pending = (yield* (yield* State.ScheduledTaskState).read).deliveries;
+    const layer = serviceLayer(() => Effect.die("unexpected new chat"), {
+      getThreadRecords: (threadId) =>
+        scenario === "missing projection"
+          ? Effect.fail(missingProjection(threadId))
+          : Effect.succeed({ runs: [] } as never),
+      sendToThread: ({ projectId, threadId, commandId }) =>
+        Effect.gen(function* () {
+          if (++attempts === 2) {
+            yield* Deferred.succeed(nextDispatch, undefined);
+            return yield* Effect.never;
+          }
+          if (scenario === "archived chat")
+            return yield* new Threads.ThreadManagementThreadArchivedError({ threadId });
+          if (scenario === "rejected message")
+            return yield* new Orchestrator.OrchestratorCommandRejectedError({
+              commandId,
+              commandType: "message.dispatch",
+            });
+          return yield* scenario === "deleted chat"
+            ? new Threads.ThreadManagementThreadNotFoundError({ projectId, threadId })
+            : new Threads.ThreadManagementProjectionLoadError({
+                projectId,
+                threadId,
+                cause: scenario === "missing projection" ? missingProjection(threadId) : "busy",
+              });
+        }),
+    });
+    yield* Effect.gen(function* () {
+      const service = yield* Tasks.ScheduledTaskService;
+      const { task } = yield* service.upsert({ ...input, threadId: ThreadId.make("deleted") });
+      const first = yield* service.triggerWebhook(trigger(task, "first"));
+      assert(first._tag === "accepted");
+      yield* service.subscribeList().pipe(
+        Stream.filter(({ tasks }) =>
+          tasks.some((t) => t.id === task.id && t.lastRunStatus === "failed"),
+        ),
+        Stream.runHead,
+      );
+      yield* service.triggerWebhook(trigger(task, "second"));
+      // The per-task permit has passed to the next delivery, so the first worker finished.
+      yield* Deferred.await(nextDispatch);
+      const pending = (yield* (yield* State.ScheduledTaskState).read).deliveries;
+      assert.equal(
+        pending.some((entry) => entry.relayDeliveryId === "first"),
+        scenario === "transient error",
+      );
+      if (scenario !== "transient error") {
+        const reason =
+          scenario === "archived chat"
+            ? "Its chat is archived."
+            : scenario === "rejected message"
+              ? "Its chat did not accept the message."
+              : "Its chat was deleted.";
+        const { runs } = yield* service.listRuns({ id: task.id });
+        assert.equal(runs.find((run) => run.id.endsWith("first"))?.error, reason);
+        const { deliveries } = yield* service.listWebhookDeliveries({ id: task.id });
         assert.equal(
-          pending.some((entry) => entry.relayDeliveryId === "first"),
-          scenario === "transient error",
+          deliveries.find((delivery) => delivery.id === first.deliveryId)?.error,
+          reason,
         );
-        if (scenario !== "transient error") {
-          const reason =
-            scenario === "deleted chat"
-              ? `Thread deleted was not found in project ${task.projectId}.`
-              : "No orchestration projection exists for thread deleted.";
-          const { runs } = yield* service.listRuns({ id: task.id });
-          assert.equal(runs.find((run) => run.id.endsWith("first"))?.error, reason);
-          const { deliveries } = yield* service.listWebhookDeliveries({ id: task.id });
-          assert.equal(
-            deliveries.find((delivery) => delivery.id === first.deliveryId)?.error,
-            reason,
-          );
-        }
-      }).pipe(Effect.provide(layer));
-    }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
+      }
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
+);
+
+it.effect("a webhook that cannot be sent is tried less and less often, for a day at most", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-12-24T12:00:00.000Z"));
+    const attempts: number[] = [];
+    let works = false;
+    /** Tries that are not over yet. The span ends after the next try was planned. */
+    const trying = new Set<Tracer.Span>();
+    const tracer = Tracer.make({
+      span(options) {
+        const span = new Tracer.NativeSpan(options);
+        if (options.name !== "ScheduledTaskService.runWebhookDelivery") return span;
+        trying.add(span);
+        const end = span.end.bind(span);
+        span.end = (time, exit) => {
+          end(time, exit);
+          trying.delete(span);
+        };
+        return span;
+      },
+    });
+    const layerRetries = Tasks.layer.pipe(
+      Layer.provideMerge(State.layer),
+      Layer.provideMerge(Scheduler.layer),
+      Layer.provide(
+        Layer.mergeAll(
+          NodeCrypto.layer,
+          Layer.mock(ThreadLaunch.ThreadLaunchService)({
+            launch: (request) =>
+              Effect.gen(function* () {
+                attempts.push(yield* Clock.currentTimeMillis);
+                if (works) return {} as never;
+                return yield* new ThreadLaunch.ThreadLaunchError({
+                  operation: "provision-worktree",
+                  commandId: request.commandId,
+                  projectId: request.projectId,
+                  cause: "disk is away",
+                });
+              }),
+          }),
+          Layer.mock(Threads.ThreadManagementService)({}),
+          Layer.mock(Secrets.SecretRequests)({}),
+          Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* Tasks.ScheduledTaskService;
+      const state = yield* State.ScheduledTaskState;
+      const { task } = yield* service.upsert(input);
+      /** Lets this much time pass, giving each try's file writes the real time they need. */
+      const pass = (minutes: number, stepSeconds: number) =>
+        Effect.gen(function* () {
+          for (let left = minutes * 60; left > 0; left -= stepSeconds) {
+            yield* TestClock.adjust(`${stepSeconds} seconds`);
+            yield* service.listWebhookDeliveries({ id: task.id });
+            while (trying.size > 0)
+              yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
+          }
+        });
+      /** The delivery is off the books. Without the fix this never ends. */
+      const settled = Effect.gen(function* () {
+        // The clock can move on while a try still writes: the next one is then due a little later.
+        for (let more = 0; more < 15 && (yield* state.read).deliveries.length > 0; more++)
+          yield* pass(1, 60);
+        while ((yield* state.read).deliveries.length > 0)
+          yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
+      });
+      yield* service.triggerWebhook(trigger(task, "first"));
+      yield* pass(60, 5);
+      // 5 s, 10 s, 20 s … then ten minutes apart. It was every five seconds: 720 tries.
+      assert.isAtLeast(attempts.length, 10);
+      assert.isAtMost(attempts.length, 14);
+      assert.equal(
+        (yield* service.listWebhookDeliveries({ id: task.id })).deliveries[0]?.error,
+        "Could not prepare its worktree. Trying again.",
+      );
+      works = true;
+      yield* pass(11, 60);
+      yield* settled;
+      assert.equal((yield* service.list()).tasks[0]?.lastRunStatus, "succeeded");
+
+      works = false;
+      yield* service.triggerWebhook(trigger(task, "second"));
+      yield* pass(24 * 60 + 11, 60);
+      yield* settled;
+      const { deliveries } = yield* service.listWebhookDeliveries({ id: task.id });
+      assert.deepInclude(deliveries[0], {
+        outcome: "dispatch_failed",
+        error: "Gave up: it could not be sent in time.",
+      });
+      const tried = attempts.length;
+      yield* pass(60, 60);
+      assert.lengthOf(attempts, tried);
+    }).pipe(Effect.provide(layerRetries), Effect.withTracer(tracer));
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
+);
+
+it.effect("a webhook held by a paused bot is not sent again as well", () =>
+  Effect.gen(function* () {
+    const sends: string[] = [];
+    let holds = 0;
+    const heldTwice = yield* Deferred.make<void>();
+    registerBotRoutineGate(() =>
+      Effect.suspend(() =>
+        ++holds === 2 ? Deferred.succeed(heldTwice, undefined) : Effect.void,
+      ).pipe(Effect.as(true)),
+    );
+    yield* Effect.addFinalizer(() => Effect.sync(() => registerBotRoutineGate(null)));
+    yield* Effect.gen(function* () {
+      const service = yield* Tasks.ScheduledTaskService;
+      const { task } = yield* service.upsert({ ...input, threadId: ThreadId.make("bot") });
+      yield* service.triggerWebhook(trigger(task, "first"));
+      yield* service.subscribeList().pipe(
+        Stream.filter(({ tasks }) => tasks[0]?.lastRunStatus === "failed"),
+        Stream.runHead,
+      );
+      // The next delivery takes its turn only once the first one is through.
+      yield* service.triggerWebhook(trigger(task, "second"));
+      yield* Deferred.await(heldTwice);
+      const { deliveries } = yield* (yield* State.ScheduledTaskState).read;
+      assert.isFalse(deliveries.some((entry) => entry.relayDeliveryId === "first"));
+      assert.lengthOf(sends, 0);
+    }).pipe(
+      Effect.provide(
+        serviceLayer(() => Effect.die("unexpected new chat"), {
+          sendToThread: ({ text }) =>
+            Effect.sync(() => sends.push(text)).pipe(Effect.as({} as never)),
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
 );
 
 it.effect(
@@ -213,15 +372,18 @@ it.effect("records dispatch separately from agent completion, paginates, and rel
     const threadId = ThreadId.make("thread:history");
     const runs: Array<{
       id: RunId;
+      threadId: ThreadId;
       userMessageId: MessageId;
-      status: "queued" | "failed";
+      status: "queued" | "failed" | "completed";
       completedAt: DateTime.Utc | null;
+      providerRetryContinuationOfRunId?: RunId;
     }> = [];
     const layer = serviceLayer(
       (request) =>
         Effect.sync(() => {
           runs.push({
             id: RunId.make(`run:${request.commandId}`),
+            threadId,
             userMessageId: request.initialMessage!.messageId!,
             status: "queued",
             completedAt: null,
@@ -263,6 +425,39 @@ it.effect("records dispatch separately from agent completion, paginates, and rel
       const history = yield* service.listRuns({ id: input.id! });
       assert.lengthOf(history.runs, 2);
       assert.equal(history.runs[0]!.runStatus, "failed");
+      // SSHCode tried the failed turn again by itself, and that worked.
+      const later = DateTime.add(now, { minutes: 1 });
+      runs.push({
+        id: RunId.make("run:retry"),
+        threadId,
+        userMessageId: MessageId.make("message:retry"),
+        status: "completed",
+        completedAt: later,
+        providerRetryContinuationOfRunId: runs[1]!.id,
+      });
+      const retried = (yield* service.listRuns({ id: input.id! })).runs[0]!;
+      assert.equal(retried.runId, runs[1]!.id);
+      assert.equal(retried.runStatus, "completed");
+      assert.equal(retried.finishedAt, DateTime.formatIso(later));
+
+      // It ran out of usage instead, or was signed out, and went on by itself afterwards.
+      for (const resumed of [
+        `limit-resume:${threadId}:${runs[1]!.id}:automatic-reset:1`,
+        `signin-resume:${threadId}:${runs[1]!.id}`,
+      ]) {
+        runs.pop();
+        assert.equal((yield* service.listRuns({ id: input.id! })).runs[0]!.runStatus, "failed");
+        runs.push({
+          id: RunId.make("run:resumed"),
+          threadId,
+          userMessageId: MessageId.make(resumed),
+          status: "completed",
+          completedAt: later,
+        });
+        const finished = (yield* service.listRuns({ id: input.id! })).runs[0]!;
+        assert.equal(finished.runStatus, "completed");
+        assert.equal(finished.finishedAt, DateTime.formatIso(later));
+      }
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
 );
@@ -348,7 +543,10 @@ it.effect("preserves unreadable or malformed state instead of overwriting accept
     const failure = yield* Effect.gen(function* () {
       yield* State.ScheduledTaskState;
     }).pipe(Effect.provide(State.layer), Effect.flip);
-    assert.equal(failure.message, "Could not load scheduled task state.");
+    assert.equal(
+      failure.message,
+      "The saved schedules could not be read. Check that SSHCode may read its own folder.",
+    );
     assert.isTrue(yield* fs.exists(file));
   }).pipe(Effect.provide(layerFiles)),
 );
@@ -367,7 +565,10 @@ it.effect(
         yield* fs.makeDirectory(file);
         const request = trigger(task, "storage-failure");
         const failure = yield* service.triggerWebhook(request).pipe(Effect.flip);
-        assert.equal(failure.message, "Could not save scheduled task state.");
+        assert.equal(
+          failure.message,
+          "The schedules could not be saved. Check that the disk is not full, then try again.",
+        );
         assert.equal(yield* Queue.size(launches), 0);
         yield* fs.remove(file, { recursive: true });
         const accepted = yield* service.triggerWebhook(request);
@@ -379,6 +580,254 @@ it.effect(
         ),
       );
     }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
+);
+
+it.effect("says in one sentence why a run ended before its result was saved", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const file = yield* statePath;
+    yield* Effect.gen(function* () {
+      const service = yield* Tasks.ScheduledTaskService;
+      const { task } = yield* service.upsert({
+        ...input,
+        schedule: { type: "interval", everyMs: 60000 },
+      });
+      yield* service.runNow({ id: task.id }).pipe(Effect.flip);
+      const { tasks } = yield* service.list();
+      assert.equal(tasks[0]?.lastRunStatus, "failed");
+      assert.equal(
+        tasks[0]?.lastRunError,
+        "The schedules could not be saved. Check that the disk is not full, then try again.",
+      );
+    }).pipe(
+      Effect.provide(
+        serviceLayer(() =>
+          // The disk refuses the state file while the message is on its way.
+          fs
+            .remove(file, { force: true })
+            .pipe(
+              Effect.andThen(fs.makeDirectory(file)),
+              Effect.orDie,
+              Effect.andThen(Effect.die("no answer")),
+            ),
+        ),
+      ),
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
+);
+
+/** Two schedules, one cut by a crash, and a webhook whose private key file is gone. */
+const withLostWebhookKey = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* Effect.gen(function* () {
+    const service = yield* Tasks.ScheduledTaskService;
+    yield* service.upsert(input);
+    yield* service.upsert({
+      ...input,
+      id: ScheduledTaskId.make("task:cut"),
+      schedule: { type: "interval", everyMs: 60_000 },
+    });
+  }).pipe(Effect.provide(serviceLayer(() => Effect.die("unexpected run"))));
+  yield* sql`UPDATE scheduled_tasks SET last_run_status = 'running' WHERE task_id = 'task:cut'`;
+  yield* sql`UPDATE scheduled_tasks SET webhook_token = ${`hook:v1:${"0".repeat(64)}`}
+             WHERE task_id = ${input.id!}`;
+});
+
+it.effect("frees a schedule cut by a crash beside a webhook whose key is gone", () =>
+  Effect.gen(function* () {
+    yield* withLostWebhookKey;
+    const sql = yield* SqlClient.SqlClient;
+    yield* Effect.void.pipe(Effect.provide(serviceLayer(() => Effect.die("unexpected run"))));
+    const [row] = yield* sql<{ last_run_status: string }>`
+      SELECT last_run_status FROM scheduled_tasks WHERE task_id = 'task:cut'`;
+    assert.equal(row?.last_run_status, "failed");
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
+);
+
+it.effect("lists every schedule beside a webhook whose key is gone, which says so itself", () =>
+  Effect.gen(function* () {
+    yield* withLostWebhookKey;
+    yield* Effect.gen(function* () {
+      const service = yield* Tasks.ScheduledTaskService;
+      const { tasks } = yield* service.list();
+      assert.deepEqual(tasks.map((task) => task.id).toSorted(), ["task:cut", input.id]);
+      const webhook = tasks.find((task) => task.id === input.id);
+      const reason =
+        "Could not open this computer’s webhook credentials. Check its private storage.";
+      assert.equal(webhook?.lastRunStatus, "failed");
+      assert.equal(webhook?.lastRunError, reason);
+      assert.isUndefined(webhook?.webhook);
+      const failure = yield* service.upsert({ ...input, title: "New" }).pipe(Effect.flip);
+      assert.equal(failure.message, reason);
+      yield* service.delete({ id: input.id! });
+      assert.lengthOf((yield* service.list()).tasks, 1);
+    }).pipe(Effect.provide(serviceLayer(() => Effect.die("unexpected run"))));
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
+);
+
+it.effect("runs once for one press of Run now that arrives twice", () =>
+  Effect.gen(function* () {
+    const launches: string[] = [];
+    let answers = false;
+    yield* Effect.gen(function* () {
+      const service = yield* Tasks.ScheduledTaskService;
+      const { task } = yield* service.upsert({
+        ...input,
+        schedule: { type: "interval", everyMs: 60000 },
+      });
+      const press = (id: string) => service.runNow({ id: task.id, commandId: CommandId.make(id) });
+      // One that failed is tried again under its own id, which the chat it started knows.
+      assert.equal((yield* press("first")).task.lastRunStatus, "failed");
+      answers = true;
+      const { task: ran } = yield* press("first");
+      assert.equal(ran.lastRunStatus, "succeeded");
+      assert.equal((yield* press("first")).task.runCount, ran.runCount);
+      yield* press("second");
+      assert.lengthOf(launches, 3);
+      assert.equal(launches[0], launches[1]);
+      assert.notEqual(launches[1], launches[2]);
+      assert.lengthOf((yield* service.listRuns({ id: task.id })).runs, 2);
+    }).pipe(
+      Effect.provide(
+        serviceLayer((request) =>
+          Effect.suspend(() => {
+            launches.push(request.commandId);
+            return answers
+              ? Effect.succeed({} as never)
+              : Effect.fail(
+                  new ThreadLaunch.ThreadLaunchError({
+                    operation: "dispatch-message",
+                    commandId: request.commandId,
+                    projectId: input.projectId,
+                    cause: "fixture failure",
+                  }),
+                );
+          }),
+        ),
+      ),
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
+);
+
+it.effect("Run now says that the schedule is already starting a run, or gone", () =>
+  Effect.gen(function* () {
+    const launched = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    yield* Effect.gen(function* () {
+      const service = yield* Tasks.ScheduledTaskService;
+      const { task } = yield* service.upsert({
+        ...input,
+        schedule: { type: "interval", everyMs: 60_000 },
+      });
+      const first = yield* Effect.forkChild(service.runNow({ id: task.id }));
+      yield* Deferred.await(launched);
+      const second = yield* service.runNow({ id: task.id }).pipe(Effect.flip);
+      assert.equal(second.message, "This schedule is already running.");
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(first);
+      yield* service.delete({ id: task.id });
+      const gone = yield* service.runNow({ id: task.id }).pipe(Effect.flip);
+      assert.equal(gone.message, "This schedule is gone. It may have been deleted.");
+    }).pipe(
+      Effect.provide(
+        serviceLayer(() =>
+          Deferred.succeed(launched, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.as({} as never),
+          ),
+        ),
+      ),
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
+);
+
+it.effect("reads the run history although the disk takes nothing", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const file = yield* statePath;
+    const messages: string[] = [];
+    let status = "running";
+    yield* Effect.gen(function* () {
+      const service = yield* Tasks.ScheduledTaskService;
+      const { task } = yield* service.upsert({
+        ...input,
+        schedule: { type: "interval", everyMs: 60_000 },
+        threadId: ThreadId.make("chat"),
+      });
+      yield* service.runNow({ id: task.id });
+      status = "completed";
+      yield* fs.remove(file);
+      yield* fs.makeDirectory(file);
+      const { runs } = yield* service.listRuns({ id: task.id });
+      assert.deepEqual(
+        runs.map((run) => [run.dispatchStatus, run.runStatus]),
+        [["dispatched", "completed"]],
+      );
+    }).pipe(
+      Effect.provide(
+        serviceLayer(() => Effect.die("unexpected new chat"), {
+          sendToThread: ({ messageId }) =>
+            Effect.sync(() => {
+              messages.push(messageId);
+              return {} as never;
+            }),
+          getThreadRecords: () =>
+            Effect.sync(
+              () =>
+                ({
+                  runs: messages.map((id) => ({
+                    id: RunId.make("run"),
+                    ordinal: 1,
+                    userMessageId: id,
+                    status,
+                    completedAt: null,
+                  })),
+                  messages: [],
+                }) as never,
+            ),
+        }),
+      ),
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
+);
+
+it.effect("starts on a full disk after a crash in the middle of a run", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const file = yield* statePath;
+    yield* Effect.gen(function* () {
+      const { update } = yield* State.ScheduledTaskState;
+      yield* update((state) => ({
+        ...state,
+        runs: [
+          {
+            id: CommandId.make("scheduled-task:cut"),
+            taskId: ScheduledTaskId.make("task:cut"),
+            projectId: input.projectId,
+            scheduledAt: "2026-12-25T09:00:00.000Z",
+            trigger: "scheduled",
+            dispatchStatus: "dispatching",
+            dispatchedAt: null,
+            error: null,
+            threadId: null,
+            messageId: MessageId.make("scheduled-task-message:cut"),
+            runId: null,
+            runStatus: null,
+            finishedAt: null,
+          },
+        ],
+      }));
+    }).pipe(Effect.provide(State.layer));
+    const folder = (yield* Path.Path).dirname(file);
+    yield* fs.chmod(folder, 0o555);
+    yield* Effect.gen(function* () {
+      const service = yield* Tasks.ScheduledTaskService;
+      assert.lengthOf((yield* service.list()).tasks, 0);
+    }).pipe(
+      Effect.provide(serviceLayer(() => Effect.die("unexpected run"))),
+      Effect.ensuring(fs.chmod(folder, 0o755).pipe(Effect.orDie)),
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
 );
 
 it.effect("keeps failed dispatches as history without reporting an agent success", () =>
@@ -394,14 +843,14 @@ it.effect("keeps failed dispatches as history without reporting an agent success
       assert.equal(first.task.lastRunStatus, "failed");
       const original = (yield* service.listRuns({ id: task.id })).runs[0]!;
       assert.equal(original.dispatchStatus, "failed");
-      assert.equal(original.error, "Thread launch failed during resolve-project.");
+      assert.equal(original.error, "Could not open its project.");
       assert.equal(original.error, first.task.lastRunError);
       assert.isNull(original.runStatus);
       assert.isNull(original.runId);
       assert.isNull(original.dispatchedAt);
 
       const next = yield* service.runNow({ id: task.id });
-      assert.equal(next.task.lastRunError, "Thread launch failed during dispatch-message.");
+      assert.equal(next.task.lastRunError, "Could not start its chat.");
       const history = yield* service.listRuns({ id: task.id });
       assert.equal(history.runs.find((run) => run.id === original.id)?.error, original.error);
     }).pipe(

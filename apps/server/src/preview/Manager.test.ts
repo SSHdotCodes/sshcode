@@ -6,6 +6,7 @@ import { PreviewUrlNormalizationError } from "@t3tools/shared/preview";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
+import * as TestClock from "effect/testing/TestClock";
 import { expect } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
@@ -472,6 +473,32 @@ it.layer(layer)("PreviewManager", (it) => {
       const ids = result.sessions.map((s) => s.tabId);
       expect(ids).toContain(first.tabId);
       expect(ids).toContain(second.tabId);
+    }),
+  );
+
+  it.effect("a page that only changes its title does not become the tab updated last", () =>
+    Effect.gen(function* () {
+      const threadId = freshThreadId();
+      const manager = yield* PreviewManager.PreviewManager;
+      const timer = yield* manager.open({ threadId, url: "https://timer.example.com/" });
+      const report = (url: string, title: string) =>
+        manager.reportStatus({
+          threadId,
+          tabId: timer.tabId,
+          navStatus: { _tag: "Success", url, title },
+          canGoBack: false,
+          canGoForward: false,
+        });
+      yield* report("https://timer.example.com/", "1");
+      yield* TestClock.adjust("1 second");
+      const reading = yield* manager.open({ threadId, url: "https://docs.example.com/" });
+      yield* TestClock.adjust("1 second");
+      yield* report("https://timer.example.com/", "2");
+      const { sessions } = yield* manager.list({ threadId });
+      expect(sessions.map(({ tabId }) => tabId)).toEqual([timer.tabId, reading.tabId]);
+      expect(sessions[0]?.navStatus).toMatchObject({ title: "2" });
+      yield* report("https://timer.example.com/done", "2");
+      expect((yield* manager.list({ threadId })).sessions.at(-1)?.tabId).toBe(timer.tabId);
     }),
   );
 

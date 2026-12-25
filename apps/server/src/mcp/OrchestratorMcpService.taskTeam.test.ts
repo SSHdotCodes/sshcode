@@ -39,6 +39,7 @@ const codex = ProviderInstanceId.make("codex");
 const now = Date.parse("2026-08-04T12:00:00.000Z");
 const minutesAgo = (minutes: number) => DateTime.makeUnsafe(now - minutes * 60_000);
 const BRIEF = "SYNTHETIC-BRIEF-TEXT";
+const TITLE = "Check the cache";
 const RESULT = "SYNTHETIC-RESULT-TEXT";
 
 const scope = (
@@ -71,7 +72,7 @@ const task = (id: string, overrides: Partial<OrchestrationV2Subagent> = {}) =>
     childThreadId: ThreadId.make(`child-${id}`),
     nativeTaskRef: null,
     prompt: BRIEF,
-    title: BRIEF,
+    title: TITLE,
     model: "gpt-5.4",
     status: "running",
     result: null,
@@ -206,6 +207,7 @@ it.effect(
         tasks: [
           {
             taskId: taskReference(blocked.id),
+            title: TITLE,
             status: "running",
             model: "gpt-5.4",
             age: "1h",
@@ -213,6 +215,7 @@ it.effect(
           },
           {
             taskId: taskReference(remote.id),
+            title: TITLE,
             status: "waiting",
             model: "gpt-5.4",
             computer: "unknown",
@@ -220,15 +223,23 @@ it.effect(
           },
           {
             taskId: taskReference(continued.id),
+            title: TITLE,
             status: "running",
             model: "gpt-5.4",
             age: "20s",
             hasResult: true,
           },
-          { taskId: taskReference(queued.id), status: "queued", age: "1m" },
-          { taskId: taskReference(running.id), status: "running", model: "gpt-5.4", age: "3m" },
+          { taskId: taskReference(queued.id), title: TITLE, status: "queued", age: "1m" },
+          {
+            taskId: taskReference(running.id),
+            title: TITLE,
+            status: "running",
+            model: "gpt-5.4",
+            age: "3m",
+          },
           {
             taskId: taskReference(finished.id),
+            title: TITLE,
             status: "completed",
             model: "gpt-5.4",
             age: "45m",
@@ -250,6 +261,23 @@ it.effect(
         continued.childThreadId!,
       ]);
     }),
+);
+
+it.effect("team status names an untitled child by the start of its brief, cut short", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    const { tasks } = yield* withService(
+      [
+        task("task-untitled", { title: null, prompt: "Fix the lexer\nSee the notes." }),
+        task("task-long", { title: "A".repeat(200) }),
+      ],
+      (service) => service.taskTeamStatus(scope(), 0),
+    );
+    assert.sameMembers(
+      tasks.map(({ title }) => title),
+      ["Fix the lexer", `${"A".repeat(59)}…`],
+    );
+  }),
 );
 
 it.effect("team status pages 12 at a time with a stable cursor", () =>
@@ -279,6 +307,26 @@ it.effect("team status pages 12 at a time with a stable cursor", () =>
     const seen = new Set([...first.tasks, ...second.tasks].map((entry) => entry.taskId));
     assert.strictEqual(seen.size, 15);
     assert.deepStrictEqual(beyond, { tasks: [], total: 15 });
+  }),
+);
+
+it.effect("a lead of forty sees every open subagent, named, in one team status", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    const open = Array.from({ length: 40 }, (_, index) =>
+      task(`task-open-${index}`, { title: `Part ${index}` }),
+    );
+    const finished = Array.from({ length: 5 }, (_, index) => done(`task-done-${index}`, index));
+    const [first, rest] = yield* withService([...finished, ...open], (service) =>
+      Effect.all([service.taskTeamStatus(scope(), 0), service.taskTeamStatus(scope(), 40)]),
+    );
+    assert.deepStrictEqual(
+      first.tasks.map((entry) => entry.title),
+      open.map((entry) => entry.title!).toReversed(),
+    );
+    assert.strictEqual(first.nextCursor, 40);
+    assert.strictEqual(rest.tasks.length, 5);
+    assert.isUndefined(rest.nextCursor);
   }),
 );
 
@@ -341,9 +389,10 @@ it.effect(
       assert.strictEqual(first.nextCursor, 12);
       const entry = (
         source: OrchestrationV2Subagent,
-        fields: Omit<(typeof first.tasks)[number], "taskId" | "model">,
+        fields: Omit<(typeof first.tasks)[number], "taskId" | "title" | "model">,
       ) => ({
         taskId: taskReference(source.id),
+        title: TITLE,
         model: "gpt-5.4",
         ...fields,
       });

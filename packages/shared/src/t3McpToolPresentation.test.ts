@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  resolveT3McpDispatch,
   T3_MCP_TOOL_NAMES,
   resolveT3McpToolSummaryAction,
   resolveT3McpToolPresentation,
@@ -168,4 +169,21 @@ it("renders retained tool names and merged actions with the same labels", () => 
   );
   expect(resolveT3McpToolSummaryAction("schedule_task", {})).toBe("schedule-create");
   expect(resolveT3McpToolSummaryAction("t3_thread_configure", {})).toBe("thread-configuration");
+});
+
+it("reads a deferred call whose input is under another name or spread beside the tool's", () => {
+  const read = (value: unknown) => resolveT3McpDispatch("t3_tool", value);
+  const ran = { tool: "monitor_stop", input: { monitorId: "m1" }, lookup: false };
+  for (const sent of [
+    { name: "monitor_stop", input: { monitorId: "m1" } },
+    { name: "monitor_stop", arguments: { monitorId: "m1" } },
+    { name: "mcp__t3-code__monitor_stop", args: { monitorId: "m1" } },
+    { name: "monitor_stop", monitorId: "m1" },
+    '{"name":"monitor_stop","params":{"monitorId":"m1"}}',
+  ])
+    expect(read(sent)).toEqual(ran);
+  expect(read({ name: "monitor_stop" })).toEqual({ ...ran, input: {}, lookup: true });
+  expect(read({ name: "monitor_stop", input: null })).toMatchObject({ lookup: true });
+  expect(read({ name: "someone_elses_tool", arguments: {} })).toBeUndefined();
+  expect(read({ name: "t3_tool", arguments: {} })).toBeUndefined();
 });

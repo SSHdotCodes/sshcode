@@ -9,9 +9,9 @@ import { BotIcon } from "lucide-react";
 import { useState } from "react";
 
 import type { ServerClientSessionRecord } from "~/environments/primary";
-import { useServerConfigs } from "../../state/entities";
+import { useSaveServerSettings } from "../../hooks/usePendingSettings";
+import { useEnvironmentServerSettings } from "../../hooks/useSettings";
 import { serverEnvironment } from "../../state/server";
-import { useAtomCommand } from "../../state/use-atom-command";
 import { useOutsideAgents } from "../OutsideAgentPrompt";
 import { OutsideAgentApproval } from "../OutsideAgentApproval";
 import { openUseInAnotherApp } from "../mcp/mcpSetupState";
@@ -59,26 +59,18 @@ export function OutsideAgentsSettings(props: {
   readonly onDisconnect: (sessionId: AuthSessionId) => void;
 }) {
   const { environmentId } = props;
-  const configs = useServerConfigs();
   const canWrite = useAtomValue(
     serverEnvironment.outsideAgentsCommand.permissionAtom(environmentId),
   );
   const { on, acceptingUntil, pending, answer } = useOutsideAgents(environmentId);
   const [windowBusy, setWindowBusy] = useState(false);
-  const [optimistic, setOptimistic] = useState<boolean | null>(null);
-  const stored = configs.get(environmentId)?.settings.outsideAgents === true;
-  const checked = optimistic ?? stored;
-  const update = useAtomCommand(serverEnvironment.updateSettings, {
-    label: "outside agents setting",
-    reportFailure: false,
-  });
+  const checked = useEnvironmentServerSettings(environmentId)?.outsideAgents === true;
+  const save = useSaveServerSettings();
   const nowMs = useRelativeTimeTick(30_000);
   const { agents } = props;
 
   const toggle = async (next: boolean) => {
-    setOptimistic(next);
-    const result = await update({ environmentId, input: { patch: { outsideAgents: next } } });
-    setOptimistic(null);
+    const result = await save({ environmentId, input: { patch: { outsideAgents: next } } });
     if (result._tag !== "Success") {
       toastManager.add({
         type: "error",
@@ -120,7 +112,6 @@ export function OutsideAgentsSettings(props: {
         control={
           <Switch
             checked={checked}
-            disabled={optimistic !== null}
             onCheckedChange={(next) => void toggle(Boolean(next))}
             aria-label="Let outside agents use SSHCode"
           />

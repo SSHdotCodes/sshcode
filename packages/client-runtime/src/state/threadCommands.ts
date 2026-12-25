@@ -1,6 +1,7 @@
 import {
   AuthOrchestrationOperateScope,
   authScopeRequiredResponse,
+  CommandId,
   EnvironmentAuthorizationError,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -17,6 +18,9 @@ import {
 import { createOptimisticThreadLifecycle } from "./threadLifecycle.ts";
 import * as DateTime from "effect/DateTime";
 
+import { gotNoAnswer } from "../errors/transport.ts";
+import { requestGuarded } from "../rpc/client.ts";
+import { sendWithSocketRecovery } from "../rpc/pendingSend.ts";
 import { createEnvironmentSessionAtoms, sessionDeniesScope } from "./session.ts";
 import {
   type AtomCommand,
@@ -43,6 +47,7 @@ import {
   type RespondToThreadApprovalInput,
   type RespondToThreadUserInputInput,
   type DismissThreadUserInputInput,
+  type KeepThreadUserInputOpenInput,
   type RevertThreadCheckpointInput,
   type SetThreadInteractionModeInput,
   type SetThreadRuntimeModeInput,
@@ -81,6 +86,7 @@ import {
   respondToThreadApproval,
   respondToThreadUserInput,
   dismissThreadUserInput,
+  keepThreadUserInputOpen,
   revertThreadCheckpoint,
   setThreadInteractionMode,
   setThreadRuntimeMode,
@@ -133,6 +139,7 @@ export type {
   RespondToThreadApprovalInput,
   RespondToThreadUserInputInput,
   DismissThreadUserInputInput,
+  KeepThreadUserInputOpenInput,
   RevertThreadCheckpointInput,
   SetThreadInteractionModeInput,
   SetThreadRuntimeModeInput,
@@ -165,6 +172,26 @@ export function createThreadEnvironmentAtoms<R, E>(
     key: ({ environmentId, input }: { environmentId: string; input: { threadId: string } }) =>
       JSON.stringify([environmentId, input.threadId]),
   };
+  // The apps leave the id to this command. After a lost answer the subagent can be at work already,
+  // so the same task started again goes out under the id the server knows.
+  const unansweredSubagents = new Map<string, CommandId>();
+  const subagentStartKey = (environmentId: EnvironmentId, input: StartSubagentInput) =>
+    JSON.stringify([environmentId, input.threadId, input.task, input.modelSelection]);
+  const startSubagentOnce = Effect.fnUntraced(function* (input: StartSubagentInput) {
+    const { target } = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+    const crypto = yield* Crypto.Crypto;
+    const key = subagentStartKey(target.environmentId, input);
+    const commandId =
+      input.commandId ??
+      unansweredSubagents.get(key) ??
+      CommandId.make(yield* crypto.randomUUIDv4().pipe(Effect.orDie));
+    unansweredSubagents.set(key, commandId);
+    const answered = Effect.sync(() => unansweredSubagents.delete(key));
+    return yield* startSubagent({ ...input, commandId }).pipe(
+      Effect.tap(answered),
+      Effect.tapError((error) => (gotNoAnswer(error) ? Effect.void : answered)),
+    );
+  });
   const commands = {
     create: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:create",
@@ -344,11 +371,26 @@ export function createThreadEnvironmentAtoms<R, E>(
       scheduler,
       concurrency,
     }),
+    /**
+     * What waits for the user, for an answer given outside its chat, such as on an alert. The phone
+     * wakes with a connection that died meanwhile, so it is asked again on the next one.
+     */
+    readPendingQuestions: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:commands:thread:read-pending-questions",
+      tag: WS_METHODS.overviewNeedsYou,
+      execute: (input) =>
+        sendWithSocketRecovery(requestGuarded(WS_METHODS.overviewNeedsYou, input)),
+    }),
     dismissUserInput: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:dismiss-user-input",
       execute: (input: DismissThreadUserInputInput) => dismissThreadUserInput(input),
       scheduler,
       concurrency,
+    }),
+    // Outside the chat's line, so the answer itself never waits behind it.
+    keepUserInputOpen: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:keep-user-input-open",
+      execute: (input: KeepThreadUserInputOpenInput) => keepThreadUserInputOpen(input),
     }),
     revertCheckpoint: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:revert-checkpoint",
@@ -373,7 +415,7 @@ export function createThreadEnvironmentAtoms<R, E>(
     }),
     startSubagent: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:start-subagent",
-      execute: (input: StartSubagentInput) => startSubagent(input),
+      execute: startSubagentOnce,
       scheduler,
       concurrency: {
         mode: "serial",
@@ -463,8 +505,14 @@ export function createThreadEnvironmentAtoms<R, E>(
     uploadFeedback: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:commands:thread:upload-feedback",
       tag: WS_METHODS.providerUploadFeedback,
+      // The provider sends its logs first, which can take minutes. Stop, answers and messages of
+      // the same chat must not wait behind it.
       scheduler,
-      concurrency,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.threadId, "feedback"]),
+      },
     }),
   };
   const optimistic = createOptimisticThreadLifecycle(snapshotAtom);
@@ -628,17 +676,14 @@ export function createThreadEnvironmentAtoms<R, E>(
           : { ...thread, lastVisitedAt: DateTime.makeUnsafe(visitedAt) };
       }),
     ),
-    // As the server does it: seen just before the latest completion, and a snooze that is over ends.
-    markUnread: optimistic.wrap(commands.markUnread, (thread, _input, now) =>
+    // As the server does it: seen just before the latest completion. A snooze that is over stays,
+    // and with it "Woke".
+    markUnread: optimistic.wrap(commands.markUnread, (thread) =>
       thread.lastVisitedAt === undefined || thread.latestRunCompletedAt == null
         ? thread
         : {
             ...thread,
             lastVisitedAt: DateTime.subtract(thread.latestRunCompletedAt, { milliseconds: 1 }),
-            ...(thread.snoozedUntil != null &&
-            DateTime.isLessThanOrEqualTo(thread.snoozedUntil, now)
-              ? { snoozedUntil: null, snoozedAt: null }
-              : {}),
           },
     ),
     // Lists leave archived rows out. Until accepted, a thread with tasks at work stays: the server

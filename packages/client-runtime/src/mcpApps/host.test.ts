@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from "vite-plus/test";
+import * as Base64 from "effect/encoding/Base64";
 
-import { makeMcpAppHost, McpAppHostRefusal, type McpAppHostContext } from "./host.ts";
+import {
+  makeMcpAppHost,
+  type McpAppDownload,
+  type McpAppHostContext,
+  McpAppHostRefusal,
+} from "./host.ts";
 
 const app = {
   attachmentId: "thread-1-app",
@@ -421,6 +427,95 @@ describe("makeMcpAppHost", () => {
     // A refused download is reported in the result, as the draft defines.
     expect(sent.find((m) => m.id === 3)?.result).toEqual({ isError: true });
     expect(sent.find((m) => m.id === 4)?.error).toMatchObject({ code: -32602 });
+  });
+
+  it("takes a file the size clients save, though other messages stay small", async () => {
+    const downloads: Array<ReadonlyArray<McpAppDownload>> = [];
+    const { host, sent } = setup({ downloadFile: async (files) => void downloads.push(files) });
+    initialize(host);
+    const size = 25 * 1024 * 1024;
+    host.receive({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "ui/download-file",
+      params: {
+        contents: [
+          {
+            type: "resource",
+            resource: {
+              uri: "file:///chart.png",
+              mimeType: "image/png",
+              blob: btoa("a".repeat(size)),
+            },
+          },
+        ],
+      },
+    });
+    host.receive({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "ui/message",
+      params: { role: "user", content: [{ type: "text", text: "a".repeat(256 * 1024) }] },
+    });
+    await flush();
+    const [file] = downloads[0] ?? [];
+    expect(file?._tag === "embedded" && file.bytes.byteLength).toBe(size);
+    expect(sent.find((m) => m.id === 1)?.result).toEqual({});
+    expect(sent.find((m) => m.id === 2)?.error).toMatchObject({ message: "Message too large." });
+  });
+
+  it("names a download after the file in its address, not after what follows it", async () => {
+    const names: Array<string> = [];
+    const { host } = setup({
+      downloadFile: async (files) => void names.push(...files.map((file) => file.name)),
+    });
+    initialize(host);
+    const uris = [
+      "https://example.com/files/report.csv?version=2#top",
+      "file:///My%20report.csv",
+      "file:///..%2F..%2Fnotes.txt",
+      "file:///100%.csv",
+    ];
+    host.receive({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "ui/download-file",
+      params: {
+        contents: uris.map((uri) => ({ type: "resource", resource: { uri, text: "a" } })),
+      },
+    });
+    await flush();
+    expect(names).toEqual(["report.csv", "My report.csv", "..-..-notes.txt", "100%.csv"]);
+  });
+
+  it("takes a file larger than other messages may be, and still refuses those", async () => {
+    const sizes: Array<number> = [];
+    const messages: Array<string> = [];
+    const { host, sent } = setup({
+      downloadFile: async (files) =>
+        void sizes.push(...files.map((file) => (file._tag === "embedded" ? file.bytes.length : 0))),
+      sendMessage: async (text) => void messages.push(text),
+    });
+    initialize(host);
+    const blob = Base64.encode(new Uint8Array(1_000_000));
+    host.receive({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "ui/download-file",
+      params: {
+        contents: [{ type: "resource", resource: { uri: "file:///chart.png", blob } }],
+      },
+    });
+    host.receive({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "ui/message",
+      params: { role: "user", content: { type: "text", text: blob } },
+    });
+    await flush();
+    expect(sizes).toEqual([1_000_000]);
+    expect(messages).toEqual([]);
+    expect(sent.find((m) => m.id === 2)?.error).toMatchObject({ message: "Message too large." });
   });
 
   it("tears down after the app answers, or after the timeout, and passes on its own request", async () => {

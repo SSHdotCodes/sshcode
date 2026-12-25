@@ -235,6 +235,8 @@ export const AgentToolsMcpServer = Schema.Struct({
   settingsEnabled: Schema.Boolean,
   /** On for the thread's sessions. */
   enabled: Schema.Boolean,
+  /** Why a server that is on stays out of chats here, as the end of a sentence. */
+  problem: Schema.optionalKey(Schema.String),
 });
 export type AgentToolsMcpServer = typeof AgentToolsMcpServer.Type;
 

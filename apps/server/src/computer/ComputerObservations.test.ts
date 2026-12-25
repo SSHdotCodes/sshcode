@@ -122,4 +122,20 @@ describe("computer observations", () => {
     expect(result.text.length).toBeLessThanOrEqual(20_000);
     expect(result.truncated).toBe(true);
   });
+
+  it("one endless line of text does not hide the controls after it", () => {
+    const result = makeComputerObservations().observe({
+      scope: "a",
+      now: 0,
+      text: [
+        '- [0] AXButton "Back"',
+        `- [1] AXTextArea = "${"x".repeat(9_000)}"`,
+        '- [2] AXButton "Save"',
+      ].join("\n"),
+    });
+    expect(result.text.length).toBeLessThanOrEqual(6_000);
+    expect(result.text).toContain('- [1] AXTextArea = "xxx');
+    expect(result.text).toContain('- [2] AXButton "Save"');
+    expect(result.truncated).toBe(true);
+  });
 });

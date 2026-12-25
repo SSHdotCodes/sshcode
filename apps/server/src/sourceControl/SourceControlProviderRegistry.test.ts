@@ -260,7 +260,10 @@ it.effect("retains VCS detection failures with structured cwd context", () =>
     assert.strictEqual(error.provider, "unknown");
     assert.strictEqual(error.operation, "detectProvider");
     assert.strictEqual(error.cwd, "/repo");
-    assert.strictEqual(error.detail, "Failed to detect source control provider.");
+    assert.strictEqual(
+      error.detail,
+      "SSHCode could not find out where this repository is hosted. Check its Git remote.",
+    );
     assert.strictEqual(error.cause, cause);
     assert.equal(error.message.includes(cause.message), false);
   }),

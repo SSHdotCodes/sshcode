@@ -1,6 +1,8 @@
 import type { DesktopSshEnvironmentTarget } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { sanitizeDiagnosticText } from "@t3tools/shared/secretText";
 import * as Crypto from "effect/Crypto";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
@@ -39,7 +41,15 @@ export interface RunSshCommandOptions extends SshAuthOptions {
   readonly remoteCommandArgs?: ReadonlyArray<string>;
   readonly stdin?: string;
   readonly timeoutMs?: number;
+  /**
+   * What the command prints last when it succeeds. A program that a startup file there left running
+   * keeps the command open, so `ssh` may never end after it.
+   */
+  readonly answer?: RegExp;
 }
+
+/** How long `ssh` has to end by itself after the answer, which takes it a round trip. */
+const SSH_EXIT_AFTER_ANSWER = Duration.seconds(2);
 
 export function parseSshResolveOutput(alias: string, stdout: string): DesktopSshEnvironmentTarget {
   const values = new Map<string, string>();
@@ -59,14 +69,23 @@ export function parseSshResolveOutput(alias: string, stdout: string): DesktopSsh
   const username = values.get("user")?.trim() || null;
   const rawPort = values.get("port")?.trim() ?? "";
   const parsedPort = Number.parseInt(rawPort, 10);
+  const hostKeyAlias = values.get("hostkeyalias")?.trim();
 
   return {
     alias,
     hostname,
     username,
     port: Number.isInteger(parsedPort) ? parsedPort : null,
+    ...(hostKeyAlias ? { hostKeyAlias } : {}),
   };
 }
+
+/** Every name under which ssh may ask for this target's password. */
+export const sshPromptHosts = (target: DesktopSshEnvironmentTarget): ReadonlyArray<string> => [
+  target.alias,
+  target.hostname,
+  ...(target.hostKeyAlias === undefined ? [] : [target.hostKeyAlias]),
+];
 
 export function targetConnectionKey(target: DesktopSshEnvironmentTarget): string {
   return `${target.alias}\u0000${target.hostname}\u0000${target.username ?? ""}\u0000${target.port ?? ""}`;
@@ -98,7 +117,10 @@ export const buildSshHostSpecEffect = (
     try: () => buildSshHostSpec(target),
     catch: (cause) =>
       new SshInvalidTargetError({
-        message: cause instanceof Error ? cause.message : "SSH target is invalid.",
+        message:
+          cause instanceof Error
+            ? cause.message
+            : "This is not an SSH address. Use one like user@host.",
       }),
   });
 
@@ -106,9 +128,13 @@ export function baseSshArgs(
   target: DesktopSshEnvironmentTarget,
   input?: { readonly batchMode?: "yes" | "no" },
 ): string[] {
+  const batchMode = input?.batchMode ?? "no";
   return [
     "-o",
-    `BatchMode=${input?.batchMode ?? "no"}`,
+    `BatchMode=${batchMode}`,
+    // The askpass helper has one answer. Asked again, ssh would send the same wrong password
+    // three times, which counts as three failed sign-ins and can lock the account.
+    ...(batchMode === "no" ? ["-o", "NumberOfPasswordPrompts=1"] : []),
     "-o",
     "ConnectTimeout=10",
     ...(target.port !== null ? ["-p", String(target.port)] : []),
@@ -136,11 +162,16 @@ export const collectProcessOutput = <E>(
     ),
   );
 
-function redactSshErrorOutput(output: string): string {
-  const redacted = output.replace(
-    /("(?:access_token|bearerToken|credential|hubToken|pairingToken|token)"\s*:\s*")[^"]+(")/giu,
-    "$1[redacted]$2",
-  );
+export function redactSshErrorOutput(output: string): string {
+  const redacted = sanitizeDiagnosticText(output)
+    .replace(
+      /("(?:access_token|bearerToken|credential|hubToken|pairingToken|token)"\s*:\s*")[^"]+(")/giu,
+      "$1[redacted]$2",
+    )
+    // What a server prints as it starts: its pairing code by itself, in a link and as a QR picture.
+    .replace(/^(\s*Token:\s*)\S+/gimu, "$1[redacted]")
+    .replace(/([#?&]token=)[^\s&#"']+/giu, "$1[redacted]")
+    .replace(/^[ \u2580\u2584\u2588]*[\u2580\u2584\u2588][ \u2580\u2584\u2588]*\r?\n?/gmu, "");
   return redacted.length > MAX_SSH_ERROR_OUTPUT_LENGTH
     ? `${redacted.slice(0, MAX_SSH_ERROR_OUTPUT_LENGTH)}\n[truncated]`
     : redacted;
@@ -160,6 +191,14 @@ function normalizeSshErrorMessage(input: {
   return cleanedStdout.length > 0 ? cleanedStdout : input.fallbackMessage;
 }
 
+/** ssh asks about an unknown key only in a terminal; here it just ends, with exit code 255. */
+function hostKeyFailureMessage(hostSpec: string, exitCode: number, stderr: string) {
+  if (exitCode !== 255 || !/^Host key verification failed\.?\s*$/im.test(stderr)) return undefined;
+  return /REMOTE HOST IDENTIFICATION HAS CHANGED/i.test(stderr)
+    ? `${hostSpec} answered with another key than before. If it was not set up anew, something else may be answering in its place. Check it with ssh in a terminal, then try again.`
+    : `This computer doesn't know ${hostSpec} yet. Connect to it once with ssh in a terminal and confirm its key, then try again.`;
+}
+
 function sshTargetLogFields(target: DesktopSshEnvironmentTarget) {
   return {
     alias: target.alias,
@@ -172,6 +211,32 @@ function sshTargetLogFields(target: DesktopSshEnvironmentTarget) {
 function stdinStream(input: string | undefined) {
   return input === undefined ? Stream.empty : Stream.make(encoder.encode(input));
 }
+
+/** The same process, which counts as ended well when it goes on for longer after its answer. */
+const endingAfter = Effect.fnUntraced(function* (
+  child: Pick<ChildProcessSpawner.ChildProcessHandle, "stdout" | "stderr" | "exitCode">,
+  answer: RegExp,
+) {
+  const answered = yield* Deferred.make<void>();
+  const over = Deferred.await(answered).pipe(Effect.andThen(Effect.sleep(SSH_EXIT_AFTER_ANSWER)));
+  let text = "";
+  return {
+    stdout: child.stdout.pipe(
+      Stream.decodeText,
+      Stream.tap((chunk) => {
+        text += chunk;
+        return answer.test(text) ? Deferred.succeed(answered, undefined) : Effect.void;
+      }),
+      Stream.encodeText,
+      Stream.interruptWhen(over),
+    ),
+    stderr: child.stderr.pipe(Stream.interruptWhen(over)),
+    exitCode: Effect.raceFirst(
+      child.exitCode,
+      over.pipe(Effect.as(ChildProcessSpawner.ExitCode(0))),
+    ),
+  };
+});
 
 const runSshCommandInScope = Effect.fn("ssh/command.runSshCommand.inScope")(function* (
   target: DesktopSshEnvironmentTarget,
@@ -186,6 +251,7 @@ const runSshCommandInScope = Effect.fn("ssh/command.runSshCommand.inScope")(func
   const environment = yield* buildSshChildEnvironment({
     ...(input.interactiveAuth === undefined ? {} : { interactiveAuth: input.interactiveAuth }),
     ...(input.authSecret === undefined ? {} : { authSecret: input.authSecret }),
+    expectedHosts: sshPromptHosts(target),
   }).pipe(
     Effect.provideService(Scope.Scope, commandScope),
     Effect.mapError(
@@ -194,7 +260,8 @@ const runSshCommandInScope = Effect.fn("ssh/command.runSshCommand.inScope")(func
           command: ["ssh"],
           exitCode: null,
           stderr: "",
-          message: "Failed to prepare SSH authentication helpers.",
+          message:
+            "The SSH connection could not be prepared. Check that the disk is not full, then try again.",
           cause,
         }),
     ),
@@ -243,18 +310,19 @@ const runSshCommandInScope = Effect.fn("ssh/command.runSshCommand.inScope")(func
             message:
               cause instanceof Error
                 ? cause.message
-                : `Failed to spawn SSH command for ${hostSpec}.`,
+                : `SSH could not be started for ${hostSpec}. Check that it is installed.`,
             cause,
           }),
       ),
     );
 
+  const {
+    stdout: output,
+    stderr: errors,
+    exitCode: ended,
+  } = input.answer === undefined ? child : yield* endingAfter(child, input.answer);
   const [stdout, stderr, exitCode] = yield* Effect.all(
-    [
-      collectProcessOutput(child.stdout),
-      collectProcessOutput(child.stderr),
-      child.exitCode.pipe(Effect.map(Number)),
-    ],
+    [collectProcessOutput(output), collectProcessOutput(errors), ended.pipe(Effect.map(Number))],
     { concurrency: "unbounded" },
   ).pipe(
     Effect.mapError(
@@ -264,7 +332,9 @@ const runSshCommandInScope = Effect.fn("ssh/command.runSshCommand.inScope")(func
           exitCode: null,
           stderr: "",
           message:
-            cause instanceof Error ? cause.message : `Failed to run SSH command for ${hostSpec}.`,
+            cause instanceof Error
+              ? cause.message
+              : `The SSH command for ${hostSpec} did not finish. Try again.`,
           cause,
         }),
     ),
@@ -272,23 +342,27 @@ const runSshCommandInScope = Effect.fn("ssh/command.runSshCommand.inScope")(func
 
   if (exitCode !== 0) {
     const diagnosticStdout = redactSshErrorOutput(stdout);
+    // The far computer may quote its own log and the commands in it.
+    const diagnosticStderr = redactSshErrorOutput(stderr);
     yield* Effect.logWarning("ssh.command.failed", {
       ...sshTargetLogFields(target),
       command: ["ssh", ...args],
       exitCode,
       stdout: diagnosticStdout,
-      stderr,
+      stderr: diagnosticStderr,
     });
     return yield* new SshCommandError({
       command: ["ssh", ...args],
       exitCode,
       stdout: diagnosticStdout,
-      stderr,
-      message: normalizeSshErrorMessage({
-        stdout: diagnosticStdout,
-        stderr,
-        fallbackMessage: `SSH command failed for ${hostSpec} (exit ${exitCode}).`,
-      }),
+      stderr: diagnosticStderr,
+      message:
+        hostKeyFailureMessage(hostSpec, exitCode, stderr) ??
+        normalizeSshErrorMessage({
+          stdout: diagnosticStdout,
+          stderr: diagnosticStderr,
+          fallbackMessage: `${hostSpec} refused the SSH command (error ${exitCode}). Check that you can sign in there with ssh in a terminal.`,
+        }),
     });
   }
 
@@ -327,7 +401,8 @@ export const runSshCommand = Effect.fn("ssh/command.runSshCommand")(function* (
               command: ["ssh"],
               exitCode: null,
               stderr: "",
-              message: `SSH command timed out after ${input.timeoutMs ?? DEFAULT_SSH_COMMAND_TIMEOUT_MS}ms.`,
+              message:
+                "That computer did not answer over SSH in time. Check that it is on and reachable, then try again.",
             });
           }),
       }),
@@ -344,7 +419,7 @@ export const resolveSshTarget = Effect.fn("ssh/command.resolveSshTarget")(functi
 > {
   const trimmedAlias = alias.trim();
   if (trimmedAlias.length === 0) {
-    return yield* new SshInvalidTargetError({ message: "SSH host alias is required." });
+    return yield* new SshInvalidTargetError({ message: "Enter the SSH host." });
   }
 
   yield* Effect.logDebug("ssh.target.resolve.start", { alias: trimmedAlias });

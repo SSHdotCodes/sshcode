@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/reactivity";
-import { type ReactNode, useCallback, useMemo, useSyncExternalStore } from "react";
+import { type ReactNode, useCallback, useMemo, useState, useSyncExternalStore } from "react";
 
 import { cn } from "~/lib/utils";
 import { serverEnvironment } from "~/state/server";
@@ -94,9 +94,11 @@ export function SidebarUpdateCapsule({
   const updateServer = useServerUpdate();
   const failed = machines.some(({ status }) => status === "failed");
   const settled = !hasActiveMachine && run.localVersion === null;
+  // A second restart asked for meanwhile is refused, which drops what the first one saved.
+  const [isRestarting, setIsRestarting] = useState(false);
 
   const actionLabel =
-    view.action === "later" ? "Later" : view.action === "retry" ? "Retry" : "Dismiss";
+    view.action === "later" ? "Later" : view.action === "retry" ? "Try again" : "Dismiss";
   const runAction = () => {
     if (view.action === "later") postponeUpdateRestart();
     else if (view.action === "retry") retryFailedUpdateRunServers(updateServer);
@@ -156,7 +158,15 @@ export function SidebarUpdateCapsule({
           ) : onRestart ? (
             <div className="flex items-center justify-between gap-3">
               <span>This app</span>
-              <Button size="xs" variant="outline" onClick={() => void onRestart()}>
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={isRestarting}
+                onClick={() => {
+                  setIsRestarting(true);
+                  void onRestart().finally(() => setIsRestarting(false));
+                }}
+              >
                 Restart to update
               </Button>
             </div>
@@ -186,7 +196,7 @@ export function SidebarUpdateCapsule({
             <div className="mt-1 flex justify-end gap-1">
               {view.action === "retry" ? (
                 <Button size="xs" variant="outline" onClick={runAction}>
-                  Retry
+                  Try again
                 </Button>
               ) : null}
               <Button size="xs" variant="ghost" onClick={dismissSettledUpdateRunMachines}>

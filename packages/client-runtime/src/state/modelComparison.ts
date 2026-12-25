@@ -1,4 +1,10 @@
-import { type ModelSelection } from "@t3tools/contracts";
+import {
+  type ModelSelection,
+  type OrchestrationV2RunStatus,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
+import { hasUnseenCompletion } from "./chatOrder.ts";
+import { arrayElementsEqual } from "./entities.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
 
 /** Validate both picker additions and submission against the live selections. */
@@ -13,6 +19,51 @@ export function comparisonSelectionError(
     return "Choose different models.";
   return null;
 }
+
+const RUN_STATUS_WORD: Record<OrchestrationV2RunStatus, string> = {
+  preparing: "Starting",
+  queued: "Queued",
+  starting: "Starting",
+  running: "Working",
+  // A finished turn whose files are being saved.
+  waiting: "Working",
+  completed: "Done",
+  failed: "Failed",
+  cancelled: "Stopped",
+  interrupted: "Stopped",
+  rolled_back: "Ready",
+};
+
+/** What one compared chat is doing, in a word. */
+export function comparisonMemberStatus(
+  thread: Pick<
+    EnvironmentThreadShell,
+    | "hasPendingApprovals"
+    | "hasPendingUserInput"
+    | "pendingSubagentRequest"
+    | "runtime"
+    | "latestRun"
+  >,
+): string {
+  if (thread.hasPendingApprovals || thread.hasPendingUserInput || thread.pendingSubagentRequest)
+    return "Needs you";
+  // Background work or subagents will wake it, the same rule as the chat list.
+  if (thread.runtime?.status === "idle") return "Waiting";
+  // A failed try that is followed by another one by itself is still work in progress.
+  if (thread.runtime?.status === "failed" && thread.runtime.retryAt !== undefined) return "Working";
+  const status = thread.runtime?.status ?? thread.latestRun?.status;
+  return status ? RUN_STATUS_WORD[status] : "Ready";
+}
+
+/** Each comparison's row by its first member, kept so other chats' updates don't redraw it. */
+const comparisonRows = new WeakMap<
+  EnvironmentThreadShell,
+  {
+    readonly title: string;
+    readonly members: ReadonlyArray<EnvironmentThreadShell>;
+    readonly row: EnvironmentThreadShell;
+  }
+>();
 
 /** Collapse a comparison into its first available member, combining attention and activity. */
 export function groupComparisonThreads(
@@ -37,30 +88,63 @@ export function groupComparisonThreads(
         : [];
     });
     const representative = members[0] ?? thread;
+    const kept = comparisonRows.get(representative);
+    if (kept && kept.title === group.title && arrayElementsEqual(kept.members, members)) {
+      return [kept.row];
+    }
     const working = members.find(
       (member) =>
         member.runtime &&
         ["running", "starting", "preparing", "queued", "waiting"].includes(member.runtime.status),
     );
+    const failed = members.filter(
+      (member) => member.runtime?.status === "failed" || member.latestRun?.status === "failed",
+    );
     const activity =
       working ??
-      members.find(
-        (member) => member.runtime?.status === "failed" || member.latestRun?.status === "failed",
-      );
-    return [
-      {
-        ...representative,
-        title: `Compare: ${group.title}`,
-        hasPendingApprovals: members.some((member) => member.hasPendingApprovals),
-        hasPendingUserInput: members.some((member) => member.hasPendingUserInput),
-        hasActionableProposedPlan: members.some((member) => member.hasActionableProposedPlan),
-        pendingSubagentRequest:
-          members.find((member) => member.pendingSubagentRequest)?.pendingSubagentRequest ?? null,
-        ...(activity ? { runtime: activity.runtime, latestRun: activity.latestRun } : {}),
-        pendingBackgroundTasks: members.flatMap((member) => member.pendingBackgroundTasks),
-      },
-    ];
+      failed.find(hasUnseenCompletion) ??
+      failed[0] ??
+      members.find((member) => member.runtime?.status === "idle");
+    const row = {
+      ...representative,
+      title: `Compare: ${group.title}`,
+      hasPendingApprovals: members.some((member) => member.hasPendingApprovals),
+      hasPendingUserInput: members.some((member) => member.hasPendingUserInput),
+      hasActionableProposedPlan: members.some((member) => member.hasActionableProposedPlan),
+      pendingSubagentRequest:
+        members.find((member) => member.pendingSubagentRequest)?.pendingSubagentRequest ?? null,
+      // The run and the last visit belong to one chat: opening the comparison marks each on its own.
+      ...(activity
+        ? {
+            runtime: activity.runtime,
+            latestRun: activity.latestRun,
+            lastVisitedAt: activity.lastVisitedAt,
+          }
+        : {}),
+      pendingBackgroundTasks: members.flatMap((member) => member.pendingBackgroundTasks),
+    };
+    comparisonRows.set(representative, { title: group.title, members, row });
+    return [row];
   });
+}
+
+/** Which row of a grouped list stands for this chat: its own, or its comparison's. */
+export function comparisonRowRef(
+  grouped: ReadonlyArray<EnvironmentThreadShell>,
+  ref: ScopedThreadRef,
+): ScopedThreadRef {
+  let shared: EnvironmentThreadShell | undefined;
+  for (const thread of grouped) {
+    if (thread.environmentId !== ref.environmentId) continue;
+    if (thread.id === ref.threadId) return ref;
+    if (
+      thread.archivedAt === null &&
+      thread.settledAt === null &&
+      thread.source.comparison?.threadIds.includes(ref.threadId)
+    )
+      shared = thread;
+  }
+  return shared ? { environmentId: shared.environmentId, threadId: shared.id } : ref;
 }
 
 /** Send every member once. Report individual failures so retrying never duplicates successful sends. */

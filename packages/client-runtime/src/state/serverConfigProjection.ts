@@ -70,7 +70,7 @@ function withHeldCatalogs(
   };
 }
 
-/** Reuse equal catalogs and provider objects across decoded status pushes. */
+/** Reuse the parts of a decoded push that say the same as before, or all of it. */
 function reuseUnchanged<T>(previous: unknown, next: T): T {
   if (Object.is(previous, next)) return next;
   if (
@@ -234,15 +234,17 @@ export function applyServerConfigProjection(
         capabilities.usageLimitSources === true && Option.isSome(current)
           ? current.value.config
           : undefined;
+      const config = {
+        ...event.config,
+        ...(carriedThemes === undefined ? {} : { environmentThemes: carriedThemes }),
+        ...(carried?.usageLimitSources === undefined
+          ? {}
+          : { usageLimitSources: carried.usageLimitSources }),
+        ...(carried?.storage === undefined ? {} : { storage: carried.storage }),
+      };
       return Option.some({
-        config: {
-          ...event.config,
-          ...(carriedThemes === undefined ? {} : { environmentThemes: carriedThemes }),
-          ...(carried?.usageLimitSources === undefined
-            ? {}
-            : { usageLimitSources: carried.usageLimitSources }),
-          ...(carried?.storage === undefined ? {} : { storage: carried.storage }),
-        },
+        // Each new connection sends one, mostly with what is known already.
+        config: Option.isSome(current) ? reuseUnchanged(current.value.config, config) : config,
         latestEvent: event,
         source: "live" as const,
       });

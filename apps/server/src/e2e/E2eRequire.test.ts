@@ -488,6 +488,33 @@ it.layer(NodeServices.layer)("E2E require mode", (it) => {
     }),
   );
 
+  it.effect("the switch also ends sign-ins and links that a newer build saved", () =>
+    Effect.gen(function* () {
+      const dir = yield* tempDir;
+      yield* onServer(
+        dir,
+        {},
+        Effect.gen(function* () {
+          const auth = yield* EnvironmentAuth.EnvironmentAuth;
+          const sql = yield* SqlClient.SqlClient;
+          yield* plainSession;
+          yield* auth.createPairingLink({ subject: "one-time-token" });
+          const newer = `["orchestration:read","a-scope-of-a-newer-build"]`;
+          yield* sql`UPDATE auth_sessions SET scopes = ${newer}`;
+          yield* sql`UPDATE auth_pairing_links SET scopes = ${newer}`;
+          yield* switchOn;
+          expect((yield* documentOf).revokedAt).not.toBeNull();
+          expect(
+            yield* sql`
+              SELECT session_id FROM auth_sessions WHERE revoked_at IS NULL
+              UNION ALL SELECT id FROM auth_pairing_links WHERE revoked_at IS NULL
+            `,
+          ).toEqual([]);
+        }),
+      );
+    }),
+  );
+
   it.effect(
     "an owner pairing link under require yields an allow-listed session that keeps working",
     () =>

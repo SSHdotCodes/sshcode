@@ -13,6 +13,7 @@ import { AppRoot } from "./AppRoot";
 import { installAppAttentionMotionPause } from "./appAttention";
 import { connectWindows } from "./chatWindow/windowMessages";
 import { installChatSwitchTiming } from "./lib/chatSwitchTiming";
+import { installPendingControlFocus } from "./lib/pendingControlFocus";
 import { renderRoot } from "./lib/renderRoot";
 
 prepareProviderAuthDelivery();
@@ -29,6 +30,7 @@ if (isElectron) {
 }
 
 installAppAttentionMotionPause();
+installPendingControlFocus();
 connectWindows();
 
 const initialRouteLoad = router.load();

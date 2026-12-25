@@ -83,16 +83,19 @@ function authAccounts(accounts: ReadonlyArray<GitHubAuthStatusAccount>) {
 const GITHUB_AUTH_JSON_UPDATE_HINT =
   "GitHub CLI is too old to report sign-in status. Update `gh` to 2.81.0 or newer (for example `brew upgrade gh`) and rescan.";
 
-/** Only the successful login lines from `gh auth status --active` identify a host. */
+/**
+ * Only the successful login lines from `gh auth status` identify a host. Before 2.40 gh wrote
+ * "as octocat" and knew one login per host; since then a line below says which one it uses.
+ */
 function legacyAuthenticatedAccounts(text: string): ReadonlyArray<GitHubAuthStatusAccount> {
   return Array.from(
     text.matchAll(
-      /^\s*✓?\s*Logged in to ([a-z0-9.-]+(?::\d+)?) account ([a-z0-9_.-]+) \(([^)]+)\)/gimu,
+      /^[ \t]*✓?[ \t]*Logged in to ([a-z0-9.-]+(?::\d+)?) (?:account|as) ([a-z0-9_.-]+) \(([^)]+)\)(?:\s*- Active account: (true|false))?/gimu,
     ),
-    ([, host, account, source]) => ({
+    ([, host, account, source, active]) => ({
       host: host!.toLowerCase(),
       account: account!,
-      active: true,
+      active: active !== "false",
       authenticated: true,
       error: null,
       environmentVariable: /^(?:GH|GITHUB)_(?:ENTERPRISE_)?TOKEN$/u.test(source!) ? source! : null,
@@ -241,7 +244,8 @@ export const makeDiscovery = Effect.gen(function* () {
             .run({
               operation: "source-control.discovery.auth",
               command: "gh",
-              args: ["auth", "status", "--active"],
+              // Without `--active`, which gh before 2.58 does not know either.
+              args: ["auth", "status"],
               cwd,
               allowNonZeroExit: true,
               timeoutMs: 8_000,
@@ -359,15 +363,12 @@ function fromGitHubApiError(
       return failure(error.message, error);
     case "GitHubApiAuthenticationError":
       return failure(
-        "GitHub is not authenticated. Run `gh auth login` (or set GH_TOKEN) and retry.",
+        "GitHub is not authenticated. Run `gh auth login` (or set GH_TOKEN), then try again.",
         error,
       );
     case "GitHubApiRateLimitError":
     case "SourceControlRateLimitPausedError":
-      return failure(
-        "GitHub API rate limit exceeded. Requests resume when the limit resets.",
-        error,
-      );
+      return failure("GitHub's rate limit is reached. Requests go on when it resets.", error);
     case "GitHubApiNotFoundError":
       return failure(notFound, error);
     case "GitHubCliFailedError":
@@ -395,6 +396,32 @@ function repositoryCloneUrls(
 }
 
 const decodeViewerLogin = decodeJsonResult(Schema.Struct({ login: TrimmedNonEmptyString }));
+
+const decodeCreatedPullRequest = decodeJsonResult(
+  Schema.Struct({ number: Schema.Int, html_url: TrimmedNonEmptyString }),
+);
+
+/**
+ * GitHub answers for a renamed or moved repository under its new name, while the checkout's
+ * remotes keep the old one, and that is what a branch and its project are recognised by. So the
+ * repository that was asked for keeps the name it was asked by; GitHub redirects its address.
+ */
+const namedAsAsked =
+  (asked: GitHubRepositoryLocator) =>
+  (record: NormalizedGitHubPullRequestRecord): NormalizedGitHubPullRequestRecord => {
+    const answered = parsePullRequestReference(record.url);
+    if (answered.kind !== "url") return record;
+    const current = `${answered.locator.owner}/${answered.locator.name}`;
+    const known = `${asked.owner}/${asked.name}`;
+    if (current.toLowerCase() === known.toLowerCase()) return record;
+    return {
+      ...record,
+      url: record.url.replace(`/${current}/pull/`, `/${known}/pull/`),
+      ...(record.headRepositoryNameWithOwner?.toLowerCase() === current.toLowerCase()
+        ? { headRepositoryNameWithOwner: known, headRepositoryOwnerLogin: asked.owner }
+        : {}),
+    };
+  };
 
 type PullRequestListState = "open" | "closed" | "merged" | "all";
 
@@ -580,6 +607,31 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  /**
+   * GitHub takes a head outside the pull request's own repository only as `owner:branch`. A head
+   * without an owner is on `origin`, and in a fork's clone that is not the repository the pull
+   * request goes to.
+   */
+  const qualifyHead = Effect.fn("GitHubSourceControlProvider.qualifyHead")(function* (
+    cwd: string,
+    headSelector: string,
+    base: GitHubRepositoryLocator,
+  ) {
+    if (headSelector.includes(":")) return headSelector;
+    const remotes = yield* gitRead(cwd, ["remote", "-v"]).pipe(
+      Effect.map((result) => (result.exitCode === 0 ? result.stdout : "")),
+      Effect.orElseSucceed(() => ""),
+    );
+    const origin = parseFetchRemotes(remotes).find((remote) => remote.name === "origin");
+    if (origin === undefined) return headSelector;
+    const [originHost, owner] = normalizeGitRemoteUrl(origin.url).split("/");
+    return owner !== undefined &&
+      (gitHubApiHostForRemote(origin.url) ?? originHost) === base.host &&
+      owner !== base.owner.toLowerCase()
+      ? `${owner}:${headSelector}`
+      : headSelector;
+  });
+
   const graphqlJson = <A>(
     input: GitHubApi.GitHubGraphQlInput,
     decode: (raw: string) => Result.Result<A, unknown>,
@@ -676,7 +728,7 @@ export const make = Effect.gen(function* () {
     // owner is matched on the rows it returns.
     const ownerMatch = /^([^:/\s]+):(.+)$/u.exec(input.headSelector.trim());
     const headRefName = ownerMatch?.[2] ?? input.headSelector.trim();
-    const rows = yield* Effect.request(
+    const answered = yield* Effect.request(
       new PullRequestsByHeadRead({
         ...locator,
         headRefName,
@@ -686,6 +738,7 @@ export const make = Effect.gen(function* () {
       }),
       input.allowReserve ? interactiveHeadResolver : backgroundHeadResolver,
     );
+    const rows = answered.map(namedAsAsked(locator));
     if (!ownerMatch) return rows;
     const headOwner = ownerMatch[1]!.toLowerCase();
     return rows
@@ -736,7 +789,7 @@ export const make = Effect.gen(function* () {
       const [record] = decodeGitHubPullRequestEntries([node]);
       if (record === undefined)
         return yield* failure(decodeDetail, new Error("Malformed pull request."));
-      return record;
+      return namedAsAsked(locator)(record);
     },
   );
 
@@ -754,7 +807,10 @@ export const make = Effect.gen(function* () {
     );
     const decoded = decodeRawRepository(response.body);
     if (Result.isFailure(decoded)) {
-      return yield* failure("GitHub returned an invalid repository.", decoded.failure);
+      return yield* failure(
+        "GitHub's answer about this repository could not be read. Try again.",
+        decoded.failure,
+      );
     }
     return decoded.success;
   });
@@ -778,7 +834,10 @@ export const make = Effect.gen(function* () {
   // Git and filesystem errors can carry arguments, paths and stderr, so the detail a client
   // sees is fixed and the raw error stays in `cause`.
   const gitFailure = (cause: unknown) =>
-    failure("The pull request could not be checked out with git.", cause);
+    failure(
+      SourceControlProvider.withGitReason("The pull request could not be checked out.", cause),
+      cause,
+    );
 
   const runGit = (cwd: string, operation: string, args: ReadonlyArray<string>) =>
     git.execute({
@@ -823,7 +882,21 @@ export const make = Effect.gen(function* () {
             normalizeGitRemoteUrl(remote.url).split("/").slice(1).join("/") ===
               nameWithOwner.toLowerCase(),
         )?.name ?? null;
-      const knownBaseRemote = remoteFor(baseNameWithOwner);
+      let knownBaseRemote = remoteFor(baseNameWithOwner);
+      if (reference.kind === "url" && knownBaseRemote === null) {
+        // A remote keeps the name the repository was cloned by, and an address the name it was
+        // copied under. After a rename GitHub answers both with the repository's name today.
+        const cloned = yield* resolveRepository(input);
+        const [named, today] =
+          cloned.host === base.host
+            ? yield* Effect.all([base, cloned].map(readRepository)).pipe(
+                Effect.orElseSucceed(() => []),
+              )
+            : [];
+        if (named !== undefined && named.full_name === today?.full_name) {
+          knownBaseRemote = remoteFor(`${cloned.owner}/${cloned.name}`);
+        }
+      }
       if (reference.kind === "url" && knownBaseRemote === null) {
         return yield* failure("This checkout does not belong to the pull request's repository.");
       }
@@ -1048,7 +1121,7 @@ export const make = Effect.gen(function* () {
               failure("The pull request description could not be read.", cause),
             ),
           );
-        yield* rest({
+        const response = yield* rest({
           host: locator.host,
           operation: "createPullRequest",
           method: "POST",
@@ -1059,12 +1132,16 @@ export const make = Effect.gen(function* () {
           // gh allows maintainer edits unless told otherwise; the API's default is not documented.
           body: {
             base: input.baseRefName,
-            head: input.headSelector,
+            head: yield* qualifyHead(input.cwd, input.headSelector, locator),
             title: input.title,
             body,
             maintainer_can_modify: true,
           },
         });
+        const created = decodeCreatedPullRequest(response.body);
+        return Result.isSuccess(created)
+          ? { number: created.success.number, url: created.success.html_url }
+          : undefined;
       }).pipe(
         Effect.mapError(
           providerError("createChangeRequest", input.cwd, { reference: input.headSelector }),
@@ -1116,7 +1193,10 @@ export const make = Effect.gen(function* () {
         );
         const decoded = decodeRawRepository(response.body);
         if (Result.isFailure(decoded)) {
-          return yield* failure("GitHub returned an invalid repository.", decoded.failure);
+          return yield* failure(
+            "GitHub's answer about this repository could not be read. Try again.",
+            decoded.failure,
+          );
         }
         return repositoryCloneUrls(decoded.success);
       }).pipe(

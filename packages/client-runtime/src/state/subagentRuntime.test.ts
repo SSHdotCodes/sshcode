@@ -1,8 +1,17 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { OrchestrationV2Subagent, OrchestrationV2SubagentWorkflow } from "@t3tools/contracts";
+import {
+  RunId,
+  type OrchestrationV2Subagent,
+  type OrchestrationV2SubagentWorkflow,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
-import { deriveWorkflowGroups, projectedSubagentsToRuntime } from "./subagentRuntime.ts";
+import { v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
+import {
+  currentSubagent,
+  deriveWorkflowGroups,
+  projectedSubagentsToRuntime,
+} from "./subagentRuntime.ts";
 
 const at = (iso: string) => DateTime.makeUnsafe(iso);
 
@@ -216,5 +225,88 @@ describe("deriveWorkflowGroups over a dynamic workflow", () => {
     expect(groups[0]?.unphasedMembers.map((agent) => agent.title)).toEqual(["alpha:one"]);
     expect(groups[1]?.phases).toEqual([]);
     expect(groups[1]?.unphasedMembers).toEqual([]);
+  });
+});
+
+describe("currentSubagent", () => {
+  const [finished] = projectedSubagentsToRuntime([
+    subagent({
+      status: "completed",
+      result: "The first answer",
+      completedAt: at("2026-08-01T10:10:00.000Z"),
+    }),
+  ]);
+  const chat = {
+    ...v2ThreadShell,
+    status: "completed" as const,
+    activityRunStatus: null,
+    latestRunRequestedAt: at("2026-08-01T10:00:00.000Z"),
+  };
+
+  it("keeps the record while its own chat has done nothing since", () => {
+    expect(currentSubagent(finished, chat)).toMatchObject({
+      status: "completed",
+      result: "The first answer",
+    });
+    expect(currentSubagent(finished, undefined)).toBe(finished);
+  });
+
+  it("works again once the user sent it more work, without the earlier answer", () => {
+    expect(
+      currentSubagent(finished, {
+        ...chat,
+        status: "running",
+        activityRunStatus: "running",
+        activityRunStartedAt: at("2026-08-01T11:00:00.000Z"),
+        latestRunRequestedAt: at("2026-08-01T11:00:00.000Z"),
+      }),
+    ).toMatchObject({
+      status: "running",
+      startedAt: "2026-08-01T11:00:00.000Z",
+      completedAt: null,
+      result: null,
+    });
+  });
+
+  it("still works while a failed try is followed by another one by itself", () => {
+    const failed = {
+      ...chat,
+      status: "failed" as const,
+      latestRunRequestedAt: at("2026-08-01T11:00:00.000Z"),
+      latestRunStartedAt: at("2026-08-01T11:00:01.000Z"),
+      latestRunCompletedAt: at("2026-08-01T11:02:00.000Z"),
+    };
+    expect(currentSubagent(finished, failed)?.status).toBe("failed");
+    expect(
+      currentSubagent(finished, { ...failed, providerRetryAt: "2026-08-01T11:03:00.000Z" }),
+    ).toMatchObject({
+      status: "running",
+      startedAt: "2026-08-01T11:00:01.000Z",
+      completedAt: null,
+    });
+  });
+
+  it("still works while its task waits on background work after its turn", () => {
+    const [working] = projectedSubagentsToRuntime([subagent()]);
+    expect(
+      currentSubagent(working, { ...chat, latestRunRequestedAt: at("2026-08-01T10:30:00.000Z") })
+        ?.status,
+    ).toBe("running");
+  });
+
+  it("knows a pause that only its own chat recorded", () => {
+    const delegated = { resetAt: "2026-08-01T15:00:00.000Z", planName: "Claude" };
+    const paused = (autoResume: boolean) =>
+      currentSubagent(finished, {
+        ...chat,
+        limitRecovery: {
+          runId: RunId.make("run:limited"),
+          resetAt: delegated.resetAt,
+          autoResume,
+          delegated,
+        },
+      })?.usageLimitPause;
+    expect(paused(true)).toEqual(delegated);
+    expect(paused(false)).toBeUndefined();
   });
 });

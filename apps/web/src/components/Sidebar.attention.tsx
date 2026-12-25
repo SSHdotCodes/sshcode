@@ -1,19 +1,69 @@
+import * as Equal from "effect/Equal";
+import {
+  buildChatTabs,
+  chatTabShowsThread,
+  resolveSelectedChatTab,
+} from "@t3tools/client-runtime/state/chat-tabs";
+import { groupComparisonThreads } from "@t3tools/client-runtime/state/model-comparison";
 import { Atom } from "effect/reactivity";
 import type { SidebarThreadSummary } from "../types";
-import { filterSidebarThreads } from "./Sidebar.logic";
+import { filterSidebarThreads, filterSidebarV2VisibleThreads } from "./Sidebar.logic";
+import { withoutWorkflowRunChats } from "./workflows/WorkflowRunChatsTracker";
 
 export type SidebarAttentionCounts = { readonly unread: number; readonly needsYou: number };
 export const sidebarAttentionSourceAtom = Atom.make<{
   readonly threads: readonly SidebarThreadSummary[];
   readonly visits: Readonly<Record<string, string | undefined>>;
   readonly discordMode: boolean;
+  readonly now?: number;
 }>({ threads: [], visits: {}, discordMode: false }).pipe(Atom.keepAlive);
+
+/** The chats the open list shows with these choices, so that both count the same ones. */
+export function sidebarAttentionThreads(input: {
+  readonly allThreads: readonly SidebarThreadSummary[];
+  readonly environments: ReadonlyArray<{ readonly environmentId: string }>;
+  readonly hiddenWorkflowChats: ReadonlySet<string> | null;
+  readonly machineSelection: string;
+  readonly chatTabSelection: string;
+  readonly chatTabCatalog: NonNullable<Parameters<typeof buildChatTabs>[1]["catalog"]>;
+}): readonly SidebarThreadSummary[] {
+  const { allThreads, machineSelection } = input;
+  const homeThreads = withoutWorkflowRunChats(allThreads, input.hiddenWorkflowChats);
+  const visible = filterSidebarV2VisibleThreads(groupComparisonThreads(homeThreads), null);
+  const tabs = buildChatTabs(visible, {
+    catalog: input.chatTabCatalog,
+    threadKey: (thread) => `${thread.environmentId}:${thread.id}`,
+    status: () => null,
+  });
+  const selectedTab = resolveSelectedChatTab(input.chatTabSelection, tabs);
+  const selectedMachine = input.environments.some((env) => env.environmentId === machineSelection)
+    ? machineSelection
+    : "all";
+  // Subagents stay out of the roster in both modes, as the sidebar keeps them.
+  return visible.filter((thread) => {
+    const key = `${thread.environmentId}:${thread.id}`;
+    return (
+      chatTabShowsThread(selectedTab, tabs, key) &&
+      (selectedMachine === "all" || thread.environmentId === selectedMachine)
+    );
+  });
+}
 
 export const sidebarAttentionCountsAtom = Atom.make((get): SidebarAttentionCounts => {
   const source = get(sidebarAttentionSourceAtom);
-  const result = filterSidebarThreads(source.threads, "all", source.visits, source.discordMode);
+  const result = filterSidebarThreads(
+    source.threads,
+    "all",
+    source.visits,
+    source.discordMode,
+    source.now,
+  );
   return { unread: result.unreadCount, needsYou: result.needsYouCount };
-}).pipe(Atom.keepAlive);
+}).pipe(
+  // Every change of any chat counts again, and the numbers are nearly always the same.
+  Atom.withEquality((before, after) => Equal.equals(before, after)),
+  Atom.keepAlive,
+);
 
 export function sidebarAttentionDescription(counts: SidebarAttentionCounts): string {
   return `${counts.unread} unread ${counts.unread === 1 ? "chat" : "chats"}, ${counts.needsYou} ${counts.needsYou === 1 ? "chat needs" : "chats need"} you`;

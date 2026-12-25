@@ -1,5 +1,5 @@
 import { applyThreadPullRequestLinkUpdate } from "@t3tools/shared/threadPullRequests";
-import { isQueuedProviderThreadPlaceholder, preservesThreadActivityTime } from "@t3tools/contracts";
+import { preservesThreadActivityTime } from "@t3tools/contracts";
 import type {
   OrchestrationV2DomainEvent,
   OrchestrationV2Run,
@@ -15,6 +15,8 @@ import {
 import {
   createOrchestrationV2TurnItemVisibility,
   isOrchestrationV2TurnItemVisible,
+  rosterSelectsProviderThread,
+  selectsProviderThread,
   withPreviousProviderTurnUsage,
 } from "@t3tools/shared/orchestrationV2Timeline";
 
@@ -234,6 +236,23 @@ function upsertEntity<T extends { readonly id: unknown }>(
   next[index] = item;
   if (previousNode !== undefined) entityIndices.set(next, previousNode);
   return next;
+}
+
+/**
+ * Runs stay in the order they ran, as the server lists them, because readers take the last one
+ * as the latest. A queued run that starts after a newer one went ahead gets a new ordinal.
+ */
+function upsertRun(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  run: OrchestrationV2Run,
+): ReadonlyArray<OrchestrationV2Run> {
+  const next = upsertEntity(runs, run);
+  const index = entityIndex(next, run.id);
+  const inOrder =
+    (next[index - 1]?.ordinal ?? -Infinity) <= run.ordinal &&
+    run.ordinal <= (next[index + 1]?.ordinal ?? Infinity);
+  // A copy and `sort`: phones have no `toSorted`.
+  return inOrder ? next : [...next].sort((left, right) => left.ordinal - right.ordinal);
 }
 
 // A deduped item repeats a record the stream already sent; resolve via entity index in O(1).
@@ -496,7 +515,16 @@ export function applyOrchestrationV2ProjectionEvent(
       return { ...projection, thread: event.payload };
     case "run.created":
     case "run.updated": {
-      const next = { ...base, runs: upsertEntity(base.runs, event.payload) };
+      const { providerThreadId } = event.payload;
+      const next = {
+        ...base,
+        thread:
+          providerThreadId !== base.thread.activeProviderThreadId &&
+          selectsProviderThread(base.runs[entityIndex(base.runs, event.payload.id)], event.payload)
+            ? { ...base.thread, activeProviderThreadId: providerThreadId }
+            : base.thread,
+        runs: upsertRun(base.runs, event.payload),
+      };
       // Only rolled_back and unretained cancelled runs can hide already-visible rows.
       if (
         event.payload.status === "rolled_back" ||
@@ -556,11 +584,9 @@ export function applyOrchestrationV2ProjectionEvent(
     case "provider-thread.updated":
       return {
         ...base,
-        thread:
-          event.payload.appThreadId === base.thread.id &&
-          !isQueuedProviderThreadPlaceholder(event.payload)
-            ? { ...base.thread, activeProviderThreadId: event.payload.id }
-            : base.thread,
+        thread: rosterSelectsProviderThread(base.thread, event.payload)
+          ? { ...base.thread, activeProviderThreadId: event.payload.id }
+          : base.thread,
         providerThreads: upsertEntity(base.providerThreads, event.payload),
       };
     case "provider-turn.updated": {

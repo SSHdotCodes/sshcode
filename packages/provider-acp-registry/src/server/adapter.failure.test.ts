@@ -83,7 +83,7 @@ describe("ACP account failures", () => {
       "Hermes could not finish this turn. Its last message says why.",
       "provider_error",
     ],
-    [undefined, "Hermes could not finish this turn, so retry it.", "provider_error"],
+    [undefined, "Hermes could not finish this turn, so try again.", "provider_error"],
   ])("shows Hermes's reason instead of its admitted_turn_failed: %s", (reply, message, kind) => {
     const failure = acpRegistryPromptFailure(
       "local",
@@ -99,6 +99,56 @@ describe("ACP account failures", () => {
     expect(failure.message).toBe(message);
     expect(failure.class).toBe(kind);
   });
+
+  it.each([
+    [
+      "You've used your weekly included Vibe usage · resets Mon 09:00 UTC. Enable pay-as-you-go at admin.mistral.ai to keep going.",
+      undefined,
+      "usage_limit",
+      "2026-12-28T09:00:00.000Z",
+    ],
+    // The weekday of the refusal itself: later today, or a week from now.
+    [
+      "Vibe usage is used up · resets Thu 21:00 UTC.",
+      undefined,
+      "usage_limit",
+      "2026-12-24T21:00:00.000Z",
+    ],
+    [
+      "Vibe usage is used up · resets Thu 20:00 UTC.",
+      undefined,
+      "usage_limit",
+      "2026-12-31T20:00:00.000Z",
+    ],
+    [
+      "You're out of Vibe allowance. It resets on January 1, 2027.",
+      "2027-01-01T00:00:00+00:00",
+      "usage_limit",
+      "2027-01-01T00:00:00.000Z",
+    ],
+    ["You're out of Vibe allowance.", undefined, "usage_limit", undefined],
+    ["Your organization reached its spending limit.", undefined, "billing_error", undefined],
+    ["Vibe Code needs a plan.", undefined, "subscription_error", undefined],
+  ] as const)(
+    "tells what ran out at Mistral and until when: %s",
+    (sentence, resetAt, kind, until) => {
+      const failure = acpRegistryPromptFailure(
+        "mistral-vibe",
+        new AcpErrors.AcpRequestError({
+          code: -31001,
+          errorMessage: sentence,
+          data: { provider: "mistral", model: "devstral", reason: "usage_limit", resetAt },
+        }),
+        false,
+        Date.parse("2026-12-24T20:30:00.000Z"),
+      );
+      expect(failure.class).toBe(kind);
+      expect(failure.message).toBe(sentence);
+      expect(failure.resetAt).toBe(until);
+      // The chat shows the summary first, so Mistral's own sentence must not hide behind one.
+      if (kind === "usage_limit") expect(failure.summary).toBeUndefined();
+    },
+  );
 
   it("marks an explicitly model-specific limit", () => {
     const failure = acpRegistryPromptFailure(
@@ -151,7 +201,7 @@ it("matches the Vibe image cap by its provider code alone", () => {
     code: "3051",
     message: "Request rejected",
     summary:
-      "This chat exceeds Mistral’s 8-image limit, so remove images or start a new chat before retrying.",
+      "This chat exceeds Mistral’s 8-image limit, so remove images or start a new chat, then try again.",
     retryable: false,
   });
 });

@@ -42,3 +42,26 @@ export function withoutRepeatedRequests<
 export function needsYouLeadTitle(row: Pick<NeedsYouRow, "title" | "leadTitle">): string | null {
   return row.leadTitle && row.leadTitle !== row.title ? row.leadTitle : null;
 }
+
+/** From this many chats at work, Overview gives each one line instead of a card of its words. */
+export const OVERVIEW_DENSE_FROM = 8;
+
+/**
+ * Chats at work under their projects, the busiest project first and each chat where the list
+ * had it. Projects with the same number of chats keep the order their first chat came in.
+ */
+export function groupOverviewRowsByProject<Row>(
+  rows: ReadonlyArray<Row>,
+  projectOf: (row: Row) => string,
+): ReadonlyArray<{ readonly project: string; readonly rows: ReadonlyArray<Row> }> {
+  const groups = new Map<string, Row[]>();
+  for (const row of rows) {
+    const project = projectOf(row);
+    const group = groups.get(project);
+    if (group) group.push(row);
+    else groups.set(project, [row]);
+  }
+  return [...groups.entries()]
+    .map(([project, group]) => ({ project, rows: group }))
+    .toSorted((left, right) => right.rows.length - left.rows.length);
+}

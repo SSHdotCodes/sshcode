@@ -7,7 +7,9 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   ProjectId,
   ProviderInstanceId,
+  RunId,
   ThreadId,
+  WS_METHODS,
   type OrchestrationV2Command,
   type OrchestrationV2ShellSnapshot,
 } from "@t3tools/contracts";
@@ -24,6 +26,7 @@ import { Atom, AtomRegistry } from "effect/reactivity";
 
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import { EnvironmentRpcUnavailableError } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { ThreadHistoryController } from "./threadHistoryController.ts";
 import { createThreadEnvironmentAtoms } from "./threadCommands.ts";
@@ -91,6 +94,12 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (
     command: OrchestrationV2Command;
     reply: Deferred.Deferred<{ sequence: number }, Error>;
   }>();
+  const ask = (command: OrchestrationV2Command) =>
+    Effect.gen(function* () {
+      const reply = yield* Deferred.make<{ sequence: number }, Error>();
+      yield* Queue.offer(requests, { command, reply });
+      return yield* Deferred.await(reply);
+    });
   const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
     target: { environmentId: ENVIRONMENT_ID },
     session: yield* SubscriptionRef.make(
@@ -99,16 +108,13 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (
           environment: { capabilities: { serverResolvedCommandContext: true } },
         }),
         client: {
-          [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
-            Effect.gen(function* () {
-              const reply = yield* Deferred.make<{ sequence: number }, Error>();
-              yield* Queue.offer(requests, { command, reply });
-              return yield* Deferred.await(reply);
-            }),
+          [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: ask,
+          [ORCHESTRATION_V2_WS_METHODS.startSubagent]: ask,
         },
       } as unknown as RpcSession),
     ),
   } as EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+  let made = 0;
   const runtime = Atom.runtime(
     Layer.mergeAll(
       Layer.succeed(ThreadHistoryController, {
@@ -124,7 +130,7 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (
       Layer.succeed(
         Crypto.Crypto,
         Crypto.make({
-          randomBytes: (size) => new Uint8Array(size),
+          randomBytes: (size) => new Uint8Array(size).fill(++made),
           digest: (_algorithm, data) => Effect.succeed(data),
         }),
       ),
@@ -136,7 +142,7 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (
   yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
   const visibleAtom = commands.snapshotAtom(ENVIRONMENT_ID);
   registry.mount(visibleAtom);
-  return { registry, commands, snapshotAtom, visibleAtom, requests };
+  return { registry, commands, snapshotAtom, visibleAtom, requests, supervisor };
 });
 
 describe("remote thread lifecycle commands", () => {
@@ -250,6 +256,71 @@ describe("remote thread lifecycle commands", () => {
     }),
   );
 
+  it.effect("stops the chat while its feedback is still uploading", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const uploading = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const session = Option.getOrThrow(yield* SubscriptionRef.get(h.supervisor.session));
+      yield* SubscriptionRef.set(
+        h.supervisor.session,
+        Option.some({
+          ...session,
+          client: {
+            ...session.client,
+            [WS_METHODS.providerUploadFeedback]: () =>
+              Deferred.succeed(uploading, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.as({ feedbackId: "feedback" }),
+              ),
+          },
+        } as unknown as RpcSession),
+      );
+      const feedback = h.commands.uploadFeedback.run(h.registry, {
+        environmentId: ENVIRONMENT_ID,
+        input: { threadId: THREAD_ID },
+      });
+      yield* Deferred.await(uploading);
+      const stop = h.commands.interruptTurn.run(h.registry, {
+        environmentId: ENVIRONMENT_ID,
+        input: { threadId: THREAD_ID, runId: RunId.make("run") },
+      });
+      const request = yield* Queue.take(h.requests);
+      expect(request.command.type).toBe("run.interrupt");
+      yield* Deferred.succeed(request.reply, { sequence: 2 });
+      expect((yield* Effect.promise(() => stop))._tag).toBe("Success");
+      yield* Deferred.succeed(release, undefined);
+      expect((yield* Effect.promise(() => feedback))._tag).toBe("Success");
+    }),
+  );
+
+  it.effect("asks for the waiting questions again when the connection it woke with was dead", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const dead = Option.getOrThrow(yield* SubscriptionRef.get(h.supervisor.session));
+      const answers = (read: Effect.Effect<unknown>) =>
+        Option.some({
+          ...dead,
+          client: { ...dead.client, [WS_METHODS.overviewNeedsYou]: () => read },
+        } as unknown as RpcSession);
+      const replaced = SubscriptionRef.set(
+        h.supervisor.session,
+        answers(Effect.succeed({ items: ["question"] })),
+      );
+      yield* SubscriptionRef.set(
+        h.supervisor.session,
+        answers(replaced.pipe(Effect.andThen(Effect.interrupt))),
+      );
+      const read = yield* Effect.promise(() =>
+        h.commands.readPendingQuestions.run(h.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: {},
+        }),
+      );
+      expect(read).toMatchObject({ _tag: "Success", value: { items: ["question"] } });
+    }),
+  );
+
   it.effect("serializes older-history pages independently of thread writes", () =>
     Effect.gen(function* () {
       const firstReading = yield* Deferred.make<void>();
@@ -305,8 +376,8 @@ describe("remote thread lifecycle commands", () => {
       {},
       {
         lastVisitedAt: DateTime.subtract(NOW, { milliseconds: 1 }),
-        snoozedUntil: null,
-        snoozedAt: null,
+        snoozedUntil: NOW,
+        snoozedAt: NOW,
       },
     ],
   ] as const;
@@ -702,6 +773,41 @@ describe("shared composer settings", () => {
       yield* Deferred.fail(pick.reply, new Error("Pick rejected"));
       expect((yield* Effect.promise(() => picking))._tag).toBe("Failure");
       expect(h.registry.get(h.visibleAtom)?.threads[0]?.interactionMode).toBe("default");
+    }),
+  );
+
+  it.effect("starts a subagent once when Start is pressed again after a lost answer", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const start = Effect.fnUntraced(function* (task: string, answer: Error | null) {
+        const starting = h.commands.startSubagent.run(h.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: {
+            threadId: THREAD_ID,
+            task,
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          },
+        });
+        const { command, reply } = yield* Queue.take(h.requests);
+        yield* answer === null
+          ? Deferred.succeed(reply, { sequence: 2 })
+          : Deferred.fail(reply, answer);
+        yield* Effect.promise(() => starting);
+        return command.commandId;
+      });
+      const lost = new EnvironmentRpcUnavailableError({
+        environmentId: ENVIRONMENT_ID,
+        message: "Mac is not connected.",
+      });
+      const first = yield* start("Check the tests", lost);
+      const other = yield* start("Write the docs", null);
+      const again = yield* start("Check the tests", null);
+      expect(other).not.toBe(first);
+      expect(again).toBe(first);
+      // Once the server has answered, yes or no, the same task is a new subagent.
+      const refused = yield* start("Check the tests", new Error("Provider is off."));
+      expect(refused).not.toBe(first);
+      expect(yield* start("Check the tests", null)).not.toBe(refused);
     }),
   );
 });

@@ -112,6 +112,20 @@ describe("in a browser", () => {
     expect(popup.focus).toHaveBeenCalledOnce();
   });
 
+  it("opens the chat again when the browser killed its popup without a word", async () => {
+    const name = "sshcode-chat:killed";
+    useChatWindowsStore.setState({ windows: [{ ...chat, focused: false, name }] });
+    // Its name finds no window any more, so the browser makes a blank one.
+    const blank = { location: { href: "about:blank", replace: vi.fn() }, focus: vi.fn() };
+    open.mockReturnValueOnce(blank);
+    await openChatWindow(chat);
+    expect(blank.location.replace).toHaveBeenCalledExactlyOnceWith("/env%201/chat");
+
+    vi.stubGlobal("sessionStorage", createMemoryStorage());
+    vi.stubGlobal("window", { name });
+    expect(isChatWindow()).toBe(true);
+  });
+
   it("says so when the browser blocks it", async () => {
     const toast = vi.spyOn(toastManager, "add").mockReturnValue("toast");
     open.mockReturnValueOnce(null);
@@ -123,10 +137,28 @@ describe("in a browser", () => {
 
   it("uses the last popup's place and ignores a broken record of it", () => {
     const saved = '{"width":600.4,"height":700,"left":10,"top":-5,"x":"y"}';
-    expect(popupFeatures(saved, 0)).toBe("popup,width=600,height=700,left=10,top=-5");
-    expect(popupFeatures(saved, 2)).toBe("popup,width=600,height=700,left=66,top=51");
-    expect(popupFeatures("{oops", 1)).toBe("popup,width=760,height=860");
-    expect(popupFeatures('{"width":"1,noopener"}', 0)).toBe("popup,height=860");
+    const open = [
+      { left: 10, top: -5 },
+      { left: 38, top: 23 },
+    ];
+    expect(popupFeatures(saved, [])).toBe("popup,width=600,height=700,left=10,top=-5");
+    expect(popupFeatures(saved, open)).toBe("popup,width=600,height=700,left=66,top=51");
+    expect(popupFeatures("{oops", open)).toBe("popup,width=760,height=860");
+    expect(popupFeatures('{"width":"1,noopener"}', [])).toBe("popup,height=860");
+  });
+
+  it("puts each further popup one step beside the last, however many are open", () => {
+    const places = [{ left: 100, top: 50 }];
+    for (let count = 1; count < 20; count += 1) {
+      // Every popup remembers its own place for the next one.
+      const last = JSON.stringify({ width: 600, height: 700, ...places.at(-1) });
+      const [, left, top] = /left=(-?\d+),top=(-?\d+)/.exec(popupFeatures(last, places))!;
+      places.push({ left: Number(left), top: Number(top) });
+    }
+    expect(places.at(-1)).toEqual({ left: 100 + 19 * 28, top: 50 + 19 * 28 });
+    // Closed and opened again, it comes back where it stood.
+    const last = JSON.stringify(places.at(-1));
+    expect(popupFeatures(last, places.slice(0, -1))).toContain("left=632,top=582");
   });
 
   it("refuses off-origin and backslash paths in openInMainWindow and opens safe paths with noopener", async () => {

@@ -17,7 +17,9 @@ it.each([
 });
 
 it("does not expose ordinary process defects", () => {
-  expect(acpPromptFailure(new Error("secret")).message).toBe("Provider turn failed.");
+  expect(acpPromptFailure(new Error("secret")).message).toBe(
+    "The agent could not finish this turn. Try again.",
+  );
 });
 
 const requestError = (errorMessage: string, data?: unknown, code = -32603) =>

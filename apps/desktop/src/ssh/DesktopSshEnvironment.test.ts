@@ -27,10 +27,13 @@ describe("sshEnvironment", () => {
       cause: new Error("renderer send failed"),
     });
 
-    assert.equal(cause.message, "Failed to present SSH password prompt for devbox.");
+    assert.equal(
+      cause.message,
+      "SSHCode could not ask for the password of devbox. Try connecting again.",
+    );
     assert.equal(
       DesktopSshEnvironment.toSshPasswordPromptError(cause).message,
-      "SSHCode window is not available for SSH authentication.",
+      "SSHCode could not ask for the password, because its window is closed. Open it, then connect again.",
     );
   });
 
@@ -38,7 +41,7 @@ describe("sshEnvironment", () => {
     assert.equal(
       DesktopSshEnvironment.isDesktopSshPasswordPromptCancellation(
         new SshPasswordPromptError({
-          message: "SSH authentication timed out for devbox.",
+          message: "No password was entered in time for devbox. Try connecting again.",
           cause: new DesktopSshPasswordPrompts.DesktopSshPromptTimedOutError({
             requestId: "prompt-1",
             destination: "devbox",

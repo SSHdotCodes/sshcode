@@ -9,18 +9,29 @@ import {
   type OrchestrationV2Subagent,
   type ProviderTurnId,
 } from "@t3tools/contracts";
+import { reportLabel, truncateWorkLabel } from "@t3tools/provider-core/server/notification";
 
 import { CREATED_CHAT_FAILURE_MESSAGE_ID_PREFIX } from "./createdChatFailure.ts";
 import { SECRET_REQUEST_ANSWER_MESSAGE_ID_PREFIX } from "./secretRequestAnswer.ts";
 import { seenLineForLead } from "./SubagentSeen.ts";
 import { taskReference } from "./taskReference.ts";
 
-/** A queued turn can start before the terminal listener releases the preceding wake's claim. */
+/**
+ * A turn can start before the terminal listener releases the preceding wake's claim, or before
+ * it marks what the preceding turn carried as read.
+ */
 export function resultsForNextTurn(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "subagents">,
 ) {
+  const told = new Set(
+    projection.runs.flatMap((run) =>
+      run.status === "completed" ? (run.carriedTaskIds ?? []) : [],
+    ),
+  );
   const candidates = projection.subagents.filter(
-    (task) => task.completionDelivery?.withNextTurn || task.completionDelivery?.state === "claimed",
+    (task) =>
+      !told.has(task.id) &&
+      (task.completionDelivery?.withNextTurn || task.completionDelivery?.state === "claimed"),
   );
   if (!candidates.some((task) => task.completionDelivery?.state === "claimed")) return candidates;
   const failedInputs = new Set(
@@ -189,11 +200,9 @@ type WakeEntry =
       readonly minimalBytes: number;
     };
 
-function wakeReasonForTask(task: Pick<OrchestrationV2Subagent, "status" | "result">): string {
-  const result = task.result === null ? "no result text" : "result available";
-  if (task.status === "waiting") return `NEEDS AN ANSWER — ${result}`;
-  const status = task.status === "failed" ? "FAILED" : task.status;
-  return `${status} — ${result}`;
+function wakeReasonForTask(task: Pick<OrchestrationV2Subagent, "status">): string {
+  if (task.status === "waiting") return "NEEDS AN ANSWER";
+  return task.status === "failed" ? "FAILED" : task.status;
 }
 
 function minimalWakeReasonForTask(task: Pick<OrchestrationV2Subagent, "status">): string {
@@ -201,17 +210,62 @@ function minimalWakeReasonForTask(task: Pick<OrchestrationV2Subagent, "status">)
   return task.status === "failed" ? "FAILED" : task.status;
 }
 
+const PARTIAL_WORK = "Partial work: ";
+const FAILED_TASK_HINT = "Continue this subagent with t3_thread_send.";
+
 export function delegatedFailureHandoff(failure: string, lastAssistantMessage?: string): string {
   const draft = lastAssistantMessage?.trim();
   const excerpt =
     draft && draft.length > 1500
       ? `${draft.slice(0, 1499).replace(/[\uD800-\uDBFF]$/u, "")}…`
       : draft;
-  return [
-    failure,
-    ...(excerpt ? [`Partial work: ${excerpt}`] : []),
-    "Continue this subagent with t3_thread_send.",
-  ].join("\n\n");
+  return [failure, ...(excerpt ? [`${PARTIAL_WORK}${excerpt}`] : []), FAILED_TASK_HINT].join(
+    "\n\n",
+  );
+}
+
+/** What a `delegatedFailureHandoff` said, or undefined for any other text. */
+export function readDelegatedFailureHandoff(
+  text: string,
+): { readonly failure: string; readonly hasPartialWork: boolean } | undefined {
+  const end = text.lastIndexOf(`\n\n${FAILED_TASK_HINT}`);
+  if (end === -1) return undefined;
+  const draft = text.indexOf(`\n\n${PARTIAL_WORK}`);
+  const hasPartialWork = draft !== -1 && draft < end;
+  return { failure: text.slice(0, hasPartialWork ? draft : end), hasPartialWork };
+}
+
+/**
+ * A subagent as its lead knows it: what it was asked to do, then the id its tools take. The id
+ * alone says nothing to a lead with forty of them whose own calls were compacted away.
+ */
+export function subagentName(task: Pick<OrchestrationV2Subagent, "id" | "title" | "prompt">) {
+  const title = subagentLabel(task);
+  const id = taskReference(task.id);
+  return title === undefined ? `Subagent ${id}` : `Subagent "${title}" (${id})`;
+}
+
+/** The title an agent reads for a subagent, short enough to repeat in every list. */
+export function subagentLabel(task: Pick<OrchestrationV2Subagent, "title" | "prompt">) {
+  const label = reportLabel(task.title?.trim() || task.prompt);
+  return label === undefined ? undefined : truncateWorkLabel(label.replaceAll('"', "'"), 60);
+}
+
+/** What a lead reads when a subagent begins to wait for a usage limit's reset. */
+export function delegatedLimitNotice(
+  task: Pick<OrchestrationV2Subagent, "id" | "title" | "prompt">,
+  childThreadId: ThreadId,
+  pause: NonNullable<OrchestrationV2Subagent["usageLimitPause"]>,
+) {
+  const label = subagentLabel(task);
+  return {
+    text: `${subagentName(task)}: ${pause.planName} is out of usage until ${pause.resetAt}. Subagents on it go on by themselves after that.`,
+    notification: {
+      source: { kind: "delegated_task" as const, taskIds: [task.id], childThreadId },
+      outcome: "updated" as const,
+      summary: `Delegated task${label === undefined ? "" : ` "${label}"`} is out of usage`,
+    },
+  };
 }
 
 /** What a lead reads when delegated tasks finish: per task, a header, the app's facts, the report. */
@@ -237,7 +291,7 @@ export function delegatedCompletionWakeDetail(
     const read =
       childChat == null ? taskRead() : `t3_thread_read({threadId:${JSON.stringify(childChat)}})`;
     if (task === undefined) {
-      const fullText = `Subagent task ${reference}: finished. Read ${read}.`;
+      const fullText = `Subagent ${reference} finished. Read ${read}.`;
       const fullBytes = Buffer.byteLength(fullText);
       const minimalCandidate = `${reference}: ${read}`;
       const minimalText =
@@ -257,7 +311,8 @@ export function delegatedCompletionWakeDetail(
       };
     }
     const board = boardNote?.(task.threadId, task.id) ?? "";
-    const header = `Subagent task ${reference}: ${wakeReasonForTask(task)} (${task.providerInstanceId}/${task.model ?? "default"})${startedByUserNote(task)}${task.seen === undefined ? "" : `\n${seenLineForLead(task.seen)}`}${board === "" ? "" : `\n${board}`}\n`;
+    const name = subagentName(task);
+    const header = `${name} ${wakeReasonForTask(task)} (${task.providerInstanceId}/${task.model ?? "default"})${startedByUserNote(task)}${task.seen === undefined ? "" : `\n${seenLineForLead(task.seen)}`}${board === "" ? "" : `\n${board}`}\n`;
     const report = task.result ?? `No result text. Read ${read}.`;
     const continuation = (offset: number) =>
       childChat == null && task.result != null ? taskRead(offset) : read;
@@ -270,8 +325,8 @@ export function delegatedCompletionWakeDetail(
     const minBytes = Buffer.byteLength(minText);
     const compactCandidate =
       task.result != null && reportBytes > 0
-        ? `Subagent task ${reference}: ${wakeReasonForTask(task)} (${reportBytes} B omitted). Continue with ${continuation(0)}.`
-        : `Subagent task ${reference}: ${wakeReasonForTask(task)}. Read ${read}.`;
+        ? `${name} ${wakeReasonForTask(task)} (${reportBytes} B omitted). Continue with ${continuation(0)}.`
+        : `${name} ${wakeReasonForTask(task)}. Read ${read}.`;
     const compactText = Buffer.byteLength(compactCandidate) < minBytes ? compactCandidate : minText;
     const compactBytes = Buffer.byteLength(compactText);
     const minimalCandidate = `${reference} ${minimalWakeReasonForTask(task)}: ${continuation(0)}`;
@@ -516,7 +571,8 @@ export function isUndeliveredMailboxSteer(
     run !== undefined &&
     run.userMessageId !== message.id &&
     (["completed", "failed", "interrupted", "cancelled", "rolled_back"].includes(run.status) ||
-      turn?.status === "completed" ||
+      // A turn ends a moment before its run does. What it had not taken by then never reached it.
+      (turn !== undefined && turn.status !== "pending" && turn.status !== "running") ||
       // The turn refused the steer, so the message never reached it.
       (refusedTurnId !== undefined && turn?.id === refusedTurnId))
   );

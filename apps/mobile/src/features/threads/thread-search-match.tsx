@@ -32,13 +32,14 @@ export function ThreadSearchMatchExcerpt(props: {
   readonly compact?: boolean;
   readonly sidebar?: boolean;
 }) {
-  const { matchedModel, matchedHarness, messageId } = props.match;
+  const { matchedModel, matchedHarness, messageId, titleCorrection } = props.match;
   if (messageId === null && !matchedModel && !matchedHarness) return null;
   const context = [matchedHarness, matchedModel].filter(Boolean).join(" · ");
   const isUser = props.match.source === "user";
   const parts = splitThreadSearchExcerpt(
-    context || focusThreadSearchSnippet(props.match.snippet, props.query),
+    context || focusThreadSearchSnippet(props.match.snippet, titleCorrection ?? props.query),
     props.query,
+    titleCorrection,
   );
   return (
     <Text

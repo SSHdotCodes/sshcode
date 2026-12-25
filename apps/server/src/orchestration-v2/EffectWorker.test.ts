@@ -1,6 +1,7 @@
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  CheckpointScopeId,
   CommandId,
   MessageId,
   NodeId,
@@ -34,6 +35,7 @@ import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import * as Orchestrator from "./Orchestrator.ts";
 import { EffectWorkerSlot } from "./EffectWorkerSlot.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -111,6 +113,8 @@ function layerExecutorFor(input: {
   readonly continueAfterRestart?: boolean;
   readonly interrupt?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["interrupt"];
   readonly steer?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["steer"];
+  readonly stopBeforeRestart?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["interruptAndAwaitTerminal"];
+  readonly start?: ProviderTurnStartService.ProviderTurnStartServiceV2Shape["start"];
 }) {
   const record = (event: string) => Ref.update(input.events, (events) => [...events, event]);
   const layerDependencies = Layer.mergeAll(
@@ -122,12 +126,14 @@ function layerExecutorFor(input: {
       ProviderTurnControlService.ProviderTurnControlServiceV2.of({
         interrupt: input.interrupt ?? (() => Effect.void),
         steer: input.steer ?? (() => Effect.void),
-        interruptAndAwaitTerminal: (request) =>
-          record(
-            request.replacementProviderSessionId === undefined
-              ? "interrupt"
-              : `interrupt:${request.replacementProviderSessionId}`,
-          ),
+        interruptAndAwaitTerminal:
+          input.stopBeforeRestart ??
+          ((request) =>
+            record(
+              request.replacementProviderSessionId === undefined
+                ? "interrupt"
+                : `interrupt:${request.replacementProviderSessionId}`,
+            )),
       }),
     ),
     Layer.succeed(
@@ -147,19 +153,22 @@ function layerExecutorFor(input: {
     Layer.succeed(
       ProviderTurnStartService.ProviderTurnStartServiceV2,
       ProviderTurnStartService.ProviderTurnStartServiceV2.of({
-        start: () =>
-          Effect.gen(function* () {
-            yield* record("start");
-            if (
-              input.failFirstStart !== undefined &&
-              (yield* Ref.getAndSet(input.failFirstStart, false))
-            ) {
-              return yield* new ProviderTurnStartService.ProviderTurnStartError({
-                runId,
-                cause: "simulated first start failure",
-              });
-            }
-          }),
+        start:
+          input.start ??
+          (() =>
+            Effect.gen(function* () {
+              yield* record("start");
+              if (
+                input.failFirstStart !== undefined &&
+                (yield* Ref.getAndSet(input.failFirstStart, false))
+              ) {
+                return yield* new ProviderTurnStartService.ProviderTurnStartError({
+                  runId,
+                  cause: "simulated first start failure",
+                });
+              }
+            })),
+        abandon: (request) => record(`abandon:${request.runId}`),
       }),
     ),
     Layer.succeed(
@@ -1003,7 +1012,7 @@ it.effect("safely retries after replacement cleanup succeeds and start fails", (
 
     const first = yield* Effect.gen(function* () {
       const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
-      return yield* Effect.exit(executor.execute(effect));
+      return yield* Effect.exit(executor.execute(effect, { willRetry: true }));
     }).pipe(Effect.provide(layer));
     assert.isTrue(Exit.isFailure(first));
 
@@ -1020,6 +1029,48 @@ it.effect("safely retries after replacement cleanup succeeds and start fails", (
       "detach",
       "start",
     ]);
+  }),
+);
+
+it.effect("ends the run when the turn before it could not be stopped on the last try", () =>
+  Effect.gen(function* () {
+    const events = yield* Ref.make<ReadonlyArray<string>>([]);
+    const effect = restartEffect(yield* DateTime.now, { type: "detach" });
+    const layer = layerExecutorFor({
+      events,
+      stopBeforeRestart: (request) =>
+        Effect.fail(
+          new ProviderTurnControlService.ProviderTurnControlError({
+            threadId: request.threadId,
+            operation: "restart",
+            providerTurnId: request.providerTurnId,
+            cause: "the provider refused the interrupt",
+          }),
+        ),
+    });
+    yield* Effect.gen(function* () {
+      const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+      yield* Effect.flip(executor.execute(effect, { willRetry: true }));
+      assert.deepEqual(yield* Ref.get(events), []);
+      yield* Effect.flip(executor.execute(effect, { willRetry: false }));
+      assert.deepEqual(yield* Ref.get(events), [`abandon:${runId}`]);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+it.effect("a restarted turn's start knows which try it is", () =>
+  Effect.gen(function* () {
+    const attempts: Array<number | undefined> = [];
+    const layer = layerExecutorFor({
+      events: yield* Ref.make<ReadonlyArray<string>>([]),
+      start: ({ attempt }) => Effect.sync(() => void attempts.push(attempt)),
+    });
+    const effect = restartEffect(yield* DateTime.now, { type: "detach" });
+    yield* Effect.gen(function* () {
+      const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+      yield* executor.execute({ ...effect, attemptCount: 2 }, { willRetry: true });
+    }).pipe(Effect.provide(layer));
+    assert.deepEqual(attempts, [2]);
   }),
 );
 
@@ -1194,6 +1245,7 @@ it.effect.each(["pending", "replayed", "failed", "unconfirmed"] as const)(
         threads: {
           getThreadRecords: () =>
             Effect.succeed({
+              thread: { deletedAt: null },
               runs: [{ id: runId, status: "cancelled" }],
               messages: [
                 {
@@ -1241,6 +1293,128 @@ it.effect.each(["pending", "replayed", "failed", "unconfirmed"] as const)(
       ).pipe(Effect.provide(layer));
       assert.deepEqual(yield* Ref.get(events), state === "unconfirmed" ? [messageId] : []);
     }),
+);
+
+it.effect("notes a message Stop left unread once a locked database is free again", () =>
+  Effect.gen(function* () {
+    const events = yield* Ref.make<ReadonlyArray<string>>([]);
+    const messageId = MessageId.make("message:unread-at-stop");
+    let locked = true;
+    const layer = layerExecutorFor({
+      events,
+      steer: () =>
+        Effect.fail(
+          new ProviderTurnControlService.ProviderTurnControlError({
+            threadId,
+            operation: "steer",
+            providerTurnId,
+            turnCompleted: true,
+            cause: "Previous turn ended",
+          }),
+        ),
+      threads: {
+        getThreadRecords: () =>
+          Effect.succeed({
+            thread: { deletedAt: null },
+            runs: [{ id: runId, ordinal: 1, status: "interrupted" }],
+            messages: [
+              {
+                id: messageId,
+                runId,
+                text: "Steer",
+                attachments: [],
+                createdBy: "user",
+                creationSource: "web",
+                createdAt: 0,
+              },
+            ],
+            turnItems: [
+              { type: "run_interrupt_request", runId },
+              {
+                type: "user_message",
+                messageId,
+                runId,
+                inputIntent: "steer",
+                status: "completed",
+              },
+            ],
+          } as never),
+        dispatch: (command) =>
+          Effect.suspend(() => {
+            if (!locked)
+              return Ref.update(events, (ids) => [...ids, command.type]).pipe(
+                Effect.as({ sequence: 1, storedEvents: [] }),
+              );
+            locked = false;
+            return Effect.fail(
+              new Orchestrator.OrchestratorDispatchError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause: new SqlError.SqlError({
+                  reason: new SqlError.LockTimeoutError({ cause: null }),
+                }),
+              }),
+            );
+          }),
+      },
+    });
+    const now = yield* DateTime.now;
+    const execution = yield* EffectWorker.OrchestrationEffectExecutorV2.use((executor) =>
+      executor.execute({
+        ...restartEffect(now, { type: "detach" }),
+        request: {
+          type: "provider-turn.steer",
+          providerSessionId: oldSessionId,
+          providerThreadId,
+          providerTurnId,
+          messageId,
+        },
+      }),
+    ).pipe(Effect.provide(layer), Effect.forkChild({ startImmediately: true }));
+    yield* TestClock.adjust("5 seconds");
+    yield* Fiber.join(execution);
+    assert.deepEqual(yield* Ref.get(events), ["message.dispatch"]);
+  }),
+);
+
+it.effect("gives up a steer its failed turn never answers, also after a read that failed", () =>
+  Effect.gen(function* () {
+    const events = yield* Ref.make<ReadonlyArray<string>>([]);
+    const messageId = MessageId.make("message:never-answered");
+    let reads = 0;
+    const layer = layerExecutorFor({
+      events,
+      steer: () => Effect.never,
+      threads: {
+        getThreadRecords: () =>
+          Effect.suspend(() =>
+            reads++ === 0
+              ? Effect.fail(
+                  new Orchestrator.OrchestratorProjectionError({ threadId, cause: "locked" }),
+                )
+              : Effect.succeed({
+                  runs: [{ id: runId, status: "failed" }],
+                  messages: [{ id: messageId, runId }],
+                } as never),
+          ),
+      },
+    });
+    const now = yield* DateTime.now;
+    const execution = yield* EffectWorker.OrchestrationEffectExecutorV2.use((executor) =>
+      executor.execute({
+        ...restartEffect(now, { type: "detach" }),
+        request: {
+          type: "provider-turn.steer",
+          providerSessionId: oldSessionId,
+          providerThreadId,
+          providerTurnId,
+          messageId,
+        },
+      }),
+    ).pipe(Effect.provide(layer), Effect.forkChild({ startImmediately: true }));
+    yield* TestClock.adjust("20 seconds");
+    assert.isDefined(execution.pollUnsafe(), "the chat's later work still waits behind it");
+  }),
 );
 
 it.effect("does not retry an unanswered Codex steer that may already have been accepted", () =>
@@ -1586,7 +1760,10 @@ it.effect("takes other chats' effects while one waits in a Workstation model's l
   }),
 );
 
-it.effect("starts every chat's turn at once, however few worker slots there are", () =>
+it.effect.each([
+  { type: "provider-turn.start" },
+  { type: "checkpoint.capture", scopeId: CheckpointScopeId.make("scope:storm") },
+] as const)("runs every chat's $type at once, however few worker slots there are", (work) =>
   Effect.gen(function* () {
     const now = DateTime.formatIso(yield* DateTime.now);
     const chats = 60;
@@ -1609,10 +1786,7 @@ it.effect("starts every chat's turn at once, however few worker slots there are"
       lastError: null,
     });
     const claims = Array.from({ length: chats }, (_, index) =>
-      effectFor(`start-${index}`, {
-        type: "provider-turn.start",
-        runId: RunId.make(`run:start-${index}`),
-      }),
+      effectFor(`start-${index}`, { ...work, runId: RunId.make(`run:start-${index}`) }),
     );
     const claimed: Array<string> = [];
     const settled: Array<string> = [];

@@ -14,8 +14,10 @@ import type {
 import { HammerIcon, MessageSquareIcon, Trash2Icon } from "lucide-react";
 import { Circle, CircleCheck } from "lucide";
 import { useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 
 import { RelativeTimeLabel } from "~/components/RelativeTimeLabel";
+import { useCommittedRef } from "~/hooks/useCommittedRef";
 import { useKeptText } from "~/hooks/useKeptText";
 import { cn } from "~/lib/utils";
 
@@ -28,10 +30,18 @@ import {
   editPullRequestThreadComment,
   mergePullRequestThreadComments,
 } from "./pullRequestDetail.logic";
+import {
+  commentChangedMeanwhile,
+  commentEditFrom,
+  dropPullRequestEdit,
+  pullRequestEditKey,
+  usePullRequestEdits,
+} from "./pullRequestEdits";
 import { PullRequestActorLabel } from "./pullRequestPresentation";
 import { PullRequestMarkdown } from "./PullRequestMarkdown";
 import { PullRequestMarkdownEditor } from "./PullRequestMarkdownEditor";
 import { PullRequestReactionBar } from "./PullRequestReactions";
+import { mayFocusKeptBox } from "./pullRequestDiff.logic";
 import { type PendingReviewComment, pullRequestReviewKey } from "./pullRequestReviewStore";
 
 const CARD_CLASS =
@@ -86,11 +96,16 @@ export function getReviewPositionAnchor(position: PullRequestReviewPosition): {
 /** A comment waiting to be sent with the rest of the review. */
 export function PendingReviewCommentCard({
   comment,
+  headSha,
   onRemove,
 }: {
   comment: PendingReviewComment;
+  /** The commit whose lines surround the card, where that may be newer than the comment. */
+  headSha?: string | undefined;
   onRemove: () => void;
 }) {
+  const moved =
+    headSha !== undefined && comment.headSha !== undefined && comment.headSha !== headSha;
   return (
     <div
       className={cn(CARD_CLASS, "border-dashed")}
@@ -99,7 +114,11 @@ export function PendingReviewCommentCard({
     >
       <div className="flex items-center gap-2 text-xs text-muted-foreground">
         <MessageSquareIcon className="size-3.5" />
-        <span>Pending — sent when you submit the review</span>
+        <span>
+          {moved
+            ? "Pending — written before the last push, so it may belong to another line here"
+            : "Pending — sent when you submit the review"}
+        </span>
         <Button
           size="icon-xs"
           variant="ghost-destructive"
@@ -161,10 +180,12 @@ export function ReviewThreadCard({
 }) {
   // A resolved thread is finished work, so it opens collapsed and stays one line until asked for.
   const [expanded, setExpanded] = useState(!thread.isResolved);
-  const [reply, setReply] = useKeptText(
-    `pull-request-reply:${environmentId}:${pullRequestReviewKey(reference)}:${thread.id}`,
-  );
+  const replyBox = `pull-request-reply:${environmentId}:${pullRequestReviewKey(reference)}:${thread.id}`;
+  const [reply, setReply] = useKeptText(replyBox);
+  const replyRef = useCommittedRef(reply);
   const [replying, setReplying] = useState(reply !== "");
+  // Only a box that opens by itself, over kept words, may have to leave the cursor alone.
+  const [focusReply, setFocusReply] = useState(() => !replying || mayFocusKeptBox(replyBox));
   const [editingId, setEditingId] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const sendingRef = useRef(false);
@@ -178,8 +199,20 @@ export function ReviewThreadCard({
     currentPage === null ? (thread.nextCommentsCursor ?? null) : currentPage.nextCursor;
   const commentCount = thread.commentCount ?? comments.length;
 
-  const saveEdit = async (commentId: string, body: string) => {
-    if (savingEdit) return;
+  const editKeyOf = (commentId: string) =>
+    pullRequestEditKey(environmentId, reference, { commentId });
+  /** For each comment what its half-written edit was opened on. */
+  const halfWrittenFrom = usePullRequestEdits(
+    useShallow((edits) =>
+      comments.map((comment) => commentEditFrom(edits[editKeyOf(comment.id)], comment.body)),
+    ),
+  );
+
+  const saveEdit = async (
+    { id: commentId, body: current }: PullRequestThreadComment,
+    body: string,
+  ) => {
+    if (savingEdit || commentChangedMeanwhile(editKeyOf(commentId), current, body)) return;
     setSavingEdit(true);
     const saved = await onEditComment(commentId, body);
     setSavingEdit(false);
@@ -192,6 +225,7 @@ export function ReviewThreadCard({
             }
           : previous,
       );
+      dropPullRequestEdit(editKeyOf(commentId));
       setEditingId(null);
     }
   };
@@ -214,8 +248,11 @@ export function ReviewThreadCard({
               }
             : previous,
         );
-        setReply("");
-        setReplying(false);
+        // The box stays open for words typed since: they are the next reply.
+        if (replyRef.current === reply) {
+          setReply("");
+          setReplying(false);
+        }
       }
     } finally {
       sendingRef.current = false;
@@ -289,7 +326,7 @@ export function ReviewThreadCard({
       {expanded ? (
         <>
           <div className="mt-2 space-y-3">
-            {comments.map((comment) => (
+            {comments.map((comment, index) => (
               <article key={comment.id} className="group min-w-0">
                 <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                   <PullRequestActorLabel actor={comment.author} />
@@ -306,15 +343,16 @@ export function ReviewThreadCard({
                     onRefresh={onReacted}
                   />
                 </div>
-                {editingId === comment.id ? (
+                {editingId === comment.id || halfWrittenFrom[index] !== undefined ? (
                   <PullRequestMarkdownEditor
+                    editKey={editKeyOf(comment.id)}
                     className="mt-1"
-                    value={comment.body}
+                    value={halfWrittenFrom[index] ?? comment.body}
                     cwd={workspaceRoot}
                     environmentId={environmentId}
                     label="Edit comment"
                     saving={savingEdit}
-                    onSave={(body) => void saveEdit(comment.id, body)}
+                    onSave={(body) => void saveEdit(comment, body)}
                     onCancel={() => setEditingId(null)}
                   />
                 ) : (
@@ -351,9 +389,9 @@ export function ReviewThreadCard({
 
           {canReply ? (
             replying ? (
-              <div className="mt-2">
+              <div className="mt-2" data-kept-box={replyBox}>
                 <Textarea
-                  autoFocus
+                  autoFocus={focusReply}
                   size="sm"
                   value={reply}
                   placeholder="Reply"
@@ -380,7 +418,15 @@ export function ReviewThreadCard({
                 </div>
               </div>
             ) : (
-              <Button size="xs" variant="ghost" className="mt-2" onClick={() => setReplying(true)}>
+              <Button
+                size="xs"
+                variant="ghost"
+                className="mt-2"
+                onClick={() => {
+                  setFocusReply(true);
+                  setReplying(true);
+                }}
+              >
                 Reply
               </Button>
             )

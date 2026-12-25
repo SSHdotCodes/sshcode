@@ -61,6 +61,26 @@ function statusRank(subagent: Subagent): number {
   return isTerminalSubagentStatus(subagent.status) ? 2 : 1;
 }
 
+/**
+ * The subagents an open chat came with, plus the `finished` ones of turns it did not load, in the
+ * order they started. The chat's own record of a subagent is the newer one.
+ */
+export function withFinishedSubagents(
+  loaded: ReadonlyArray<Subagent>,
+  finished: ReadonlyArray<Subagent>,
+): ReadonlyArray<Subagent> {
+  const known = new Set(loaded.map((subagent) => subagent.id));
+  const missing = finished.filter((subagent) => !known.has(subagent.id));
+  return missing.length === 0
+    ? loaded
+    : copySorted([...missing, ...loaded], (left, right) => orderKey(left) - orderKey(right));
+}
+
+/** Working now. One paused until its plan's limit resets keeps its status, but does nothing. */
+export function isWorkingSubagent(subagent: Pick<Subagent, "status" | "usageLimitPause">): boolean {
+  return subagent.usageLimitPause === undefined && isActiveSubagentStatus(subagent.status);
+}
+
 /** A settled child missing from a settled family read was archived or deleted. */
 function isGoneChildSubagent(subagent: Subagent, shellIds: ReadonlySet<ThreadId>): boolean {
   return (
@@ -118,7 +138,7 @@ export function deriveThreadTurnSubagents(
   let liveCount = 0;
   let settledCount = 0;
   for (const subagent of subagents) {
-    if (isActiveSubagentStatus(subagent.status)) liveCount += 1;
+    if (isWorkingSubagent(subagent)) liveCount += 1;
     else if (isTerminalSubagentStatus(subagent.status)) settledCount += 1;
   }
   return { runId, turnActive: activeRun !== null, subagents, liveCount, settledCount };
@@ -127,18 +147,26 @@ export function deriveThreadTurnSubagents(
 /**
  * What the pill's agents segment says, or null while it should stay hidden.
  * The segment is for work in flight: once the turn settles it goes away
- * rather than leaving a stale count above the composer.
+ * rather than leaving a stale count above the composer. Paused agents are
+ * still to come, so they keep it.
  */
 export function resolveSubagentPillSegment(
   turn: ThreadTurnSubagents | null,
 ): SubagentPillSegment | null {
   if (turn === null) return null;
-  if (!turn.turnActive && turn.liveCount === 0) return null;
   const total = turn.subagents.length;
+  const paused = turn.subagents.filter((subagent) => subagent.usageLimitPause !== undefined).length;
+  if (!turn.turnActive && turn.liveCount === 0 && paused === 0) return null;
   if (turn.liveCount > 0) {
     return {
       label: `${turn.liveCount}/${total}`,
       accessibilityLabel: `${turn.liveCount} of ${total} agents working`,
+    };
+  }
+  if (paused > 0) {
+    return {
+      label: `${paused} paused`,
+      accessibilityLabel: `${paused} of ${total} agents paused until their plan resets`,
     };
   }
   return {

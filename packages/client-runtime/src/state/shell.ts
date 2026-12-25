@@ -43,6 +43,7 @@ import {
   type ShellStreamEvent,
   mergeShellSnapshotProjects,
   reuseUnchangedThreadShells,
+  shellThreadsDelta,
   sameThreadPullRequests,
 } from "./shellReducer.ts";
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
@@ -115,6 +116,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
 ) {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
   const cache = yield* Persistence.EnvironmentCacheStore;
+  const ownedDataCleanup = yield* Persistence.EnvironmentOwnedDataCleanup;
   const bootCursorStore = yield* Persistence.BootSyncCursorStore;
   const snapshotLoader = yield* ShellSnapshotLoader.ShellSnapshotLoader;
   const wakeups = yield* Effect.serviceOption(ConnectionWakeups.ConnectionWakeups);
@@ -170,11 +172,14 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
   let lastPersisted: OrchestrationV2ShellSnapshot | undefined;
   // Rows still waiting for their deferred pull request links, which must not be saved:
   // the cache would keep them without links until the next server refresh.
-  let pendingLinkRows: ReadonlySet<OrchestrationV2ThreadShell> = new Set();
+  let pendingLinkRows = new Set<OrchestrationV2ThreadShell>();
   const persistLatest = Effect.fn("EnvironmentShellState.persistLatest")(function* (
     flush: boolean,
   ) {
     while (true) {
+      if (supervisor.isRemoved?.() === true) return;
+      // Read before the snapshot, so what is saved never claims more than the copy holds.
+      const projectIdentities = knownProjectIdentities;
       const latest = yield* Ref.get(latestLiveSnapshot);
       if (Option.isNone(latest) || latest.value === lastPersisted) return;
       if (latest.value.threads.some((thread) => pendingLinkRows.has(thread))) return;
@@ -188,7 +193,8 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
           ),
         ),
       );
-      if (!saved) return;
+      // Removed during the save: the copy is gone, so its sequence must not be kept either.
+      if (!saved || supervisor.isRemoved?.() === true) return;
       lastPersisted = snapshot;
       yield* bootCursorStore
         .save(environmentId, {
@@ -200,7 +206,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
           ...(snapshot.idleAppOwnedSubagentsOmitted === true
             ? { idleAppOwnedSubagentsOmitted: true }
             : {}),
-          ...(knownProjectIdentities === undefined ? {} : { knownProjectIdentities }),
+          ...(projectIdentities === undefined ? {} : { knownProjectIdentities: projectIdentities }),
         })
         .pipe(Effect.ignore);
       // Only lifecycle flushes chase updates that arrived during an in-flight save.
@@ -267,6 +273,30 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
   // `synchronized` without a decorationCursor, it predates the decoration journal.
   let awaitingIncrementalDecorationCursor = false;
 
+  // Captured so work started from the subscription callback still ends with this state.
+  const stateScope = yield* Effect.scope;
+  /**
+   * A deleted chat's saved messages and panels go too, also when no view of it is open to hear
+   * of it.
+   */
+  const forgetDeletedThreads = (threadIds: ReadonlyArray<ThreadId>) =>
+    Effect.forEach(
+      threadIds,
+      (threadId) =>
+        cache
+          .removeThread(environmentId, threadId)
+          .pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("Could not remove a deleted chat's saved copy.").pipe(
+                Effect.annotateLogs({ environmentId, threadId, ...safeErrorLogAttributes(error) }),
+              ),
+            ),
+          ),
+      { discard: true },
+    ).pipe(
+      Effect.andThen(ownedDataCleanup.forgetThreads?.(environmentId, threadIds) ?? Effect.void),
+    );
+
   // Apply each received batch with one state write. The RPC client's bounded
   // buffer can split a server chunk, so a bulk action can still need several
   // writes, but each write includes every event in that batch.
@@ -284,6 +314,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     if (cacheHydrationDone !== undefined && !hasAuthoritativeSnapshot) {
       yield* Deferred.await(cacheHydrationDone);
     }
+    const deletedThreadIds: ThreadId[] = [];
     yield* snapshotWriteLock.withPermit(
       Effect.gen(function* () {
         const initial = yield* SubscriptionRef.get(state);
@@ -353,13 +384,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
           let removedAt = next.removedAt;
           let nextSnapshot: OrchestrationV2ShellSnapshot;
           if (item.kind === "snapshot") {
-            if (
-              item.projectIdentities !== undefined &&
-              item.projectIdentities !== knownProjectIdentities
-            ) {
-              knownProjectIdentities = item.projectIdentities;
-              updatedIdentities = item.projectIdentities;
-            }
+            updatedIdentities = item.projectIdentities ?? updatedIdentities;
             nextSnapshot = mergeShellSnapshotProjects(
               Option.getOrNull(next.snapshot),
               item.snapshot,
@@ -369,6 +394,16 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
                     resolvedRepositoryIdentityRoots: item.resolvedRepositoryIdentityRoots,
                   },
             );
+            // A new name or progress line replaces the row's object, which still needs its links.
+            if (
+              !authoritative &&
+              pendingLinkRows.size > 0 &&
+              nextSnapshot.threads !== Option.getOrUndefined(next.snapshot)?.threads
+            ) {
+              for (const row of shellThreadsDelta(nextSnapshot.threads)?.replacements ?? []) {
+                if (pendingLinkRows.has(row.previous)) pendingLinkRows.add(row.next);
+              }
+            }
           } else {
             const events: ShellStreamEvent[] = [item];
             while (index + 1 < items.length) {
@@ -377,7 +412,15 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
               events.push(following);
               index++;
             }
-            if (Option.isNone(next.snapshot)) continue;
+            if (Option.isNone(next.snapshot)) {
+              // Our saved list is still loading. The server names what was deleted since then
+              // before it sends the whole list, which no longer shows it.
+              for (const event of events) {
+                if (event.kind === "thread.removed" && event.deleted === true)
+                  deletedThreadIds.push(event.threadId);
+              }
+              continue;
+            }
             const snapshot = next.snapshot.value;
             nextSnapshot = applyShellStreamEvents(snapshot, events);
             let sequence = snapshot.snapshotSequence;
@@ -387,6 +430,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
               sequence = event.sequence;
               if (event.kind === "thread.removed") {
                 (removals ??= new Map(removedAt)).set(event.threadId, event.sequence);
+                if (event.deleted === true) deletedThreadIds.push(event.threadId);
               }
             }
             removedAt = removals ?? removedAt;
@@ -401,11 +445,6 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
           };
         }
         yield* Ref.set(awaitingCompletion, waiting);
-        if (updatedIdentities !== undefined) {
-          yield* bootCursorStore
-            .save(environmentId, { knownProjectIdentities: updatedIdentities })
-            .pipe(Effect.ignore);
-        }
         if (next === initial) return;
         if (pendingLinkIds !== undefined && Option.isSome(next.snapshot)) {
           pendingLinkRows = new Set(
@@ -415,6 +454,9 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
         if (Option.isSome(next.snapshot)) {
           yield* Ref.set(latestLiveSnapshot, next.snapshot);
         }
+        // Saved with the snapshot, never before it: a start from an older copy that claims
+        // these identities would not be sent them again.
+        knownProjectIdentities = updatedIdentities ?? knownProjectIdentities;
         yield* SubscriptionRef.set(state, next);
         if (receivedSnapshot) {
           const session = yield* Ref.get(activeSubscriptionSession);
@@ -427,13 +469,14 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
         }
       }),
     );
+    if (deletedThreadIds.length > 0) {
+      yield* forgetDeletedThreads(deletedThreadIds).pipe(Effect.forkIn(stateScope));
+    }
   });
 
   // Rows can arrive before their pull request links (see DeferredShellSnapshot), so the list
   // paints first. The links then fill into the rows that still hold the object they arrived
   // with; a row the server has replaced since carries its own links.
-  // Captured so fills started from the subscription callback still end with this state.
-  const stateScope = yield* Effect.scope;
   // Each full snapshot supersedes the previous one's fill; links from an older snapshot must
   // not land on rows a newer snapshot reused. A cancelled fill's rows stay pending until the
   // next snapshot replaces the pending set.
@@ -449,13 +492,11 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
   ) {
     yield* cancelActiveFill;
     if (source.loadPullRequests === undefined) return;
-    const arrivedRows = new Set(applied.threads);
     const arrivedIds = new Set(source.threads.map((thread) => thread.id));
-    pendingLinkRows = new Set(applied.threads.filter((thread) => arrivedIds.has(thread.id)));
+    const arrivedRows = new Set(applied.threads.filter((thread) => arrivedIds.has(thread.id)));
+    pendingLinkRows = arrivedRows;
     activeFill = yield* source.loadPullRequests.pipe(
-      Effect.flatMap((linksByThreadId) =>
-        writeFilledLinks(linksByThreadId, arrivedRows, arrivedIds),
-      ),
+      Effect.flatMap((linksByThreadId) => writeFilledLinks(linksByThreadId, arrivedRows)),
       Effect.forkIn(stateScope),
     );
   });
@@ -463,7 +504,6 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     function* (
       linksByThreadId: ReadonlyMap<ThreadId, ReadonlyArray<ThreadPullRequestLink>>,
       arrivedRows: ReadonlySet<OrchestrationV2ThreadShell>,
-      arrivedIds: ReadonlySet<ThreadId>,
     ) {
       const filled = yield* SubscriptionRef.modify(
         state,
@@ -472,7 +512,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
           const snapshot = current.snapshot.value;
           let changed = false;
           const threads = snapshot.threads.map((thread) => {
-            if (!arrivedRows.has(thread) || !arrivedIds.has(thread.id)) return thread;
+            if (!arrivedRows.has(thread)) return thread;
             const links = linksByThreadId.get(thread.id);
             // A reused row may already hold these links from an earlier fill.
             if (sameThreadPullRequests(thread.pullRequests, links)) return thread;
@@ -502,7 +542,8 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
   if (Option.isSome(cached) && Option.isSome(cachedSnapshot)) {
     yield* fillDeferredPullRequests(cached.value, cachedSnapshot.value);
   }
-  const bootReloadRequests = yield* Queue.sliding<void>(1);
+  // Not a `resubscribe` signal: those are dropped this soon after a subscription started.
+  const bootReload = yield* Deferred.make<void>();
   if (cacheHydrationDone !== undefined) {
     yield* Effect.gen(function* () {
       const loaded = yield* loadCachedShell;
@@ -533,7 +574,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       yield* Deferred.succeed(cacheHydrationDone, undefined);
       if (!hydratedOk) {
         // Disk cache was empty or corrupt despite a boot cursor; trigger full subscribe.
-        yield* Queue.offer(bootReloadRequests, undefined);
+        yield* Deferred.succeed(bootReload, undefined);
       }
     }).pipe(Effect.forkScoped);
   }
@@ -991,7 +1032,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       {
         onExpectedFailure: (cause) => setStreamError(Cause.squash(cause)),
         retryExpectedFailureAfter: "250 millis",
-        resubscribe: Stream.merge(foregroundResubscriptions, Stream.fromQueue(bootReloadRequests)),
+        resubscribe: foregroundResubscriptions,
         includeOpeningSession: true,
         holdUntilPublished: true,
       },
@@ -1126,7 +1167,13 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
             ),
       ),
     );
-  yield* Effect.forkScoped(followShell(), { startImmediately: true });
+  yield* Effect.raceFirst(
+    followShell().pipe(Effect.as(false)),
+    Deferred.await(bootReload).pipe(Effect.as(true)),
+  ).pipe(
+    Effect.flatMap((reload) => (reload ? followShell() : Effect.void)),
+    Effect.forkScoped({ startImmediately: true }),
+  );
   yield* SubscriptionRef.changes(supervisor.state).pipe(
     Stream.runForEach((connectionState) => {
       switch (connectionProjectionPhase(connectionState)) {

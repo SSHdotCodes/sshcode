@@ -39,6 +39,14 @@ describe("normalizeGitRemoteUrl", () => {
     ["ssh://git@altssh.gitlab.com:443/Group/Sub/Repo.git", "gitlab.com/group/sub/repo"],
     ["git@altssh.gitlab.com:Group/Sub/Repo.git", "gitlab.com/group/sub/repo"],
     ["git@altssh.gitlab.example.com:Group/Repo.git", "altssh.gitlab.example.com/group/repo"],
+    ["ssh://git@ssh.github.com:443/T3Tools/T3Code.git", "github.com/t3tools/t3code"],
+    ["git@ssh.github.example.com:Team/Repo.git", "ssh.github.example.com/team/repo"],
+    ["ssh://git@ssh.github.com:443/Acme/Web.git", "github.com/acme/web"],
+    ["ssh://git@altssh.bitbucket.org:443/acme/web.git", "bitbucket.org/acme/web"],
+    ["git@github.com-work:Acme/Web.git", "github.com/acme/web"],
+    ["ssh://git@github.com_work/acme/web.git", "github.com/acme/web"],
+    ["git@github.com-evil.test:acme/web.git", "github.com-evil.test/acme/web"],
+    ["https://github.com-work/acme/web.git", "github.com-work/acme/web"],
   ])("uses the web identity for %s", (remote, expected) => {
     expect(normalizeGitRemoteUrl(remote)).toBe(expected);
   });

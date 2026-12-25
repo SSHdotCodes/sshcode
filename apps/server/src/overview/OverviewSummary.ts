@@ -3,6 +3,7 @@ import {
   type OrchestrationV2ThreadShell,
   type OverviewSummaryInput,
   type OverviewSummary as Summary,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { overviewModelCandidates } from "@t3tools/client-runtime/overview";
 import { compactOverviewDigest, overviewDigest } from "@t3tools/client-runtime/overview-digest";
@@ -71,6 +72,57 @@ export function overviewSummaryDigest(
     text: compactOverviewDigest(digest, attention, now),
   };
 }
+
+/**
+ * The digest of now. The chat list leaves idle subagents out: after years they are most of all
+ * chats, and an Overview answer waited for each of them. Those a waiting chat or an open item
+ * names are read by themselves.
+ */
+export const readOverviewDigest = (
+  projections: Pick<
+    ProjectionStore.ProjectionStoreV2["Service"],
+    "getShellSnapshot" | "getThreadShell"
+  >,
+  needsYou: Pick<NeedsYou.NeedsYou["Service"], "list">,
+  now: number,
+) =>
+  Effect.gen(function* () {
+    const { threads } = yield* projections.getShellSnapshot({
+      location: "active",
+      omitIdleSubagents: "all",
+    });
+    const { items } = yield* needsYou.list({
+      planThreadIds: threads
+        .filter((shell) => shell.hasActionableProposedPlan)
+        .slice(0, 100)
+        .map((shell) => shell.id),
+    });
+    const shells = new Map(threads.map((shell) => [shell.id, shell]));
+    const families = new Set<ThreadId>();
+    for (const shell of threads) {
+      const waitsForFinished =
+        (shell.overviewWaitTargets?.length ?? 0) > 0 ||
+        shell.pendingBackgroundTasks?.some(
+          (task) =>
+            task.kind === "subagent" &&
+            task.childThreadId !== undefined &&
+            !shells.has(task.childThreadId),
+        );
+      if (!waitsForFinished || families.has(shell.lineage.rootThreadId)) continue;
+      families.add(shell.lineage.rootThreadId);
+      const family = yield* projections.getShellSnapshot({
+        location: "active",
+        subagentFamilyOf: shell.id,
+      });
+      for (const child of family.threads) shells.set(child.id, child);
+    }
+    for (const { threadId } of items) {
+      if (shells.has(threadId)) continue;
+      const shell = yield* projections.getThreadShell(threadId);
+      if (shell !== null) shells.set(threadId, shell);
+    }
+    return overviewSummaryDigest([...shells.values()], items, now);
+  });
 
 export class OverviewSummary extends Context.Service<
   OverviewSummary,
@@ -147,17 +199,7 @@ const make = Effect.gen(function* () {
   const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const needsYou = yield* NeedsYou.make;
   return yield* makeCache({
-    read: (now) =>
-      Effect.gen(function* () {
-        const { threads } = yield* projections.getShellSnapshot({ location: "active" });
-        const { items } = yield* needsYou.list({
-          planThreadIds: threads
-            .filter((shell) => shell.hasActionableProposedPlan)
-            .slice(0, 100)
-            .map((shell) => shell.id),
-        });
-        return overviewSummaryDigest(threads, items, now);
-      }),
+    read: (now) => readOverviewDigest(projections, needsYou, now),
     write: (digest) =>
       Effect.gen(function* () {
         const candidates = overviewModelCandidates(

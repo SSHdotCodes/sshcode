@@ -54,6 +54,6 @@ it("treats an overloaded numeric 429 as a usage limit", () => {
   ).toMatchObject({
     class: "usage_limit",
     retryable: false,
-    summary: "The provider’s rate limit was reached, so wait before retrying.",
+    summary: "The provider’s rate limit was reached, so wait before you try again.",
   });
 });

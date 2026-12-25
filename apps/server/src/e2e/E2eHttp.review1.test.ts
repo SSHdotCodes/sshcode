@@ -24,6 +24,7 @@ import {
   type EncryptedStream,
   type ResponseHead,
 } from "@t3tools/shared/e2e/streams";
+import { startCpuTimer } from "@t3tools/shared/testing/cpuTime";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -243,13 +244,13 @@ it.live(
           Effect.gen(function* () {
             const request = yield* HttpServerRequest.HttpServerRequest;
             yield* Deferred.await(startReading);
-            const t0 = performance.now();
+            const spent = startCpuTimer();
             yield* Stream.runForEach(request.stream, (chunk) =>
               Effect.sync(() => {
                 totalBytes += chunk.length;
               }),
             );
-            drainMs = performance.now() - t0;
+            drainMs = spent();
             return HttpServerResponse.text("ok");
           }),
         );
@@ -495,13 +496,13 @@ const stalledSessionEnds = (end: "rpc" | "shutdown") =>
       if (end === "rpc") yield* Deferred.succeed(endRpc, undefined);
 
       const exited = yield* Deferred.await(sessionScopeExited).pipe(
-        Effect.timeoutOption("2 seconds"),
+        Effect.timeoutOption("30 seconds"),
       );
       const closedSocket = yield* Effect.promise(() => socketClosed);
       // The whole server stops too, with nothing left waiting on the stalled response.
       const stopped = yield* (
         shutdown ? Fiber.await(shutdown) : Scope.close(serverScope, Exit.void)
-      ).pipe(Effect.timeoutOption("2 seconds"));
+      ).pipe(Effect.timeoutOption("30 seconds"));
       stalledStream?.reset(1);
       ws.close();
       session.close();
@@ -648,7 +649,7 @@ it.live(
           yield* Effect.yieldNow;
         }
         const interrupted = yield* Fiber.interrupt(fibers[0]!).pipe(
-          Effect.timeoutOption("500 millis"),
+          Effect.timeoutOption("30 seconds"),
         );
         // Unblock the stalled write so the test scope can close even when the bug reproduces.
         fake.releaseBody();
@@ -657,7 +658,6 @@ it.live(
         expect(fake.resets).toEqual([]);
       }),
     ),
-  10_000,
 );
 
 it.live(

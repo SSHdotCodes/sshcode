@@ -4,7 +4,8 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 // An opening fence may sit at any indentation, since fences inside list
 // items are indented past the marker. A closing fence may be indented at most
 // three spaces more than its opener. Deeper lines are content in the block.
-const MARKDOWN_FENCE_PATTERN = /^( *)(`{3,}|~{3,})/;
+// Backticks later on the line make it code within a paragraph, not a fence.
+const MARKDOWN_FENCE_PATTERN = /^( *)(`{3,}(?!.*`)|~{3,})/;
 // CommonMark blank lines hold only spaces and tabs. Other whitespace, such as
 // a no-break space, is paragraph content.
 const BLANK_LINE_PATTERN = /^[ \t]*$/;

@@ -27,7 +27,7 @@ export class DesktopClientSettingsReadError extends Schema.TaggedError<DesktopCl
   },
 ) {
   override get message(): string {
-    return `Desktop client settings read failed during ${this.operation} at ${this.path}.`;
+    return "The settings of this app could not be read. Try again.";
   }
 }
 
@@ -49,7 +49,7 @@ export class DesktopClientSettingsWriteError extends Schema.TaggedError<DesktopC
   },
 ) {
   override get message(): string {
-    return `Desktop client settings write failed during ${this.operation} at ${this.path}.`;
+    return "The settings of this app could not be saved. Check that the disk is not full, then try again.";
   }
 }
 

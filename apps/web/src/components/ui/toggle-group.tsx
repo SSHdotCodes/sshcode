@@ -40,6 +40,8 @@ function ToggleGroup({
       )}
       data-size={size}
       data-slot="toggle-group"
+      // A group has no direction for a screen reader; the arrow keys work all the same.
+      aria-orientation={undefined}
       data-variant={variant}
       orientation={orientation}
       {...props}

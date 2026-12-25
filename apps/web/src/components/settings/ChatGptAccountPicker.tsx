@@ -14,11 +14,14 @@ import { ChatGptConnectionButton } from "./ChatGptConnectionButton";
 export function ChatGptAccountPicker({
   open,
   methods,
+  stopsChats,
   onClose,
   onSelect,
 }: {
   open: boolean;
   methods: readonly ProviderAuthMethod[];
+  /** The account works now, so a new sign-in stops the chats running on it. */
+  stopsChats: boolean;
   onClose: () => void;
   onSelect: (methodId: string) => void;
 }) {
@@ -42,6 +45,7 @@ export function ChatGptAccountPicker({
           <DialogTitle>Reconnect ChatGPT</DialogTitle>
           <DialogDescription>
             On OpenAI, sign in with the account you choose here.
+            {stopsChats ? " This stops running chats that share this sign-in." : null}
           </DialogDescription>
         </DialogHeader>
         <div className="px-6 pb-6">

@@ -459,9 +459,6 @@ export const ClientSettingsSchema = Schema.Struct({
   confirmThreadArchive: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   confirmThreadDelete: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   confirmThreadUnpin: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
-  dismissedProviderUpdateNotificationKeys: Schema.Array(TrimmedNonEmptyString).pipe(
-    Schema.withDecodingDefault(Effect.succeed([])),
-  ),
   diffFilesCollapsed: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   diffIgnoreWhitespace: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   diffLayout: DiffLayout.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_DIFF_LAYOUT))),
@@ -1869,13 +1866,31 @@ export class ServerSettingsError extends Schema.TaggedError<ServerSettingsError>
   },
 ) {
   override get message(): string {
-    const provider =
-      this.providerInstanceId === undefined ? "" : ` for provider ${this.providerInstanceId}`;
-    const variable =
+    const key =
       this.environmentVariable === undefined
-        ? ""
-        : ` and environment variable ${this.environmentVariable}`;
-    return `Server settings ${this.operation} failed${provider}${variable} at ${this.settingsPath}.`;
+        ? "A saved key"
+        : `The saved value of ${this.environmentVariable}`;
+    switch (this.operation) {
+      case "write-file":
+      case "prepare-directory":
+        return `The settings could not be saved to ${this.settingsPath}. Check that the disk is not full and that the file can be changed.`;
+      case "check-exists":
+      case "read-file":
+        return `The settings in ${this.settingsPath} could not be read. Correct that file, or move it away to start with the defaults.`;
+      case "create-provider-instance":
+        return `There is already a provider with the id ${this.providerInstanceId}.`;
+      case "read-secret":
+        return `${key} could not be read. Enter it again in Settings.`;
+      case "write-secret":
+      case "remove-secret":
+      case "remove-stale-secret":
+        return `${key} could not be changed. Check that the disk is not full, then try again.`;
+      case "read-project-settings":
+      case "read-provider-history":
+        return "The settings on this computer could not be read. Try again.";
+      case "normalize":
+        return "These settings were not accepted. Check what you entered, then try again.";
+    }
   }
 }
 

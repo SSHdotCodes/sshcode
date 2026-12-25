@@ -1,17 +1,34 @@
 import { useAtomValue } from "@effect/atom-react";
 import { createDayActivityReader, dayActivitySummary } from "@t3tools/client-runtime/day-activity";
 import { harnessIdentityTint } from "@t3tools/shared/harnessMascots";
-import { memo, useDeferredValue, useMemo, useState } from "react";
+import { Atom } from "effect/reactivity";
+import { memo } from "react";
 
 import { useNowMinuteMs } from "../../hooks/useNowMinute";
-import { useThreadShells } from "../../state/entities";
 import { environmentPresentations } from "../../state/presentation";
-import { subagentDayRunsAtom } from "../../state/threads";
+import { environmentThreadShells, subagentDayRunsAtom } from "../../state/threads";
 
 const HOURS = 24;
 const HOUR = 3_600_000;
 /** The strip's bars are this tall at their busiest hour, in CSS pixels. */
 const BAR_HEIGHT = 18;
+
+const readDayActivity = createDayActivityReader();
+/**
+ * The 24 hours that end on the one `now` is in. While agents work the list changes several times
+ * a second, and hardly ever what it adds to the day: the answer stays the same object then, so
+ * the strip draws nothing.
+ */
+const dayActivityAtom = Atom.family((now: number) =>
+  Atom.make((get) =>
+    readDayActivity(
+      // Subagents count too, though the list above hides them.
+      [...get(environmentThreadShells.threadShellsAtom), ...get(subagentDayRunsAtom)],
+      now,
+      new Date(now).setMinutes(0, 0, 0) - (HOURS - 1) * HOUR,
+    ),
+  ).pipe(Atom.withLabel("web-sidebar-day-activity")),
+);
 
 /** The identity colour of the provider behind an `environment:instance`. */
 function leadTint(
@@ -42,21 +59,8 @@ function leadTint(
  * and leaves the count to the strip's label for screen readers.
  */
 export const SidebarDayStrip = memo(function SidebarDayStrip() {
-  // Subagents count too, though the list above hides them.
-  const chats = useThreadShells();
-  const subagentRuns = useAtomValue(subagentDayRunsAtom);
-  const latestThreads = useMemo(() => [...chats, ...subagentRuns], [chats, subagentRuns]);
-  // Counting every chat again can wait for a key press or a frame.
-  const threads = useDeferredValue(latestThreads);
+  const activity = useAtomValue(dayActivityAtom(useNowMinuteMs()));
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
-  const now = useNowMinuteMs();
-  // The current hour is the last of the 24.
-  const start = new Date(now).setMinutes(0, 0, 0) - (HOURS - 1) * HOUR;
-  const [readDayActivity] = useState(createDayActivityReader);
-  const activity = useMemo(
-    () => readDayActivity(threads, now, start),
-    [now, readDayActivity, start, threads],
-  );
   // The colour of whichever provider did the most of the day's work.
   const tint = leadTint(presentations, activity.leadSource);
   const summary = dayActivitySummary(activity);

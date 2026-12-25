@@ -423,6 +423,24 @@ export function mergeModelScopeQwenHomeSettings(
   };
 }
 
+/** Whether these settings already offer every one of `models` at `baseUrl`. */
+function listsModels(
+  settings: Record<string, unknown>,
+  models: ReadonlyArray<ModelScopeCatalogModel>,
+  baseUrl: string,
+): boolean {
+  const listed = asPlainRecord(settings.modelProviders).openai;
+  return (
+    Array.isArray(listed) &&
+    models.every((model) =>
+      listed.some((entry) => {
+        const { id, baseUrl: entryBaseUrl } = asPlainRecord(entry);
+        return id === model.id && entryBaseUrl === baseUrl;
+      }),
+    )
+  );
+}
+
 /**
  * Atomically updates `<qwenHome>/settings.json`, merging only app-owned keys
  * into valid existing settings and moving unparseable files aside to
@@ -433,6 +451,8 @@ export const syncModelScopeQwenHomeSettings = Effect.fn("syncModelScopeQwenHomeS
     readonly qwenHome: string;
     readonly models: ReadonlyArray<ModelScopeCatalogModel>;
     readonly inferenceBaseUrl?: string;
+    /** `models` is only the fallback of a failed read: models listed before stay. */
+    readonly keepListed?: boolean;
   }) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -442,11 +462,19 @@ export const syncModelScopeQwenHomeSettings = Effect.fn("syncModelScopeQwenHomeS
     const settingsPath = path.join(input.qwenHome, "settings.json");
     const existing = yield* fs
       .readFileString(settingsPath)
-      .pipe(Effect.catch(() => Effect.succeed<string | null>(null)));
+      .pipe(
+        Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed<string | null>(null)),
+      );
 
     let nextObject: Record<string, unknown>;
     if (existing !== null) {
       const parsed = decodeJsonObject(existing);
+      if (
+        input.keepListed &&
+        Option.isSome(parsed) &&
+        listsModels(parsed.value, input.models, inferenceBaseUrl)
+      )
+        return settingsPath;
       if (Option.isSome(parsed)) {
         nextObject = mergeModelScopeQwenHomeSettings(parsed.value, {
           models: input.models,

@@ -139,14 +139,18 @@ export class ProjectService extends Context.Service<
     readonly snapshot: Effect.Effect<ProjectSnapshot, ProjectOperationError>;
     /**
      * An active project's shell with its immediately available repository
-     * identity; missing identity resolves in the background.
+     * identity; missing identity resolves in the background. An identity is
+     * missing again a minute after it was read, so a caller that decides by it
+     * passes `awaitRepositoryIdentity`.
      */
     readonly getShell: (
       projectId: ProjectId,
+      options?: { readonly awaitRepositoryIdentity?: boolean },
     ) => Effect.Effect<Option.Option<OrchestrationProjectShell>, ProjectOperationError>;
     /** Active project shells, enriched like `getShell`, in creation order. */
     readonly listShells: (options?: {
       readonly projectIds?: ReadonlyArray<ProjectId>;
+      readonly awaitRepositoryIdentity?: boolean;
     }) => Effect.Effect<ReadonlyArray<OrchestrationProjectShell>, ProjectOperationError>;
   }
 >()("t3/project/ProjectService") {}
@@ -403,6 +407,14 @@ export const make = Effect.gen(function* () {
 
   const bootstrap: ProjectService["Service"]["bootstrap"] = Effect.fn("ProjectService.bootstrap")(
     function* (input) {
+      // Made first: the lookup fails without the folder, and a folder that was looked for a moment
+      // ago counts as missing for a while, also when somebody else has made it since.
+      if (input.createWorkspaceRootIfMissing === true)
+        yield* normalizeWorkspaceRoot({
+          projectId: input.projectId,
+          workspaceRoot: input.workspaceRoot,
+          createIfMissing: true,
+        });
       const existing = yield* getByWorkspaceRoot(input.workspaceRoot);
       if (Option.isSome(existing)) return { project: existing.value, created: false };
       return { project: yield* create(input), created: true };
@@ -419,6 +431,7 @@ export const make = Effect.gen(function* () {
       "runs",
       "attempts",
       "nodes",
+      "providerThreads",
       "providerTurns",
       "runtimeRequests",
       "subagents",
@@ -548,16 +561,19 @@ export const make = Effect.gen(function* () {
     },
   );
 
-  const enrichShell = (shell: OrchestrationProjectShell) =>
-    projectEnrichment.getAvailable(shell.workspaceRoot).pipe(
-      Effect.map((enrichment) => ({
-        ...shell,
-        repositoryIdentity: enrichment.repositoryIdentity,
-      })),
-    );
+  const enrichShell = (
+    shell: OrchestrationProjectShell,
+    options: { readonly awaitRepositoryIdentity?: boolean } | undefined,
+  ) =>
+    (options?.awaitRepositoryIdentity === true
+      ? projectEnrichment.awaitRepositoryIdentity(shell.workspaceRoot)
+      : projectEnrichment
+          .getAvailable(shell.workspaceRoot)
+          .pipe(Effect.map((enrichment) => enrichment.repositoryIdentity))
+    ).pipe(Effect.map((repositoryIdentity) => ({ ...shell, repositoryIdentity })));
 
   const getShell: ProjectService["Service"]["getShell"] = Effect.fn("ProjectService.getShell")(
-    function* (projectId) {
+    function* (projectId, options) {
       const shell = yield* projects
         .getShell(projectId)
         .pipe(
@@ -565,7 +581,7 @@ export const make = Effect.gen(function* () {
             (cause) => new ProjectOperationError({ operation: "read-project", projectId, cause }),
           ),
         );
-      return Option.isNone(shell) ? shell : Option.some(yield* enrichShell(shell.value));
+      return Option.isNone(shell) ? shell : Option.some(yield* enrichShell(shell.value, options));
     },
   );
 
@@ -579,7 +595,9 @@ export const make = Effect.gen(function* () {
           (cause) => new ProjectOperationError({ operation: "list-projects", cause }),
         ),
       );
-    return yield* Effect.forEach(shells, enrichShell, { concurrency: 16 });
+    return yield* Effect.forEach(shells, (shell) => enrichShell(shell, options), {
+      concurrency: 16,
+    });
   });
 
   const snapshot = Effect.gen(function* () {

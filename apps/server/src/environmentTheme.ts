@@ -31,6 +31,7 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -48,6 +49,8 @@ const decodeEnvironmentThemeFileJsonExit = Schema.decodeUnknownExit(
 const isEnvironmentThemeId = Schema.is(EnvironmentThemeId);
 
 const THEME_FILE_SUFFIX = ".json";
+/** How late a theme change may land when the directory watch missed it. */
+const RECONCILE_INTERVAL = Duration.seconds(10);
 
 /**
  * Bounds on what a machine can publish. The directory is local, so this is not
@@ -330,12 +333,27 @@ const make = Effect.gen(function* () {
   );
 
   // Directory watchers can drop or coalesce events (notably FSEvents on
-  // macOS). Reconcile cheap metadata once a second so a missed notification
-  // only delays a theme change instead of losing it.
+  // macOS). Reconcile cheap metadata now and then so a missed notification
+  // only delays a theme change instead of losing it. Only for a client that
+  // follows the themes: whoever comes later reads the directory first.
+  let followers = 0;
+  const followed = yield* Latch.make(false);
+  const follow = Effect.acquireRelease(
+    Effect.sync(() => {
+      followers += 1;
+      followed.openUnsafe();
+    }),
+    () =>
+      Effect.sync(() => {
+        followers -= 1;
+        if (followers === 0) followed.closeUnsafe();
+      }),
+  );
   yield* Effect.gen(function* () {
     let previous = initialFingerprint;
     while (true) {
-      yield* Effect.sleep(Duration.seconds(1));
+      yield* followed.await;
+      yield* Effect.sleep(RECONCILE_INTERVAL);
       const current = yield* fingerprint;
       if (current === previous) continue;
       previous = current;
@@ -351,6 +369,7 @@ const make = Effect.gen(function* () {
           // Subscribe first so nothing published during the read is missed,
           // then drop anything the snapshot already accounts for.
           const subscription = yield* PubSub.subscribe(changes);
+          yield* follow;
           const snapshot = yield* refresh;
           return Stream.concat(
             Stream.make(snapshot.themes),

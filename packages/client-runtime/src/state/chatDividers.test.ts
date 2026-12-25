@@ -140,6 +140,26 @@ describe("model names on dividers", () => {
       }),
     ).toBe("Opus 5.5 with a brief from Haiku 5.5");
   });
+
+  it("tells two accounts with the same model apart", () => {
+    const second = ProviderInstanceId.make("claudeAgent_second");
+    const both = [
+      ...providers,
+      { ...providers[0]!, instanceId: second, displayName: "Claude Second" },
+    ];
+    expect(
+      handoffSummary(
+        {
+          from: [
+            { instanceId: claude, model: "haiku" },
+            { instanceId: claude, model: "opus" },
+          ],
+          to: { instanceId: second, model: "opus" },
+        },
+        both,
+      ),
+    ).toBe("Haiku 5.5, Opus 5.5 on Claude → Opus 5.5 on Claude Second");
+  });
 });
 
 it("opens the chat on the other side of a fork", () => {

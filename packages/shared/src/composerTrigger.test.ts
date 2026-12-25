@@ -3,7 +3,6 @@ import { unified } from "unified";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  detectChatMentionTrigger,
   detectComposerEmojiTrigger,
   detectComposerTrigger,
   isForkComposerCommand,
@@ -152,6 +151,8 @@ describe("detectComposerEmojiTrigger", () => {
     "```js\n:ta",
     "~~~\n:ta",
     "````\n```\n:ta",
+    "`code\nover two lines :ta",
+    "```\n\n:ta",
     "    :ta",
     "\t:ta",
   ])("ignores %j", (text) => {
@@ -163,6 +164,8 @@ describe("detectComposerEmojiTrigger", () => {
     "```\ncode\n```\n:ta",
     "~~~\ncode\n~~~\n:ta",
     "\\` literal :ta",
+    "a stray ` tick\n\n:ta",
+    "```npm i``` works\n:ta",
   ])("resumes after code in %j", (text) => {
     expect(detectComposerEmojiTrigger(text, text.length)?.query).toBe("ta");
   });
@@ -222,13 +225,11 @@ describe("a chat described in brackets", () => {
   it("leaves the plain @ picker and its paths alone", () => {
     expect(at("@src/file")?.kind).toBe("path");
     expect(at("@")?.kind).toBe("path");
-    expect(detectChatMentionTrigger("@src/file", 9)).toBeNull();
+    expect(detectComposerTrigger("@src/file", 9)?.kind).toBe("path");
   });
 
-  it("honours the caller's token boundaries", () => {
-    const chip = "\uFFFC";
-    expect(detectComposerTrigger(`${chip}@[x y`, 6, (char) => char === chip)?.kind).toBe("chat");
-    expect(detectComposerTrigger(`${chip}@[x y`, 6)).toBeNull();
+  it("counts a chip as part of the word it stands in", () => {
+    expect(detectComposerTrigger("\uFFFC@[x y", 6)).toBeNull();
   });
 });
 

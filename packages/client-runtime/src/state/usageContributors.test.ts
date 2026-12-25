@@ -12,6 +12,7 @@ import { v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import {
   planActivity,
   planActivityKey,
+  planWorkScopes,
   planPace,
   planVerdict,
   planPaceLabel,
@@ -60,6 +61,34 @@ it("deduplicates the same login on each machine and keeps the weekly reset insta
   });
 });
 
+it("asks for the same week again when a reading's reset is off by a moment", () => {
+  const at = (resetsAt: string, more: object = {}) => {
+    const window = {
+      id: "week",
+      kind: "weekly" as const,
+      label: "Weekly",
+      usedPercent: 31,
+      resetsAt,
+      ...more,
+    };
+    const account = {
+      sourceKeys: ["mac:claudeAgent"],
+      environments: [{ environmentId: mac, label: "Mac" }],
+      limits: { checkedAt: date, windows: [window] },
+    };
+    return [planActivityKey(account, now), planWorkScopes(account, now)[0]?.key];
+  };
+  // Claude's own check names the moment, its live events the full second, Codex is a second off.
+  const first = at("2026-12-18T03:59:59.982Z");
+  expect(at("2026-12-18T04:00:00.000Z")).toEqual(first);
+  expect(at("2026-12-18T04:00:01.000Z")).toEqual(first);
+  // Another week, or a count that began again, is other work.
+  expect(at("2026-12-19T04:00:00.000Z")).not.toEqual(first);
+  expect(at("2026-12-18T04:00:00.000Z", { restartedAt: "2026-12-13T10:00:00.000Z" })).not.toEqual(
+    first,
+  );
+});
+
 const report = (amount: number, subagent: boolean): UsageContributors => ({
   readAt: date,
   totalTokens: amount,
@@ -78,7 +107,12 @@ const active = {
 };
 const readings = [
   { environmentId: mac, instanceIds: [instance], connected: true, result: report(100, true) },
-  { environmentId: workstation, instanceIds: [instance], connected: true, result: report(300, false) },
+  {
+    environmentId: workstation,
+    instanceIds: [instance],
+    connected: true,
+    result: report(300, false),
+  },
 ];
 
 it("merges reported totals, keeps distinct chat links, and separates current work from past turns", () => {
@@ -268,7 +302,12 @@ describe("weekly plan points", () => {
   };
   const readingsFor = (macResult: Reading["result"], workstationResult: Reading["result"]) => [
     { environmentId: mac, instanceIds: [instance], connected: true, result: macResult },
-    { environmentId: workstation, instanceIds: [instance], connected: true, result: workstationResult },
+    {
+      environmentId: workstation,
+      instanceIds: [instance],
+      connected: true,
+      result: workstationResult,
+    },
   ];
   type Reading = Parameters<typeof planActivity>[0]["readings"][number];
   const shells = [
@@ -318,7 +357,9 @@ describe("weekly plan points", () => {
     const finishedOnly = { ...macReport.recent!, chats: [] };
     const staleThread = recent(minutesAgo(1), chat("different-chat", 500, 25, 10));
     for (const earlier of [finishedOnly, staleThread]) {
-      const incomplete = activity(readingsFor({ ...macReport, recent: earlier }, workstationReport));
+      const incomplete = activity(
+        readingsFor({ ...macReport, recent: earlier }, workstationReport),
+      );
       expect(incomplete.points).toMatchObject({
         used: 40,
         perHour: 6,
@@ -417,8 +458,11 @@ describe("weekly plan points", () => {
 
     expect(activity(undefined, undefined, minutesAgo(20)).points).toBeNull();
     expect(
-      planActivity({ since: null, readings: readingsFor(macReport, workstationReport) }, shells, plan())
-        .points,
+      planActivity(
+        { since: null, readings: readingsFor(macReport, workstationReport) },
+        shells,
+        plan(),
+      ).points,
     ).toBeNull();
   });
 });
@@ -478,6 +522,26 @@ describe("account headlines", () => {
     expect(shortage.text).toContain("before reset");
     expect(shortage.priority).toBeGreaterThan(expiring.priority);
     expect(shortage.attention).toBe(true);
+  });
+
+  it("names a reset a week away by its date, for its weekday is today's too", () => {
+    const { recentPercentPerHour: _pace, ...unmeasured } = week;
+    const day = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
+    const reset = { ...unmeasured, usedPercent: 1, resetsAt: iso(7 * 24 - 1) };
+    expect(verdict(reset).text).toBe(
+      `Weekly resets ${day.format(Date.parse(reset.resetsAt))}. Still measuring pace.`,
+    );
+    expect(verdict({ ...reset, resetsAt: iso(6 * 24 - 1) }).text).toMatch(
+      /\([A-Z][a-z]{2} \d.* [AP]M\)\.$/,
+    );
+  });
+
+  it("names the hour a reset means when Claude's own check gives it seconds early", () => {
+    const hour = 3_600_000;
+    const text = (early: number) =>
+      verdict({ ...week, usedPercent: 100, resetsAt: iso(48 - early / hour) }).text;
+    expect(text(2_000)).toBe(text(0));
+    expect(text(57)).toBe(text(0));
   });
 
   it("does not spend stale readings or promise a reset without a clock", () => {

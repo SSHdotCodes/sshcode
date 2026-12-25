@@ -290,15 +290,15 @@ function claimSources(environments: readonly EnvironmentUsage[]): {
       }
       const supplemental =
         supplementalBucketsByEnvironment.get(environment.environmentId) ?? new Set<UsageBucket>();
-      let added = false;
-      for (const bucket of bucketsForSource(environment.summary, source)) {
-        const cell = bucketKey(bucket);
-        if (seen.has(cell)) continue;
-        seen.add(cell);
+      // Accounts of one home split a cell into several buckets; a scan that adds the cell adds them all.
+      const added = bucketsForSource(environment.summary, source).filter(
+        (bucket) => !seen.has(bucketKey(bucket)),
+      );
+      if (added.length === 0) continue;
+      for (const bucket of added) {
+        seen.add(bucketKey(bucket));
         supplemental.add(bucket);
-        added = true;
       }
-      if (!added) continue;
       supplementalBucketsByEnvironment.set(environment.environmentId, supplemental);
       sessionsByFingerprint.set(
         key,

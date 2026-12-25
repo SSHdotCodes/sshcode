@@ -176,7 +176,8 @@ const entry = fs.realpathSync(fileURLToPath(import.meta.url));
 const home = process.env.QWEN_HOME ?? process.env.HOME + "/.qwen";
 const hash = createHash("sha256").update(entry).digest("hex").slice(0, 16);
 if (fs.existsSync(home + "/updates/npm/" + hash + "/active.json")) process.exit(3);
-process.stdin.once("data", () => process.stdout.write(JSON.stringify({ id: 1, result: { protocolVersion: 1 } }) + "\\n"));
+const answers = [{ id: 1, result: { protocolVersion: 1 } }, { id: 2, result: { sessionId: "one" } }];
+process.stdin.on("data", () => process.stdout.write(JSON.stringify(answers.shift()) + "\\n"));
 `,
     { mode: 0o755 },
   );

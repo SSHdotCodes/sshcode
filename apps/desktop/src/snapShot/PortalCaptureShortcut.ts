@@ -218,7 +218,7 @@ export class PortalCaptureShortcut {
       message.body[0] === PORTAL &&
       message.body[1] === this.owner
     ) {
-      this.failed(new Error("The desktop shortcut service restarted. Retry the shortcut request."));
+      this.failed(new Error("The desktop shortcut service restarted. Try again."));
       return;
     }
     if (!this.owner || message.sender !== this.owner) return;
@@ -237,9 +237,7 @@ export class PortalCaptureShortcut {
       message.interface === SESSION &&
       message.member === "Closed"
     ) {
-      this.failed(
-        new Error("Your desktop closed the capture shortcut. Retry the shortcut request."),
-      );
+      this.failed(new Error("Your desktop closed the capture shortcut. Try again."));
       return;
     }
     if (
@@ -289,7 +287,8 @@ export class PortalCaptureShortcut {
         body: [...body, { ...options, handle_token: new Variant("s", token) }],
       });
       const handle = string(reply.body[0]);
-      if (!handle.startsWith(this.namespace)) throw new Error("Invalid shortcut request handle.");
+      if (!handle.startsWith(this.namespace))
+        throw new Error("Your desktop's answer could not be read. Try again.");
       this.pending.path = handle;
       if (this.responses.has(handle)) resolve(this.responses.get(handle));
       const [status, results] = decodeResponse(
@@ -405,7 +404,8 @@ export class PortalCaptureShortcut {
     });
     const session = decodeSession(created).session_handle.value;
     const sessionNamespace = this.namespace.replace("/request/", "/session/");
-    if (!session.startsWith(sessionNamespace)) throw new Error("Invalid shortcut session handle.");
+    if (!session.startsWith(sessionNamespace))
+      throw new Error("Your desktop's answer could not be read. Try again.");
     this.session = session;
     this.shortcutId = this.managedByHyprland
       ? HYPRLAND_CAPTURE_ACTION

@@ -134,7 +134,7 @@ describe("ProcessDiagnostics", () => {
         pid: 4242,
         signal: "SIGINT",
         signaled: false,
-        message: Option.some("Process 4242 no longer matches the selected process identity."),
+        message: Option.some("Process 4242 has ended already."),
       });
     }),
   );
@@ -198,7 +198,7 @@ describe("ProcessDiagnostics", () => {
         signal: "SIGINT",
         signaled: false,
         message: Option.some(
-          "Could not refresh process 4242; refusing to signal a stale identity.",
+          "Process 4242 could not be checked, so it was not stopped. Try again.",
         ),
       });
     }),
@@ -277,7 +277,7 @@ describe("ProcessDiagnostics", () => {
         pid: 4_242,
         signal: "SIGKILL",
         signaled: false,
-        message: Option.some("Process 4242 is not a signalable SSHCode backend descendant."),
+        message: Option.some("Process 4242 was not started by SSHCode, so it is not stopped here."),
       });
 
       const diagnostics = yield* Effect.service(ProcessDiagnostics.ProcessDiagnostics).pipe(

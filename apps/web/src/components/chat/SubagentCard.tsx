@@ -1,4 +1,4 @@
-import { useState, type MouseEvent, type ReactNode } from "react";
+import { use, type MouseEvent, type ReactNode } from "react";
 import type {
   OrchestrationV2LiveProgress,
   OrchestrationV2TurnItem,
@@ -34,6 +34,8 @@ import { ThreadHoverCardPopup } from "../ThreadHoverCard";
 import { StatusCrossfade } from "../StatusCrossfade";
 import { Skeleton } from "../ui/skeleton";
 import { LiveProgressCompact } from "./LiveProgress";
+import { MarkdownToggledSectionsContext } from "./markdownFindContext";
+import { usePersistentDisclosure } from "./usePersistentDisclosure";
 
 const STATUS_VISUALS: Record<
   OrchestrationV2TurnItem["status"],
@@ -235,6 +237,8 @@ export function SubagentAvatar({
 }
 
 export interface SubagentInlineDetails {
+  /** The subagent's id, so what was opened is still open after scrolling away and back. */
+  readonly id?: string | undefined;
   readonly prompt: string | null;
   readonly output: string | null;
 }
@@ -245,14 +249,27 @@ export const hasSubagentInlineDetails = (
 ): details is SubagentInlineDetails =>
   details !== undefined && (details.prompt !== null || details.output !== null);
 
+/** Whether a subagent without a chat stands open in place. */
+export const useSubagentInlineOpen = (details: SubagentInlineDetails | undefined) =>
+  usePersistentDisclosure(
+    use(MarkdownToggledSectionsContext) ?? undefined,
+    details?.id === undefined ? null : `subagent:${details.id}`,
+  );
+
 /** What a harness's own subagent was asked and has said, under its card. Text stays selectable. */
 export function SubagentInlinePanel(props: {
   readonly details: SubagentInlineDetails;
   readonly status: OrchestrationV2TurnItem["status"] | null;
 }) {
+  const idle = props.status === "idle";
   const settled =
-    props.status === "completed" || props.status === "failed" || props.status === "interrupted";
-  const outputLabel = props.status === "failed" ? "Error" : settled ? "Result" : "Latest output";
+    idle ||
+    props.status === "completed" ||
+    props.status === "failed" ||
+    props.status === "cancelled" ||
+    props.status === "interrupted";
+  const outputLabel =
+    props.status === "failed" ? "Error" : settled && !idle ? "Result" : "Latest output";
   const block =
     "mt-0.5 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed text-foreground/90 select-text";
   return (
@@ -308,7 +325,7 @@ export function SubagentCard(
     readonly children?: ReactNode;
   },
 ) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useSubagentInlineOpen(props.inline);
   const paused = props.usageLimitPause !== undefined;
   const status = paused ? null : props.status;
   const statusLabel =
@@ -414,6 +431,7 @@ export function SubagentCard(
       <button
         type="button"
         data-v2-item-type={props.itemType}
+        data-scroll-anchor-ignore
         aria-expanded={open}
         aria-label={`${open ? "Hide" : "Show"} ${props.title}'s task and output`}
         aria-description={statusLabel}
@@ -495,10 +513,10 @@ export function ImageGenerationCard(
 ) {
   const working =
     props.status === "pending" || props.status === "running" || props.status === "waiting";
-  const visual =
-    props.imageCount > 0 && !working
-      ? subagentStatusVisual("completed")
-      : subagentStatusVisual(props.status);
+  // A picture counts as done, however the run ended, unless the card says it failed.
+  const status =
+    props.imageCount > 0 && !working && props.status !== "failed" ? "completed" : props.status;
+  const visual = subagentStatusVisual(status);
   const statusLabel = working
     ? "Generating image…"
     : props.status === "failed"
@@ -517,7 +535,7 @@ export function ImageGenerationCard(
         driver={props.driver}
         provider={props.provider}
         className="size-7"
-        status={props.imageCount > 0 && !working ? "completed" : props.status}
+        status={status}
       />
       <span className="min-w-0 flex-1 space-y-0.5">
         <span className="flex items-baseline gap-2">
@@ -718,7 +736,7 @@ export function ResearchCard(
           {props.progress ? (
             <p className="truncate text-2xs leading-snug text-muted-foreground">{props.progress}</p>
           ) : (
-            <Skeleton aria-label="Researching" shape="pill" className="h-2.5 w-2/5" />
+            <Skeleton role="img" aria-label="Researching" shape="pill" className="h-2.5 w-2/5" />
           )}
         </div>
       ) : props.failure ? (
@@ -733,7 +751,7 @@ export function ResearchCard(
             </p>
           ) : null}
           {shownSites.length > 0 ? (
-            <div className="flex flex-wrap items-center gap-1.5" aria-label="Sources">
+            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Sources">
               {shownSites.map((source) => (
                 <Tooltip key={source.site}>
                   <TooltipTrigger

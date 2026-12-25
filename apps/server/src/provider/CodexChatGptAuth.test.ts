@@ -771,6 +771,19 @@ it.effect(
       }),
     ),
 );
+it.effect("says once to start again when ChatGPT answers the sign-in with an error", () =>
+  provision(
+    Effect.gen(function* () {
+      const h = yield* makeHarness;
+      const callback = yield* h.startLocal();
+      callback.searchParams.delete("code");
+      callback.searchParams.set("error", "server_error");
+      yield* Effect.promise(() => fetch(callback));
+      const failed = yield* h.phase("failed");
+      assert.strictEqual(failed.message, "The ChatGPT sign-in did not work. Start again.");
+    }),
+  ),
+);
 it.effect("rejects invalid ID token nonce without saving credentials", () =>
   provision(
     Effect.gen(function* () {
@@ -807,6 +820,24 @@ it.effect("clears revoked refresh credentials and does not replay them", () =>
       yield* h.auth.access.pipe(Effect.result);
       yield* h.auth.access.pipe(Effect.result);
       assert.strictEqual(h.refreshes(), 1);
+      assert.isTrue(Option.isNone(yield* h.auth.read));
+    }),
+  ),
+);
+
+it.effect("says to sign in again, not to retry, once the renewal was refused for good", () =>
+  provision(
+    Effect.gen(function* () {
+      const h = yield* makeHarness;
+      yield* h.signIn;
+      yield* h.phase("succeeded");
+      yield* h.seedExpired;
+      h.setRevoked();
+      const refused = yield* h.auth.access.pipe(Effect.flip);
+      assert.strictEqual(
+        refused.detail,
+        "Your ChatGPT connection expired or was disconnected. Sign in again.",
+      );
       assert.isTrue(Option.isNone(yield* h.auth.read));
     }),
   ),

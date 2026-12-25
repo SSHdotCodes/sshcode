@@ -228,6 +228,16 @@ export default defineConfig({
         rules: { "t3code/no-global-process-runtime": "off" },
       },
       {
+        // A stand-in for a program often has pid 1, and signalling its group ends every program of
+        // the user. Tests and scripts signal only programs they started themselves.
+        files: ["apps/*/src/**", "packages/*/src/**"],
+        excludeFiles: [
+          "packages/provider-core/src/server/processGroup.ts",
+          "**/*.{test,spec}.{ts,tsx,js,jsx,mts,cts,mjs,cjs}",
+        ],
+        rules: { "t3code/no-raw-group-signal": "error" },
+      },
+      {
         // The registration helpers that only accept handlers built by McpToolAccess.
         files: ["apps/server/src/mcp/McpHttpServer.ts"],
         rules: { "t3code/no-raw-mcp-registration": "off" },
@@ -270,6 +280,46 @@ export default defineConfig({
         // declares ships silently unstyled. JS hooks use data attributes, not class names.
         files: ["apps/web/src/**"],
         rules: { "shadcn/no-unknown-classes": "error" },
+      },
+      {
+        // The web app is used with a screen reader, with the keyboard alone, and by people who
+        // asked for less motion. What a rule cannot see in the source, the component tests check
+        // on what they drew (apps/web/src/test/accessibilitySetup.ts).
+        files: ["apps/web/src/**"],
+        excludeFiles: ["**/*.{test,spec}.{ts,tsx,js,jsx,mts,cts,mjs,cjs}"],
+        plugins: ["jsx-a11y"],
+        rules: {
+          "t3code/respect-reduced-motion": "error",
+          "jsx-a11y/alt-text": "error",
+          "jsx-a11y/aria-activedescendant-has-tabindex": "error",
+          "jsx-a11y/aria-props": "error",
+          "jsx-a11y/aria-proptypes": "error",
+          "jsx-a11y/aria-unsupported-elements": "error",
+          "jsx-a11y/iframe-has-title": "error",
+          "jsx-a11y/mouse-events-have-key-events": "error",
+          "jsx-a11y/no-access-key": "error",
+          "jsx-a11y/no-aria-hidden-on-focusable": "error",
+          "jsx-a11y/role-has-required-aria-props": "error",
+          "jsx-a11y/tabindex-no-positive": "error",
+          // These cannot follow a render prop, a label around our own Checkbox, or a scrolling
+          // region that takes the arrow keys, and mostly report code that is fine.
+          "jsx-a11y/anchor-has-content": "off",
+          "jsx-a11y/aria-role": "off",
+          "jsx-a11y/click-events-have-key-events": "off",
+          "jsx-a11y/control-has-associated-label": "off",
+          "jsx-a11y/heading-has-content": "off",
+          "jsx-a11y/interactive-supports-focus": "off",
+          "jsx-a11y/label-has-associated-control": "off",
+          "jsx-a11y/media-has-caption": "off",
+          "jsx-a11y/no-autofocus": "off",
+          "jsx-a11y/no-noninteractive-element-interactions": "off",
+          "jsx-a11y/no-noninteractive-element-to-interactive-role": "off",
+          "jsx-a11y/no-noninteractive-tabindex": "off",
+          "jsx-a11y/no-redundant-roles": "off",
+          "jsx-a11y/no-static-element-interactions": "off",
+          "jsx-a11y/prefer-tag-over-role": "off",
+          "jsx-a11y/role-supports-aria-props": "off",
+        },
       },
       {
         // State indicators paint inward; decorative rings keep their own geometry.
@@ -361,6 +411,7 @@ export default defineConfig({
         // Tests run on Node and are exempt.
         files: [
           "apps/mobile/src/**",
+          "apps/mobile-nitro/src/sshcode/**",
           "packages/client-runtime/src/**",
           "packages/contracts/src/**",
           "packages/shared/src/**",

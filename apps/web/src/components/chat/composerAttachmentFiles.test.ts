@@ -1,5 +1,9 @@
 import { audioInputLabel } from "@t3tools/shared/audioInput";
-import { EnvironmentId, PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { ComposerFileAttachment, ComposerImageAttachment } from "../../composerDraftStore";
@@ -73,13 +77,12 @@ describe("composer attachment files", () => {
     expect(classifyComposerAttachmentFile({ name: "photo.heic", type: "" })).toBe("image");
   });
 
-  it("rejects unsupported image types instead of attaching them as generic files", () => {
+  it("attaches a picture no model takes as a plain file instead of refusing it", () => {
     expect(classifyComposerAttachmentFile({ name: "diagram.svg", type: "image/svg+xml" })).toBe(
-      "unsupported-image",
+      "file",
     );
-    expect(classifyComposerAttachmentFile({ name: "photo.tiff", type: "image/tiff" })).toBe(
-      "unsupported-image",
-    );
+    expect(classifyComposerAttachmentFile({ name: "photo.tiff", type: "image/tiff" })).toBe("file");
+    expect(classifyComposerAttachmentFile({ name: "photo.avif", type: "image/avif" })).toBe("file");
     expect(classifyComposerAttachmentFile({ name: "report.pdf", type: "application/pdf" })).toBe(
       "file",
     );
@@ -107,7 +110,7 @@ describe("composer attachment files", () => {
     ).toBe(false);
   });
 
-  it("claims unsupported image pastes so the composer can report them", () => {
+  it("claims pasted pictures no model takes so they are attached", () => {
     const images = [
       new File(["svg"], "diagram.svg", { type: "image/svg+xml" }),
       new File(["tiff"], "photo.tiff", { type: "image/tiff" }),
@@ -264,9 +267,9 @@ describe("composer attachment files", () => {
       fileAttachmentStagingLimit({
         attachmentUploadsCapabilityKnown: true,
         supportsAttachmentUploads: true,
-        maxFileAttachmentBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES * 2,
+        maxFileAttachmentBytes: PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES * 2,
       }),
-    ).toBe(PROVIDER_SEND_TURN_MAX_FILE_BYTES);
+    ).toBe(PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES);
     expect(
       fileAttachmentCapabilityBlockReason({
         files: [{ name: "report.pdf", sizeBytes: 1024 }],

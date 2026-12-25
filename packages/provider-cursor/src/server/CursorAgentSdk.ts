@@ -512,12 +512,12 @@ export const makeCursorAgentSdkRunner = Effect.fn("makeCursorAgentSdkRunner")(fu
             },
           });
           callbacksReady = true;
-          for (const update of pendingUpdates) {
-            yield* Effect.tryPromise({
-              try: () => dispatchUpdate(update),
-              catch: (cause) => runnerError(cause, "run.onDelta"),
-            });
-          }
+          // Queue them all in one step: an update that arrives meanwhile comes after them.
+          const queued = pendingUpdates.map(dispatchUpdate);
+          yield* Effect.tryPromise({
+            try: () => Promise.all(queued),
+            catch: (cause) => runnerError(cause, "run.onDelta"),
+          });
 
           return {
             runId: run.id,

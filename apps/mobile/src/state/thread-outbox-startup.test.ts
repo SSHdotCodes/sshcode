@@ -1,4 +1,3 @@
-import { CommandId, EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 
 // The connection platform acquires environment-owned cleanup during cold start.

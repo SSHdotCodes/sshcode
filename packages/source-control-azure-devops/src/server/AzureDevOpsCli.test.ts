@@ -243,6 +243,45 @@ describe("AzureDevOpsCli.layer", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("looks a repository up in the project named before it", () =>
+    Effect.gen(function* () {
+      mockRun.mockReturnValueOnce(
+        Effect.succeed(
+          processOutput(
+            JSON.stringify({
+              name: "repo",
+              webUrl: "https://dev.azure.com/acme/project/_git/repo",
+              remoteUrl: "https://dev.azure.com/acme/project/_git/repo",
+              sshUrl: "git@ssh.dev.azure.com:v3/acme/project/repo",
+              project: { name: "project" },
+            }),
+          ),
+        ),
+      );
+
+      const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+      yield* az.getRepositoryCloneUrls({ cwd: "/repo", repository: "project/repo" });
+
+      expect(mockRun).toHaveBeenCalledWith(
+        expect.objectContaining({
+          args: [
+            "repos",
+            "show",
+            "--detect",
+            "true",
+            "--repository",
+            "repo",
+            "--project",
+            "project",
+            "--only-show-errors",
+            "--output",
+            "json",
+          ],
+        }),
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("creates repositories through Azure Repos", () =>
     Effect.gen(function* () {
       mockRun.mockReturnValueOnce(
@@ -322,6 +361,43 @@ describe("AzureDevOpsCli.layer", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("says when Azure refused a pull request for its long description", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const bodyFile = yield* fileSystem.makeTempFileScoped({ prefix: "azure-description-" });
+      mockRun.mockReturnValue(
+        Effect.fail(
+          new VcsProcessExitError({
+            operation: "AzureDevOpsCli.execute",
+            command: "az",
+            cwd: "/repo",
+            exitCode: 1,
+            detail: "It stopped with an error.",
+            failureKind: "command-failed",
+          }),
+        ),
+      );
+      const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+      const create = az
+        .createPullRequest({
+          cwd: "/repo",
+          baseBranch: "main",
+          headSelector: "feature/provider",
+          title: "Provider PR",
+          bodyFile,
+        })
+        .pipe(Effect.flip);
+
+      yield* fileSystem.writeFileString(bodyFile, "x".repeat(4001));
+      assert.strictEqual(
+        (yield* create).detail,
+        "The description has 4,001 characters, and Azure DevOps takes 4,000 at most. Shorten it and try again.",
+      );
+      yield* fileSystem.writeFileString(bodyFile, "x".repeat(4000));
+      assert.strictEqual((yield* create)._tag, "AzureDevOpsCommandFailedError");
+    }).pipe(Effect.provide(layer), Effect.scoped),
+  );
+
   it.effect("does not force JSON output on checkout side-effect commands", () =>
     Effect.gen(function* () {
       mockRun.mockReturnValueOnce(Effect.succeed(processOutput("")));
@@ -394,7 +470,10 @@ describe("AzureDevOpsCli.layer", () => {
       assert.strictEqual(error.command, "az");
       assert.strictEqual(error.cwd, "/repo");
       assert.strictEqual(error.argumentCount, 2);
-      assert.strictEqual(error.detail, "Azure DevOps CLI command failed.");
+      assert.strictEqual(
+        error.detail,
+        "Azure's az stopped with an error. Run `az account show` in a terminal to check it.",
+      );
       assert.strictEqual(error.cause, cause);
       assert.equal(error.message.includes("sensitive-upstream-detail"), false);
     }).pipe(Effect.provide(layer)),

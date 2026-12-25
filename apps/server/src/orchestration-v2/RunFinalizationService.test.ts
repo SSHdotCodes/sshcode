@@ -159,6 +159,14 @@ it.effect.each(
         activeRun: "newer-run",
         expected: [],
       },
+      {
+        label: "asks for no PR when files changed without a run, as in a rewind",
+        branch: "feature",
+        checkedOut: "feature",
+        activeRun: null,
+        run: null,
+        expected: [],
+      },
     ] as const
   ).map((scenario) => [scenario.label, scenario] as const),
 )("%s", ([, scenario]) => {
@@ -203,7 +211,7 @@ it.effect.each(
   );
   return Effect.gen(function* () {
     const observer = yield* RunFinalization.RunFinalizationObserver;
-    yield* observer.refresh({ cwd: "/repo", threadId, runId });
+    yield* observer.refresh({ cwd: "/repo", threadId, ...("run" in scenario ? {} : { runId }) });
     assert.deepEqual(refreshed, [...scenario.expected]);
   }).pipe(Effect.provide(layer));
 });

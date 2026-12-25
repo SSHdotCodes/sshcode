@@ -3,6 +3,7 @@ import {
   EnvironmentId,
   type OrchestrationV2ShellSnapshot,
   ORCHESTRATION_PROTOCOL_VERSION,
+  ORCHESTRATION_V2_WS_METHODS,
   type ExecutionEnvironmentDescriptor,
   type ServerConfig,
   WS_METHODS,
@@ -42,6 +43,7 @@ import {
   type ConnectionCatalogEntry,
   type ConnectionRegistration,
   type ConnectionRoute,
+  OfflinePlatformRegistration,
   PrimaryConnectionRegistration,
   RelayConnectionRegistration,
   SshConnectionProfile,
@@ -84,7 +86,11 @@ import { watchDiscoveredCompatibility } from "./layer.ts";
 import * as RelayEnvironmentDiscovery from "../relay/discovery.ts";
 import type { RelayEnvironmentStatusResponse } from "@t3tools/contracts/relay";
 import { runDesktopCommitWithReconnectObserver } from "../state/server.ts";
-import { v2ShellSnapshot } from "../state/orchestrationV2TestFixtures.ts";
+import { v2Projection, v2ShellSnapshot, v2ThreadId } from "../state/orchestrationV2TestFixtures.ts";
+import { makeEnvironmentShellState } from "../state/shell.ts";
+import { ShellSnapshotLoader } from "../state/shellSnapshotHttp.ts";
+import { ThreadSnapshotLoader } from "../state/threadSnapshotHttp.ts";
+import { makeEnvironmentThreadState } from "../state/threads.ts";
 
 const TARGET = new PrimaryConnectionTarget({
   environmentId: EnvironmentId.make("environment-1"),
@@ -192,10 +198,13 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
     ) => Stream.Stream<ServerConfig> | undefined;
     /** Routes whose connection is end-to-end encrypted. */
     readonly encrypted?: (target: ConnectionTarget) => boolean;
+    /** Runs before each read of the saved list. */
+    readonly beforeList?: Effect.Effect<void, Persistence.ConnectionPersistenceError>;
   },
 ) {
   const storedTargets = yield* Ref.make<ReadonlyArray<ConnectionTarget>>(initialTargets);
   const shellCache = yield* Ref.make(new Map([[TARGET.environmentId, CACHED_SNAPSHOT]]));
+  const savedThreads = yield* Ref.make<ReadonlyArray<EnvironmentId>>([]);
   const cacheClears = yield* Ref.make<ReadonlyArray<EnvironmentId>>([]);
   const ownedDataClears = yield* Ref.make<ReadonlyArray<EnvironmentId>>([]);
   const sessions = yield* Ref.make<ReadonlyArray<SessionControl>>([]);
@@ -230,7 +239,7 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
     new Set(options?.initialDisabled ?? []),
   );
   const targetStore = Persistence.ConnectionTargetStore.of({
-    list: Ref.get(storedTargets),
+    list: Effect.andThen(options?.beforeList ?? Effect.void, Ref.get(storedTargets)),
     listDisabled: Ref.get(storedDisabled).pipe(Effect.map((ids) => [...ids])),
   });
   const registrationStore = Persistence.ConnectionRegistrationStore.of({
@@ -317,7 +326,8 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
         return next;
       }),
     loadThread: (_environmentId, _threadId) => Effect.succeedNone,
-    saveThread: (_environmentId, _thread) => Effect.void,
+    saveThread: (environmentId, _thread) =>
+      Ref.update(savedThreads, (current) => [...current, environmentId]),
     removeThread: (_environmentId, _threadId) => Effect.void,
     loadServerConfig: () => Effect.succeedNone,
     saveServerConfig: () => Effect.void,
@@ -331,6 +341,7 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
         next.delete(environmentId);
         return next;
       }).pipe(
+        Effect.andThen(Ref.update(savedThreads, (ids) => ids.filter((id) => id !== environmentId))),
         Effect.andThen(
           Ref.update(cacheClears, (environmentIds) => [...environmentIds, environmentId]),
         ),
@@ -499,8 +510,10 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
 
   return {
     layer,
+    layerCache,
     storedTargets,
     shellCache,
+    savedThreads,
     cacheClears,
     ownedDataClears,
     sessions,
@@ -780,6 +793,78 @@ describe("EnvironmentRegistry", () => {
           false,
         );
       }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("saves neither the list nor an open chat of a computer that was removed", () =>
+    Effect.gen(function* () {
+      const ended = { list: 0, chat: 0 };
+      // The computer takes a moment to end a subscription, so both close after the cache is cleared.
+      const answer = (kind: keyof typeof ended, items: ReadonlyArray<unknown>) => () =>
+        Stream.fromIterable(items).pipe(
+          Stream.concat(Stream.never),
+          Stream.ensuring(
+            Effect.sleep("10 millis").pipe(Effect.andThen(Effect.sync(() => ended[kind]++))),
+          ),
+        );
+      const harness = yield* makeHarness([TARGET], [], [], {
+        directEndpoints: [],
+        makeClient: () =>
+          Effect.succeed({
+            [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: answer("list", [
+              { kind: "snapshot", snapshot: { ...v2ShellSnapshot, snapshotSequence: 5 } },
+            ]),
+            [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: answer("chat", [
+              { kind: "snapshot", snapshotSequence: 5, projection: v2Projection },
+            ]),
+          } as never),
+      });
+      const layerStores = Layer.mergeAll(
+        harness.layerCache,
+        Layer.succeed(Persistence.BootSyncCursorStore, {
+          readSync: () => undefined,
+          save: () => Effect.void,
+        }),
+        Layer.succeed(ShellSnapshotLoader, { load: () => Effect.succeedNone }),
+        Layer.succeed(ThreadSnapshotLoader, {
+          load: () => Effect.succeed({ _tag: "unavailable" as const }),
+        }),
+      );
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.start;
+        /** Keeps `state` open like a mounted view, and returns once the computer's copy is in. */
+        const follow = Effect.fnUntraced(function* <A, E, R>(
+          state: Effect.Effect<SubscriptionRef.SubscriptionRef<A>, E, R>,
+          arrived: (value: A) => boolean,
+        ) {
+          const ready = yield* Deferred.make<void>();
+          yield* registry
+            .followStream(
+              TARGET.environmentId,
+              Stream.unwrap(state.pipe(Effect.map(SubscriptionRef.changes))),
+            )
+            .pipe(
+              Stream.runForEach((value) =>
+                arrived(value) ? Deferred.succeed(ready, undefined) : Effect.void,
+              ),
+              Effect.forkScoped,
+            );
+          yield* Deferred.await(ready);
+        });
+        yield* follow(makeEnvironmentShellState(), ({ snapshot }) =>
+          Option.exists(snapshot, ({ snapshotSequence }) => snapshotSequence === 5),
+        );
+        yield* follow(makeEnvironmentThreadState(v2ThreadId), ({ data }) => Option.isSome(data));
+
+        yield* registry.remove(TARGET.environmentId);
+        yield* TestClock.adjust("1 second");
+
+        expect(ended.list).toBeGreaterThan(0);
+        expect(ended.chat).toBeGreaterThan(0);
+        expect((yield* Ref.get(harness.shellCache)).has(TARGET.environmentId)).toBe(false);
+        expect(yield* Ref.get(harness.savedThreads)).toEqual([]);
+      }).pipe(Effect.provide(Layer.merge(harness.layer, layerStores)), Effect.scoped);
     }),
   );
 
@@ -3056,6 +3141,7 @@ describe("adding a computer T3 Connect lists (rule K)", () => {
     readonly platform?: Stream.Stream<ReadonlyArray<PlatformConnectionRegistration>>;
     /** The computer whose session delivers `configs`; the Mac unless named. */
     readonly introducer?: EnvironmentId;
+    readonly beforeList?: Effect.Effect<void, Persistence.ConnectionPersistenceError>;
   }) {
     const introducer = options.introducer ?? MAC.environmentId;
     const { trust } = memoryTrust();
@@ -3089,6 +3175,7 @@ describe("adding a computer T3 Connect lists (rule K)", () => {
         ...(options.beforeRegister === undefined
           ? {}
           : { beforeRegistrationRegister: options.beforeRegister }),
+        ...(options.beforeList === undefined ? {} : { beforeList: options.beforeList }),
       },
     );
     const layerE2e = E2eClient.layer(
@@ -3546,6 +3633,62 @@ describe("adding a computer T3 Connect lists (rule K)", () => {
     }),
   );
 
+  it.effect("this computer is there when the saved list cannot be read, the others follow", () =>
+    Effect.gen(function* () {
+      // Bug covered: one failed read left the window without any computer until a restart.
+      const readable = yield* Ref.make(false);
+      const device = yield* deviceWithMac({
+        saved: [MAC],
+        platform: Stream.concat(
+          Stream.succeed([new PrimaryConnectionRegistration({ target: TARGET })]),
+          Stream.never,
+        ),
+        beforeList: Effect.flatMap(Ref.get(readable), (ok) =>
+          ok
+            ? Effect.void
+            : Effect.fail(
+                new Persistence.ConnectionPersistenceError({
+                  operation: "list-targets",
+                  message: "The disk is full.",
+                }),
+              ),
+        ),
+      });
+      yield* Effect.gen(function* () {
+        const registry = yield* start;
+        const has = (environmentId: EnvironmentId) =>
+          SubscriptionRef.changes(registry.entries).pipe(
+            Stream.filter((entries) => entries.has(environmentId)),
+            Stream.runHead,
+          );
+        yield* has(TARGET.environmentId);
+        yield* awaitConnectionState(
+          registry,
+          TARGET.environmentId,
+          (state) => state.phase === "connected",
+        );
+        expect((yield* SubscriptionRef.get(registry.entries)).size).toBe(1);
+        // What is saved is not known, so no computer counts as the first one added.
+        expect(yield* SubscriptionRef.get(registry.platformSettled)).toBe(false);
+        const adding = yield* registry
+          .register(TOWER_REGISTRATION)
+          .pipe(Effect.flip, Effect.forkChild);
+        yield* TestClock.adjust("10 seconds");
+        expect(yield* Fiber.join(adding)).toMatchObject({ reason: "unavailable" });
+
+        yield* Ref.set(readable, true);
+        yield* TestClock.adjust("30 seconds");
+        yield* has(MAC.environmentId);
+        yield* awaitConnectionState(
+          registry,
+          MAC.environmentId,
+          (state) => state.phase === "connected",
+        );
+        expect(yield* SubscriptionRef.get(registry.platformSettled)).toBe(true);
+      }).pipe(Effect.provide(device.layer), Effect.scoped);
+    }),
+  );
+
   it.effect("a platform computer leaving takes its introductions with it", () =>
     Effect.gen(function* () {
       // Bug covered: the local server (the Mac's own desktop app) introduced Tower and was then
@@ -3615,5 +3758,81 @@ describe("adding a computer T3 Connect lists (rule K)", () => {
         expect(yield* registry.register(TOWER_REGISTRATION)).toBe(true);
       }).pipe(Effect.provide(device.layer), Effect.scoped);
     }),
+  );
+
+  it.effect(
+    "keeps a restarting platform backend registered while dropping its cached bearer and stopping dials",
+    () =>
+      Effect.gen(function* () {
+        const wslTarget = new BearerConnectionTarget({
+          environmentId: EnvironmentId.make("wsl-ubuntu-env"),
+          connectionId: "local:wsl:ubuntu",
+          label: "WSL (Ubuntu)",
+        });
+        const wslAt = (port: number, token: string) =>
+          new BearerConnectionRegistration({
+            target: wslTarget,
+            profile: new BearerConnectionProfile({
+              connectionId: wslTarget.connectionId,
+              environmentId: wslTarget.environmentId,
+              label: wslTarget.label,
+              httpBaseUrl: `http://127.0.0.1:${port}/`,
+              wsBaseUrl: `ws://127.0.0.1:${port}/`,
+            }),
+            credential: new BearerConnectionCredential({ token }),
+          });
+        const platform = yield* Queue.unbounded<ReadonlyArray<PlatformConnectionRegistration>>();
+        const device = yield* deviceWithMac({ saved: [], platform: Stream.fromQueue(platform) });
+        yield* Effect.gen(function* () {
+          const registry = yield* start;
+
+          yield* Queue.offer(platform, [wslAt(4773, "wsl-bearer-1")]);
+          yield* SubscriptionRef.changes(registry.entries).pipe(
+            Stream.filter((entries) => entries.has(wslTarget.environmentId)),
+            Stream.runHead,
+          );
+          expect(
+            (yield* Ref.get(device.harness.storedCredentials)).get(wslTarget.connectionId),
+          ).toEqual(new BearerConnectionCredential({ token: "wsl-bearer-1" }));
+
+          // While WSL restarts, the entry stays enabled in the catalog (drafts/chats preserved),
+          // its old bearer token is removed, and the supervisor does not dial port 4773.
+          yield* Queue.offer(platform, [new OfflinePlatformRegistration({ target: wslTarget })]);
+          yield* SubscriptionRef.changes(registry.entries).pipe(
+            Stream.filter((entries) => {
+              const entry = entries.get(wslTarget.environmentId);
+              return entry !== undefined && Option.isNone(entry.profile);
+            }),
+            Stream.runHead,
+          );
+          const offlineEntry = (yield* SubscriptionRef.get(registry.entries)).get(
+            wslTarget.environmentId,
+          );
+          expect(offlineEntry?.enabled).toBe(true);
+          expect(
+            (yield* Ref.get(device.harness.storedCredentials)).has(wslTarget.connectionId),
+          ).toBe(false);
+          expect(yield* Ref.get(device.harness.ownedDataClears)).toEqual([]);
+          expect(yield* Ref.get(device.harness.cacheClears)).toEqual([]);
+
+          const connectsBefore = (yield* Ref.get(device.harness.connectedRoutes)).length;
+          yield* TestClock.adjust("10 seconds");
+          for (let turn = 0; turn < 10; turn++) yield* Effect.yieldNow;
+          expect((yield* Ref.get(device.harness.connectedRoutes)).length).toBe(connectsBefore);
+
+          // Once WSL answers on a new port, the fresh bearer is installed and connects again.
+          yield* Queue.offer(platform, [wslAt(4774, "wsl-bearer-2")]);
+          yield* SubscriptionRef.changes(registry.entries).pipe(
+            Stream.filter((entries) => {
+              const entry = entries.get(wslTarget.environmentId);
+              return entry !== undefined && Option.isSome(entry.profile);
+            }),
+            Stream.runHead,
+          );
+          expect(
+            (yield* Ref.get(device.harness.storedCredentials)).get(wslTarget.connectionId),
+          ).toEqual(new BearerConnectionCredential({ token: "wsl-bearer-2" }));
+        }).pipe(Effect.provide(device.layer), Effect.scoped);
+      }),
   );
 });

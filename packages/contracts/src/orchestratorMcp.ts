@@ -28,6 +28,7 @@ import {
 } from "./scheduledTask.ts";
 import { ProviderInteractionMode, RuntimeMode } from "./providerPolicy.ts";
 import { ThreadLinkedPullRequest } from "./threadPullRequest.ts";
+import { OrchestrationSearchThreadsInput } from "./threadSearch.ts";
 import { ThreadTitleRegeneration } from "./threadTitle.ts";
 import {
   OrchestrationV2Actor,
@@ -387,7 +388,11 @@ export const OrchestratorMcpCouncilResult = Schema.Struct({
       taskId: Schema.NullOr(NodeId),
       status: Schema.String,
       answer: Schema.NullOr(Schema.String),
+      /** More of a long answer at this offset; pass it to task_status as summaryOffset. */
+      nextSummaryOffset: Schema.optionalKey(NonNegativeInt),
       waitTimedOut: Schema.Boolean,
+      /** What the member waits for a reply to. */
+      pendingRequests: OrchestratorMcpDelegateTaskResult.fields.pendingRequests,
       error: Schema.optional(Schema.String),
     }),
   ),
@@ -411,7 +416,7 @@ export const OrchestratorMcpTaskStatusInput = Schema.Struct({
   team: Schema.optionalKey(
     describeInput(
       Schema.Union([Schema.Boolean, NonNegativeInt]),
-      "Instead of taskId: true lists your direct children, 12 per page, blocked/running first; pass nextCursor for more.",
+      "Instead of taskId: true lists your direct children, all open ones first; pass nextCursor for more.",
     ),
   ),
   grades: Schema.optionalKey(OrchestratorMcpTaskGrades),
@@ -420,10 +425,12 @@ export type OrchestratorMcpTaskStatusInput = typeof OrchestratorMcpTaskStatusInp
 
 /**
  * One direct child in a `task_status` team page, from records this computer already holds.
- * It never carries briefs, results or messages; `task_status({taskId})` reads those.
+ * It never carries whole briefs, results or messages; `task_status({taskId})` reads those.
  */
 export const OrchestratorMcpTaskTeamEntry = Schema.Struct({
   taskId: NodeId,
+  /** What the child was started for, in a few words; absent only on an untitled record. */
+  title: Schema.optionalKey(Schema.String),
   /** The recorded state; `unknown` when no record says what the child is doing. */
   status: Schema.Literals([
     "queued",
@@ -476,7 +483,7 @@ export const OrchestratorMcpTaskCancelResult = Schema.Struct({
 export type OrchestratorMcpTaskCancelResult = typeof OrchestratorMcpTaskCancelResult.Type;
 
 export const OrchestratorMcpMergeTaskInput = Schema.Struct({
-  taskId: NodeId,
+  taskId: Schema.Union([NodeId, Schema.Array(NodeId)]),
   message: Schema.optional(Schema.String),
 });
 export type OrchestratorMcpMergeTaskInput = typeof OrchestratorMcpMergeTaskInput.Type;
@@ -595,6 +602,8 @@ const ThreadBackgroundFields = {
 /** A list row; fields with no value are left out, and t3_thread_read has the rest. */
 export const OrchestratorMcpThreadListItem = Schema.Struct({
   ...ThreadBackgroundFields,
+  /** The handle of the caller's own subagent, which every tool takes in place of threadId. */
+  taskId: Schema.optionalKey(NodeId),
   threadId: ThreadId,
   title: Schema.String,
   createdBy: OrchestrationV2Actor,
@@ -758,6 +767,38 @@ export const OrchestratorMcpThreadReadResult = Schema.Struct({
 });
 export type OrchestratorMcpThreadReadResult = typeof OrchestratorMcpThreadReadResult.Type;
 
+export const OrchestratorMcpThreadSearchInput = Schema.Struct({
+  query: OrchestrationSearchThreadsInput.fields.query,
+  projectId: Schema.optional(ProjectId),
+  limit: Schema.optional(clampedPositiveInt(50)),
+});
+export type OrchestratorMcpThreadSearchInput = typeof OrchestratorMcpThreadSearchInput.Type;
+
+/** One chat with the words of a search, and the message that says them best. */
+export const OrchestratorMcpThreadSearchMatch = Schema.Struct({
+  threadId: ThreadId,
+  title: Schema.String,
+  /** When the message was written, else the chat's last activity. */
+  at: Schema.optionalKey(IsoDateTime),
+  /**
+   * `assistant` is the chat's own agent, `agent` another one that wrote into the chat. Omitted,
+   * with the two below, when the title or workspace matched and no message did.
+   */
+  by: Schema.optionalKey(Schema.Literals(["user", "assistant", "agent", "system"])),
+  snippet: Schema.optionalKey(Schema.String),
+  /** The message, as t3_thread_read takes it. */
+  itemId: Schema.optionalKey(TurnItemId),
+  /** The caller's own chat, where its question is usually a hit itself. */
+  thisChat: Schema.optionalKey(Schema.Literal(true)),
+});
+
+export const OrchestratorMcpThreadSearchResult = Schema.Struct({
+  matches: Schema.Array(OrchestratorMcpThreadSearchMatch),
+  more: Schema.optionalKey(Schema.Literal(true)),
+  notice: Schema.optionalKey(Schema.String),
+});
+export type OrchestratorMcpThreadSearchResult = typeof OrchestratorMcpThreadSearchResult.Type;
+
 export const OrchestratorMcpThreadSendInput = Schema.Struct({
   threadId: OrchestratorMcpThreadReference,
   message: OrchestratorMcpPrompt,
@@ -770,7 +811,7 @@ export type OrchestratorMcpThreadSendInput = typeof OrchestratorMcpThreadSendInp
 
 export const OrchestratorMcpThreadSendResult = Schema.Struct({
   grades: Schema.optional(OrchestratorMcpGradesResult),
-  /** Omitted for an agent when taskId names the chat. */
+  /** Omitted for an agent, which named the chat. */
   threadId: Schema.optionalKey(ThreadId),
   /** Omitted for an agent: no tool takes it. */
   messageId: Schema.optionalKey(MessageId),
@@ -915,6 +956,8 @@ export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
   /** Omitted for an agent in the default mode. */
   interactionMode: Schema.optionalKey(ProviderInteractionMode),
   providers: Schema.Array(OrchestratorMcpProviderCapability),
+  /** For an agent: providers the user switched off, which are then left out of `providers`. */
+  disabled: Schema.optionalKey(Schema.Array(ProviderInstanceId)),
   /** Optional compact one-line default subagent model pick when `task` is provided and a local routing hook is active. */
   routerPick: Schema.optionalKey(Schema.String),
   /** Present when `providers` holds only the pick and its backup. */
@@ -1016,6 +1059,7 @@ export type OrchestratorMcpListScheduledTasksResult =
 
 export const OrchestratorMcpUpdateScheduledTaskInput = Schema.Struct({
   scheduledTaskId: ScheduledTaskId,
+  projectId: OrchestratorMcpProjectTarget,
   prompt: Schema.optional(OrchestratorMcpPrompt),
   title: Schema.optional(OrchestratorMcpTitle),
   schedule: Schema.optional(OrchestratorMcpSchedule),

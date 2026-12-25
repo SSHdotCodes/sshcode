@@ -170,6 +170,44 @@ describe("OpenCode2Client compactions without `recent`", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("reads an event of 20 MB and the one after it", () =>
+    Effect.gen(function* () {
+      const ended = (seq: number, text: string) => ({
+        created: 1798107331344,
+        location: { directory: "/work" },
+        id: `evt_${seq}`,
+        type: "session.compaction.ended",
+        data: {
+          sessionID,
+          reason: "manual",
+          model: { id: "fake-model", providerID: "fake", variant: "default" },
+          text,
+        },
+        durable: { aggregateID: sessionID, version: 1, seq },
+      });
+      const frames = [ended(1, "x".repeat(20_000_000)), ended(2, "short")];
+      const wire = new TextEncoder().encode(
+        frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join(""),
+      );
+      // A long event arrives in pieces, as it does over the network.
+      let sent = 0;
+      const body = new ReadableStream<Uint8Array>({
+        pull: (controller) => {
+          if (sent >= wire.length) return controller.close();
+          controller.enqueue(wire.subarray(sent, (sent += 1_000_000)));
+        },
+      });
+      const { events } = yield* connect(
+        () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+      );
+      const read = yield* events.pipe(Effect.flatMap(Stream.runCollect));
+      assert.deepStrictEqual(
+        read.map((event) => event.type),
+        ["session.compaction.ended", "session.compaction.ended"],
+      );
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("reads the history around them", () =>
     Effect.gen(function* () {
       const time = { created: 1798107379629 };

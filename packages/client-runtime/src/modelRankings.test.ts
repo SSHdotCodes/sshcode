@@ -155,7 +155,8 @@ it("keeps failed edits and their note draft retryable after a delayed failure", 
       baseRankings: original,
       saving: false,
       unsaved: true,
-      error: "Server settings write-file failed at /test/settings.json.",
+      error:
+        "The settings could not be saved to /test/settings.json. Check that the disk is not full and that the file can be changed.",
     });
     draft = Draft.receive(draft, sourceNote());
     expect(draft.text).toBe("A note worth keeping");

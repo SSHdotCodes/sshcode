@@ -6,7 +6,7 @@ import {
   type UsageWorkItem,
 } from "@t3tools/contracts";
 import { formatPercent, formatTokens, formatUsd } from "@t3tools/shared/usageFormat";
-import type { LimitAccount } from "@t3tools/shared/usageLimits";
+import { type LimitAccount, weeklyWindowStart } from "@t3tools/shared/usageLimits";
 
 import type { EnvironmentThreadShell } from "./models.ts";
 import { freshPlan, type PlanReport, type PlanWorkScope, runsOnPlan } from "./usageContributors.ts";
@@ -164,11 +164,29 @@ export function planWork(
     }`;
 
   // A chat's subagents can run on another computer, which only knows the id of the chat that sent
-  // them. That chat may be a subagent itself, so follow it to the one the user sees.
+  // them. That chat may be a subagent itself, so follow it to the one the user sees. The reports
+  // also name finished subagents, which the chat list no longer has.
   const shells = new Map(threads.map((thread) => [thread.source.id, thread]));
-  const chatOf = (threadId: ThreadId): ThreadId => {
+  const leads = new Map<ThreadId, ThreadId>();
+  for (const { work } of reports)
+    for (const item of work.items)
+      for (const subagent of item.subagents) leads.set(subagent.threadId, item.threadId);
+  const leadOf = (threadId: ThreadId): ThreadId | null => {
     const lineage = shells.get(threadId)?.source.lineage;
-    return lineage?.relationshipToParent === "subagent" ? lineage.rootThreadId : threadId;
+    if (lineage?.relationshipToParent !== "subagent") return leads.get(threadId) ?? null;
+    // Sent from another computer, it is the root of its own subagents.
+    return lineage.parentEnvironmentId === undefined
+      ? lineage.rootThreadId
+      : lineage.parentThreadId;
+  };
+  const chatOf = (threadId: ThreadId): ThreadId => {
+    const passed = new Set([threadId]);
+    let chat = threadId;
+    for (let lead = leadOf(chat); lead !== null && !passed.has(lead); lead = leadOf(chat)) {
+      passed.add(lead);
+      chat = lead;
+    }
+    return chat;
   };
   interface Chat {
     environmentId: EnvironmentId;
@@ -290,14 +308,12 @@ export function planWork(
 function risesSinceReset(window: NonNullable<PlanWorkScope["window"]>, now: number): PlanWorkDay[] {
   const rises = new Map((window.dailyRise ?? []).map(({ day, percent }) => [day, percent]));
   if (rises.size === 0) return [];
-  const start = Math.max(
-    Date.parse(window.resetsAt ?? "") - (window.windowDurationMins ?? 7 * 24 * 60) * 60_000,
-    Date.parse(window.restartedAt ?? "") || 0,
-  );
-  if (!Number.isFinite(start) || now - start > 32 * DAY) return [];
+  const start = weeklyWindowStart(window);
+  if (start === undefined || now - start > 32 * DAY) return [];
   const days: { day: string; percent: number }[] = [];
   const last = dayName.format(now);
-  for (let at = start; days.at(-1)?.day !== last && days.length < 33; at += DAY) {
+  // Half days, as the day clocks go forward has only 23 hours and a full step could jump over it.
+  for (let at = start; days.at(-1)?.day !== last && days.length < 33; at += DAY / 2) {
     const day = dayName.format(Math.min(at, now));
     if (days.at(-1)?.day !== day) days.push({ day, percent: rises.get(day) ?? 0 });
   }

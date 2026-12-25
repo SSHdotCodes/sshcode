@@ -472,6 +472,26 @@ describe("a wake reply never replaces the task's report", () => {
   const first = taskRun(1);
   const wake = taskRun(2);
 
+  it("reports the last of two messages that ended in the same millisecond", () => {
+    const stored = [first, first].map((target, index) => {
+      const { message, turnItem } = reply(target, index === 0 ? "I start now." : "All tests pass.");
+      const messageId = MessageId.make(`part:${index}`);
+      return {
+        message: { ...message, id: messageId },
+        turnItem: { ...turnItem, id: TurnItemId.make(`part:${index}`), messageId, ordinal: index },
+      };
+    });
+    const result = delegatedTaskResult(
+      {
+        messages: stored.map((record) => record.message),
+        turnItems: stored.map((record) => record.turnItem),
+      },
+      first,
+      { runs: [first], messages: [] },
+    );
+    assert.equal(result.text, "All tests pass.");
+  });
+
   it("delivers a shorter wake reply first, then the earlier report", () => {
     assert.equal(
       resultOf(
@@ -589,6 +609,40 @@ describe("a wake reply never replaces the task's report", () => {
       `Subagent done; nothing to add.\n\nEarlier reply in this task:\n\n${report}`,
     );
     assert.equal(result.earlierReply?.messageId, records[0]!.message.id);
+  });
+
+  // News can come while the agent writes its report. It answers that before the same turn ends.
+  it.each([
+    { kept: true, name: "a long report", before: report, last: "Noted.", news: true },
+    { kept: false, name: "a passing remark", before: "Now the tests.", last: "Done.", news: true },
+    { kept: false, name: "a report nothing came after", before: report, last: "Ok.", news: false },
+    { kept: false, name: "an earlier, longer report", before: report, last: report, news: true },
+  ])("in one turn, $name before the last reply stays: $kept", ({ before, kept, last, news }) => {
+    const records = [reply(first, before), reply(first, last)].map((record, index) => ({
+      message: { ...record.message, id: MessageId.make(`reply:${index}`) },
+      turnItem: {
+        ...record.turnItem,
+        id: TurnItemId.make(`reply:${index}`),
+        messageId: MessageId.make(`reply:${index}`),
+        ordinal: index + 2,
+      },
+    }));
+    const { earlierReply, text } = delegatedTaskResult(
+      {
+        messages: records.map((record, index) => ({ ...record.message, updatedAt: at(index) })),
+        turnItems: records.map((record) => record.turnItem),
+      },
+      first,
+      {
+        runs: [first],
+        messages: [
+          { id: first.userMessageId, runId: first.id },
+          ...(news ? [{ ...wakeMessage(first), id: MessageId.make("news"), runId: first.id }] : []),
+        ],
+      },
+    );
+    assert.equal(text, kept ? `${last}\n\nEarlier reply in this task:\n\n${before}` : last);
+    assert.equal(earlierReply?.messageId, kept ? records[0]!.message.id : undefined);
   });
 
   describe("review-1 defects", () => {

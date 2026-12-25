@@ -5,6 +5,7 @@ import type { PullRequestCapabilities, PullRequestViewerPermissions } from "@t3t
 import * as BitbucketPullRequestApi from "./BitbucketPullRequestApi.ts";
 import {
   PullRequestProviderError,
+  requireUnmovedHead,
   type PullRequestProviderFailure,
   type ProviderChangeRequest,
   type ProviderChangeRequestActivity,
@@ -117,6 +118,21 @@ function toChangeRequest(pullRequest: BitbucketPullRequest): ProviderChangeReque
   };
 }
 
+/**
+ * Of the strategies a merge can ask for, the ones the target branch allows. All of them where
+ * Bitbucket names none of the three, so that the merge itself says what is wrong.
+ */
+function mergeCapabilities(strategies: ReadonlyArray<string>) {
+  const allowed = {
+    merge: strategies.includes(BitbucketPullRequestApi.mergeStrategy("merge")),
+    squash: strategies.includes(BitbucketPullRequestApi.mergeStrategy("squash")),
+    rebase: strategies.includes(BitbucketPullRequestApi.mergeStrategy("rebase")),
+  };
+  return allowed.merge || allowed.squash || allowed.rebase
+    ? allowed
+    : { merge: true, squash: true, rebase: true };
+}
+
 export const make = Effect.gen(function* () {
   const api = yield* BitbucketPullRequestApi.BitbucketPullRequestApi;
 
@@ -150,12 +166,33 @@ export const make = Effect.gen(function* () {
       BitbucketRepositoryRemoteNotFoundError: recover,
       BitbucketPullRequestBodyReadError: recover,
       BitbucketCheckoutError: recover,
+      BitbucketForkDeletedError: recover,
       BitbucketPullRequestReadError: recover,
       BitbucketViewerUnavailableError: recover,
       BitbucketRepositoryUnsupportedError: recover,
       BitbucketDiffCommitError: recover,
     });
   };
+
+  /** Bitbucket merges and approves whatever is newest, so the commit is compared just before. */
+  const requireHead = (
+    operation: string,
+    input: { readonly repository: string; readonly number: number },
+    expected: string | undefined,
+  ) =>
+    expected === undefined
+      ? Effect.void
+      : api.getPullRequest({ repository: input.repository, number: input.number }).pipe(
+          Effect.mapError(fail(operation)),
+          Effect.flatMap(({ headSha }) =>
+            requireUnmovedHead({
+              provider: SourceControlProviderKind.make("bitbucket"),
+              operation,
+              expected,
+              current: headSha,
+            }),
+          ),
+        );
 
   const provider: PullRequestProviderApi = {
     kind: SourceControlProviderKind.make("bitbucket"),
@@ -196,7 +233,9 @@ export const make = Effect.gen(function* () {
       return Effect.all(
         [
           api.getPullRequest(target),
-          api.getDiffStat(target),
+          // Bitbucket gives up counting a very large diff (HTTP 555). The page is worth more than
+          // its line counts.
+          recoverRead(api.getDiffStat(target), { additions: 0, deletions: 0, changedFiles: 0 }),
           recoverRead(api.getMergeability(target), "unknown" as const),
           recoverRead(api.listChecks(target), []),
           // A permission that could not be read is an unknown one, which is granted: a hidden
@@ -225,9 +264,7 @@ export const make = Effect.gen(function* () {
             closedAt: null,
             reviewers: pullRequest.reviewers,
             checks,
-            // Bitbucket publishes no per-repository list of allowed strategies, so the ones it
-            // supports are all offered and a strategy the repository forbids fails on merge.
-            mergeCapabilities: { merge: true, squash: true, rebase: true },
+            mergeCapabilities: mergeCapabilities(pullRequest.mergeStrategies),
             viewerPermissions: bitbucketViewerPermissions({ canWrite }),
           }),
         ),
@@ -285,7 +322,16 @@ export const make = Effect.gen(function* () {
           number: input.number,
           paths: input.paths,
         })
-        .pipe(Effect.mapError(fail("getFileRevisions"))),
+        .pipe(
+          Effect.flatMap((answer) =>
+            input.withHeadSha
+              ? api
+                  .getPullRequest({ repository: input.repository, number: input.number })
+                  .pipe(Effect.map(({ headSha }) => ({ ...answer, headSha })))
+              : Effect.succeed(answer),
+          ),
+          Effect.mapError(fail("getFileRevisions")),
+        ),
 
     // Users only: Bitbucket requests a review of an account, and has no group that stands in for
     // one on a pull request.
@@ -305,14 +351,21 @@ export const make = Effect.gen(function* () {
         .pipe(Effect.mapError(fail("setReviewerRequest"))),
 
     runAction: (input) =>
-      api
-        .runAction({
-          repository: input.repository,
-          number: input.number,
-          action: input.action,
-          ...(input.mergeMethod === undefined ? {} : { mergeMethod: input.mergeMethod }),
-        })
-        .pipe(Effect.mapError(fail("runAction"))),
+      (input.action === "merge"
+        ? requireHead("runAction", input, input.expectedHeadSha)
+        : Effect.void
+      ).pipe(
+        Effect.andThen(
+          api
+            .runAction({
+              repository: input.repository,
+              number: input.number,
+              action: input.action,
+              ...(input.mergeMethod === undefined ? {} : { mergeMethod: input.mergeMethod }),
+            })
+            .pipe(Effect.mapError(fail("runAction"))),
+        ),
+      ),
 
     updateChangeRequest: (input) =>
       api
@@ -339,16 +392,24 @@ export const make = Effect.gen(function* () {
         })
         .pipe(Effect.mapError(fail("updateComment"))),
 
+    // Line comments are placed in the newest diff, so their numbers have to come from it.
     submitReview: (input) =>
-      api
-        .submitReview({
-          repository: input.repository,
-          number: input.number,
-          verdict: input.verdict,
-          body: input.body,
-          comments: input.comments,
-        })
-        .pipe(Effect.mapError(fail("submitReview"))),
+      (input.verdict === "approve" || input.comments.length > 0
+        ? requireHead("submitReview", input, input.headSha)
+        : Effect.void
+      ).pipe(
+        Effect.andThen(
+          api
+            .submitReview({
+              repository: input.repository,
+              number: input.number,
+              verdict: input.verdict,
+              body: input.body,
+              comments: input.comments,
+            })
+            .pipe(Effect.mapError(fail("submitReview"))),
+        ),
+      ),
 
     replyToThread: (input) =>
       api

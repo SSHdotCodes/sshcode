@@ -1,15 +1,17 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";
-import type {
-  RepositoryIdentity,
-  ChangeRequest,
-  ChangeRequestState,
-  SourceControlProviderError,
-  SourceControlProviderInfo,
-  SourceControlProviderKind,
-  SourceControlRepositoryCloneUrls,
-  SourceControlRepositoryVisibility,
+import * as Schema from "effect/Schema";
+import {
+  GitCommandError,
+  type RepositoryIdentity,
+  type ChangeRequest,
+  type ChangeRequestState,
+  type SourceControlProviderError,
+  type SourceControlProviderInfo,
+  type SourceControlProviderKind,
+  type SourceControlRepositoryCloneUrls,
+  type SourceControlRepositoryVisibility,
 } from "@t3tools/contracts";
 
 export interface SourceControlLinkSubject {
@@ -34,8 +36,18 @@ export interface SourceControlProviderContext {
 export interface SourceControlRefSelector {
   readonly refName: string;
   readonly owner?: string;
+  /** The whole path, `owner/name` or deeper, as the remote names it. */
   readonly repository?: string;
 }
+
+const isGitCommandError = Schema.is(GitCommandError);
+
+/**
+ * `sentence` with why Git failed, when `cause` is Git's. A GitCommandError's detail is one of the
+ * app's own sentences; what Git printed can hold paths and sign-ins and is never in it.
+ */
+export const withGitReason = (sentence: string, cause: unknown): string =>
+  isGitCommandError(cause) ? `${sentence} ${cause.detail}` : sentence;
 
 const MAX_ERROR_TRANSPORT_VALUE_LENGTH = 256;
 
@@ -109,6 +121,17 @@ export function repositoryPathFromRemoteUrl(url: string | null): string | null {
   return path.length > 0 ? path : null;
 }
 
+/**
+ * The `headBranchProbe` of a host that searches by branch name alone. Every selector asks it the
+ * same thing, so one request does, and same-named branches of other forks must not fill the page.
+ */
+export const probeBranchName = (input: { readonly headSelectors: ReadonlyArray<string> }) => ({
+  headSelectors: [
+    ...new Set(input.headSelectors.map((selector) => selector.slice(selector.indexOf(":") + 1))),
+  ],
+  limit: 20,
+});
+
 export class SourceControlProvider extends Context.Service<
   SourceControlProvider,
   {
@@ -117,7 +140,7 @@ export class SourceControlProvider extends Context.Service<
      * How to look up a branch's change requests: which head selectors to ask about, and how many
      * results to read per selector. The caller checks the owner against what comes back, so a
      * host that cannot search `owner:branch` can drop those selectors without losing anything.
-     * Absent asks about every selector, reading 1 for the open lookup and 20 for any state.
+     * Absent asks about every selector, reading 20.
      */
     readonly headBranchProbe?: (input: {
       readonly headSelectors: ReadonlyArray<string>;
@@ -172,7 +195,11 @@ export class SourceControlProvider extends Context.Service<
       readonly headSelector: string;
       readonly title: string;
       readonly bodyFile: string;
-    }) => Effect.Effect<void, SourceControlProviderError>;
+    }) => Effect.Effect<
+      /** The change request, where the host's answer names it. */
+      { readonly number: number; readonly url: string } | void,
+      SourceControlProviderError
+    >;
     readonly getRepositoryCloneUrls: (input: {
       readonly cwd: string;
       readonly context?: SourceControlProviderContext;

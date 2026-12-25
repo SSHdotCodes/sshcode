@@ -2,7 +2,7 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
-import { buildPlanImplementationPrompt } from "../../proposedPlan";
+import { buildPlanImplementationPrompt } from "@t3tools/shared/proposedPlanText";
 import {
   buildComposerPromptHistoryEntries,
   recallableComposerPrompt,

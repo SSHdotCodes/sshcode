@@ -5,6 +5,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -364,7 +365,7 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
           ),
         );
 
-  const [stdout, stderr] = yield* Effect.all(
+  const [stdout, stderr, stdinWritten] = yield* Effect.all(
     [
       collectText({
         command: input.command,
@@ -392,7 +393,7 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
         outputMode,
         truncatedMarker,
       }),
-      writeStdin,
+      Effect.result(writeStdin),
     ],
     { concurrency: "unbounded" },
   );
@@ -411,6 +412,8 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
     ),
   );
 
+  // A program that gave up before reading all its input says why itself, by its code and stderr.
+  if (exitCode === 0 && Result.isFailure(stdinWritten)) return yield* stdinWritten.failure;
   // The Node spawner otherwise terminates the whole process group on scope
   // release, even after a clean exit. Always wait for the command and its output.
   // A platform without unref support can still return the completed command's result.

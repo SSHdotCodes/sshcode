@@ -1,4 +1,11 @@
-import { type PointerEvent, useCallback, useEffect, useLayoutEffect, useRef } from "react";
+import {
+  type KeyboardEvent,
+  type PointerEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+} from "react";
 
 interface ResizeSession {
   width: number;
@@ -10,9 +17,18 @@ interface ResizeSession {
   cleanup?: (committed: boolean) => void;
 }
 
+const KEY_STEP = 16;
+const LONG_KEY_STEP = 64;
+const KEY_DIRECTIONS: Record<string, readonly ["x" | "y", -1 | 1] | undefined> = {
+  ArrowLeft: ["x", -1],
+  ArrowRight: ["x", 1],
+  ArrowUp: ["y", -1],
+  ArrowDown: ["y", 1],
+};
+
 /** Shared pointer lifecycle for side panels, including interrupted and sub-frame drags. */
 export function useResizeDrag<T extends HTMLElement>(
-  start: (event: PointerEvent<T>) => ResizeSession | null,
+  start: (event: { readonly currentTarget: T }) => ResizeSession | null,
   resetKey?: string,
 ) {
   const drag = useRef<{
@@ -121,6 +137,23 @@ export function useResizeDrag<T extends HTMLElement>(
         active.frame = null;
         flush();
       });
+    },
+    /** For a handle that can have the focus: an arrow key is a short drag, a long one with Shift. */
+    onKeyDown(event: KeyboardEvent<T>) {
+      const direction = KEY_DIRECTIONS[event.key];
+      if (!direction || drag.current) return;
+      const session = start(event);
+      if (!session) return;
+      const [axis, sign] = direction;
+      if (axis !== (session.axis ?? "x")) {
+        session.cleanup?.(false);
+        return;
+      }
+      event.preventDefault();
+      const step = sign * (event.shiftKey ? LONG_KEY_STEP : KEY_STEP);
+      const width = session.resize(session.width + (session.edge === "left" ? -step : step));
+      session.cleanup?.(true);
+      session.finish(width, false);
     },
     onPointerUp: (event: PointerEvent<T>) => end(event, true),
     onPointerCancel: (event: PointerEvent<T>) => end(event, false),

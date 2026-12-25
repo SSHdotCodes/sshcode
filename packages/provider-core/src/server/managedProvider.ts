@@ -259,6 +259,22 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     );
   };
 
+  // A check that says "signed out" may have read the files just before someone signed in. The
+  // watcher then gets to see that change, once: a program can also write its file on every check.
+  let leftSignInChangeToWatcher = false;
+  const rebaselineAfterCheck = (checked: ServerProvider): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      if (
+        checked.enabled &&
+        checked.auth.status === "unauthenticated" &&
+        !leftSignInChangeToWatcher
+      ) {
+        leftSignInChangeToWatcher = true;
+        return Effect.void;
+      }
+      return rebaselineSignInFiles(checked.enabled);
+    });
+
   const publishEnrichedSnapshot = Effect.fn("publishEnrichedSnapshot")(function* (
     generation: number,
     nextSnapshot: ServerProvider,
@@ -489,7 +505,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     yield* Ref.update(refreshEpochRef, (epoch) => epoch + 1);
     yield* Ref.set(lastProbedFindingsRef, nextProbedFindings);
     yield* Ref.set(lastRefreshCompletedAtRef, yield* Clock.currentTimeMillis);
-    yield* rebaselineSignInFiles(probedSnapshot.enabled);
+    yield* rebaselineAfterCheck(probedSnapshot);
     const { snapshot: nextSnapshot, generation: nextGeneration } = yield* Ref.modify(
       snapshotStateRef,
       (state) => {
@@ -695,7 +711,9 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
         previous !== null &&
         previous.length === next.length &&
         previous.every((fingerprint, index) => fingerprint.path === next[index]?.path);
-      if (previous !== null && samePaths && !sameSignInFileFingerprints(previous, next)) {
+      const changed = previous !== null && samePaths && !sameSignInFileFingerprints(previous, next);
+      if (!changed) leftSignInChangeToWatcher = false;
+      if (changed) {
         yield* input.onSignInFilesChanged ?? Effect.void;
         yield* invalidate;
         yield* refreshSnapshot("sign-in").pipe(Effect.ignoreCause({ log: true }));
@@ -768,6 +786,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   yield* Stream.runForEach(input.streamSettings, (nextSettings) =>
     invalidate.pipe(
       Effect.andThen(applySnapshot(nextSettings)),
+      // Signing out can cut this check off; the next change must still be followed.
+      Effect.ignoreCause({ log: true }),
       Effect.andThen(resumePlainInterval),
     ),
   ).pipe(Effect.forkScoped);

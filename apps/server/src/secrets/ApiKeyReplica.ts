@@ -8,6 +8,7 @@ import type * as Semaphore from "effect/Semaphore";
 import { type ApiKeyVault } from "./ApiKeyVault.ts";
 import {
   WireKey,
+  wrapId,
   exportKey,
   reconcile,
   revised,
@@ -47,6 +48,7 @@ export function replica(input: {
   );
   const activeSnapshot = Effect.gen(function* () {
     const rows: Array<Change> = [];
+    let lost = false;
     for (const item of yield* index) {
       if (!valid(item)) return yield* storageError();
       if (item.revision.deleted || (machine === "Remote" && item.macManaged)) {
@@ -54,13 +56,15 @@ export function replica(input: {
         continue;
       }
       const value = yield* vault.get(item.id);
-      if (
-        value === undefined ||
-        (item.expiresAt !== null && item.expiresAt <= (yield* Clock.currentTimeMillis))
-      )
+      if (item.expiresAt !== null && item.expiresAt <= (yield* Clock.currentTimeMillis))
         return yield* storageError();
-      rows.push({ item, value });
+      lost ||= value === undefined;
+      rows.push(value === undefined ? { item, lost: true } : { item, value });
     }
+    // A locked vault shows no value at all, not even the key this sync is sealed with. Only one
+    // that is open has truly lost a value, and that must not hold back the others.
+    if (lost && !rows.some((row) => row.value) && !(yield* vault.get(wrapId)))
+      return yield* storageError();
     return rows;
   });
   return {
@@ -145,12 +149,22 @@ export function replica(input: {
           const { winner, revision } = existing
             ? reconcile(existing, other)
             : { winner: other, revision: other.revision };
-          if (existing && sameRevision(existing.revision, revision)) continue;
+          // The list can still name a value this vault has lost: on Linux without a password
+          // store, keys live in the kernel, which forgets them at a restart.
+          const lostValue =
+            value !== undefined &&
+            local?.id === other.id &&
+            !local.revision?.deleted &&
+            (yield* vault.get(other.id)) === undefined;
+          if (existing && sameRevision(existing.revision, revision)) {
+            if (lostValue) yield* vault.set(other.id, value);
+            continue;
+          }
           const expired = winner.expiresAt !== null && winner.expiresAt <= now;
           if (expired && winner.macManaged) {
             if (local) {
               const next = items.filter((row) => row !== local);
-              yield* vault.remove(local.id);
+              for (const id of [...(local.retired ?? []), local.id]) yield* vault.remove(id);
               yield* persist(next);
               items = next;
             }
@@ -191,7 +205,8 @@ export function replica(input: {
             local && !local.revision?.deleted && (next.revision?.deleted || local.id !== next.id)
               ? local.id
               : undefined;
-          if (obsolete) next = { ...next, retired: [obsolete] };
+          const retired = [...(local?.retired ?? []), ...(obsolete ? [obsolete] : [])];
+          if (retired.length) next = { ...next, retired };
           // A deleted key ID is permanently retired and may never be resurrected.
           if (local?.revision?.deleted && !next.revision?.deleted && local.id === next.id)
             return yield* storageError();
@@ -199,8 +214,24 @@ export function replica(input: {
           // reuse it. Write a new credential only for an actual rotation.
           if (!next.revision?.deleted && local?.id !== next.id) {
             if (!value || next.id !== other.id) return yield* storageError();
+            // Noted first, as an unfinished key of no chat: when the server ends before the list
+            // names the value, the next sweep removes it.
+            const { id, name, label } = next;
+            yield* persist([
+              ...items,
+              {
+                id,
+                name,
+                label,
+                scope: "chat",
+                threadId: null,
+                createdAt: 0,
+                expiresAt: null,
+                staged: true,
+              },
+            ]);
             yield* vault.set(next.id, value);
-          }
+          } else if (lostValue && !next.revision?.deleted) yield* vault.set(next.id, value);
           const updated = [...items.filter((row) => row !== local), next];
           yield* persist(updated).pipe(
             Effect.tapError(() =>

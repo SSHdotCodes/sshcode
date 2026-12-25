@@ -37,6 +37,7 @@ function olderReading(limits: UsageLimitsReport["accounts"][number]["limits"], n
 export function ComposerUsageLimits({
   report,
   provider,
+  model,
   environmentId,
   threadId,
   context,
@@ -44,6 +45,7 @@ export function ComposerUsageLimits({
 }: {
   readonly report: UsageLimitsReport;
   readonly provider?: ServerProvider | undefined;
+  readonly model?: string | undefined;
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly context?: ThreadUsageContext | null | undefined;
@@ -69,7 +71,7 @@ export function ComposerUsageLimits({
         showsVerticalScrollIndicator={false}
         style={{ maxHeight: Math.round(height * 0.4) }}
       >
-        <ProviderCreditNotice provider={provider} environmentId={environmentId} />
+        <ProviderCreditNotice provider={provider} model={model} environmentId={environmentId} />
         {report.accounts.map((account, index) => {
           const resetCreditInput =
             account.resetCreditInput ??
@@ -132,9 +134,12 @@ export function ComposerUsageLimits({
 /** An advisory account warning; a retry can clear it with real model output. */
 export function ProviderCreditNotice({
   provider,
+  model,
   environmentId,
 }: {
   readonly provider: ServerProvider | undefined;
+  /** The chat's model: a refused key can be about one maker's models only. */
+  readonly model: string | undefined;
   readonly environmentId: EnvironmentId;
 }) {
   const clear = useAtomCommand(serverEnvironment.refreshProviders);
@@ -144,8 +149,8 @@ export function ProviderCreditNotice({
   );
   // Out of credit, or signed out in its last run: it stays until a run works or it is cleared.
   const notice =
-    provider && rememberedAccountFailure(provider)
-      ? providerHealthNotice(provider, Date.now())
+    provider && rememberedAccountFailure(provider, model)
+      ? providerHealthNotice(provider, Date.now(), model)
       : null;
   if (!notice) return null;
   return (

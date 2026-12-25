@@ -1,5 +1,3 @@
-import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
-import { elementContextToPreviewAnnotation } from "../../lib/elementContext";
 import {
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   type ChatImageAttachment,
@@ -12,18 +10,10 @@ import {
   useComposerDraftStore,
   type ComposerThreadTarget,
 } from "../../composerDraftStore";
-import {
-  asKnownContextRecord,
-  previewAnnotationFromRecord,
-  previewAnnotationContextReference,
-  reviewCommentFromRecord,
-  terminalContextDraftFromRecord,
-} from "../../lib/composerContextRecords";
-import {
-  formatInlineContextReference,
-  producerIdFromComposerContextId,
-} from "../../lib/composerContextReferences";
+import { asKnownContextRecord } from "../../lib/composerContextRecords";
+import { producerIdFromComposerContextId } from "../../lib/composerContextReferences";
 import type { RecoveredQueuedEdit } from "./recoveredQueuedEdits";
+import { draftContextsFromRecords } from "./sentMessageDraft";
 
 /** Restore a saved edit into an empty composer while retaining the saved copy. */
 export function restoreQueuedEdit(input: {
@@ -115,25 +105,7 @@ export function restoreQueuedEdit(input: {
   const records = known.filter(
     (record): record is NonNullable<typeof record> => record !== undefined,
   );
-  const terminals = records
-    .filter((record) => record.kind === "terminal")
-    .map((record) => terminalContextDraftFromRecord(record, entry.threadId));
-  const reviews = records
-    .filter((record) => record.kind === "review-comment")
-    .map(reviewCommentFromRecord);
-  const elementReferences = new Map<string, ReturnType<typeof previewAnnotationContextReference>>();
-  const previews = records.flatMap((record) => {
-    if (record.kind === "preview-annotation") return [previewAnnotationFromRecord(record)];
-    if (record.kind !== "element") return [];
-    const annotation = elementContextToPreviewAnnotation(
-      record,
-      producerIdFromComposerContextId("element", record.contextId),
-      new Date().toISOString(),
-    );
-    elementReferences.set(record.contextId, previewAnnotationContextReference(annotation));
-    return [annotation];
-  });
-  const threads = records.filter((record) => record.kind === "thread");
+  const contexts = draftContextsFromRecords(records, entry.threadId);
   const merge = <T>(original: T[], edited: T[], key: (value: T) => string) => [
     ...new Map([...original, ...edited].map((value) => [key(value), value])).values(),
   ];
@@ -143,10 +115,7 @@ export function restoreQueuedEdit(input: {
   }));
   const next = {
     ...destination,
-    prompt: replaceComposerContextReferences(source.prompt, (reference) => {
-      const replacement = elementReferences.get(reference.contextId);
-      return replacement ? formatInlineContextReference(replacement) : reference.source;
-    }),
+    prompt: contexts.rewritePrompt(source.prompt),
     images: [...originalImages, ...sourceImages],
     files: [...originalFiles, ...source.files],
     persistedAttachments: [...source.persistedAttachments],
@@ -154,10 +123,14 @@ export function restoreQueuedEdit(input: {
       ...source.nonPersistedImageIds,
       ...originalImages.map((image) => image.id),
     ],
-    terminalContexts: merge(terminals, source.terminalContexts, (item) => item.id),
-    reviewComments: merge(reviews, source.reviewComments, (item) => item.id),
-    previewAnnotations: merge(previews, source.previewAnnotations, (item) => item.id),
-    threadContexts: merge(threads, source.threadContexts, (item) => item.contextId),
+    terminalContexts: merge(contexts.terminalContexts, source.terminalContexts, (item) => item.id),
+    reviewComments: merge(contexts.reviewComments, source.reviewComments, (item) => item.id),
+    previewAnnotations: merge(
+      contexts.previewAnnotations,
+      source.previewAnnotations,
+      (item) => item.id,
+    ),
+    threadContexts: merge(contexts.threadContexts, source.threadContexts, (item) => item.contextId),
   };
   useComposerDraftStore.setState((current) => {
     const targetKey = resolveComposerDraftKey(current, input.destination);

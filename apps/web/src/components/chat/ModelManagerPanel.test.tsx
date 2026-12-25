@@ -130,7 +130,11 @@ it("keeps a requested model, streaming reply, activity and follow-up in the box"
   await act(async () => button("Add").click());
   expect(harness.request).toHaveBeenCalledWith({
     environmentId,
-    input: { text: "Add vendor/model", instanceId: "opencode" },
+    input: {
+      text: "Add vendor/model",
+      instanceId: "opencode",
+      clientRequestId: expect.any(String),
+    },
   });
   expect(host.textContent).toContain("Checking the config");
   expect(host.textContent).toContain("Running cat opencode.json");
@@ -150,7 +154,11 @@ it("keeps a requested model, streaming reply, activity and follow-up in the box"
   await act(async () => button("Send").click());
   expect(harness.request).toHaveBeenLastCalledWith({
     environmentId,
-    input: { text: "remove vendor/model", instanceId: "opencode" },
+    input: {
+      text: "remove vendor/model",
+      instanceId: "opencode",
+      clientRequestId: expect.any(String),
+    },
   });
   harness.projection = modelManagerTestProjection("completed");
   act(() => {
@@ -180,6 +188,13 @@ it("keeps typing, arrows and enter from reaching the model list", async () => {
   );
   const input = host.querySelector("input")!;
   type(input, "remove hy4");
+  // This Enter only confirms a word.
+  await act(async () =>
+    input.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, isComposing: true }),
+    ),
+  );
+  expect(harness.request).not.toHaveBeenCalled();
   act(() => input.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
   await act(async () =>
     input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })),
@@ -203,6 +218,7 @@ it("restores an existing helper and answers its question without opening a threa
       threadId: modelManagerTestThreadId,
       requestId: "models-question",
       answers: { next: "enable-id" },
+      resendAfterSocketLoss: true,
     },
   });
   expect(harness.request).not.toHaveBeenCalled();
@@ -220,4 +236,43 @@ it("keeps a failed reply draft and the assistant transcript available for retry"
   expect(input.value).toBe("try again");
   expect(host.textContent).toContain("Checking the config");
   expect(host.textContent).toContain("Server unavailable");
+});
+
+it("asks for the same change once when it is pressed again after a lost answer", async () => {
+  harness.helper = { environmentId, threadId: modelManagerTestThreadId };
+  harness.request.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+  act(() => render());
+  const input = host.querySelector<HTMLInputElement>('input[aria-label="Reply to Models"]')!;
+  const send = async () => {
+    type(input, "add vendor/lost");
+    await act(async () => button("Send").click());
+    return harness.request.mock.lastCall![0].input.clientRequestId as string;
+  };
+  const lost = await send();
+  expect(lost).toEqual(expect.any(String));
+  expect(await send()).toBe(lost);
+  // Answered, the same words are a new request.
+  expect(await send()).not.toBe(lost);
+});
+
+it("keeps a reply typed while the one before it is still going out", async () => {
+  harness.helper = { environmentId, threadId: modelManagerTestThreadId };
+  let answer = (_result: unknown) => {};
+  harness.request.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+  act(() => render());
+  const input = host.querySelector<HTMLInputElement>('input[aria-label="Reply to Models"]')!;
+  type(input, "remove vendor/model");
+  await act(async () => button("Send").click());
+  type(input, "and add another");
+  await act(async () =>
+    answer({
+      _tag: "Success",
+      value: { threadId: modelManagerTestThreadId, runId: "models-run", delivery: "started" },
+    }),
+  );
+  expect(input.value).toBe("and add another");
+  await act(async () => button("Send").click());
+  // Answered at once this time.
+  expect(harness.request).toHaveBeenCalledTimes(2);
+  expect(input.value).toBe("");
 });

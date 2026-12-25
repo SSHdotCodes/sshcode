@@ -200,6 +200,8 @@ export const buildRemoteOpenUrl = (input: {
   readonly editor: EditorId;
   readonly host: string;
   readonly absolutePath: string;
+  /** Whether the path is a file, which may end in `:line` or `:line:column`. */
+  readonly file?: boolean;
 }): string | undefined => {
   const scheme = remoteSchemeForEditor(input.editor);
   if (scheme === undefined) {
@@ -213,7 +215,10 @@ export const buildRemoteOpenUrl = (input: {
       h: input.host,
       launchIde: "true",
       ideHint: editor.jetbrainsProductCode,
-      projectHint: input.absolutePath.replaceAll("\\", "/"),
+      projectHint: (input.file === true
+        ? input.absolutePath.replace(/(?::\d+){1,2}$/, "")
+        : input.absolutePath
+      ).replaceAll("\\", "/"),
     });
     return `${scheme}://gateway/ssh/environment?${params.toString()}`;
   }
@@ -230,7 +235,10 @@ export const buildRemoteOpenUrl = (input: {
     const encodedZedPath = zedPath.split("/").map(encodeURIComponent).join("/");
     return `${scheme}://ssh/${encodedHost}${encodedZedPath}`;
   }
-  const encodedPath = rootedPath.split("/").map(encodeURIComponent).join("/");
+  // VS Code takes a remote path without a line for a folder, and fails to open a file as one.
+  const remotePath =
+    input.file === true && !/:\d+$/.test(rootedPath) ? `${rootedPath}:1` : rootedPath;
+  const encodedPath = remotePath.split("/").map(encodeURIComponent).join("/");
   return `${scheme}://vscode-remote/ssh-remote+${encodedHost}${encodedPath}`;
 };
 
@@ -249,6 +257,9 @@ export const RemoteOpenTarget = Schema.Struct({
 });
 export type RemoteOpenTarget = typeof RemoteOpenTarget.Type;
 
+const editorName = (id: EditorId): string =>
+  EDITORS.find((editor) => editor.id === id)?.label ?? id;
+
 export class ExternalLauncherUnknownEditorError extends Schema.TaggedError<ExternalLauncherUnknownEditorError>()(
   "ExternalLauncherUnknownEditorError",
   {
@@ -256,7 +267,7 @@ export class ExternalLauncherUnknownEditorError extends Schema.TaggedError<Exter
   },
 ) {
   override get message(): string {
-    return `Unknown editor: ${this.editor}`;
+    return `SSHCode does not know the editor "${this.editor}".`;
   }
 }
 
@@ -267,7 +278,7 @@ export class ExternalLauncherUnsupportedEditorError extends Schema.TaggedError<E
   },
 ) {
   override get message(): string {
-    return `Unsupported editor: ${this.editor}`;
+    return `${editorName(this.editor)} cannot be opened from here.`;
   }
 }
 
@@ -279,7 +290,7 @@ export class ExternalLauncherCommandNotFoundError extends Schema.TaggedError<Ext
   },
 ) {
   override get message(): string {
-    return `Editor command not found: ${this.command}`;
+    return `${editorName(this.editor)} was not found (its command is "${this.command}"). Install it, or choose another editor.`;
   }
 }
 
@@ -291,7 +302,7 @@ export class ExternalLauncherUnsupportedTargetError extends Schema.TaggedError<E
   },
 ) {
   override get message(): string {
-    return `${this.editor} cannot open a path containing line breaks or double quotes`;
+    return `${editorName(this.editor)} cannot open a path with a line break or a double quote in it.`;
   }
 }
 
@@ -304,7 +315,7 @@ export class ExternalLauncherInvalidTargetError extends Schema.TaggedError<Exter
   },
 ) {
   override get message(): string {
-    return `${this.editor} only opens an existing absolute path on this machine: ${this.target}`;
+    return `${this.target} is not on this computer, so ${editorName(this.editor)} was not opened.`;
   }
 }
 
@@ -322,7 +333,7 @@ export class ExternalLauncherBrowserSpawnError extends Schema.TaggedError<Extern
   },
 ) {
   override get message(): string {
-    return `Failed to launch browser target '${this.target}' with '${[this.command, ...this.args].join(" ")}'`;
+    return `The browser did not open ${this.target}. Copy the address and open it yourself.`;
   }
 }
 
@@ -335,7 +346,7 @@ export class ExternalLauncherEditorSpawnError extends Schema.TaggedError<Externa
   },
 ) {
   override get message(): string {
-    return `Failed to launch '${this.target}' in ${this.editor} with '${[this.command, ...this.args].join(" ")}'`;
+    return `${editorName(this.editor)} did not open ${this.target}. Try again, or choose another editor.`;
   }
 }
 

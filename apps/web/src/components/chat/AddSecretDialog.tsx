@@ -21,6 +21,7 @@ import {
   DialogTitle,
 } from "../ui/dialog";
 import { Input } from "../ui/input";
+import { useComposerDialogFinalFocus } from "./composerEventScope";
 
 /**
  * Saves an API key directly from the composer into the same Settings › API keys
@@ -34,6 +35,7 @@ export function AddSecretDialog(props: {
   readonly onClose: () => void;
 }) {
   const formId = useId();
+  const finalFocus = useComposerDialogFinalFocus();
   const [name, setName] = useState("");
   const [value, setValue] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -97,7 +99,7 @@ export function AddSecretDialog(props: {
         if (!open) handleClose();
       }}
     >
-      <DialogPopup className="max-w-md">
+      <DialogPopup className="max-w-md" finalFocus={finalFocus}>
         <DialogHeader>
           <DialogTitle>Add a secret</DialogTitle>
           <DialogDescription>
@@ -155,7 +157,7 @@ export function AddSecretDialog(props: {
               />
             </div>
             {remote ? (
-              <p role="alert" className="text-xs text-destructive">
+              <p role="alert" className="text-xs text-warning-foreground">
                 Save keys on the computer running SSHCode. Keys are saved only from a direct
                 connection.
               </p>

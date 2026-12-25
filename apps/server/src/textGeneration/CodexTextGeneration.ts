@@ -48,7 +48,7 @@ const readNamingEvents = <E>(operation: string, stdout: Stream.Stream<Uint8Array
     Stream.decodeText(),
     Stream.splitLines,
     Stream.mapError((cause) =>
-      normalizeCliError("codex", operation, cause, "Failed to collect process output"),
+      normalizeCliError("codex", operation, cause, "Codex's answer could not be read. Try again."),
     ),
     Stream.runFoldEffect(
       () => "",
@@ -66,16 +66,16 @@ const readNamingEvents = <E>(operation: string, stdout: Stream.Stream<Uint8Array
             new TextGenerationError({
               operation,
               reason: "usage_limit",
-              detail: "Codex was rate limited.",
+              detail: "Codex reached its usage limit. Try again after it resets.",
             }),
           );
         }
         return Effect.succeed(
           /\b(?:401|403|unauthori[sz]ed|forbidden)\b/iu.test(message)
-            ? "Codex authorization failed."
+            ? "Codex is not signed in. Sign in again in Settings › Providers."
             : /\bquota\b/iu.test(message)
-              ? "Codex quota exceeded."
-              : "Codex declined the naming request.",
+              ? "The quota of this Codex account is used up."
+              : "Codex did not accept the request. Try again.",
         );
       },
     ),
@@ -138,7 +138,12 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         (acc, chunk) => acc + chunk,
       ),
       Effect.mapError((cause) =>
-        normalizeCliError("codex", operation, cause, "Failed to collect process output"),
+        normalizeCliError(
+          "codex",
+          operation,
+          cause,
+          "Codex's answer could not be read. Try again.",
+        ),
       ),
     );
 
@@ -170,7 +175,8 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           (cause) =>
             new TextGenerationError({
               operation,
-              detail: `Failed to write temp file`,
+              detail:
+                "Codex could not be started. Check that the disk is not full, then try again.",
               cause,
             }),
         ),
@@ -185,7 +191,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         (cause) =>
           new TextGenerationError({
             operation,
-            detail: "Failed to encode structured output schema.",
+            detail: "Codex could not be asked for this text. Try again.",
             cause,
           }),
       ),
@@ -384,8 +390,9 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           schemaPath,
           "--output-last-message",
           outputPath,
-          ...imagePaths.flatMap((imagePath) => ["--image", imagePath]),
+          // Before the images: `--image` takes every value after it, so a last `-` would be one more.
           "-",
+          ...imagePaths.flatMap((imagePath) => ["--image", imagePath]),
         ],
         { env: effectiveEnvironment },
       );
@@ -403,7 +410,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         .spawn(command)
         .pipe(
           Effect.mapError((cause) =>
-            normalizeCliError("codex", operation, cause, "Failed to spawn Codex CLI process"),
+            normalizeCliError("codex", operation, cause, "Codex could not be started. Try again."),
           ),
         );
 
@@ -415,7 +422,12 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           readStreamAsString(operation, child.stderr),
           child.exitCode.pipe(
             Effect.mapError((cause) =>
-              normalizeCliError("codex", operation, cause, "Failed to read Codex CLI exit code"),
+              normalizeCliError(
+                "codex",
+                operation,
+                cause,
+                "Codex stopped unexpectedly. Try again.",
+              ),
             ),
           ),
         ],
@@ -432,8 +444,8 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           operation,
           detail:
             detail.length > 0
-              ? `Codex CLI command failed: ${detail}`
-              : `Codex CLI command failed with code ${exitCode}.`,
+              ? `Codex stopped with an error: ${detail}`
+              : `Codex stopped with an error (code ${exitCode}). Try again.`,
         });
       }
     });
@@ -451,7 +463,10 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           Option.match({
             onNone: () =>
               Effect.fail(
-                new TextGenerationError({ operation, detail: "Codex CLI request timed out." }),
+                new TextGenerationError({
+                  operation,
+                  detail: "Codex took too long to answer. Try again.",
+                }),
               ),
             onSome: () => Effect.void,
           }),
@@ -465,7 +480,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           (cause) =>
             new TextGenerationError({
               operation,
-              detail: "Failed to read Codex output file.",
+              detail: "Codex's answer could not be read. Try again.",
               cause,
             }),
         ),
@@ -475,7 +490,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
             Effect.fail(
               new TextGenerationError({
                 operation,
-                detail: "Codex returned invalid structured output.",
+                detail: "Codex's answer could not be used. Try again.",
                 cause,
               }),
             ),

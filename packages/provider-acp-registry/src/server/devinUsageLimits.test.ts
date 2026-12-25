@@ -246,6 +246,24 @@ describe("Devin usage limits parser", () => {
     ]);
   });
 
+  it("does not read a percentage it cannot use as an empty allowance", () => {
+    const decoded = decodeDevinUserStatusPayload(
+      makeDevinUserStatusPayload({
+        dailyRemainingPercent: -1n,
+        dailyResetAtUnix: 1795248000,
+        weeklyRemainingPercent: 72,
+        weeklyResetAtUnix: 1795334400,
+      }),
+    );
+    expect(decoded?.windows.map(({ id, usedPercent }) => [id, usedPercent])).toEqual([
+      ["weekly", 28],
+    ]);
+    // Nor a missing one, where the window has no real reset either.
+    expect(
+      decodeDevinUserStatusPayload(makeDevinUserStatusPayload({ dailyResetAtUnix: 0 })),
+    ).toBeUndefined();
+  });
+
   it("merges split plan_status fields and clamps future fetchedAt to nowMs", () => {
     const part1 = encodeBytesField(13, [
       ...encodeVarintField(14, 40),

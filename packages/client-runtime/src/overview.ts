@@ -4,7 +4,7 @@ import {
   isProviderReadyForWork,
   readyProviderModelSelection,
 } from "@t3tools/shared/serverSettings";
-import { pickAccountForNewSession } from "@t3tools/shared/accountBalance";
+import { accountStandingForModel, pickAccountForNewSession } from "@t3tools/shared/accountBalance";
 import {
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
   isOverviewThreadId,
@@ -21,6 +21,7 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
+import { holdsItsBackup } from "./accountRoutes.ts";
 import type { OverviewOfferedAction } from "./overviewActions.ts";
 import { failureWords } from "./needsYou.ts";
 import { formatProviderResetTime, providerHealthNotice } from "./providerHealth.ts";
@@ -42,19 +43,27 @@ export function overviewModelCandidates(
     const notice = providerHealthNotice(provider, now, model);
     return !notice?.outOfCredit && notice?.kind !== "usage_limit";
   };
-  const pick = (driver: string, model: string) => {
+  // It refused the model, a run found it signed out, or its plan has nothing left.
+  const out = (provider: ServerProvider, model: string) =>
+    provider.models.some((entry) => entry.slug === model && entry.unavailableReason) ||
+    accountStandingForModel(provider, model, now).state === "out";
+  const pick = (driver: string, model: string, evenOut: boolean) => {
     const ready = providers.filter(
       (provider) =>
         provider.driver === driver &&
         usable(provider, model) &&
+        (evenOut || !out(provider, model)) &&
         (provider.models.length === 0 ||
-          provider.models.some(
-            (entry) =>
-              entry.slug === model && !entry.isLegacy && entry.unavailableReason === undefined,
-          )),
+          provider.models.some((entry) => entry.slug === model && !entry.isLegacy)),
     );
     if (ready.length === 0) return [];
-    const first = ready.find((provider) => provider.instanceId === driver) ?? ready[0]!;
+    const free = ready.filter((provider) => {
+      const main = ready.find((account) => account.instanceId === provider.backupFor);
+      return !main || !holdsItsBackup(main, model, now);
+    });
+    // Accounts set as each other's backup would all wait.
+    const accounts = free.length > 0 ? free : ready;
+    const first = accounts.find((provider) => provider.instanceId === driver) ?? accounts[0]!;
     const selection = {
       ...OVERVIEW_MODEL_SELECTION,
       instanceId: first.instanceId,
@@ -64,7 +73,7 @@ export function overviewModelCandidates(
         : {}),
     };
     const balanced = balanceAccounts
-      ? pickAccountForNewSession(ready, selection, { now, preferAsked: false })
+      ? pickAccountForNewSession(accounts, selection, { now, preferAsked: false })
       : null;
     return [
       {
@@ -73,19 +82,25 @@ export function overviewModelCandidates(
       },
     ];
   };
-  const candidates = [
-    ...pick("claudeAgent", OVERVIEW_MODEL_SELECTION.model),
-    ...pick("antigravity", "gemini-4-neon"),
+  const candidates = (evenOut: boolean) => [
+    ...pick("claudeAgent", OVERVIEW_MODEL_SELECTION.model, evenOut),
+    ...pick("antigravity", "gemini-4-neon", evenOut),
   ];
+  const offered = candidates(false);
+  if (offered.length > 0) return offered;
   // Only these two adapters implement the background briefing operation.
-  if (purpose === "briefing" || candidates.length > 0) return candidates;
-  const fallback = readyProviderModelSelection(
-    providers.filter((provider) =>
-      usable(provider, DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER[provider.driver] ?? ""),
-    ),
-    { byDriver: DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER },
-  );
-  return fallback === null ? [] : [fallback];
+  const fallback =
+    purpose === "briefing"
+      ? null
+      : readyProviderModelSelection(
+          providers.filter((provider) => {
+            const model = DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER[provider.driver] ?? "";
+            return usable(provider, model) && !out(provider, model);
+          }),
+          { byDriver: DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER },
+        );
+  // What is remembered of an account can be over sooner, so without another way it is asked.
+  return fallback === null ? candidates(true) : [fallback];
 }
 
 /** No selection until the environment has reported its providers. */
@@ -133,16 +148,19 @@ export function overviewAskModel(
 export function overviewFailure(
   thread: Pick<
     OrchestrationV2ThreadShell,
-    "status" | "lastError" | "lastErrorClass" | "usageLimitResetAt"
+    "status" | "lastError" | "lastErrorClass" | "usageLimitResetAt" | "providerRetryAt"
   > | null,
   now: number,
 ): string | null {
   if (thread?.status !== "failed") return null;
+  const why = failureWords(thread.lastErrorClass, thread.lastError).replace(/\.$/u, "");
+  if (thread.providerRetryAt !== undefined)
+    return `No answer yet. ${why}. Trying again on its own.`;
   const reset =
     thread.lastErrorClass === "usage_limit" && thread.usageLimitResetAt
       ? ` Try again after ${formatProviderResetTime(thread.usageLimitResetAt, now)}.`
       : "";
-  return `Couldn't answer. ${failureWords(thread.lastErrorClass, thread.lastError).replace(/\.$/u, "")}.${reset}`;
+  return `Couldn't answer. ${why}.${reset}`;
 }
 
 /** Each device keeps its own on/off switch for Overview; it starts on. */

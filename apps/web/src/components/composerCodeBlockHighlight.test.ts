@@ -281,7 +281,7 @@ describe("highlighting edited fences", () => {
     const fence = await mountFence(`x ${"y".repeat(1_999)}`, () => theme);
     await fence.edit((tr) => tr.insertText("x ", 1));
 
-    theme = "pierre-light";
+    theme = "sshcode-light";
     await fence.edit((tr) => tr.setMeta("theme", true));
 
     expect(fence.tokenize).toHaveBeenCalledTimes(2);

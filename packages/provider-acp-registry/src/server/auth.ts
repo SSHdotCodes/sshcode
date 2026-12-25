@@ -129,9 +129,7 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
   const resolve = catalog
     .resolve(options.settings, options.cwd, stripAcpBridgeEnvironment(options.environment))
     .pipe(
-      Effect.mapError((cause) =>
-        failure("start", "Could not prepare the selected ACP agent.", cause),
-      ),
+      Effect.mapError((cause) => failure("start", "This agent could not be installed.", cause)),
     );
   const makeRuntime =
     options.makeRuntime ??
@@ -166,9 +164,7 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
           Effect.provide(context),
         );
       }).pipe(
-        Effect.mapError((cause) =>
-          failure("start", "Could not start the selected ACP agent.", cause),
-        ),
+        Effect.mapError((cause) => failure("start", "This agent could not be started.", cause)),
       ));
 
   const toProviderAuthMethods = (
@@ -228,12 +224,10 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
       const inspected = yield* catalog
         .inspect(options.settings, stripAcpBridgeEnvironment(options.environment))
         .pipe(
-          Effect.mapError((cause) =>
-            failure("methods", "Could not inspect the selected ACP agent.", cause),
-          ),
+          Effect.mapError((cause) => failure("methods", "This agent could not be checked.", cause)),
         );
       if (inspected.status !== "ready")
-        return yield* failure("methods", "Prepare this ACP agent before signing in.");
+        return yield* failure("methods", "Install this agent before you sign in.");
       const now = yield* Clock.currentTimeMillis;
       // Reuse earlier discovery for the same registry version, or within the
       // local freshness window for unversioned path overrides (invalidated on
@@ -278,7 +272,7 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
         .initialize()
         .pipe(
           Effect.mapError((cause) =>
-            failure("methods", "Could not discover this agent's sign-in methods.", cause),
+            failure("methods", "This agent did not say how to sign in.", cause),
           ),
         );
       const advertised = toProviderAuthMethods(
@@ -298,7 +292,9 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
     Effect.timeoutOrElse({
       duration: "30 seconds",
       orElse: () =>
-        Effect.fail(failure("methods", "The ACP agent did not advertise sign-in methods in time.")),
+        Effect.fail(
+          failure("methods", "This agent took too long to say how to sign in. Try again."),
+        ),
     }),
     Effect.tapError((error) =>
       Effect.gen(function* () {
@@ -391,7 +387,7 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
   const authenticate = (methodId: string, context: ProviderAuthFlow.ProviderAuthFlowContext) =>
     Effect.gen(function* () {
       if (!options.settings.enabled)
-        return yield* failure("start", "Enable this provider before signing in.");
+        return yield* failure("start", "Turn this provider on before you sign in.");
       const login = Effect.scoped(
         Effect.gen(function* () {
           const resolved = yield* resolve;
@@ -430,12 +426,15 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
             .initialize()
             .pipe(
               Effect.mapError((cause) =>
-                failure("start", "Could not initialize the selected ACP agent.", cause),
+                failure("start", "This agent could not be started.", cause),
               ),
             );
           const method = initialized.authMethods?.find((method) => method.id === methodId);
           if (!method)
-            return yield* failure("start", "The agent no longer advertises this sign-in method.");
+            return yield* failure(
+              "start",
+              "This agent no longer offers this way to sign in. Pick another one.",
+            );
           if (method.type === "terminal") {
             yield* Scope.close(runtimeScope, Exit.void);
             if (Option.isNone(pty))
@@ -492,9 +491,7 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
               yield* runtime
                 .authenticate(methodId)
                 .pipe(
-                  Effect.mapError((cause) =>
-                    failure("start", "The ACP agent could not complete sign-in.", cause),
-                  ),
+                  Effect.mapError((cause) => failure("start", "The sign-in did not work.", cause)),
                 );
             }
             // Legacy env_var methods use the secret-backed environment fields in
@@ -527,7 +524,7 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
         Effect.mapError((cause) =>
           failure(
             "logout",
-            "This ACP agent could not sign out. It may not advertise logout support.",
+            "This agent could not be signed out from here. Use its own program.",
             cause,
           ),
         ),
@@ -537,7 +534,7 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
     Effect.timeoutOrElse({
       duration: "60 seconds",
       orElse: () =>
-        Effect.fail(failure("logout", "The ACP agent did not finish signing out in time.")),
+        Effect.fail(failure("logout", "This agent took too long to sign out. Try again.")),
     }),
   );
   const signOut = (

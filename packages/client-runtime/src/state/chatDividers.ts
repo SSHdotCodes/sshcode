@@ -6,6 +6,7 @@
  */
 import {
   AGENT_MODEL_NOTICE_PREFIX,
+  MOVE_NOTICE_PREFIX,
   ASSISTANT_TURN_FRAMING_NOTICE_PREFIX,
   SUBAGENTS_MOVED_NOTICE_PREFIX,
   type ModelSelection,
@@ -68,10 +69,13 @@ export function interruptMarkerPresentation(
   };
 }
 
+/** What the lines read of an account. */
+type DividerProvider = Pick<ServerProvider, "instanceId" | "driver" | "displayName" | "models">;
+
 /** "Opus 5.5 → Sonnet 5.5 Medium", naming only what changed. Null when nothing visible did. */
 export function modelSwitchLabel(
   modelSwitch: OrchestrationV2ModelSwitch,
-  providers: ReadonlyArray<ServerProvider>,
+  providers: ReadonlyArray<DividerProvider>,
 ): string | null {
   const change = resolveModelSwitchChange(modelSwitch, providers);
   if (change === null) return null;
@@ -88,7 +92,7 @@ export function modelSwitchLabel(
 
 /** One side of a handoff: its model, or its account when no model was recorded. */
 export function handoffModelLabel(
-  providers: ReadonlyArray<ServerProvider>,
+  providers: ReadonlyArray<DividerProvider>,
   instanceId: string,
   model: string | undefined,
 ): string {
@@ -99,16 +103,34 @@ export function handoffModelLabel(
   return known ? shortModelName(known) : slug;
 }
 
+/** One side as its handoff names it: with its account when another side runs the same model. */
+export function handoffSideLabel(
+  providers: ReadonlyArray<DividerProvider>,
+  side: HandoffEndpoints["from"][number],
+  endpoints: HandoffEndpoints,
+): string {
+  const label = handoffModelLabel(providers, side.instanceId, side.model);
+  const provider = providers.find((candidate) => candidate.instanceId === side.instanceId);
+  const twin = [...endpoints.from, endpoints.to].some(
+    (other) =>
+      other.instanceId !== side.instanceId &&
+      handoffModelLabel(providers, other.instanceId, other.model) === label,
+  );
+  if (!twin) return label;
+  const account = provider ? resolveProviderInstanceDisplayName(provider) : side.instanceId;
+  return account === label ? label : `${label} on ${account}`;
+}
+
 /** A handoff in one line of text: "Opus 5.5, Sol 6 → Gemini 4 with a brief from Haiku 5.5". */
 export function handoffSummary(
   endpoints: HandoffEndpoints,
-  providers: ReadonlyArray<ServerProvider>,
+  providers: ReadonlyArray<DividerProvider>,
   brief?: OrchestrationV2HandoffBriefSource,
 ): string {
   const from = endpoints.from
-    .map((side) => handoffModelLabel(providers, side.instanceId, side.model))
+    .map((side) => handoffSideLabel(providers, side, endpoints))
     .join(", ");
-  const to = handoffModelLabel(providers, endpoints.to.instanceId, endpoints.to.model);
+  const to = handoffSideLabel(providers, endpoints.to, endpoints);
   const by = brief
     ? ` with a brief from ${handoffModelLabel(providers, brief.providerInstanceId, brief.model)}`
     : "";
@@ -124,7 +146,7 @@ export type HandoffBriefChoice = "leaving" | "chosen" | "off";
 export function handoffBriefWriter(
   settings: Pick<ServerSettings, "handoffBriefEnabled" | "handoffBriefModelSelection">,
   leaving: { readonly instanceId: ProviderInstanceId; readonly model?: string | undefined },
-  providers: ReadonlyArray<ServerProvider>,
+  providers: ReadonlyArray<DividerProvider>,
 ) {
   const chosen = settings.handoffBriefModelSelection;
   const leavingLabel = handoffModelLabel(providers, leaving.instanceId, leaving.model);
@@ -162,6 +184,7 @@ export function handoffBriefPatch(
 const DIVIDER_NOTICES = [
   "terminal:",
   AGENT_MODEL_NOTICE_PREFIX,
+  MOVE_NOTICE_PREFIX,
   SUBAGENTS_MOVED_NOTICE_PREFIX,
   ASSISTANT_TURN_FRAMING_NOTICE_PREFIX,
 ];

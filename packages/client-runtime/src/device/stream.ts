@@ -274,6 +274,8 @@ export interface DeviceStreamClient {
   /** Normalized 0..1 coordinates in the displayed frame. */
   readonly sendTouch: (phase: "begin" | "move" | "end", x: number, y: number) => void;
   readonly sendKey: (event: KeyboardEvent, phase: "down" | "up") => void;
+  /** Lets go of every key still held; call it when the view loses the keyboard. */
+  readonly releaseKeys: () => void;
   readonly pressButton: (button: DeviceHardwareButton) => void;
   readonly rotate: () => void;
   readonly setOrientation: (orientation: DeviceScreenSize["orientation"]) => void;
@@ -301,11 +303,24 @@ const HID_USAGE_BY_CODE: Readonly<Record<string, number>> = {
   Comma: 0x36,
   Period: 0x37,
   Slash: 0x38,
+  Home: 0x4a,
+  PageUp: 0x4b,
   Delete: 0x4c,
+  End: 0x4d,
+  PageDown: 0x4e,
   ArrowRight: 0x4f,
   ArrowLeft: 0x50,
   ArrowDown: 0x51,
   ArrowUp: 0x52,
+  NumpadDivide: 0x54,
+  NumpadMultiply: 0x55,
+  NumpadSubtract: 0x56,
+  NumpadAdd: 0x57,
+  NumpadEnter: 0x58,
+  Numpad0: 0x62,
+  NumpadDecimal: 0x63,
+  IntlBackslash: 0x64,
+  NumpadEqual: 0x67,
   ControlLeft: 0xe0,
   ShiftLeft: 0xe1,
   AltLeft: 0xe2,
@@ -316,10 +331,13 @@ const HID_USAGE_BY_CODE: Readonly<Record<string, number>> = {
   MetaRight: 0xe7,
 };
 
+const HID_FIRST_MODIFIER = 0xe0;
+
 function hidUsageForCode(code: string): number | null {
   if (/^Key[A-Z]$/.test(code)) return 0x04 + (code.charCodeAt(3) - 65);
   if (/^Digit[1-9]$/.test(code)) return 0x1e + (code.charCodeAt(5) - 49);
   if (code === "Digit0") return 0x27;
+  if (/^Numpad[1-9]$/.test(code)) return 0x59 + (code.charCodeAt(6) - 49);
   return HID_USAGE_BY_CODE[code] ?? null;
 }
 
@@ -345,6 +363,8 @@ const IOS_ORIENTATIONS: ReadonlyArray<DeviceScreenSize["orientation"]> = [
   "landscape_right",
 ];
 
+let mjpegLoads = 0;
+
 export function createDeviceStreamClient(
   target: DeviceStreamTarget,
   output: HTMLCanvasElement | DeviceFrameSink,
@@ -368,6 +388,9 @@ export function createDeviceStreamClient(
   let decodedVideoGeneration: number | null = null;
   let iosInputAdmitted = false;
   let iosInputUnavailable = false;
+  let iosInputLost = false;
+  // The simulator repeats a key until it hears that it was let go.
+  const heldKeys = new Set<number>();
   let timestamp = 0;
   let awaitingKeyframe = true;
   let screen: DeviceScreenSize | null = null;
@@ -418,7 +441,8 @@ export function createDeviceStreamClient(
   });
   const videoPath = `/helper/${device}${target.panelId ? `/panel/${target.panelId}` : ""}/stream.avcc`;
 
-  const mjpegUrl = () => httpUrl(`/helper/${device}/stream.mjpeg`);
+  // Chrome shows the last picture of an ended response again for the same address.
+  const mjpegUrl = () => httpUrl(`/helper/${device}/stream.mjpeg?load=${++mjpegLoads}`);
 
   const setStatus = (status: DeviceStreamStatus, detail?: string) => {
     if (!stopped) events.onStatus(status, detail);
@@ -578,7 +602,8 @@ export function createDeviceStreamClient(
     const support = await VideoDecoder.isConfigSupported(full).catch(() => ({ supported: false }));
     if (!isCurrent() || epoch !== decoderEpoch) return false;
     if (!support.supported) {
-      if (platform === "android") fail(`This browser cannot decode ${config.codec}.`);
+      if (platform === "android")
+        fail(`This browser cannot show the video of this device (${config.codec}). Try Chrome.`);
       return false;
     }
     try {
@@ -586,7 +611,8 @@ export function createDeviceStreamClient(
       videoDecoder.configure(full);
       return true;
     } catch (cause) {
-      if (platform === "android") fail(`Video decoder: ${(cause as Error).message}`);
+      if (platform === "android")
+        fail(`This browser could not show the video of this device: ${(cause as Error).message}`);
       return false;
     }
   };
@@ -721,7 +747,7 @@ export function createDeviceStreamClient(
                 if (target.videoOnly)
                   setStatus(
                     "error",
-                    `This browser cannot decode the Duo panel's ${avcCodecString(chunk.payload)} stream.`,
+                    `This browser cannot show the video of this device (${avcCodecString(chunk.payload)}). Try Chrome.`,
                   );
                 else fallBackToMjpeg();
                 return;
@@ -789,12 +815,15 @@ export function createDeviceStreamClient(
         {
           present(source, width, height) {
             if (id === null) {
-              return sink.present(source, width, height);
+              const shown = sink.present(source, width, height);
+              if (shown) frameReceived();
+              return shown;
             }
             // An inactive native LCD can emit its shutdown black frame. Retain its last useful image.
             if (screen?.screenId !== id) return true;
             const retained = output.present(source, width, height);
             const primary = sink.present(source, width, height);
+            if (retained && primary) frameReceived();
             return retained && primary;
           },
         },
@@ -831,6 +860,12 @@ export function createDeviceStreamClient(
       if (bytes[0] === IOS_TAG_INPUT_ADMITTED) {
         iosInputAdmitted = true;
         events.onInputConnected(!iosInputUnavailable);
+        // The helper came back. The picture of its old MJPEG response just stands still.
+        if (iosInputLost && mjpeg) {
+          connecting();
+          observeMjpegImage();
+        }
+        iosInputLost = false;
         return;
       }
       try {
@@ -882,6 +917,7 @@ export function createDeviceStreamClient(
       if (socket !== ws) return;
       socket = null;
       iosInputAdmitted = false;
+      iosInputLost = true;
       duoControl.clear();
       rotationCursor = null;
       if (stopped) return;
@@ -979,6 +1015,7 @@ export function createDeviceStreamClient(
     configuring = false;
     iosInputAdmitted = false;
     iosInputUnavailable = false;
+    iosInputLost = false;
     connecting();
     if (platform === "ios") {
       if (!target.videoOnly) void connectIosInput();
@@ -987,12 +1024,13 @@ export function createDeviceStreamClient(
     } else if (useWebCodecs) {
       connectAndroid();
     } else {
-      fail("This browser cannot decode the Android stream (WebCodecs unavailable).");
+      fail("This browser cannot show the screen of an Android device. Try Chrome.");
     }
   };
 
   const stop = () => {
     if (stopped) return;
+    releaseKeys();
     stopped = true;
     generation++;
     videoGeneration++;
@@ -1027,6 +1065,14 @@ export function createDeviceStreamClient(
       socket?.readyState === WebSocket.OPEN
     )
       socket.send(payload);
+  };
+
+  const releaseKeys = (all = true) => {
+    for (const usage of heldKeys) {
+      if (!all && usage >= HID_FIRST_MODIFIER) continue;
+      heldKeys.delete(usage);
+      send(taggedJson(IOS_MSG_KEY, { type: "up", usage }));
+    }
   };
 
   const rawPoint = (x: number, y: number) => {
@@ -1083,7 +1129,12 @@ export function createDeviceStreamClient(
     sendKey: (event, phase) => {
       if (platform === "ios") {
         const usage = hidUsageForCode(event.code);
-        if (usage !== null) send(taggedJson(IOS_MSG_KEY, { type: phase, usage }));
+        // macOS reports no key-up for a key let go while Command is held.
+        if (phase === "up" && event.code.startsWith("Meta")) releaseKeys(false);
+        if (usage === null) return;
+        if (phase === "down") heldKeys.add(usage);
+        else heldKeys.delete(usage);
+        send(taggedJson(IOS_MSG_KEY, { type: phase, usage }));
         return;
       }
       if (phase !== "down") return;
@@ -1094,6 +1145,7 @@ export function createDeviceStreamClient(
         send(JSON.stringify({ type: "text", text: event.key }));
       }
     },
+    releaseKeys: () => releaseKeys(),
     pressButton: (button) => {
       if (platform === "ios") {
         const name =

@@ -42,9 +42,9 @@ export function DraftHeroHeadline({
       <MascotCompanion state="greet" size={96}>
         {(state) => <HarnessMascot state={state} size={96} />}
       </MascotCompanion>
-      <h1 className="w-full text-center font-normal text-2xl text-foreground tracking-tight sm:text-3xl">
+      <h2 className="w-full text-center font-normal text-2xl text-foreground tracking-tight sm:text-3xl">
         {needsProject ? "Add a project to start" : "What should we work on?"}
-      </h1>
+      </h2>
       {needsProject ? (
         <p className="mt-2 flex h-6 items-center text-sm">
           <InlineButton tone="muted" className="pointer-events-auto" onClick={openAddProject}>

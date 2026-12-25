@@ -1,4 +1,5 @@
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -35,6 +36,11 @@ import * as SharedRead from "./sharedRead.ts";
 
 const VCS_STATUS_REFRESH_FAILURE_BASE_DELAY = Duration.seconds(30);
 const VCS_STATUS_REFRESH_FAILURE_MAX_DELAY = Duration.minutes(15);
+/**
+ * Every turn that ends reads its folder's status, and each agent's own workspace is a new folder.
+ * A dropped status is read again when somebody asks for it.
+ */
+const MAX_REMEMBERED_FOLDERS = 256;
 const MAX_FAILURE_DIAGNOSTIC_VALUES = 8;
 const MAX_FAILURE_DIAGNOSTIC_VALUE_LENGTH = 128;
 
@@ -129,10 +135,16 @@ interface VcsStatusChange {
 interface CachedValue<T> {
   readonly fingerprint: string;
   readonly value: T;
+  readonly loadedAtMs: number;
+}
+
+interface CachedLocalStatus extends CachedValue<VcsStatusLocalResult> {
+  /** Which read it comes from, counted as the reads began. */
+  readonly read: number;
 }
 
 interface CachedVcsStatus {
-  readonly local: CachedValue<VcsStatusLocalResult> | null;
+  readonly local: CachedLocalStatus | null;
   readonly remote: CachedValue<VcsStatusRemoteResult | null> | null;
 }
 
@@ -261,25 +273,57 @@ export const make = Effect.gen(function* () {
     remoteWriteLocks.withLock(cwd, effect);
   const pollersRef = yield* SynchronizedRef.make(new Map<string, ActiveRemotePoller>());
 
+  const openStreams = new Map<string, number>();
+
+  /** The statuses with this folder's as the newest, without the oldest that nobody watches. */
+  const withStatus = (
+    cache: ReadonlyMap<string, CachedVcsStatus>,
+    cwd: string,
+    status: CachedVcsStatus,
+  ) => {
+    const next = new Map(cache);
+    next.delete(cwd);
+    next.set(cwd, status);
+    for (const key of next.keys()) {
+      if (next.size <= MAX_REMEMBERED_FOLDERS || key === cwd) break;
+      if (!openStreams.has(key)) next.delete(key);
+    }
+    return next;
+  };
+
   const getCachedStatus = Effect.fn("VcsStatusBroadcaster.getCachedStatus")(function* (
     cwd: string,
   ) {
     return yield* Ref.get(cacheRef).pipe(Effect.map((cache) => cache.get(cwd) ?? null));
   });
 
+  let localReads = 0;
+  /** Numbers a read of a folder's files. Taken before it asks Git. */
+  const beginLocalRead = () => ++localReads;
+  /**
+   * Reads of one folder overlap: a refresh, a branch switch, an agent whose turn ends. One that
+   * began earlier may end last, and what it saw is then older than what is shown.
+   */
+  const newerLocal = (cached: CachedLocalStatus | null, next: CachedLocalStatus) =>
+    cached !== null && cached.read > next.read ? cached : next;
+
   const updateCachedLocalStatus = Effect.fn("VcsStatusBroadcaster.updateCachedLocalStatus")(
-    function* (cwd: string, local: VcsStatusLocalResult, options?: { publish?: boolean }) {
-      const nextLocal = {
+    function* (
+      cwd: string,
+      local: VcsStatusLocalResult,
+      read: number,
+      options?: { publish?: boolean },
+    ) {
+      const readLocal: CachedLocalStatus = {
         fingerprint: fingerprintStatusPart(local),
         value: local,
-      } satisfies CachedValue<VcsStatusLocalResult>;
+        loadedAtMs: yield* Clock.currentTimeMillis,
+        read,
+      };
       const shouldPublish = yield* Ref.modify(cacheRef, (cache) => {
         const previous = cache.get(cwd) ?? { local: null, remote: null };
-        const nextCache = new Map(cache);
-        nextCache.set(cwd, {
-          ...previous,
-          local: nextLocal,
-        });
+        const nextLocal = newerLocal(previous.local, readLocal);
+        const nextCache = withStatus(cache, cwd, { ...previous, local: nextLocal });
         return [previous.local?.fingerprint !== nextLocal.fingerprint, nextCache] as const;
       });
 
@@ -302,14 +346,11 @@ export const make = Effect.gen(function* () {
       const nextRemote = {
         fingerprint: fingerprintStatusPart(remote),
         value: remote,
-      } satisfies CachedValue<VcsStatusRemoteResult | null>;
+        loadedAtMs: yield* Clock.currentTimeMillis,
+      } satisfies CachedVcsStatus["remote"];
       const shouldPublish = yield* Ref.modify(cacheRef, (cache) => {
         const previous = cache.get(cwd) ?? { local: null, remote: null };
-        const nextCache = new Map(cache);
-        nextCache.set(cwd, {
-          ...previous,
-          remote: nextRemote,
-        });
+        const nextCache = withStatus(cache, cwd, { ...previous, remote: nextRemote });
         return [previous.remote?.fingerprint !== nextRemote.fingerprint, nextCache] as const;
       });
 
@@ -329,28 +370,34 @@ export const make = Effect.gen(function* () {
 
   const updateCachedStatus = Effect.fn("VcsStatusBroadcaster.updateCachedStatus")(function* (
     cwd: string,
-    local: VcsStatusLocalResult,
+    readStatus: VcsStatusLocalResult,
+    read: number,
     remote: VcsStatusRemoteResult | null,
     options?: { publish?: boolean },
   ) {
-    const nextLocal = {
-      fingerprint: fingerprintStatusPart(local),
-      value: local,
-    } satisfies CachedValue<VcsStatusLocalResult>;
+    const loadedAtMs = yield* Clock.currentTimeMillis;
+    const readLocal: CachedLocalStatus = {
+      fingerprint: fingerprintStatusPart(readStatus),
+      value: readStatus,
+      loadedAtMs,
+      read,
+    };
     const nextRemote = {
       fingerprint: fingerprintStatusPart(remote),
       value: remote,
-    } satisfies CachedValue<VcsStatusRemoteResult | null>;
-    const shouldPublish = yield* Ref.modify(cacheRef, (cache) => {
+      loadedAtMs,
+    } satisfies CachedVcsStatus["remote"];
+    const { shouldPublish, local } = yield* Ref.modify(cacheRef, (cache) => {
       const previous = cache.get(cwd) ?? { local: null, remote: null };
-      const nextCache = new Map(cache);
-      nextCache.set(cwd, {
-        local: nextLocal,
-        remote: nextRemote,
-      });
+      const nextLocal = newerLocal(previous.local, readLocal);
+      const nextCache = withStatus(cache, cwd, { local: nextLocal, remote: nextRemote });
       return [
-        previous.local?.fingerprint !== nextLocal.fingerprint ||
-          previous.remote?.fingerprint !== nextRemote.fingerprint,
+        {
+          shouldPublish:
+            previous.local?.fingerprint !== nextLocal.fingerprint ||
+            previous.remote?.fingerprint !== nextRemote.fingerprint,
+          local: nextLocal.value,
+        },
         nextCache,
       ] as const;
     });
@@ -372,8 +419,9 @@ export const make = Effect.gen(function* () {
   const loadLocalStatus = Effect.fn("VcsStatusBroadcaster.loadLocalStatus")(function* (
     cwd: string,
   ) {
+    const read = beginLocalRead();
     const local = yield* workflow.localStatus({ cwd });
-    return yield* updateCachedLocalStatus(cwd, local);
+    return yield* updateCachedLocalStatus(cwd, local, read);
   });
 
   const getOrLoadLocalStatus = Effect.fn("VcsStatusBroadcaster.getOrLoadLocalStatus")(function* (
@@ -401,6 +449,7 @@ export const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const latest = yield* getCachedStatus(cwd);
         const refreshUpstream = !Duration.isZero(yield* automaticFetchInterval);
+        const read = latest?.local?.read ?? beginLocalRead();
         const [local, remote] = yield* Effect.all(
           [
             latest?.local ? Effect.succeed(latest.local.value) : workflow.localStatus({ cwd }),
@@ -410,7 +459,7 @@ export const make = Effect.gen(function* () {
           ],
           { concurrency: "unbounded" },
         );
-        return yield* updateCachedStatus(cwd, local, remote);
+        return yield* updateCachedStatus(cwd, local, read, remote);
       }),
     );
   });
@@ -418,9 +467,10 @@ export const make = Effect.gen(function* () {
   const readLocalStatus = Effect.fn("VcsStatusBroadcaster.refreshLocalStatusCore")(function* (
     cwd: string,
   ) {
+    const read = beginLocalRead();
     yield* workflow.invalidateLocalStatus(cwd);
     const local = yield* workflow.localStatus({ cwd });
-    return yield* updateCachedLocalStatus(cwd, local, { publish: true });
+    return yield* updateCachedLocalStatus(cwd, local, read, { publish: true });
   });
   // Every turn that ends refreshes its folder, and a read takes about eight git commands.
   const shareLocalRefresh = yield* SharedRead.make<VcsStatusLocalResult, GitManagerServiceError>();
@@ -431,6 +481,20 @@ export const make = Effect.gen(function* () {
   )(function* (rawCwd) {
     const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
     return yield* refreshLocalStatusCore(cwd);
+  });
+
+  /** Counts the branch switches announced so far, in all folders. */
+  let switches = 0;
+  /** A fetch takes seconds. When the branch was switched meanwhile, it read the one before. */
+  const readRemoteStatus = Effect.fnUntraced(function* (
+    cwd: string,
+    options: Parameters<typeof workflow.remoteStatus>[1],
+  ) {
+    const switchesBefore = switches;
+    const remote = yield* workflow.remoteStatus({ cwd }, options);
+    if (switches === switchesBefore) return remote;
+    yield* workflow.invalidateRemoteStatus(cwd);
+    return yield* workflow.remoteStatus({ cwd }, options);
   });
 
   const maybeAutoPull = Effect.fn("VcsStatusBroadcaster.maybeAutoPull")(function* (
@@ -457,12 +521,13 @@ export const make = Effect.gen(function* () {
       if (!local.isRepo || !local.isDefaultRef || local.hasWorkingTreeChanges) return null;
 
       yield* workflow.pullCurrentBranch(cwd);
+      const read = beginLocalRead();
       yield* workflow.invalidateStatus(cwd);
       const [refreshedLocal, refreshedRemote] = yield* Effect.all(
         [workflow.localStatus({ cwd }), workflow.remoteStatus({ cwd }, { refreshUpstream: false })],
         { concurrency: "unbounded" },
       );
-      yield* updateCachedStatus(cwd, refreshedLocal, refreshedRemote, { publish: true });
+      yield* updateCachedStatus(cwd, refreshedLocal, read, refreshedRemote, { publish: true });
       return { local: refreshedLocal, remote: refreshedRemote };
     }).pipe(
       Effect.catch(() =>
@@ -484,8 +549,9 @@ export const make = Effect.gen(function* () {
         if (options?.refreshUpstream !== false) {
           yield* workflow.invalidateRemoteStatus(cwd);
         }
-        const previousRemote = (yield* getCachedStatus(cwd))?.remote?.value;
-        const remote = yield* workflow.remoteStatus({ cwd }, options);
+        const cached = yield* getCachedStatus(cwd);
+        const previousRemote = cached?.remote?.value;
+        const remote = yield* readRemoteStatus(cwd, options);
         const pulled =
           options?.refreshUpstream === false
             ? null
@@ -493,13 +559,15 @@ export const make = Effect.gen(function* () {
         if (pulled !== null) return pulled.remote;
         // Local status holds the Changes totals, which compare against remote refs. A fetch can
         // move them with no local trigger (a push from a terminal, a PR merged on the host), so
-        // re-read local status on the first fetch and whenever divergence moves.
+        // re-read local status on the first fetch and whenever divergence moves. No remote status
+        // means no repository: the folder is gone, and its old branch must not stay on screen.
         if (
-          remote &&
-          (!previousRemote ||
-            previousRemote.aheadCount !== remote.aheadCount ||
-            previousRemote.behindCount !== remote.behindCount ||
-            previousRemote.aheadOfDefaultCount !== remote.aheadOfDefaultCount)
+          remote === null
+            ? cached?.local?.value.isRepo === true
+            : !previousRemote ||
+              previousRemote.aheadCount !== remote.aheadCount ||
+              previousRemote.behindCount !== remote.behindCount ||
+              previousRemote.aheadOfDefaultCount !== remote.aheadOfDefaultCount
         ) {
           yield* refreshLocalStatusCore(cwd);
         }
@@ -513,12 +581,14 @@ export const make = Effect.gen(function* () {
   )(function* (rawCwd) {
     const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
     const previous = yield* getCachedStatus(cwd);
+    const read = beginLocalRead();
     yield* workflow.invalidateLocalStatus(cwd);
     const local = yield* workflow.localStatus({ cwd });
     if (previous?.local?.value.refName === local.refName) {
-      yield* updateCachedLocalStatus(cwd, local, { publish: true });
+      yield* updateCachedLocalStatus(cwd, local, read, { publish: true });
     } else {
-      yield* updateCachedStatus(cwd, local, null, { publish: true });
+      switches += 1;
+      yield* updateCachedStatus(cwd, local, read, null, { publish: true });
     }
   });
 
@@ -535,12 +605,15 @@ export const make = Effect.gen(function* () {
         const refreshUpstream = !Duration.isZero(yield* automaticFetchInterval);
         yield* workflow.invalidateStatus(cwd);
         // Local after remote: the fetch can move the base that the Changes totals compare with.
-        const remote = yield* workflow.remoteStatus({ cwd }, { refreshUpstream });
+        // An agent's turn that ended during the fetch may have read them before that.
+        const remote = yield* readRemoteStatus(cwd, { refreshUpstream });
+        const read = beginLocalRead();
+        yield* workflow.invalidateLocalStatus(cwd);
         const local = yield* workflow.localStatus({ cwd });
         // Without a fetch, the cached behind count cannot justify an automatic pull.
         const pulled = refreshUpstream ? yield* maybeAutoPull(cwd, remote, [rawCwd]) : null;
         if (pulled !== null) return mergeGitStatusParts(pulled.local, pulled.remote);
-        return yield* updateCachedStatus(cwd, local, remote, { publish: true });
+        return yield* updateCachedStatus(cwd, local, read, remote, { publish: true });
       }),
     );
     // The project whose auto-pull setting applies is found by the path as given.
@@ -570,24 +643,37 @@ export const make = Effect.gen(function* () {
           if (!shouldRefresh) return null;
           // Resolve the checked-out branch again. A cached PR can belong to
           // the previous branch after an agent checks out another branch.
-          const remote = yield* workflow.remoteStatus(
-            { cwd },
-            { refreshUpstream: false, refreshMissingPullRequest: true },
-          );
+          const remote = yield* readRemoteStatus(cwd, {
+            refreshUpstream: false,
+            refreshMissingPullRequest: true,
+          });
           return yield* updateCachedRemoteStatus(cwd, remote, { publish: true });
         }),
       );
       return yield* sharePullRequestRefresh(`${cwd}\0${rawCwd}`, refresh);
     });
 
+  const currentPollInterval = automaticFetchInterval.pipe(
+    Effect.map((configured) =>
+      Duration.isZero(configured) ? DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL : configured,
+    ),
+  );
+
   const makeRemoteRefreshLoop = (
     cwd: string,
     demandCwdsRef: Ref.Ref<ReadonlyMap<string, number>>,
-    refreshImmediately: boolean,
+    loadedAtMs: number | null,
   ) => {
     return Effect.gen(function* () {
       const consecutiveFailuresRef = yield* Ref.make(0);
-      const needsInitialRefreshRef = yield* Ref.make(refreshImmediately);
+      // The polls go on as if someone had followed all along, so a chat that comes back on
+      // screen is brought up to date at once.
+      const pollInterval = yield* currentPollInterval;
+      const untilNextPoll =
+        loadedAtMs === null
+          ? 0
+          : loadedAtMs + Duration.toMillis(pollInterval) - (yield* Clock.currentTimeMillis);
+      const needsInitialRefreshRef = yield* Ref.make(untilNextPoll <= 0);
       const refreshRemoteStatusIfEnabled = Effect.gen(function* () {
         const configuredInterval = yield* automaticFetchInterval;
         const activeInterval = Duration.isZero(configuredInterval)
@@ -643,14 +729,7 @@ export const make = Effect.gen(function* () {
         return nextDelay;
       });
 
-      if (!refreshImmediately) {
-        const configuredInterval = yield* automaticFetchInterval;
-        yield* Effect.sleep(
-          Duration.isZero(configuredInterval)
-            ? DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL
-            : configuredInterval,
-        );
-      }
+      if (untilNextPoll > 0) yield* Effect.sleep(Duration.millis(untilNextPoll));
 
       return yield* refreshRemoteStatusIfEnabled.pipe(
         Effect.repeat(
@@ -666,7 +745,7 @@ export const make = Effect.gen(function* () {
   const retainRemotePoller = Effect.fn("VcsStatusBroadcaster.retainRemotePoller")(function* (
     cwd: string,
     demandCwd: string,
-    refreshImmediately: boolean,
+    loadedAtMs: number | null,
   ) {
     yield* SynchronizedRef.modifyEffect(pollersRef, (activePollers) => {
       const existing = activePollers.get(cwd);
@@ -689,7 +768,7 @@ export const make = Effect.gen(function* () {
 
       return Ref.make<ReadonlyMap<string, number>>(new Map([[demandCwd, 1]])).pipe(
         Effect.flatMap((demandCwds) =>
-          makeRemoteRefreshLoop(cwd, demandCwds, refreshImmediately).pipe(
+          makeRemoteRefreshLoop(cwd, demandCwds, loadedAtMs).pipe(
             Effect.forkIn(broadcasterScope),
             Effect.map((fiber) => {
               const nextPollers = new Map(activePollers);
@@ -757,16 +836,26 @@ export const make = Effect.gen(function* () {
         const cachedStatus = yield* getCachedStatus(cwd);
         const initialRemote = cachedStatus?.remote?.value ?? null;
         if (input.includeRemote !== false) {
-          yield* retainRemotePoller(
-            cwd,
-            input.cwd,
-            cachedStatus?.remote === null || cachedStatus?.remote === undefined,
-          );
+          // Nothing tells of an edit made outside the app while nobody had the chat open.
+          const localAgeMs =
+            (yield* Clock.currentTimeMillis) - (cachedStatus?.local?.loadedAtMs ?? 0);
+          if (localAgeMs >= Duration.toMillis(yield* currentPollInterval)) {
+            yield* refreshLocalStatusCore(cwd).pipe(
+              Effect.ignore({ log: true }),
+              Effect.forkIn(broadcasterScope),
+            );
+          }
+          yield* retainRemotePoller(cwd, input.cwd, cachedStatus?.remote?.loadedAtMs ?? null);
         }
-        const release =
-          input.includeRemote === false
+        openStreams.set(cwd, (openStreams.get(cwd) ?? 0) + 1);
+        const release = Effect.suspend(() => {
+          const others = (openStreams.get(cwd) ?? 1) - 1;
+          if (others === 0) openStreams.delete(cwd);
+          else openStreams.set(cwd, others);
+          return input.includeRemote === false
             ? Effect.void
             : releaseRemotePoller(cwd, input.cwd).pipe(Effect.ignore, Effect.asVoid);
+        });
 
         return Stream.concat(
           Stream.make({

@@ -2,6 +2,7 @@
 import type { ProviderInstanceId, ThreadId, ThreadUsage } from "@t3tools/contracts";
 import { EMPTY_TOTALS, totalTokens, type UsageRecord } from "@t3tools/provider-core/server/usage";
 import * as Effect from "effect/Effect";
+import { makeDayFormatter } from "./usageAggregation.ts";
 import { priceUsage, type RateTable } from "./usagePricing.ts";
 import { claudeSidechain, type UsageSessionDetail } from "./usageSessionDetails.ts";
 
@@ -46,39 +47,7 @@ export interface AggregateThreadUsageInput {
   readonly modelAliases?: ReadonlyMap<string, string>;
 }
 
-const QUARTER_HOUR_MS = 15 * 60 * 1000;
 const YIELD_EVERY_RECORDS = 1_000;
-
-function makeDayFormatter(timeZone: string): (timestampMs: number) => string {
-  let format: Intl.DateTimeFormat;
-  try {
-    format = new Intl.DateTimeFormat("en-CA", {
-      timeZone,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    });
-  } catch {
-    format = new Intl.DateTimeFormat("en-CA", {
-      timeZone: "UTC",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    });
-  }
-  const days = new Map<number, string | null>();
-  return (timestampMs) => {
-    const slot = Math.floor(timestampMs / QUARTER_HOUR_MS);
-    let day = days.get(slot);
-    if (day === undefined) {
-      const first = format.format(new Date(slot * QUARTER_HOUR_MS));
-      const last = format.format(new Date((slot + 1) * QUARTER_HOUR_MS - 1));
-      day = first === last ? first : null;
-      days.set(slot, day);
-    }
-    return day ?? format.format(new Date(timestampMs));
-  };
-}
 
 interface FileRecordMeta {
   readonly minTimestampMs: number;
@@ -280,7 +249,8 @@ export function collectWeeklyAccountSessions(input: {
   return [...sessions];
 }
 
-function aliasRecord(
+/** A record under the model the user mapped its model to. */
+export function aliasRecord(
   raw: UsageRecord,
   modelAliases: ReadonlyMap<string, string> | undefined,
 ): UsageRecord {

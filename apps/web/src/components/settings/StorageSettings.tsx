@@ -1,3 +1,9 @@
+import {
+  privateNameNow,
+  usePrivacyLabel,
+  usePrivacyMode,
+  usePrivateComputers,
+} from "../../hooks/usePrivacyMode";
 import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { SearchIndexSettings } from "./SearchIndexSettings";
 import type {
@@ -8,9 +14,10 @@ import type {
   ExecutionEnvironmentPlatformOs,
 } from "@t3tools/contracts";
 import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
-import { Fragment, useMemo, useRef, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/reactivity";
+import { failureMessage } from "@t3tools/client-runtime/errors";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -22,7 +29,7 @@ import { formatRelativeTimeLabel } from "../../timestampFormat";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
 
-import { Input } from "../ui/input";
+import { DraftInput } from "../ui/draft-input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import {
@@ -69,11 +76,10 @@ export function worktreesLocationDescription(
 }
 
 function WorktreesDirectoryRow() {
-  const { connectedEnvironments, targets } = useSettingsScope();
+  const { connectedEnvironments } = useSettingsScope();
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
   const mixed = useScopedSettingsMixed(["worktreesDirectory"]);
-  const edited = useRef(false);
   if (
     connectedEnvironments.some(
       (environment) =>
@@ -81,7 +87,6 @@ function WorktreesDirectoryRow() {
     )
   )
     return null;
-  const scopeKey = targets.map((target) => target.environmentId).join(",");
 
   return (
     <SettingsRow
@@ -102,23 +107,14 @@ function WorktreesDirectoryRow() {
         ) : null
       }
       control={
-        <Input
+        <DraftInput
           size="sm"
-          key={`${scopeKey}:${mixed}:${settings.worktreesDirectory}`}
           aria-label="Worktree location"
           autoCapitalize="none"
           spellCheck={false}
           placeholder={mixed ? "Mixed" : "Default"}
-          defaultValue={mixed ? "" : settings.worktreesDirectory}
-          onChange={() => {
-            edited.current = true;
-          }}
-          onBlur={(event) => {
-            const value = event.target.value.trim();
-            if (edited.current && (mixed || value !== settings.worktreesDirectory))
-              updateSettings({ worktreesDirectory: value });
-            edited.current = false;
-          }}
+          value={mixed ? "" : settings.worktreesDirectory}
+          onCommit={(next) => updateSettings({ worktreesDirectory: next.trim() })}
         />
       }
     />
@@ -203,14 +199,19 @@ function CleanupResults({
   environmentLabel: string | undefined;
   removeWorktree?: ((path: string) => void) | undefined;
 }) {
+  const privateLabel = usePrivacyLabel();
   return (
     <>
       {report.entries.map((entry, index) => {
+        const folder =
+          entry.threadId === null || report.maintenance !== undefined
+            ? entry.path
+            : entry.path?.split(/[\\/]/).findLast(Boolean);
         const name =
           entry.kind === "worktree"
-            ? ((entry.threadId === null || report.maintenance !== undefined
-                ? entry.path
-                : entry.path?.split(/[\\/]/).findLast(Boolean)) ?? "Worktrees")
+            ? entry.path && folder
+              ? privateLabel("Folder", entry.path, folder)
+              : "Worktrees"
             : entry.kind === "logs"
               ? "Rotated logs"
               : "Browser artifacts";
@@ -222,7 +223,9 @@ function CleanupResults({
               <span
                 className={`wrap-anywhere ${entry.outcome === "failed" ? "text-destructive" : ""}`}
               >
-                {entry.threadTitle && entry.threadTitle !== name ? `${entry.threadTitle}. ` : ""}
+                {entry.threadTitle && entry.threadTitle !== name
+                  ? `${privateLabel("Chat", entry.threadId ?? entry.threadTitle, entry.threadTitle)}. `
+                  : ""}
                 {entry.reason}
               </span>
             }
@@ -273,8 +276,10 @@ function CleanupResults({
 
 function CleanupSection() {
   const nowMs = useNowMinuteMs();
-  const { connectedEnvironments } = useSettingsScope();
-  const [pending, setPending] = useState(false);
+  const namesHidden = usePrivacyMode();
+  const connectedEnvironments = usePrivateComputers(useSettingsScope().connectedEnvironments);
+  // "delete", or a maintenance action and the computer it runs on.
+  const [pending, setPending] = useState<string | null>(null);
   const run = useAtomCommand(serverEnvironment.runStorageCleanup);
   const supported = connectedEnvironments.filter(
     (environment) => environment.serverConfig?.environment.capabilities.storageCleanupRun === true,
@@ -328,14 +333,26 @@ function CleanupSection() {
     );
   });
   if (supported.length === 0) return null;
+  // What an action did can name the worktree it removed.
+  const lastAction = ({ maintenance, bytesFreed }: StorageCleanupReport) =>
+    maintenance?.message === undefined
+      ? `${formatBytes(bytesFreed)} recovered.`
+      : namesHidden
+        ? ""
+        : maintenance.message;
   const summaries = supported.map((environment) => {
     const query = state.find((entry) => entry.environmentId === environment.environmentId);
     const report = query?.report ?? null;
+    // A review replaces the last run's report, with nothing in it that was done.
+    const onlyReviewed =
+      report?.maintenance !== undefined && report.maintenance.message === undefined;
     return {
       environment,
       report,
       description: report
-        ? `Last run ${formatRelativeTimeLabel(report.finishedAt, nowMs)}. ${formatBytes(report.bytesFreed)} recovered.${report.counts.failed > 0 ? ` ${report.counts.failed} ${report.counts.failed === 1 ? "item" : "items"} couldn't be removed.` : ""}`
+        ? onlyReviewed
+          ? `Storage reviewed ${formatRelativeTimeLabel(report.finishedAt, nowMs)}. Nothing was deleted.`
+          : `Last run ${formatRelativeTimeLabel(report.finishedAt, nowMs)}. ${lastAction(report)}${report.counts.failed > 0 ? ` ${report.counts.failed} ${report.counts.failed === 1 ? "item" : "items"} couldn't be removed.` : ""}`
         : query?.failed
           ? "Could not load the last run."
           : query?.loading
@@ -345,7 +362,7 @@ function CleanupSection() {
   });
   const deleteNow = async () => {
     if (pending) return;
-    setPending(true);
+    setPending("delete");
     try {
       await Promise.all(
         supported
@@ -368,13 +385,13 @@ function CleanupSection() {
               toastManager.add({
                 type: "error",
                 title: `Could not run cleanup on ${environment.label}`,
-                description: String(squashAtomCommandFailure(result)),
+                description: failureMessage(squashAtomCommandFailure(result), "Try again."),
               });
             }
           }),
       );
     } finally {
-      setPending(false);
+      setPending(null);
     }
   };
   const maintenance = async (
@@ -382,20 +399,27 @@ function CleanupSection() {
     input: StorageCleanupInput,
   ) => {
     if (pending) return;
-    setPending(true);
+    setPending(`${input.action}:${environmentId}`);
     try {
       const result = await run({ environmentId, input });
       if (result._tag === "Success") {
-        if (result.value.maintenance?.message)
-          toastManager.add({ type: "success", title: result.value.maintenance.message });
+        const message = result.value.maintenance?.message;
+        const { path } = input;
+        if (message)
+          toastManager.add({
+            type: "success",
+            title: path
+              ? message.replace(path, () => privateNameNow("Folder", path, path))
+              : message,
+          });
       } else if (!isAtomCommandInterrupted(result))
         toastManager.add({
           type: "error",
-          title: "Storage maintenance failed",
-          description: String(squashAtomCommandFailure(result)),
+          title: "Could not finish this cleanup",
+          description: failureMessage(squashAtomCommandFailure(result), "Try again."),
         });
     } finally {
-      setPending(false);
+      setPending(null);
     }
   };
   return (
@@ -421,10 +445,10 @@ function CleanupSection() {
               <Button
                 variant="outline"
                 size="sm"
-                disabled={pending || !hasRules || !state.some((entry) => entry.allowed)}
+                disabled={pending !== null || !hasRules || !state.some((entry) => entry.allowed)}
                 onClick={() => void deleteNow()}
               >
-                {pending ? "Deleting…" : "Delete now"}
+                {pending === "delete" ? "Deleting…" : "Delete now"}
               </Button>
             }
           />
@@ -439,7 +463,7 @@ function CleanupSection() {
               );
               const review = query?.report?.maintenance;
               const database = review?.database;
-              const disabled = pending || !query?.allowed;
+              const disabled = pending !== null || !query?.allowed;
               return (
                 <Fragment key={environment.environmentId}>
                   <SettingsRow
@@ -454,7 +478,9 @@ function CleanupSection() {
                           void maintenance(environment.environmentId, { action: "preview" })
                         }
                       >
-                        {pending ? "Working…" : "Review storage"}
+                        {pending === `preview:${environment.environmentId}`
+                          ? "Working…"
+                          : "Review storage"}
                       </Button>
                     }
                   />
@@ -462,7 +488,11 @@ function CleanupSection() {
                     <>
                       <SettingsRow
                         title="Cancel stale queued runs"
-                        description={`${review.staleQueuedRunCount} stale queued runs. Cancelling keeps their messages visible in conversation history.`}
+                        description={
+                          review.staleQueuedRunCount === 1
+                            ? "1 stale queued run. Cancelling keeps its message visible in conversation history."
+                            : `${review.staleQueuedRunCount} stale queued runs. Cancelling keeps their messages visible in conversation history.`
+                        }
                         control={
                           <Button
                             variant="outline"
@@ -475,7 +505,7 @@ function CleanupSection() {
                               })
                             }
                           >
-                            Cancel {review.staleQueuedRunCount} queued runs
+                            {`Cancel ${review.staleQueuedRunCount} queued ${review.staleQueuedRunCount === 1 ? "run" : "runs"}`}
                           </Button>
                         }
                       />
@@ -484,7 +514,7 @@ function CleanupSection() {
                         description={
                           database
                             ? `Database: ${formatBytes(database.databaseBytes)}. Free pages: ${formatBytes(database.freelistBytes)}. WAL: ${formatBytes(database.walBytes)}. Estimated gain: up to ${formatBytes(database.estimatedGainBytes)}. Free disk: ${formatBytes(database.freeDiskBytes)}; required: ${formatBytes(database.requiredFreeBytes)} (includes temporary database copies and a safety margin). ${database.mode === "vacuum" ? "Rebuilds the database" : "Reclaims incremental free pages"} while writes wait. History is preserved.`
-                            : "Database space information is unavailable. Refresh the preview to retry."
+                            : "The space the database uses could not be read. Refresh the preview."
                         }
                         control={
                           <Button
@@ -498,7 +528,9 @@ function CleanupSection() {
                               })
                             }
                           >
-                            {pending ? "Working…" : "Reclaim space"}
+                            {pending === `reclaim-space:${environment.environmentId}`
+                              ? "Working…"
+                              : "Reclaim space"}
                           </Button>
                         }
                       />

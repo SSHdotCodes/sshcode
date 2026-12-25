@@ -8,6 +8,7 @@ import {
   initializePendingUserInputDraft,
   pendingUserInputAnswersForSend,
   promptAfterPendingUserInputSubmit,
+  promptHoldsSentAnswer,
   carryUnsentAnswersIntoPrompt,
   countAnsweredPendingUserInputQuestions,
   derivePendingUserInputProgress,
@@ -564,5 +565,22 @@ describe("composer text across question transitions", () => {
     expect(promptAfterPendingUserInputSubmit("new typing", "answer")).toBe("new typing");
     const text = "Review @AGENTS.md with $review ";
     expect(promptAfterPendingUserInputSubmit(text, text)).toBe("@AGENTS.md $review ");
+    // A code comment added while the answer was on its way.
+    const chip = "[a.ts L1](t3-context://v1/review-comment/review-comment_1)";
+    expect(promptAfterPendingUserInputSubmit(`answer ${chip} `, "answer")).toBe(`${chip} `);
+  });
+
+  it("knows a sent answer in the draft from words that were not sent", () => {
+    const chip = "[a.ts L1](t3-context://v1/review-comment/review-comment_1)";
+    for (const answers of [{ how: "slowly" }, { how: ["Fast", "slowly"] }]) {
+      expect(promptHoldsSentAnswer("slowly ", answers)).toBe(true);
+      // A code comment added to the chat while the question was open.
+      expect(promptHoldsSentAnswer(`slowly ${chip} `, answers)).toBe(true);
+      expect(promptHoldsSentAnswer("slowly but surely", answers)).toBe(false);
+      expect(promptHoldsSentAnswer("", answers)).toBe(false);
+    }
+    expect(promptAfterPendingUserInputSubmit(`slowly ${chip} `, `slowly ${chip} `)).toBe(
+      `${chip} `,
+    );
   });
 });

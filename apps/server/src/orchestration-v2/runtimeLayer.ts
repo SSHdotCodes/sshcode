@@ -3,6 +3,7 @@ import * as AccountLoadService from "../provider/AccountLoadService.ts";
 import * as ProviderCredentials from "../provider/ProviderCredentials.ts";
 import * as ChatVisitLog from "./ChatVisitLog.ts";
 import * as LiveProgress from "../liveProgress/LiveProgress.ts";
+import * as ForgetDeletedChats from "../sessionBoxes/ForgetDeletedChats.ts";
 import * as EventLogCompaction from "./EventLogCompaction.ts";
 import * as ProviderHealthReactor from "./ProviderHealthReactor.ts";
 import * as ProviderRecentUseReactor from "./ProviderRecentUseReactor.ts";
@@ -168,6 +169,7 @@ const layerProviderSessionManagerProvided = ProviderSessionManager.layer.pipe(
       IdAllocator.layer,
       layerProviderEventIngestorProvided,
       ProjectionStore.layer,
+      SharedSkills.layer,
       // Keep-warm restores reopen idle chats with their turn's runtime policy.
       layerRuntimePolicyProvided,
     ),
@@ -510,6 +512,7 @@ export const layerProduction = Layer.mergeAll(
     Layer.provide(Layer.merge(layerOrchestratorProvided, ProjectionStore.layer)),
   ),
   LiveProgress.layerReactor.pipe(Layer.provide(layerOrchestratorProvided)),
+  ForgetDeletedChats.layer.pipe(Layer.provide(layerOrchestratorProvided)),
   ProviderHealthReactor.layer.pipe(Layer.provide(layerOrchestratorProvided)),
   ProviderRecentUseReactor.layer,
   layerAccountLoad,

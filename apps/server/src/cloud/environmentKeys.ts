@@ -33,6 +33,12 @@ const KEY_PAIR_RESOURCE = "environment signing key pair";
 const keyPairDecodeError = (cause: unknown): ServerSecretStore.SecretStoreDecodeError =>
   new ServerSecretStore.SecretStoreDecodeError({ resource: KEY_PAIR_RESOURCE, cause });
 
+const isSecretStoreDecodeError = Schema.is(ServerSecretStore.SecretStoreDecodeError);
+
+/** The key file is there but cannot be used, as after a crash that left it empty. */
+export const isDamagedEnvironmentKeyPair = (cause: unknown): boolean =>
+  isSecretStoreDecodeError(cause) && cause.resource === KEY_PAIR_RESOURCE;
+
 const keyPairEncodeError = (cause: unknown): ServerSecretStore.SecretStoreEncodeError =>
   new ServerSecretStore.SecretStoreEncodeError({ resource: KEY_PAIR_RESOURCE, cause });
 

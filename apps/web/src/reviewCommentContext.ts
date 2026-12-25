@@ -56,6 +56,8 @@ export function formatReviewCommentFence(language: string, contents: string): st
   return [`${fence}${language}`, contents.trimEnd(), fence].join("\n");
 }
 
+export const fileCommentSectionId = (filePath: string) => `file:${filePath}`;
+
 export function buildFileReviewComment(input: {
   id: string;
   filePath: string;
@@ -69,7 +71,7 @@ export function buildFileReviewComment(input: {
   const selectedLines = input.contents.split("\n").slice(startLine - 1, endLine);
   return {
     id: input.id,
-    sectionId: `file:${input.filePath}`,
+    sectionId: fileCommentSectionId(input.filePath),
     sectionTitle: "File comment",
     filePath: input.filePath,
     startIndex: startLine - 1,
@@ -217,13 +219,71 @@ function getDiffReviewSelectionPoint(
   return null;
 }
 
+/** Where the lines of a comment stand now, after an agent added or removed some above them. */
+function findMovedSelection(
+  fileDiff: FileDiffMetadata,
+  includeExpandedContext: boolean,
+  comment: ReviewCommentContext,
+  selection: ReviewCommentSelection,
+): SelectedLineRange {
+  const [header = "", ...quoted] = comment.diff.split("\n");
+  const quote = quoted.join("\n");
+  const quoteOf = (lines: ReadonlyArray<DiffReviewLine>) =>
+    lines.map((line) => `${getDiffChangeMarker(line.change)}${line.content}`).join("\n");
+  const indexes = [
+    findDiffReviewLineIndex(fileDiff, selection.start, selection.side, includeExpandedContext),
+    findDiffReviewLineIndex(fileDiff, selection.end, selection.endSide, includeExpandedContext),
+  ];
+  const startIndex = Math.min(...indexes);
+  const inPlace =
+    startIndex >= 0 &&
+    quoteOf(
+      buildDiffReviewLines(fileDiff, includeExpandedContext, {
+        startIndex,
+        endIndex: Math.max(...indexes),
+      }),
+    ) === quote;
+  const oldStart = /^@@ -(\d+),\d+ \+(\d+),\d+ @@$/.exec(header);
+  if (inPlace || oldStart === null) return selection;
+
+  const wasAt = Number(quoted[0]?.startsWith("-") ? oldStart[1] : oldStart[2]);
+  const rows = buildDiffReviewLines(fileDiff, includeExpandedContext);
+  let moved: { readonly distance: number; readonly range: SelectedLineRange } | null = null;
+  for (let index = 0; index + quoted.length <= rows.length; index += 1) {
+    const first = rows[index]!;
+    if (`${getDiffChangeMarker(first.change)}${first.content}` !== quoted[0]) continue;
+    const lines = rows.slice(index, index + quoted.length);
+    if (quoteOf(lines) !== quote) continue;
+    const top = getDiffReviewSelectionPoint(first);
+    const bottom = getDiffReviewSelectionPoint(lines.at(-1)!);
+    if (!top || !bottom) continue;
+    const distance = Math.abs(top.lineNumber - wasAt);
+    if (moved && moved.distance <= distance) continue;
+    // Marked from the bottom up, a comment stands at the top of its lines.
+    const upwards = selection.side === selection.endSide && selection.start > selection.end;
+    const [start, end] = upwards ? [bottom, top] : [top, bottom];
+    moved = {
+      distance,
+      range: {
+        start: start.lineNumber,
+        side: start.side,
+        end: end.lineNumber,
+        endSide: end.side,
+      },
+    };
+  }
+  // Lines that were changed are nowhere: the comment stays at their number.
+  return moved?.range ?? selection;
+}
+
 export function restoreDiffReviewCommentRange(
   fileDiff: FileDiffMetadata,
   comment: ReviewCommentContext,
 ): SelectedLineRange | null {
-  if (comment.selection) return comment.selection;
-
   const includeExpandedContext = !fileDiff.isPartial;
+  if (comment.selection)
+    return findMovedSelection(fileDiff, includeExpandedContext, comment, comment.selection);
+
   const startLine = buildDiffReviewLines(fileDiff, includeExpandedContext, {
     startIndex: comment.startIndex,
     endIndex: comment.startIndex,
@@ -239,12 +299,13 @@ export function restoreDiffReviewCommentRange(
   const start = getDiffReviewSelectionPoint(startLine);
   const end = getDiffReviewSelectionPoint(endLine);
   if (!start || !end) return null;
-  return {
+  // Back from a sent message, a comment only knows how many lines down the diff it stood.
+  return findMovedSelection(fileDiff, includeExpandedContext, comment, {
     start: start.lineNumber,
     side: start.side,
     end: end.lineNumber,
     endSide: end.side,
-  };
+  });
 }
 
 function findDiffReviewLineIndex(
@@ -459,8 +520,9 @@ export function buildReviewCommentRenderablePatch(comment: ReviewCommentContext)
   if ((comment.fenceLanguage ?? "diff") !== "diff") {
     return "";
   }
-  const diff = comment.diff.trim();
-  if (diff.length === 0) {
+  // Only line breaks: a comment can be on a blank line, which the diff holds as one space.
+  const diff = comment.diff.replace(/^\s*\n|\n+$/g, "");
+  if (!diff.trim()) {
     return "";
   }
   if (diff.startsWith("diff --git ")) {

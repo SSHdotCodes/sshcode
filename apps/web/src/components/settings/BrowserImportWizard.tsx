@@ -319,8 +319,8 @@ function FullDiskAccessStep({
         {!permission.isReady(["fullDiskAccess"]) ? (
           <p className="mt-3 text-xs text-muted-foreground">
             {stillRequired
-              ? "Access is still required. Quit and reopen SSHCode if you just allowed it, then retry the import."
-              : "If access doesn't update after you allow it, quit and reopen SSHCode, then retry the import."}
+              ? "Access is still required. Quit and reopen SSHCode if you just allowed it, then try the import again."
+              : "If access doesn't update after you allow it, quit and reopen SSHCode, then try the import again."}
           </p>
         ) : null}
       </DialogPanel>

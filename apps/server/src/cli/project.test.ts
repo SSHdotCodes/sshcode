@@ -2,6 +2,8 @@ import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 // @effect-diagnostics nodeBuiltinImport:off - CLI integration uses temporary Node paths.
 import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import type * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -17,11 +19,14 @@ import {
 } from "@t3tools/contracts";
 import * as NetService from "@t3tools/shared/Net";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as References from "effect/References";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { Command } from "effect/cli";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -38,6 +43,10 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import {
+  makePersistedServerRuntimeState,
+  persistServerRuntimeState,
+} from "../serverRuntimeState.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import {
   ProjectLiveServerDeclaredResponseError,
@@ -153,6 +162,67 @@ it.effect("adds, renames, and removes projects through the V2 project CLI domain
     yield* runCli(["project", "remove", added?.id ?? "", "--base-dir", baseDir]);
     assert.deepEqual((yield* readProjects(baseDir)).projects, []);
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "waits for a running server that needs a minute to remove a project with many chats",
+  () =>
+    Effect.gen(function* () {
+      const baseDir = makeTempDir("t3-v2-project-live-");
+      const project = {
+        id: "project-with-many-chats",
+        title: "Many chats",
+        workspaceRoot: "/many-chats",
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: "2026-09-04T12:00:00.000Z",
+        updatedAt: "2026-09-04T12:00:00.000Z",
+        deletedAt: null,
+      };
+      const removing = yield* Deferred.make<NodeHttp.ServerResponse>();
+      const server = yield* Effect.acquireRelease(
+        Effect.callback<NodeHttp.Server>((resume) => {
+          const server = NodeHttp.createServer((request, response) => {
+            response.setHeader("content-type", "application/json");
+            if (request.url === "/api/projects/mutate") {
+              Deferred.doneUnsafe(removing, Effect.succeed(response));
+              return;
+            }
+            response.end(JSON.stringify({ projects: [project], updatedAt: project.updatedAt }));
+          });
+          server.listen(0, "127.0.0.1", () => resume(Effect.succeed(server)));
+        }),
+        (server) =>
+          Effect.sync(() => {
+            server.close();
+            server.closeAllConnections();
+          }),
+      );
+      const address = server.address();
+      if (address === null || typeof address === "string") return assert.fail("Expected a port");
+      const config = yield* makeConfig(baseDir);
+      yield* persistServerRuntimeState({
+        path: config.serverRuntimeStatePath,
+        state: yield* makePersistedServerRuntimeState({
+          config: { host: "127.0.0.1", devUrl: undefined },
+          port: address.port,
+        }),
+      });
+
+      const command = yield* runCli([
+        "project",
+        "remove",
+        project.id,
+        "--force",
+        "--base-dir",
+        baseDir,
+      ]).pipe(Effect.forkScoped);
+      const response = yield* Deferred.await(removing);
+      yield* TestClock.adjust("1 minute");
+      response.end(JSON.stringify({ ...project, deletedAt: project.updatedAt }));
+
+      yield* Fiber.join(command);
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 const makeProjectLookupFixture = Effect.fn("ProjectCliTest.makeProjectLookupFixture")(function* () {
@@ -349,6 +419,53 @@ it.layer(NodeServices.layer)("project deletion with native V2 threads", (it) => 
       }),
   );
 });
+
+it.effect("waits for a running server that takes its time to remove a project's chats", () =>
+  Effect.gen(function* () {
+    const { baseDir, project } = yield* makeProjectLookupFixture();
+    const removing = yield* Deferred.make<NodeHttp.ServerResponse>();
+    const server = yield* Effect.acquireRelease(
+      Effect.callback<NodeHttp.Server>((resume) => {
+        const server = NodeHttp.createServer((request, response) => {
+          if (request.url === "/api/projects/mutate") {
+            Deferred.doneUnsafe(removing, Effect.succeed(response));
+            return;
+          }
+          response.setHeader("content-type", "application/json");
+          response.end(JSON.stringify({ projects: [project], updatedAt: project.updatedAt }));
+        });
+        server.listen(0, "127.0.0.1", () => resume(Effect.succeed(server)));
+      }),
+      (server) =>
+        Effect.sync(() => {
+          server.closeAllConnections();
+          server.close();
+        }),
+    );
+    const config = yield* makeConfig(baseDir);
+    yield* persistServerRuntimeState({
+      path: config.serverRuntimeStatePath,
+      state: yield* makePersistedServerRuntimeState({
+        config,
+        port: (server.address() as NodeNet.AddressInfo).port,
+      }),
+    });
+
+    const command = yield* runCli([
+      "project",
+      "remove",
+      project.id,
+      "--force",
+      "--base-dir",
+      baseDir,
+    ]).pipe(Effect.forkChild);
+    const response = yield* Deferred.await(removing);
+    yield* TestClock.adjust("1 minute");
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify(project));
+    yield* Fiber.join(command);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
 it.layer(NodeServices.layer)("project lookup with unavailable workspaces", (it) => {
   it.effect.each(["id", "stored path"] as const)(

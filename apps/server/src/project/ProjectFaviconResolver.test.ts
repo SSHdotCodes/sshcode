@@ -10,6 +10,7 @@ import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
+import { startCpuTimer } from "@t3tools/shared/testing/cpuTime";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
 import * as T3ProjectFileLoader from "./T3ProjectFileLoader.ts";
@@ -240,6 +241,31 @@ it.layer(layerTest)("ProjectFaviconResolverLive", (it) => {
       }),
     );
 
+    it.effect("reads only the beginning of a huge page", () =>
+      Effect.gen(function* () {
+        const resolver = yield* ProjectFaviconResolver.ProjectFaviconResolver;
+        const path = yield* Path.Path;
+        const filler = "x".repeat(1024 * 1024);
+        const atTop = yield* makeTempDir;
+        yield* writeTextFile(atTop, "brand/logo.svg", "<svg/>");
+        yield* writeTextFile(
+          atTop,
+          "index.html",
+          `<title>é</title><link rel="icon" href="/brand/logo.svg">${filler}`,
+        );
+        expect(yield* resolver.resolvePath(atTop)).toBe(path.join(atTop, "brand/logo.svg"));
+
+        const farDown = yield* makeTempDir;
+        yield* writeTextFile(farDown, "brand/logo.svg", "<svg/>");
+        yield* writeTextFile(
+          farDown,
+          "index.html",
+          `${filler}<link rel="icon" href="/brand/logo.svg">`,
+        );
+        expect(yield* resolver.resolvePath(farDown)).toBeNull();
+      }),
+    );
+
     it.effect("resolves percent-encoded local icon hrefs", () =>
       Effect.gen(function* () {
         const resolver = yield* ProjectFaviconResolver.ProjectFaviconResolver;
@@ -353,9 +379,9 @@ it.layer(layerTest)("ProjectFaviconResolverLive", (it) => {
           `<!doctype html><html><head><title>guide</title></head><body>\n${filler.repeat(1200)}</body></html>`,
         );
 
-        const startedAt = performance.now();
+        const spent = startCpuTimer();
         const resolved = yield* resolver.resolvePath(cwd);
-        const elapsedMs = performance.now() - startedAt;
+        const elapsedMs = spent();
 
         expect(resolved).toBeNull();
         expect(elapsedMs).toBeLessThan(5_000);
@@ -502,16 +528,14 @@ it.layer(layerTest)("ProjectFaviconResolverLive", (it) => {
         const cause = PlatformError.systemError({
           _tag: "PermissionDenied",
           module: "FileSystem",
-          method: "readFileString",
+          method: "stream",
           pathOrDescriptor: sourcePath,
         });
         const resolver = yield* makeResolverWithFileSystem(
           FileSystem.FileSystem.of({
             ...fileSystem,
-            readFileString: (filePath, options) =>
-              filePath === sourcePath
-                ? Effect.fail(cause)
-                : fileSystem.readFileString(filePath, options),
+            stream: (filePath, options) =>
+              filePath === sourcePath ? Stream.fail(cause) : fileSystem.stream(filePath, options),
           }),
         );
 

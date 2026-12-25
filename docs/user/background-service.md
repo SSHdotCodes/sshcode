@@ -91,7 +91,7 @@ that session open.
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | `linger-unavailable`                    | Run `loginctl show-user "$(id -un)" --property=Linger` and check that systemd-logind is available.                             |
 | `user-manager-unavailable`              | Run `systemctl --user status` in a login session for the service user; check your distribution's systemd user-session support. |
-| `service-disabled` or `service-stopped` | Read the log and `systemctl --user status t3code.service`, then use the repair command printed by SSHCode.                     |
+| `service-disabled` or `service-stopped` | Read the log, on Linux also `systemctl --user status t3code.service`, then use the repair command printed by SSHCode.          |
 | `restart-pending`                       | A newer version is installed but the service still runs the previous one. Run `sshcode service restart`.                       |
 
 On macOS, check **System Settings → General → Login Items** if the service no

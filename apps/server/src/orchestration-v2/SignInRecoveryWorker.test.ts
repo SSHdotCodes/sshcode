@@ -46,7 +46,7 @@ describe("sign-in recovery", () => {
     expect(first).toMatchObject({
       type: "message.dispatch",
       threadId,
-      text: "You're signed in again. Continue the task from where it stopped; this is not a request for a status update.",
+      text: "The account works again. Continue the task from where it stopped; this is not a request for a status update.",
       dispatchMode: { type: "queue_after_active" },
       createdBy: "user",
       creationSource: "server",
@@ -357,6 +357,179 @@ describe("sign-in recovery revalidation", () => {
         // Snooze only moves a chat down and mutes it, so a snoozed chat still resumes.
         change === "unchanged" || change === "expired snooze" || change === "snooze" ? 1 : 0,
       );
+    }),
+  );
+});
+
+describe("sign-in recovery of the other programs", () => {
+  const instanceId = ProviderInstanceId.make("grok_work");
+  const threadId = ThreadId.make("grok-signed-out");
+  const ready = {
+    instanceId,
+    driver: "grok",
+    enabled: true,
+    installed: true,
+    status: "ready",
+    auth: { status: "authenticated" },
+  };
+  const mark = { recentFailure: { kind: "authentication_error" } };
+
+  const setup = (input: { readonly answers: boolean | "no text" }) =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const stop = {
+        threadId,
+        runId: RunId.make("grok-run"),
+        providerInstanceId: instanceId,
+        modelSelection: { instanceId, model: "grok-5" },
+        completedAt: now,
+      };
+      const state = {
+        provider: { ...ready, ...mark } as Record<string, unknown>,
+        autoResume: true,
+        answers: input.answers,
+        /** Whether a continued chat starts working, as it does unless something else is wrong. */
+        starts: true,
+      };
+      const asked: Array<string> = [];
+      const steps: Array<string> = [];
+      const sweep = yield* makeSweep.pipe(
+        Effect.provideService(ProjectionStore.ProjectionStoreV2, {
+          getSignedOutStops: (options: { readonly failureClass?: string }) =>
+            Effect.succeed(options.failureClass === "authentication_error" ? [stop] : []),
+          getThreadShell: () =>
+            Effect.succeed({
+              id: threadId,
+              lineage: { relationshipToParent: null },
+              creationSource: "web",
+              latestRunId: stop.runId,
+              providerInstanceId: instanceId,
+              modelSelection: stop.modelSelection,
+              status:
+                state.starts && steps.some((step) => step.startsWith("signin-resume:"))
+                  ? "running"
+                  : "failed",
+              pendingRuntimeRequest: null,
+              archivedAt: null,
+              deletedAt: null,
+              settledOverride: null,
+            }),
+        } as never),
+        Effect.provideService(ThreadManagement.ThreadManagementService, {
+          dispatch: (command: { readonly commandId: string }) =>
+            Effect.sync(() => void steps.push(command.commandId)),
+        } as never),
+        Effect.provideService(ServerSettings.ServerSettingsService, {
+          getSettings: Effect.sync(() => ({ autoResumeLimitedThreads: state.autoResume })),
+        } as never),
+        Effect.provideService(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+          listInstances: Effect.succeed([{ instanceId, driverKind: "grok" }]),
+          getInstance: () =>
+            Effect.succeed({
+              instanceId,
+              driverKind: "grok",
+              enabled: true,
+              textGeneration: {
+                rewriteProse: ({
+                  modelSelection,
+                }: {
+                  readonly modelSelection: { readonly model: string };
+                }) =>
+                  Effect.suspend(() => {
+                    asked.push(modelSelection.model);
+                    return state.answers === true ? Effect.succeed("OK") : Effect.fail("refused");
+                  }),
+              },
+            }),
+        } as never),
+        Effect.provideService(ProviderRegistry, {
+          getProviders: Effect.sync(() => [
+            {
+              ...state.provider,
+              ...(input.answers === "no text" ? { supportsTextGeneration: false } : {}),
+            },
+          ]),
+        } as never),
+        Effect.provideService(ProviderSessionManager.ProviderSessionManagerV2, {
+          closeIdleInstance: (id: string) => Effect.sync(() => void steps.push(`close:${id}`)),
+        } as never),
+        Effect.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-sign-in-others-" }).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      );
+      const minutes = (count: number) =>
+        Effect.forEach(
+          Array.from({ length: count }),
+          () => TestClock.adjust("1 minute").pipe(Effect.andThen(sweep())),
+          { discard: true },
+        );
+      return { state, asked, steps, minutes };
+    });
+  const continued = [`close:${instanceId}`, `signin-resume:${threadId}:grok-run`];
+
+  it.effect("continues a stopped chat once its account works, on a fresh process", () =>
+    Effect.gen(function* () {
+      const { state, asked, steps, minutes } = yield* setup({ answers: true });
+      // A night signed out asks the provider nothing.
+      yield* minutes(90);
+      expect(asked).toEqual([]);
+      expect(steps).toEqual([]);
+      // Signed in again: the next look asks once, on the chat's own model, and continues it.
+      state.provider = ready;
+      yield* minutes(1);
+      expect(asked).toEqual(["grok-5"]);
+      expect(steps).toEqual(continued);
+    }),
+  );
+
+  it.effect("waits while the account only looks fine but still refuses", () =>
+    Effect.gen(function* () {
+      const { state, asked, steps, minutes } = yield* setup({ answers: false });
+      state.provider = ready;
+      yield* minutes(20);
+      expect(steps).toEqual([]);
+      // Less and less often: after 2, 7 and 17 minutes.
+      expect(asked).toHaveLength(3);
+      state.answers = true;
+      yield* minutes(15);
+      expect(steps).toEqual(continued);
+    }),
+  );
+
+  it.effect("takes a program that cannot write a line at its word", () =>
+    Effect.gen(function* () {
+      const { state, asked, steps, minutes } = yield* setup({ answers: "no text" });
+      yield* minutes(5);
+      expect(steps).toEqual([]);
+      state.provider = ready;
+      yield* minutes(1);
+      expect(asked).toEqual([]);
+      expect(steps).toEqual(continued);
+    }),
+  );
+
+  it.effect("stops asking about a chat it already continued twice", () =>
+    Effect.gen(function* () {
+      const { state, asked, steps, minutes } = yield* setup({ answers: true });
+      state.provider = ready;
+      state.starts = false;
+      yield* minutes(60);
+      expect(steps).toEqual([...continued, ...continued]);
+      expect(asked).toHaveLength(2);
+    }),
+  );
+
+  it.effect("leaves the chats alone with the setting off or nobody signed in", () =>
+    Effect.gen(function* () {
+      const { state, steps, minutes } = yield* setup({ answers: true });
+      state.provider = { ...ready, auth: { status: "unauthenticated" } };
+      yield* minutes(5);
+      state.provider = ready;
+      state.autoResume = false;
+      yield* minutes(5);
+      expect(steps).toEqual([]);
     }),
   );
 });

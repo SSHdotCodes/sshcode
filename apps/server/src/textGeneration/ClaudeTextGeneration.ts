@@ -131,7 +131,12 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         (acc, chunk) => acc + chunk,
       ),
       Effect.mapError((cause) =>
-        normalizeCliError("claude", operation, cause, "Failed to collect process output"),
+        normalizeCliError(
+          "claude",
+          operation,
+          cause,
+          "Claude's answer could not be read. Try again.",
+        ),
       ),
     );
 
@@ -175,7 +180,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     const jsonSchemaStr = yield* encodeJsonForOperation(
       operation,
       toJsonSchemaObject(outputSchemaJson),
-      "Failed to encode structured output schema.",
+      "Claude could not be asked for this text. Try again.",
     );
     const caps = getClaudeCatalogModelCapabilities(catalog, resolvedModelSelection.model);
     const descriptors = getProviderOptionDescriptors({
@@ -210,7 +215,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     const settingsJson = yield* encodeJsonForOperation(
       operation,
       settings,
-      "Failed to encode Claude CLI settings.",
+      "Claude could not be asked for this text. Try again.",
     );
 
     const runClaudeCommand = Effect.fn("runClaudeJson.runClaudeCommand")(function* () {
@@ -222,7 +227,12 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
               .makeTempDirectoryScoped({ prefix: "t3code-claude-title-" })
               .pipe(
                 Effect.mapError((cause) =>
-                  normalizeCliError("claude", operation, cause, "Failed to create title directory"),
+                  normalizeCliError(
+                    "claude",
+                    operation,
+                    cause,
+                    "Claude could not be started. Check that the disk is not full, then try again.",
+                  ),
                 ),
               )
           : cwd;
@@ -230,7 +240,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       if (briefing && managedMcpConfig)
         return yield* new TextGenerationError({
           operation,
-          detail: "The managed Claude profile does not support an isolated tool-free summary.",
+          detail: "This Claude account cannot write summaries. Pick another model in Settings.",
         });
       const environment = yield* launchEnvironment(claudeEnvironment);
       // Structured JSON output (and any thinking tokens) regularly exceed 300 tokens
@@ -298,7 +308,12 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         .spawn(command)
         .pipe(
           Effect.mapError((cause) =>
-            normalizeCliError("claude", operation, cause, "Failed to spawn Claude CLI process"),
+            normalizeCliError(
+              "claude",
+              operation,
+              cause,
+              "Claude could not be started. Try again.",
+            ),
           ),
         );
 
@@ -308,7 +323,12 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           readStreamAsString(operation, child.stderr),
           child.exitCode.pipe(
             Effect.mapError((cause) =>
-              normalizeCliError("claude", operation, cause, "Failed to read Claude CLI exit code"),
+              normalizeCliError(
+                "claude",
+                operation,
+                cause,
+                "Claude stopped unexpectedly. Try again.",
+              ),
             ),
           ),
         ],
@@ -325,8 +345,8 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           operation,
           detail:
             detail.length > 0
-              ? `Claude CLI command failed: ${detail}`
-              : `Claude CLI command failed with code ${exitCode}.`,
+              ? `Claude stopped with an error: ${detail}`
+              : `Claude stopped with an error (code ${exitCode}). Try again.`,
         });
       }
 
@@ -340,7 +360,10 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         Option.match({
           onNone: () =>
             Effect.fail(
-              new TextGenerationError({ operation, detail: "Claude CLI request timed out." }),
+              new TextGenerationError({
+                operation,
+                detail: "Claude took too long to answer. Try again.",
+              }),
             ),
           onSome: (value) => Effect.succeed(value),
         }),
@@ -353,7 +376,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           Effect.fail(
             new TextGenerationError({
               operation,
-              detail: "Claude CLI returned unexpected output format.",
+              detail: "Claude's answer could not be read. Update Claude, then try again.",
               cause,
             }),
           ),
@@ -383,7 +406,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           Effect.fail(
             new TextGenerationError({
               operation,
-              detail: "Claude returned invalid structured output.",
+              detail: "Claude's answer could not be used. Try again.",
               cause,
             }),
           ),

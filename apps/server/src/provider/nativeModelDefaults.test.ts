@@ -3,11 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { resolveNativeModel } from "./nativeModelDefaults.ts";
 import type { ServerProviderModel } from "@t3tools/contracts";
 
-const makeModel = (
-  slug: string,
-  name: string,
-  aliases?: string[],
-): ServerProviderModel => ({
+const makeModel = (slug: string, name: string, aliases?: string[]): ServerProviderModel => ({
   slug,
   name,
   isCustom: false,

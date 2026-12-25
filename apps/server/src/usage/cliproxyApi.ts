@@ -200,7 +200,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
     const response = yield* decodeApiResponse(raw);
     if (response.status_code < 200 || response.status_code >= 300) {
       return yield* new UsageLimitSourceError({
-        detail: `The provider refused the hub request (HTTP ${response.status_code}).`,
+        detail: `The provider did not give the usage of this account (HTTP ${response.status_code}). Try again later.`,
       });
     }
     return response.body;
@@ -400,7 +400,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
         isUsageLimitSourceError(error)
           ? error
           : new UsageLimitSourceError({
-              detail: "The hub returned an unexpected reset-credit response.",
+              detail: "The answer about the reset could not be read. Refresh to check the limits.",
             }),
       ),
     );

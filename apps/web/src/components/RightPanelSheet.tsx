@@ -18,6 +18,7 @@ export function RightPanelSheet(props: {
       }}
     >
       <SheetPopup
+        aria-label="Side panel"
         transitionDurationMs={props.animationDurationMs}
         side="right"
         showCloseButton={false}

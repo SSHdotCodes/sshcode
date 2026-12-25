@@ -1,6 +1,7 @@
 import {
   EnvironmentId,
   ProjectId,
+  PullRequestOperationError,
   type PullRequestFilesViewedResult,
   type PullRequestRef,
 } from "@t3tools/contracts";
@@ -49,13 +50,24 @@ function answer(state: "unviewed" | "viewed" | "dismissed"): PullRequestFilesVie
 }
 
 let renderer: ReactTestRenderer | null = null;
+let headSha: string | undefined;
+const onOutdated = vi.fn();
+const onReverted = vi.fn();
 
 function Probe(_props: { readonly view: PullRequestFilesViewedView }) {
   return null;
 }
 
 function Surface() {
-  const view = usePullRequestFilesViewed({ environmentId, reference, enabled: true, paths });
+  const view = usePullRequestFilesViewed({
+    environmentId,
+    reference,
+    enabled: true,
+    paths,
+    headSha,
+    onOutdated,
+    onReverted,
+  });
   return <Probe view={view} />;
 }
 
@@ -79,6 +91,9 @@ beforeEach(async () => {
   vi.useFakeTimers();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   host.data = answer("unviewed");
+  headSha = undefined;
+  onOutdated.mockReset();
+  onReverted.mockReset();
   host.refresh.mockReset();
   toastAdd.mockReset();
   setFilesViewed.mockReset().mockResolvedValue(AsyncResult.success(undefined));
@@ -157,5 +172,49 @@ describe("a mark the host has not answered for yet", () => {
 
     expect(view().isViewed("a.ts")).toBe(true);
     expect(view().isStale("a.ts")).toBe(false);
+  });
+});
+
+describe("a press on a diff that is no longer the newest", () => {
+  const sent = (index: number) => setFilesViewed.mock.calls[index]?.[0].input;
+
+  it("names the commit that was on screen when the box was ticked", async () => {
+    headSha = "head-1";
+    await reads("unviewed");
+    view().setViewed("a.ts", true);
+    // The page learns of a push before the press has gone out.
+    headSha = "head-2";
+    await reads("unviewed");
+    view().setViewed("b.ts", true);
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+
+    expect(sent(0)).toMatchObject({
+      files: [{ path: "a.ts", viewed: true }],
+      expectedHeadSha: "head-1",
+    });
+    expect(sent(1)).toMatchObject({
+      files: [{ path: "b.ts", viewed: true }],
+      expectedHeadSha: "head-2",
+    });
+    expect(setFilesViewed).toHaveBeenCalledTimes(2);
+  });
+
+  it("goes back when it is refused, and the new commits are read", async () => {
+    setFilesViewed.mockResolvedValue(
+      AsyncResult.fail(
+        new PullRequestOperationError({
+          operation: "setFilesViewed",
+          reason: "changed",
+          detail: "New commits were pushed after the ones you saw. Look at them, then try again.",
+        }),
+      ),
+    );
+    view().setViewed("a.ts", true);
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+
+    expect(view().isViewed("a.ts")).toBe(false);
+    expect(toastAdd).toHaveBeenCalledOnce();
+    expect(onOutdated).toHaveBeenCalledOnce();
+    expect(onReverted).toHaveBeenCalledExactlyOnceWith([{ path: "a.ts", viewed: true }]);
   });
 });

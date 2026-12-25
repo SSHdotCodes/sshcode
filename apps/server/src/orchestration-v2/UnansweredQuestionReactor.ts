@@ -27,11 +27,19 @@ export const QUESTION_ANSWER_WAIT = Duration.minutes(QUESTION_ANSWER_WAIT_MINUTE
 const WAIT_LABEL = `${QUESTION_ANSWER_WAIT_MINUTES} minutes`;
 
 /**
- * A question still pending this long past the wait when the server starts
- * (it was off or the Mac slept) stays for the user: deciding hours late on
- * their behalf would restart work they may have moved on from.
+ * A question still pending this long past the wait stays for the user: the
+ * server was off, or the Mac slept and the timer fires when it wakes. Deciding
+ * hours late on their behalf would restart work they may have moved on from.
  */
 const STALE_AFTER_WAIT = Duration.hours(1);
+/** An older question is never answered for the user, so a start does not look for it. */
+const ANSWERED_WITHIN = Duration.sum(QUESTION_ANSWER_WAIT, STALE_AFTER_WAIT);
+
+/** How long ago by the clock on the wall, sleep included. */
+const waitedSince = (moment: DateTime.DateTime) =>
+  Effect.map(DateTime.now, (now) =>
+    Duration.millis(DateTime.toEpochMillis(now) - DateTime.toEpochMillis(moment)),
+  );
 
 const RECOMMENDED_LABEL = /\(recommended\)\s*$/i;
 
@@ -90,7 +98,9 @@ export function unansweredQuestionAnswers(
 /**
  * Answers an agent's question with its recommended option when the user lets
  * it wait {@link QUESTION_ANSWER_WAIT}, so the agent carries on instead of
- * sitting blocked, or idle until someone notices. Covers `ask_user` cards and
+ * sitting blocked, or idle until someone notices. The wait starts over while
+ * the user works on the answer (`thread.user-input.keep-open`), and a question
+ * keeps waiting in a chat the user archived or stopped after it. Covers `ask_user` cards and
  * the providers' own blocking questions alike. Approvals, and questions the
  * agent marked important, are never answered.
  * The answer goes through the same response a client sends, so the card shows
@@ -109,17 +119,40 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const scheduled = new Set<RuntimeRequestId>();
 
-  const answer = Effect.fnUntraced(function* (threadId: ThreadId, requestId: RuntimeRequestId) {
-    const { request, item } = yield* projections.getRuntimeResponseContext(threadId, requestId);
-    if (
-      request?.status !== "pending" ||
-      request.kind !== "user_input" ||
-      request.responseCapability.type === "not_resumable" ||
-      item?.type !== "user_input_request" ||
-      item.questions.some(questionWaitsForUser)
-    ) {
-      return;
+  /** The question once its wait is over, or undefined when it needs no answer from here. */
+  const waitOut = Effect.fnUntraced(function* (threadId: ThreadId, requestId: RuntimeRequestId) {
+    while (true) {
+      const { request, item } = yield* projections.getRuntimeResponseContext(threadId, requestId);
+      if (
+        request?.status !== "pending" ||
+        request.kind !== "user_input" ||
+        request.responseCapability.type === "not_resumable" ||
+        item?.type !== "user_input_request" ||
+        item.questions.some(questionWaitsForUser)
+      ) {
+        return undefined;
+      }
+      const waited = yield* waitedSince(DateTime.max(request.createdAt, item.updatedAt));
+      if (Duration.isGreaterThan(waited, ANSWERED_WITHIN)) return undefined;
+      if (!Duration.isLessThan(waited, QUESTION_ANSWER_WAIT)) {
+        // An answer sets the agent to work, so not in a chat the user archived or stopped.
+        const chat = yield* projections.getThreadShell(threadId);
+        const stoppedSince =
+          chat?.status === "interrupted" &&
+          chat.latestRunCompletedAt != null &&
+          DateTime.isLessThan(request.createdAt, chat.latestRunCompletedAt);
+        return chat === null || chat.archivedAt !== null || stoppedSince
+          ? undefined
+          : { request, item };
+      }
+      yield* Effect.sleep(Duration.subtract(QUESTION_ANSWER_WAIT, waited));
     }
+  });
+
+  const answer = Effect.fnUntraced(function* (threadId: ThreadId, requestId: RuntimeRequestId) {
+    const waitedOut = yield* waitOut(threadId, requestId);
+    if (waitedOut === undefined) return;
+    const { request, item } = waitedOut;
     const answers = unansweredQuestionAnswers(item.questions, request.responseCapability.type);
     if (answers === null) return;
     const selectedOptionLabelsByQuestionId = Object.fromEntries(
@@ -144,15 +177,12 @@ const make = Effect.gen(function* () {
   ) {
     if (request.kind !== "user_input" || request.status !== "pending") return;
     if (scheduled.has(request.id)) return;
-    const waited = Duration.millis(
-      DateTime.toEpochMillis(yield* DateTime.now) - DateTime.toEpochMillis(request.createdAt),
-    );
-    if (Duration.isGreaterThan(waited, Duration.sum(QUESTION_ANSWER_WAIT, STALE_AFTER_WAIT))) {
-      return;
-    }
     scheduled.add(request.id);
-    const remaining = Duration.max(Duration.subtract(QUESTION_ANSWER_WAIT, waited), Duration.zero);
-    yield* Effect.sleep(remaining).pipe(
+    // Providers report the request before its card, so the card is first read once this is over.
+    const waited = yield* waitedSince(request.createdAt);
+    yield* Effect.sleep(
+      Duration.max(Duration.subtract(QUESTION_ANSWER_WAIT, waited), Duration.zero),
+    ).pipe(
       Effect.andThen(answer(threadId, request.id)),
       Effect.catchCause((cause) =>
         Effect.logWarning("answering an unanswered question failed", {
@@ -170,9 +200,10 @@ const make = Effect.gen(function* () {
     forkParked(
       Effect.gen(function* () {
         // Questions up to this cursor come from the projection, later ones from the tail.
-        // Runtime recovery already lists every thread with a pending request.
         const afterSequence = yield* eventSink.latestSequence();
-        const threadIds = yield* projections.getRecoveryThreadIds("runtime");
+        const threadIds = yield* projections.getOpenQuestionThreadIds(
+          DateTime.subtractDuration(yield* DateTime.now, ANSWERED_WITHIN),
+        );
         yield* Effect.forEach(
           threadIds,
           (threadId) =>

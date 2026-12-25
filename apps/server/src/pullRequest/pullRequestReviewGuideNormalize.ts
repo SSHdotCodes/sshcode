@@ -1,5 +1,6 @@
 import type { PullRequestReviewGuideExcerpt, PullRequestReviewGuideStop } from "@t3tools/contracts";
 import type { ReviewGuideGenerationResult } from "@t3tools/provider-core/server/textGeneration";
+import { unquoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 
 /** Longest excerpt kept. The reader wants the lines that carry the idea, not the whole hunk. */
 const MAX_EXCERPT_LINES = 25;
@@ -30,6 +31,15 @@ const hunkRange = (start: string, count: string | undefined): LineRange | null =
 };
 
 /**
+ * The file a `--- ` or `+++ ` line names, null for `/dev/null`. Git ends a name holding a space
+ * with a tab, and quotes one holding a quote, a backslash or a control character.
+ */
+const headerPath = (line: string, side: "a" | "b"): string | null => {
+  const path = unquoteGitPatchPath(line.slice(4).replace(/\t$/u, ""));
+  return path.startsWith(`${side}/`) ? path.slice(2) : null;
+};
+
+/**
  * Reads `git diff --name-only -z` and `git diff --unified=0` of the same range. Hunks are keyed
  * by the new path, or the old one for a deleted file, so both sides of a renamed file sit under
  * the name the model sees in `--stat`.
@@ -46,9 +56,9 @@ export function parseReviewGuideChange(nameOnly: string, patch: string): ReviewG
       current = null;
       inHunks = false;
     } else if (!inHunks && line.startsWith("--- ")) {
-      oldPath = line.startsWith("--- a/") ? line.slice(6) : null;
+      oldPath = headerPath(line, "a");
     } else if (!inHunks && line.startsWith("+++ ")) {
-      const path = line.startsWith("+++ b/") ? line.slice(6) : oldPath;
+      const path = headerPath(line, "b") ?? oldPath;
       if (path === null) continue;
       current = hunks.get(path) ?? { new: [], old: [] };
       hunks.set(path, current);

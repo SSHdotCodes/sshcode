@@ -8,7 +8,10 @@ import { isOrchestrationV2WorkActive } from "@t3tools/contracts";
 import { ArrowUpIcon, ArrowUpLeftIcon } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 
+import { useKeptText } from "../../hooks/useKeptText";
+import { readNowSecond, subscribeNowSecond } from "../../hooks/useNowSecond";
 import type { ProviderInstanceEntry } from "../../providerInstances";
+import { useSendOnce } from "../../state/sendOnce";
 import { Button } from "../ui/button";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 
@@ -19,6 +22,8 @@ import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
  * parent.
  */
 export function ProviderSubagentBar(props: {
+  /** The subagent's own chat. */
+  readonly threadKey: string;
   /** The provider running the subagent; no icon while its catalog loads. */
   readonly provider: ProviderInstanceEntry | null;
   /** Several accounts on this provider: badge the glyph, as the composer does. */
@@ -31,12 +36,15 @@ export function ProviderSubagentBar(props: {
   readonly status: ProviderSubagentStatus | null;
   readonly onOpenParent: (() => void) | null;
   /** Sends a message through the parent chat; resolves false when it didn't go. */
-  readonly onSendThroughParent: ((text: string) => Promise<boolean>) | null;
+  readonly onSendThroughParent:
+    | ((text: string, sendOnce: ReturnType<typeof useSendOnce>["sendOnce"]) => Promise<boolean>)
+    | null;
   /** What this device sent through the parent, oldest first. */
   readonly sentThroughParent: ReadonlyArray<RelayedSubagentMessage>;
 }) {
   const statusRef = useRef<HTMLSpanElement>(null);
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useKeptText(`provider-subagent:${props.threadKey}`);
+  const { sendOnce, edited } = useSendOnce();
   const [sending, setSending] = useState(false);
   // Only decides whether a sent time needs its date; a mounted day is fine.
   const [labelNow] = useState(() => Date.now());
@@ -46,7 +54,7 @@ export function ProviderSubagentBar(props: {
     if (text === "" || sending || onSendThroughParent === null) return;
     setSending(true);
     try {
-      if (await onSendThroughParent(text)) setDraft("");
+      if (await onSendThroughParent(text, sendOnce)) setDraft("");
     } finally {
       setSending(false);
     }
@@ -64,15 +72,13 @@ export function ProviderSubagentBar(props: {
   // The label is written from an effect, and live bars tick through DOM
   // writes, so a running timer never re-renders the chat view.
   useLayoutEffect(() => {
-    const update = () => {
+    const update = (nowMs: number) => {
       if (statusRef.current) {
-        statusRef.current.textContent = formatProviderSubagentStatus(status, Date.now());
+        statusRef.current.textContent = formatProviderSubagentStatus(status, nowMs);
       }
     };
-    update();
-    if (!live) return;
-    const id = setInterval(update, 1_000);
-    return () => clearInterval(id);
+    if (live) return subscribeNowSecond(update);
+    update(readNowSecond());
   }, [live, status]);
 
   return (
@@ -143,7 +149,10 @@ export function ProviderSubagentBar(props: {
         >
           <input
             value={draft}
-            onChange={(event) => setDraft(event.target.value)}
+            onChange={(event) => {
+              edited();
+              setDraft(event.target.value);
+            }}
             disabled={sending}
             aria-label="Message this subagent"
             placeholder="Message this subagent through its parent"

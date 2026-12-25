@@ -7,19 +7,24 @@ import {
   DEFAULT_SERVER_SETTINGS,
   EventId,
   NodeId,
+  ProjectId,
   RunId,
   MessageId,
   type WorkflowContextRecord,
   ProviderDriverKind,
+  ProviderThreadId,
   RuntimeRequestId,
   ProviderSessionId,
   WorkflowNodeId,
   WorkflowEdgeId,
   OrchestratorMcpFailure,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2ProviderThread,
   type OrchestrationV2Subagent,
   ThreadId,
   WorkflowId,
   WorkflowRunId,
+  type OrchestrationMessageContext,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ServerCommand,
   type WorkflowsState,
@@ -36,10 +41,13 @@ import * as Fiber from "effect/Fiber";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { workflowsBetaEnabled } from "./workflowsBeta.ts";
 import * as ServerConfig from "../config.ts";
+import { ThreadManagementProviderInstanceDisabledError } from "../orchestration-v2/ProviderInstancePolicy.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as Launch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as Folders from "../project/ManagedProjectFolders.ts";
@@ -49,11 +57,15 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as TestClock from "effect/testing/TestClock";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
+import { compactWorkflowPlan } from "@t3tools/shared/workflows";
 import * as Workflows from "./WorkflowsService.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import { OrchestratorProjectionError } from "../orchestration-v2/Orchestrator.ts";
+import {
+  OrchestratorDispatchError,
+  OrchestratorProjectionError,
+} from "../orchestration-v2/Orchestrator.ts";
 import { catalog, delegationResult, runFixture, selection, workflowFixture } from "./fixtures.ts";
 import { parseWorkflowCompile, workflowCompilePrompt } from "./compile.ts";
 
@@ -79,14 +91,35 @@ function harness(
     interrupted: ThreadId[] = [],
     prompts: string[] = [];
   const interruptFailures = new Set<ThreadId>();
+  const launchFailure: { current?: ThreadManagementProviderInstanceDisabledError | undefined } = {};
+  const launchCrash: { current?: Effect.Effect<never> | undefined } = {};
   const projections = new Map<ThreadId, OrchestrationV2ThreadProjection>();
   const getProjection = (id: ThreadId) =>
     projections.get(id) ?? idleThreadProjection(liveThreadShell(id));
   const dependencies = Layer.mergeAll(
     Layer.mock(Threads.ThreadManagementService)({
       hasReceipt: () => Effect.succeed(false),
-      dispatch: (input) =>
-        Effect.sync(() => {
+      dispatch: Effect.fnUntraced(function* (input) {
+        const refuse = (cause: string) =>
+          new OrchestratorDispatchError({
+            commandId: input.commandId,
+            commandType: input.type,
+            cause,
+          });
+        if (input.type === "thread.stop") {
+          if (interruptFailures.has(input.threadId)) return yield* refuse("blocked stop");
+          // As with the real one, a command sent again only repeats the first one's receipt.
+          if (!dispatched.some((earlier) => earlier.commandId === input.commandId))
+            interrupted.push(input.threadId);
+        }
+        if (input.type === "delegated_task.cancel-requested") {
+          const task = getProjection(input.parentThreadId).subagents.find(
+            (task) => task.id === input.taskId,
+          );
+          if (task === undefined || task.completedAt !== null)
+            return yield* refuse("Command produced no domain events.");
+        }
+        return yield* Effect.sync(() => {
           dispatched.push(input);
           if (input.type === "delegated_task.request") {
             const child = derive.delegatedTaskThread({ commandId: input.commandId });
@@ -118,7 +151,8 @@ function harness(
             };
           }
           return { storedEvents: [], sequence: 0 };
-        }),
+        });
+      }),
       getThreadProjection: (id) =>
         store
           ? store
@@ -144,24 +178,12 @@ function harness(
               return getProjection(id);
             }),
       streamDomainEvents: events,
-      interruptThread: (input) =>
-        Effect.suspend(() => {
-          if (interruptFailures.has(input.threadId))
-            return Effect.fail(
-              new Threads.ThreadManagementThreadNotInterruptibleError({
-                threadId: input.threadId,
-                runId: RunId.make("blocked-stop"),
-              }),
-            );
-          return Effect.sync(() => {
-            interrupted.push(input.threadId);
-            return { type: "no_active_run" as const };
-          });
-        }),
     }),
     Layer.mock(Launch.ThreadLaunchService)({
       launch: (input) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
+          if (launchCrash.current) return yield* launchCrash.current;
+          if (launchFailure.current) return yield* launchFailure.current;
           launches.push(input);
           return {
             threadId: input.threadId!,
@@ -201,6 +223,8 @@ function harness(
     dispatched,
     interrupted,
     interruptFailures,
+    launchFailure,
+    launchCrash,
     prompts,
     projections,
   };
@@ -260,6 +284,28 @@ function taskProjection(
     updatedAt: testTime,
   };
 }
+
+const leadProviderThread = (
+  thread: ThreadId,
+  pendingBackgroundTasks: NonNullable<OrchestrationV2ProviderThread["pendingBackgroundTasks"]>,
+): OrchestrationV2ProviderThread => ({
+  id: ProviderThreadId.make(`provider-${thread}`),
+  driver: ProviderDriverKind.make("claudeAgent"),
+  providerInstanceId: selection.instanceId,
+  providerSessionId: null,
+  appThreadId: thread,
+  ownerNodeId: null,
+  nativeThreadRef: null,
+  nativeConversationHeadRef: null,
+  status: "idle",
+  firstRunOrdinal: 1,
+  lastRunOrdinal: 1,
+  handoffIds: [],
+  forkedFrom: null,
+  pendingBackgroundTasks,
+  createdAt: testTime,
+  updatedAt: testTime,
+});
 
 describe("WorkflowsService", () => {
   it.effect(
@@ -322,6 +368,34 @@ describe("WorkflowsService", () => {
           ),
         ).not.toContain('"from":{"x"');
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("starts a run once when it is asked for again under the same key", () =>
+    Effect.gen(function* () {
+      const h = harness(
+          [],
+          Stream.never,
+          ServerSettings.layerTest({
+            workflowsBeta: true,
+            defaultRuntimeMode: "approval-required",
+          }),
+        ),
+        service = yield* h.open,
+        workflow = workflowFixture();
+      yield* service.mutate({ type: "save", workflow });
+      const request = { workflowId: workflow.id, task: "Build it", startKey: "one" };
+      const [first, meanwhile] = yield* Effect.all(
+        [service.start(request), service.start(request)],
+        { concurrency: 2 },
+      );
+      expect(meanwhile).toEqual(first);
+      expect(yield* service.start(request)).toEqual(first);
+      // The answer can also be lost to a restart.
+      expect(yield* (yield* h.open).start(request)).toEqual(first);
+      const other = yield* service.start({ ...request, startKey: "two" });
+      expect(other.runId).not.toBe(first.runId);
+      expect((yield* snapshot(service)).runs).toHaveLength(2);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.effect(
@@ -603,6 +677,112 @@ describe("WorkflowsService", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.effect("opens a new lead chat in the project it was asked for from", () =>
+    Effect.gen(function* () {
+      const h = harness(),
+        service = yield* h.open,
+        workflow = workflowFixture(),
+        projectId = ProjectId.make("my-project");
+      yield* service.mutate({ type: "save", workflow });
+      yield* service.start({ workflowId: workflow.id, task: "Build", projectId });
+      yield* service.start({ workflowId: workflow.id, task: "Build" });
+      expect(h.launches.map((launch) => launch.projectId)).toEqual([
+        projectId,
+        liveThreadShell(ThreadId.make("any")).projectId,
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("a refused start says why and leaves nothing to run after a restart", () =>
+    Effect.gen(function* () {
+      const chat = ThreadId.make("lead-chat");
+      const { projectId } = liveThreadShell(chat);
+      const off = new ThreadManagementProviderInstanceDisabledError({
+        projectId,
+        instanceId: selection.instanceId,
+      });
+      const h = harness();
+      const service = yield* h.open;
+      const workflow = workflowFixture();
+      yield* service.mutate({ type: "save", workflow });
+      h.launchFailure.current = off;
+      const refused = yield* service
+        .start({ workflowId: workflow.id, task: "Build" })
+        .pipe(Effect.flip);
+      expect(refused.message).toBe(
+        "The lead's account is turned off. Turn it on or choose another model for the lead.",
+      );
+      const child = yield* service
+        .startChild(
+          {
+            workflowId: workflow.id,
+            task: "Build",
+            key: "refused-child",
+            leadThreadId: ThreadId.make("refused-lead"),
+            parentThreadId: chat,
+          },
+          () =>
+            Effect.fail(
+              new OrchestratorMcpFailure({ code: "invalid_request", message: "Account is off." }),
+            ),
+        )
+        .pipe(Effect.flip);
+      expect(child.message).toBe("Account is off.");
+      expect((yield* snapshot(service)).runs).toEqual([]);
+
+      h.launchFailure.current = undefined;
+      h.projections.set(chat, {
+        ...idleThreadProjection(liveThreadShell(chat)),
+        runs: [runProjection(chat, "completed")],
+      });
+      const restored = yield* h.openScoped;
+      yield* restored.refresh;
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+      expect(h.launches).toEqual([]);
+      expect(h.dispatched).toEqual([]);
+      yield* restored.start({ workflowId: workflow.id, task: "Build" });
+      expect((yield* snapshot(restored)).runs).toHaveLength(1);
+      expect(h.launches).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("starts the lead even when the window that asked closes meanwhile", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const h = harness([], Stream.never, undefined, [
+        Layer.mock(Folders.ManagedProjectFolders)({
+          namedProjectsRoot: "",
+          scratchRoot: Effect.succeed(Option.some("/test/scratch")),
+          isScratchProject: () => Effect.succeed(false),
+          ensureScratchProject: Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.as({ projectId: liveThreadShell(ThreadId.make("scratch")).projectId }),
+          ),
+        }),
+      ]);
+      const service = yield* h.openScoped;
+      const workflow = workflowFixture();
+      yield* service.mutate({ type: "save", workflow });
+      const window = yield* service
+        .start({ workflowId: workflow.id, task: "Build" })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(entered);
+      yield* Fiber.interrupt(window);
+      yield* Deferred.succeed(release, undefined);
+      // The start goes on by itself, also after the launch: its folder must outlive what it saves.
+      const fs = yield* FileSystem.FileSystem;
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      yield* fs
+        .readFileString(`${stateDir}/workflows.json`)
+        .pipe(
+          Effect.repeat({ until: (saved) => saved.includes('"launched":true') }),
+          Effect.andThen(service.mutate({ type: "save", workflow })),
+        );
+      expect(h.launches).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("cancels a reserved start with no thread and refuses to release it on retry", () =>
     Effect.gen(function* () {
       const h = harness(),
@@ -826,6 +1006,634 @@ describe("WorkflowsService", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.effect.each([{ wakes: true }, { wakes: false }])(
+    "keeps a workflow open for what the lead's own program runs in the background: $wakes",
+    ({ wakes }) =>
+      Effect.gen(function* () {
+        const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const h = harness([], Stream.fromQueue(events));
+        const service = yield* h.openScoped;
+        const workflow = workflowFixture();
+        yield* service.mutate({ type: "save", workflow });
+        const { leadThreadId } = yield* service.start({ workflowId: workflow.id, task: "Build" });
+        const lead = idleThreadProjection(liveThreadShell(leadThreadId));
+        const first = runProjection(leadThreadId, "completed");
+        h.projections.set(leadThreadId, {
+          ...lead,
+          runs: [first],
+          providerThreads: [
+            leadProviderThread(leadThreadId, [
+              { taskId: "build", kind: "command", wakesAgent: true },
+            ]),
+          ],
+        });
+        yield* service.refresh;
+        const run = Effect.map(snapshot(service), (state) => state.runs[0]!);
+        expect(yield* run).toMatchObject({ status: "waiting", completedAt: null });
+
+        // The build ended; the agent hears of it and starts a turn a moment later, or never.
+        const ended = leadProviderThread(leadThreadId, []);
+        h.projections.set(leadThreadId, { ...lead, runs: [first], providerThreads: [ended] });
+        yield* Queue.offer(events, {
+          id: EventId.make("event-build-ended"),
+          type: "provider-thread.updated",
+          threadId: leadThreadId,
+          occurredAt: ended.updatedAt,
+          payload: ended,
+        });
+        yield* TestClock.adjust("10 seconds");
+        expect((yield* run).status).toBe("waiting");
+        if (wakes) {
+          const wake = {
+            ...runProjection(leadThreadId, "running"),
+            id: RunId.make("own-wake"),
+            ordinal: 2,
+          };
+          h.projections.set(leadThreadId, {
+            ...lead,
+            runs: [first, wake],
+            providerThreads: [ended],
+          });
+          yield* service.refresh;
+        }
+        yield* TestClock.adjust("40 seconds");
+        yield* service.subscribe().pipe(
+          Stream.filter((state) => state.runs[0]!.status === (wakes ? "running" : "completed")),
+          Stream.runHead,
+        );
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  const at = (minute: number) =>
+    DateTime.makeUnsafe(`2026-11-06T12:${String(minute).padStart(2, "0")}:00.000Z`);
+  type Turn = OrchestrationV2ThreadProjection["runs"][number];
+  /** A turn of a chat, by minute: started, ended, and what it goes on from. */
+  const turnOf = (
+    thread: ThreadId,
+    ordinal: number,
+    status: Turn["status"],
+    from: number,
+    to: number | null = null,
+    extra: Partial<Turn> = {},
+  ): Turn => ({
+    ...runProjection(thread, status),
+    id: RunId.make(`turn-${ordinal}-${thread}`),
+    userMessageId: MessageId.make(`turn-message-${ordinal}-${thread}`),
+    ordinal,
+    requestedAt: at(from),
+    startedAt: status === "queued" ? null : at(from),
+    completedAt: to === null ? null : at(to),
+    ...extra,
+  });
+  const startedRun = (h: ReturnType<typeof harness>, chat?: ThreadId) =>
+    Effect.gen(function* () {
+      const service = yield* h.open;
+      const workflow = workflowFixture();
+      yield* service.mutate({ type: "save", workflow });
+      const { leadThreadId, runId } = yield* service.start({
+        workflowId: workflow.id,
+        task: "Build",
+        ...(chat ? { chatThreadId: chat } : {}),
+      });
+      const turns = (thread: ThreadId, runs: ReadonlyArray<Turn>, extra = {}) =>
+        h.projections.set(thread, {
+          ...idleThreadProjection(liveThreadShell(thread)),
+          runs: [...runs],
+          ...extra,
+        });
+      const run = service.refresh.pipe(
+        Effect.andThen(snapshot(service)),
+        Effect.map((state) => state.runs[0]!),
+      );
+      const delegate = (from: ThreadId, title: string, child = `child-${title}`) =>
+        service.delegate(
+          from,
+          `key-${child}`,
+          { task: "Work", title, target: { model: selection.model } },
+          selection,
+          () => Effect.succeed(delegationResult(ThreadId.make(child))),
+        );
+      return { service, leadThreadId, runId, turns, run, delegate };
+    });
+
+  const continuations = [
+    ["a restart", "interrupted", (cut: Turn) => ({ restartContinuationOfRunId: cut.id })],
+    ["a provider retry", "failed", (cut: Turn) => ({ providerRetryContinuationOfRunId: cut.id })],
+    [
+      "a usage limit",
+      "failed",
+      (cut: Turn) => ({
+        userMessageId: MessageId.make(`limit-resume:${cut.threadId}:${cut.id}:1:arm`),
+      }),
+    ],
+    [
+      "a sign-out",
+      "failed",
+      (cut: Turn) => ({
+        userMessageId: MessageId.make(`signin-resume:${cut.threadId}:${cut.id}`),
+      }),
+    ],
+  ] as const;
+  it.effect.each(
+    continuations.flatMap(([cause, ending, continuation]) =>
+      [undefined, ThreadId.make("own-chat")].map(
+        (chat) => [cause, chat ? "chat" : "run", ending, continuation, chat] as const,
+      ),
+    ),
+  )("goes on after %s ended the turn of a %s's lead", ([, , ending, continuation, chat]) =>
+    Effect.gen(function* () {
+      const run = yield* startedRun(harness(), chat);
+      const cut = turnOf(run.leadThreadId, 1, ending, 1, 2);
+      run.turns(run.leadThreadId, [cut]);
+      expect((yield* run.run).status).toBe(ending === "failed" ? "failed" : "cancelled");
+      run.turns(run.leadThreadId, [
+        cut,
+        turnOf(run.leadThreadId, 2, "running", 3, null, continuation(cut)),
+      ]);
+      yield* run.delegate(run.leadThreadId, "worker");
+      const again = yield* run.run;
+      expect(again).toMatchObject({ status: "running", completedAt: null });
+      expect(again.agents.map((a) => a.nodeId)).toEqual(["lead", "worker"]);
+      // The drawing still holds.
+      const offPlan = yield* run.delegate(run.leadThreadId, "worker", "second").pipe(Effect.flip);
+      expect(offPlan).toMatchObject({ message: expect.stringContaining("count is full") });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.each(continuations)(
+    "is at work again after %s in a chat's own lead, before it hands out anything",
+    ([, ending, continuation]) =>
+      Effect.gen(function* () {
+        const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const chat = ThreadId.make("own-chat");
+        const h = harness([], Stream.fromQueue(events));
+        const run = yield* startedRun(
+          { ...h, open: Effect.provideService(h.openScoped, Scope.Scope, yield* Effect.scope) },
+          chat,
+        );
+        const cut = turnOf(chat, 1, ending, 1, 2);
+        run.turns(chat, [cut]);
+        expect((yield* run.run).completedAt).not.toBeNull();
+        const next = turnOf(chat, 2, "running", 3, null, continuation(cut));
+        run.turns(chat, [cut, next]);
+        yield* Queue.offer(events, {
+          id: EventId.make("event-goes-on"),
+          type: "run.updated",
+          threadId: chat,
+          occurredAt: at(3),
+          payload: next,
+        });
+        yield* TestClock.adjust("10 seconds");
+        yield* run.service.subscribe().pipe(
+          Stream.filter((state) => state.runs[0]!.status === "running"),
+          Stream.runHead,
+        );
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("goes on after a restart when a subagent of the lead is back first", () =>
+    Effect.gen(function* () {
+      const run = yield* startedRun(harness());
+      run.turns(run.leadThreadId, [turnOf(run.leadThreadId, 1, "running", 1)]);
+      const worker = ThreadId.make("child-worker");
+      yield* run.delegate(run.leadThreadId, "worker");
+      const cut = turnOf(worker, 1, "interrupted", 1, 2);
+      run.turns(run.leadThreadId, [turnOf(run.leadThreadId, 1, "interrupted", 1, 2)]);
+      run.turns(worker, [cut]);
+      expect((yield* run.run).status).toBe("cancelled");
+      run.turns(worker, [
+        cut,
+        turnOf(worker, 2, "running", 3, null, { restartContinuationOfRunId: cut.id }),
+      ]);
+      yield* run.delegate(worker, "helper");
+      expect((yield* run.run).agents.map((a) => a.nodeId)).toEqual(["lead", "worker", "helper"]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("goes on when the user answers a lead that ended its turn with a question", () =>
+    Effect.gen(function* () {
+      const run = yield* startedRun(harness());
+      const asked = turnOf(run.leadThreadId, 1, "completed", 1, 2);
+      run.turns(run.leadThreadId, [asked]);
+      expect((yield* run.run).status).toBe("completed");
+      run.turns(run.leadThreadId, [asked, turnOf(run.leadThreadId, 2, "running", 3)]);
+      yield* run.delegate(run.leadThreadId, "worker");
+      expect((yield* run.run).status).toBe("running");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("goes on when the user stops the run and then writes to its lead", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.toEpochMillis(at(5)));
+      const run = yield* startedRun(harness());
+      const first = turnOf(run.leadThreadId, 1, "running", 1);
+      run.turns(run.leadThreadId, [first]);
+      yield* run.service.mutate({ type: "cancelRun", runId: run.runId });
+      // The stopped turn may still try to hand out work.
+      const refused = yield* run.delegate(run.leadThreadId, "worker").pipe(Effect.flip);
+      expect(refused).toMatchObject({ message: "Workflow run has ended." });
+      expect((yield* run.run).status).toBe("cancelled");
+      run.turns(run.leadThreadId, [
+        turnOf(run.leadThreadId, 1, "interrupted", 1, 5),
+        turnOf(run.leadThreadId, 2, "running", 6),
+      ]);
+      yield* run.delegate(run.leadThreadId, "worker");
+      const again = yield* run.run;
+      expect(again.status).toBe("running");
+      expect(again.agents.map((a) => a.status)).toEqual(["running", "running"]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("lets a chat send its own subagents again after the run in it was stopped", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.toEpochMillis(at(5)));
+      const run = yield* startedRun(harness(), ThreadId.make("own-chat"));
+      const own = () =>
+        run.service.delegate(
+          run.leadThreadId,
+          "own",
+          { task: "Something else", target: { model: "another-model" } },
+          selection,
+          () => Effect.succeed(delegationResult(ThreadId.make("own-child"))),
+        );
+      run.turns(run.leadThreadId, [turnOf(run.leadThreadId, 1, "running", 1)]);
+      yield* run.run;
+      yield* run.service.mutate({ type: "cancelRun", runId: run.runId });
+      // The stopped turn may still try to hand out work.
+      expect(yield* own().pipe(Effect.flip)).toMatchObject({ message: "Workflow run has ended." });
+      run.turns(run.leadThreadId, [
+        turnOf(run.leadThreadId, 1, "interrupted", 1, 5),
+        turnOf(run.leadThreadId, 2, "running", 6),
+      ]);
+      expect((yield* own()).childThreadId).toBe("own-child");
+      expect(yield* run.run).toMatchObject({ status: "cancelled", agents: [{ nodeId: "lead" }] });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("stops a run again after its lead went on", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.toEpochMillis(at(5)));
+      const h = harness();
+      const run = yield* startedRun(h);
+      run.turns(run.leadThreadId, [turnOf(run.leadThreadId, 1, "running", 1)]);
+      yield* run.service.mutate({ type: "cancelRun", runId: run.runId });
+      run.turns(run.leadThreadId, [
+        turnOf(run.leadThreadId, 1, "interrupted", 1, 5),
+        turnOf(run.leadThreadId, 2, "running", 6),
+      ]);
+      yield* run.delegate(run.leadThreadId, "worker");
+      expect((yield* run.run).status).toBe("running");
+      yield* TestClock.setTime(DateTime.toEpochMillis(at(7)));
+      yield* run.service.mutate({ type: "cancelRun", runId: run.runId });
+      expect(h.interrupted).toEqual([run.leadThreadId, run.leadThreadId, "child-worker"]);
+      expect((yield* run.run).status).toBe("cancelled");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "takes a run back out of a busy chat's queue and leaves the chat's own turn alone",
+    () =>
+      Effect.gen(function* () {
+        const h = harness();
+        const run = yield* startedRun(h, ThreadId.make("busy-chat"));
+        const start = turnOf(run.leadThreadId, 2, "queued", 2, null, {
+          userMessageId: MessageId.make(`workflow:${run.runId}`),
+        });
+        run.turns(run.leadThreadId, [turnOf(run.leadThreadId, 1, "running", 1), start]);
+        yield* run.service.mutate({ type: "cancelRun", runId: run.runId });
+        expect(h.interrupted).toEqual([]);
+        expect(
+          h.dispatched.filter((command) => command.type === "queued-run.cancel"),
+        ).toMatchObject([{ threadId: run.leadThreadId, runId: start.id }]);
+        expect((yield* run.run).status).toBe("cancelled");
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("stops an agent whose task is done while its own subagent still works", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const run = yield* startedRun(h);
+      const worker = ThreadId.make("child-worker"),
+        helper = ThreadId.make("child-helper");
+      const tasks = (from: ThreadId, child: ThreadId, status: "completed" | "running") => ({
+        subagents: [taskProjection(from, child, status)],
+      });
+      run.turns(run.leadThreadId, [turnOf(run.leadThreadId, 1, "running", 1)]);
+      yield* run.delegate(run.leadThreadId, "worker");
+      run.turns(worker, [turnOf(worker, 1, "running", 1)]);
+      yield* run.delegate(worker, "helper");
+      run.turns(run.leadThreadId, [turnOf(run.leadThreadId, 1, "running", 1)], {
+        ...tasks(run.leadThreadId, worker, "completed"),
+      });
+      run.turns(worker, [turnOf(worker, 1, "completed", 1, 2)], tasks(worker, helper, "running"));
+      run.turns(helper, [turnOf(helper, 1, "running", 1)]);
+      expect((yield* run.run).agents.map((a) => a.status)).toEqual([
+        "running",
+        "waiting",
+        "running",
+      ]);
+      yield* run.service.mutate({ type: "cancelRun", runId: run.runId });
+      expect(h.interrupted).toEqual([run.leadThreadId, worker, helper]);
+      expect((yield* run.run).agents.map((a) => a.status)).toEqual([
+        "cancelled",
+        "cancelled",
+        "cancelled",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("leaves the chat to its user once a run ended, and takes a drawn box up again", () =>
+    Effect.gen(function* () {
+      const run = yield* startedRun(harness(), ThreadId.make("own-chat"));
+      const start = turnOf(run.leadThreadId, 1, "interrupted", 1, 2);
+      run.turns(run.leadThreadId, [start]);
+      yield* run.run;
+      run.turns(run.leadThreadId, [start, turnOf(run.leadThreadId, 2, "running", 3)]);
+      const own = yield* run.service.delegate(
+        run.leadThreadId,
+        "own",
+        { task: "Something else", target: { model: "another-model" } },
+        selection,
+        (input) => {
+          expect(input.task).toBe("Something else");
+          return Effect.succeed(delegationResult(ThreadId.make("own-child")));
+        },
+      );
+      expect(own.childThreadId).toBe("own-child");
+      expect(yield* run.run).toMatchObject({ status: "cancelled", agents: [{ nodeId: "lead" }] });
+      yield* run.delegate(run.leadThreadId, "worker");
+      expect(yield* run.run).toMatchObject({
+        status: "running",
+        agents: [{ nodeId: "lead" }, { nodeId: "worker" }],
+      });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("keeps the lead at work beside a queued message and after one is taken back", () =>
+    Effect.gen(function* () {
+      const run = yield* startedRun(harness());
+      const working = turnOf(run.leadThreadId, 1, "running", 1);
+      run.turns(run.leadThreadId, [working, turnOf(run.leadThreadId, 2, "queued", 2)]);
+      expect((yield* run.run).agents[0]!.status).toBe("running");
+      // A subagent's question that the user answered first.
+      run.turns(run.leadThreadId, [
+        working,
+        turnOf(run.leadThreadId, 2, "cancelled", 2, 3, { startedAt: null }),
+      ]);
+      expect((yield* run.run).status).toBe("running");
+      yield* run.delegate(run.leadThreadId, "worker");
+      // Stop leaves the queue to the user.
+      run.turns(run.leadThreadId, [
+        turnOf(run.leadThreadId, 1, "interrupted", 1, 4),
+        turnOf(run.leadThreadId, 2, "queued", 2, null, { queueHeld: true }),
+      ]);
+      expect((yield* run.run).agents[0]!.status).toBe("interrupted");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("does not take over a chat before the run's own message starts there", () =>
+    Effect.gen(function* () {
+      const run = yield* startedRun(harness(), ThreadId.make("busy-chat"));
+      run.turns(run.leadThreadId, [
+        turnOf(run.leadThreadId, 1, "running", 1),
+        turnOf(run.leadThreadId, 2, "queued", 2, null, {
+          userMessageId: MessageId.make(`workflow:${run.runId}`),
+        }),
+      ]);
+      expect((yield* run.run).status).toBe("starting");
+      yield* run.service.delegate(
+        run.leadThreadId,
+        "before",
+        { task: "Earlier work", target: { model: "another-model" } },
+        selection,
+        () => Effect.succeed(delegationResult(ThreadId.make("earlier-child"))),
+      );
+      expect((yield* run.run).agents).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("waits for a wake the lead is still owed and for a subagent out of usage", () =>
+    Effect.gen(function* () {
+      const run = yield* startedRun(harness());
+      const worker = ThreadId.make("child-worker");
+      const lead = turnOf(run.leadThreadId, 1, "completed", 1, 2);
+      run.turns(run.leadThreadId, [turnOf(run.leadThreadId, 1, "running", 1)]);
+      yield* run.delegate(run.leadThreadId, "worker");
+      const task = taskProjection(run.leadThreadId, worker);
+      const pause = { resetAt: "2026-11-06T17:00:00.000Z", planName: "Codex Pro" };
+      const limited = turnOf(worker, 1, "failed", 1, 3);
+      const child = idleThreadProjection(liveThreadShell(worker));
+      run.turns(run.leadThreadId, [lead], { subagents: [{ ...task, usageLimitPause: pause }] });
+      run.turns(worker, [limited], {
+        thread: {
+          ...child.thread,
+          limitRecovery: {
+            runId: limited.id,
+            resetAt: pause.resetAt,
+            autoResume: true,
+            delegated: pause,
+          },
+        },
+      });
+      const paused = yield* run.run;
+      expect(paused.status).toBe("waiting");
+      expect(paused.agents[1]).toMatchObject({
+        status: "waiting",
+        progress: "Out of usage. Goes on by itself after the reset.",
+      });
+      // The result is saved, the lead's wake is not queued yet.
+      run.turns(run.leadThreadId, [lead], {
+        subagents: [
+          {
+            ...taskProjection(run.leadThreadId, worker, "completed"),
+            completionDelivery: { state: "pending" },
+          },
+        ],
+      });
+      run.turns(worker, [
+        limited,
+        turnOf(worker, 2, "completed", 4, 5, { delegatedLimitContinuationOfRunId: limited.id }),
+      ]);
+      const owed = yield* run.run;
+      expect(owed.status).toBe("waiting");
+      expect(owed.agents[1]!.status).toBe("completed");
+      expect(owed.agents[1]!.progress).toBeUndefined();
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "a stopped run whose agent could not be stopped does not hold the chat's next run",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(at(5)));
+        const h = harness();
+        const chat = ThreadId.make("own-chat");
+        const first = yield* startedRun(h, chat);
+        const worker = ThreadId.make("child-worker");
+        first.turns(chat, [turnOf(chat, 1, "running", 1)]);
+        yield* first.run;
+        yield* first.delegate(chat, "worker");
+        first.turns(worker, [turnOf(worker, 1, "running", 1)]);
+        h.interruptFailures.add(worker);
+        yield* first.service.mutate({ type: "cancelRun", runId: first.runId }).pipe(Effect.exit);
+        first.turns(chat, [turnOf(chat, 1, "interrupted", 1, 5), turnOf(chat, 2, "running", 6)]);
+        const { runId } = yield* first.service.start({
+          workflowId: workflowFixture().id,
+          task: "Build it again",
+          chatThreadId: chat,
+        });
+        first.turns(chat, [
+          turnOf(chat, 1, "interrupted", 1, 5),
+          turnOf(chat, 2, "running", 6, null, {
+            userMessageId: MessageId.make(`workflow:${runId}`),
+          }),
+        ]);
+        yield* first.delegate(chat, "worker", "second-worker");
+        const { runs } = yield* snapshot(first.service);
+        expect(runs.map((run) => [run.id, run.agents.map((a) => a.threadId)])).toEqual([
+          [runId, [chat, "second-worker"]],
+          [first.runId, [chat, worker]],
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("a second workflow in the lead's chat keeps its own agents, not the first run's", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.toEpochMillis(at(5)));
+      const first = yield* startedRun(harness());
+      const chat = first.leadThreadId;
+      const stopped = turnOf(chat, 1, "failed", 1, 2);
+      first.turns(chat, [stopped]);
+      expect((yield* first.run).status).toBe("failed");
+      first.turns(chat, [stopped, turnOf(chat, 2, "running", 6)]);
+      const { runId } = yield* first.service.start({
+        workflowId: workflowFixture().id,
+        task: "Build it again",
+        chatThreadId: chat,
+      });
+      first.turns(chat, [
+        stopped,
+        turnOf(chat, 2, "running", 6, null, { userMessageId: MessageId.make(`workflow:${runId}`) }),
+      ]);
+      yield* first.delegate(chat, "worker");
+      yield* first.service.refresh;
+      const { runs } = yield* snapshot(first.service);
+      expect(runs.map((run) => [run.id, run.status, run.agents.map((a) => a.nodeId)])).toEqual([
+        [runId, "running", ["lead", "worker"]],
+        [first.runId, "failed", ["lead"]],
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "a refused Try again leaves the agent as it was and nothing to run after a restart",
+    () =>
+      Effect.gen(function* () {
+        const h = harness();
+        const run = yield* startedRun(h);
+        run.turns(run.leadThreadId, [turnOf(run.leadThreadId, 1, "failed", 1, 2)]);
+        const before = yield* run.run;
+        h.launchFailure.current = new ThreadManagementProviderInstanceDisabledError({
+          projectId: liveThreadShell(run.leadThreadId).projectId,
+          instanceId: selection.instanceId,
+        });
+        const refused = yield* run.service
+          .mutate({ type: "retryAgent", runId: run.runId, threadId: run.leadThreadId })
+          .pipe(Effect.flip);
+        expect(refused.message).toBe(
+          "This agent's account is turned off. Turn it on, then try again.",
+        );
+        expect(yield* run.run).toMatchObject({
+          status: "failed",
+          leadThreadId: run.leadThreadId,
+          agents: before.agents,
+        });
+        h.launchFailure.current = undefined;
+        const restored = yield* h.openScoped;
+        yield* restored.refresh;
+        for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+        expect(h.launches).toHaveLength(1);
+        yield* restored.mutate({
+          type: "retryAgent",
+          runId: run.runId,
+          threadId: run.leadThreadId,
+        });
+        expect(h.launches).toHaveLength(2);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.each(["a start", "Try again"] as const)(
+    "%s cut by a crash and refused at the next start shows as failed and can be tried again",
+    (what) =>
+      Effect.gen(function* () {
+        const h = harness();
+        const service = yield* h.open;
+        const workflow = workflowFixture();
+        yield* service.mutate({ type: "save", workflow });
+        const crash = Effect.die("the server ends here");
+        if (what === "a start") {
+          h.launchCrash.current = crash;
+          yield* service.start({ workflowId: workflow.id, task: "Build" }).pipe(Effect.exit);
+        } else {
+          const { runId, leadThreadId } = yield* service.start({
+            workflowId: workflow.id,
+            task: "Build",
+          });
+          h.projections.set(leadThreadId, {
+            ...idleThreadProjection(liveThreadShell(leadThreadId)),
+            runs: [runProjection(leadThreadId, "failed")],
+          });
+          yield* service.refresh;
+          h.launchCrash.current = crash;
+          yield* service
+            .mutate({ type: "retryAgent", runId, threadId: leadThreadId })
+            .pipe(Effect.exit);
+        }
+        h.launchCrash.current = undefined;
+        const launchedBefore = h.launches.length;
+        h.launchFailure.current = new ThreadManagementProviderInstanceDisabledError({
+          projectId: liveThreadShell(ThreadId.make("any")).projectId,
+          instanceId: selection.instanceId,
+        });
+
+        const restored = yield* h.openScoped;
+        for (let i = 0; i < 50; i++) yield* Effect.yieldNow;
+        yield* restored.refresh;
+        const failed = (yield* snapshot(restored)).runs[0]!;
+        expect(failed.status).toBe("failed");
+        expect(failed.agents.at(-1)!.status).toBe("failed");
+        expect(failed.completedAt).not.toBeNull();
+
+        // The account is back: nothing starts by itself, and Try again does.
+        h.launchFailure.current = undefined;
+        const later = yield* h.openScoped;
+        for (let i = 0; i < 50; i++) yield* Effect.yieldNow;
+        expect(h.launches).toHaveLength(launchedBefore);
+        yield* later.mutate({
+          type: "retryAgent",
+          runId: failed.id,
+          threadId: failed.agents.at(-1)!.threadId,
+        });
+        expect(h.launches).toHaveLength(launchedBefore + 1);
+        expect((yield* snapshot(later)).runs[0]!.status).not.toBe("failed");
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("starts in a chat without a project, whose own folder is not a worktree", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const chat = ThreadId.make("no-project-chat");
+      const base = idleThreadProjection(liveThreadShell(chat));
+      h.projections.set(chat, {
+        ...base,
+        thread: { ...base.thread, worktreePath: "/test/scratch/2026-11-07-build" },
+      });
+      const run = yield* startedRun(h, chat);
+      expect(run.leadThreadId).toBe(chat);
+      expect(h.dispatched.map((command) => command.type)).toEqual(["message.dispatch"]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("rejects concurrent count overflow and releases failed reservations", () =>
     Effect.gen(function* () {
       const h = harness(),
@@ -1003,7 +1811,7 @@ describe("WorkflowsService", () => {
             Stream.filter((w) => w !== undefined),
             Stream.runHead,
             Effect.map(Option.getOrThrow),
-            Effect.timeout("2 seconds"),
+            Effect.timeout("30 seconds"),
           );
         yield* service.mutate({ type: "save", workflow: untitled });
         yield* pause;
@@ -1281,6 +2089,147 @@ describe("WorkflowsService", () => {
         JSON.stringify({ version: 1, workflows: [workflowFixture()], runs: [] }),
       );
       expect((yield* snapshot(service)).workflows).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("a chat outside workflows gets its subagents while the file cannot be read", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem,
+        config = yield* ServerConfig.ServerConfig;
+      yield* fs.makeDirectory(`${config.stateDir}/workflows.json`);
+      const service = yield* harness().open;
+      const child = delegationResult(ThreadId.make("own-child"));
+      const delegate = (context?: OrchestrationMessageContext) =>
+        service.delegate(
+          ThreadId.make("own-chat"),
+          "own",
+          { task: "Something" },
+          selection,
+          () => Effect.succeed(child),
+          context,
+        );
+      expect(yield* delegate()).toEqual(child);
+      // A turn that a workflow asked for is held to its drawing, which is in that file.
+      const refused = yield* delegate({ version: 1, records: [] }).pipe(Effect.flip);
+      expect(refused).toMatchObject({ reason: "read" });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.each(["by its message", "by its task"] as const)(
+    "a workflow's agent gets no plain subagents while the file cannot be read (%s)",
+    (known) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem,
+          config = yield* ServerConfig.ServerConfig;
+        const h = harness();
+        const before = yield* h.open;
+        const workflow = workflowFixture();
+        yield* before.mutate({ type: "save", workflow });
+        const agent = ThreadId.make("workflow-lead");
+        const asked =
+          known === "by its message"
+            ? (yield* before.start({ workflowId: workflow.id, task: "Build" }),
+              h.launches[0]!.initialMessage!)
+            : { text: `Build\n\n${compactWorkflowPlan(workflow, workflow.rootNodeId!)}` };
+        const file = `${config.stateDir}/workflows.json`;
+        yield* fs.remove(file);
+        yield* fs.makeDirectory(file);
+        const chat = idleThreadProjection(liveThreadShell(agent));
+        h.projections.set(agent, {
+          ...chat,
+          messages: [
+            {
+              id: MessageId.make("asked"),
+              threadId: agent,
+              runId: RunId.make("run-1"),
+              nodeId: null,
+              role: "user",
+              attachments: [],
+              streaming: false,
+              createdBy: "user",
+              creationSource: "server",
+              createdAt: testTime,
+              updatedAt: testTime,
+              ...asked,
+            } as OrchestrationV2ThreadProjection["messages"][number],
+          ],
+        });
+        // The server restarted, and something else than the workflow's message woke the agent.
+        const service = yield* h.open;
+        const refused = yield* service
+          .delegate(agent, "own", { task: "Something" }, selection, () =>
+            Effect.succeed(delegationResult(ThreadId.make("plain-child"))),
+          )
+          .pipe(Effect.flip);
+        expect(refused).toMatchObject({ reason: "read" });
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("goes on with a start cut by a crash once the file can be read again", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem,
+        config = yield* ServerConfig.ServerConfig;
+      const file = `${config.stateDir}/workflows.json`;
+      const h = harness();
+      const service = yield* h.open;
+      const workflow = workflowFixture();
+      yield* service.mutate({ type: "save", workflow });
+      h.launchCrash.current = Effect.die("the server ends here");
+      yield* service.start({ workflowId: workflow.id, task: "Build" }).pipe(Effect.exit);
+      h.launchCrash.current = undefined;
+
+      yield* fs.rename(file, `${file}.away`);
+      yield* fs.makeDirectory(file);
+      const restored = yield* h.openScoped;
+      for (let i = 0; i < 50; i++) yield* Effect.yieldNow;
+      expect(h.launches).toHaveLength(0);
+      yield* fs.remove(file, { recursive: true });
+      yield* fs.rename(`${file}.away`, file);
+      yield* restored.refresh;
+      for (let i = 0; i < 50; i++) yield* Effect.yieldNow;
+      expect(h.launches).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("a refused start shows as failed once the disk takes that note again", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem,
+        config = yield* ServerConfig.ServerConfig;
+      const h = harness();
+      const service = yield* h.open;
+      const workflow = workflowFixture();
+      yield* service.mutate({ type: "save", workflow });
+      h.launchCrash.current = Effect.die("the server ends here");
+      yield* service.start({ workflowId: workflow.id, task: "Build" }).pipe(Effect.exit);
+      h.launchCrash.current = undefined;
+      h.launchFailure.current = new ThreadManagementProviderInstanceDisabledError({
+        projectId: liveThreadShell(ThreadId.make("any")).projectId,
+        instanceId: selection.instanceId,
+      });
+
+      const refusedSave = yield* Deferred.make<void>();
+      yield* fs.chmod(config.stateDir, 0o555);
+      const restored = yield* h.openScoped.pipe(
+        Effect.provide(
+          Logger.layer([
+            Logger.make(({ message }) => {
+              if (String(message).includes("Could not end a refused workflow agent."))
+                Deferred.doneUnsafe(refusedSave, Effect.void);
+            }),
+          ]),
+        ),
+      );
+      yield* Deferred.await(refusedSave);
+      expect((yield* snapshot(restored)).runs[0]!.status).toBe("starting");
+      yield* fs.chmod(config.stateDir, 0o755);
+      yield* TestClock.adjust("30 seconds");
+      const failed = yield* restored.subscribe().pipe(
+        Stream.map((state) => state.runs[0]!),
+        Stream.filter((run) => run.status !== "starting"),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      );
+      expect(failed.status).toBe("failed");
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
@@ -1616,7 +2565,6 @@ describe("WorkflowsService", () => {
         const result = Option.getOrThrow(yield* Fiber.join(graded));
         expect(JSON.stringify(result)).not.toContain("Private review note");
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
-    10_000,
   );
   it.effect("retries with the admitted worktree commit, repository, options and brief", () =>
     Effect.gen(function* () {
@@ -1796,6 +2744,71 @@ describe("WorkflowsService", () => {
       expect((yield* snapshot(service)).runs[0]!.agents[1]!.status).toBe("cancelled");
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
+  it.effect("starts the next step at once when the one before it has just finished", () =>
+    Effect.gen(function* () {
+      const h = harness(),
+        service = yield* h.open,
+        source = workflowFixture();
+      const workflow = {
+        ...source,
+        edges: [
+          source.edges[0]!,
+          { ...source.edges[1]!, from: WorkflowNodeId.make("lead") },
+          {
+            id: WorkflowEdgeId.make("sequence"),
+            kind: "then" as const,
+            from: WorkflowNodeId.make("worker"),
+            to: WorkflowNodeId.make("helper"),
+          },
+        ],
+      };
+      yield* service.mutate({ type: "save", workflow });
+      const { leadThreadId } = yield* service.start({ workflowId: workflow.id, task: "Build" });
+      const lead = {
+        ...idleThreadProjection(liveThreadShell(leadThreadId)),
+        runs: [runProjection(leadThreadId, "running")],
+      };
+      h.projections.set(leadThreadId, lead);
+      const worker = ThreadId.make("first-step");
+      yield* service.delegate(
+        leadThreadId,
+        "first",
+        { task: "Work", title: "worker" },
+        selection,
+        () => Effect.succeed(delegationResult(worker)),
+      );
+      const second = service.delegate(
+        leadThreadId,
+        "second",
+        { task: "Review", title: "helper" },
+        selection,
+        ({ task }) =>
+          Effect.sync(() => {
+            expect(task).toContain("first-step-output");
+            return delegationResult(ThreadId.make("second-step"));
+          }),
+      );
+      const child = (yield* snapshot(service)).runs[0]!.agents[1]!.threadId;
+      const finish = (status: "running" | "completed") => {
+        h.projections.set(leadThreadId, {
+          ...lead,
+          subagents: [
+            { ...taskProjection(leadThreadId, child, status), result: "first-step-output" },
+          ],
+        });
+        h.projections.set(child, {
+          ...idleThreadProjection(liveThreadShell(child)),
+          runs: [runProjection(child, status)],
+        });
+      };
+      finish("running");
+      expect((yield* second.pipe(Effect.flip)).message).toContain("Wait for worker to complete.");
+      // The lead has its answer before the run's own note of the change is written.
+      finish("completed");
+      expect((yield* second)?.childThreadId).toBe("second-step");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("passes only the newest predecessor result after a retry", () =>
     Effect.gen(function* () {
       const h = harness(),

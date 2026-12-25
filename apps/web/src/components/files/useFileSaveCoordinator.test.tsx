@@ -20,8 +20,13 @@ vi.mock("~/state/session", () => ({
 }));
 vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: () => writeFile }));
 vi.mock("./projectFilesQueryState", () => ({
+  clearProjectFileQueryData: vi.fn(),
   confirmProjectFileQueryData: confirmFile,
+  getProjectFileBaseRevision: () => undefined,
   getUnsavedProjectFileQueryData: getUnsavedFile,
+  keepProjectFileQueryData: vi.fn(),
+  rebaseProjectFileQueryData: vi.fn(),
+  setProjectFileBase: vi.fn(),
 }));
 
 import { setMarkdownTaskChecked } from "./filePreviewMode";
@@ -64,6 +69,7 @@ beforeEach(() => {
   renderer = null;
   vi.useFakeTimers();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("window", new EventTarget());
   writeFile.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   confirmFile.mockReset();
   readScope.mockReset().mockReturnValue(true);
@@ -116,6 +122,31 @@ describe("file-save React lifecycle", () => {
         resendAfterSocketLoss: true,
       },
     });
+  });
+
+  it("saves an edit made just before the app quits, which waits for it", async () => {
+    let saved = (_result: unknown) => {};
+    writeFile.mockReturnValue(new Promise((resolve) => (saved = resolve)));
+    mount();
+    changeHandler()("typed just now");
+    const waits: Promise<unknown>[] = [];
+    const detail = { waitUntil: (save: Promise<unknown>) => waits.push(save) };
+    window.dispatchEvent(new CustomEvent("t3code:flush-pending-storage", { detail }));
+    expect(writeFile).toHaveBeenCalledOnce();
+    let quit = false;
+    void Promise.all(waits).then(() => (quit = true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(quit).toBe(false);
+    saved(AsyncResult.success(undefined));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(quit).toBe(true);
+  });
+
+  it("saves an edit made just before the page is loaded again", async () => {
+    mount();
+    changeHandler()("typed just now");
+    window.dispatchEvent(new Event("beforeunload"));
+    expect(writeFile).toHaveBeenCalledOnce();
   });
 
   it("keeps the debounce across rerenders of the same file", async () => {

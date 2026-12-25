@@ -15,16 +15,19 @@ import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 const ProcessIdentity = Schema.Struct({ pid: Schema.Int, startTime: Schema.String });
 type ProcessIdentity = typeof ProcessIdentity.Type;
 
+/** Not 0 or 1: neither names a program this server started. */
+const SpawnedPid = Schema.Int.check(Schema.isGreaterThan(1));
+
 const OpenCodeServerEntry = Schema.Struct({
   version: Schema.Literal(1),
   /** The spawned group. Its id is the pid T3 spawned, which also names the entry file. */
-  pgid: Schema.Int,
+  pgid: SpawnedPid,
   /**
    * A group member seen at spawn: the spawned process, or a process it left in
    * the group if it had already exited. Match its pid, start time, group
    * and invocation before signalling the group.
    */
-  pid: Schema.Int,
+  pid: SpawnedPid,
   /** Linux `/proc/<pid>/stat` start ticks, or macOS `ps` lstart (whole seconds). */
   startTime: Schema.String,
   args: Schema.optionalKey(Schema.Array(Schema.String)),
@@ -214,8 +217,8 @@ export const make = Effect.fn("OpenCodeServerLedger.make")(function* (input: {
 
   const track: OpenCodeServerLedger["Service"]["track"] = (server) =>
     Effect.gen(function* () {
-      if (!recordable) return Effect.void;
       const pgid = server.pid;
+      if (!recordable || pgid <= 1) return Effect.void;
       // The spawned process leads the group. If it already exited (a wrapper
       // that left the server running), any live member identifies the group:
       // a group id is not reused while the group has members.

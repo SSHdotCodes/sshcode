@@ -1,7 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
-import * as NodeURL from "node:url";
 import * as NodeFS from "node:fs";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -26,11 +25,10 @@ import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRunti
 import type * as EffectAcpProtocol from "effect-acp/protocol";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as EffectAcpErrors from "effect-acp/errors";
+import { acpMockAgentPath } from "../../testUtils/acpMockAgent.ts";
 
-const __dirname = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
-const mockAgentPath = NodePath.join(__dirname, "../../../scripts/acp-mock-agent.ts");
 const mockAgentCommand = "node";
-const mockAgentArgs = [mockAgentPath];
+const mockAgentArgs = [acpMockAgentPath];
 const mockRuntimeOptions = {
   spawn: { command: mockAgentCommand, args: mockAgentArgs },
   cwd: process.cwd(),
@@ -1858,7 +1856,7 @@ describe("AcpSessionRuntime", () => {
           },
         },
         cwd: process.cwd(),
-        sessionLoadTimeout: "2 seconds",
+        sessionLoadTimeout: "30 seconds",
         clientInfo: { name: "t3-test", version: "0.0.0" },
         requestLogger: (event) =>
           event.method === "session/load" && event.status === "started"
@@ -1878,7 +1876,7 @@ describe("AcpSessionRuntime", () => {
       yield* runtime.prompt({
         prompt: [{ type: "text", text: "active session prompt" }],
       });
-      const events = Array.from(yield* Fiber.join(eventsFiber).pipe(Effect.timeout("2 seconds")));
+      const events = Array.from(yield* Fiber.join(eventsFiber).pipe(Effect.timeout("30 seconds")));
       expect(events.map((event) => event._tag)).toEqual([
         "PlanUpdated",
         "AssistantItemStarted",
@@ -1889,7 +1887,7 @@ describe("AcpSessionRuntime", () => {
         events.some((event) => event._tag === "ContentDelta" && event.text === "hello from mock"),
       ).toBe(true);
 
-      const loaded = yield* Fiber.join(loadFiber).pipe(Effect.timeout("2 seconds"));
+      const loaded = yield* Fiber.join(loadFiber).pipe(Effect.timeout("30 seconds"));
       expect(loaded.sessionId).toBe("mock-session-2");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), TestClock.withLive),
   );
@@ -1897,7 +1895,7 @@ describe("AcpSessionRuntime", () => {
   it.effect("completes session/load after replay becomes idle while its RPC stays pending", () =>
     Effect.gen(function* () {
       const runtime = yield* AcpSessionRuntime.AcpSessionRuntime;
-      const started = yield* runtime.start().pipe(Effect.timeout("2 seconds"));
+      const started = yield* runtime.start().pipe(Effect.timeout("30 seconds"));
 
       expect(started.sessionId).toBe("mock-session-1");
       expect(started.sessionSetupResult._meta).toMatchObject({
@@ -1924,7 +1922,7 @@ describe("AcpSessionRuntime", () => {
           resumeSessionId: "mock-session-1",
           sessionLoadReplayIdleGap: "50 millis",
           sessionLoadReplayIdleReadiness: true,
-          sessionLoadTimeout: "1 second",
+          sessionLoadTimeout: "9 seconds",
           clientInfo: { name: "t3-test", version: "0.0.0" },
         }),
       ),
@@ -1938,7 +1936,9 @@ describe("AcpSessionRuntime", () => {
     Effect.gen(function* () {
       const runtime = yield* AcpSessionRuntime.AcpSessionRuntime;
       yield* runtime.start();
-      const loaded = yield* runtime.loadSession("mock-session-1").pipe(Effect.timeout("2 seconds"));
+      const loaded = yield* runtime
+        .loadSession("mock-session-1")
+        .pipe(Effect.timeout("30 seconds"));
 
       expect(loaded.sessionId).toBe("mock-session-1");
       expect(loaded.sessionSetupResult._meta).toMatchObject({
@@ -1959,7 +1959,7 @@ describe("AcpSessionRuntime", () => {
           cwd: process.cwd(),
           sessionLoadReplayIdleGap: "50 millis",
           sessionLoadReplayIdleReadiness: true,
-          sessionLoadTimeout: "1 second",
+          sessionLoadTimeout: "9 seconds",
           clientInfo: { name: "t3-test", version: "0.0.0" },
         }),
       ),

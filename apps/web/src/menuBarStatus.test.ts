@@ -1,12 +1,78 @@
+import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { buildMenuBarStatus, MENU_BAR_MAX_CHATS, MENU_BAR_MAX_LIMITS } from "./menuBarStatus";
+import { filterSidebarThreads } from "./components/Sidebar.logic";
+import {
+  buildMenuBarStatus,
+  MENU_BAR_MAX_CHATS,
+  MENU_BAR_MAX_LIMITS,
+  menuBarChats,
+} from "./menuBarStatus";
+import { makeThreadFixture, type ThreadFixtureOverrides } from "./test-fixtures";
 
 const chat = (index: number, needsYou: boolean, title = `Chat ${index}`) => ({
   environmentId: "env",
   threadId: `thread-${index}`,
   title,
   needsYou,
+});
+
+describe("menuBarChats", () => {
+  const now = Date.parse("2026-10-26T02:00:00.000Z");
+  const runtime = (status: "failed" | "running", updatedAt: string) => ({
+    status,
+    activeRunId: null,
+    providerInstanceId: ProviderInstanceId.make("test"),
+    providerName: null,
+    lastError: status === "failed" ? "Unavailable" : null,
+    updatedAt,
+  });
+  const failedAt = (updatedAt: string) => ({ runtime: runtime("failed", updatedAt), updatedAt });
+  const make = (id: string, overrides: ThreadFixtureOverrides) =>
+    makeThreadFixture({ id: ThreadId.make(id), title: id, ...overrides });
+  const options = {
+    now,
+    connectionPhase: () => "connected" as const,
+    visits: {},
+  };
+
+  it("needs you for the same chats as the sidebar, failures nobody opened included", () => {
+    const threads = [
+      make("idle", {}),
+      make("working", { runtime: runtime("running", "2026-10-26T01:59:00.000Z") }),
+      make("failed-first", failedAt("2026-10-26T01:00:00.000Z")),
+      make("failed-last", failedAt("2026-10-26T01:30:00.000Z")),
+      make("failed-with-plan", {
+        ...failedAt("2026-10-26T00:30:00.000Z"),
+        hasActionableProposedPlan: true,
+      }),
+      make("failed-opened", {
+        ...failedAt("2026-10-26T01:00:00.000Z"),
+        lastVisitedAt: "2026-10-26T01:45:00.000Z",
+      }),
+      make("question", { hasPendingUserInput: true }),
+      make("plan", { hasActionableProposedPlan: true }),
+    ];
+    const chats = menuBarChats(threads, options);
+    const needsYou = chats.filter((entry) => entry.needsYou).map((entry) => entry.threadId);
+    expect(needsYou.slice(-3)).toEqual(["failed-last", "failed-first", "failed-with-plan"]);
+    expect([...needsYou].toSorted()).toEqual(
+      filterSidebarThreads(threads, "needs-you", {}, false, now)
+        .threads.map((thread) => thread.id)
+        .toSorted(),
+    );
+    expect(chats.filter((entry) => !entry.needsYou).map((entry) => entry.threadId)).toEqual([
+      "working",
+    ]);
+  });
+
+  it("drops a failure opened on this device, and one in a chat the lists leave out", () => {
+    const failed = make("failed", failedAt("2026-10-26T01:00:00.000Z"));
+    expect(menuBarChats([failed], options)).toHaveLength(1);
+    const visits = { [`${failed.environmentId}:${failed.id}`]: "2026-10-26T01:10:00.000Z" };
+    expect(menuBarChats([failed], { ...options, visits })).toEqual([]);
+    expect(menuBarChats([failed], { ...options, isHidden: () => true })).toEqual([]);
+  });
 });
 
 describe("buildMenuBarStatus", () => {

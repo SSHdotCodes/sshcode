@@ -7,6 +7,7 @@ import baseConfig from "../../vite.config.ts";
 import { asciiBundle } from "../../scripts/lib/ascii-bundle.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 import packageJson from "./package.json" with { type: "json" };
+import { sharedProcessFiles } from "./src/testUtils/sharedProcess.ts";
 import { WeightedShardSequencer } from "./src/testUtils/weightedShardSequencer.ts";
 
 // The bundle used to inline only workspace packages, leaving every third-party
@@ -25,6 +26,7 @@ import {
 export { shouldBundleCliDependency };
 
 const repoEnv = loadRepoEnv();
+const sharedProcess = [...sharedProcessFiles(import.meta.dirname)];
 const cliBuildChannel = /^[^-+]+-(?:nightly|preview)\./.test(packageJson.version)
   ? "nightly"
   : "latest";
@@ -158,6 +160,19 @@ export default mergeConfig(
       // Under package-wide runs they can exceed the default budget on loaded CI hosts.
       hookTimeout: 120_000,
       testTimeout: 120_000,
+      // Small files run in one process, everything else in a process per file.
+      projects: [
+        { extends: true, test: { name: "own", exclude: sharedProcess } },
+        {
+          extends: true,
+          test: {
+            name: "shared",
+            include: sharedProcess,
+            isolate: false,
+            setupFiles: ["./src/testUtils/processState.setup.ts"],
+          },
+        },
+      ],
     },
   }),
 );

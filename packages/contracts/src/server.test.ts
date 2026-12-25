@@ -11,6 +11,8 @@ import {
   ServerProviders,
   ServerUpsertKeybindingResult,
   activeProviderFailure,
+  lastingFailure,
+  rememberedAccountFailure,
 } from "./server.ts";
 import { ServerSettings } from "./settings.ts";
 
@@ -286,6 +288,25 @@ describe("resolveEnvironmentMachineKind", () => {
       resolveEnvironmentMachineKind({ environment: parsed, settings: decodeSettings({}) }),
     ).toBe("server");
   });
+
+  it("reads a computer whose newer server uses words this build does not know", () => {
+    const parsed = decodeDescriptor({
+      environmentId: "env-1",
+      label: "Box",
+      platform: { os: "haiku", arch: "riscv64" },
+      serverVersion: "9.0.0",
+      capabilities: {
+        repositoryIdentity: true,
+        serverSelfUpdate: "app-store",
+        threadLinksRemoteInvites: "paused",
+      },
+    });
+
+    expect(parsed.platform).toMatchObject({ os: "unknown", arch: "other" });
+    expect(parsed.capabilities.repositoryIdentity).toBe(true);
+    expect(parsed.capabilities.serverSelfUpdate).toBeUndefined();
+    expect(parsed.capabilities.threadLinksRemoteInvites).toBeUndefined();
+  });
 });
 
 describe("OtlpEndpointCheckInput", () => {
@@ -310,6 +331,23 @@ describe("scheduled message capability", () => {
     expect(decode({ scheduledMessages: true })).toEqual({ scheduledMessages: true });
     expect(decode({ scheduledMessages: false })).toEqual({ scheduledMessages: false });
   });
+});
+
+it("remembers a refused key of one maker for its own models only", () => {
+  const provider = decodeServerProvider({
+    ...baseProviderSnapshot,
+    recentFailure: {
+      kind: "authentication_error",
+      message: "Signed out.",
+      occurredAt: "2026-11-17T16:00:00.000Z",
+      resetAt: "2026-11-17T17:00:00.000Z",
+      onlyModels: ["deepseek/chat"],
+    },
+  });
+  expect(rememberedAccountFailure(provider)).toBeNull();
+  expect(rememberedAccountFailure(provider, "openrouter/coder")).toBeNull();
+  expect(rememberedAccountFailure(provider, "deepseek/chat")).toBe(provider.recentFailure);
+  expect(lastingFailure(provider)).toBe(provider.recentFailure);
 });
 
 it("decodes model-scoped limits and treats older failures as account-wide", () => {

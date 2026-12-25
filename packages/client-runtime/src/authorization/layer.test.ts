@@ -316,7 +316,8 @@ describe("RemoteEnvironmentAuthorization", () => {
         expect.objectContaining({
           _tag: "ConnectionBlockedError",
           reason: "configuration",
-          detail: `Connected computer ${reassignedEnvironmentId} does not match ${ENVIRONMENT_ID}.`,
+          detail:
+            "Another computer answers at this address. If you set SSHCode up anew on it, pair with it again.",
         }),
       );
       expect(
@@ -1381,8 +1382,8 @@ describe("RemoteEnvironmentAuthorization", () => {
 
           const tlsIp = yield* remote.authorizeBearer({
             expectedEnvironmentId: ENVIRONMENT_ID,
-            httpBaseUrl: "https://100.127.204.68:3774",
-            wsBaseUrl: "wss://100.127.204.68:3774",
+            httpBaseUrl: "https://100.90.80.70:3774",
+            wsBaseUrl: "wss://100.90.80.70:3774",
             bearerToken: "ip-secret",
             connectionMethod: "direct",
           });
@@ -1402,7 +1403,7 @@ describe("RemoteEnvironmentAuthorization", () => {
         expect(harness.fetch.calls.map(([input]) => String(input))).toEqual([
           "http://192.168.1.50:3773/.well-known/t3/environment",
           "http://127.0.0.1:3773/.well-known/t3/environment",
-          "https://100.127.204.68:3774/.well-known/t3/environment",
+          "https://100.90.80.70:3774/.well-known/t3/environment",
           "https://localhost:3773/.well-known/t3/environment",
         ]);
       }),

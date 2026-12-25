@@ -17,6 +17,8 @@ import {
   pickerReleaseId,
 } from "@t3tools/shared/modelPickerRelease";
 
+import { isModelTag, modelOfId } from "./composerModelDisplay.ts";
+
 /** One model as one provider instance lists it. */
 export interface ModelRouteSource {
   readonly instanceId: string;
@@ -348,6 +350,7 @@ const PREFERRED_HARNESSES: Readonly<Record<string, ReadonlyArray<string>>> = {
   mistral: ["mistral"],
   muse: ["muse"],
   step: ["stepCode"],
+  minimax: ["minimax"],
   // Google's own agent, on the Google AI plan.
   gemini: ["antigravity"],
   swe: ["devin"],
@@ -367,6 +370,7 @@ const HARNESS_MATCHERS: Readonly<Record<string, (route: ModelRouteSource) => boo
   mistral: (route) => /\bmistral vibe\b/i.test(route.instanceName),
   muse: (route) => route.driver === "muse",
   stepCode: (route) => route.driver === "stepCode",
+  minimax: (route) => route.driver === "acpRegistry" && /\bminimax\b/i.test(route.instanceName),
   antigravity: (route) => route.driver === "antigravity",
   devin: isDevinRoute,
 };
@@ -515,8 +519,7 @@ const bareModelId = memoizeText((slug) => {
   const last = id.split("/").at(-1)!;
   const tags = last.split(":");
   while (tags.length > 1 && VARIANT_TAGS.has(tags.at(-1)!)) tags.pop();
-  return tags
-    .at(-1)!
+  return modelOfId(tags.join(":"))
     .replace(/[._\s]+/g, "-")
     .replace(/^-+|-+$/g, "");
 });
@@ -579,7 +582,8 @@ function slugGateway(source: ModelRouteSource): string | null {
   const segments = slug.split("/");
   const prefixes = segments[0]!.split(":").filter((part) => part !== "custom");
   if (segments.length === 1) {
-    // `anthropic:claude-opus-5-5`: everything before the id.
+    // `anthropic:claude-opus-5-5`: everything before the id. `gpt-oss:20b` names no gateway.
+    while (prefixes.length > 1 && isModelTag(prefixes.at(-1)!)) prefixes.pop();
     const gateway = prefixes.length > 1 ? prefixes.at(-2)! : null;
     return gateway === null ? null : (GATEWAY_LABELS[gateway] ?? titleCase(gateway));
   }

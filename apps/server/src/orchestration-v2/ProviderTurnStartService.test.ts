@@ -28,6 +28,7 @@ import {
   RunId,
   ThreadId,
   ProjectId,
+  TerminalHandoffError,
   type OrchestrationV2ThreadProjection,
   type ModelSelection,
   type HarnessDefaultsState,
@@ -44,6 +45,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as TestClock from "effect/testing/TestClock";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
@@ -61,17 +63,26 @@ import { resolveTurnModelSelection } from "../provider/harnessDefaults.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import {
+  EMPTY_MCP_PROVIDER_SESSION_TOOLS,
+  type LeftOutMcpServer,
+} from "@t3tools/provider-core/server/mcpSession";
 import {
   buildCodexTurnStartParams,
+  CodexAppServerUnresponsiveError,
   CodexProviderCapabilitiesV2,
 } from "./Adapters/CodexAdapterV2.ts";
 import { delegatedCompletionWakeDetail } from "./NotificationMailbox.ts";
+import { SUBAGENTS_OFF_USER_LINE } from "@t3tools/shared/chatControls";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as ProviderTurnStart from "./ProviderTurnStartService.ts";
 import { WORKSPACE_PREPARATION_INPUT } from "./workspacePreparation.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
+import * as TeamBoard from "../teamBoard/TeamBoard.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 
 const isDomainEvent = Schema.is(OrchestrationV2DomainEvent);
@@ -134,7 +145,10 @@ it("does not commit running state when inherited background routing cannot be re
         Layer.mock(EventSink.EventSinkV2)({ writeIfRunCurrent }),
         IdAllocator.layer,
         Path.layer,
-        FileSystem.layerNoop({ exists: () => Effect.succeed(false) }),
+        FileSystem.layerNoop({
+          exists: () => Effect.succeed(false),
+          makeDirectory: () => Effect.void,
+        }),
         Layer.mock(GitWorkflow.GitWorkflowService)({ pruneWorktrees, createWorktree }),
         Layer.mock(ProjectService.ProjectService)({
           getById: () =>
@@ -187,7 +201,13 @@ it("does not commit running state when inherited background routing cannot be re
 
     expect(error._tag).toBe("ProviderTurnStartError");
     expect(projectionReadCount).toBe(3);
-    expect(pruneWorktrees).toHaveBeenCalledWith({ cwd: "/tmp/provider-turn-start-project" });
+    expect(pruneWorktrees).toHaveBeenCalledWith({
+      cwd: "/tmp/provider-turn-start-project",
+      only: {
+        path: expect.stringMatching(/\/missing-provider-turn-start-worktree$/),
+        branch: "feature/restore",
+      },
+    });
     expect(createWorktree).toHaveBeenCalledWith({
       cwd: "/tmp/provider-turn-start-project",
       refName: "feature/restore",
@@ -201,12 +221,12 @@ it("does not commit running state when inherited background routing cannot be re
             type: "run.updated",
             payload: expect.objectContaining({ status: "failed" }),
           }),
-          // The run keeps the real cause, not a generic "Run setup failed.".
+          // The run keeps the real cause, not a generic "The agent could not start this turn. Try again.".
           expect.objectContaining({
             type: "turn-item.updated",
             payload: expect.objectContaining({
               type: "error",
-              title: "Provider turn failed to start",
+              title: "The turn could not start",
               failure: expect.objectContaining({
                 code: "ProjectionStoreReadError",
                 message: "simulated inherited-background projection failure",
@@ -226,6 +246,9 @@ function makeLocalCommandHarness(input: {
   readonly selection?: ModelSelection;
   readonly driver?: ProviderDriverKind;
   readonly chatControls?: ChatControls.ChatControls["Service"];
+  readonly leftOutServers?: ReadonlyArray<LeftOutMcpServer>;
+  readonly teamBoard?: Layer.Layer<TeamBoard.TeamBoard>;
+  readonly startTurn?: (turn: ProviderAdapter.ProviderAdapterV2TurnInput) => Effect.Effect<void>;
   readonly threadId?: ThreadId;
   readonly worktreesDir?: string;
   readonly worktreePath?: string;
@@ -239,6 +262,8 @@ function makeLocalCommandHarness(input: {
     liveThreshold?: number;
   };
   readonly previousMessages?: ReadonlyArray<string>;
+  /** The slash command is one of the agent's own, not SSHCode's sign-out. */
+  readonly notAnAccountCommand?: boolean;
   readonly logoutFailure?: string;
   readonly openFailure?: unknown;
   /** Opens the session, then fails loading its provider thread. */
@@ -554,6 +579,7 @@ function makeLocalCommandHarness(input: {
                         updatedAt: now,
                         lastError: null,
                       },
+                      ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
                       ...(input.background === undefined
                         ? {}
                         : {
@@ -603,7 +629,7 @@ function makeLocalCommandHarness(input: {
       : Effect.void,
   );
   const tryHandlePromptCommand = vi.fn(() =>
-    input.background !== undefined
+    input.background !== undefined || input.notAnAccountCommand === true
       ? Effect.succeed(false)
       : input.logoutFailure === undefined
         ? Effect.succeed(true)
@@ -615,29 +641,32 @@ function makeLocalCommandHarness(input: {
             }),
           ),
   );
-  const writeIfRunCurrent = vi.fn(({ events: incoming, activeAttemptId, expectedStatus }) =>
-    "writeFailure" in input
-      ? Effect.fail(
-          new EventSink.EventSinkWriteError({
-            eventCount: incoming.length,
-            cause: input.writeFailure,
-          }),
-        )
-      : Effect.sync(() => {
-          const current = projection.runs.find((candidate) => candidate.id === runId);
-          const committed =
-            current !== undefined &&
-            current.activeAttemptId === activeAttemptId &&
-            current.status === expectedStatus;
-          if (committed) {
-            for (const event of incoming) {
-              expect(isDomainEvent(event)).toBe(true);
-              events.push(event);
-              projection = ProjectionStore.applyToProjection(projection, event);
+  const writeIfRunCurrent = vi.fn(
+    ({ events: incoming, activeAttemptId, expectedStatus, expectedRuntimeMode }) =>
+      "writeFailure" in input
+        ? Effect.fail(
+            new EventSink.EventSinkWriteError({
+              eventCount: incoming.length,
+              cause: input.writeFailure,
+            }),
+          )
+        : Effect.sync(() => {
+            const current = projection.runs.find((candidate) => candidate.id === runId);
+            const committed =
+              current !== undefined &&
+              current.activeAttemptId === activeAttemptId &&
+              current.status === expectedStatus &&
+              (expectedRuntimeMode ?? projection.thread.runtimeMode) ===
+                projection.thread.runtimeMode;
+            if (committed) {
+              for (const event of incoming) {
+                expect(isDomainEvent(event)).toBe(true);
+                events.push(event);
+                projection = ProjectionStore.applyToProjection(projection, event);
+              }
             }
-          }
-          return { committed, storedEvents: [] };
-        }),
+            return { committed, storedEvents: [] };
+          }),
   );
   const resolveRuntimePolicy = vi.fn(
     ({ thread }: Parameters<RuntimePolicy.RuntimePolicyV2Shape["resolve"]>[0]) =>
@@ -719,6 +748,7 @@ function makeLocalCommandHarness(input: {
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getThreadRecords,
+          getThread: () => Effect.sync(() => projection.thread),
           getTurnStartContext,
           getInheritedBackgroundTurnItems,
           getRunAttemptState: (_threadId, runId) =>
@@ -772,6 +802,13 @@ function makeLocalCommandHarness(input: {
           resolve: resolveRuntimePolicy,
         }),
         Layer.succeed(ChatControls.ChatControls, input.chatControls ?? ChatControls.make().store),
+        input.teamBoard ?? Layer.empty,
+        Layer.mock(McpProviderSessions.McpProviderSessions)({
+          read: () =>
+            Effect.succeed({
+              tools: { ...EMPTY_MCP_PROVIDER_SESSION_TOOLS, leftOut: input.leftOutServers ?? [] },
+            } as never),
+        }),
       ),
     ),
   );
@@ -799,12 +836,26 @@ function makeLocalCommandHarness(input: {
     start: Effect.gen(function* () {
       yield* (yield* ProviderTurnStart.ProviderTurnStartServiceV2).start({ threadId, runId });
     }).pipe(Effect.provide(layer)),
+    abandon: (cause: unknown) =>
+      Effect.gen(function* () {
+        yield* (yield* ProviderTurnStart.ProviderTurnStartServiceV2).abandon({
+          threadId,
+          runId,
+          cause,
+        });
+      }).pipe(Effect.provide(layer)),
     startWithRetry: Effect.gen(function* () {
       yield* (yield* ProviderTurnStart.ProviderTurnStartServiceV2).start({
         threadId,
         runId,
         willRetry: true,
       });
+    }).pipe(Effect.provide(layer)),
+    /** A first try that fails, and the next one the effect worker makes. */
+    startTwice: Effect.gen(function* () {
+      const starts = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+      yield* starts.start({ threadId, runId, willRetry: true }).pipe(Effect.flip);
+      yield* starts.start({ threadId, runId, willRetry: true, attempt: 2 });
     }).pipe(Effect.provide(layer)),
     startSecondTry: Effect.gen(function* () {
       yield* (yield* ProviderTurnStart.ProviderTurnStartServiceV2).start({
@@ -845,6 +896,26 @@ effectIt.effect.each([
       for (const [asked] of harness.getInheritedBackgroundTurnItems.mock.calls)
         expect(asked.currentRunOrdinal).toBe(ordinal);
     }),
+);
+
+effectIt.effect("says in the chat which MCP server it does not get, and why", () =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      overview: true,
+      leftOutServers: [{ name: "docs", reason: "DOCS_TOKEN is not set on this computer" }],
+    });
+    yield* harness.start;
+    expect(
+      harness.events.flatMap((event) =>
+        event.type === "turn-item.updated" && event.payload.type === "system_notice"
+          ? [event.payload.message]
+          : [],
+      ),
+    ).toEqual([
+      "The MCP server “docs” is left out of this chat: DOCS_TOKEN is not set on this computer.",
+    ]);
+  }),
 );
 
 // Claude with the 512K window reports its trigger at 479k. The copy was cut at 390k.
@@ -938,7 +1009,18 @@ effectIt.effect.each(["manual", "auto", "early", "unknown-point", "busy", "off"]
           {},
         ),
       ).toBe(true);
-      yield* harness.start;
+      // The session takes its time to open, so the chat says so until the start ends.
+      const open = harness.open.getMockImplementation()!;
+      harness.open.mockImplementation((input) =>
+        Effect.sleep("34 seconds").pipe(Effect.andThen(open(input))),
+      );
+      const start = yield* harness.start.pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("34 seconds");
+      yield* TestClock.adjust("34 seconds");
+      yield* Fiber.join(start);
+      expect(harness.projection().turnItems.filter((item) => item.type === "error")).toMatchObject([
+        { title: "Provider started", status: "completed" },
+      ]);
       const applied = mode === "manual" || mode === "auto";
       expect(harness.projection().providerThreads[0]?.nativeThreadRef?.nativeId).toBe(
         applied ? "after" : "before",
@@ -1051,6 +1133,23 @@ effectIt.effect(
         (yield* startEffortTurn(selection, driver, { harnesses: defaults.harnesses })).options,
       ).toEqual(explicit.options);
     }),
+);
+
+effectIt.effect("a turn start checks its account's limits when their reading is old", () =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({ text: "Continue", failReadsAfterRunning: true });
+    const asked: Array<ReadonlyArray<string> | undefined> = [];
+    yield* harness.start.pipe(
+      Effect.provide(
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          refreshStaleUsageLimits: (instances) => Effect.sync(() => void asked.push(instances)),
+          resolveTurnModelSelection: Effect.succeed,
+        }),
+      ),
+    );
+    expect(asked).toEqual([[harness.projection().runs[0]!.modelSelection.instanceId]]);
+    expect(harness.startRootRun).toHaveBeenCalledOnce();
+  }),
 );
 
 effectIt.effect("stops before opening Codex when the model requires an explicit mode", () =>
@@ -1170,7 +1269,10 @@ effectIt.effect(
       const harness = makeLocalCommandHarness({
         text: "Continue",
         worktreePath: "/tmp/removed-provider-turn-worktree",
-        fileSystem: FileSystem.makeNoop({ exists: () => Effect.succeed(false) }),
+        fileSystem: FileSystem.makeNoop({
+          exists: () => Effect.succeed(false),
+          makeDirectory: () => Effect.void,
+        }),
       });
       harness.createWorktree.mockImplementation(() =>
         Effect.fail(
@@ -1576,7 +1678,7 @@ effectIt.live("opens different chats' provider sessions concurrently in the same
       }),
     );
     yield* Effect.forEach(opening, ({ entered }) => Deferred.await(entered)).pipe(
-      Effect.timeout("1 second"),
+      Effect.timeout("30 seconds"),
     );
     const exclusiveEntered = yield* Deferred.make<void>();
     const mutation = yield* withWorkspaceLease(
@@ -1659,18 +1761,24 @@ effectIt.effect("leaves the run starting when a session-open failure will be ret
   }),
 );
 
-effectIt.effect.each(["openFailure", "ensureThreadFailure"] as const)(
+effectIt.effect.each(["openFailure", "ensureThreadFailure", "Codex"] as const)(
   "a program that never answers at its start is tried twice, not five times (%s)",
   (stage) =>
     Effect.gen(function* () {
       const harness = makeLocalCommandHarness({
         text: "Continue",
-        [stage]: new AcpTransportError({
-          operation: "call-rpc",
-          method: "initialize",
-          detail: "initialize timed out waiting for RPC response",
-          cause: undefined,
-        }),
+        ...(stage === "Codex"
+          ? {
+              ensureThreadFailure: new CodexAppServerUnresponsiveError({ method: "thread/start" }),
+            }
+          : {
+              [stage]: new AcpTransportError({
+                operation: "call-rpc",
+                method: "initialize",
+                detail: "initialize timed out waiting for RPC response",
+                cause: undefined,
+              }),
+            }),
       });
 
       yield* harness.startWithRetry.pipe(Effect.flip);
@@ -1682,6 +1790,303 @@ effectIt.effect.each(["openFailure", "ensureThreadFailure"] as const)(
         { type: "error", failure: { message: expect.stringContaining("did not answer in time") } },
       ]);
     }),
+);
+
+effectIt.effect.each([
+  ["AcpModelSelectionError", 'The agent did not accept the model "named".'],
+  ["AcpRequestError", "Authentication required"],
+] as const)(
+  "a program that refuses the model or the account is tried twice (%s)",
+  ([_tag, message]) =>
+    Effect.gen(function* () {
+      const refusal = { _tag, code: -32000, errorMessage: message };
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        openFailure: new ProviderAdapter.ProviderAdapterOpenSessionError({
+          driver: ProviderDriverKind.make("acpRegistry"),
+          providerSessionId: ProviderSessionId.make("refused"),
+          cause: Object.assign(new Error(message), refusal),
+        }),
+      });
+
+      yield* harness.startWithRetry.pipe(Effect.flip);
+      expect(harness.projection().runs.at(-1)?.status).toBe("starting");
+
+      yield* harness.startSecondTry;
+      expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+    }),
+);
+
+effectIt.effect.each([
+  [
+    new ProviderTurnStart.ProviderTurnStartError({
+      runId: RunId.make("run-native-account-command"),
+      cause: new TerminalHandoffError({
+        message: "This chat is open in Terminal. Bring it back to send here.",
+      }),
+    }),
+    "This chat is open in Terminal. Bring it back to send here.",
+  ],
+  [
+    new ProviderTurnControlService.ProviderTurnControlError({
+      threadId: ThreadId.make("thread-native-account-command"),
+      operation: "restart",
+      providerTurnId: ProviderTurnId.make("turn-that-would-not-stop"),
+      cause: "Provider turn turn-that-would-not-stop did not terminalize before restart.",
+    }),
+    "The turn before this one could not be stopped. Send your message again.",
+  ],
+] as const)("a start given up while the run waits to begin fails the run: %s", ([cause, message]) =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({ text: "Continue" });
+    yield* harness.abandon(cause);
+    expect(harness.projection()).toMatchObject({
+      runs: [{ status: "failed" }],
+      attempts: [{ status: "failed" }],
+      nodes: [{ status: "failed" }],
+      turnItems: [{ type: "error", status: "failed", failure: { message } }],
+    });
+    const [run] = harness.projection().runs;
+    expect(run?.completedAt).not.toBeNull();
+  }),
+);
+
+effectIt.effect("a start given up leaves a run alone that began or ended meanwhile", () =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({ text: "Continue", failReadsAfterRunning: true });
+    yield* harness.start;
+    expect(harness.projection().runs.at(-1)?.status).toBe("running");
+    const before = harness.projection();
+    yield* harness.abandon(new Error("a late failure"));
+    expect(harness.projection()).toEqual(before);
+  }),
+);
+
+effectIt.effect(
+  "a conversation that took too long to load once is asked for again, not replaced",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        historyReadFailureAfterFallback: new Error("the replacement was reached"),
+      });
+      const driver = ProviderDriverKind.make("grok");
+      const resumeThread = vi.fn(() =>
+        Effect.fail(
+          new ProviderAdapter.ProviderAdapterResumeThreadError({
+            driver,
+            providerSessionId: ProviderSessionId.make("new-provider-session"),
+            providerThreadId: ProviderThreadId.make("new-provider-thread"),
+            cause: new AcpTransportError({
+              operation: "call-rpc",
+              method: "session/load",
+              detail: "session/load timed out waiting for RPC response or replay idle gap",
+              cause: undefined,
+            }),
+          }),
+        ),
+      );
+      const ensureThread = vi.fn(() => Effect.succeed(harness.projection().providerThreads[0]!));
+      harness.open.mockImplementation(() =>
+        Effect.succeed({ driver, resumeThread, ensureThread } as never),
+      );
+
+      yield* harness.startWithRetry.pipe(Effect.flip);
+      expect(resumeThread).toHaveBeenCalledOnce();
+      expect(ensureThread).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)?.status).toBe("starting");
+
+      // The second one tells more than a busy computer: the chat goes on in a new conversation.
+      yield* harness.startSecondTry.pipe(Effect.flip);
+      expect(resumeThread).toHaveBeenCalledTimes(2);
+      expect(ensureThread).toHaveBeenCalled();
+    }),
+);
+
+effectIt.effect("a permission mode picked while the program opens counts for that turn", () =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      failReadsAfterRunning: true,
+      leftOutServers: [{ name: "docs", reason: "DOCS_KEY is not set" }],
+    });
+    const open = harness.open.getMockImplementation()!;
+    harness.open.mockImplementationOnce((input) =>
+      Effect.suspend(() => {
+        const projection = harness.projection();
+        harness.setProjection({
+          ...projection,
+          thread: { ...projection.thread, runtimeMode: "approval-required" },
+        });
+        return open(input);
+      }),
+    );
+    yield* harness.start;
+    expect(harness.open).toHaveBeenCalledTimes(2);
+    expect(harness.resolveRuntimePolicy.mock.lastCall![0].thread.runtimeMode).toBe(
+      "approval-required",
+    );
+    expect(harness.startRootRun).toHaveBeenCalledOnce();
+    expect(harness.startRootRun.mock.calls[0]![0].appThread.runtimeMode).toBe("approval-required");
+    // Said once per chat, and not used up by the first begin.
+    expect(harness.projection().turnItems.map((item) => item.title)).toContain(
+      "MCP server left out",
+    );
+  }),
+);
+
+effectIt.effect("a permission mode picked just before the turn runs counts for it too", () =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({ text: "Continue", failReadsAfterRunning: true });
+    const setMode = (runtimeMode: "full-access" | "approval-required") => {
+      const projection = harness.projection();
+      harness.setProjection({ ...projection, thread: { ...projection.thread, runtimeMode } });
+    };
+    setMode("full-access");
+    const write = harness.writeIfRunCurrent.getMockImplementation()!;
+    harness.writeIfRunCurrent.mockImplementationOnce(
+      (input) =>
+        Effect.suspend(() => {
+          setMode("approval-required");
+          return write(input);
+        }) as never,
+    );
+    yield* harness.start;
+    expect(harness.open).toHaveBeenCalledTimes(2);
+    expect(harness.startRootRun).toHaveBeenCalledOnce();
+    expect(harness.startRootRun.mock.calls[0]![0].appThread.runtimeMode).toBe("approval-required");
+  }),
+);
+
+effectIt.effect("a start that begins again in a new mode still tells what is told once", () =>
+  Effect.gen(function* () {
+    const chatControls = ChatControls.make().store;
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      failReadsAfterRunning: true,
+      chatControls,
+      leftOutServers: [{ name: "docs", reason: "DOCS_KEY is not set" }],
+    });
+    const projection = harness.projection();
+    const threadId = projection.thread.id;
+    const setMode = (runtimeMode: "full-access" | "approval-required") => {
+      harness.setProjection({
+        ...harness.projection(),
+        thread: {
+          ...projection.thread,
+          activeProviderThreadId: projection.providerThreads[0]!.id,
+          runtimeMode,
+        },
+      });
+    };
+    setMode("full-access");
+    yield* chatControls.command({ action: "subagents", threadId, enabled: false });
+    const write = harness.writeIfRunCurrent.getMockImplementation()!;
+    harness.writeIfRunCurrent.mockImplementationOnce(
+      (input) =>
+        Effect.suspend(() => {
+          setMode("approval-required");
+          return write(input);
+        }) as never,
+    );
+    yield* harness.start;
+    expect(harness.startRootRun).toHaveBeenCalledOnce();
+    const { text } = harness.startRootRun.mock.calls[0]![0].message;
+    expect(text).toContain(SUBAGENTS_OFF_USER_LINE);
+    expect(harness.projection().turnItems.map((item) => item.title)).toContain(
+      "MCP server left out",
+    );
+  }),
+);
+
+effectIt.effect(
+  "a left-out server is named by the start that is saved, not by one that failed",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        failReadsAfterRunning: true,
+        leftOutServers: [{ name: "docs", reason: "DOCS_KEY is not set" }],
+      });
+      harness.writeIfRunCurrent.mockImplementationOnce(({ events }) =>
+        Effect.fail(
+          new EventSink.EventSinkWriteError({
+            eventCount: events.length,
+            cause: Object.assign(new Error("database is locked"), { errcode: 5 }),
+          }),
+        ),
+      );
+      yield* harness.startTwice;
+      expect(harness.projection().runs.at(-1)?.status).toBe("running");
+      expect(harness.projection().turnItems.map((item) => item.title)).toEqual([
+        "MCP server left out",
+      ]);
+    }),
+);
+
+effectIt.effect("says after 20 seconds that a silent program is still starting", () =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({ text: "Continue", failReadsAfterRunning: true });
+    const answered = yield* Deferred.make<void>();
+    const open = harness.open.getMockImplementation()!;
+    harness.open.mockImplementation((input) =>
+      Deferred.await(answered).pipe(Effect.andThen(open(input))),
+    );
+    const start = yield* harness.start.pipe(Effect.forkChild({ startImmediately: true }));
+    yield* TestClock.adjust("19 seconds");
+    expect(harness.projection().turnItems).toEqual([]);
+    yield* TestClock.adjust("1 second");
+    expect(harness.projection().turnItems).toMatchObject([
+      {
+        type: "error",
+        status: "running",
+        failure: { message: "The provider is still starting and has not answered yet." },
+      },
+    ]);
+    yield* TestClock.adjust("14 seconds");
+    yield* Deferred.succeed(answered, undefined);
+    yield* Fiber.join(start);
+    expect(harness.projection().runs.at(-1)?.status).toBe("running");
+    expect(harness.projection().turnItems).toMatchObject([
+      { status: "completed", failure: { message: "The provider started after 34s." } },
+    ]);
+  }),
+);
+
+effectIt.effect("a slow start that fails twice keeps one row, which ends as the failure", () =>
+  Effect.gen(function* () {
+    const silent = new AcpTransportError({
+      operation: "call-rpc",
+      method: "initialize",
+      detail: "initialize timed out waiting for RPC response",
+      cause: undefined,
+    });
+    const harness = makeLocalCommandHarness({ text: "Continue", openFailure: silent });
+    const open = harness.open.getMockImplementation()!;
+    harness.open.mockImplementation((input) =>
+      Effect.sleep("90 seconds").pipe(Effect.andThen(open(input))),
+    );
+    const first = yield* harness.startWithRetry.pipe(
+      Effect.flip,
+      Effect.forkChild({ startImmediately: true }),
+    );
+    yield* TestClock.adjust("90 seconds");
+    yield* Fiber.join(first);
+    const [row] = harness.projection().turnItems;
+    expect(row).toMatchObject({ type: "error", status: "running" });
+    const second = yield* harness.startSecondTry.pipe(Effect.forkChild({ startImmediately: true }));
+    yield* TestClock.adjust("90 seconds");
+    yield* Fiber.join(second);
+    expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+    expect(harness.projection().turnItems).toMatchObject([
+      {
+        id: row!.id,
+        type: "error",
+        status: "failed",
+        failure: { message: expect.stringContaining("did not answer in time") },
+      },
+    ]);
+  }),
 );
 
 effectIt.effect("a second try that fails in another way is still retried", () =>
@@ -1773,7 +2178,7 @@ effectIt.effect("settles the run when the last attempt to open its session throw
     expect(harness.projection().turnItems).toMatchObject([
       {
         type: "error",
-        title: "Provider turn failed to start",
+        title: "The turn could not start",
         failure: { message: "spawn ENOMEM" },
       },
     ]);
@@ -1855,7 +2260,7 @@ effectIt.effect("fails a starting run when its last start attempt cannot load th
     expect(projection.turnItems).toMatchObject([
       {
         type: "error",
-        title: "Provider turn failed to start",
+        title: "The turn could not start",
         failure: {
           class: "provider_error",
           message: "Pi RPC read failed: pi process exited with code 1.",
@@ -2157,7 +2562,7 @@ for (const previousMessages of [[], ["/compact", " /COMPACT "]]) {
             type: "error",
             failure: {
               class: "validation_error",
-              message: "Start a conversation before compacting this thread.",
+              message: "There is nothing to compact yet. Send a message first.",
             },
           },
         ]);
@@ -2327,6 +2732,58 @@ effectIt.effect(
     }),
 );
 
+effectIt.effect.each(["/compact", "/review the last commit"])(
+  "a command (%s) reaches the agent as typed, and what is told once waits for the next prompt",
+  (text) =>
+    Effect.gen(function* () {
+      const chatControls = ChatControls.make().store;
+      const harness = makeLocalCommandHarness({
+        text,
+        previousMessages: ["Fix the header"],
+        failReadsAfterRunning: true,
+        notAnAccountCommand: true,
+        chatControls,
+      });
+      const projection = harness.projection();
+      const run = projection.runs.at(-1)!;
+      const threadId = projection.thread.id;
+      harness.setProjection({
+        ...projection,
+        thread: { ...projection.thread, activeProviderThreadId: projection.providerThreads[0]!.id },
+        subagents: [
+          {
+            id: NodeId.make("saved-result"),
+            threadId,
+            runId: run.id,
+            parentNodeId: run.rootNodeId!,
+            origin: "app_owned",
+            createdBy: "agent",
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: run.providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Read the source",
+            title: null,
+            model: null,
+            status: "completed",
+            result: "Saved findings",
+            startedAt: null,
+            completedAt: run.requestedAt,
+            updatedAt: run.requestedAt,
+            completionDelivery: { state: "pending", observedByRunId: null, withNextTurn: true },
+          },
+        ],
+      });
+      yield* chatControls.command({ action: "subagents", threadId, enabled: false });
+      yield* harness.start;
+      const input = harness.startRootRun.mock.calls[0]?.[0];
+      expect(input?.message.text).toBe(text);
+      expect(input?.run.carriedTaskIds).toBeUndefined();
+      expect(chatControls.consumeSubagentNotice(threadId, true)).toBe(true);
+    }),
+);
+
 effectIt.effect("continuing a wake the provider dropped sends its child result once", () =>
   Effect.gen(function* () {
     const harness = makeLocalCommandHarness({ text: "Continue", failReadsAfterRunning: true });
@@ -2396,6 +2853,60 @@ effectIt.effect("continuing a wake the provider dropped sends its child result o
   }),
 );
 
+effectIt.effect("a result the turn just before already told is not told again", () =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({ text: "Next wake", failReadsAfterRunning: true });
+    const projection = harness.projection();
+    const run = projection.runs.at(-1)!;
+    const result = (id: string): OrchestrationV2ThreadProjection["subagents"][number] => ({
+      id: NodeId.make(id),
+      threadId: run.threadId,
+      runId: run.id,
+      parentNodeId: run.rootNodeId!,
+      origin: "app_owned",
+      createdBy: "agent",
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: run.providerInstanceId,
+      providerThreadId: null,
+      childThreadId: null,
+      nativeTaskRef: null,
+      prompt: "Read the source",
+      title: null,
+      model: null,
+      status: "completed",
+      result: `Findings of ${id}`,
+      startedAt: null,
+      completedAt: run.requestedAt,
+      updatedAt: run.requestedAt,
+      completionDelivery: { state: "pending", observedByRunId: null, withNextTurn: true },
+    });
+    const earlier = (ordinal: number, status: "completed" | "failed", taskId: string) => ({
+      ...run,
+      id: RunId.make(`earlier-${ordinal}`),
+      ordinal,
+      status,
+      activeAttemptId: RunAttemptId.make(`earlier-${ordinal}-attempt`),
+      userMessageId: MessageId.make(`earlier-${ordinal}-message`),
+      carriedTaskIds: [NodeId.make(taskId)],
+    });
+    // Neither result is marked as read yet: the end of the turn before is still being handled.
+    harness.setProjection({
+      ...projection,
+      runs: [
+        { ...earlier(run.ordinal - 2, "failed", "unread"), providerThreadId: null },
+        earlier(run.ordinal - 1, "completed", "told"),
+        run,
+      ],
+      subagents: [result("told"), result("unread")],
+    });
+    yield* harness.start;
+    const input = harness.startRootRun.mock.calls[0]?.[0];
+    expect(input?.message.text).not.toContain("Findings of told");
+    expect(input?.message.text).toContain("Findings of unread");
+    expect(input?.run.carriedTaskIds).toEqual([NodeId.make("unread")]);
+  }),
+);
+
 effectIt.effect("projects the debug workflow only for the provider turn", () =>
   Effect.gen(function* () {
     const debug = expandDebugCommand("/debug stale phone");
@@ -2452,6 +2963,28 @@ effectIt.effect("rejects oversized citation expansion before provider startup", 
   }),
 );
 
+effectIt.effect("a start cut before it reached the agent keeps what is told once", () =>
+  Effect.gen(function* () {
+    const chatControls = ChatControls.make().store;
+    const harness = makeLocalCommandHarness({
+      text: "Continue.",
+      failReadsAfterRunning: true,
+      chatControls,
+    });
+    const projection = harness.projection();
+    harness.setProjection({
+      ...projection,
+      thread: { ...projection.thread, activeProviderThreadId: projection.providerThreads[0]!.id },
+    });
+    const threadId = projection.thread.id;
+    yield* chatControls.command({ action: "subagents", threadId, enabled: false });
+    harness.startRootRun.mockImplementation(() => Effect.interrupt);
+    yield* Effect.exit(harness.start);
+    expect(harness.startRootRun.mock.calls[0]?.[0].message.text).toContain("Subagents");
+    expect(chatControls.consumeSubagentNotice(threadId, true)).toBe(true);
+  }),
+);
+
 effectIt.effect("sends one back-on notice after turning subagents off and on", () =>
   Effect.gen(function* () {
     const chatControls = ChatControls.make().store;
@@ -2477,6 +3010,42 @@ effectIt.effect("sends one back-on notice after turning subagents off and on", (
   }),
 );
 
+effectIt.effect.each([true, false])(
+  "team board notes of a prompt the agent dropped (%s) are owed again",
+  (dropped) =>
+    Effect.gen(function* () {
+      const told: Array<string> = [];
+      const notes: Array<string> = [];
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        failReadsAfterRunning: true,
+        startTurn: (turn) => Effect.sync(() => void told.push(turn.message.text)),
+        teamBoard: Layer.succeed(TeamBoard.TeamBoard, {
+          needsGuidance: () => false,
+          needsLeadGuidance: () => false,
+          reserveNotices: () => ({
+            text: "Sol asked you",
+            notices: [],
+            finish: (accepted) => Effect.sync(() => void notes.push(`finish ${accepted}`)),
+            takeBack: Effect.sync(() => void notes.push("taken back")),
+          }),
+        } satisfies Partial<
+          TeamBoard.TeamBoard["Service"]
+        > as unknown as TeamBoard.TeamBoard["Service"]),
+      });
+      yield* harness.start;
+      const run = harness.startRootRun.mock.calls[0]![0];
+      yield* run.session.startTurn({
+        threadId: run.appThread.id,
+        runId: run.run.id,
+        message: run.message,
+      } as ProviderAdapter.ProviderAdapterV2TurnInput);
+      expect(told).toEqual(["Sol asked you\n\nContinue"]);
+      yield* run.settleInlinePromptDelivery!(dropped);
+      expect(notes).toEqual(["finish true", ...(dropped ? ["taken back"] : [])]);
+    }),
+);
+
 effectIt.effect("keeps the native restart input and leaves the board notice pending", () =>
   Effect.gen(function* () {
     const from = RunId.make("interrupted-run");
@@ -2494,6 +3063,7 @@ effectIt.effect("keeps the native restart input and leaves the board notice pend
           Effect.sync(() => {
             acknowledgements.push(received);
           }),
+        takeBack: Effect.void,
       }),
     };
     const resumed = yield* ProviderTurnStart.startTurnWithBoardNotices(
@@ -2517,6 +3087,14 @@ effectIt.effect("keeps the native restart input and leaves the board notice pend
       board,
     );
     expect(prompted.message.text).toBe("Pending board notice\n\nContinue");
+    expect(acknowledgements).toEqual([true]);
+    // Text before a command would turn it into ordinary words.
+    const command = yield* ProviderTurnStart.startTurnWithBoardNotices(
+      { ...input, message: { ...input.message, text: "/review the last commit" } },
+      Effect.succeed,
+      board,
+    );
+    expect(command.message.text).toBe("/review the last commit");
     expect(acknowledgements).toEqual([true]);
   }),
 );

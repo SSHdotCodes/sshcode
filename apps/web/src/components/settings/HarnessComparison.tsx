@@ -102,6 +102,7 @@ export function HarnessComparison() {
                             {row.different && (
                               <span
                                 className="mr-1.5 inline-block size-1.5 rounded-full bg-warning"
+                                role="img"
                                 aria-label="Differs"
                               />
                             )}

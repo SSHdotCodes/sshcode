@@ -101,6 +101,7 @@ new DataView(png.buffer).setUint32(20, 2622);
 const layerDeviceServiceMock = Layer.mock(DeviceService.DeviceService)({
   state: Effect.succeed(state),
   listSoon: Effect.succeed(state),
+  listHostSoon: () => Effect.succeed(state),
   listHost: () => Effect.succeed(state),
   open: (input) =>
     Effect.succeed({
@@ -192,6 +193,52 @@ it.effect("registers the device tools and returns the screenshot as image conten
   ).pipe(Effect.provide(layerTest), Effect.provideService(HostProcess.Platform, "darwin")),
 );
 
+it.effect("screenshots an emulator by the name it was opened with", () =>
+  Effect.gen(function* () {
+    const emulator = {
+      ...device,
+      id: DeviceId.make("emulator-5554"),
+      platform: "android" as const,
+      name: "Pixel_API_35",
+    };
+    const devices = Layer.mock(DeviceService.DeviceService)({
+      state: Effect.succeed({ ...state, devices: [emulator] }),
+      sessionsForThread: () =>
+        Effect.succeed([
+          {
+            threadId,
+            hostId: "local",
+            deviceId: emulator.id,
+            platform: "android" as const,
+            openedAt: "2026-09-08T00:00:00.000Z",
+          },
+        ]),
+      screenshot: (target) =>
+        Effect.sync(() => {
+          expect(target.deviceId).toBe("emulator-5554");
+          return { device: emulator, png };
+        }),
+    });
+    const shot = yield* McpServer.McpServer.pipe(
+      Effect.flatMap((server) =>
+        server.callTool({ name: "device_screenshot", arguments: { deviceId: "Pixel_API_35" } }),
+      ),
+      Effect.provideService(McpInvocationContext.McpInvocationContext, invocation(["device"])),
+      Effect.provideService(McpSchema.McpServerClient, client),
+      Effect.provide(
+        McpHttpServer.layerDeviceToolkit.pipe(
+          Layer.provideMerge(McpServer.McpServer.layer),
+          Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
+          Layer.provide(devices),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-device-name-" })),
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    );
+    expect(shot.isError).toBe(false);
+  }).pipe(Effect.scoped, Effect.provideService(HostProcess.Platform, "darwin")),
+);
+
 it.effect.each([
   new DeviceHostUnavailableError({
     hostId: "local",
@@ -204,6 +251,7 @@ it.effect.each([
   }),
 ])("forwards the safe device screenshot reason %#", (error) => {
   const failingDevices = Layer.mock(DeviceService.DeviceService)({
+    state: Effect.succeed(state),
     sessionsForThread: () =>
       Effect.succeed([
         {
@@ -349,6 +397,95 @@ it.effect("a slow device_open says what it waits for, and the next call joins it
       expect(opened.isError).toBe(false);
       expect(opened.structuredContent).toMatchObject({ device: { id: "UDID-1" } });
       expect(calls).toEqual(["list", "open"]);
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "darwin"),
+      Effect.provide(
+        McpHttpServer.layerDeviceToolkit.pipe(
+          Layer.provideMerge(McpServer.McpServer.layer),
+          Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
+          Layer.provide(slowDevices),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-device-slow-" })),
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a slow screenshot or shutdown answers in time, and the next call joins it", () =>
+  Effect.gen(function* () {
+    const shown = yield* Deferred.make<void>();
+    const off = yield* Deferred.make<void>();
+    const calls: Array<string> = [];
+    const slowDevices = Layer.mock(DeviceService.DeviceService)({
+      state: Effect.succeed(state),
+      sessionsForThread: () =>
+        Effect.succeed([
+          {
+            threadId,
+            hostId: "local",
+            deviceId: DeviceId.make("UDID-1"),
+            platform: "ios" as const,
+            openedAt: "2026-09-08T00:00:00.000Z",
+          },
+        ]),
+      screenshot: () =>
+        Effect.suspend(() => {
+          calls.push("screenshot");
+          return Deferred.await(shown).pipe(Effect.as({ device, png }));
+        }),
+      close: () =>
+        Effect.suspend(() => {
+          calls.push("close");
+          return Deferred.await(off).pipe(
+            Effect.andThen(
+              Effect.fail(
+                new DeviceHostUnavailableError({
+                  hostId: "local",
+                  reason: "It did not shut down.",
+                }),
+              ),
+            ),
+          );
+        }),
+    });
+    yield* Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const call = (name: string, args: Record<string, unknown>) =>
+        server
+          .callTool({ name, arguments: args })
+          .pipe(
+            Effect.provideService(
+              McpInvocationContext.McpInvocationContext,
+              invocation(["device"]),
+            ),
+            Effect.provideService(McpSchema.McpServerClient, client),
+            Effect.forkChild({ startImmediately: true }),
+          );
+      const text = (result: { readonly content: ReadonlyArray<unknown> }) =>
+        (result.content[0] as { readonly text: string }).text;
+
+      const firstShot = yield* call("device_screenshot", {});
+      const firstClose = yield* call("device_close", { shutdown: true });
+      yield* TestClock.adjust("45 seconds");
+      expect(text(yield* Fiber.join(firstShot))).toBe(
+        "The device has not answered yet. It goes on; call device_screenshot again to wait for it.",
+      );
+      expect(text(yield* Fiber.join(firstClose))).toBe(
+        "The device is still shutting down. It goes on; call device_close again to wait for it.",
+      );
+
+      const secondShot = yield* call("device_screenshot", {});
+      yield* TestClock.adjust("1 second");
+      yield* Deferred.succeed(shown, undefined);
+      expect((yield* Fiber.join(secondShot)).isError).toBe(false);
+      // It failed while nobody waited. The next call hears of it.
+      yield* Deferred.succeed(off, undefined);
+      yield* TestClock.adjust("1 second");
+      expect(text(yield* Fiber.join(yield* call("device_close", { shutdown: true })))).toContain(
+        "It did not shut down.",
+      );
+      expect(calls).toEqual(["screenshot", "close"]);
     }).pipe(
       Effect.provideService(HostProcess.Platform, "darwin"),
       Effect.provide(
@@ -636,6 +773,11 @@ it.effect("refuses all device_* tools (including shutdown and remote hosts) for 
           return state;
         }),
         listHost: () =>
+          Effect.sync(() => {
+            deviceCalls.push("list");
+            return state;
+          }),
+        listHostSoon: () =>
           Effect.sync(() => {
             deviceCalls.push("list");
             return state;

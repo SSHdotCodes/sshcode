@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
 import {
+  type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   useCallback,
   useLayoutEffect,
@@ -39,6 +40,10 @@ export interface ResizableWidthHandlers {
   readonly onPointerUp: (event: ReactPointerEvent<HTMLElement>) => void;
   readonly onPointerCancel: (event: ReactPointerEvent<HTMLElement>) => void;
   readonly onLostPointerCapture: (event: ReactPointerEvent<HTMLElement>) => void;
+  readonly onKeyDown: (event: ReactKeyboardEvent<HTMLElement>) => void;
+  readonly "aria-valuemin": number;
+  readonly "aria-valuemax": number;
+  readonly "aria-valuenow": number;
 }
 
 /**
@@ -117,5 +122,13 @@ export function useResizableWidth(options: UseResizableWidthOptions): {
   // rewrites the committed width, so re-apply the live pointer position.
   useLayoutEffect(refresh, [clamp, clampedWidth, refresh]);
 
-  return { width: clampedWidth, handlers };
+  return {
+    width: clampedWidth,
+    handlers: {
+      ...handlers,
+      "aria-valuemin": Math.round(minWidth),
+      "aria-valuemax": Math.round(maxWidth),
+      "aria-valuenow": Math.round(clampedWidth),
+    },
+  };
 }

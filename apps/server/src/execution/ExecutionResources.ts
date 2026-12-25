@@ -49,8 +49,8 @@ export class ExecutionResourceError extends Schema.TaggedError<ExecutionResource
 ) {
   override get message() {
     return this.operation === "query"
-      ? "Could not read execution ownership."
-      : "Could not stop owned execution.";
+      ? "SSHCode could not tell what is still running. Try again."
+      : "The running work could not be stopped. Try again.";
   }
 }
 

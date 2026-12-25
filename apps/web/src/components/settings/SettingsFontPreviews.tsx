@@ -267,6 +267,7 @@ export function TerminalFontPreview({ family, size }: { family: string; size: nu
     <div
       ref={mountRef}
       className="relative mt-2.5 mb-2 h-52 overflow-hidden rounded-lg border border-border"
+      role="group"
       aria-label="Terminal font preview"
     />
   );

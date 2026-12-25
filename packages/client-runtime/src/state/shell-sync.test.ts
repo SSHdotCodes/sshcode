@@ -1161,6 +1161,183 @@ describe("environment shell synchronization", () => {
       }),
   );
 
+  it.effect("asks for a project's repository again when the app closed before it was saved", () =>
+    Effect.gen(function* () {
+      const repositoryIdentity = {
+        canonicalKey: "github.com/acme/app",
+        locator: {
+          source: "git-remote" as const,
+          remoteName: "origin",
+          remoteUrl: "https://github.com/acme/app.git",
+        },
+      };
+      interface Phone {
+        shell: OrchestrationV2ShellSnapshot;
+        cursor: Persistence.BootSyncCursor;
+      }
+      // The computer leaves the repositories out for an app that says it has them.
+      const client = {
+        [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input: OrchestrationV2SubscribeShellInput) =>
+          Stream.fromIterable<OrchestrationV2ShellStreamItem>([
+            ...(input.knownProjectIdentities === "with-repository"
+              ? []
+              : [
+                  {
+                    kind: "snapshot" as const,
+                    snapshot: {
+                      ...LIVE_SHELL_SNAPSHOT,
+                      projects: [{ ...v2Project, repositoryIdentity }],
+                      threads: [],
+                    },
+                    resolvedRepositoryIdentityRoots: [v2Project.workspaceRoot],
+                    projectIdentities: "with-repository",
+                  },
+                ]),
+            { kind: "synchronized" },
+          ]).pipe(Stream.concat(Stream.never)),
+      } as unknown as WsRpcProtocolClient;
+      const openApp = Effect.fnUntraced(function* (phone: Phone) {
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          target: TARGET,
+          state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
+          session: yield* SubscriptionRef.make(Option.some(session(client))),
+          prepared: yield* SubscriptionRef.make(Option.some(PREPARED)),
+          connect: Effect.void,
+          disconnect: Effect.void,
+          retryNow: Effect.void,
+        });
+        const shell = yield* makeEnvironmentShellState().pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.provideService(
+            Persistence.EnvironmentCacheStore,
+            Persistence.EnvironmentCacheStore.of({
+              loadShell: () => Effect.succeedSome(phone.shell),
+              saveShell: (_id, snapshot) =>
+                Effect.sync(() => {
+                  phone.shell = snapshot;
+                }),
+              loadThread: () => Effect.succeedNone,
+              saveThread: () => Effect.void,
+              removeThread: () => Effect.void,
+              loadServerConfig: () => Effect.succeedNone,
+              saveServerConfig: () => Effect.void,
+              loadVcsRefs: () => Effect.succeedNone,
+              saveVcsRefs: () => Effect.void,
+              removeVcsRefs: () => Effect.void,
+              clearVcsRefs: () => Effect.void,
+              clear: () => Effect.void,
+            }),
+          ),
+          Effect.provideService(Persistence.BootSyncCursorStore, {
+            readSync: () => phone.cursor,
+            save: (_id, patch) =>
+              Effect.sync(() => {
+                phone.cursor = { ...phone.cursor, ...patch };
+              }),
+          }),
+          Effect.provideService(ShellSnapshotLoader.ShellSnapshotLoader, {
+            resumeCachedSnapshot: true,
+            load: () => Effect.die("The saved list is enough"),
+          }),
+        );
+        const live = yield* SubscriptionRef.changes(shell).pipe(
+          Stream.filter((value) => value.status === "live"),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+        return Option.getOrThrow(live.snapshot).projects[0]?.repositoryIdentity;
+      });
+
+      const phone: Phone = {
+        shell: LIVE_SHELL_SNAPSHOT,
+        cursor: { shellSequence: 1, knownProjectIdentities: "without-repository" },
+      };
+      expect(yield* openApp(phone)).toEqual(repositoryIdentity);
+      // iOS ends the app before the list is written.
+      const closed: Phone = { ...phone };
+      expect(closed.shell.projects[0]?.repositoryIdentity).toBeNull();
+      expect(yield* openApp(closed)).toEqual(repositoryIdentity);
+
+      // Once the list is saved, the repositories need not be sent again.
+      yield* TestClock.adjust("1 second");
+      expect(closed.shell.projects[0]?.repositoryIdentity).toEqual(repositoryIdentity);
+      expect(closed.cursor.knownProjectIdentities).toBe("with-repository");
+      expect(yield* openApp({ ...closed })).toEqual(repositoryIdentity);
+    }),
+  );
+
+  // An updated app does not read a list the one before it saved in another format, but still
+  // has the position saved beside it.
+  it.effect.each([
+    ["nothing new", []],
+    [
+      "only its projects' repositories to tell",
+      [
+        {
+          kind: "snapshot",
+          snapshot: { ...LIVE_SHELL_SNAPSHOT, snapshotSequence: 9, threads: [] },
+          resolvedRepositoryIdentityRoots: [v2Project.workspaceRoot],
+        },
+      ],
+    ],
+  ] as ReadonlyArray<readonly [string, ReadonlyArray<OrchestrationV2ShellStreamItem>]>)(
+    "loads every chat when only the position is left of the saved list, and the computer has %s",
+    ([, news]) =>
+      Effect.gen(function* () {
+        const client = {
+          [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: () =>
+            Stream.fromIterable<OrchestrationV2ShellStreamItem>([
+              ...news,
+              { kind: "synchronized" },
+            ]).pipe(Stream.concat(Stream.never)),
+        } as unknown as WsRpcProtocolClient;
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          target: TARGET,
+          state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
+          session: yield* SubscriptionRef.make(Option.some(session(client))),
+          prepared: yield* SubscriptionRef.make(Option.some(PREPARED)),
+          connect: Effect.void,
+          disconnect: Effect.void,
+          retryNow: Effect.void,
+        });
+        const shell = yield* makeEnvironmentShellState().pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.provideService(
+            Persistence.EnvironmentCacheStore,
+            Persistence.EnvironmentCacheStore.of({
+              loadShell: () => Effect.succeedNone.pipe(Effect.delay("100 millis")),
+              saveShell: () => Effect.void,
+              loadThread: () => Effect.succeedNone,
+              saveThread: () => Effect.void,
+              removeThread: () => Effect.void,
+              loadServerConfig: () => Effect.succeedNone,
+              saveServerConfig: () => Effect.void,
+              loadVcsRefs: () => Effect.succeedNone,
+              saveVcsRefs: () => Effect.void,
+              removeVcsRefs: () => Effect.void,
+              clearVcsRefs: () => Effect.void,
+              clear: () => Effect.void,
+            }),
+          ),
+          Effect.provideService(Persistence.BootSyncCursorStore, {
+            readSync: () => ({ shellSequence: 5 }),
+            save: () => Effect.void,
+          }),
+          Effect.provideService(ShellSnapshotLoader.ShellSnapshotLoader, {
+            resumeCachedSnapshot: true,
+            load: () => Effect.succeedSome({ ...LIVE_SHELL_SNAPSHOT, snapshotSequence: 9 }),
+          }),
+        );
+        // The subscription goes out before the saved list is read.
+        yield* Effect.repeat(TestClock.adjust("50 millis"), { times: 10 });
+        const value = yield* SubscriptionRef.get(shell);
+        expect(value.status).toBe("live");
+        expect(Option.getOrThrow(value.snapshot).threads.map((thread) => thread.id)).toEqual([
+          v2ThreadShell.id,
+        ]);
+      }),
+  );
+
   it.effect("resumes the synchronized shell cursor on foreground and socket reconnect", () =>
     Effect.gen(function* () {
       const events = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
@@ -1312,6 +1489,149 @@ describe("environment shell synchronization", () => {
       expect(yield* Queue.take(inputs)).toMatchObject({ afterSequence: 20 });
       expect(yield* Ref.get(loaderCalls)).toBe(2);
     }),
+  );
+
+  it.effect("drops the saved messages of a deleted chat, but not of an archived one", () =>
+    Effect.gen(function* () {
+      const events = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
+      const forgotten = yield* Queue.unbounded<ThreadId>();
+      const ownedForgotten = yield* Queue.unbounded<ReadonlyArray<ThreadId>>();
+      const client = {
+        [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: () => Stream.fromQueue(events),
+      } as unknown as WsRpcProtocolClient;
+      const supervisorState = yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE);
+      const activeSession = yield* SubscriptionRef.make<Option.Option<RpcSession.RpcSession>>(
+        Option.some(session(client)),
+      );
+      const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+        target: TARGET,
+        state: supervisorState,
+        session: activeSession,
+        prepared: yield* SubscriptionRef.make(Option.some(PREPARED)),
+        connect: Effect.void,
+        disconnect: Effect.void,
+        retryNow: Effect.void,
+      } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+      const cache = Persistence.EnvironmentCacheStore.of({
+        loadShell: () => Effect.succeed(Option.none()),
+        saveShell: () => Effect.void,
+        loadThread: () => Effect.succeed(Option.none()),
+        saveThread: () => Effect.void,
+        removeThread: (_environmentId, threadId) => Queue.offer(forgotten, threadId),
+        loadServerConfig: () => Effect.succeed(Option.none()),
+        saveServerConfig: () => Effect.void,
+        loadVcsRefs: () => Effect.succeed(Option.none()),
+        saveVcsRefs: () => Effect.void,
+        removeVcsRefs: () => Effect.void,
+        clearVcsRefs: () => Effect.void,
+        clear: () => Effect.void,
+      });
+      const snapshotLoader = ShellSnapshotLoader.ShellSnapshotLoader.of({
+        load: () => Effect.succeed(Option.none()),
+      });
+
+      yield* makeEnvironmentShellState().pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.provideService(Persistence.EnvironmentCacheStore, cache),
+        Effect.provideService(ShellSnapshotLoader.ShellSnapshotLoader, snapshotLoader),
+        Effect.provideService(Persistence.EnvironmentOwnedDataCleanup, {
+          clear: () => Effect.void,
+          forgetThreads: (_environmentId, threadIds) => Queue.offer(ownedForgotten, threadIds),
+        }),
+      );
+
+      const archivedId = ThreadId.make("archived-chat");
+      const deletedId = ThreadId.make("deleted-chat");
+      const removed = { kind: "thread.removed", location: "active" } as const;
+      yield* Queue.offer(events, {
+        kind: "snapshot",
+        snapshot: { ...LIVE_SHELL_SNAPSHOT, snapshotSequence: 1 },
+      });
+      yield* Queue.offer(events, { ...removed, sequence: 2, threadId: archivedId });
+      yield* Queue.offer(events, { ...removed, sequence: 3, threadId: deletedId, deleted: true });
+      expect(yield* Queue.take(forgotten)).toBe(deletedId);
+      expect(yield* Queue.take(ownedForgotten)).toEqual([deletedId]);
+    }),
+  );
+
+  // The phone asks with its saved sequence before its saved list has loaded.
+  it.effect.each([{ savedList: "loaded" }, { savedList: "still loading" }])(
+    "drops the saved messages of a chat deleted while away, with its saved list $savedList",
+    ({ savedList }) =>
+      Effect.gen(function* () {
+        const forgotten = yield* Queue.unbounded<ReadonlyArray<ThreadId>>();
+        const deletedId = ThreadId.make("deleted-chat");
+        const saved = { ...LIVE_SHELL_SNAPSHOT, snapshotSequence: 5 };
+        // A server that no longer has the events in between names the deleted chats, then
+        // sends the whole list.
+        const items: ReadonlyArray<OrchestrationV2ShellStreamItem> = [
+          {
+            kind: "thread.removed",
+            location: "active",
+            sequence: 20,
+            threadId: deletedId,
+            deleted: true,
+          },
+          { kind: "snapshot", snapshot: { ...LIVE_SHELL_SNAPSHOT, snapshotSequence: 30 } },
+          { kind: "synchronized" },
+        ];
+        const client = {
+          [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: () =>
+            Stream.concat(Stream.fromIterable(items), Stream.never),
+        } as unknown as WsRpcProtocolClient;
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          target: TARGET,
+          state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
+          session: yield* SubscriptionRef.make<Option.Option<RpcSession.RpcSession>>(
+            Option.some(session(client)),
+          ),
+          prepared: yield* SubscriptionRef.make(Option.some(PREPARED)),
+          connect: Effect.void,
+          disconnect: Effect.void,
+          retryNow: Effect.void,
+        } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+        const cache = Persistence.EnvironmentCacheStore.of({
+          loadShell: () =>
+            savedList === "loaded" ? Effect.succeed(Option.some(saved)) : Effect.never,
+          saveShell: () => Effect.void,
+          loadThread: () => Effect.succeed(Option.none()),
+          saveThread: () => Effect.void,
+          removeThread: () => Effect.void,
+          loadServerConfig: () => Effect.succeed(Option.none()),
+          saveServerConfig: () => Effect.void,
+          loadVcsRefs: () => Effect.succeed(Option.none()),
+          saveVcsRefs: () => Effect.void,
+          removeVcsRefs: () => Effect.void,
+          clearVcsRefs: () => Effect.void,
+          clear: () => Effect.void,
+        });
+
+        const shellState = yield* makeEnvironmentShellState().pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.provideService(Persistence.EnvironmentCacheStore, cache),
+          Effect.provideService(Persistence.BootSyncCursorStore, {
+            readSync: () => (savedList === "loaded" ? undefined : { shellSequence: 5 }),
+            save: () => Effect.void,
+          }),
+          Effect.provideService(
+            ShellSnapshotLoader.ShellSnapshotLoader,
+            ShellSnapshotLoader.ShellSnapshotLoader.of({
+              resumeCachedSnapshot: true,
+              load: () => Effect.succeed(Option.none()),
+            }),
+          ),
+          Effect.provideService(Persistence.EnvironmentOwnedDataCleanup, {
+            clear: () => Effect.void,
+            forgetThreads: (_environmentId, threadIds) => Queue.offer(forgotten, threadIds),
+          }),
+        );
+
+        yield* SubscriptionRef.changes(shellState).pipe(
+          Stream.filter((value) => value.status === "live"),
+          Stream.runHead,
+        );
+        expect(yield* Queue.take(forgotten)).toEqual([deletedId]);
+      }),
   );
 
   it.effect("throttles shell writes and flushes the latest snapshot on disconnect", () =>
@@ -1964,10 +2284,15 @@ describe("environment shell synchronization", () => {
         stack: null,
       });
       const otherThreadId = ThreadId.make("thread-other");
+      const namedThreadId = ThreadId.make("thread-named");
       const cachedSnapshot: OrchestrationV2ShellSnapshot = {
         ...v2ShellSnapshot,
         snapshotSequence: 5,
-        threads: [v2ThreadShell, { ...v2ThreadShell, id: otherThreadId }],
+        threads: [
+          v2ThreadShell,
+          { ...v2ThreadShell, id: otherThreadId },
+          { ...v2ThreadShell, id: namedThreadId },
+        ],
       };
       const linksReady = yield* Deferred.make<void>();
       const events = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
@@ -1992,6 +2317,7 @@ describe("environment shell synchronization", () => {
                 new Map([
                   [v2ThreadShell.id, [link(1)]],
                   [otherThreadId, [link(2)]],
+                  [namedThreadId, [link(3)]],
                 ]),
               ),
             ),
@@ -2035,6 +2361,20 @@ describe("environment shell synchronization", () => {
         Stream.filter((state) => threadsOf(state)[0]?.title === "From server"),
         Stream.runHead,
       );
+      // Another row only gets its name. That frame says nothing about links.
+      yield* Queue.offer(events, {
+        kind: "snapshot",
+        snapshot: {
+          ...cachedSnapshot,
+          projects: [],
+          threads: [{ ...v2ThreadShell, id: namedThreadId, boxName: "Named" }],
+        },
+        resolvedRepositoryIdentityRoots: [],
+      });
+      yield* SubscriptionRef.changes(shellState).pipe(
+        Stream.filter((state) => threadsOf(state)[2]?.boxName === "Named"),
+        Stream.runHead,
+      );
 
       yield* Deferred.succeed(linksReady, undefined);
       const filled = yield* SubscriptionRef.changes(shellState).pipe(
@@ -2045,6 +2385,7 @@ describe("environment shell synchronization", () => {
       );
       expect(filled[0]).toBe(serverRow);
       expect(filled[1]?.pullRequests).toEqual([link(2)]);
+      expect(filled[2]).toMatchObject({ boxName: "Named", pullRequests: [link(3)] });
     }),
   );
 

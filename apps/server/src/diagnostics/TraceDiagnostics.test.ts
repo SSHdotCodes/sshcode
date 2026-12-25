@@ -368,7 +368,7 @@ describe("TraceDiagnostics", () => {
       );
       assert.deepStrictEqual(Option.getOrUndefined(diagnostics.error), {
         kind: "trace-file-read-failed",
-        message: `Failed to read local trace file '${traceFilePath}.1'.`,
+        message: `The trace file '${traceFilePath}.1' could not be read.`,
       });
       assert.deepStrictEqual(diagnostics.scannedFilePaths, [`${traceFilePath}.1`, traceFilePath]);
 

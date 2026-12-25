@@ -1,3 +1,6 @@
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -49,7 +52,10 @@ class FakeElement {
     return this.childNodes.filter((child): child is FakeElement => child instanceof FakeElement);
   }
 
+  parent: FakeElement | null = null;
+
   append(...children: Array<FakeElement | FakeText>): this {
+    for (const child of children) if (child instanceof FakeElement) child.parent = this;
     this.childNodes.push(...children);
     return this;
   }
@@ -62,8 +68,10 @@ class FakeElement {
     return Object.hasOwn(this.attributes, name);
   }
 
-  closest(): FakeElement | null {
-    return null;
+  /** Only tag lists such as "td, th" are matched. */
+  closest(selector: string): FakeElement | null {
+    const tags = selector.split(", ").map((tag) => tag.toUpperCase());
+    return tags.includes(this.tagName) ? this : (this.parent?.closest(selector) ?? null);
   }
 
   /** Supports the `:scope > a > b` child paths the table serializer queries. */
@@ -191,13 +199,13 @@ describe("serializeRenderedMarkdownFragment", () => {
         parentChecked: false,
         childChecked: true,
         parent: "- [ ] Parent",
-        child: "      - [x] Child",
+        child: "  - [x] Child",
       },
       {
         parentChecked: true,
         childChecked: false,
         parent: "- [x] Parent",
-        child: "      - [ ] Child",
+        child: "  - [ ] Child",
       },
     ])("copies $parent with $child", ({ parentChecked, childChecked, parent, child }) => {
       const parentContent = parentLayout === "loose" ? new FakeElement("P") : new FakeElement("LI");
@@ -224,9 +232,16 @@ describe("serializeRenderedMarkdownFragment", () => {
         new FakeElement("P").append(new FakeText("After")),
       );
 
-      expect(serializeRenderedMarkdownFragment(asNode(container))).toBe(
+      const copied = serializeRenderedMarkdownFragment(asNode(container));
+      expect(copied).toBe(
         `Before\n\n${parent}${parentLayout === "loose" ? "\n\n" : "\n"}${child}\n\nAfter`,
       );
+      // Pasted Markdown has to keep the child as a task under its parent.
+      const list = unified().use(remarkParse).use(remarkGfm).parse(copied).children[1];
+      const item = list?.type === "list" ? list.children[0] : undefined;
+      const nested = item?.children[1];
+      expect(item?.checked).toBe(parentChecked);
+      expect(nested?.type === "list" && nested.children[0]?.checked).toBe(childChecked);
     });
   });
 
@@ -393,6 +408,75 @@ describe("serializeRenderedMarkdownFragment", () => {
 
     expect(serializeRenderedMarkdownFragment(asNode(container))).toBe(
       "Hello World (Document template)",
+    );
+  });
+
+  it("keeps body paragraphs when a selection starts inside an alert without its title", () => {
+    const partialAlert = new FakeElement("DIV").append(
+      new FakeElement("DIV", [], { "data-markdown-alert": "warning" }).append(
+        new FakeElement("P").append(new FakeText("First body paragraph")),
+        new FakeElement("P").append(new FakeText("Second body paragraph")),
+      ),
+      new FakeElement("P").append(new FakeText("After")),
+    );
+    expect(serializeRenderedMarkdownFragment(asNode(partialAlert))).toBe(
+      "> First body paragraph\n>\n> Second body paragraph\n\nAfter",
+    );
+
+    const fullAlert = new FakeElement("DIV").append(
+      new FakeElement("DIV", [], { "data-markdown-alert": "warning" }).append(
+        new FakeElement("P", [], { "data-thread-find-ignore": "true" }).append(
+          new FakeText("Warning"),
+        ),
+        new FakeElement("P").append(new FakeText("Careful")),
+      ),
+    );
+    expect(serializeRenderedMarkdownFragment(asNode(fullAlert))).toBe("> [!WARNING]\n> Careful");
+  });
+
+  it("does not suffer quadratic or exponential regex backtracking on list prefixes or spaced emphasis", () => {
+    const nestedPrefix = `${"-  > ".repeat(22)}\`\`\`x\``;
+    const prefixContainer = new FakeElement("DIV").append(
+      new FakeElement("P").append(new FakeText(nestedPrefix)),
+    );
+    const t0 = performance.now();
+    expect(serializeRenderedMarkdownFragment(asNode(prefixContainer))).toBe(nestedPrefix);
+    expect(performance.now() - t0).toBeLessThan(100);
+
+    const wideStrong = `a${" ".repeat(20_000)}b`;
+    const strongContainer = new FakeElement("DIV").append(
+      new FakeElement("STRONG").append(new FakeText(wideStrong)),
+    );
+    const t1 = performance.now();
+    expect(serializeRenderedMarkdownFragment(asNode(strongContainer))).toBe(`**${wideStrong}**`);
+    expect(performance.now() - t1).toBeLessThan(100);
+  });
+});
+
+describe("copying a table as Markdown", () => {
+  beforeEach(() => {
+    vi.stubGlobal("Node", { TEXT_NODE, ELEMENT_NODE });
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps the line breaks inside a cell", () => {
+    const cell = (tag: string, ...children: Array<FakeElement | FakeText>) =>
+      new FakeElement(tag).append(...children);
+    const table = new FakeElement("TABLE").append(
+      new FakeElement("THEAD").append(
+        new FakeElement("TR").append(cell("TH", new FakeText("Commands"))),
+      ),
+      new FakeElement("TBODY").append(
+        new FakeElement("TR").append(
+          cell("TD", new FakeText("cd src"), new FakeElement("BR"), new FakeText("npm test")),
+        ),
+      ),
+    );
+
+    expect(serializeTableElementToMarkdown(table as unknown as Element)).toBe(
+      "| Commands |\n| --- |\n| cd src<br>npm test |",
     );
   });
 });

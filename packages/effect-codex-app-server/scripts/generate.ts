@@ -145,6 +145,8 @@ const ManualSchemas: Record<string, Schema.Json> = {
 // whole `account/read` decode and take the provider down with it.
 const DefinitionOverrides: Record<string, Schema.Json> = {
   PlanType: { type: "string" },
+  // Hooks gain events too (0.179 has `preModelRequest`), and what a hook did must still be shown.
+  HookEventName: { type: "string" },
   // Newer custom Codex binaries emit partial answers before additional tools or text.
   MessagePhase: {
     description:
@@ -679,6 +681,56 @@ function rewriteExternalRefs(
   ) as Schema.Json;
 }
 
+const SCHEMA_REF = "#/components/schemas/";
+
+function redirectRefs(value: Schema.Json, target: (name: string) => string): Schema.Json {
+  if (Array.isArray(value)) return value.map((entry) => redirectRefs(entry, target));
+  if (value === null || typeof value !== "object") return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, child]) => [
+      key,
+      key === "$ref" && typeof child === "string" && child.startsWith(SCHEMA_REF)
+        ? `${SCHEMA_REF}${target(child.slice(SCHEMA_REF.length))}`
+        : redirectRefs(child, target),
+    ]),
+  ) as Schema.Json;
+}
+
+/**
+ * Each protocol file carries its own copy of every type it mentions, so more than half of all
+ * definitions repeat another one. Maps each repeat to the one that is kept: the server builds
+ * every schema at its start and holds it for as long as it runs.
+ */
+function findRepeatedDefinitions(
+  schemas: Readonly<Record<string, Schema.Json>>,
+): ReadonlyMap<string, string> {
+  const definitions = Object.keys(schemas)
+    .filter((name) => name.includes("__"))
+    .toSorted((left, right) => left.localeCompare(right));
+  const keptFor = new Map<string, string>();
+  const kept = (name: string): string => {
+    const target = keptFor.get(name);
+    return target === undefined ? name : kept(target);
+  };
+  // Two definitions can turn out equal only once the ones they refer to are shared.
+  for (let found = true; found;) {
+    found = false;
+    const nameByContent = new Map<string, string>();
+    for (const name of definitions) {
+      if (keptFor.has(name)) continue;
+      const content = JSON.stringify(redirectRefs(schemas[name]!, kept));
+      const first = nameByContent.get(content);
+      if (first === undefined) {
+        nameByContent.set(content, name);
+      } else {
+        keptFor.set(name, first);
+        found = true;
+      }
+    }
+  }
+  return new Map([...keptFor.keys()].map((name) => [name, kept(name)]));
+}
+
 const generateFiles = Effect.fn("generateFiles")(function* () {
   yield* ensureGeneratedDir();
 
@@ -757,6 +809,16 @@ const generateFiles = Effect.fn("generateFiles")(function* () {
     left.localeCompare(right),
   )) {
     aggregateSchemas[name] = adaptSchemaForEffect(schema);
+  }
+  const repeated = findRepeatedDefinitions(aggregateSchemas);
+  for (const [name, schema] of Object.entries(aggregateSchemas).toSorted(([left], [right]) =>
+    left.localeCompare(right),
+  )) {
+    if (repeated.has(name)) {
+      delete aggregateSchemas[name];
+      continue;
+    }
+    aggregateSchemas[name] = redirectRefs(schema, (ref) => repeated.get(ref) ?? ref);
     generator.addSchema(name, aggregateSchemas[name] as never);
   }
 
@@ -768,6 +830,10 @@ const generateFiles = Effect.fn("generateFiles")(function* () {
         generatedEntries.set(entry.name, entry.code);
       }
     }
+  }
+
+  for (const [name, kept] of repeated) {
+    generatedEntries.set(name, `export type ${name} = ${kept};\nexport const ${name} = ${kept};`);
   }
 
   const generatedSchemaNames = new Set(generatedEntries.keys());

@@ -3,13 +3,14 @@ import type {
   ServerProcessResourceHistoryInput,
   ServerProcessResourceHistoryResult,
 } from "@t3tools/contracts";
+import { sanitizeDiagnosticText } from "@t3tools/shared/secretText";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import * as ResourceTelemetry from "../resourceTelemetry/ResourceTelemetry.ts";
-import { sanitizeDiagnosticText, sanitizeProcessCommandForIdentity } from "./commandRedaction.ts";
+import { sanitizeProcessCommandForIdentity } from "./commandRedaction.ts";
 
 export class ProcessResourceMonitor extends Context.Service<
   ProcessResourceMonitor,

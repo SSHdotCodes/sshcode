@@ -12,14 +12,20 @@ export class CodexAuthCallbackError extends Schema.TaggedError<CodexAuthCallback
   }
 }
 
-const listeners = new Map<string, AbortController>();
+const listeners = new Map<
+  string,
+  { readonly abort: AbortController; readonly closed: Promise<void> }
+>();
 
 export function cancelCodexAuthCallback(authorizationUrl: string) {
   const { state } = codexAuthorizationRequest(authorizationUrl);
-  listeners.get(state)?.abort();
+  listeners.get(state)?.abort.abort();
 }
 
-/** Receive an authorization code locally. Credentials and PKCE stay on the target environment. */
+/**
+ * Receive an authorization code locally. Credentials and PKCE stay on the target environment.
+ * Asking again for the same sign-in ends the earlier wait: a page that was reloaded left it behind.
+ */
 export async function receiveCodexAuthCallback(
   authorizationUrl: string,
   openBrowser: (url: string) => Promise<boolean>,
@@ -27,12 +33,13 @@ export async function receiveCodexAuthCallback(
   signal?: AbortSignal,
 ) {
   const request = codexAuthorizationRequest(authorizationUrl);
-  if (listeners.has(request.state))
-    throw new Error("This sign-in is already open on this computer.");
   const abort = new AbortController();
   const interrupted = () => abort.abort();
   signal?.addEventListener("abort", interrupted, { once: true });
-  listeners.set(request.state, abort);
+  const earlier = listeners.get(request.state);
+  const closed = Promise.withResolvers<void>();
+  const listener = { abort, closed: closed.promise };
+  listeners.set(request.state, listener);
   const callback = Promise.withResolvers<string>();
   // Keep early open/bind failures from leaving an unobserved rejection behind.
   void callback.promise.catch(() => undefined);
@@ -74,7 +81,10 @@ export async function receiveCodexAuthCallback(
   );
   timer.unref();
   try {
-    if (signal?.aborted) throw new Error("Sign-in cancelled on this computer.");
+    earlier?.abort.abort();
+    await earlier?.closed;
+    if (signal?.aborted || abort.signal.aborted)
+      throw new Error("Sign-in cancelled on this computer.");
     await new Promise<void>((resolve, reject) => {
       server.once("error", () =>
         reject(
@@ -93,8 +103,9 @@ export async function receiveCodexAuthCallback(
     clearTimeout(timer);
     signal?.removeEventListener("abort", interrupted);
     abort.signal.removeEventListener("abort", cancelled);
-    listeners.delete(request.state);
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (listeners.get(request.state) === listener) listeners.delete(request.state);
+    closed.resolve();
   }
 }

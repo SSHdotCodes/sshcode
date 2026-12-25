@@ -780,5 +780,6 @@ it.effect(
       ])
         assert.isAtLeast(accepted.get(type) ?? 0, 5, type);
     }),
-  { timeout: 180_000 },
+  // 70 random chats, each played twice: over a minute of pure computing.
+  { timeout: 600_000 },
 );

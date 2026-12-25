@@ -1,4 +1,4 @@
-import { assert, it } from "@effect/vitest";
+import { assert, it, vi } from "@effect/vitest";
 import {
   EnvironmentId,
   EventId,
@@ -16,6 +16,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -38,8 +39,11 @@ import * as Config from "../config.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 
 let backgroundAllowed = true;
+let unattendedAllowed = false;
 const policy = Layer.mock(BackgroundPolicy.BackgroundPolicy)({
   shouldRunOpportunisticWork: Effect.sync(() => backgroundAllowed),
+  shouldRunUnattendedWork: Effect.sync(() => unattendedAllowed),
+  streamChanges: Stream.never,
 });
 const configLayer = Layer.effect(
   Config.ServerConfig,
@@ -314,6 +318,46 @@ it.layer(layerTest)("ThreadSearch", (it) => {
         MessageId.make("recovered-reply"),
         MessageId.make("stopped-prompt"),
       ]);
+      // Settings says how many of the messages are in the index: all that a chat still shows.
+      const { indexedMessages, totalMessages } = yield* search.status;
+      assert.equal(totalMessages, indexedMessages);
+    }),
+  );
+
+  it.effect("says who wrote the message of a hit, in chats of every project, archived too", () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const search = yield* ThreadSearch.ThreadSearch;
+      const [here, there] = ["said-here", "said-there"].map((id) => ProjectId.make(id));
+      yield* createProject(here!);
+      yield* createProject(there!);
+      const chats = ["user", "agent", "system", "assistant"] as const;
+      for (const by of chats) {
+        const owner = ThreadId.make(`thread:said-by-${by}`);
+        const said = message(owner, `said-${by}`, by === "assistant" ? by : "user", "blue lantern");
+        if (said.type !== "message.updated") return;
+        for (const event of [
+          thread(
+            owner,
+            by === "user" ? here! : there!,
+            by === "agent" ? { archivedAt: at(9) } : {},
+          ),
+          by === "assistant" ? said : { ...said, payload: { ...said.payload, createdBy: by } },
+        ]) {
+          yield* projections.apply(event);
+          yield* search.handle(event);
+        }
+      }
+      const said = (projectId?: ProjectId) =>
+        search
+          .said({ query: "lantern", limit: 10, projectId })
+          .pipe(
+            Effect.map(({ matches }) =>
+              Object.fromEntries(matches.map(({ messageId, by }) => [messageId, by])),
+            ),
+          );
+      assert.deepEqual(yield* said(), Object.fromEntries(chats.map((by) => [`said-${by}`, by])));
+      assert.deepEqual(yield* said(here!), { "said-user": "user" });
     }),
   );
 
@@ -658,14 +702,14 @@ it.layer(layerTest)("ThreadSearch", (it) => {
         },
         {
           id: "archived",
-          title: "AI Tracker Bot megathread",
+          title: "AI Garden Bot megathread",
           minute: 1007,
           text: "Revisit that prompt",
           archivedAt: at(1009),
         },
         {
           id: "tracker",
-          title: "AI Tracker Bot #2",
+          title: "AI Garden Bot #2",
           minute: 1006,
           text: "The next item is Black Hole",
         },
@@ -1026,6 +1070,396 @@ it.effect("repairs persisted caches on startup and restores newly visible thread
   }).pipe(Effect.provide(repairLayer)),
 );
 
+const breakBody = Effect.fnUntraced(function* (messageId: string) {
+  const sql = yield* SqlClient.SqlClient;
+  // Reading this message again would fail.
+  yield* sql`UPDATE orchestration_v2_projection_messages
+    SET payload_json = json_set(payload_json, '$.text', 42) WHERE message_id = ${messageId}`;
+});
+const found = (search: ThreadSearch.ThreadSearch["Service"], query: string) =>
+  search
+    .search({ query, mode: "keyword" })
+    .pipe(Effect.map(({ matches }) => matches.map(({ messageId }) => messageId)));
+
+it.effect("goes on where it stopped after a restart, also in the middle of filling", () =>
+  Effect.gen(function* () {
+    const search = yield* ThreadSearch.ThreadSearch;
+    const project = ProjectId.make("resume-project"),
+      id = ThreadId.make("resume-thread"),
+      other = ThreadId.make("resume-rewound");
+    yield* createProject(project);
+    yield* commitSearchEvent(thread(id, project));
+    yield* commitSearchEvent(thread(other, project));
+    yield* commitSearchEvent(run(other, "running"));
+    yield* commitSearchEvent(
+      message(other, `${other}:prompt`, "user", "rewoundword", {
+        runId: RunId.make(`run:${other}`),
+      }),
+    );
+    for (let i = 0; i < 118; i++)
+      yield* commitSearchEvent(
+        message(id, `resume-${i}`, "user", `resumeword${String(i).padStart(3, "0")}`),
+      );
+    assert.isTrue(yield* search.backfillBatch);
+    yield* breakBody("resume-3");
+
+    const middle = yield* ThreadSearch.make;
+    assert.isFalse(yield* middle.backfillBatch);
+    assert.deepEqual(yield* found(middle, "resumeword003"), [MessageId.make("resume-3")]);
+    assert.deepEqual(yield* found(middle, "resumeword117"), [MessageId.make("resume-117")]);
+    yield* breakBody("resume-110");
+
+    // Nothing listens while no server runs: the event log says what changed.
+    yield* commitSearchEvent({
+      ...message(id, "resume-5", "user", "editedoffline"),
+      id: EventId.make("resume-edit"),
+    });
+    yield* commitSearchEvent(message(id, "resume-new", "assistant", "writtenoffline"));
+    yield* commitSearchEvent(run(other, "rolled_back"));
+    const finished = yield* ThreadSearch.make;
+    assert.isFalse(yield* finished.backfillBatch);
+    assert.deepEqual(yield* found(finished, "resumeword110"), [MessageId.make("resume-110")]);
+    assert.deepEqual(yield* found(finished, "resumeword005"), []);
+    assert.deepEqual(yield* found(finished, "editedoffline"), [MessageId.make("resume-5")]);
+    assert.deepEqual(yield* found(finished, "writtenoffline"), [MessageId.make("resume-new")]);
+    assert.deepEqual(yield* found(finished, "rewoundword"), []);
+  }).pipe(Effect.provide(repairLayer)),
+);
+
+it.effect("reads everything again when the events since it stopped are deleted", () =>
+  Effect.gen(function* () {
+    const search = yield* ThreadSearch.ThreadSearch;
+    const sql = yield* SqlClient.SqlClient;
+    const fs = yield* FileSystem.FileSystem;
+    const config = yield* Config.ServerConfig;
+    const project = ProjectId.make("expired-project"),
+      id = ThreadId.make("expired-thread");
+    yield* createProject(project);
+    yield* commitSearchEvent(thread(id, project));
+    yield* commitSearchEvent(message(id, "expired-a", "user", "beforeweekend"));
+    yield* commitSearchEvent(message(id, "expired-b", "user", "stays"));
+    yield* search.backfillBatch;
+    yield* commitSearchEvent({
+      ...message(id, "expired-a", "user", "afterweekend"),
+      id: EventId.make("expired-edit"),
+    });
+    const [{ latest }] = (yield* sql<{ latest: number }>`
+      SELECT MAX(sequence) AS latest FROM orchestration_events`) as [{ latest: number }];
+    yield* sql`DELETE FROM orchestration_events WHERE sequence = ${latest}`;
+    yield* commitSearchEvent(message(id, "expired-c", "user", "newest"));
+    yield* fs.writeFileString(
+      `${config.stateDir}/event-log-compaction.json`,
+      JSON.stringify({ through: latest, retainedFrom: latest + 1 }),
+    );
+    const restarted = yield* ThreadSearch.make;
+    yield* restarted.backfillBatch;
+    assert.deepEqual(yield* found(restarted, "beforeweekend"), []);
+    assert.deepEqual(yield* found(restarted, "afterweekend"), [MessageId.make("expired-a")]);
+    assert.deepEqual(yield* found(restarted, "newest"), [MessageId.make("expired-c")]);
+  }).pipe(Effect.provide(repairLayer)),
+);
+
+it.effect("the server runs without an index it cannot open, and searches once it can", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const config = yield* Config.ServerConfig;
+    const filename = `${config.stateDir}/search-index-v1.sqlite`;
+    const project = ProjectId.make("blocked-project"),
+      id = ThreadId.make("blocked-thread");
+    yield* createProject(project);
+    yield* commitSearchEvent(thread(id, project));
+    yield* commitSearchEvent(message(id, "blocked", "user", "needle"));
+    yield* fs.remove(filename);
+    yield* fs.makeDirectory(filename);
+    const search = yield* ThreadSearch.make;
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(search.backfillBatch)));
+    yield* fs.remove(filename, { recursive: true });
+    yield* search.backfillBatch;
+    assert.deepEqual(yield* found(search, "needle"), [MessageId.make("blocked")]);
+  }).pipe(Effect.provide(repairLayer)),
+);
+
+it.effect("reads everything again only once when repairs stopped before events were deleted", () =>
+  Effect.gen(function* () {
+    const search = yield* ThreadSearch.ThreadSearch;
+    const sql = yield* SqlClient.SqlClient;
+    const fs = yield* FileSystem.FileSystem;
+    const config = yield* Config.ServerConfig;
+    const project = ProjectId.make("stuck-project"),
+      id = ThreadId.make("stuck-thread");
+    yield* createProject(project);
+    yield* commitSearchEvent(thread(id, project));
+    yield* commitSearchEvent(message(id, "stuck", "user", "needle"));
+    yield* search.backfillBatch;
+    yield* commitSearchEvent(message(id, "stuck-late", "user", "later"));
+    const [{ latest }] = (yield* sql<{ latest: number }>`
+      SELECT MAX(sequence) AS latest FROM orchestration_events`) as [{ latest: number }];
+    yield* fs.writeFileString(
+      `${config.stateDir}/event-log-compaction.json`,
+      JSON.stringify({ through: latest, retainedFrom: latest + 1 }),
+    );
+    yield* search.repair;
+    yield* search.backfillBatch;
+    yield* breakBody("stuck");
+    yield* search.repair;
+    // Would fail on that body if it read the messages from the first one again.
+    yield* search.backfillBatch;
+    assert.deepEqual(yield* found(search, "later"), [MessageId.make("stuck-late")]);
+  }).pipe(Effect.provide(repairLayer)),
+);
+
+it.effect(
+  "finds the other chats, and that chat by its words, when one chat's row is unreadable",
+  () =>
+    Effect.gen(function* () {
+      const search = yield* ThreadSearch.ThreadSearch;
+      const sql = yield* SqlClient.SqlClient;
+      const project = ProjectId.make("odd-project"),
+        odd = ThreadId.make("odd-thread"),
+        fine = ThreadId.make("fine-thread");
+      yield* createProject(project);
+      for (const id of [odd, fine]) {
+        yield* commitSearchEvent(thread(id, project));
+        yield* commitSearchEvent(message(id, `${id}:message`, "user", "needle"));
+      }
+      // As a newer build may have saved it, before this one was put back.
+      yield* sql`UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.pullRequests', json('[{"source":"later"}]'))
+      WHERE thread_id = ${odd}`;
+      yield* search.backfillBatch;
+      assert.sameMembers(yield* found(search, "needle"), [
+        MessageId.make(`${odd}:message`),
+        MessageId.make(`${fine}:message`),
+      ]);
+    }).pipe(Effect.provide(repairLayer)),
+);
+
+/** A model in this process: `answer` decides per request, and may never answer. */
+const fakeModel = (answer: (input: ReadonlyArray<string>) => Promise<"ok" | "refuse"> | "ok") => {
+  const requests: Array<{ readonly input: ReadonlyArray<string>; stopped: boolean }> = [];
+  const fetch: typeof globalThis.fetch = async (_url, init) => {
+    const { input } = JSON.parse(await new Response(init?.body).text()) as { input: string[] };
+    const request = { input, stopped: false };
+    requests.push(request);
+    const stopped = new Promise<never>((_, reject) =>
+      init?.signal?.addEventListener("abort", () => {
+        request.stopped = true;
+        reject(new Error("stopped"));
+      }),
+    );
+    if ((await Promise.race([answer(input), stopped])) === "refuse")
+      return new Response("too long", { status: 400 });
+    return Response.json({
+      data: input.map((text, index) => ({
+        index,
+        embedding: /harbour|boats/.test(text) ? [1, 0] : [0, 1],
+      })),
+    });
+  };
+  return { requests, fetch };
+};
+const seedPieces = Effect.fnUntraced(function* (count: number) {
+  const project = ProjectId.make("pieces"),
+    id = ThreadId.make("pieces");
+  yield* createProject(project);
+  yield* commitSearchEvent(thread(id, project));
+  for (let i = 0; i < count; i++)
+    yield* commitSearchEvent(message(id, `piece-${i}`, "user", `boats number ${i}`));
+});
+
+it.effect("fills both indexes without a window when the computer has time", () =>
+  Effect.gen(function* () {
+    const search = yield* ThreadSearch.ThreadSearch;
+    yield* seedPieces(3);
+    backgroundAllowed = false;
+    assert.isFalse(yield* search.backfillBatch);
+    unattendedAllowed = true;
+    yield* search.backfillBatch;
+    assert.isTrue(yield* search.embedBatch);
+    const status = yield* search.status;
+    assert.deepEqual(
+      [status.indexedMessages, status.embeddedChunks, status.totalChunks],
+      [3, 3, 3],
+    );
+    unattendedAllowed = false;
+    // Nothing is left to do, so nothing waits.
+    assert.isFalse((yield* search.status).paused);
+  }).pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        backgroundAllowed = true;
+        unattendedAllowed = false;
+      }),
+    ),
+    Effect.provide(repairLayer),
+    Effect.provideService(FetchHttpClient.Fetch, fakeModel(() => "ok").fetch),
+  ),
+);
+
+it.live("keeps filling by itself once started, one batch after the other", () =>
+  Effect.gen(function* () {
+    const everything = yield* Deferred.make<void>();
+    let pieces = 0;
+    const model = fakeModel((input) => {
+      pieces += input.length;
+      if (pieces === 20) Deferred.doneUnsafe(everything, Effect.void);
+      return "ok";
+    });
+    yield* Effect.gen(function* () {
+      const search = yield* ThreadSearch.ThreadSearch;
+      yield* seedPieces(20);
+      yield* search.start();
+      yield* Deferred.await(everything);
+      assert.deepEqual(
+        model.requests.map(({ input }) => input.length),
+        [16, 4],
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(EventSink.layer.pipe(Layer.provideMerge(repairLayer))),
+      Effect.provideService(FetchHttpClient.Fetch, model.fetch),
+    );
+  }),
+);
+
+it.effect("a search stops the batch the model is reading instead of waiting behind it", () => {
+  const model = fakeModel((input) =>
+    input.length > 1 ? new Promise<"ok">(() => undefined) : "ok",
+  );
+  return Effect.gen(function* () {
+    const search = yield* ThreadSearch.ThreadSearch;
+    yield* seedPieces(3);
+    yield* search.backfillBatch;
+    const batch = yield* search.embedBatch.pipe(Effect.forkChild({ startImmediately: true }));
+    yield* Effect.promise(() => vi.waitFor(() => assert.lengthOf(model.requests, 1)));
+    yield* search.search({ query: "harbour", mode: "hybrid" });
+    assert.isTrue(yield* Fiber.join(batch));
+    assert.deepEqual(
+      model.requests.map(({ stopped }) => stopped),
+      [true, false],
+    );
+    assert.equal((yield* search.status).embeddedChunks, 0);
+  }).pipe(Effect.provide(repairLayer), Effect.provideService(FetchHttpClient.Fetch, model.fetch));
+});
+
+it.effect("puts the chat closest in meaning first, above chats with only some of the words", () =>
+  Effect.gen(function* () {
+    const search = yield* ThreadSearch.ThreadSearch;
+    const project = ProjectId.make("closest");
+    yield* createProject(project);
+    const chats = [
+      ["closest", 1, "Four days along the river"],
+      ["close", 2, "Maps for the weekend"],
+      ["both", 3, "A holiday that includes a trip"],
+      ["words", 4, "No trip this holiday"],
+      ["megathread", 5, "Holiday next week"],
+    ] as const;
+    for (const [name, minute, text] of chats) {
+      const id = ThreadId.make(name);
+      yield* commitSearchEvent(thread(id, project));
+      yield* commitSearchEvent(message(id, name, "user", text, { minute }));
+    }
+    const large = ThreadId.make("megathread");
+    for (let i = 0; i < 100; i++)
+      yield* commitSearchEvent(
+        message(large, `large-${i}`, "user", ["Bicycle", "Trip", "Other"][i] ?? `Other ${i}`),
+      );
+    while (yield* search.backfillBatch);
+    while (yield* search.embedBatch);
+    const { matches } = yield* search.search({ query: "holiday bicycle trip", mode: "hybrid" });
+    assert.deepEqual(
+      matches.map(({ threadId }) => String(threadId)),
+      ["closest", "both", "close", "megathread", "words"],
+    );
+  }).pipe(
+    Effect.provide(repairLayer),
+    Effect.provideService(FetchHttpClient.Fetch, async (_url, init) => {
+      const { input } = JSON.parse(await new Response(init?.body).text()) as { input: string[] };
+      const closeness = (text: string) =>
+        /task: search result|along the river/.test(text)
+          ? 1
+          : /includes a trip/.test(text)
+            ? 0.9
+            : /Maps/.test(text)
+              ? 0.8
+              : 0;
+      return Response.json({
+        data: input.map((text, index) => ({
+          index,
+          embedding: [closeness(text), Math.sqrt(1 - closeness(text) ** 2)],
+        })),
+      });
+    }),
+  ),
+);
+
+it.effect(
+  "a model that is still loading keeps the question of a search that was typed past",
+  () => {
+    let loaded = () => {};
+    const loading = new Promise<"ok">((resolve) => (loaded = () => resolve("ok")));
+    const model = fakeModel(([text]) => (text!.startsWith("task:") ? loading : "ok"));
+    return Effect.gen(function* () {
+      const search = yield* ThreadSearch.ThreadSearch;
+      yield* seedPieces(1);
+      yield* search.backfillBatch;
+      yield* search.embedBatch;
+      const ask = (query: string) =>
+        search.search({ query, mode: "hybrid" }).pipe(Effect.forkChild({ startImmediately: true }));
+      const first = yield* ask("harb");
+      yield* Effect.promise(() => vi.waitFor(() => assert.lengthOf(model.requests, 2)));
+      yield* Fiber.interrupt(first);
+      const passed = yield* ask("harbo");
+      yield* Fiber.interrupt(passed);
+      const last = yield* ask("harbour");
+      loaded();
+      const { matches } = yield* Fiber.join(last);
+      assert.deepEqual(
+        matches.map(({ threadId }) => threadId),
+        [ThreadId.make("pieces")],
+      );
+      // The one that was loading went on; the one nobody waited for was never sent.
+      assert.deepEqual(
+        model.requests
+          .slice(1)
+          .map(({ input, stopped }) => [input[0]?.split("query: ")[1], stopped]),
+        [
+          ["harb", false],
+          ["harbour", false],
+        ],
+      );
+    }).pipe(Effect.provide(repairLayer), Effect.provideService(FetchHttpClient.Fetch, model.fetch));
+  },
+);
+
+it.effect(
+  "a slow computer gets fewer pieces at once, and one refused piece holds up no other",
+  () => {
+    let slow = true;
+    const model = fakeModel((input) => {
+      if (slow) return new Promise<"ok">(() => undefined);
+      return input.some((text) => text.includes("number 4"))
+        ? Promise.resolve("refuse" as const)
+        : "ok";
+    });
+    return Effect.gen(function* () {
+      const search = yield* ThreadSearch.ThreadSearch;
+      yield* seedPieces(12);
+      yield* search.backfillBatch;
+      const batch = yield* search.embedBatch.pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Effect.promise(() => vi.waitFor(() => assert.lengthOf(model.requests, 1)));
+      yield* TestClock.adjust("10 seconds");
+      assert.isTrue(yield* Fiber.join(batch));
+      slow = false;
+      while (yield* search.embedBatch);
+      assert.equal(model.requests[1]?.input.length, 3);
+      const status = yield* search.status;
+      assert.deepEqual([status.embeddedChunks, status.totalChunks], [12, 12]);
+      assert.equal(status.modelStatus, "ready");
+    }).pipe(Effect.provide(repairLayer), Effect.provideService(FetchHttpClient.Fetch, model.fetch));
+  },
+);
+
 it.effect("says what an archived chat became from the first search after a restart", () =>
   Effect.gen(function* () {
     const search = yield* ThreadSearch.ThreadSearch;
@@ -1316,6 +1750,7 @@ it.effect(
                 ? makeEnrichment(repoDisplayName)
                 : { repositoryIdentity: null, faviconPath: null, repositoryIdentityResolved: true };
             }),
+          awaitRepositoryIdentity: () => Effect.succeed(null),
           invalidate: () => Effect.void,
           subscribeChanges: PubSub.subscribe(changesPubSub),
         }),

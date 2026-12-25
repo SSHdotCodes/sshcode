@@ -8,16 +8,24 @@ import {
   type GitActionProgressEvent,
   type GitRunStackedActionInput,
   type GitRunStackedActionResult,
+  GitCommandError,
+  SourceControlProviderKind,
+  SourceControlRepositoryError,
+  TextGenerationError,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import { RpcClientError } from "effect/rpc";
+import * as TestClock from "effect/testing/TestClock";
 
 import {
   AVAILABLE_CONNECTION_STATE,
@@ -28,6 +36,7 @@ import {
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as Persistence from "../platform/persistence.ts";
+import { RpcPermissionGuard, runGitActionGuarded } from "../rpc/client.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import type { AtomCommandResult } from "./runtime.ts";
@@ -45,8 +54,10 @@ import {
   VcsActionRemoteFailureError,
   VcsActionTargetKeyParseError,
   VcsActionUnavailableError,
+  gitFailureDescription,
+  trackHookOutput,
 } from "./vcsAction.ts";
-import { vcsRefsCacheStateAtom } from "./vcsRefInvalidation.ts";
+import { vcsGitChangesAtom, vcsRefsCacheStateAtom } from "./vcsRefInvalidation.ts";
 
 const actionId = "action-123";
 const action = "commit_push" as const;
@@ -440,7 +451,7 @@ describe("vcsActionState", () => {
         remoteMessageLength: remoteMessage.length,
       });
       expect(error).not.toHaveProperty("detail");
-      expect(error.message).toBe("Source control action 'commit_push' failed during push.");
+      expect(error.message).toBe("The push did not go through. Try again.");
       expect(error.message).not.toContain(remoteMessage);
     }),
   );
@@ -509,7 +520,7 @@ describe("vcsActionState", () => {
         cwd,
       });
       expect(error.message).toBe(
-        "Source control action 'commit_push' ended without a terminal result.",
+        "No answer came from Git. Check whether it worked, then try again.",
       );
     }),
   );
@@ -560,7 +571,7 @@ describe("vcsActionState", () => {
         environmentId,
         cwd: null,
       });
-      expect(error.message).toBe("Source control operation 'pull' is unavailable.");
+      expect(error.message).toBe("This chat has no project folder, so Git cannot be used here.");
     }
 
     registry.dispose();
@@ -755,6 +766,7 @@ describe("vcsActionState", () => {
         expect(AsyncResult.isSuccess(successfulResult)).toBe(true);
         expect(registry.get(manager.stateAtom(targetKey))).toEqual(EMPTY_VCS_ACTION_STATE);
         expect(registry.get(state).revision).toBe(1);
+        expect(registry.get(vcsGitChangesAtom({ environmentId, cwd }))).toBe(1);
         expect(removed).toEqual([`${environmentId}:*`]);
         // The server links a created pull request to this thread, so the id must ride along.
         expect(rpcInputs).toEqual([
@@ -773,7 +785,7 @@ describe("vcsActionState", () => {
           isRunning: false,
           operation: "run_change_request",
           actionId: failedActionId,
-          error: "Source control action 'commit_push' failed during push.",
+          error: "The push did not go through. Try again.",
         });
         expect(registry.get(state).revision).toBe(2);
         expect(removed).toEqual([`${environmentId}:*`, `${environmentId}:*`]);
@@ -795,6 +807,159 @@ describe("vcsActionState", () => {
       }),
     ),
   );
+
+  it("shows a person the reason of a failure, not where in the code it happened", () => {
+    const refused = new GitCommandError({
+      operation: "GitVcsDriver.commit.commit",
+      command: "git",
+      cwd: "/home/me/web",
+      detail: "The pre-commit hook stopped the commit.",
+    });
+    const output = trackHookOutput();
+    const hook = (text: string) =>
+      output.onProgress(
+        progress({
+          kind: "hook_output",
+          actionId: "a",
+          cwd,
+          action,
+          hookName: "pre-commit",
+          stream: "stderr",
+          text,
+        }),
+      );
+    for (const line of ["checking", "one", "two", "3 problems"]) hook(line);
+    expect(gitFailureDescription(refused, output.text())).toBe(
+      "The pre-commit hook stopped the commit:\none\ntwo\n3 problems",
+    );
+    expect(gitFailureDescription(refused)).toBe("The pre-commit hook stopped the commit.");
+    const diverged = new GitCommandError({ ...refused, detail: "Merge or rebase first." });
+    expect(gitFailureDescription(diverged, output.text())).toBe("Merge or rebase first.");
+    const unpublished = new SourceControlRepositoryError({
+      provider: SourceControlProviderKind.make("github"),
+      operation: "createRepository",
+      detail: "A repository with this name already exists.",
+    });
+    expect(gitFailureDescription(unpublished)).toBe("A repository with this name already exists.");
+    const unwritten = new TextGenerationError({
+      operation: "generateCommitMessage",
+      detail: "Codex took too long to answer. Try again.",
+    });
+    expect(gitFailureDescription(unwritten)).toBe(
+      "No commit message could be written: Codex took too long to answer. Type one in the commit dialog, or choose another model in Settings.",
+    );
+    expect(gitFailureDescription(new Error("Offline."))).toBe("Offline.");
+  });
+
+  describe("when the connection drops during a git action", () => {
+    const transportId = createVcsActionTransportId({ environmentId, cwd }, "dropped");
+    const started = progress({
+      kind: "phase_started",
+      actionId: transportId,
+      cwd,
+      action,
+      phase: "push",
+      label: "Pushing...",
+    });
+    const finished = progress({
+      kind: "action_finished",
+      actionId: transportId,
+      cwd,
+      action,
+      result,
+    });
+    const lost = new RpcClientError.RpcClientError({
+      reason: new RpcClientError.RpcClientDefect({ message: "socket closed", cause: null }),
+    });
+
+    /** Runs the action on a connection that ends with `ending`, then puts another one in place. */
+    const runThroughDrop = (input: {
+      readonly closes: boolean;
+      readonly resumes: boolean;
+      readonly ending: Stream.Stream<never, RpcClientError.RpcClientError>;
+    }) =>
+      Effect.gen(function* () {
+        const calls = new Array<GitRunStackedActionInput>();
+        const connection = (
+          stream: Stream.Stream<GitActionProgressEvent, RpcClientError.RpcClientError>,
+          closed: boolean,
+        ): RpcSession => ({
+          ...session({
+            [WS_METHODS.gitRunStackedAction]: (sent: GitRunStackedActionInput) => {
+              calls.push(sent);
+              return stream;
+            },
+          } as unknown as WsRpcProtocolClient),
+          initialConfig: Effect.succeed({
+            environment: { capabilities: input.resumes ? { gitActionResume: true } : {} },
+          } as never),
+          closed: closed ? Effect.fail("closed" as never) : Effect.never,
+        });
+        const sessions = yield* SubscriptionRef.make(
+          Option.some(connection(Stream.concat(Stream.make(started), input.ending), input.closes)),
+        );
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          target,
+          state: yield* SubscriptionRef.make({ ...AVAILABLE_CONNECTION_STATE }),
+          session: sessions,
+          prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+          connect: Effect.void,
+          disconnect: Effect.void,
+          retryNow: Effect.void,
+        } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+        const run = yield* runGitActionGuarded({ actionId: transportId, cwd, action }).pipe(
+          Stream.runCollect,
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.provideService(RpcPermissionGuard, { authorize: () => Effect.void }),
+          Effect.exit,
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("1 second");
+        yield* SubscriptionRef.set(sessions, Option.none());
+        yield* SubscriptionRef.set(
+          sessions,
+          Option.some(connection(Stream.make(started, finished), false)),
+        );
+        return { exit: yield* Fiber.join(run), calls };
+      });
+
+    it.effect("asks the next connection for the same action and gets its result", () =>
+      Effect.gen(function* () {
+        for (const ending of [Stream.fail(lost), Stream.fromEffect(Effect.interrupt)]) {
+          const { exit, calls } = yield* runThroughDrop({ closes: true, resumes: true, ending });
+          expect(exit).toEqual(Exit.succeed([started, started, finished]));
+          expect(calls).toEqual([
+            { actionId: transportId, cwd, action },
+            { actionId: transportId, cwd, action, resume: true },
+          ]);
+        }
+      }),
+    );
+
+    it.effect("never sends it again to a server that would run it twice", () =>
+      Effect.gen(function* () {
+        const { exit, calls } = yield* runThroughDrop({
+          closes: true,
+          resumes: false,
+          ending: Stream.fail(lost),
+        });
+        expect(exit).toEqual(Exit.fail(lost));
+        expect(calls).toHaveLength(1);
+      }),
+    );
+
+    it.effect("reports an action that ended on a live connection at once", () =>
+      Effect.gen(function* () {
+        const { exit, calls } = yield* runThroughDrop({
+          closes: false,
+          resumes: true,
+          ending: Stream.fail(lost),
+        });
+        expect(exit).toEqual(Exit.fail(lost));
+        expect(calls).toHaveLength(1);
+      }),
+    );
+  });
 });
 
 // Transport fixtures have a source-control-only session; authorization edge cases

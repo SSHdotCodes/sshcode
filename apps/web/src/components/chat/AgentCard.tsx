@@ -1,7 +1,14 @@
+import { useAtomValue } from "@effect/atom-react";
+import { Atom } from "effect/reactivity";
 import { useEnvironmentObjectUrl } from "../../assets/useEnvironmentObjectUrl";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { resolveViewedImageAsset } from "@t3tools/client-runtime/work-log/presentation";
-import { type EnvironmentId, type OrchestrationMessageContext, ThreadId } from "@t3tools/contracts";
+import {
+  type EnvironmentId,
+  type OrchestrationMessageContext,
+  type ScopedThreadRef,
+  ThreadId,
+} from "@t3tools/contracts";
 import {
   buildCardReplyContext,
   cardChartBar,
@@ -26,6 +33,8 @@ import {
   formatSliderValue,
   initialCardInputValues,
   layoutChartXLabels,
+  readCardReplyFromContext,
+  resolveCardLockedState,
   snapSliderValue,
   statDeltaSentiment,
 } from "@t3tools/shared/cards";
@@ -42,16 +51,26 @@ import {
   MessageCircleIcon,
   SparklesIcon,
 } from "lucide-react";
-import { useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent,
+} from "react";
 
 import { useAssetUrlState } from "../../assets/assetUrls";
 import { openQuestThread } from "../../questBridge";
 import { useLinkedThreadShell } from "../../state/entities";
+import { environmentThreadDetails } from "../../state/threads";
+import { LRUCache } from "~/lib/lruCache";
 import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
+import ChatMarkdown from "../ChatMarkdown";
 import { Switch } from "../ui/switch";
+import { stackedThreadToast, toastManager } from "../ui/toast";
 import type { ExpandedImagePreview } from "./ExpandedImagePreview";
 
 /** Outline bot face glyph: circle stroke + two filled rounded-rect eyes, no mouth. */
@@ -139,6 +158,7 @@ function RowStatusIndicator({ status }: { readonly status: CardRowStatus }) {
     case "running":
       return (
         <span
+          role="img"
           aria-label="Running"
           className="inline-flex size-4 shrink-0 items-center justify-center"
         >
@@ -148,6 +168,7 @@ function RowStatusIndicator({ status }: { readonly status: CardRowStatus }) {
     case "done":
       return (
         <span
+          role="img"
           aria-label="Done"
           className="inline-flex size-4 shrink-0 items-center justify-center text-success"
         >
@@ -157,6 +178,7 @@ function RowStatusIndicator({ status }: { readonly status: CardRowStatus }) {
     case "failed":
       return (
         <span
+          role="img"
           aria-label="Failed"
           className="inline-flex size-4 shrink-0 items-center justify-center"
         >
@@ -166,6 +188,7 @@ function RowStatusIndicator({ status }: { readonly status: CardRowStatus }) {
     case "waiting":
       return (
         <span
+          role="img"
           aria-label="Waiting"
           className="inline-flex size-4 shrink-0 items-center justify-center"
         >
@@ -174,7 +197,11 @@ function RowStatusIndicator({ status }: { readonly status: CardRowStatus }) {
       );
     case "idle":
       return (
-        <span aria-label="Idle" className="inline-flex size-4 shrink-0 items-center justify-center">
+        <span
+          role="img"
+          aria-label="Idle"
+          className="inline-flex size-4 shrink-0 items-center justify-center"
+        >
           <span className="size-2 rounded-full bg-muted-foreground/45" />
         </span>
       );
@@ -739,7 +766,8 @@ function CardSteppedSlider({
           {showDots
             ? Array.from({ length: totalSteps + 1 }, (_, i) => {
                 const stopVal = snapSliderValue(min + i * step, min, max, step);
-                const stopPct = `${(i / totalSteps) * 100}%`;
+                // The last step can end short of the scale, so its value places a stop, not its number.
+                const stopPct = `${((stopVal - min) / Math.max(1e-9, max - min)) * 100}%`;
                 return (
                   <span
                     key={i}
@@ -769,11 +797,13 @@ function CardInputField({
   value,
   disabled,
   onChange,
+  onSubmit,
 }: {
   readonly field: CardInput;
   readonly value: string | number | boolean | undefined;
   readonly disabled: boolean;
   readonly onChange: (next: string | number | boolean) => void;
+  readonly onSubmit: () => void;
 }) {
   const inputId = useId();
 
@@ -885,6 +915,13 @@ function CardInputField({
             disabled={disabled}
             value={typeof value === "string" ? value : ""}
             onChange={(event) => onChange(event.target.value)}
+            onKeyDown={(event) => {
+              // Return also picks a word in a Japanese or Chinese keyboard's list.
+              if (event.key !== "Enter" || event.nativeEvent.isComposing || event.keyCode === 229)
+                return;
+              event.preventDefault();
+              onSubmit();
+            }}
             placeholder={field.label}
             className={cn(
               "h-8 w-full rounded-lg border border-input bg-background px-2.5 text-sm text-foreground placeholder:text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
@@ -900,6 +937,7 @@ function CardBlockView({
   block,
   environmentId,
   threadId,
+  threadRef,
   workspaceRoot,
   resolvedTheme,
   onImageExpand,
@@ -907,15 +945,23 @@ function CardBlockView({
   readonly block: CardBlock;
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  readonly threadRef: ScopedThreadRef | undefined;
   readonly workspaceRoot: string | undefined;
   readonly resolvedTheme: "light" | "dark";
   readonly onImageExpand: (preview: ExpandedImagePreview) => void;
 }) {
   if ("text" in block) {
     return (
-      <div className="text-sm leading-relaxed text-foreground/95 [&_a]:text-primary [&_a]:underline [&_code]:rounded [&_code]:bg-muted [&_code]:px-1 [&_code]:py-0.5 [&_code]:text-xs [&_ol]:list-decimal [&_ol]:pl-5 [&_p+p]:mt-2 [&_ul]:list-disc [&_ul]:pl-5">
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>{block.text}</ReactMarkdown>
-      </div>
+      <ChatMarkdown
+        text={block.text}
+        cwd={workspaceRoot}
+        environmentId={environmentId}
+        threadRef={threadRef}
+        parseRawHtml={false}
+        headingLevelOffset={3}
+        onImageExpand={onImageExpand}
+        className="text-foreground/95"
+      />
     );
   }
   if ("rows" in block) {
@@ -982,36 +1028,85 @@ export interface AgentCardProps {
   readonly card: CardSpec;
   readonly lockedState: CardLockedState;
   readonly environmentId: EnvironmentId;
+  /** The chat whose agent showed the card, which a fork's copy keeps. */
   readonly threadId: ThreadId;
+  /** The chat on screen: links and files open beside it. */
+  readonly threadRef?: ScopedThreadRef | undefined;
   readonly workspaceRoot: string | undefined;
   readonly resolvedTheme: "light" | "dark";
   readonly onImageExpand: (preview: ExpandedImagePreview) => void;
   readonly onReply?: ((payload: AgentCardSendPayload) => Promise<void>) | undefined;
 }
 
+const NO_QUEUE_ATOM = Atom.make(null);
+const UNANSWERED: CardLockedState = { locked: false };
+
+/**
+ * How a card was answered while that answer still waits in the chat's queue, where the timeline
+ * does not show it. Taken back there, the card is open again.
+ */
+function useQueuedCardReply(
+  threadRef: ScopedThreadRef | undefined,
+  itemId: string,
+  card: CardSpec,
+): CardLockedState {
+  // The context stays the same object, so a card is only drawn again for its own answer.
+  const context = useAtomValue(
+    threadRef ? environmentThreadDetails.queueWorkflowAtom(threadRef) : NO_QUEUE_ATOM,
+    (queue) =>
+      queue?.queuedRuns.find((run) => readCardReplyFromContext(run.context)?.itemId === itemId)
+        ?.context,
+  );
+  return context ? resolveCardLockedState(itemId, card, [{ text: "", context }]) : UNANSWERED;
+}
+
+/** The card only opens again when its answer did not go out, which alone would look like nothing. */
+function sayUnsent(error: unknown) {
+  toastManager.add(
+    stackedThreadToast({
+      type: "error",
+      title: "Could not send your answer",
+      description: error instanceof Error ? error.message : "An error occurred.",
+    }),
+  );
+}
+
+/** What was filled in on cards, kept while the list drops a card that scrolled out of view. */
+const cardDrafts = new LRUCache<CardInputValues>(50, 256 * 1024);
+
 export function AgentCard({
   itemId,
   card,
-  lockedState,
+  lockedState: lockedInChat,
   environmentId,
   threadId,
+  threadRef,
   workspaceRoot,
   resolvedTheme,
   onImageExpand,
   onReply,
 }: AgentCardProps) {
+  const queuedReply = useQueuedCardReply(threadRef, itemId, card);
+  const lockedState = lockedInChat.locked ? lockedInChat : queuedReply;
   const defaultValues = useMemo(
     () => (card.inputs ? initialCardInputValues(card.inputs) : {}),
     [card.inputs],
   );
-  const [draftValues, setDraftValues] = useState<Record<string, string | number | boolean>>(
-    () => defaultValues,
+  const draftKey = `${environmentId}:${threadId}:${itemId}`;
+  const [draftValues, setDraftValues] = useState<CardInputValues>(
+    () => cardDrafts.get(draftKey) ?? defaultValues,
   );
+  useEffect(() => {
+    if (draftValues === defaultValues) return;
+    cardDrafts.set(draftKey, draftValues, JSON.stringify(draftValues).length * 2);
+  }, [defaultValues, draftKey, draftValues]);
   const [localReply, setLocalReply] = useState<{
     readonly selectedActionIndex?: number;
     readonly submittedValues?: CardInputValues;
   } | null>(null);
   const [sending, setSending] = useState(false);
+  // The chat or its queue holds the answer now. Undoing it there must open the card again.
+  if (lockedState.locked && localReply !== null) setLocalReply(null);
 
   const isLocked = lockedState.locked || localReply !== null || sending || onReply === undefined;
   const selectedActionIndex = lockedState.selectedActionIndex ?? localReply?.selectedActionIndex;
@@ -1032,10 +1127,12 @@ export function AgentCard({
           kind: "action",
           actionIndex: index,
           label: action.label,
+          reply: action.reply,
         }),
       });
-    } catch {
+    } catch (error) {
       setLocalReply(null);
+      sayUnsent(error);
     }
     // After the try, not in `finally`: the React Compiler cannot compile a `finally`.
     setSending(false);
@@ -1059,8 +1156,9 @@ export function AgentCard({
           values: snapshot,
         }),
       });
-    } catch {
+    } catch (error) {
       setLocalReply(null);
+      sayUnsent(error);
     }
     setSending(false);
   };
@@ -1102,6 +1200,7 @@ export function AgentCard({
               block={block}
               environmentId={environmentId}
               threadId={threadId}
+              threadRef={threadRef}
               workspaceRoot={workspaceRoot}
               resolvedTheme={resolvedTheme}
               onImageExpand={onImageExpand}
@@ -1120,6 +1219,7 @@ export function AgentCard({
               value={shownValues[field.id]}
               disabled={isLocked}
               onChange={(next) => setDraftValues((prev) => ({ ...prev, [field.id]: next }))}
+              onSubmit={() => void handleInputsSubmit()}
             />
           ))}
           <div className="flex justify-end pt-0.5">

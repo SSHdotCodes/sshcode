@@ -665,6 +665,40 @@ describe("family inventories and late metadata", () => {
     );
   });
 
+  it.each([
+    ["custom:opencode-go:glm-5.3-flash", "glm"],
+    ["custom:grok:qwen4-max", "qwen"],
+    ["google-vertex/zai-org/glm-5.4-maas", "glm"],
+    ["meta-llama/muse-spark", "muse"],
+    ["ollama/mistral:7b", "mistral"],
+    ["openai/o3", "codex"],
+    ["openrouter/anthropic/claude-opus-5.6", "claude:opus"],
+  ])("files %s under the model's maker, not the route's", async (slug, family) => {
+    const { modelRankingFamily } = await import("./modelRankings.ts");
+    const hermes = {
+      ...snapshot("hermes-fixture", []),
+      driver: ProviderDriverKind.make("acpRegistry"),
+    };
+    expect(modelRankingFamily({ slug }, hermes)).toBe(family);
+  });
+
+  it("retires an older release on a harness whose ids name the account first", async () => {
+    const { supersessionsForAgents, modelRankingSelectionKey } = await import("./modelRankings.ts");
+    const hermes = {
+      ...snapshot("hermes-fixture", [model("custom:opencode-go:glm-5.3-flash")]),
+      driver: ProviderDriverKind.make("acpRegistry"),
+    };
+    const relay = { ...snapshot("relay-fixture", [model("glm-5.4")]), driver: hermes.driver };
+    expect(
+      supersessionsForAgents([hermes, relay]).get(
+        modelRankingSelectionKey({
+          instanceId: hermes.instanceId,
+          model: "custom:opencode-go:glm-5.3-flash",
+        }),
+      )?.model,
+    ).toBe("glm-5.4");
+  });
+
   it("recovers misfiled family selections while preserving archived and family-only rankings", async () => {
     const {
       migrateModelRankings,
@@ -793,6 +827,36 @@ describe("family inventories and late metadata", () => {
       ).toBe(newer.slug);
     },
   );
+
+  it("recovers a vendor's lines once, so saving again adds nothing to the archive", async () => {
+    const { migrateModelRankings } = await import("./modelRankings.ts");
+    const provider = { ...snapshot("codex", [model("gpt-5.5"), model("gpt-6.1-sol")]) };
+    const codex = { ...provider, driver: ProviderDriverKind.make("codex") };
+    const instances = { [codex.instanceId]: { driver: codex.driver, enabled: true } };
+    const saved = (id: string, slug: string, tier: "S" | "B") => ({
+      id,
+      label: slug,
+      selection: { instanceId: codex.instanceId, model: slug },
+      tier,
+    });
+    const once = migrateModelRankings(
+      [
+        {
+          ...emptyModelRankingCategory("review", "Review"),
+          // GPT-5.5 names no line, so its family is the whole vendor's.
+          entries: [saved("a", "gpt-5.5", "S"), saved("b", "gpt-6.1-sol", "B")],
+          order: ["a", "b"],
+        },
+      ],
+      instances,
+      [codex],
+    );
+    expect(once[0]?.entries).toMatchObject([
+      { id: "a", family: "codex", tier: "S" },
+      { id: "b", family: "codex:sol", tier: "B" },
+    ]);
+    expect(migrateModelRankings(once, instances, [codex])).toBe(once);
+  });
 
   it.each([{ family: "claude" }, { subProvider: "anthropic" }])(
     "uses live opaque-model metadata $family$subProvider and reconciles already saved fallback families",
@@ -1207,6 +1271,39 @@ describe("markSupersededModelsLegacy", () => {
     expect(legacy).toEqual(["gpt-6-sol", "gpt-6.2-sol-preview"]);
   });
 
+  it("keeps the user's own model current while its successor is only listed elsewhere", async () => {
+    const { markSupersededModelsLegacy } = await import("./modelRankings.ts");
+    const claude = provider("claudeAgent", "claudeAgent", [
+      { slug: "claude-opus-5-5" },
+      { slug: "claude-opus-5" },
+    ]);
+    const next = [{ slug: "claude-opus-5-6" }];
+    const legacy = (...others: ServerProvider[]) =>
+      markSupersededModelsLegacy([claude, ...others])[0]!
+        .models.filter((model) => model.isLegacy)
+        .map((model) => model.slug);
+    // Cursor is a plan of the user's and can run it, but is not where they use Opus.
+    expect(legacy(provider("cursor", "cursor", next))).toEqual(["claude-opus-5"]);
+    expect(legacy(provider("opencode", "opencode", next))).toEqual(["claude-opus-5"]);
+    const second = provider("claude_2", "claudeAgent", next);
+    expect(legacy({ ...second, auth: { status: "unauthenticated" } })).toEqual(["claude-opus-5"]);
+    expect(legacy({ ...second, enabled: false })).toEqual(["claude-opus-5"]);
+    expect(legacy(second)).toEqual(["claude-opus-5-5", "claude-opus-5"]);
+    // Claude Code having it retires the older one that Cursor still lists.
+    expect(
+      markSupersededModelsLegacy([
+        second,
+        provider("cursor", "cursor", [{ slug: "claude-opus-5-5" }]),
+      ])[1]!.models[0]!.isLegacy,
+    ).toBe(true);
+    // Signed out, an account still files its own older ones.
+    expect(
+      markSupersededModelsLegacy([
+        { ...claude, auth: { status: "unauthenticated" } },
+      ])[0]!.models.map((model) => model.isLegacy === true),
+    ).toEqual([false, true]);
+  });
+
   it("returns the same providers when nothing is replaced", async () => {
     const { markSupersededModelsLegacy } = await import("./modelRankings.ts");
     const providers = [
@@ -1252,6 +1349,55 @@ describe("shared generation rules on the agents' side", () => {
       ]),
     );
   };
+
+  it("keeps agents on the model they can run while its successor is only listed elsewhere", async () => {
+    const { supersessionsForAgents } = await import("./modelRankings.ts");
+    const codex = (slugs: string[], more: Partial<ServerProvider> = {}): ServerProvider => ({
+      ...opencode(
+        slugs.map((slug) => ({ slug })),
+        "codex",
+      ),
+      driver: ProviderDriverKind.make("codex"),
+      ...more,
+    });
+    const second = (more: Partial<ServerProvider>) => ({
+      ...codex(["gpt-6.4-astra"], more),
+      instanceId: ProviderInstanceId.make("codex_work"),
+    });
+    const old = (other: ServerProvider, offLimits?: () => boolean) =>
+      [...supersessionsForAgents([codex(["gpt-6.3-astra"]), other], offLimits).values()].map(
+        ({ model }) => model,
+      );
+
+    // The user's other account has it, also while that is at its limit or its check fails.
+    expect(old(second({}))).toEqual(["gpt-6.4-astra"]);
+    expect(old(second({ status: "error" }))).toEqual(["gpt-6.4-astra"]);
+    // No work can go there.
+    expect(old(second({ enabled: false }))).toEqual([]);
+    expect(old(second({ installed: false }))).toEqual([]);
+    expect(old(second({ auth: { status: "unauthenticated" } }))).toEqual([]);
+    expect(old(second({}), () => true)).toEqual([]);
+    const [refused] = second({}).models;
+    expect(
+      old(second({ models: [{ ...refused!, unavailableReason: "Not on your plan." }] })),
+    ).toEqual([]);
+    // Work could go there, for money on top of the plan.
+    expect(old(second({ auth: { status: "authenticated", type: "apiKey" } }))).toEqual([]);
+    expect(old(opencode([{ slug: "openrouter/openai/gpt-6.4-astra" }]))).toEqual([]);
+    // Someone who pays per token anyway moves on, and so does a plan that OpenCode runs.
+    expect(
+      [
+        ...supersessionsForAgents([
+          opencode([
+            { slug: "openrouter/openai/gpt-6.3-astra" },
+            { slug: "openrouter/openai/gpt-6.4-astra" },
+            { slug: "opencode-go/kimi-k2" },
+            { slug: "opencode-go/kimi-k2.1" },
+          ]),
+        ]).values(),
+      ].map(({ model }) => model),
+    ).toEqual(["openrouter/openai/gpt-6.4-astra", "opencode-go/kimi-k2.1"]);
+  });
 
   it("retires a cloud model by a newer local release of it", async () => {
     expect(

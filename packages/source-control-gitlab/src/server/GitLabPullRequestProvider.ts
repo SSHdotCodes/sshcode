@@ -1,5 +1,6 @@
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
 import type {
   PullRequestCapabilities,
   PullRequestReaction,
@@ -9,6 +10,7 @@ import type {
 import * as GitLabPullRequestCli from "./GitLabPullRequestCli.ts";
 import {
   PullRequestProviderError,
+  requireUnmovedHead,
   type PullRequestProviderFailure,
   type ProviderChangeRequestActivity,
   type ProviderChangeRequestDetail,
@@ -111,6 +113,40 @@ export const make = Effect.gen(function* () {
       cause: error,
     });
 
+  /**
+   * One part of a conversation that cannot be read leaves a gap in it. A limit or a missing
+   * sign-in is the host's state instead, which the caller has to know.
+   */
+  const recoverRead = <A>(
+    read: Effect.Effect<A, GitLabPullRequestCli.GitLabPullRequestCliError>,
+    fallback: A,
+  ) =>
+    Effect.catchIf(
+      read,
+      (error) => ["failed", "not-found"].includes(gitLabProviderFailure(error).reason),
+      () => Effect.succeed(fallback),
+    );
+
+  /** Compares the commit just before, for what GitLab itself does not hold to one. */
+  const requireHead = (
+    operation: string,
+    input: { readonly cwd: string; readonly repository: string; readonly number: number },
+    expected: string | undefined,
+  ) =>
+    expected === undefined
+      ? Effect.void
+      : cli.getMergeRequestDetail(input).pipe(
+          Effect.mapError(fail(operation)),
+          Effect.flatMap(({ headSha }) =>
+            requireUnmovedHead({
+              provider: SourceControlProviderKind.make("gitlab"),
+              operation,
+              expected,
+              current: headSha,
+            }),
+          ),
+        );
+
   const provider: PullRequestProviderApi = {
     kind: SourceControlProviderKind.make("gitlab"),
     capabilities: CAPABILITIES,
@@ -171,26 +207,31 @@ export const make = Effect.gen(function* () {
       ),
 
     getChangeRequestActivity: (input) =>
-      Effect.all(
-        [
-          cli
-            .listNotes(input)
-            .pipe(Effect.orElseSucceed(() => ({ comments: [], truncated: true }))),
-          cli.listCommits(input).pipe(Effect.orElseSucceed(() => [])),
-          cli
-            .listDiscussions(input)
-            .pipe(Effect.orElseSucceed(() => ({ threads: [], truncated: true }))),
-          // The notes endpoint carries no award of any kind, so they are read alongside it. A
-          // failed read costs the conversation its reactions rather than its words.
-          cli.listReactions(input).pipe(
-            Effect.orElseSucceed(() => ({
-              reactions: [] as ReadonlyArray<PullRequestReaction>,
-              reactionsByNoteId: new Map<string, ReadonlyArray<PullRequestReaction>>(),
-            })),
-          ),
-        ],
-        { concurrency: 4 },
-      ).pipe(
+      Effect.gen(function* () {
+        const [notes, commits, discussions, reactions] = yield* Effect.all(
+          [
+            Effect.result(cli.listNotes(input)),
+            Effect.result(cli.listCommits(input)),
+            Effect.result(cli.listDiscussions(input)),
+            // The notes endpoint carries no award of any kind, so they are read alongside it. A
+            // failed read costs the conversation its reactions rather than its words.
+            Effect.result(cli.listReactions(input)),
+          ],
+          { concurrency: 4 },
+        );
+        // Where nothing of it can be read, GitLab is out of reach and the conversation not empty.
+        if (Result.isFailure(notes) && Result.isFailure(commits) && Result.isFailure(discussions))
+          return yield* Effect.fail(notes.failure);
+        return yield* Effect.all([
+          recoverRead(Effect.fromResult(notes), { comments: [], truncated: true }),
+          recoverRead(Effect.fromResult(commits), []),
+          recoverRead(Effect.fromResult(discussions), { threads: [], truncated: true }),
+          recoverRead(Effect.fromResult(reactions), {
+            reactions: [] as ReadonlyArray<PullRequestReaction>,
+            reactionsByNoteId: new Map<string, ReadonlyArray<PullRequestReaction>>(),
+          }),
+        ]);
+      }).pipe(
         Effect.mapError(fail("getChangeRequestActivity")),
         Effect.map(([notes, commits, discussions, awards]): ProviderChangeRequestActivity => ({
           reactions: awards.reactions,
@@ -230,10 +271,7 @@ export const make = Effect.gen(function* () {
     // the branch has moved past. GitLab's own local-storage marks are keyed on the blob id too,
     // so this stales at the same moment its web UI would.
     getFileRevisions: (input) =>
-      cli.getFileRevisions(input).pipe(
-        Effect.mapError(fail("getFileRevisions")),
-        Effect.map((revisions) => ({ revisions })),
-      ),
+      cli.getFileRevisions(input).pipe(Effect.mapError(fail("getFileRevisions"))),
 
     // Users only: GitLab requests a review of a person, and the groups that can stand in for one
     // appear in approval rules rather than in a merge request's reviewers.
@@ -258,15 +296,25 @@ export const make = Effect.gen(function* () {
         .pipe(Effect.mapError(fail("setReviewerRequest"))),
 
     runAction: (input) =>
-      cli
-        .runMergeRequestAction({
-          cwd: input.cwd,
-          repository: input.repository,
-          number: input.number,
-          action: input.action,
-          ...(input.mergeMethod === undefined ? {} : { mergeMethod: input.mergeMethod }),
-        })
-        .pipe(Effect.mapError(fail("runAction"))),
+      (input.action === "merge" && input.mergeMethod === "rebase"
+        ? requireHead("runAction", input, input.expectedHeadSha)
+        : Effect.void
+      ).pipe(
+        Effect.andThen(
+          cli
+            .runMergeRequestAction({
+              cwd: input.cwd,
+              repository: input.repository,
+              number: input.number,
+              action: input.action,
+              ...(input.mergeMethod === undefined ? {} : { mergeMethod: input.mergeMethod }),
+              ...(input.expectedHeadSha === undefined
+                ? {}
+                : { expectedHeadSha: input.expectedHeadSha }),
+            })
+            .pipe(Effect.mapError(fail("runAction"))),
+        ),
+      ),
 
     updateChangeRequest: (input) =>
       cli
@@ -294,7 +342,14 @@ export const make = Effect.gen(function* () {
         })
         .pipe(Effect.mapError(fail("updateComment"))),
 
-    submitReview: (input) => cli.submitReview(input).pipe(Effect.mapError(fail("submitReview"))),
+    // The approval goes last and GitLab refuses one for an older commit, so that is asked before
+    // the comments are posted: trying again would post them a second time. Line comments are
+    // placed in the newest diff, where the line numbers of an older one mean other lines.
+    submitReview: (input) =>
+      (input.verdict === "approve" || input.comments.length > 0
+        ? requireHead("submitReview", input, input.headSha)
+        : Effect.void
+      ).pipe(Effect.andThen(cli.submitReview(input).pipe(Effect.mapError(fail("submitReview"))))),
 
     replyToThread: (input) =>
       cli

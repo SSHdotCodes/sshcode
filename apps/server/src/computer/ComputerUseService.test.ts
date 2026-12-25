@@ -411,6 +411,23 @@ describe("ComputerUseService", () => {
     }).pipe(Effect.scoped, Effect.provide(enabled)),
   );
 
+  it.effect("a cancelled status check leaves another agent its app", () =>
+    Effect.gen(function* () {
+      const checking = yield* Deferred.make<void>();
+      const { service } = yield* fixture({
+        driver: {
+          status: () => Deferred.succeed(checking, undefined).pipe(Effect.andThen(Effect.never)),
+        },
+      });
+      const opened = yield* service.open(actor, "app");
+      const status = yield* service.status().pipe(Effect.forkChild);
+      yield* Deferred.await(checking);
+      yield* Fiber.interrupt(status);
+      expect((yield* current(service)).owner?.threadId).toBe(actor.threadId);
+      expect((yield* service.snapshot(actor, opened.leaseId)).kind).toBe("full");
+    }).pipe(Effect.scoped, Effect.provide(enabled)),
+  );
+
   it.effect("revokes from settings changes without a subsequent caller request", () =>
     Effect.gen(function* () {
       const { service, update } = yield* fixture();
@@ -520,6 +537,30 @@ describe("ComputerUseService", () => {
       yield* TestClock.adjust("90 seconds");
       expect((yield* current(service)).owner?.threadId).toBe(actor.threadId);
       expect(calls).toEqual(["open:app", "act"]);
+    }).pipe(Effect.scoped, Effect.provide(enabled)),
+  );
+
+  it.effect("counts idle time from the end of a long action", () =>
+    Effect.gen(function* () {
+      const typing = yield* Deferred.make<void>();
+      const { service } = yield* fixture({
+        driver: {
+          act: () =>
+            Deferred.succeed(typing, undefined).pipe(
+              Effect.andThen(Effect.sleep("100 seconds")),
+              Effect.as({ message: "confirmed" }),
+            ),
+        },
+      });
+      const opened = yield* service.open(actor, "app");
+      const action = yield* service
+        .act(actor, opened.leaseId, { kind: "type", text: "long" })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(typing);
+      yield* TestClock.adjust("100 seconds");
+      yield* Fiber.join(action);
+      yield* TestClock.adjust("60 seconds");
+      expect((yield* service.snapshot(actor, opened.leaseId)).kind).toBe("full");
     }).pipe(Effect.scoped, Effect.provide(enabled)),
   );
 

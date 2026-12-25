@@ -1,5 +1,6 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import type { FileDiffMetadata } from "@pierre/diffs";
+import { forgetPatchVersion, patchNeedsReading } from "@t3tools/client-runtime/state/review";
 import type { EnvironmentId, ReviewDiffPreviewSource } from "@t3tools/contracts";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
@@ -12,12 +13,25 @@ import {
   useRef,
   useState,
 } from "react";
-import { getRenderablePatch, resolveFileDiffPath, type RenderablePatch } from "~/lib/diffRendering";
+import {
+  compareFilePaths,
+  getRenderablePatch,
+  resolveFileDiffPath,
+  type RenderablePatch,
+} from "~/lib/diffRendering";
 import { reviewEnvironment } from "~/state/review";
 
-const filePathCollator = new Intl.Collator(undefined, {
-  numeric: true,
-  sensitivity: "base",
+/** The first files, and any others that were asked for by name. */
+interface RequestedFiles {
+  readonly scope: string;
+  readonly count: number;
+  readonly paths: ReadonlySet<string>;
+}
+const BATCH_SIZE = 4;
+const firstBatch = (scope: string): RequestedFiles => ({
+  scope,
+  count: BATCH_SIZE,
+  paths: new Set(),
 });
 
 export function useReviewFilePatches({
@@ -42,64 +56,64 @@ export function useReviewFilePatches({
   preview: RenderablePatch | null;
 }) {
   const registry = useContext(RegistryContext);
+  // With versions, a new diff only reads the files that changed.
+  const versioned = source?.files?.some((file) => file.version !== undefined) === true;
   const scope = JSON.stringify([
     environmentId,
     cwd,
     source?.kind,
-    source?.diffHash,
+    versioned ? null : source?.diffHash,
     baseRef,
     ignoreWhitespace,
   ]);
-  const [requested, setRequested] = useState({ scope, indices: [0, 1, 2, 3] });
-  const indices = useMemo(
-    () => (requested.scope === scope ? requested.indices : [0, 1, 2, 3]),
-    [requested, scope],
+  const [storedRequest, setRequested] = useState(() => firstBatch(scope));
+  const requested = useMemo(
+    () => (storedRequest.scope === scope ? storedRequest : firstBatch(scope)),
+    [storedRequest, scope],
   );
   const files = useMemo(
-    () => source?.files?.toSorted((a, b) => filePathCollator.compare(a.path, b.path)) ?? [],
+    () => source?.files?.toSorted((a, b) => compareFilePaths(a.path, b.path)) ?? [],
     [source?.files],
   );
   const queries = useMemo(
     () =>
       !enabled || !environmentId || !cwd || !source
         ? []
-        : indices
-            .filter((index) => index < files.length)
-            .map((index) => {
-              const file = files[index]!;
-              return {
-                index,
-                query: reviewEnvironment.diffFilePatch({
-                  environmentId,
-                  input: {
-                    cacheKey: scope,
-                    request: {
-                      cwd,
-                      ...(baseRef ? { baseRef } : {}),
-                      ignoreWhitespace,
-                      file: {
-                        path: file.path,
-                        previousPath: file.previousPath,
-                        sourceKind: source.kind,
-                      },
+        : files.flatMap((file, index) => {
+            if (index >= requested.count && !requested.paths.has(file.path)) return [];
+            return {
+              index,
+              version: file.version,
+              query: reviewEnvironment.diffFilePatch({
+                environmentId,
+                input: {
+                  cacheKey: scope,
+                  request: {
+                    cwd,
+                    ...(baseRef ? { baseRef } : {}),
+                    ignoreWhitespace,
+                    file: {
+                      path: file.path,
+                      previousPath: file.previousPath,
+                      sourceKind: source.kind,
                     },
                   },
-                }),
-              };
-            }),
-    [enabled, environmentId, cwd, source, files, indices, scope, baseRef, ignoreWhitespace],
+                },
+              }),
+            };
+          }),
+    [enabled, environmentId, cwd, source, files, requested, scope, baseRef, ignoreWhitespace],
   );
   const previousPreview = useRef({ scope, revision, queries: [] as typeof queries });
   useEffect(() => {
     const previous = previousPreview.current;
     previousPreview.current = { scope, revision, queries };
-    for (const { query } of queries) {
-      const changed = previous.scope === scope && previous.revision !== revision;
-      const cached =
-        !previous.queries.some((entry) => entry.query === query) &&
-        registry.get(query)._tag !== "Initial" &&
-        !registry.get(query).waiting;
-      if (changed || cached) registry.refresh(query);
+    const shown = new Set(previous.queries.map((entry) => entry.query));
+    const renewed = previous.scope === scope && previous.revision !== revision;
+    for (const { query, version } of queries) {
+      const result = registry.get(query);
+      if (patchNeedsReading(query, { version, result, opened: !shown.has(query), renewed }))
+        registry.refresh(query);
     }
   }, [scope, revision, queries, registry]);
   // Derived atoms parse each query result once, even when another file finishes loading.
@@ -161,20 +175,28 @@ export function useReviewFilePatches({
     : preview?.kind === "files"
       ? preview.files.length
       : 0;
-  const requestFiles = useCallback(
-    (indices: number[]) =>
+  const loadNextFiles = useCallback(
+    () =>
       setRequested((current) => {
-        const previous = current.scope === scope ? current.indices : [0, 1, 2, 3];
-        const added = indices.filter((index) => !previous.includes(index));
-        return added.length === 0 ? current : { scope, indices: [...previous, ...added] };
+        const previous = current.scope === scope ? current : firstBatch(scope);
+        const count = settledFileCount + BATCH_SIZE;
+        if (count <= previous.count) return current;
+        // By name too: a file an agent adds above them does not push the last ones out.
+        const names = files.slice(0, count).map((file) => file.path);
+        return { ...previous, count, paths: new Set([...previous.paths, ...names]) };
+      }),
+    [files, scope, settledFileCount],
+  );
+  const requestFile = useCallback(
+    (path: string) =>
+      setRequested((current) => {
+        const previous = current.scope === scope ? current : firstBatch(scope);
+        return previous.paths.has(path)
+          ? current
+          : { ...previous, paths: new Set([...previous.paths, path]) };
       }),
     [scope],
   );
-  const loadNextFiles = useCallback(
-    () => requestFiles(Array.from({ length: 4 }, (_, index) => settledFileCount + index)),
-    [requestFiles, settledFileCount],
-  );
-  const requestFile = useCallback((index: number) => requestFiles([index]), [requestFiles]);
   const retryInputsRef = useRef({ queries, files });
   useLayoutEffect(() => {
     retryInputsRef.current = { queries, files };
@@ -187,6 +209,9 @@ export function useReviewFilePatches({
     },
     [registry],
   );
+  const rereadAll = useCallback(() => {
+    for (const { query } of retryInputsRef.current.queries) forgetPatchVersion(query);
+  }, []);
   const renderableFiles = useMemo(
     () =>
       source
@@ -214,7 +239,7 @@ export function useReviewFilePatches({
             };
           })
         : (preview?.kind === "files" ? preview.files : []).toSorted((a, b) =>
-            filePathCollator.compare(resolveFileDiffPath(a), resolveFileDiffPath(b)),
+            compareFilePaths(resolveFileDiffPath(a), resolveFileDiffPath(b)),
           ),
     [source, files, patches, scope, preview],
   );
@@ -259,6 +284,8 @@ export function useReviewFilePatches({
       enabled &&
       [...livePatches.values()].some((patch) => patch._tag === "Initial" || patch.waiting),
     retry,
+    /** Has the next preview read every file again, also those that did not change. */
+    rereadAll,
     requestFile,
     readyFilePaths,
     renderableFiles,

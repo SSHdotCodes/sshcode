@@ -17,6 +17,17 @@ export function createDeviceEnvironmentAtoms<R, E>(
     mode: "serial" as const,
     key: ({ environmentId }: { environmentId: string }) => environmentId,
   };
+  // One device's commands keep their order. Starting it takes minutes, which others do not wait for.
+  const deviceConcurrency = {
+    mode: "serial" as const,
+    key: ({
+      environmentId,
+      input,
+    }: {
+      environmentId: string;
+      input: { hostId?: string | undefined; deviceId?: string | undefined };
+    }) => JSON.stringify([environmentId, input.hostId, input.deviceId]),
+  };
   return {
     /** Server-pushed device hosts, devices, and open sessions for one environment. */
     state: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
@@ -44,31 +55,31 @@ export function createDeviceEnvironmentAtoms<R, E>(
       label: "environment-data:device:open",
       tag: WS_METHODS.deviceOpen,
       scheduler,
-      concurrency,
+      concurrency: deviceConcurrency,
     }),
     close: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:device:close",
       tag: WS_METHODS.deviceClose,
       scheduler,
-      concurrency,
+      concurrency: deviceConcurrency,
     }),
     shutdown: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:device:shutdown",
       tag: WS_METHODS.deviceShutdown,
       scheduler,
-      concurrency,
+      concurrency: deviceConcurrency,
     }),
     detail: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:device:detail",
       tag: WS_METHODS.deviceDetail,
       scheduler,
-      concurrency,
+      concurrency: deviceConcurrency,
     }),
     action: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:device:action",
       tag: WS_METHODS.deviceAction,
       scheduler,
-      concurrency,
+      concurrency: deviceConcurrency,
     }),
   };
 }
@@ -98,4 +109,4 @@ export function deviceToolUpdatePolicy(tools: DeviceToolVersions | undefined) {
     : "Required tools are installed automatically when needed. Checking versions does not install or start anything.";
 }
 export const deviceToolUpdateOwnership =
-  "This computer's SSHCode server chooses device tool versions for itself and its SSH hosts. Update that server to receive newer tool versions; updating only your browser or mobile app does not update a remote server.";
+  "SSHCode on this computer chooses the device tool versions for itself and its SSH hosts. Update SSHCode there to get newer ones; updating only this device does not change them.";

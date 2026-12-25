@@ -1,7 +1,7 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
-import { expect, it } from "vite-plus/test";
+import { afterEach, expect, it, vi } from "vite-plus/test";
 
 import { EnvironmentRpcUnavailableError } from "../rpc/client.ts";
 import type { AtomCommandResult } from "./runtime.ts";
@@ -48,4 +48,60 @@ it("keeps other words apart", async () => {
   expect(await send(["a"], lost)).toEqual(["id-1"]);
   expect(await send(["b"], sent)).toEqual(["id-2"]);
   expect(await send(["a"], sent)).toEqual(["id-1"]);
+});
+
+it("keeps the id of words that are still on their way, whichever try is answered", async () => {
+  let made = 0;
+  const sendOnce = makeSendOnce(() => `id-${++made}`);
+  const press = () => {
+    let id = "";
+    let answer!: (result: AtomCommandResult<unknown, unknown>) => void;
+    const done = sendOnce(["a"], (sentAs) => {
+      id = sentAs;
+      return new Promise<AtomCommandResult<unknown, unknown>>((resolve) => (answer = resolve));
+    });
+    return {
+      id,
+      answer: (result: AtomCommandResult<unknown, unknown>) => {
+        answer(result);
+        return done;
+      },
+    };
+  };
+  // The page was left and opened again before the answer, with the words still in its box.
+  const first = press();
+  const second = press();
+  expect([first.id, second.id]).toEqual(["id-1", "id-1"]);
+  await first.answer(sent);
+  await second.answer(lost);
+  const third = press();
+  expect(third.id, "the first try was answered").toBe("id-2");
+  const fourth = press();
+  await third.answer(lost);
+  expect(press().id).toBe("id-2");
+  await fourth.answer(sent);
+  expect(press().id, "the later try was answered").toBe("id-3");
+});
+
+afterEach(() => void vi.useRealTimers());
+
+it("takes the same words for something new once they are no longer remembered", async () => {
+  vi.useFakeTimers();
+  let made = 0;
+  const sendOnce = makeSendOnce(() => `id-${++made}`, undefined, 60_000);
+  const press = async (answer: AtomCommandResult<unknown, unknown>) => {
+    let seen = "";
+    await sendOnce(["run now"], async (id) => {
+      seen = id;
+      return answer;
+    });
+    return seen;
+  };
+  expect(await press(lost)).toBe("id-1");
+  vi.advanceTimersByTime(50_000);
+  expect(await press(lost)).toBe("id-1");
+  vi.advanceTimersByTime(50_000);
+  expect(await press(lost)).toBe("id-1");
+  vi.advanceTimersByTime(61_000);
+  expect(await press(sent)).toBe("id-2");
 });

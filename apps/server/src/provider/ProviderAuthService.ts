@@ -11,16 +11,23 @@ import {
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import type * as Scope from "effect/Scope";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
+import * as ProviderRegistry from "./ProviderRegistry.ts";
 import type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
 
 export type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
+
+/** Reads a sign-in's phase for the server itself; it owns no flow and keeps none open. */
+const SIGN_IN_WATCHER = "provider-sign-in-watcher";
+/** Every flow ends itself long before this; it only stops a watcher its flow left behind. */
+const SIGN_IN_WATCH_LIMIT = "1 hour";
 
 interface ProviderAuthTarget {
   readonly instanceId: ProviderInstanceId;
@@ -68,6 +75,8 @@ export const makeProviderAuthService = Effect.gen(function* () {
   const registry = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+  const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+  const scope = yield* Scope.Scope;
   const credentialChanges = yield* Semaphore.make(1);
 
   const getController = Effect.fn("ProviderAuthService.getController")(function* (
@@ -81,11 +90,69 @@ export const makeProviderAuthService = Effect.gen(function* () {
         operation,
         detail: instance
           ? "This provider does not support sign-in in SSHCode."
-          : "This provider instance is no longer available.",
+          : "This account is gone. It may have been removed in another window.",
       });
     }
     return instance.auth;
   });
+
+  /** The instance and every other one that uses the same sign-in. */
+  const sharedInstanceIds = (
+    instanceId: ProviderInstanceId,
+    binding: ProviderAuthController["credentialBinding"],
+  ) =>
+    binding === undefined
+      ? Effect.succeed([instanceId])
+      : registry.listInstances.pipe(
+          Effect.map((instances) => [
+            ...new Set([
+              instanceId,
+              ...instances
+                .filter(
+                  (instance) =>
+                    instance.auth?.credentialBinding?.key === binding.key &&
+                    instance.auth.credentialBinding.owner === binding.owner,
+                )
+                .map((instance) => instance.instanceId),
+            ]),
+          ]),
+        );
+
+  /**
+   * A finished sign-in is the proof that the account works again. Without this, a program that
+   * reports no limits stayed "Signed out" until a run on it worked, and new work kept avoiding it.
+   */
+  const clearSignedOut = Effect.fn("ProviderAuthService.clearSignedOut")(function* (
+    instanceId: ProviderInstanceId,
+    binding: ProviderAuthController["credentialBinding"],
+  ) {
+    if (Option.isNone(providerRegistry)) return;
+    const providers = providerRegistry.value;
+    const affected = new Set(yield* sharedInstanceIds(instanceId, binding));
+    yield* Effect.forEach(
+      (yield* providers.getProviders).filter(
+        (provider) =>
+          affected.has(provider.instanceId) &&
+          provider.recentFailure?.kind === "authentication_error",
+      ),
+      (provider) =>
+        providers.setProviderRecentFailure({ instanceId: provider.instanceId, failure: null }),
+      { discard: true },
+    );
+  });
+
+  const clearSignedOutAfter = (instanceId: ProviderInstanceId, auth: ProviderAuthController) =>
+    auth.subscribe(SIGN_IN_WATCHER).pipe(
+      Stream.filter(
+        ({ phase }) => phase !== "starting" && phase !== "waiting" && phase !== "verifying",
+      ),
+      Stream.take(1),
+      Stream.runForEach(({ phase }) =>
+        phase === "succeeded" ? clearSignedOut(instanceId, auth.credentialBinding) : Effect.void,
+      ),
+      Effect.timeoutOption(SIGN_IN_WATCH_LIMIT),
+      Effect.forkIn(scope),
+    );
 
   // Native sessions may still belong to the previous provider after the
   // selected model changes. Read session bindings, not the selected model,
@@ -96,18 +163,7 @@ export const makeProviderAuthService = Effect.gen(function* () {
   ) {
     const failure = (detail: string) =>
       new ProviderSetupError({ instanceId, operation: "stopSessions", detail });
-    const affectedIds = new Set([
-      instanceId,
-      ...(binding === undefined
-        ? []
-        : (yield* registry.listInstances)
-            .filter(
-              (instance) =>
-                instance.auth?.credentialBinding?.key === binding.key &&
-                instance.auth.credentialBinding.owner === binding.owner,
-            )
-            .map((instance) => instance.instanceId)),
-    ]);
+    const affectedIds = new Set(yield* sharedInstanceIds(instanceId, binding));
     const threadIds = yield* projections
       .getRecoveryThreadIds("runtime")
       .pipe(
@@ -189,8 +245,7 @@ export const makeProviderAuthService = Effect.gen(function* () {
         return yield* new ProviderSetupError({
           instanceId,
           operation,
-          detail:
-            "Another provider instance is changing this shared sign-in. Finish or cancel it first.",
+          detail: "Another account is changing this shared sign-in. Finish or cancel it first.",
         });
       }
     }
@@ -203,7 +258,7 @@ export const makeProviderAuthService = Effect.gen(function* () {
         return yield* new ProviderSetupError({
           instanceId: input.instanceId,
           operation: "export",
-          detail: "This provider does not support ChatGPT profile transfer.",
+          detail: "This sign-in cannot be copied to another computer.",
         });
       return yield* auth.reconnectProfile(input.methodId);
     }),
@@ -216,12 +271,15 @@ export const makeProviderAuthService = Effect.gen(function* () {
             return yield* new ProviderSetupError({
               instanceId: input.instanceId,
               operation: "import",
-              detail: "This provider does not support ChatGPT profile transfer.",
+              detail: "This sign-in cannot be copied to another computer.",
             });
-          return yield* auth.importProfile(
+          const state = yield* auth.importProfile(
             input.profile,
             stopSessions(input.instanceId, auth.credentialBinding),
           );
+          if (state.phase === "succeeded")
+            yield* clearSignedOut(input.instanceId, auth.credentialBinding);
+          return state;
         }),
       ),
     start: Effect.fn("ProviderAuthService.start")(function* (input, ownerSessionId) {
@@ -229,13 +287,15 @@ export const makeProviderAuthService = Effect.gen(function* () {
         Effect.gen(function* () {
           const auth = yield* getController(input.instanceId, "start");
           yield* checkSharedBinding(input.instanceId, "start", auth);
-          return yield* auth.start(
+          const state = yield* auth.start(
             ownerSessionId,
             stopSessions(input.instanceId, auth.credentialBinding),
             input.methodId,
             input.returnUrl,
             input.callbackMode,
           );
+          yield* clearSignedOutAfter(input.instanceId, auth);
+          return state;
         }),
       );
     }),

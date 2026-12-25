@@ -5,15 +5,18 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { createIncrementalHighlightedDocument } from "../../lib/incrementalHighlighting";
 import { HighlightedCodeLines } from "./HighlightedCodeLines";
+import { resolveDiffThemeName } from "../../lib/diffRendering";
+
+const THEMES = [resolveDiffThemeName("dark"), resolveDiffThemeName("light")];
 
 describe("highlighted code lines", () => {
   it("preserves highlighted HTML, including colors, escaping, whitespace, and blank lines", async () => {
     const highlighter = await getSharedHighlighter({
       langs: ["typescript"],
-      themes: ["pierre-dark", "pierre-light"],
+      themes: THEMES,
       preferredHighlighter: "highlights",
     });
-    for (const theme of ["pierre-dark", "pierre-light"] as const) {
+    for (const theme of THEMES) {
       const highlight = createIncrementalHighlightedDocument(highlighter, "typescript", theme);
       const code =
         'const html = "<img src=x onerror=alert(1)>";\n\n/* multi\nline */\n\tconst x = 1;\n';

@@ -144,6 +144,24 @@ describe("provider compatibility", () => {
     );
   });
 
+  it("judges this copy by the orchestrator it runs, not by its older version number", () => {
+    for (const [driver, version, expected] of [
+      ["opencode", "2.6.7", "supported"],
+      ["stepCode", "0.1.7", "unsupported"],
+      ["claudeAgent", "2.1.330", "supported"],
+    ] as const) {
+      assert.strictEqual(
+        resolveProviderCompatibility(
+          ModelManifest.BUNDLED_MODEL_MANIFEST.compatibility,
+          ProviderDriverKind.make(driver),
+          version,
+        )?.status,
+        expected,
+        `${driver} ${version}`,
+      );
+    }
+  });
+
   it("compares Cursor build dates without treating semver prereleases as stable", () => {
     const cursor = ProviderDriverKind.make("cursor");
     const cursorPolicy: ProviderCompatibilityPolicy = {

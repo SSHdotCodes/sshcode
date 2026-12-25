@@ -5,6 +5,7 @@ import {
   type ServerProvider,
   type ServerProviderModel,
 } from "@t3tools/contracts";
+import { markSupersededModelsLegacy } from "@t3tools/shared/modelRankings";
 import { unavailableGoogleLimits } from "@t3tools/shared/usageLimits";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -202,12 +203,63 @@ describe("model picker catalog", () => {
     expect(catalog.groups.map((group) => group.maker.id)).not.toContain("google");
   });
 
-  it("compares releases across routes before applying native routing", () => {
-    const providers = [
-      provider("codex", "codex", [model("gpt-6-sol")]),
+  describe("a newer release listed elsewhere", () => {
+    const codex = provider("codex", "codex", [model("gpt-6-sol"), model("gpt-5.6-sol")]);
+    const next = [model("gpt-6.1-sol")];
+    const listed = (providers: ReadonlyArray<ServerProvider>, search = "") =>
+      createModelPickerCatalog(sources(providers), { providers, search }).sources.map(
+        (source) => source.slug,
+      );
+
+    it("retires the current one where it can be picked", () => {
+      expect(listed([codex, provider("codex_work", "codex", next)])).toEqual(["gpt-6.1-sol"]);
+    });
+
+    it.each([
       provider("opencode", "opencode", [model("openai/gpt-6.1-sol")]),
-    ];
-    expect(createModelPickerCatalog(sources(providers), { providers }).sources).toEqual([]);
+      provider("codex_work", "codex", next, { enabled: false }),
+      provider("codex_work", "codex", next, { installed: false }),
+      provider("codex_work", "codex", next, { auth: { status: "unauthenticated" } }),
+      provider("codex_work", "codex", [model("gpt-6.1-sol", { unavailableReason: "Not found" })]),
+    ])("leaves the current one listed where it cannot: $instanceId", (elsewhere) => {
+      const providers = [codex, elsewhere];
+      const own = createModelPickerCatalog(sources([codex]), { providers });
+      expect(own.sources.map((source) => source.slug)).toEqual(["gpt-6-sol"]);
+    });
+
+    it.each([
+      provider("cursor", "cursor", next),
+      provider("opencode", "opencode", [model("openai/gpt-6.1-sol")]),
+    ])("keeps the current one in the menu while only $instanceId lists it", (elsewhere) => {
+      const providers = markSupersededModelsLegacy([codex, elsewhere]);
+      expect(listed(providers)).toEqual(["gpt-6-sol"]);
+    });
+
+    it("leaves the current one to a search, though the server files it with the old ones", () => {
+      const gateway = provider("opencode", "opencode", [model("openai/gpt-6.1-sol")]);
+      // As a server does that has not been updated yet.
+      const providers = [
+        { ...codex, models: codex.models.map((entry) => ({ ...entry, isLegacy: true })) },
+        gateway,
+      ];
+      expect(listed(providers, "gpt")).toEqual(["gpt-6-sol"]);
+      expect(listed(providers, "sol")).toEqual(["gpt-6-sol"]);
+    });
+
+    it("leaves Devin's older one listed while Claude Code is signed out", () => {
+      const devin = provider(
+        "acpRegistry_devin",
+        "acpRegistry",
+        [model("claude-opus-5-medium", { name: "Claude Opus 5" })],
+        { iconUrl: officialAcpRegistryIconUrlForAgentId("devin") ?? undefined },
+      );
+      const signedOut = provider("claudeAgent", "claudeAgent", [opus], {
+        auth: { status: "unauthenticated" },
+      });
+      const providers = [devin, signedOut];
+      const devins = createModelPickerCatalog(sources([devin]), { providers });
+      expect(devins.sources.map((source) => source.slug)).toEqual(["claude-opus-5-medium"]);
+    });
   });
 
   it.each(["claude", "Anthropic", "claude opus"])(
@@ -222,6 +274,21 @@ describe("model picker catalog", () => {
       expect(slugs).not.toContain(old.slug);
     },
   );
+
+  it("a search for a line whose version comes first lists only its newest release", () => {
+    const providers = [
+      provider("codex", "codex", [
+        model("gpt-6.1-sol", { name: "GPT-6.1 Sol" }),
+        model("gpt-6-sol", { name: "GPT-6 Sol" }),
+      ]),
+    ];
+    const found = (search: string) =>
+      createModelPickerCatalog(sources(providers), { providers, search }).sources.map(
+        (source) => source.name,
+      );
+    expect(found("sol")).toEqual(["GPT-6.1 Sol"]);
+    expect(found("gpt-6 sol")).toEqual(["GPT-6.1 Sol", "GPT-6 Sol"]);
+  });
 
   it.each(["claude-opus-5", "Claude Opus 5", "CLAUDE OPUS 5", "opus 5"])(
     "search finds an old model by its name or id: %s",
@@ -790,6 +857,23 @@ describe("model picker catalog", () => {
     expect(catalog.resolveFavorite(ref("opencode", "deepseek/deepseek-latest"))).toEqual(
       ref("opencode", "deepseek/deepseek-v4.1"),
     );
+  });
+
+  it("takes Ollama's `:latest` for the model it is a tag of, not for the maker's newest", () => {
+    const slugs = ["ollama/qwen3:latest", "ollama/qwen3-coder:30b"];
+    const providers = [
+      provider(
+        "opencode",
+        "opencode",
+        slugs.map((slug) => model(slug)),
+      ),
+    ];
+    const catalog = createModelPickerCatalog(sources(providers), { providers, search: "qwen3" });
+    expect(
+      catalog.groups[0]!.models.map((entry) => entry.routes.map((route) => route.source.slug)),
+    ).toEqual(expect.arrayContaining(slugs.map((slug) => [slug])));
+    const star = ref("opencode", "ollama/qwen3:latest");
+    expect(catalog.resolveFavorite(star)).toEqual(star);
   });
 
   it("drops duplicate latest aliases and dated checkpoints without inventing another release order", () => {

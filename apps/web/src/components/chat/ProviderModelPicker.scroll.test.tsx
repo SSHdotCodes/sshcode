@@ -53,6 +53,12 @@ it("excludes the open model picker from Electron window dragging", () => {
   expect(popup?.classList.contains("[-webkit-app-region:no-drag]")).toBe(true);
 });
 
+it("says what the open picker is for", () => {
+  const popup = document.querySelector("[data-model-picker-popup]");
+  expect(popup?.getAttribute("role")).toBe("dialog");
+  expect(popup?.getAttribute("aria-label")).toBe("Choose a model");
+});
+
 it.each(["wheel", "touchmove"])(
   "allows %s in every picker column but blocks the background",
   (type) => {

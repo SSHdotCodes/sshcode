@@ -1,6 +1,8 @@
 import { fromLinkedChat } from "@t3tools/provider-core/server/linkedPeerText";
 import { linkedPeerPrompt } from "./ThreadLinks.ts";
 import {
+  type ChatAttachment,
+  type ChatImageAttachment,
   OrchestrationV2ContextHandoff,
   type OrchestrationV2TurnItem,
   type OrchestrationV2Run,
@@ -33,10 +35,29 @@ import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import { cancelledTurnItemWork } from "./RestartBackgroundNote.ts";
 
-// Failed and interrupted turns still contain conversation the next provider needs.
-// Queued, cancelled, and rolled-back runs must not be replayed as conversation.
-export function isHandoffSourceRun(run: OrchestrationV2Run): boolean {
-  return run.status === "completed" || run.status === "failed" || run.status === "interrupted";
+/** Whether a restart cut the turn. What the user withdrew before it began is cancelled as well. */
+export function cutByRestart(runs: ReadonlyArray<OrchestrationV2Run>) {
+  const goneOnWith = new Set(runs.map((run) => run.restartContinuationOfRunId));
+  return (run: OrchestrationV2Run) =>
+    run.status === "cancelled" && (run.startedAt !== null || goneOnWith.has(run.id));
+}
+
+/**
+ * The runs whose conversation another provider needs. Failed and interrupted turns count, and so
+ * does one a restart cut: the run that goes on with it holds neither its message nor its work.
+ * Queued, withdrawn, and rolled-back runs must not be replayed as conversation.
+ */
+export function conversationRuns(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+): ReadonlyArray<OrchestrationV2Run> {
+  const wasCut = cutByRestart(runs);
+  return runs.filter(
+    (run) =>
+      run.status === "completed" ||
+      run.status === "failed" ||
+      run.status === "interrupted" ||
+      wasCut(run),
+  );
 }
 
 export class ContextHandoffPrepareError extends Schema.TaggedError<ContextHandoffPrepareError>()(
@@ -109,25 +130,23 @@ export class ContextHandoffServiceV2 extends Context.Service<
   ContextHandoffServiceV2Shape
 >()("t3/orchestration-v2/ContextHandoffService/ContextHandoffServiceV2") {}
 
-// Pasted text is saved as a file the message does not name, so a provider that
-// takes the chat over needs its path.
-export function withPastedTextPaths(
+// Pictures, files and pasted text are saved as files the message does not name, so a provider
+// that takes the chat over needs their paths.
+export function withAttachmentPaths(
   item: OrchestrationV2TurnItem,
   attachmentsDir: string,
 ): OrchestrationV2TurnItem {
-  if (item.type !== "user_message") return item;
-  const pasted = item.attachments.filter(
-    (attachment) =>
-      attachment.type === "file" &&
-      "source" in attachment &&
-      attachment.source?._tag === "pasted-text",
-  );
-  if (pasted.length === 0) return item;
+  if (item.type !== "user_message" || item.attachments.length === 0) return item;
   return {
     ...item,
     text: providerMessageTextWithAttachmentPaths({
       text: item.text,
-      attachments: pasted,
+      // Without its source, a captured window's text stays out: the picture shows it.
+      attachments: item.attachments.map((attachment): ChatAttachment =>
+        attachment.type === "image"
+          ? ({ ...attachment, source: undefined } as ChatImageAttachment)
+          : attachment,
+      ),
       resolveAttachmentPath: (attachment) => resolveAttachmentPath({ attachmentsDir, attachment }),
     }),
   };
@@ -260,6 +279,10 @@ function makeLegacyImportSummary(items: ReadonlyArray<OrchestrationV2TurnItem>):
   return [header, ...selected].join("\n\n");
 }
 
+/** The record of what a subagent answered, as opposed to history a new session needs. */
+export const isSubagentResult = (handoff: OrchestrationV2ContextHandoff) =>
+  handoff.strategy === "manual_context" && handoff.transferId != null;
+
 export function providerMessageWithContextHandoff(input: {
   readonly handoff: OrchestrationV2ContextHandoff;
   readonly userText: string;
@@ -365,7 +388,8 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
                 }),
             ),
           );
-        const selected = selectLegacyImportHistory({ ...input, budget: tokenCap });
+        const items = input.items.map((item) => withAttachmentPaths(item, attachmentsDir));
+        const selected = selectLegacyImportHistory({ ...input, items, budget: tokenCap });
         return {
           id: handoffId,
           transferId: null,
@@ -377,7 +401,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           strategy: "manual_context",
           status: "ready",
           summaryMessageId: null,
-          summaryText: makeLegacyImportSummary(input.items),
+          summaryText: makeLegacyImportSummary(items),
           history: {
             messages: selected.messages,
             coverage: selected.coverage,
@@ -469,11 +493,10 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         const coverage = handoffCoverage({
           threadId: input.sourceThreadId,
           coveredRunOrdinals: input.coveredRunOrdinals,
-          items: input.deltaItems,
         });
         const selected = selectHistory({
           messages: input.deltaItems.flatMap((item) => {
-            const message = handoffMessage(withPastedTextPaths(item, attachmentsDir));
+            const message = handoffMessage(withAttachmentPaths(item, attachmentsDir));
             return message === null ? [] : [message];
           }),
           coverage,
@@ -544,7 +567,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
       const runStatuses = new Map(input.runs?.map((run) => [run.id, run.status]));
       const coverage = handoffCoverage(input);
       const messages = input.items.flatMap((item) => {
-        const message = handoffMessage(withPastedTextPaths(item, attachmentsDir));
+        const message = handoffMessage(withAttachmentPaths(item, attachmentsDir));
         return message === null
           ? []
           : [

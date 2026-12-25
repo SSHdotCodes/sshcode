@@ -211,30 +211,34 @@ export function decodeDevinUserStatusPayload(
   }
   if (!hasPlanStatus) return undefined;
 
-  const dailyRemaining = parseRemainingPercent(dailyRemainingRaw);
-  const weeklyRemaining = parseRemainingPercent(weeklyRemainingRaw);
   const dailyResetsAt = parseUnixSecondsIso(dailyResetRaw);
   const weeklyResetsAt = parseUnixSecondsIso(weeklyResetRaw);
-
-  const windows: ServerProviderUsageWindow[] = [];
   // In proto3, a non-optional 0% remaining value may be omitted on the wire
   // while the window's reset timestamp is still present.
-  if (dailyRemaining !== undefined || dailyResetsAt !== undefined) {
+  const dailyRemaining = parseRemainingPercent(
+    dailyRemainingRaw ?? (dailyResetsAt ? 0n : undefined),
+  );
+  const weeklyRemaining = parseRemainingPercent(
+    weeklyRemainingRaw ?? (weeklyResetsAt ? 0n : undefined),
+  );
+
+  const windows: ServerProviderUsageWindow[] = [];
+  if (dailyRemaining !== undefined) {
     windows.push({
       id: "daily",
       kind: "session",
       label: "Daily",
-      usedPercent: clampPercent(100 - (dailyRemaining ?? 0)),
+      usedPercent: clampPercent(100 - dailyRemaining),
       windowDurationMins: DAILY_WINDOW_MINS,
       ...(dailyResetsAt === undefined ? {} : { resetsAt: dailyResetsAt }),
     });
   }
-  if (weeklyRemaining !== undefined || weeklyResetsAt !== undefined) {
+  if (weeklyRemaining !== undefined) {
     windows.push({
       id: "weekly",
       kind: "weekly",
       label: "Weekly",
-      usedPercent: clampPercent(100 - (weeklyRemaining ?? 0)),
+      usedPercent: clampPercent(100 - weeklyRemaining),
       windowDurationMins: WEEKLY_WINDOW_MINS,
       ...(weeklyResetsAt === undefined ? {} : { resetsAt: weeklyResetsAt }),
     });

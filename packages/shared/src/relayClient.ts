@@ -479,7 +479,8 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
         (cause) =>
           new RelayClientInstallError({
             reason: "download_failed",
-            message: "Could not download the relay client.",
+            message:
+              "The program T3 Connect needs could not be downloaded. Check the connection, then try again.",
             cause,
           }),
       ),
@@ -491,7 +492,7 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
           (cause) =>
             new RelayClientInstallError({
               reason: "download_failed",
-              message: "Could not read the downloaded relay client binary.",
+              message: "The downloaded program for T3 Connect is damaged. Try again.",
               cause,
             }),
         ),
@@ -503,7 +504,7 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
         (cause) =>
           new RelayClientInstallError({
             reason: "validation_failed",
-            message: "Could not verify the downloaded relay client checksum.",
+            message: "The downloaded program for T3 Connect is damaged. Try again.",
             cause,
           }),
       ),
@@ -511,7 +512,7 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
     if (Hex.encode(checksum) !== asset.sha256) {
       return yield* new RelayClientInstallError({
         reason: "invalid_checksum",
-        message: "Downloaded relay client checksum did not match the pinned release.",
+        message: "The downloaded program for T3 Connect is damaged. Try again.",
       });
     }
     return bytes;
@@ -541,7 +542,7 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
     }
     return yield* new RelayClientInstallError({
       reason: "install_locked",
-      message: "Another relay client installation is still in progress.",
+      message: "T3 Connect is already being set up. Wait a moment, then try again.",
     });
   });
 
@@ -563,7 +564,7 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
     if (!releaseAsset) {
       return yield* new RelayClientInstallError({
         reason: "unsupported_platform",
-        message: `SSHCode does not provide a managed relay client binary for ${platform}-${arch}.`,
+        message: `T3 Connect does not run on this kind of computer yet (${platform}-${arch}).`,
       });
     }
 
@@ -581,7 +582,7 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
           Effect.fail(
             new RelayClientInstallError({
               reason: "write_failed",
-              message: "Could not acquire the relay client installation lock.",
+              message: "T3 Connect could not be set up. Try again.",
               cause,
             }),
           ),
@@ -656,7 +657,8 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
           Effect.fail(
             new RelayClientInstallError({
               reason: "write_failed",
-              message: "Could not install the relay client.",
+              message:
+                "The program T3 Connect needs could not be installed. Check that the disk is not full, then try again.",
               cause,
             }),
           ),

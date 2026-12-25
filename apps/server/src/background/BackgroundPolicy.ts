@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off -- the load average has no Effect platform API.
+import * as NodeOS from "node:os";
+
 import {
   type AuthSessionId,
   type BackgroundPolicySnapshot,
@@ -5,7 +8,7 @@ import {
   type ClientActivityLease,
   type ClientActivityReportInput,
   type HostPowerSnapshot,
-  type RpcClientId,
+  RpcClientId,
 } from "@t3tools/contracts";
 import {
   getBackgroundActivityPresetSettings,
@@ -38,6 +41,18 @@ export class BackgroundPolicy extends Context.Service<
       sessionId: AuthSessionId,
       rpcClientId: RpcClientId,
     ) => Effect.Effect<void>;
+    /**
+     * Reports for one connection, gone with its scope. Windows of one browser share the session
+     * and the client id, and every socket's own RPC server counts its clients from 0, so only an
+     * id given out here keeps the windows apart.
+     */
+    readonly openRpcClient: (
+      sessionId: AuthSessionId,
+    ) => Effect.Effect<
+      (input: ClientActivityReportInput) => Effect.Effect<void>,
+      never,
+      Scope.Scope
+    >;
     readonly reportHostPowerState: (snapshot: HostPowerSnapshot) => Effect.Effect<void>;
     readonly snapshot: Effect.Effect<BackgroundPolicySnapshot>;
     readonly streamChanges: Stream.Stream<BackgroundPolicySnapshot>;
@@ -51,9 +66,26 @@ export class BackgroundPolicy extends Context.Service<
     >;
     readonly hasDemand: (scope: BackgroundScope) => Effect.Effect<boolean>;
     readonly shouldRunScopeWork: (scope: BackgroundScope) => Effect.Effect<boolean>;
+    /** A person is looking at a window, so work that keeps it fresh may run. */
     readonly shouldRunOpportunisticWork: Effect.Effect<boolean>;
+    /**
+     * This computer has time to look after its own data. Needs no window: an always-on computer
+     * may not have one for days. Never on battery, and never while its processor is busy.
+     */
+    readonly shouldRunUnattendedWork: Effect.Effect<boolean>;
   }
 >()("t3/background/BackgroundPolicy") {}
+
+/** Whether a quarter of the processor is free. Tests give their own answer. */
+export class HasSpareProcessorTime extends Context.Reference<() => boolean>(
+  "t3/background/BackgroundPolicy/HasSpareProcessorTime",
+  {
+    defaultValue: () => () => {
+      const [load = 0] = NodeOS.loadavg();
+      return load < NodeOS.availableParallelism() * 0.75;
+    },
+  },
+) {}
 
 const DEFAULT_LEASE_TTL_MS = 45_000;
 const MAX_LEASE_TTL_MS = 120_000;
@@ -286,6 +318,20 @@ export const make = Effect.fn("background.policy.make")(function* () {
       }).pipe(Effect.andThen(publishSnapshotUnlocked), Effect.asVoid),
     );
 
+  const openedRpcClients = yield* Ref.make(0);
+  const openRpcClient: BackgroundPolicy["Service"]["openRpcClient"] = (sessionId) =>
+    Effect.acquireRelease(
+      Ref.getAndUpdate(openedRpcClients, (opened) => opened + 1).pipe(
+        Effect.map((id) => RpcClientId.make(id)),
+      ),
+      (rpcClientId) => removeRpcClient(sessionId, rpcClientId),
+    ).pipe(
+      Effect.map(
+        (rpcClientId) => (input: ClientActivityReportInput) =>
+          reportClientActivity(sessionId, rpcClientId, input),
+      ),
+    );
+
   const hasDemand: BackgroundPolicy["Service"]["hasDemand"] = (scope) =>
     Effect.map(snapshot, (current) => current.activeScopeKeys.includes(scopeKey(scope)));
 
@@ -304,6 +350,16 @@ export const make = Effect.fn("background.policy.make")(function* () {
     snapshot,
     (current) => current.shouldRunOpportunisticWork,
   );
+
+  const hasSpareProcessorTime = yield* HasSpareProcessorTime;
+  const shouldRunUnattendedWork = Effect.gen(function* () {
+    if (!hasSpareProcessorTime()) return false;
+    const [hostPower, settings] = yield* Effect.all([
+      hostPowerMonitor.snapshot,
+      backgroundActivitySettings,
+    ]);
+    return hostPower.onBattery !== "true" && !isHostConstrained(hostPower, settings);
+  });
 
   yield* Stream.runForEach(hostPowerMonitor.streamChanges, () => publishSnapshot).pipe(
     Effect.forkScoped,
@@ -337,6 +393,7 @@ export const make = Effect.fn("background.policy.make")(function* () {
   return BackgroundPolicy.of({
     reportClientActivity,
     removeRpcClient,
+    openRpcClient,
     reportHostPowerState: hostPowerMonitor.report,
     snapshot,
     streamChanges: Stream.fromPubSub(changes),
@@ -344,6 +401,7 @@ export const make = Effect.fn("background.policy.make")(function* () {
     hasDemand,
     shouldRunScopeWork,
     shouldRunOpportunisticWork,
+    shouldRunUnattendedWork,
   });
 });
 

@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeChildProcess from "node:child_process";
 
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import { signalProcessGroup } from "./processGroup.ts";
@@ -14,6 +14,24 @@ const errorCode = (run: () => void) => {
     return (cause as NodeJS.ErrnoException).code;
   }
 };
+
+it("passes on no signal for a pid that names no single group", () => {
+  const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+  try {
+    const wrong = [1, 0, -0, -1, -4_242, 1.5, Number.NaN, Infinity, 2 ** 31, 2 ** 32 + 1];
+    for (const pid of wrong) {
+      expect(
+        errorCode(() => signalProcessGroup(pid, "SIGKILL")),
+        `pid ${pid}`,
+      ).toBe("ESRCH");
+    }
+    expect(kill).not.toHaveBeenCalled();
+    signalProcessGroup(4_242, "SIGKILL");
+    expect(kill.mock.calls).toEqual([[-4_242, "SIGKILL"]]);
+  } finally {
+    kill.mockRestore();
+  }
+});
 
 describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("signalProcessGroup", () => {
   // Signal 0 only probes, so this is safe to run unguarded: `kill(-1, 0)` and

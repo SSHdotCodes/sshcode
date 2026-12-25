@@ -42,6 +42,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
+import { importedSessionThreadId } from "../orchestration-v2/importedSession.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -53,6 +54,7 @@ import * as ProjectService from "./ProjectService.ts";
 
 const isNativeSessionError = Schema.is(NativeSessionError);
 const IMPORT_EVENT_PREFIX = "agent-session-import:v2";
+
 const CLAUDE_SESSION_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const decodeImportedTranscriptPayload = Schema.decodeUnknownOption(
@@ -250,7 +252,7 @@ const make = Effect.gen(function* () {
         candidate.providerInstanceId === providerInstanceId && candidate.nativeId === nativeId,
     );
     if (binding) return binding.threadId;
-    const threadId = ThreadId.make(`import:${providerInstanceId}:${nativeId}`);
+    const threadId = importedSessionThreadId(providerInstanceId, nativeId);
     const records = yield* Effect.option(orchestrator.getThreadRecords(threadId, []));
     return Option.isSome(records) && records.value.thread.deletedAt === null ? threadId : null;
   });
@@ -285,15 +287,61 @@ const make = Effect.gen(function* () {
     ).pipe(Effect.mapError(nativeError));
     return { ...preview, session: { ...preview.session, importedThreadId } };
   });
+  /**
+   * Adds what a terminal wrote since the import. Only to a chat in which nothing ran: any other
+   * has messages of its own.
+   */
+  const addLaterMessages = (
+    threadId: ThreadId,
+    messages: ReadonlyArray<AgentSessionScanner.AgentSessionThreadMessage>,
+  ) =>
+    threadCommands.withLock(
+      threadId,
+      Effect.gen(function* () {
+        const stored = yield* orchestrator.getThreadRecords(threadId, ["messages", "runs"]);
+        if (stored.runs.length > 0 || stored.messages.length > messages.length) return;
+        const changed = messages.flatMap((message, index) => {
+          const known = stored.messages[index];
+          return known?.role === message.role && known.text === message.text
+            ? []
+            : messageEvents({ threadId, index, message });
+        });
+        if (changed.length === 0) return;
+        // The import's event ids name each message once. A later version needs its own.
+        const events = yield* Effect.forEach(changed, (event) =>
+          Effect.map(idAllocator.allocate.event({ threadId }), (id) => ({ ...event, id })),
+        );
+        yield* eventSink.write({ events });
+      }),
+    );
+  /**
+   * A deleted chat keeps its id, so its session then opens in a chat with the next free one.
+   * `keepsDeletedIn` is a project whose deleted chats stay deleted: only one that went away with
+   * another project makes room.
+   */
+  const openThreadId = Effect.fn("AgentSessionImporter.openThreadId")(function* (
+    source: AgentSessionImportSource,
+    keepsDeletedIn?: ProjectId,
+  ) {
+    const first = importedSessionThreadId(source.providerInstanceId, source.providerSessionId);
+    for (let chat = 1; ; chat++) {
+      const threadId = chat === 1 ? first : ThreadId.make(`${first}:${chat}`);
+      const records = yield* Effect.option(orchestrator.getThreadRecords(threadId, []));
+      if (
+        Option.isNone(records) ||
+        records.value.thread.deletedAt == null ||
+        records.value.thread.projectId === keepsDeletedIn
+      )
+        return threadId;
+    }
+  });
   const importAgentThread = Effect.fn("importAgentThreadV2")(function* (
     projectId: ProjectId,
     workspaceRoot: string,
     outcome: Extract<AgentSessionScanner.AgentSessionRecentThread, { readonly _tag: "Importable" }>,
+    threadId: ThreadId,
   ) {
     const source = outcome.source;
-    const threadId = ThreadId.make(
-      `import:${source.providerInstanceId}:${source.providerSessionId}`,
-    );
     const thread = outcome.thread;
     if (
       thread.source === "claudeAgent" &&
@@ -316,6 +364,7 @@ const make = Effect.gen(function* () {
       if (existing.value.thread.historyOrigin !== "v1_import") {
         return yield* new AgentSessionThreadModifiedError({ threadId });
       }
+      yield* addLaterMessages(threadId, thread.messages);
       yield* runtimes.recordImportedTranscript({ threadId, source });
       return true;
     }
@@ -425,7 +474,7 @@ const make = Effect.gen(function* () {
         },
         ...thread.messages.flatMap((message, index) => messageEvents({ threadId, index, message })),
         {
-          id: EventId.make(`${IMPORT_EVENT_PREFIX}:provider-thread:${providerThreadId}`),
+          id: EventId.make(`${IMPORT_EVENT_PREFIX}:provider-thread:${threadId}`),
           type: "provider-thread.updated",
           threadId,
           driver,
@@ -466,18 +515,27 @@ const make = Effect.gen(function* () {
           (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
         ),
       );
-    const completedSources = runtimeRows.flatMap((runtime) => {
-      const payload = decodeImportedTranscriptPayload(runtime.runtimePayload);
-      if (
-        Option.isNone(payload) ||
-        payload.value.cwd === undefined ||
-        normalizeProjectPathForComparison(payload.value.cwd) !==
-          normalizeProjectPathForComparison(project.workspaceRoot)
-      ) {
-        return [];
-      }
-      return payload.value.importedTranscripts ?? [];
-    });
+    const completedSources = (yield* Effect.forEach(runtimeRows, (runtime) =>
+      Effect.gen(function* () {
+        const payload = decodeImportedTranscriptPayload(runtime.runtimePayload);
+        if (
+          Option.isNone(payload) ||
+          !payload.value.importedTranscripts?.length ||
+          payload.value.cwd === undefined ||
+          normalizeProjectPathForComparison(payload.value.cwd) !==
+            normalizeProjectPathForComparison(project.workspaceRoot)
+        ) {
+          return [];
+        }
+        // The project was removed with its chats and added again: they are no longer here.
+        const chat = yield* Effect.option(orchestrator.getThreadRecords(runtime.threadId, []));
+        const wentWithItsProject = Option.exists(
+          chat,
+          ({ thread }) => thread.deletedAt != null && thread.projectId !== input.projectId,
+        );
+        return wentWithItsProject ? [] : payload.value.importedTranscripts;
+      }),
+    )).flat();
     const outcomes = scanner.recentThreads(project.workspaceRoot, completedSources);
     const importedThreadIds = new Set<ThreadId>();
     let importedCount = 0;
@@ -490,9 +548,7 @@ const make = Effect.gen(function* () {
           return;
         }
         const source = outcome.source;
-        const threadId = ThreadId.make(
-          `import:${source.providerInstanceId}:${source.providerSessionId}`,
-        );
+        const threadId = yield* openThreadId(source, input.projectId);
         if (outcome._tag === "AlreadyImported") {
           importedThreadIds.add(threadId);
           importedCount += 1;
@@ -509,6 +565,7 @@ const make = Effect.gen(function* () {
           input.projectId,
           project.workspaceRoot,
           outcome,
+          threadId,
         ).pipe(
           Effect.catch((cause) =>
             Effect.logWarning("Could not import an agent session", {
@@ -530,6 +587,30 @@ const make = Effect.gen(function* () {
     return { importedCount, skippedCount } satisfies AgentSessionImportResult;
   });
 
+  /** Brings an imported chat up to its session file, when a terminal has gone on with it. */
+  const readAgain = Effect.fn("AgentSessionImporter.readAgain")(function* (
+    threadId: ThreadId,
+    selected: Effect.Success<ReturnType<typeof scanner.selectNative>>,
+  ) {
+    const { session, file } = selected;
+    if (!threadId.startsWith(importedSessionThreadId(session.providerInstanceId, session.nativeId)))
+      return;
+    const { thread, runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
+    if (thread.historyOrigin !== "v1_import" || runs.length > 0) return;
+    const imported = Option.flatMap(yield* runtimes.getByThreadId({ threadId }), (runtime) =>
+      decodeImportedTranscriptPayload(runtime.runtimePayload),
+    );
+    const isRead = Option.exists(imported, ({ importedTranscripts = [] }) =>
+      importedTranscripts.some(
+        (source) =>
+          source.filePath === file.filePath && source.mtimeMs === Date.parse(session.lastActiveAt),
+      ),
+    );
+    if (isRead) return;
+    const { cwd, outcome } = yield* scanner.readNative(session.sessionKey);
+    yield* importAgentThread(thread.projectId, cwd, outcome, threadId);
+  });
+
   const openNative = Effect.fn("AgentSessionImporter.openNative")(function* (
     input: NativeSessionOpenInput,
   ) {
@@ -540,17 +621,36 @@ const make = Effect.gen(function* () {
       selected.session.providerInstanceId,
       selected.session.nativeId,
     ).pipe(Effect.mapError(nativeError));
-    if (existing !== null) return { threadId: existing, reused: true };
+    if (existing !== null) {
+      // The chat opens as it is when the file cannot be read now.
+      yield* readAgain(existing, selected).pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not add the later messages of a terminal session", {
+            threadId: existing,
+            cause,
+          }),
+        ),
+      );
+      return { threadId: existing, reused: true };
+    }
     const { cwd, outcome } = yield* scanner.readNative(input.sessionKey);
     const refreshed = yield* scanner.selectNative(input.sessionKey);
     if (refreshed.session.mayBeActive && input.confirmActive !== true)
       return yield* new NativeSessionError({ reason: "active" });
-    if (Date.parse(refreshed.session.lastActiveAt) !== outcome.source.mtimeMs)
+    // What a session in use gains meanwhile comes in when it is opened again.
+    if (
+      input.confirmActive !== true &&
+      Date.parse(refreshed.session.lastActiveAt) !== outcome.source.mtimeMs
+    )
       return yield* new NativeSessionError({ reason: "changed" });
+    // Ids of its own each time: with those of a removed project, its receipt would answer.
+    const projectId = yield* idAllocator.allocate
+      .project({ fixtureName: "terminal-session" })
+      .pipe(Effect.mapError(nativeError));
     const { project } = yield* projects
       .bootstrap({
-        commandId: CommandId.make(`native-session:workspace:${cwd}`),
-        projectId: ProjectId.make(`native-session:${cwd}`),
+        commandId: CommandId.make(`native-session:workspace:${projectId}`),
+        projectId,
         title:
           cwd
             .replace(/[\\/]+$/, "")
@@ -559,13 +659,9 @@ const make = Effect.gen(function* () {
         workspaceRoot: cwd,
       })
       .pipe(Effect.mapError(nativeError));
-    yield* importAgentThread(project.id, cwd, outcome).pipe(Effect.mapError(nativeError));
-    return {
-      threadId: ThreadId.make(
-        `import:${outcome.source.providerInstanceId}:${outcome.source.providerSessionId}`,
-      ),
-      reused: false,
-    };
+    const threadId = yield* openThreadId(outcome.source);
+    yield* importAgentThread(project.id, cwd, outcome, threadId).pipe(Effect.mapError(nativeError));
+    return { threadId, reused: false };
   });
   /**
    * Loading a native session replays its history only into the adapter's own

@@ -616,6 +616,22 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         expect(ghost.unavailableReason).toMatch(/ghostDriver/);
       }).pipe(Effect.provide(layerTest)),
   );
+
+  it.live("names the setting that stops an account, without its value", () =>
+    Effect.gen(function* () {
+      const brokenId = ProviderInstanceId.make("codex_broken");
+      const { registry } = yield* makeProviderInstanceRegistry<CodexDriverEnv>({
+        drivers: [CodexDriver],
+        configMap: {
+          [brokenId]: { driver: ProviderDriverKind.make("codex"), config: { binaryPath: 7 } },
+        },
+      });
+      const [broken] = yield* registry.listUnavailable;
+      expect(broken?.unavailableReason).toBe(
+        "Some settings of this account are missing or wrong (binaryPath). Correct them, or add the account again.",
+      );
+    }).pipe(Effect.provide(layerTest)),
+  );
 });
 
 describe("ProviderInstanceRegistry — all drivers slice", () => {

@@ -113,7 +113,7 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
           Effect.mapError(
             (cause) =>
               new AttachmentClaims.AttachmentClaimError({
-                message: "Failed to read the question.",
+                message: "The question could not be read. Try again.",
                 cause,
               }),
           ),

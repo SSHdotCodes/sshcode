@@ -1,11 +1,10 @@
 import { SourceControlProviderKind, TextGenerationError } from "@t3tools/contracts";
-import type { VcsStatusResult } from "@t3tools/contracts";
+import type { GitStackedAction, VcsStatusResult } from "@t3tools/contracts";
+import { requiresDefaultBranchConfirmation } from "@t3tools/client-runtime/state/vcs";
 import { assert, describe, it } from "vite-plus/test";
 import {
-  buildGitActionProgressStages,
   buildMenuItems,
   describeGitActionFailure,
-  requiresDefaultBranchConfirmation,
   resolveAutoFeatureBranchName,
   resolveLiveThreadBranchUpdate,
   resolveQuickAction,
@@ -382,7 +381,7 @@ describe("when: ref has diverged from upstream", () => {
       label: "Sync branch",
       disabled: true,
       kind: "show_hint",
-      hint: "Branch has diverged from upstream. Rebase/merge first.",
+      hint: "You have 2 commits the remote lacks, and it has 1 you lack. Ask the agent to rebase, then push.",
     });
   });
 });
@@ -885,74 +884,6 @@ describe("requiresDefaultBranchConfirmation", () => {
   });
 });
 
-describe("buildGitActionProgressStages", () => {
-  it("shows only push progress for explicit push actions", () => {
-    const stages = buildGitActionProgressStages({
-      action: "push",
-      hasCustomCommitMessage: false,
-      hasWorkingTreeChanges: false,
-      pushTarget: "origin/feature/test",
-    });
-    assert.deepEqual(stages, ["Pushing to origin/feature/test…"]);
-  });
-
-  it("shows push and PR progress for create-pr actions that still need a push", () => {
-    const stages = buildGitActionProgressStages({
-      action: "create_pr",
-      hasCustomCommitMessage: false,
-      hasWorkingTreeChanges: false,
-      pushTarget: "origin/feature/test",
-      shouldPushBeforePr: true,
-    });
-    assert.deepEqual(stages, [
-      "Pushing to origin/feature/test…",
-      "Preparing PR…",
-      "Generating PR content…",
-      "Creating pull request…",
-    ]);
-  });
-
-  it("shows only PR progress when create-pr can skip the push", () => {
-    const stages = buildGitActionProgressStages({
-      action: "create_pr",
-      hasCustomCommitMessage: false,
-      hasWorkingTreeChanges: false,
-      shouldPushBeforePr: false,
-    });
-    assert.deepEqual(stages, ["Preparing PR…", "Generating PR content…", "Creating pull request…"]);
-  });
-
-  it("includes commit stages for commit+push when working tree is dirty", () => {
-    const stages = buildGitActionProgressStages({
-      action: "commit_push",
-      hasCustomCommitMessage: false,
-      hasWorkingTreeChanges: true,
-      pushTarget: "origin/feature/test",
-    });
-    assert.deepEqual(stages, [
-      "Generating commit message…",
-      "Committing…",
-      "Pushing to origin/feature/test…",
-    ]);
-  });
-
-  it("includes granular PR stages for commit+push+PR actions", () => {
-    const stages = buildGitActionProgressStages({
-      action: "commit_push_pr",
-      hasCustomCommitMessage: true,
-      hasWorkingTreeChanges: true,
-      pushTarget: "origin/feature/test",
-    });
-    assert.deepEqual(stages, [
-      "Committing…",
-      "Pushing to origin/feature/test…",
-      "Preparing PR…",
-      "Generating PR content…",
-      "Creating pull request…",
-    ]);
-  });
-});
-
 describe("resolveThreadBranchUpdate", () => {
   it("returns a branch update when the action created a new branch", () => {
     const update = resolveThreadBranchUpdate({
@@ -1115,6 +1046,21 @@ describe("a failed git action", () => {
       failure.description,
       "Failed to spawn Codex CLI process. To type the message yourself, choose Commit in the Git menu. To use another model, open Settings \u203a Source control.",
     );
+  });
+
+  it("names the step that failed, and that the commit before it was made", () => {
+    const failed = (operation: string) => Object.assign(new Error("No."), { operation });
+    const title = (operation: string, action: GitStackedAction) =>
+      describeGitActionFailure(failed(operation), undefined, action).title;
+    const push = "GitVcsDriver.pushCurrentBranch.push";
+    assert.equal(title(push, "commit_push"), "Committed, but not pushed");
+    assert.equal(title(push, "commit_push_pr"), "Committed, but not pushed");
+    assert.equal(title(push, "push"), "Could not push");
+    assert.equal(title("GitVcsDriver.commit.commit", "commit_push"), "Could not commit");
+    assert.equal(title("runPrStep", "commit_push_pr"), "Could not open the pull request");
+    // An operation it does not know still names an action of one step.
+    assert.equal(title("GitVcsDriver.readStatus", "commit"), "Could not commit");
+    assert.equal(title("GitVcsDriver.readStatus", "commit_push"), "Action failed");
   });
 
   it("keeps the server's words for other failures", () => {

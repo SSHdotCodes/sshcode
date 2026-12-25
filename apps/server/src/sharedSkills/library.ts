@@ -50,13 +50,14 @@ const BLOCKED_GIT_ENV_KEYS = new Set([
 /**
  * Harnesses that already read ~/.agents/skills, plus Claude and Antigravity,
  * which SSHCode points at the same folders when it launches them.
- * OpenCode, Grok, Cursor, Pi, Kimi, and Vibe have no session switch that hides
- * one skill without writing their own home, so a skill that is off is hidden
- * in SSHCode and skipped by Claude, Codex, and Antigravity only.
+ * Grok, Cursor, Pi, Step Code, Kimi, Qwen, and Vibe have no session switch that
+ * hides one skill without writing their own home, so a skill that is off is
+ * hidden in SSHCode and skipped by Claude, Codex, OpenCode, and Antigravity only.
  */
 export const SHARED_SKILL_HARNESSES_ON =
-  "Claude, Codex, OpenCode, Grok, Cursor, Pi, Antigravity, Kimi, and Vibe";
-export const SHARED_SKILL_HARNESSES_OFF = "Off in SSHCode. Claude, Codex, and Antigravity skip it.";
+  "Claude, Codex, OpenCode, Grok, Cursor, Pi, Step Code, Antigravity, Kimi, Qwen, and Vibe";
+export const SHARED_SKILL_HARNESSES_OFF =
+  "Off in SSHCode. Claude, Codex, OpenCode, and Antigravity skip it.";
 
 interface ManagedRecord {
   readonly source: "folder" | "git";
@@ -64,6 +65,8 @@ interface ManagedRecord {
   readonly from?: string;
   readonly repo?: string;
   readonly child?: string;
+  /** The branch a link to one folder named. Absent for the default branch. */
+  readonly ref?: string;
 }
 
 interface LibraryState {
@@ -101,15 +104,28 @@ function setAsideUnreadable(stateDir: string): void {
   }
 }
 
+/** What each folder's file said last, for the moments it can't be opened. */
+const lastStates = new Map<string, LibraryState>();
+
+/** What is known of the skills. While the file can't be opened, it is what the file said last. */
 function readState(stateDir: string): LibraryState {
-  const file = statePath(stateDir);
+  try {
+    const state = readStateToChange(stateDir);
+    lastStates.set(stateDir, state);
+    return state;
+  } catch {
+    return lastStates.get(stateDir) ?? emptyState();
+  }
+}
+
+/** As `readState`, but fails while the file can't be opened: a write would lose what it holds. */
+function readStateToChange(stateDir: string): LibraryState {
   let text: string;
   try {
-    text = NodeFS.readFileSync(file, "utf8");
+    text = NodeFS.readFileSync(statePath(stateDir), "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return emptyState();
-    setAsideUnreadable(stateDir);
-    return emptyState();
+    fail("The list of your skills can't be read right now. Try again.");
   }
   try {
     const parsed = JSON.parse(text) as unknown;
@@ -133,6 +149,7 @@ function readState(stateDir: string): LibraryState {
           from?: unknown;
           repo?: unknown;
           child?: unknown;
+          ref?: unknown;
         };
         if (entry.source !== "folder" && entry.source !== "git") continue;
         managed[dir] = {
@@ -141,6 +158,7 @@ function readState(stateDir: string): LibraryState {
           ...(typeof entry.from === "string" ? { from: entry.from } : {}),
           ...(typeof entry.repo === "string" ? { repo: entry.repo } : {}),
           ...(typeof entry.child === "string" ? { child: entry.child } : {}),
+          ...(typeof entry.ref === "string" && SAFE_NAME.test(entry.ref) ? { ref: entry.ref } : {}),
         };
       }
     }
@@ -164,15 +182,16 @@ function writeState(stateDir: string, state: LibraryState): void {
   }
 }
 
+/** A YAML value without its quotes, and with what they made it write differently put back. */
 function unquote(value: string): string {
   const trimmed = value.trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
+  if (/^'.*'$/.test(trimmed)) return trimmed.slice(1, -1).replaceAll("''", "'").trim();
+  if (!/^".*"$/.test(trimmed)) return trimmed;
+  try {
+    return (JSON.parse(trimmed) as string).trim();
+  } catch {
     return trimmed.slice(1, -1).trim();
   }
-  return trimmed;
 }
 
 /** Name and description only. The body stays on disk until a harness opens the skill. */
@@ -200,11 +219,11 @@ export function readSkillFrontmatter(
   } catch {
     return {};
   }
-  const normalized = text.replace(/^\uFEFF/, "");
+  const normalized = text.replace(/^\uFEFF/, "").replaceAll("\r\n", "\n");
   if (!normalized.startsWith("---")) return {};
   const end = normalized.indexOf("\n---", 3);
   if (end < 0) return {};
-  const lines = normalized.slice(normalized.indexOf("\n", 3) + 1, end).split(/\r?\n/);
+  const lines = normalized.slice(normalized.indexOf("\n", 3) + 1, end).split("\n");
   let name: string | undefined;
   let description: string | undefined;
   for (let index = 0; index < lines.length; index += 1) {
@@ -216,19 +235,11 @@ export function readSkillFrontmatter(
     }
     const descriptionMatch = /^description:\s*(.*)$/.exec(line);
     if (descriptionMatch && description === undefined) {
-      const rest = (descriptionMatch[1] ?? "").trim();
-      if (rest === "" || rest === "|" || rest === ">" || rest === "|-" || rest === ">-") {
-        const parts: string[] = [];
-        for (let next = index + 1; next < lines.length; next += 1) {
-          const continued = lines[next] ?? "";
-          if (!/^\s/.test(continued)) break;
-          parts.push(continued.trim());
-          index = next;
-        }
-        description = parts.join(rest.startsWith(">") ? " " : " ").trim();
-      } else {
-        description = unquote(rest);
-      }
+      // It goes on in the lines set in below it; `|` and `>` alone only say so.
+      const first = (descriptionMatch[1] ?? "").trim();
+      const parts = /^[|>][-+\d]*$/.test(first) ? [] : [first];
+      while (/^(?:\s|$)/.test(lines[index + 1] ?? "end")) parts.push(lines[++index]!.trim());
+      description = unquote(parts.filter((part) => part !== "").join(" "));
     }
   }
   return {
@@ -255,10 +266,13 @@ function isInside(root: string, target: string): boolean {
   return relative === "" || (!relative.startsWith("..") && !NodePath.isAbsolute(relative));
 }
 
+/** Folders in the library, linked ones included: every agent follows such a link. */
 function listSkillDirs(library: string): string[] {
   try {
     return NodeFS.readdirSync(library, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
+      .filter(
+        (entry) => (entry.isDirectory() || entry.isSymbolicLink()) && !entry.name.startsWith("."),
+      )
       .map((entry) => entry.name)
       .sort();
   } catch {
@@ -450,11 +464,17 @@ export function codexLaunchArgsWithSharedSkills(
   stateDir: string,
   resolve: (launchArgs: string | undefined, environment: NodeJS.ProcessEnv) => string,
 ): string {
-  const base = resolve(launchArgs, environment);
-  const disabled = readLibrary(homeDir, stateDir)
-    .skills.filter((skill) => !skill.enabled)
-    .map((skill) => skill.path);
-  return appendCodexSharedSkillDisable(base, disabled);
+  return appendCodexSharedSkillDisable(
+    resolve(launchArgs, environment),
+    disabledSharedSkills(homeDir, stateDir).map((skill) => skill.path),
+  );
+}
+
+/** The library's skills that are switched off, for programs that can skip them. */
+export function disabledSharedSkills(homeDir: string, stateDir: string): readonly SharedSkill[] {
+  return readState(stateDir).disabled.length === 0
+    ? []
+    : readLibrary(homeDir, stateDir).skills.filter((skill) => !skill.enabled);
 }
 
 function fail(message: string): never {
@@ -560,6 +580,27 @@ export interface ParsedGitRemote {
   readonly cloneTarget: string;
   readonly displayUrl: string;
   readonly repoName: string | undefined;
+  /** The branch and folder of a pasted GitHub link to one folder. */
+  readonly ref?: string;
+  readonly folder?: string;
+}
+
+/**
+ * The repository behind the address of a GitHub page: a tab of its front page, or a folder or its
+ * SKILL.md, the usual link people share for one skill.
+ */
+function githubPage(url: URL): { address: string; ref?: string; folder?: string } | undefined {
+  if (!/^(?:www\.)?github\.com$/i.test(url.hostname)) return undefined;
+  const link = /^\/([^/]+\/[^/]+)\/(?:tree|blob)\/([^/]+)(?:\/(.+?))?\/?$/.exec(url.pathname);
+  const address = new URL(url);
+  address.search = "";
+  address.hash = "";
+  if (!link) return url.searchParams.has("tab") ? { address: address.href } : undefined;
+  const [, repository, ref, rest = ""] = link;
+  const folder = rest.replace(/(?:^|\/)SKILL\.md$/, "") || ".";
+  if (!SAFE_NAME.test(ref!) || !isSkillChild(folder)) fail("That Git URL is not usable.");
+  address.pathname = `/${repository}`;
+  return { address: address.href, ref: ref!, folder };
 }
 
 function isSafeHostname(hostname: string): boolean {
@@ -623,17 +664,20 @@ export function parseGitRemote(rawUrl: string, homeDir: string): ParsedGitRemote
       parsed.protocol !== "https:" ||
       !isSafeHostname(parsed.hostname) ||
       lastUrlSegment(parsed.pathname) === undefined ||
-      parsed.username.startsWith("-") ||
-      parsed.hash.length > 0
+      parsed.username.startsWith("-")
     ) {
       fail("That Git URL is not usable.");
     }
+    const page = githubPage(parsed);
+    if (page === undefined && parsed.hash.length > 0) fail("That Git URL is not usable.");
+    const { address, ...link } = page ?? { address: rawUrl };
     return {
       kind: "https",
       protocol: "https",
-      cloneTarget: rawUrl,
-      displayUrl: rawUrl,
-      repoName: lastUrlSegment(parsed.pathname),
+      cloneTarget: address,
+      displayUrl: address,
+      repoName: lastUrlSegment(new URL(address).pathname),
+      ...link,
     };
   }
 
@@ -732,6 +776,7 @@ export function buildGitCloneArgs(remote: ParsedGitRemote, destination: string):
     "--depth",
     "1",
     ...(remote.kind === "local" ? ["--no-local"] : []),
+    ...(remote.ref === undefined ? [] : ["--branch", remote.ref]),
     "--no-recurse-submodules",
     "--upload-pack=git-upload-pack",
     "--config",
@@ -758,15 +803,23 @@ function buildPinnedRepoArgs(repoDir: string, protocol: GitProtocol): string[] {
   return ["--git-dir", gitDir, "--work-tree", repoDir, ...buildGitSafeConfigArgs(protocol)];
 }
 
-export function buildGitPullArgs(protocol: GitProtocol, repoDir?: string): string[] {
+/**
+ * The newest commit of the remote's default branch, or of `ref`. The holding repository only mirrors the
+ * remote, so an update resets it to this: a pull stops for good once a history was rewritten.
+ */
+export function buildGitFetchArgs(protocol: GitProtocol, repoDir?: string, ref = "HEAD"): string[] {
   return [
     ...(repoDir !== undefined
       ? buildPinnedRepoArgs(repoDir, protocol)
       : buildGitSafeConfigArgs(protocol)),
-    "pull",
-    "--ff-only",
+    "fetch",
+    "--depth",
+    "1",
+    "--no-tags",
     "--no-recurse-submodules",
     "--upload-pack=git-upload-pack",
+    "origin",
+    ref,
   ];
 }
 
@@ -785,6 +838,8 @@ export function sanitizedGitEnv(options?: {
     env[key] = value;
   }
   env.GIT_TERMINAL_PROMPT = "0";
+  // `gitFailure` reads Git's English words.
+  env.LC_ALL = "C";
   const ceiling =
     options?.ceilingDir ??
     (options?.cwd !== undefined ? NodePath.dirname(NodePath.resolve(options.cwd)) : undefined);
@@ -846,7 +901,7 @@ function runGitCapture(
     }
     const timer = setTimeout(() => {
       child.kill("SIGTERM");
-      finishError(new Error("Git timed out."));
+      finishError(new Error("Git took too long. Try again."));
     }, 60_000);
     child.on("error", (error) => {
       finishError(error);
@@ -862,6 +917,27 @@ function runGitCapture(
       }
     });
   });
+}
+
+/** Why Git could not reach a repository. Its own text can repeat a token from the address. */
+function gitFailure(error: unknown, otherwise: string): string {
+  const text = error instanceof Error ? error.message : "";
+  if (text === "Git took too long. Try again.") return "That repository took too long to answer.";
+  if (/could not read (?:Username|Password)|Authentication failed|Permission denied/i.test(text))
+    return "Git could not sign in to that repository. Check the address, or your access if it is private.";
+  if (/Host key verification failed/i.test(text))
+    return "Git does not know the SSH key of that address yet. Connect to it once with ssh on this computer, then try again.";
+  if (/Remote branch .*not found|couldn't find remote ref/i.test(text))
+    return "That repository no longer has that branch.";
+  if (/repository .*not found|returned error: 404|does not exist/i.test(text))
+    return "That repository was not found.";
+  if (
+    /Could not resolve host|Failed to connect|Connection (?:refused|timed out)|unreachable/i.test(
+      text,
+    )
+  )
+    return "Git could not reach that address.";
+  return otherwise;
 }
 
 function runGit(
@@ -1088,33 +1164,54 @@ function assertRegularSkillFile(directory: string, excludedRelPaths?: ReadonlySe
   if (!stat.isFile()) fail("SKILL.md must be a regular file.");
 }
 
-function skillDirsIn(source: string): string[] {
+/**
+ * Where collections keep their skills, in the order to look. A `skills` folder comes before the
+ * top level, whose own folders are then templates and examples.
+ */
+const SKILL_CONTAINERS = ["skills", ".", "skills/.curated", ".agents/skills", ".claude/skills"];
+
+/** A skill's place in its repository: `.`, or a path of plain folder names. */
+function isSkillChild(child: string): boolean {
+  return (
+    child === "." ||
+    child.split("/").every((part) => part !== ".git" && SAFE_NAME.test(part.replace(/^\./, "")))
+  );
+}
+
+/** The skills of a folder, as paths inside it: `.` when the folder itself is one. */
+function skillsIn(source: string): string[] {
   const sourceReal = realpathSafe(source);
   if (sourceReal === null) return [];
   const rootSkillStat = lstatSafe(NodePath.join(source, "SKILL.md"));
   if (rootSkillStat !== null) {
     if (!rootSkillStat.isFile()) fail("SKILL.md must be a regular file.");
-    return [source];
+    return ["."];
   }
-  let entries: NodeFS.Dirent[] = [];
-  try {
-    entries = NodeFS.readdirSync(source, { withFileTypes: true });
-  } catch {
-    return [];
+  for (const container of SKILL_CONTAINERS) {
+    const parent = NodePath.join(source, container);
+    const parentReal = realpathSafe(parent);
+    if (parentReal === null || !isInside(sourceReal, parentReal)) continue;
+    let entries: NodeFS.Dirent[] = [];
+    try {
+      entries = NodeFS.readdirSync(parent, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const found: string[] = [];
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue;
+      const dir = NodePath.join(parent, entry.name);
+      if (!isRegularDirectory(dir)) continue;
+      const dirReal = realpathSafe(dir);
+      if (dirReal === null || !isInside(sourceReal, dirReal)) continue;
+      const skillStat = lstatSafe(NodePath.join(dir, "SKILL.md"));
+      if (skillStat === null) continue;
+      if (!skillStat.isFile()) fail("SKILL.md must be a regular file.");
+      found.push(container === "." ? entry.name : `${container}/${entry.name}`);
+    }
+    if (found.length > 0) return found.sort();
   }
-  const found: string[] = [];
-  for (const entry of entries) {
-    if (entry.name.startsWith(".")) continue;
-    const dir = NodePath.join(source, entry.name);
-    if (!isRegularDirectory(dir)) continue;
-    const dirReal = realpathSafe(dir);
-    if (dirReal === null || !isInside(sourceReal, dirReal)) continue;
-    const skillStat = lstatSafe(NodePath.join(dir, "SKILL.md"));
-    if (skillStat === null) continue;
-    if (!skillStat.isFile()) fail("SKILL.md must be a regular file.");
-    found.push(dir);
-  }
-  return found.sort();
+  return [];
 }
 
 function removeDir(library: string, directoryName: string): void {
@@ -1188,20 +1285,47 @@ function swapStagedDirectory(stagedDir: string, destination: string, backupDir: 
   }
 }
 
-function findByName(list: SharedSkillsList, name: string): SharedSkill | undefined {
-  const key = name.toLowerCase();
-  return list.skills.find((skill) => skill.name.toLowerCase() === key);
+/**
+ * The skill a command is for. Two folders can hold skills of one name, so the row's folder
+ * decides; without one it is the skill the command can act on.
+ */
+function findSkill(
+  list: SharedSkillsList,
+  command: { readonly name: string; readonly directoryName?: string | undefined },
+  actsOn: (skill: SharedSkill) => boolean,
+): SharedSkill | undefined {
+  const key = command.name.toLowerCase();
+  const named = list.skills.filter((skill) => skill.name.toLowerCase() === key);
+  return (
+    named.find((skill) => skill.directoryName === command.directoryName) ??
+    named.find(actsOn) ??
+    named[0]
+  );
 }
 
-export async function applySharedSkillsCommand(input: {
+const alreadyAdded = (name: string) => `“${name}” is already in the library.`;
+
+interface SharedSkillsChange {
   readonly homeDir: string;
   readonly stateDir: string;
   readonly command: SharedSkillsCommand;
-}): Promise<SharedSkillsList> {
+}
+
+let lastUpdate: Promise<unknown> = Promise.resolve();
+
+/** Updates run one after another, because skills of one repository share its checkout. */
+export function applySharedSkillsCommand(input: SharedSkillsChange): Promise<SharedSkillsList> {
+  if (input.command.type !== "update") return applyCommand(input);
+  const update = lastUpdate.then(() => applyCommand(input));
+  lastUpdate = update.catch(() => undefined);
+  return update;
+}
+
+async function applyCommand(input: SharedSkillsChange): Promise<SharedSkillsList> {
   const library = NodePath.resolve(agentsSkillsDir(input.homeDir));
   NodeFS.mkdirSync(library, { recursive: true });
   const holdingRoot = NodePath.resolve(input.stateDir, HOLDING_REPOS_DIR);
-  const state = readState(input.stateDir);
+  const state = readStateToChange(input.stateDir);
   const command = input.command;
 
   if (command.type === "setSharing") {
@@ -1217,7 +1341,7 @@ export async function applySharedSkillsCommand(input: {
 
   if (command.type === "remove") {
     const current = readLibrary(input.homeDir, input.stateDir);
-    const skill = findByName(current, command.name);
+    const skill = findSkill(current, command, (entry) => entry.canRemove);
     if (!skill) fail("That skill is not in the library.");
     if (!skill.canRemove) fail("That skill is managed elsewhere.");
     const managed = state.managed[skill.directoryName];
@@ -1227,13 +1351,22 @@ export async function applySharedSkillsCommand(input: {
     if (managed?.repo && !Object.values(nextManaged).some((entry) => entry.repo === managed.repo)) {
       removeHoldingRepo(input.stateDir, managed.repo);
     }
-    writeState(input.stateDir, { ...state, managed: nextManaged });
+    const remaining = readLibrary(input.homeDir, input.stateDir);
+    // Its switch goes with it, so the same skill added later starts on.
+    const key = skill.name.toLowerCase();
+    writeState(input.stateDir, {
+      ...state,
+      disabled: remaining.skills.some((other) => other.name.toLowerCase() === key)
+        ? state.disabled
+        : state.disabled.filter((name) => name.toLowerCase() !== key),
+      managed: nextManaged,
+    });
     return readLibrary(input.homeDir, input.stateDir);
   }
 
   if (command.type === "update") {
     const current = readLibrary(input.homeDir, input.stateDir);
-    const skill = findByName(current, command.name);
+    const skill = findSkill(current, command, (entry) => entry.canUpdate);
     if (!skill) fail("That skill is not in the library.");
     if (!skill.canUpdate) fail("Only a skill added from Git can be updated here.");
     const managed = state.managed[skill.directoryName];
@@ -1258,7 +1391,7 @@ export async function applySharedSkillsCommand(input: {
         fail("That skill's repository is outside the managed directory.");
       }
       const child = managed.child ?? skill.directoryName;
-      if (child !== "." && !SAFE_NAME.test(child)) {
+      if (!isSkillChild(child)) {
         fail("That skill's repository path is not usable.");
       }
       const pinnedArgs = buildPinnedRepoArgs(managed.repo, remote.protocol);
@@ -1301,12 +1434,16 @@ export async function applySharedSkillsCommand(input: {
             captureStdout: true,
           })
         ).trim();
-        await runGit(buildGitPullArgs(remote.protocol, managed.repo), {
+        await runGit(buildGitFetchArgs(remote.protocol, managed.repo, managed.ref), {
           cwd: managed.repo,
           isolateConfig: remote.protocol === "file",
         });
-      } catch {
-        fail("Git could not update that skill.");
+        await runGit([...pinnedArgs, "reset", "--hard", "FETCH_HEAD"], {
+          cwd: managed.repo,
+          isolateConfig: true,
+        });
+      } catch (error) {
+        fail(gitFailure(error, "Git could not update that skill."));
       }
 
       const stagingRoot = NodeFS.mkdtempSync(NodePath.join(library, STAGING_PREFIX));
@@ -1366,8 +1503,8 @@ export async function applySharedSkillsCommand(input: {
           ceilingDir: holdingRoot,
           isolateConfig: remote.protocol === "file",
         });
-      } catch {
-        fail("Git could not update that skill.");
+      } catch (error) {
+        fail(gitFailure(error, "Git could not update that skill."));
       }
       const repoReal = NodeFS.realpathSync(stagedRepo);
       const repoExcluded = await gitNonRegularPaths(stagedRepo, remote.protocol);
@@ -1385,7 +1522,7 @@ export async function applySharedSkillsCommand(input: {
       swapStagedDirectory(stagedSkillDir, destination, backupDir);
       try {
         // Another command may have written while git ran. Keep its changes.
-        const latest = readState(input.stateDir);
+        const latest = readStateToChange(input.stateDir);
         const nextManaged = {
           ...latest.managed,
           [skill.directoryName]: {
@@ -1430,20 +1567,17 @@ export async function applySharedSkillsCommand(input: {
     if (isInside(libraryReal, sourceReal)) fail("That folder is already in the library.");
     if (isInside(sourceReal, libraryReal)) fail("That folder contains the skill library.");
 
-    const dirs = skillDirsIn(sourceReal);
-    if (dirs.length === 0) fail("That folder has no SKILL.md.");
-    const singleRootSkill = dirs.length === 1 && dirs[0] === sourceReal;
+    const children = skillsIn(sourceReal);
+    if (children.length === 0) fail("That folder has no SKILL.md.");
 
-    const seenNames = new Set<string>();
-    const planned = dirs.map((dir) => {
-      const name = singleRootSkill ? NodePath.basename(source) : NodePath.basename(dir);
+    const planned = children.map((child) => {
+      const dir = child === "." ? sourceReal : NodePath.join(sourceReal, child);
+      const name = NodePath.basename(child === "." ? source : dir);
       if (!SAFE_NAME.test(name)) fail("That skill's folder name is not usable.");
-      if (seenNames.has(name)) fail("That folder contains duplicate skill names.");
-      seenNames.add(name);
       const destination = NodePath.join(library, name);
       if (!isDirectChild(library, destination)) fail("That skill is outside the library.");
-      if (pathExistsOrSymlink(destination)) fail("That skill is already in the library.");
-      return { dir, from: singleRootSkill ? source : dir, name, destination };
+      if (pathExistsOrSymlink(destination)) fail(alreadyAdded(name));
+      return { dir, from: child === "." ? source : dir, name, destination };
     });
 
     const stagingRoot = NodeFS.mkdtempSync(NodePath.join(library, STAGING_PREFIX));
@@ -1457,7 +1591,7 @@ export async function applySharedSkillsCommand(input: {
       });
       const managed = { ...state.managed };
       for (const item of staged) {
-        if (pathExistsOrSymlink(item.destination)) fail("That skill is already in the library.");
+        if (pathExistsOrSymlink(item.destination)) fail(alreadyAdded(item.name));
         NodeFS.renameSync(item.stagedDir, item.destination);
         committed.push(item.destination);
         managed[item.name] = { source: "folder", from: item.from };
@@ -1491,8 +1625,8 @@ export async function applySharedSkillsCommand(input: {
         ceilingDir: holdingRoot,
         isolateConfig: remote.protocol === "file",
       });
-    } catch {
-      fail("Git could not clone that repository.");
+    } catch (error) {
+      fail(gitFailure(error, "Git could not clone that repository."));
     }
     const stagedRepoReal = NodeFS.realpathSync(stagedRepo);
     let topEntries: GitTreeEntry[];
@@ -1510,47 +1644,56 @@ export async function applySharedSkillsCommand(input: {
       fail("SKILL.md must be a regular file.");
     }
 
-    const dirs = skillDirsIn(stagedRepo);
-    if (dirs.length === 0) fail("That repository has no SKILL.md.");
-    const rootSkill = dirs.length === 1 && dirs[0] === stagedRepo;
+    const folder = remote.folder ?? ".";
+    const linked = NodePath.join(stagedRepo, folder);
+    // The checkout holds no links, so a folder inside it stays inside it.
+    const children = (isRegularDirectory(linked) ? skillsIn(linked) : []).map((child) =>
+      folder === "." ? child : child === "." ? folder : `${folder}/${child}`,
+    );
+    if (children.length === 0)
+      fail(`That ${folder === "." ? "repository" : "folder"} has no SKILL.md.`);
+    const rootSkill = children[0] === ".";
 
-    const planned: Array<{
-      readonly sourceDir: string;
-      readonly child: string;
-      readonly name: string;
-      readonly destination: string;
-    }> = [];
-
-    if (rootSkill) {
-      const frontmatter = readSkillFrontmatter(NodePath.join(stagedRepo, "SKILL.md"), {
-        followSymlinks: false,
-      });
-      const name = invocationName(
-        remote.repoName !== undefined && SAFE_NAME.test(remote.repoName)
-          ? remote.repoName
-          : "skill",
-        frontmatter.name,
-      );
-      if (name === null || !SAFE_NAME.test(name)) fail("That skill's name is not usable.");
+    const inRepository = children.flatMap((child) => {
+      const dir = NodePath.join(stagedRepo, child);
+      let name = NodePath.basename(child);
+      if (rootSkill) {
+        const frontmatter = readSkillFrontmatter(NodePath.join(dir, "SKILL.md"), {
+          followSymlinks: false,
+        });
+        const invoked = invocationName(
+          remote.repoName !== undefined && SAFE_NAME.test(remote.repoName)
+            ? remote.repoName
+            : "skill",
+          frontmatter.name,
+        );
+        if (invoked === null) fail("That skill's name is not usable.");
+        name = invoked;
+      } else {
+        if (!SAFE_NAME.test(name)) fail("That skill's folder name is not usable.");
+        // Git's own list decides: a submodule's checkout is a folder here too.
+        if (!child.includes("/") && topByPath.get(name)?.type !== "tree") return [];
+      }
       const destination = NodePath.join(library, name);
       if (!isDirectChild(library, destination)) fail("That skill is outside the library.");
-      if (pathExistsOrSymlink(destination)) fail("That skill is already in the library.");
-      planned.push({ sourceDir: stagedRepo, child: ".", name, destination });
-    } else {
-      const seenNames = new Set<string>();
-      for (const dir of dirs) {
-        const name = NodePath.basename(dir);
-        if (!SAFE_NAME.test(name)) fail("That skill's folder name is not usable.");
-        const topEntry = topByPath.get(name);
-        if (topEntry === undefined || topEntry.type !== "tree") continue;
-        if (seenNames.has(name)) fail("That repository contains duplicate skill names.");
-        seenNames.add(name);
-        const destination = NodePath.join(library, name);
-        if (!isDirectChild(library, destination)) fail("That skill is outside the library.");
-        if (pathExistsOrSymlink(destination)) fail("That skill is already in the library.");
-        planned.push({ sourceDir: dir, child: name, name, destination });
-      }
-      if (planned.length === 0) fail("That repository has no SKILL.md.");
+      return [{ dir, child, name, destination }];
+    });
+    if (inRepository.length === 0) fail("That repository has no SKILL.md.");
+    // Adding a repository again brings the skills it gained since, and those deleted by hand.
+    const planned = inRepository.filter(({ name, child, destination }) => {
+      const own = state.managed[name];
+      return !(
+        own?.source === "git" &&
+        own.url === remote.displayUrl &&
+        own.child === child &&
+        pathExistsOrSymlink(destination)
+      );
+    });
+    if (planned.length === 0) {
+      fail(rootSkill ? alreadyAdded(inRepository[0]!.name) : "The library has all its skills.");
+    }
+    for (const { name, destination } of planned) {
+      if (pathExistsOrSymlink(destination)) fail(alreadyAdded(name));
     }
 
     const repoNonRegular = await gitNonRegularPaths(
@@ -1561,9 +1704,9 @@ export async function applySharedSkillsCommand(input: {
 
     const staged = planned.map((item) => {
       const excludedRelPaths = scopedExcludedPaths(repoNonRegular, item.child);
-      assertRegularSkillFile(item.sourceDir, excludedRelPaths);
+      assertRegularSkillFile(item.dir, excludedRelPaths);
       const stagedDir = NodePath.join(stagingRoot, item.name);
-      copyTree(item.sourceDir, stagedDir, {
+      copyTree(item.dir, stagedDir, {
         excludedRelPaths,
         containmentRootReal: stagedRepoReal,
       });
@@ -1576,10 +1719,10 @@ export async function applySharedSkillsCommand(input: {
     movedRepoDir = repoDir;
 
     // Another command may have written while git ran. Keep its changes.
-    const latest = readState(input.stateDir);
+    const latest = readStateToChange(input.stateDir);
     const managed = { ...latest.managed };
     for (const item of staged) {
-      if (pathExistsOrSymlink(item.destination)) fail("That skill is already in the library.");
+      if (pathExistsOrSymlink(item.destination)) fail(alreadyAdded(item.name));
       NodeFS.renameSync(item.stagedDir, item.destination);
       committedSkills.push(item.destination);
       managed[item.name] = {
@@ -1587,10 +1730,16 @@ export async function applySharedSkillsCommand(input: {
         url: remote.displayUrl,
         repo: repoDir,
         child: item.child,
+        ...(remote.ref === undefined ? {} : { ref: remote.ref }),
       };
     }
     writeState(input.stateDir, { ...latest, managed });
     movedRepoDir = undefined;
+    for (const { name } of staged) {
+      const repo = latest.managed[name]?.repo;
+      if (!Object.values(managed).some((entry) => entry.repo === repo))
+        removeHoldingRepo(input.stateDir, repo);
+    }
     return readLibrary(input.homeDir, input.stateDir);
   } catch (error) {
     for (const destination of committedSkills) {

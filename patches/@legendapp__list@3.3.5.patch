@@ -241,7 +241,7 @@ index ce1fe00001..3ccf6f1606 100644
       * Number of columns to render items in.
       * @default 1
 diff --git a/react-native.js b/react-native.js
-index b3c5a306b2..77a4a8d7ea 100644
+index b3c5a306b2..4c5bdb7af8 100644
 --- a/react-native.js
 +++ b/react-native.js
 @@ -717,6 +717,15 @@ function hasActiveInitialScroll(state) {
@@ -669,6 +669,24 @@ index b3c5a306b2..77a4a8d7ea 100644
      return void 0;
    }
    return {
+@@ -2720,7 +2926,7 @@ function schedulePreservedEndAnchorCorrection(ctx) {
+ function schedulePreservedEndAnchorCorrectionFrame(ctx, correction) {
+   const state = ctx.state;
+   state.preservedEndAnchorCorrection = correction;
+-  requestAnimationFrame(() => {
++  state.scheduledWork.frame(() => {
+     var _a3;
+     const activeCorrection = state.preservedEndAnchorCorrection;
+     if (activeCorrection !== correction) {
+@@ -2737,7 +2943,7 @@ function schedulePreservedEndAnchorCorrectionFrame(ctx, correction) {
+       requestAdjust(ctx, offsetDiff);
+     }
+     schedulePreservedEndAnchorCorrectionFrame(ctx, correction);
+-  });
++  }, "preservedEndAnchorCorrection");
+ }
+ function clearFinishedBootstrapInitialScrollTargetIfMovedAway(ctx) {
+   var _a3;
 @@ -2747,7 +2953,9 @@ function clearFinishedBootstrapInitialScrollTargetIfMovedAway(ctx) {
      return;
    }
@@ -964,7 +982,17 @@ index b3c5a306b2..77a4a8d7ea 100644
        memoizedLastItemKeys.join(","),
        numColumnsProp,
        nextScrollAxisGap,
-@@ -7643,6 +7933,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+@@ -7624,6 +7914,9 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+   });
+   React2.useImperativeHandle(forwardedRef, () => createImperativeHandle(ctx, scheduleImperativeScrollCommit), []);
+   React2.useEffect(() => {
++    if (state.preservedEndAnchorCorrection) {
++      schedulePreservedEndAnchorCorrectionFrame(ctx, state.preservedEndAnchorCorrection);
++    }
+     return () => {
+       cancelImperativeScroll(state);
+       state.scheduledWork.dispose();
+@@ -7643,6 +7936,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
      () => ({
        getRenderedItem: (key) => getRenderedItem(ctx, key),
        onMomentumScrollEnd: (event) => {
@@ -972,7 +1000,7 @@ index b3c5a306b2..77a4a8d7ea 100644
          checkFinishedScrollFallback(ctx);
          if (state.props.onMomentumScrollEnd) {
            state.props.onMomentumScrollEnd(event);
-@@ -7651,6 +7942,8 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+@@ -7651,6 +7945,8 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
        onScroll: (event) => onScroll(ctx, event),
        onScrollBeginDrag: (event) => {
          var _a4, _b2;
@@ -981,7 +1009,7 @@ index b3c5a306b2..77a4a8d7ea 100644
          prepareReachedEdgeForNextUserScroll(ctx);
          (_b2 = (_a4 = state.props).onScrollBeginDrag) == null ? void 0 : _b2.call(_a4, event);
        },
-@@ -7676,11 +7969,18 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+@@ -7676,11 +7972,18 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
        ListFooterComponent,
        ListFooterComponentStyle,
        ListHeaderComponent,
@@ -1001,7 +1029,7 @@ index b3c5a306b2..77a4a8d7ea 100644
        recycleItems,
        refreshControl: refreshControlElement ? stylePaddingTopState > 0 ? React2__namespace.cloneElement(refreshControlElement, {
 diff --git a/react-native.mjs b/react-native.mjs
-index 40e87cda8c..152e81a92a 100644
+index 40e87cda8c..c4c4672e33 100644
 --- a/react-native.mjs
 +++ b/react-native.mjs
 @@ -696,6 +696,15 @@ function hasActiveInitialScroll(state) {
@@ -1429,6 +1457,24 @@ index 40e87cda8c..152e81a92a 100644
      return void 0;
    }
    return {
+@@ -2699,7 +2905,7 @@ function schedulePreservedEndAnchorCorrection(ctx) {
+ function schedulePreservedEndAnchorCorrectionFrame(ctx, correction) {
+   const state = ctx.state;
+   state.preservedEndAnchorCorrection = correction;
+-  requestAnimationFrame(() => {
++  state.scheduledWork.frame(() => {
+     var _a3;
+     const activeCorrection = state.preservedEndAnchorCorrection;
+     if (activeCorrection !== correction) {
+@@ -2716,7 +2922,7 @@ function schedulePreservedEndAnchorCorrectionFrame(ctx, correction) {
+       requestAdjust(ctx, offsetDiff);
+     }
+     schedulePreservedEndAnchorCorrectionFrame(ctx, correction);
+-  });
++  }, "preservedEndAnchorCorrection");
+ }
+ function clearFinishedBootstrapInitialScrollTargetIfMovedAway(ctx) {
+   var _a3;
 @@ -2726,7 +2932,9 @@ function clearFinishedBootstrapInitialScrollTargetIfMovedAway(ctx) {
      return;
    }
@@ -1724,7 +1770,17 @@ index 40e87cda8c..152e81a92a 100644
        memoizedLastItemKeys.join(","),
        numColumnsProp,
        nextScrollAxisGap,
-@@ -7622,6 +7912,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+@@ -7603,6 +7893,9 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+   });
+   useImperativeHandle(forwardedRef, () => createImperativeHandle(ctx, scheduleImperativeScrollCommit), []);
+   useEffect(() => {
++    if (state.preservedEndAnchorCorrection) {
++      schedulePreservedEndAnchorCorrectionFrame(ctx, state.preservedEndAnchorCorrection);
++    }
+     return () => {
+       cancelImperativeScroll(state);
+       state.scheduledWork.dispose();
+@@ -7622,6 +7915,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
      () => ({
        getRenderedItem: (key) => getRenderedItem(ctx, key),
        onMomentumScrollEnd: (event) => {
@@ -1732,7 +1788,7 @@ index 40e87cda8c..152e81a92a 100644
          checkFinishedScrollFallback(ctx);
          if (state.props.onMomentumScrollEnd) {
            state.props.onMomentumScrollEnd(event);
-@@ -7630,6 +7921,8 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+@@ -7630,6 +7924,8 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
        onScroll: (event) => onScroll(ctx, event),
        onScrollBeginDrag: (event) => {
          var _a4, _b2;
@@ -1741,7 +1797,7 @@ index 40e87cda8c..152e81a92a 100644
          prepareReachedEdgeForNextUserScroll(ctx);
          (_b2 = (_a4 = state.props).onScrollBeginDrag) == null ? void 0 : _b2.call(_a4, event);
        },
-@@ -7655,11 +7948,18 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+@@ -7655,11 +7951,18 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
        ListFooterComponent,
        ListFooterComponentStyle,
        ListHeaderComponent,
@@ -1761,7 +1817,7 @@ index 40e87cda8c..152e81a92a 100644
        recycleItems,
        refreshControl: refreshControlElement ? stylePaddingTopState > 0 ? React2.cloneElement(refreshControlElement, {
 diff --git a/react-native.web.js b/react-native.web.js
-index 914d2dafaa..c503193df2 100644
+index 914d2dafaa..b2d957e9a1 100644
 --- a/react-native.web.js
 +++ b/react-native.web.js
 @@ -906,6 +906,8 @@ function resetInitialRenderState(ctx, {
@@ -1899,6 +1955,24 @@ index 914d2dafaa..c503193df2 100644
      return void 0;
    }
    return {
+@@ -2565,7 +2611,7 @@ function schedulePreservedEndAnchorCorrection(ctx) {
+ function schedulePreservedEndAnchorCorrectionFrame(ctx, correction) {
+   const state = ctx.state;
+   state.preservedEndAnchorCorrection = correction;
+-  requestAnimationFrame(() => {
++  state.scheduledWork.frame(() => {
+     var _a3;
+     const activeCorrection = state.preservedEndAnchorCorrection;
+     if (activeCorrection !== correction) {
+@@ -2582,7 +2628,7 @@ function schedulePreservedEndAnchorCorrectionFrame(ctx, correction) {
+       requestAdjust(ctx, offsetDiff);
+     }
+     schedulePreservedEndAnchorCorrectionFrame(ctx, correction);
+-  });
++  }, "preservedEndAnchorCorrection");
+ }
+ function clearFinishedBootstrapInitialScrollTargetIfMovedAway(ctx) {
+   var _a3;
 @@ -2712,7 +2758,8 @@ function handleBootstrapInitialScrollFooterLayout(ctx, options) {
    if (!shouldProcessFooterLayout) {
      return;
@@ -2023,8 +2097,18 @@ index 914d2dafaa..c503193df2 100644
      }
      if (needsCalculate) {
        calculateItemsInView(ctx, { doMVCP: true });
+@@ -8260,6 +8335,9 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+   });
+   React3.useImperativeHandle(forwardedRef, () => createImperativeHandle(ctx, scheduleImperativeScrollCommit), []);
+   React3.useEffect(() => {
++    if (state.preservedEndAnchorCorrection) {
++      schedulePreservedEndAnchorCorrectionFrame(ctx, state.preservedEndAnchorCorrection);
++    }
+     return () => {
+       cancelImperativeScroll(state);
+       state.scheduledWork.dispose();
 diff --git a/react-native.web.mjs b/react-native.web.mjs
-index 95465f2ab8..6f120a7f6d 100644
+index 95465f2ab8..07912b1181 100644
 --- a/react-native.web.mjs
 +++ b/react-native.web.mjs
 @@ -885,6 +885,8 @@ function resetInitialRenderState(ctx, {
@@ -2162,6 +2246,24 @@ index 95465f2ab8..6f120a7f6d 100644
      return void 0;
    }
    return {
+@@ -2544,7 +2590,7 @@ function schedulePreservedEndAnchorCorrection(ctx) {
+ function schedulePreservedEndAnchorCorrectionFrame(ctx, correction) {
+   const state = ctx.state;
+   state.preservedEndAnchorCorrection = correction;
+-  requestAnimationFrame(() => {
++  state.scheduledWork.frame(() => {
+     var _a3;
+     const activeCorrection = state.preservedEndAnchorCorrection;
+     if (activeCorrection !== correction) {
+@@ -2561,7 +2607,7 @@ function schedulePreservedEndAnchorCorrectionFrame(ctx, correction) {
+       requestAdjust(ctx, offsetDiff);
+     }
+     schedulePreservedEndAnchorCorrectionFrame(ctx, correction);
+-  });
++  }, "preservedEndAnchorCorrection");
+ }
+ function clearFinishedBootstrapInitialScrollTargetIfMovedAway(ctx) {
+   var _a3;
 @@ -2691,7 +2737,8 @@ function handleBootstrapInitialScrollFooterLayout(ctx, options) {
    if (!shouldProcessFooterLayout) {
      return;
@@ -2286,8 +2388,18 @@ index 95465f2ab8..6f120a7f6d 100644
      }
      if (needsCalculate) {
        calculateItemsInView(ctx, { doMVCP: true });
+@@ -8239,6 +8314,9 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+   });
+   useImperativeHandle(forwardedRef, () => createImperativeHandle(ctx, scheduleImperativeScrollCommit), []);
+   useEffect(() => {
++    if (state.preservedEndAnchorCorrection) {
++      schedulePreservedEndAnchorCorrectionFrame(ctx, state.preservedEndAnchorCorrection);
++    }
+     return () => {
+       cancelImperativeScroll(state);
+       state.scheduledWork.dispose();
 diff --git a/react.js b/react.js
-index 914d2dafaa..891a85db40 100644
+index 914d2dafaa..5f60737efe 100644
 --- a/react.js
 +++ b/react.js
 @@ -906,6 +906,8 @@ function resetInitialRenderState(ctx, {
@@ -2425,6 +2537,24 @@ index 914d2dafaa..891a85db40 100644
      return void 0;
    }
    return {
+@@ -2565,7 +2611,7 @@ function schedulePreservedEndAnchorCorrection(ctx) {
+ function schedulePreservedEndAnchorCorrectionFrame(ctx, correction) {
+   const state = ctx.state;
+   state.preservedEndAnchorCorrection = correction;
+-  requestAnimationFrame(() => {
++  state.scheduledWork.frame(() => {
+     var _a3;
+     const activeCorrection = state.preservedEndAnchorCorrection;
+     if (activeCorrection !== correction) {
+@@ -2582,7 +2628,7 @@ function schedulePreservedEndAnchorCorrectionFrame(ctx, correction) {
+       requestAdjust(ctx, offsetDiff);
+     }
+     schedulePreservedEndAnchorCorrectionFrame(ctx, correction);
+-  });
++  }, "preservedEndAnchorCorrection");
+ }
+ function clearFinishedBootstrapInitialScrollTargetIfMovedAway(ctx) {
+   var _a3;
 @@ -2712,7 +2758,8 @@ function handleBootstrapInitialScrollFooterLayout(ctx, options) {
    if (!shouldProcessFooterLayout) {
      return;
@@ -2582,8 +2712,18 @@ index 914d2dafaa..891a85db40 100644
      }
      if (needsCalculate) {
        calculateItemsInView(ctx, { doMVCP: true });
+@@ -8260,6 +8342,9 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+   });
+   React3.useImperativeHandle(forwardedRef, () => createImperativeHandle(ctx, scheduleImperativeScrollCommit), []);
+   React3.useEffect(() => {
++    if (state.preservedEndAnchorCorrection) {
++      schedulePreservedEndAnchorCorrectionFrame(ctx, state.preservedEndAnchorCorrection);
++    }
+     return () => {
+       cancelImperativeScroll(state);
+       state.scheduledWork.dispose();
 diff --git a/react.mjs b/react.mjs
-index 95465f2ab8..a14641a6e2 100644
+index 95465f2ab8..2095dcc06d 100644
 --- a/react.mjs
 +++ b/react.mjs
 @@ -885,6 +885,8 @@ function resetInitialRenderState(ctx, {
@@ -2721,6 +2861,24 @@ index 95465f2ab8..a14641a6e2 100644
      return void 0;
    }
    return {
+@@ -2544,7 +2590,7 @@ function schedulePreservedEndAnchorCorrection(ctx) {
+ function schedulePreservedEndAnchorCorrectionFrame(ctx, correction) {
+   const state = ctx.state;
+   state.preservedEndAnchorCorrection = correction;
+-  requestAnimationFrame(() => {
++  state.scheduledWork.frame(() => {
+     var _a3;
+     const activeCorrection = state.preservedEndAnchorCorrection;
+     if (activeCorrection !== correction) {
+@@ -2561,7 +2607,7 @@ function schedulePreservedEndAnchorCorrectionFrame(ctx, correction) {
+       requestAdjust(ctx, offsetDiff);
+     }
+     schedulePreservedEndAnchorCorrectionFrame(ctx, correction);
+-  });
++  }, "preservedEndAnchorCorrection");
+ }
+ function clearFinishedBootstrapInitialScrollTargetIfMovedAway(ctx) {
+   var _a3;
 @@ -2691,7 +2737,8 @@ function handleBootstrapInitialScrollFooterLayout(ctx, options) {
    if (!shouldProcessFooterLayout) {
      return;
@@ -2878,6 +3036,16 @@ index 95465f2ab8..a14641a6e2 100644
      }
      if (needsCalculate) {
        calculateItemsInView(ctx, { doMVCP: true });
+@@ -8239,6 +8321,9 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+   });
+   useImperativeHandle(forwardedRef, () => createImperativeHandle(ctx, scheduleImperativeScrollCommit), []);
+   useEffect(() => {
++    if (state.preservedEndAnchorCorrection) {
++      schedulePreservedEndAnchorCorrectionFrame(ctx, state.preservedEndAnchorCorrection);
++    }
+     return () => {
+       cancelImperativeScroll(state);
+       state.scheduledWork.dispose();
 diff --git a/reanimated.d.ts b/reanimated.d.ts
 index e504332070..2ce63830a2 100644
 --- a/reanimated.d.ts

@@ -395,6 +395,39 @@ describe("ssh tunnel scripts", () => {
     }).pipe(Effect.provide(layerProcess));
   });
 
+  it.effect("connects when a startup file there leaves a program running", () => {
+    const target = { alias: "devbox", hostname: "devbox", username: null, port: null } as const;
+    return Effect.gen(function* () {
+      const answerRead = yield* Deferred.make<void>();
+      // sshd keeps the command open for as long as that program holds its output.
+      const spawner = ChildProcessSpawner.make(() =>
+        Effect.sync(() => ({
+          ...makeSuccessfulProcess(""),
+          stdout: Stream.concat(
+            Stream.make('loaded nvm\n{"remotePort":3774,', '"serverKind":"managed"}\n').pipe(
+              Stream.encodeText,
+            ),
+            Stream.fromEffect(Deferred.succeed(answerRead, undefined)).pipe(
+              Stream.flatMap(() => Stream.never),
+            ),
+          ),
+          stderr: Stream.never,
+          exitCode: Effect.never,
+        })),
+      );
+      const fiber = yield* SshTunnel.launchOrReuseRemoteServer(target, undefined, ARCHIVE).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.forkChild,
+      );
+      yield* Deferred.await(answerRead);
+      yield* TestClock.adjust(Duration.seconds(2));
+      assert.deepEqual(yield* Fiber.join(fiber), {
+        remotePort: 3774,
+        remoteServerKind: "managed",
+      });
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, TestClock.layer())));
+  });
+
   it.effect(
     "returns actionable release settings errors without exposing the value or starting SSH",
     () =>
@@ -510,7 +543,7 @@ describe("ssh tunnel scripts", () => {
 
       assert.isTrue(Result.isFailure(result));
       if (Result.isFailure(result)) {
-        assert.include(result.failure.message, "Timed out waiting 1000ms");
+        assert.include(result.failure.message, "SSHCode on that computer did not start in time");
       }
     }).pipe(
       Effect.provide(
@@ -644,6 +677,70 @@ describe("ssh tunnel scripts", () => {
         yield* TestClock.adjust(Duration.millis(10));
         assert.isAbove(spawned.length, 0);
       }),
+  );
+
+  it.effect("keeps the pairing code out of the error when the output can't be read", () => {
+    const target = { alias: "devbox", hostname: "devbox", username: null, port: null };
+    const spawner = ChildProcessSpawner.make(() =>
+      Effect.succeed(
+        makeSuccessfulProcess('Welcome to {devbox}\n{"credential": "LCL4R2TPHDKQ"}\n'),
+      ),
+    );
+    return Effect.gen(function* () {
+      const error = yield* SshTunnel.issueRemotePairingToken(target, undefined, ARCHIVE).pipe(
+        Effect.flip,
+      );
+      assert.equal(
+        error.message,
+        "That computer did not hand out a sign-in. Update SSHCode there, then try connecting again.",
+      );
+      assert.include(error._tag === "SshPairingError" ? error.stdout : "", "Welcome to {devbox}");
+      assert.notInclude(JSON.stringify(error), "LCL4R2TPHDKQ");
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          NodeServices.layer,
+          Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        ),
+      ),
+    );
+  });
+
+  // Without an address, `GatewayPorts yes` in the user's SSH config opens the port to the network.
+  it.effect("opens the forwarded port on this computer only", () =>
+    Effect.gen(function* () {
+      const forwards: Array<string | undefined> = [];
+      const spawner = ChildProcessSpawner.make((command) => {
+        const args = commandArgs(command);
+        if (!args.includes("-N"))
+          return Effect.succeed(makeSuccessfulProcess('{"remotePort":3773}\n'));
+        forwards.push(args[args.indexOf("-L") + 1]);
+        return Effect.succeed(makeRunningProcess(() => undefined));
+      });
+      yield* SshTunnel.SshEnvironmentManager.pipe(
+        Effect.flatMap((manager) =>
+          manager.ensureEnvironment({
+            alias: "devbox",
+            hostname: "devbox",
+            username: null,
+            port: null,
+          }),
+        ),
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Layer.succeed(HttpClient.HttpClient, testHttpClient),
+            Layer.succeed(NetService.NetService, testNetService),
+            SshAuth.SshPasswordPrompt.disabledLayer,
+            SshTunnel.SshEnvironmentManager.layer({ resolveCliRunner: Effect.succeed(ARCHIVE) }),
+            Layer.succeed(ServerDownloadsPublished, true),
+          ),
+        ),
+        Effect.scoped,
+      );
+      assert.deepEqual(forwards, ["127.0.0.1:41773:127.0.0.1:3773"]);
+    }),
   );
 
   it.effect("connects and reuses a tunnel whose responses take over a second", () =>
@@ -1658,7 +1755,9 @@ printf '%s' "$STATUS"
           yield* fs.readFileString(tamperCurl.logFile),
           `${mirrorBase}/v${archiveVersion}/${archiveName}`,
         );
-        assert.isFalse(yield* fs.exists(`${tamperHome}/.t3/runtime/versions/${archiveVersion}/t3`));
+        assert.isFalse(
+          yield* fs.exists(`${tamperHome}/.sshcode/runtime/versions/${archiveVersion}/sshcode`),
+        );
 
         // 2. Offline pinned digest succeeds without contacting api.github.com.
         const pinRoot = `${root}/pin-case`;
@@ -2171,7 +2270,7 @@ describe("pairing script", () => {
         const fs = yield* FileSystem.FileSystem;
         const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pairing-script-" });
         const home = `${root}/home`;
-        const stateDir = `${home}/.t3/ssh-launch/test-state`;
+        const stateDir = `${home}/.sshcode/ssh-launch/test-state`;
         const fakeServer = `${root}/fake-t3.cjs`;
         const pairing = `${root}/pairing.sh`;
         yield* fs.makeDirectory(stateDir, { recursive: true });
@@ -2207,6 +2306,15 @@ const flag = (name) => args[args.indexOf(name) + 1];
 const answerOnce = args.includes("--answer-once");
 const exitAfterAnswer = args.includes("--exit-after-answer");
 const truncateOnce = args.includes("--truncate-once");
+// With this file a server takes a while to stop, and like the real one refuses a home in use.
+if (fs.existsSync(path.join(flag("--base-dir"), "slow-stop"))) {
+  const runtimeFile = path.join(flag("--base-dir"), "userdata", "server-runtime.json");
+  try {
+    process.kill(JSON.parse(fs.readFileSync(runtimeFile, "utf8")).pid, 0);
+    process.exit(75);
+  } catch {}
+  process.on("SIGTERM", () => setTimeout(() => process.exit(0), 3500));
+}
 let truncated = false;
 let answered = false;
 const server = http.createServer((_request, response) => {
@@ -2233,6 +2341,29 @@ server.listen(Number(flag("--port")), "127.0.0.1", () => {
   );
   console.log(port);
 });
+`;
+
+  // The release archive's executable, as far as the launch script uses it.
+  const FAKE_ARCHIVE_EXECUTABLE = (fakeServer: string) => `#!/usr/bin/env node
+const fs = require("node:fs");
+const http = require("node:http");
+const [command, helper, first] = process.argv.slice(2);
+if (command === "serve") {
+  process.argv.splice(1, 1, ${JSON.stringify(fakeServer)});
+  require(${JSON.stringify(fakeServer)});
+} else if (helper === "pick-port") {
+  process.stdout.write(fs.readFileSync(first, "utf8").trim());
+} else if (helper === "runtime-port") {
+  const { pid, port } = JSON.parse(fs.readFileSync(first, "utf8"));
+  process.kill(pid, 0);
+  process.stdout.write(pid + " " + port);
+} else if (helper === "wait-ready") {
+  const probe = (left) =>
+    http
+      .get({ host: "127.0.0.1", port: Number(first) }, () => process.exit(0))
+      .on("error", () => (left > 0 ? setTimeout(probe, 100, left - 1) : process.exit(1)));
+  probe(50);
+}
 `;
 
   const isAlive = (pid: number) => {
@@ -2347,6 +2478,21 @@ server.listen(Number(flag("--port")), "127.0.0.1", () => {
         );
         return Number(Option.getOrThrow(port));
       });
+    // Put first on the PATH, it lets nothing be downloaded.
+    const offline = `${home}/offline`;
+    yield* fs.makeDirectory(offline, { recursive: true });
+    yield* fs.writeFileString(`${offline}/curl`, "#!/bin/sh\nexit 6\n");
+    yield* fs.chmod(`${offline}/curl`, 0o755);
+    const useVersion = (archiveVersion: string) =>
+      fs.writeFileString(launch, SshTunnel.buildRemoteLaunchScript({ archiveVersion }));
+    // An installed archive: the fake server, and the helpers the launch script calls.
+    const install = Effect.fnUntraced(function* (version: string) {
+      const runtime = `${home}/.sshcode/runtime/versions/${version}`;
+      yield* fs.makeDirectory(runtime, { recursive: true });
+      yield* fs.writeFileString(`${runtime}/.install-complete`, `${version}\n`);
+      yield* fs.writeFileString(`${runtime}/sshcode`, FAKE_ARCHIVE_EXECUTABLE(fakeServer));
+      yield* fs.chmod(`${runtime}/sshcode`, 0o755);
+    });
     return {
       home,
       stateDir,
@@ -2356,8 +2502,103 @@ server.listen(Number(flag("--port")), "127.0.0.1", () => {
       runLaunch,
       launchManaged,
       startDefaultHomeServer,
+      install,
+      useVersion,
+      offline,
     };
   });
+
+  // `t3 serve` prints an administrator's pairing code, which ends up in server.log.
+  it.effect.skipIf(windowsHost)("keeps other users of the computer out of the server's log", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { home, stateDir, launchManaged } = yield* prepareLaunch;
+      yield* fs.chmod(stateDir, 0o755);
+      yield* fs.writeFileString(`${stateDir}/server.log`, "old log\n");
+      yield* fs.chmod(`${stateDir}/server.log`, 0o644);
+      yield* launchManaged;
+      assert.isTrue(yield* fs.exists(`${stateDir}/server.log`));
+      assert.equal((yield* fs.stat(stateDir)).mode & 0o777, 0o700);
+      assert.equal((yield* fs.stat(`${stateDir}/server.log`)).mode & 0o777, 0o600);
+
+      // Pairing on a fresh state directory also creates it private from the start.
+      const pairStateDir = `${home}/.sshcode/ssh-launch/pair-only-state`;
+      const pairScript = `${home}/pair.sh`;
+      const fakePairingRunner = `${home}/fake-pair.cjs`;
+      yield* fs.writeFileString(
+        fakePairingRunner,
+        'console.log(JSON.stringify({ credential: "PAIRCODE123" }));\n',
+      );
+      yield* fs.writeFileString(
+        pairScript,
+        SshTunnel.buildRemotePairingScript("pair-only-state", {
+          nodeScriptPath: fakePairingRunner,
+        }),
+      );
+      const paired = yield* runScript(home, [pairScript]);
+      assert.equal(paired.exitCode, 0, paired.stderr);
+      assert.equal((yield* fs.stat(pairStateDir)).mode & 0o777, 0o700);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "leaves another program alone that got its old server's process number",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const { home, stateDir, launch, readManagedPid, runLaunch } = yield* prepareLaunch;
+        const other = yield* spawner.spawn(ChildProcess.make("sleep", ["600"]));
+        // What a restart of the computer leaves behind.
+        const recordOther = Effect.gen(function* () {
+          yield* fs.writeFileString(`${stateDir}/pid`, `${other.pid}\n`);
+          yield* fs.writeFileString(`${stateDir}/managed`, "managed\n");
+        });
+
+        yield* recordOther;
+        const script = yield* fs.readFileString(launch);
+        yield* fs.writeFileString(
+          launch,
+          script.replaceAll('wait_ready "60000"', 'wait_ready "5000"'),
+        );
+        assert.equal((yield* runLaunch).serverKind, "managed");
+        assert.notEqual(yield* readManagedPid, Number(other.pid));
+        assert.isTrue(yield* other.isRunning);
+        process.kill(yield* readManagedPid, "SIGKILL");
+
+        yield* recordOther;
+        const stop = `${home}/stop.sh`;
+        yield* fs.writeFileString(stop, SshTunnel.buildRemoteStopScript("test-state"));
+        const stopped = yield* runScript(home, [stop]);
+        assert.equal(stopped.exitCode, 0, stopped.stderr);
+        assert.isTrue(yield* other.isRunning);
+        assert.isFalse(yield* fs.exists(`${stateDir}/pid`));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    60_000,
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "leaves an unrelated server process whose command contains 'serve' alone after PID reuse",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const { home, stateDir } = yield* prepareLaunch;
+        const unrelatedServer = yield* spawner.spawn(
+          ChildProcess.make("sh", ["-c", "sleep 600", "vite", "serve", "--port", "3000"]),
+        );
+        yield* fs.writeFileString(`${stateDir}/pid`, `${unrelatedServer.pid}\n`);
+        yield* fs.writeFileString(`${stateDir}/managed`, "managed\n");
+
+        const stop = `${home}/stop.sh`;
+        yield* fs.writeFileString(stop, SshTunnel.buildRemoteStopScript("test-state"));
+        const stopped = yield* runScript(home, [stop]);
+        assert.equal(stopped.exitCode, 0, stopped.stderr);
+        assert.isTrue(yield* unrelatedServer.isRunning);
+        assert.isFalse(yield* fs.exists(`${stateDir}/pid`));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    60_000,
+  );
 
   it.effect.skipIf(windowsHost)("retries a truncated readiness reply in Node runner mode", () =>
     Effect.gen(function* () {
@@ -2478,6 +2719,135 @@ server.listen(Number(flag("--port")), "127.0.0.1", () => {
   );
 
   it.effect.skipIf(windowsHost)(
+    "waits for the replaced server to end before it starts the new one on the same home",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { home, stateDir, launch, readManagedPid, runLaunch, launchManaged } =
+          yield* prepareLaunch;
+        yield* fs.makeDirectory(`${home}/.sshcode`, { recursive: true });
+        yield* fs.writeFileString(`${home}/.sshcode/slow-stop`, "");
+        const { pid: previousPid } = yield* launchManaged;
+
+        yield* fs.writeFileString(`${stateDir}/run-t3.sh`, "# previous runner\n");
+        const script = yield* fs.readFileString(launch);
+        yield* fs.writeFileString(
+          launch,
+          script.replaceAll('wait_ready "60000"', 'wait_ready "5000"'),
+        );
+        assert.equal((yield* runLaunch).serverKind, "managed");
+        assert.isFalse(isAlive(previousPid));
+        assert.isTrue(isAlive(yield* readManagedPid));
+      }).pipe(Effect.provide(NodeServices.layer)),
+    60_000,
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "still updates its managed server after the first download of the new version failed",
+    () =>
+      Effect.gen(function* () {
+        const { home, launch, readManagedPid, launchManaged, install, useVersion, offline } =
+          yield* prepareLaunch;
+
+        yield* install("1.0.0");
+        yield* useVersion("1.0.0");
+        const { pid: previousPid } = yield* launchManaged;
+
+        yield* useVersion("1.1.0");
+        const failed = yield* runScript(home, [launch, "test-state"], { pathPrefix: offline });
+        assert.notEqual(failed.exitCode, 0);
+        assert.isTrue(isAlive(previousPid));
+
+        yield* install("1.1.0");
+        yield* launchManaged;
+        assert.notEqual(yield* readManagedPid, previousPid);
+        assert.isFalse(isAlive(previousPid));
+      }).pipe(Effect.provide(NodeServices.layer)),
+    60_000,
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "leaves the newer server of another computer running when an older version connects",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const {
+          home,
+          stateDir,
+          launch,
+          runLaunch,
+          readManagedPid,
+          launchManaged,
+          install,
+          useVersion,
+          offline,
+        } = yield* prepareLaunch;
+        // Not installed here and nothing to download it with: the older one is not needed.
+        yield* install("1.10.0");
+        yield* useVersion("1.10.0");
+        const { launched, pid } = yield* launchManaged;
+        const runner = yield* fs.readFileString(`${stateDir}/run-t3.sh`);
+
+        for (const older of ["1.9.3", "1.10.0-preview.20261224.1"]) {
+          yield* useVersion(older);
+          const result = yield* runScript(home, [launch, "test-state"], { pathPrefix: offline });
+          assert.equal(result.exitCode, 0, result.stderr);
+          assert.deepEqual(launchResult(result.stdout), launched);
+          const pairing = `${home}/pairing.sh`;
+          yield* fs.writeFileString(
+            pairing,
+            SshTunnel.buildRemotePairingScript("test-state", { archiveVersion: older }),
+          );
+          const paired = yield* runScript(home, [pairing]);
+          assert.equal(paired.exitCode, 0, paired.stderr);
+          assert.equal(yield* readManagedPid, pid);
+          assert.isTrue(isAlive(pid));
+          assert.equal(yield* fs.readFileString(`${stateDir}/run-t3.sh`), runner);
+        }
+
+        // Once that server is gone, the version that last wrote this home starts again.
+        process.kill(pid, "SIGKILL");
+        while (yield* isListening(launched.remotePort)) yield* Effect.yieldNow;
+        assert.equal((yield* runLaunch).serverKind, "managed");
+        assert.equal(yield* fs.readFileString(`${stateDir}/run-t3.sh`), runner);
+
+        // A newer version still replaces it.
+        const restarted = yield* readManagedPid;
+        yield* install("1.10.1");
+        yield* useVersion("1.10.1");
+        yield* launchManaged;
+        assert.isFalse(isAlive(restarted));
+      }).pipe(Effect.provide(NodeServices.layer)),
+    60_000,
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "goes back to its own version when the newer one cannot be started any more",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { home, stateDir, launch, launchManaged, install, useVersion, offline } =
+          yield* prepareLaunch;
+        yield* install("1.1.0");
+        yield* useVersion("1.1.0");
+        const { launched, pid } = yield* launchManaged;
+        process.kill(pid, "SIGKILL");
+        while (yield* isListening(launched.remotePort)) yield* Effect.yieldNow;
+        yield* fs.remove(`${home}/.sshcode/runtime/versions/1.1.0`, { recursive: true });
+
+        yield* install("1.0.0");
+        yield* useVersion("1.0.0");
+        const result = yield* runScript(home, [launch, "test-state"], { pathPrefix: offline });
+        assert.equal(result.exitCode, 0, result.stderr);
+        assert.include(
+          yield* fs.readFileString(`${stateDir}/run-t3.sh`),
+          "T3_ARCHIVE_VERSION='1.0.0'",
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+    60_000,
+  );
+
+  it.effect.skipIf(windowsHost)(
     "replaces a managed server that exited but was not reaped",
     () =>
       Effect.gen(function* () {
@@ -2527,6 +2897,57 @@ server.listen(Number(flag("--port")), "127.0.0.1", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
     60_000,
   );
+
+  for (const action of ["launch", "launch after an update", "disconnect"] as const) {
+    it.effect.skipIf(windowsHost)(
+      `leaves a program alone that got its server's PID after a restart: ${action}`,
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const { home, stateDir, launch, readManagedPid, runLaunch, launchManaged } =
+            yield* prepareLaunch;
+          const { launched, pid } = yield* launchManaged;
+          process.kill(pid, "SIGKILL");
+          while (yield* isListening(launched.remotePort)) yield* Effect.yieldNow;
+
+          // Both files survive the restart and name a number another program has now.
+          const other = yield* spawner.spawn(ChildProcess.make("sleep", ["600"]));
+          yield* fs.writeFileString(`${stateDir}/pid`, `${other.pid}\n`);
+          yield* fs.writeFileString(
+            `${home}/.sshcode/userdata/server-runtime.json`,
+            JSON.stringify({
+              version: 1,
+              pid: other.pid,
+              port: launched.remotePort,
+              origin: `http://127.0.0.1:${launched.remotePort}`,
+            }),
+          );
+
+          if (action === "disconnect") {
+            const stop = `${stateDir}/stop.sh`;
+            yield* fs.writeFileString(stop, SshTunnel.buildRemoteStopScript("test-state"));
+            const stopped = yield* runScript(home, [stop]);
+            assert.equal(stopped.exitCode, 0, stopped.stderr);
+            assert.isFalse(yield* fs.exists(`${stateDir}/pid`));
+          } else {
+            if (action === "launch after an update") {
+              yield* fs.writeFileString(`${stateDir}/run-t3.sh`, "# previous runner\n");
+            }
+            // Shorten the one-minute readiness budget so a failure stays fast.
+            const script = yield* fs.readFileString(launch);
+            yield* fs.writeFileString(
+              launch,
+              script.replaceAll('wait_ready "60000"', 'wait_ready "8000"'),
+            );
+            assert.equal((yield* runLaunch).serverKind, "managed");
+            assert.notEqual(yield* readManagedPid, other.pid);
+          }
+          assert.isTrue(yield* other.isRunning);
+        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      60_000,
+    );
+  }
 
   it.effect.skipIf(windowsHost)(
     "adopts a server it has no managed record for instead of restarting it",

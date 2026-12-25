@@ -8,6 +8,7 @@ import {
   decodeJsonResult,
   extractJsonObject,
   formatSchemaError,
+  schemaErrorFields,
   fromLenientJson,
 } from "./schemaJson.ts";
 
@@ -101,6 +102,22 @@ Done.`),
       expect(diagnostic).toBe('Invalid value\n  at ["session"]["token"]');
       expect(diagnostic).not.toContain("credential=secret-value");
     }
+  });
+
+  it("names the refused fields for a person, once each and without their values", () => {
+    const decode = Schema.decodeUnknownExit(
+      Schema.Struct({
+        name: Schema.String,
+        transport: Schema.Struct({ url: Schema.Union([Schema.String, Schema.Null]) }),
+      }),
+      { errors: "all" },
+    );
+    const fields = (input: unknown) => {
+      const result = decode(input);
+      return Exit.isFailure(result) ? schemaErrorFields(result.cause) : null;
+    };
+    expect(fields({ transport: { url: 42 } })).toBe("name, transport.url");
+    expect(fields("secret-value")).toBe("");
   });
 
   it("does not expose malformed lenient JSON input in diagnostics", () => {

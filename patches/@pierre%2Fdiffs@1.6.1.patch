@@ -1045,15 +1045,19 @@ diff --git a/dist/utils/createFileHeaderElement.js b/dist/utils/createFileHeader
 index 39fe30e47b..600442e3eb 100644
 --- a/dist/utils/createFileHeaderElement.js
 +++ b/dist/utils/createFileHeaderElement.js
-@@ -73,12 +73,12 @@ function createMetadataElement(fileDiff) {
+@@ -71,14 +71,14 @@ function createMetadataElement(fileDiff) {
+ 			additions += hunk.additionLines;
+ 			deletions += hunk.deletionLines;
  		}
- 		if (deletions > 0 || additions === 0) children.push(createHastElement({
+-		if (deletions > 0 || additions === 0) children.push(createHastElement({
++		if (deletions > 0) children.push(createHastElement({
  			tagName: "span",
 -			children: [createTextNodeElement(`-${deletions}`)],
 +			children: [createTextNodeElement(`-${deletions.toLocaleString()}`)],
  			properties: { "data-deletions-count": "" }
  		}));
- 		if (additions > 0 || deletions === 0) children.push(createHastElement({
+-		if (additions > 0 || deletions === 0) children.push(createHastElement({
++		if (additions > 0) children.push(createHastElement({
  			tagName: "span",
 -			children: [createTextNodeElement(`+${additions}`)],
 +			children: [createTextNodeElement(`+${additions.toLocaleString()}`)],

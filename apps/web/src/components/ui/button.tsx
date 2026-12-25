@@ -111,6 +111,8 @@ const inlineButtonVariants = cva(
   {
     defaultVariants: { tone: "default" },
     variants: {
+      /** For a button that is one small icon: a click counts up to 6 px beside it. */
+      icon: { true: "relative after:absolute after:-inset-1.5" },
       tone: {
         default: "text-foreground",
         muted: "text-muted-foreground hover:text-foreground",
@@ -126,12 +128,13 @@ const inlineButtonVariants = cva(
 /** An inline text action. Set --inline-button-white-space to normal in wrapping prose containers. */
 export function InlineButton({
   className,
+  icon,
   tone,
   render,
   ...props
 }: useRender.ComponentProps<"button"> & VariantProps<typeof inlineButtonVariants>) {
   const defaultProps = {
-    className: cn(inlineButtonVariants({ tone }), className),
+    className: cn(inlineButtonVariants({ icon, tone }), className),
     "data-slot": "inline-button",
     type: render ? undefined : ("button" as const),
   };

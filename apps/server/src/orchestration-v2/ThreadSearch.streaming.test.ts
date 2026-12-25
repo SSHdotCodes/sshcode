@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Reads the statements that reach SQLite.
+import * as NodeSqlite from "node:sqlite";
+
 import { assert, it } from "@effect/vitest";
 import {
   EventId,
@@ -29,6 +32,8 @@ import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 const backgroundAllowed = false;
 const policy = Layer.mock(BackgroundPolicy.BackgroundPolicy)({
   shouldRunOpportunisticWork: Effect.sync(() => backgroundAllowed),
+  shouldRunUnattendedWork: Effect.succeed(false),
+  streamChanges: Stream.never,
 });
 const configLayer = Layer.effect(
   Config.ServerConfig,
@@ -207,4 +212,69 @@ it.effect("a queued final message cannot hide its following streaming update fro
       EventSink.layer.pipe(Layer.provide(EventStore.layer), Layer.provideMerge(layerTest)),
     ),
   ),
+);
+
+/** Counts look-ups of a chat's row for search until the test ends. */
+const countChatLookups = Effect.acquireRelease(
+  Effect.sync(() => {
+    const probe = new NodeSqlite.DatabaseSync(":memory:");
+    const prototype = Object.getPrototypeOf(probe.prepare("SELECT 1"));
+    probe.close();
+    const original = prototype.all;
+    const seen = { lookups: 0, restore: () => void (prototype.all = original) };
+    prototype.all = function counting(this: NodeSqlite.StatementSync, ...args: Array<never>) {
+      if (this.sourceSQL.includes("AS projectTitle")) seen.lookups += 1;
+      return original.apply(this, args);
+    };
+    return seen;
+  }),
+  (seen) => Effect.sync(seen.restore),
+);
+
+it.effect("a subagent's messages look its chat up once, until the chat changes", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const search = yield* ThreadSearch.ThreadSearch;
+    const project = ProjectId.make("subagents");
+    const leadId = ThreadId.make("lead");
+    const childId = ThreadId.make("child");
+    const handled = Effect.fnUntraced(function* (event: OrchestrationV2DomainEvent) {
+      yield* projections.apply(event);
+      yield* search.handle(event);
+    });
+    const found = Effect.map(search.search({ query: "childneedle", mode: "keyword" }), (result) =>
+      result.matches.map((match) => match.messageId),
+    );
+    yield* createProject(project);
+    yield* handled(thread(leadId, project));
+    const child = thread(childId, project);
+    yield* projections.apply({
+      ...child,
+      payload: {
+        ...child.payload,
+        lineage: {
+          parentThreadId: leadId,
+          rootThreadId: leadId,
+          relationshipToParent: "subagent",
+        },
+      },
+    });
+    const seen = yield* countChatLookups;
+    for (let index = 0; index < 20; index += 1) {
+      const id = `child-${index}`;
+      yield* handled(message(childId, id, "assistant", "childneedle", { streaming: true }));
+      yield* handled(message(childId, id, "assistant", "childneedle", { minute: 2 }));
+    }
+    assert.equal(seen.lookups, 1);
+    assert.deepEqual(yield* found, []);
+    // Split off from its lead, it is a chat of its own, and search has to hear of it.
+    yield* handled({
+      ...child,
+      id: EventId.make("adopted"),
+      type: "thread.metadata-updated",
+      payload: child.payload,
+    });
+    yield* handled(message(childId, "own", "assistant", "childneedle", { minute: 3 }));
+    assert.include(yield* found, MessageId.make("own"));
+  }).pipe(Effect.scoped, Effect.provide(layerTest)),
 );

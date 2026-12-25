@@ -1,3 +1,4 @@
+import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { randomUUID } from "../../lib/utils";
 import { CommandId } from "@t3tools/contracts";
@@ -19,6 +20,7 @@ import {
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog";
+import { useComposerDialogFinalFocus } from "./composerEventScope";
 
 export function ScheduleMessageDialog(props: {
   prompt: string;
@@ -27,6 +29,7 @@ export function ScheduleMessageDialog(props: {
   onSchedule: (runAt: string, commandId: CommandId) => Promise<void>;
 }) {
   const nowMs = useNowMinuteMs();
+  const finalFocus = useComposerDialogFinalFocus();
   const [when, setWhen] = useState(() => scheduledMessageLocalDateTime(Date.now() + 3_600_000));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -63,7 +66,7 @@ export function ScheduleMessageDialog(props: {
         if (!open && !pending.current) props.onClose();
       }}
     >
-      <DialogPopup>
+      <DialogPopup finalFocus={finalFocus}>
         <DialogHeader>
           <DialogTitle>Schedule message</DialogTitle>
           <DialogDescription>
@@ -100,7 +103,7 @@ export function ScheduleMessageDialog(props: {
             </div>
             {props.prompt.trim() ? (
               <div className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/30 p-3 text-sm">
-                {props.prompt}
+                {replaceComposerContextReferences(props.prompt, (reference) => reference.label)}
               </div>
             ) : !props.disabledReason ? (
               <div className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/30 p-3 text-sm text-muted-foreground">

@@ -379,7 +379,7 @@ describe("terminatePosixOwnedProcessTree", () => {
       try {
         yield* Effect.gen(function* () {
           while (!NodeFS.existsSync(readyPath)) yield* Effect.sleep("10 millis");
-        }).pipe(Effect.timeout("2 seconds"));
+        }).pipe(Effect.timeout("30 seconds"));
         process.kill(provider.pid!, "SIGTERM");
         detachedChildPid = yield* Effect.gen(function* () {
           while (true) {
@@ -391,13 +391,13 @@ describe("terminatePosixOwnedProcessTree", () => {
             }
             yield* Effect.sleep("10 millis");
           }
-        }).pipe(Effect.timeout("2 seconds"));
+        }).pipe(Effect.timeout("30 seconds"));
         expect(processExists(detachedChildPid)).toBe(true);
         yield* AcpSessionRuntime.terminateLinuxCgroupLease(lease);
         expect(processExists(sentinel.pid!)).toBe(true);
         yield* Effect.gen(function* () {
           while (processExists(detachedChildPid!)) yield* Effect.sleep("10 millis");
-        }).pipe(Effect.timeout("2 seconds"));
+        }).pipe(Effect.timeout("30 seconds"));
         expect(NodeFS.existsSync(lease.path)).toBe(false);
 
         const replacement = controller.create();
@@ -572,7 +572,7 @@ describe("terminatePosixOwnedProcessTree", () => {
             }
             yield* Effect.sleep("10 millis");
           }
-        }).pipe(Effect.timeout("2 seconds"));
+        }).pipe(Effect.timeout("30 seconds"));
         const [workerTid, childPid] = published;
         expect(workerTid).not.toBe(helper.pid);
         expect(

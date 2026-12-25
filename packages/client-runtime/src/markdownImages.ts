@@ -5,6 +5,7 @@ import {
   safeDecodeURIComponent,
   splitMarkdownLinkSearchAndHash,
 } from "@t3tools/shared/markdownLinks";
+import { mediaMimeType } from "@t3tools/shared/filePreview";
 import { parseFileUrlHref } from "@t3tools/shared/fileLinks";
 
 const DIRECT_IMAGE_SOURCE_PATTERN = /^(?:https?:|data:|blob:|\/\/)/i;
@@ -20,8 +21,20 @@ export type MarkdownImageSource =
     }
   | { readonly _tag: "Blocked" };
 
-export function markdownImageSourceFragment(source: string): string {
-  return splitMarkdownLinkSearchAndHash(normalizeMarkdownLinkDestination(source)).hash;
+export function markdownImageSourceFragment(value: string): string {
+  const source = normalizeMarkdownLinkDestination(value);
+  const { path, hash } = splitMarkdownLinkSearchAndHash(source);
+  return localImagePath(source) === path ? hash : "";
+}
+
+/**
+ * The path a local picture is saved under. In `chart.svg#logo` the `#` starts a fragment; in
+ * `Chart #2.png` nothing before it names a picture, so it is part of the file's own name.
+ */
+function localImagePath(source: string): string {
+  const { path } = splitMarkdownLinkSearchAndHash(source);
+  const literal = source.replaceAll("?", "%3F").replaceAll("#", "%23");
+  return mediaMimeType(path) === null && mediaMimeType(literal) !== null ? source : path;
 }
 
 function joinWorkspacePath(workspaceRoot: string, relativePath: string): string {
@@ -67,9 +80,7 @@ export function classifyMarkdownImageSource(
         };
   }
 
-  const path = stripSlashPrefixedWindowsDrive(
-    safeDecodeURIComponent(splitMarkdownLinkSearchAndHash(source).path),
-  );
+  const path = stripSlashPrefixedWindowsDrive(safeDecodeURIComponent(localImagePath(source)));
   if (path.length === 0) return { _tag: "Blocked" };
   if (path.startsWith("/") || isWindowsAbsolutePath(path)) {
     return { _tag: "WorkspaceFile", path };

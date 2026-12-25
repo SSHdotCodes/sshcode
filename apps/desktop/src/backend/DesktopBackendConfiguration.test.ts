@@ -1274,7 +1274,7 @@ describe("DesktopBackendConfiguration", () => {
 
         assert.isFalse(failure.fatal);
         assert.equal(failure.retryLimit, 12);
-        assert.include(failure.reason, "timed out");
+        assert.include(failure.reason, "took too long");
       }).pipe(
         Effect.provide(
           DesktopBackendConfiguration.layer.pipe(
@@ -1285,7 +1285,7 @@ describe("DesktopBackendConfiguration", () => {
               DesktopWslEnvironment.layerTest({
                 isAvailable: true,
                 distroListError: new DesktopWslEnvironment.DesktopWslDistroListError({
-                  reason: "wsl.exe --list --verbose timed out",
+                  reason: "WSL took too long to answer. Try again.",
                 }),
               }),
             ),
@@ -1309,7 +1309,7 @@ describe("DesktopBackendConfiguration", () => {
         const failure = Option.getOrThrow(config.preflightFailure);
 
         assert.isTrue(failure.fatal);
-        assert.include(failure.reason, "missing server entry");
+        assert.include(failure.reason, "A file of SSHCode is missing");
       }).pipe(
         Effect.provide(
           DesktopBackendConfiguration.layer.pipe(

@@ -2,7 +2,6 @@ import { assert, describe, it } from "@effect/vitest";
 
 import {
   renderWebhookPrompt,
-  templateUsesUnsignedRequestParts,
   WEBHOOK_UNSIGNED_BLOCK_HEADER,
   WEBHOOK_UNSIGNED_VALUE_PREFIX,
   type WebhookRequest,
@@ -97,18 +96,29 @@ describe("renderWebhookPrompt", () => {
   it("redacts credentials in whole-request placeholders but not named ones", () => {
     const request: WebhookRequest = {
       ...githubPullRequest,
-      query: "source=github&access_token=q-secret",
+      query: "source=github&access_token=q-secret&sig=s-secret&pwd=p-secret&ticket=42",
       headers: {
         ...githubPullRequest.headers,
         authorization: "Bearer h-secret",
         "x-hub-signature-256": "sha256=abc",
+        "cf-access-jwt-assertion": "j-secret",
       },
     };
     const whole = renderWebhookPrompt("{{request}}|{{headers}}|{{query}}", request).prompt;
-    for (const secret of ["q-secret", "h-secret", "sha256=abc"]) {
+    for (const secret of [
+      "q-secret",
+      "s-secret",
+      "p-secret",
+      "h-secret",
+      "j-secret",
+      "sha256=abc",
+    ]) {
       assert.notInclude(whole, secret);
     }
-    assert.include(whole, "?source=github&access_token=[redacted]\n");
+    assert.include(
+      whole,
+      "?source=github&access_token=[redacted]&sig=[redacted]&pwd=[redacted]&ticket=42\n",
+    );
     assert.include(whole, "authorization: [redacted]");
     assert.include(whole, "x-github-event: pull_request");
 
@@ -164,14 +174,5 @@ describe("renderWebhookPrompt", () => {
     );
     assert.isTrue(rendered.prompt.endsWith("|m="));
     assert.deepEqual(rendered.missing, ["query.missing"]);
-  });
-
-  it("detects templates that reference unsigned request parts", () => {
-    assert.isFalse(templateUsesUnsignedRequestParts("Review {{body.pull_request.url}} {{body}}"));
-    assert.isTrue(templateUsesUnsignedRequestParts("Event {{headers.x-github-event}}"));
-    assert.isTrue(templateUsesUnsignedRequestParts("All {{headers}}"));
-    assert.isTrue(templateUsesUnsignedRequestParts("Query {{ query.x }}"));
-    assert.isTrue(templateUsesUnsignedRequestParts("All {{query}}"));
-    assert.isTrue(templateUsesUnsignedRequestParts("Raw {{request}}"));
   });
 });

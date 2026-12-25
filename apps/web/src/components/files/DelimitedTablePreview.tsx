@@ -2,6 +2,8 @@
 import { parseDelimitedPreview } from "@t3tools/shared/delimitedPreview";
 import { useMemo } from "react";
 
+import { useKeptScrollTop } from "~/hooks/useKeptScrollTop";
+
 import { FileSurfaceNotice } from "./fileSurfaceChrome";
 
 /** A bounded, readable table for CSV and TSV text; the source view keeps every byte. */
@@ -9,7 +11,9 @@ export function DelimitedTablePreview(props: {
   readonly name: string;
   readonly text: string;
   readonly delimiter: "," | "\t";
+  readonly placeKey: string | null;
 }) {
+  const keptScrollTop = useKeptScrollTop(props.placeKey);
   const table = useMemo(
     () => parseDelimitedPreview(props.text, props.delimiter),
     [props.text, props.delimiter],
@@ -22,7 +26,7 @@ export function DelimitedTablePreview(props: {
           Table limited to the first 100 rows and 30 columns. Switch to source for the rest.
         </FileSurfaceNotice>
       ) : null}
-      <div className="min-h-0 flex-1 overflow-auto">
+      <div ref={keptScrollTop} className="min-h-0 flex-1 overflow-auto">
         <table
           className="min-w-full border-separate border-spacing-0 text-xs"
           aria-label={props.name}

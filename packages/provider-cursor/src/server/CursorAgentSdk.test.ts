@@ -295,6 +295,39 @@ describe("CursorAgentSdkRunner", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("keeps the order of updates that arrive while the run is still starting", () =>
+    Effect.gen(function* () {
+      const send = cursorSdkMock.send.getMockImplementation()!;
+      let deliver: ((text: string) => Promise<void>) | undefined;
+      cursorSdkMock.send.mockImplementationOnce(async (message, options) => {
+        deliver = async (text) => options.onDelta?.({ update: { type: "text-delta", text } });
+        await deliver("first ");
+        await deliver("second ");
+        return send(message, {});
+      });
+      const runner = yield* CursorAgentSdk.CursorAgentSdkRunner;
+      const session = yield* runner.open({
+        operation: "create",
+        options: {},
+        threadId: ThreadId.make("thread-cursor-order"),
+        providerSessionId: ProviderSessionId.make("session-cursor-order"),
+      });
+      const texts: string[] = [];
+      const run = yield* session.send({
+        message: "Hello",
+        onDelta: (update) =>
+          Effect.sync(() => {
+            if (update.type !== "text-delta") return;
+            texts.push(update.text);
+            // Cursor streams on while the updates from before the run's start are handed over.
+            if (update.text === "first ") void deliver?.("third");
+          }),
+      });
+      yield* run.wait;
+      assert.deepEqual(texts, ["first ", "second ", "third"]);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("surfaces interaction callback failures through run.wait", () =>
     Effect.gen(function* () {
       cursorSdkMock.create.mockClear();

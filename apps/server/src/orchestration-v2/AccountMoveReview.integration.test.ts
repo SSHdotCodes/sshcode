@@ -1417,7 +1417,7 @@ it.live.each(["disabled", "signed-out", "limited"] as const)(
           assert.include(
             result.failure.message,
             {
-              disabled: "disabled for project",
+              disabled: "is turned off",
               "signed-out": "signed out",
               limited: "Usage limit",
             }[blocker],

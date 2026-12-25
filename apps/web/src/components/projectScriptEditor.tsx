@@ -292,7 +292,7 @@ export function ProjectScriptEditorDialog({
         autoOpenPreview: trimmedPreviewUrl.length > 0 ? autoOpenPreview : false,
       } satisfies NewProjectScriptInput;
     } catch (error) {
-      setValidationError(error instanceof Error ? error.message : "Failed to save action.");
+      setValidationError(error instanceof Error ? error.message : "Could not save action.");
       return;
     }
 
@@ -306,7 +306,7 @@ export function ProjectScriptEditorDialog({
         if (result._tag === "Failure") {
           if (!isAtomCommandInterrupted(result)) {
             const error = squashAtomCommandFailure(result);
-            setValidationError(error instanceof Error ? error.message : "Failed to save action.");
+            setValidationError(error instanceof Error ? error.message : "Could not save action.");
           }
         } else {
           close();
@@ -314,7 +314,7 @@ export function ProjectScriptEditorDialog({
       }
     } catch (error) {
       if (pendingSubmissionRef.current === submission) {
-        setValidationError(error instanceof Error ? error.message : "Failed to save action.");
+        setValidationError(error instanceof Error ? error.message : "Could not save action.");
       }
     }
     if (pendingSubmissionRef.current === submission) {
@@ -468,7 +468,11 @@ export function ProjectScriptEditorDialog({
                     onCheckedChange={(checked) => setAutoOpenPreview(Boolean(checked))}
                   />
                 </label>
-                {validationError && <p className="text-sm text-destructive">{validationError}</p>}
+                {validationError && (
+                  <p role="alert" className="text-sm text-destructive">
+                    {validationError}
+                  </p>
+                )}
               </fieldset>
             </form>
           </DialogPanel>

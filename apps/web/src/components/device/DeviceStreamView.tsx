@@ -434,6 +434,9 @@ export function DeviceStreamView(props: {
           if (event.target !== event.currentTarget) return;
           clientRef.current?.sendKey(event.nativeEvent, "up");
         }}
+        onBlur={(event) => {
+          if (event.target === event.currentTarget) clientRef.current?.releaseKeys();
+        }}
       >
         <div
           className={cn("relative select-none", showPhone && "invisible pointer-events-none")}

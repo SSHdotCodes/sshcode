@@ -81,7 +81,7 @@ export function ImageMarkupEditor(props: {
 }) {
   const composer = useContext(ImageMarkupContext);
   const [replacingDraft] = useState(() => composer?.isDraft(props.item) ?? false);
-  const { actionUrl } = useMediaActions(props.source);
+  const { decodableUrl } = useMediaActions(props.source);
   const [image, setImage] = useState<HTMLImageElement | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tool, setTool] = useState<MarkupTool>("ellipse");
@@ -119,7 +119,7 @@ export function ImageMarkupEditor(props: {
   useEffect(() => {
     let cancelled = false;
     let url: string | undefined;
-    void actionUrl()
+    void decodableUrl()
       .then(readMediaBlob)
       .then(async (blob) => {
         if (cancelled) return;
@@ -138,7 +138,7 @@ export function ImageMarkupEditor(props: {
       cancelled = true;
       if (url) URL.revokeObjectURL(url);
     };
-  }, [actionUrl]);
+  }, [decodableUrl]);
   useEffect(() => {
     if (!snapped) return;
     const timer = setTimeout(() => setSnapped(null), MARKUP_SNAP_DURATION_MS);

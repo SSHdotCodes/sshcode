@@ -11,6 +11,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
@@ -29,6 +30,9 @@ const ARCHIVE_SHA256 = "2bb8dc4a7e69185ffd04c4a9c0eab590bd2c54b72c2c1be13ab675be
 const MAX_TREE_CHARS = 24_000;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_APPS = 200;
+// Where text cannot be set at once (web pages, Electron, terminals), the driver types it key by
+// key for up to 100 seconds. Stopping it earlier leaves half of the text in the app.
+const TYPE_TIMEOUT = "115 seconds";
 const MIT_LICENSE = `MIT License
 
 Copyright (c) 2025 Cua AI, Inc.
@@ -66,6 +70,9 @@ const WindowRecord = Schema.Struct({
   title: Schema.String,
   is_on_screen: Schema.Boolean,
   z_index: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+  layer: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+  // Empty for a closed window the app keeps; a minimized one or one on another Space has some.
+  space_ids: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.Number))),
   bounds: Schema.Struct({
     x: Schema.Number,
     y: Schema.Number,
@@ -113,6 +120,18 @@ const ActionOutput = Schema.Struct({
   ),
   hint: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
+/** What a refused call prints; a launch names its code `error`. */
+const RefusalOutput = Schema.Struct({
+  code: Schema.optionalKey(Schema.String),
+  error: Schema.optionalKey(Schema.Unknown),
+  escalation: Schema.optionalKey(
+    Schema.NullOr(Schema.Struct({ recommended: Schema.optionalKey(Schema.String) })),
+  ),
+  retryable: Schema.optionalKey(Schema.Boolean),
+  requested_chars: Schema.optionalKey(Schema.Number),
+  delivered_chars: Schema.optionalKey(Schema.Number),
+  max_chunk_chars: Schema.optionalKey(Schema.Number),
+});
 const LaunchOutput = Schema.Struct({
   pid: Schema.optionalKey(Schema.NullOr(Schema.Int)),
   name: Schema.optionalKey(Schema.NullOr(Schema.String)),
@@ -121,6 +140,7 @@ const LaunchOutput = Schema.Struct({
 const JsonObject = Schema.Record(Schema.String, Schema.Unknown);
 const encodeObject = Schema.encodeEffect(Schema.fromJsonString(JsonObject));
 const decodeObject = Schema.decodeEffect(Schema.fromJsonString(JsonObject));
+const decodeRefusal = Schema.decodeOption(Schema.fromJsonString(RefusalOutput));
 const isComputerUseError = Schema.is(ComputerUseError);
 
 export class CuaComputerDriver extends Context.Service<
@@ -170,6 +190,17 @@ function appIdentifier(app: typeof AppRecord.Type): string {
   return app.bundle_id || `pid:${app.pid}`;
 }
 
+/**
+ * An app's icon in the menu bar, its popovers and open menus are windows too, above all others.
+ * Only an alert (layer 8) goes before the app's own windows (layer 0): it blocks them.
+ */
+function windowRank(window: typeof WindowRecord.Type): number {
+  const layer = window.layer ?? 0;
+  if (layer === 0 && !window.is_on_screen) return window.space_ids?.length === 0 ? 0 : 1;
+  if (!window.is_on_screen) return 0;
+  return layer === 8 ? 4 : layer === 0 ? 3 : layer > 0 && layer < 24 ? 2 : 0;
+}
+
 function safeCode(code: string): string {
   return /^[a-zA-Z0-9_-]{1,96}$/.test(code) ? code : "driver_failure";
 }
@@ -193,7 +224,7 @@ function failureReason(value: string): ComputerUseError["reason"] {
     return "permission_required";
   }
   if (
-    /stale|expired|snapshot|capture_id|element_token|window_owner_pid_mismatch|window_id_not_found/i.test(
+    /stale|expired|snapshot|capture_id|element_token|owner_pid_mismatch|window_(id_|target_)?not_found/i.test(
       value,
     )
   ) {
@@ -203,6 +234,34 @@ function failureReason(value: string): ComputerUseError["reason"] {
     return "unavailable";
   }
   return "driver_failure";
+}
+
+const FOREGROUND_ONLY =
+  'The app did not take this in the background. Repeat it with delivery:"foreground".';
+const UNKNOWN_APP = "No such app. Use an app id from computer_status.";
+
+/** The driver's own advice names tools and arguments the agent does not have. */
+function refusalDetail(refusal: typeof RefusalOutput.Type): string | undefined {
+  switch (refusal.code ?? refusal.error) {
+    case "APP_NOT_INSTALLED":
+      return UNKNOWN_APP;
+    case "same_pid_keyboard_ambiguity":
+      return FOREGROUND_ONLY;
+    case "screen_locked":
+      return "The Mac is locked or asleep. Wake and unlock it first.";
+    case "no_focused_text_input":
+      return "No text field has the keyboard. Click the field, then type.";
+    case "minimized_or_hidden_window":
+      return 'The window is minimized or hidden. Click by ref or use delivery:"foreground".';
+    case "type_text_incomplete":
+      return `Only the first ${refusal.delivered_chars ?? 0} of ${refusal.requested_chars ?? 0} characters were typed. Type just the rest.`;
+    case "type_text_synthesis_budget_exceeded":
+      return refusal.retryable === true
+        ? `Nothing was typed. This app takes at most ${refusal.max_chunk_chars ?? 1_000} characters at a time.`
+        : "It is not known whether the text arrived. Inspect the app before typing again.";
+    default:
+      return refusal.escalation?.recommended === "foreground" ? FOREGROUND_ONLY : undefined;
+  }
 }
 
 const make = Effect.gen(function* () {
@@ -217,6 +276,8 @@ const make = Effect.gen(function* () {
   const installDirectory = path.join(serverConfig.stateDir, "computer", "cua-driver", VERSION);
   const binary = path.join(installDirectory, "cua-driver");
   const observations = new Map<string, Observation>();
+  /** The copy of an app that opening it last gave. */
+  const opened = new Map<string, number>();
   let generation = 0;
   let imageSequence = 0;
   let runtime:
@@ -276,8 +337,14 @@ const make = Effect.gen(function* () {
       result.stdoutTruncated ||
       result.stdoutInvalidUtf8
     ) {
+      const detail = Option.match(decodeRefusal(result.stdout), {
+        onNone: () => undefined,
+        onSome: refusalDetail,
+      });
       return yield* new ComputerUseError({
-        reason: failureReason(result.stdout + result.stderr),
+        reason:
+          detail === FOREGROUND_ONLY ? "unavailable" : failureReason(result.stdout + result.stderr),
+        ...(detail === undefined ? {} : { detail }),
         cause: result,
       });
     }
@@ -313,7 +380,14 @@ const make = Effect.gen(function* () {
           Effect.mapError((cause) => new ComputerUseError({ reason: "driver_failure", cause })),
         );
       const socket = path.join(directory, "driver.sock");
-      const env = { ...baseEnv, CUA_DRIVER_HOME: directory, CUA_HOME: directory };
+      const env = {
+        ...baseEnv,
+        CUA_DRIVER_HOME: directory,
+        CUA_HOME: directory,
+        // After 5 idle minutes the daemon would end the session and refuse its name for good.
+        // This is longer than the daemon itself runs.
+        CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS: "7200",
+      };
       const fiber = yield* runner
         .run({
           command: binary,
@@ -352,6 +426,8 @@ const make = Effect.gen(function* () {
         args: ["status", "--socket", socket, "--pid-file", path.join(directory, "driver.pid")],
         env,
         timeout: "1 second",
+        // A timeout that fails here would stop the daemon the next try waits for.
+        timeoutBehavior: "timedOutResult",
         maxOutputBytes: 4096,
       }).pipe(Effect.retry({ schedule: Schedule.spaced("100 millis"), times: 20 }));
       return runtime;
@@ -375,6 +451,7 @@ const make = Effect.gen(function* () {
     tool: string,
     args: Record<string, unknown>,
     withSession = true,
+    timeout?: ProcessRunner.ProcessRunInput["timeout"],
   ) {
     const current = yield* ensureRuntime;
     const encoded = yield* encodeObject({
@@ -385,6 +462,7 @@ const make = Effect.gen(function* () {
       command: binary,
       args: ["call", tool, encoded, "--socket", current.socket],
       env: current.env,
+      ...(timeout === undefined ? {} : { timeout }),
     });
     return yield* decodeObject(stdout).pipe(
       Effect.mapError((cause) => new ComputerUseError({ reason: "driver_failure", cause })),
@@ -401,43 +479,59 @@ const make = Effect.gen(function* () {
     return result.apps;
   });
 
-  const targetFor = Effect.fnUntraced(function* (appId: string, mode: "inspect" | "act") {
-    const app = (yield* apps).find(
-      (candidate) => appIdentifier(candidate) === appId && candidate.running,
-    );
-    if (!app || app.pid <= 0) return yield* new ComputerUseError({ reason: "unavailable" });
+  const windowsOf = Effect.fnUntraced(function* (pid: number) {
     const result = yield* decode(
       WindowsOutput,
-      yield* call("list_windows", { pid: app.pid, on_screen_only: false }, false),
+      yield* call("list_windows", { pid, on_screen_only: false }, false),
     );
-    const windows = result.windows.filter(
-      (window) => window.pid === app.pid && window.window_id > 0,
+    return result.windows.filter((window) => window.pid === pid && window.window_id > 0);
+  });
+
+  const targetFor = Effect.fnUntraced(function* (appId: string, mode: "inspect" | "act") {
+    // Copies of one app share its id: an older build beside a newer one, two Electron apps in
+    // development.
+    const copies = (yield* apps).filter(
+      (candidate) => appIdentifier(candidate) === appId && candidate.running && candidate.pid > 0,
     );
-    const previous = observations.get(appId);
-    // Fresh inspection follows the app's selected/frontmost window. Input
-    // stays on the last inspected window even if another window appears.
-    const selected =
-      mode === "inspect"
-        ? windows.toSorted(
-            (a, b) =>
-              Number(b.is_on_screen) - Number(a.is_on_screen) ||
-              (b.z_index ?? -1) - (a.z_index ?? -1),
-          )[0]
-        : windows.find(
-            (window) => previous?.pid === app.pid && window.window_id === previous.windowId,
-          );
-    if (!selected)
+    if (copies.length === 0)
       return yield* new ComputerUseError({
-        reason: mode === "inspect" ? "unavailable" : "stale_observation",
+        reason: "unavailable",
+        detail: "This app is not running. Open it again.",
       });
-    if (
-      mode === "inspect" &&
-      previous &&
-      (previous.pid !== app.pid || previous.windowId !== selected.window_id)
-    ) {
+    const previous = observations.get(appId);
+    // Input stays on the last inspected window even if another window appears.
+    if (mode === "act") {
+      const isThere =
+        previous !== undefined &&
+        copies.some(({ pid }) => pid === previous.pid) &&
+        (yield* windowsOf(previous.pid)).some((window) => window.window_id === previous.windowId);
+      if (!isThere) return yield* new ComputerUseError({ reason: "stale_observation" });
+      return { pid: previous.pid, windowId: previous.windowId };
+    }
+    // Fresh inspection follows the app's selected/frontmost window, in the copy already in use, or
+    // else the one that was opened, or the frontmost.
+    const preference = ({ pid, active }: typeof AppRecord.Type) =>
+      pid === previous?.pid ? 3 : pid === opened.get(appId) ? 2 : active ? 1 : 0;
+    let selected: typeof WindowRecord.Type | undefined;
+    for (const { pid } of copies.toSorted((a, b) => preference(b) - preference(a))) {
+      const best = (yield* windowsOf(pid)).toSorted(
+        (a, b) =>
+          windowRank(b) - windowRank(a) ||
+          Number(b.is_on_screen) - Number(a.is_on_screen) ||
+          (b.z_index ?? -1) - (a.z_index ?? -1),
+      )[0];
+      if (best !== undefined && (selected === undefined || windowRank(best) > 0)) selected = best;
+      if (selected !== undefined && windowRank(selected) > 0) break;
+    }
+    if (selected?.pid == null)
+      return yield* new ComputerUseError({
+        reason: "unavailable",
+        detail: "This app has no window yet. Open it again, then inspect it.",
+      });
+    if (previous && (previous.pid !== selected.pid || previous.windowId !== selected.window_id)) {
       observations.delete(appId);
     }
-    return { pid: app.pid, windowId: selected.window_id };
+    return { pid: selected.pid, windowId: selected.window_id };
   });
 
   const status = Effect.gen(function* (): Effect.fn.Return<ComputerDriverStatus, ComputerUseError> {
@@ -477,7 +571,7 @@ const make = Effect.gen(function* () {
     }).pipe(
       Effect.orElseSucceed(() => ({
         ...empty,
-        reason: "The native driver could not report OS permissions.",
+        reason: "The permissions of this computer could not be read. Try again.",
       })),
     );
   });
@@ -565,15 +659,18 @@ const make = Effect.gen(function* () {
       const app = (yield* apps).find(
         (candidate) => appIdentifier(candidate) === appId && candidate.running,
       );
-      if (!app) return yield* new ComputerUseError({ reason: "unavailable" });
+      if (!app) return yield* new ComputerUseError({ reason: "unavailable", detail: UNKNOWN_APP });
       observations.delete(appId);
       return { id: appId, name: app.name.slice(0, 2048), pid: app.pid };
     }
     if (!/^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)+$/.test(appId) || appId.length > 512) {
-      return yield* new ComputerUseError({ reason: "unavailable" });
+      return yield* new ComputerUseError({ reason: "unavailable", detail: UNKNOWN_APP });
     }
     const launched = yield* decode(LaunchOutput, yield* call("launch_app", { bundle_id: appId }));
     observations.delete(appId);
+    opened.delete(appId);
+    if (launched.pid) opened.set(appId, launched.pid);
+    while (opened.size > MAX_APPS) opened.delete(opened.keys().next().value!);
     return {
       id: appId,
       name: (launched.name ?? appId).slice(0, 2048),
@@ -638,7 +735,16 @@ const make = Effect.gen(function* () {
       MAX_TREE_CHARS - header.length - 1 - degradation.length - truncationHint.length;
     // Whole-line trimming keeps every advertised token intact. Root performs
     // observation patching; request full compact trees so no native diff is lost.
-    const lines = (state.tree_markdown ?? "").split("\n");
+    // A line that can never fit, such as a log in a text field, is shortened: stopping there would
+    // hide every control after it.
+    const longestLine = Math.floor(maxBodyChars / 2);
+    let shortened = false;
+    const lines = (state.tree_markdown ?? "").split("\n").map((line) => {
+      if (line.length < maxBodyChars) return line;
+      shortened = true;
+      const head = line.slice(0, longestLine).replace(/[\uD800-\uDBFF]$/u, "");
+      return `${head}… [${line.length - head.length} characters left out]`;
+    });
     const kept: string[] = [];
     const refs = new Set<string>();
     let length = 0;
@@ -653,11 +759,12 @@ const make = Effect.gen(function* () {
     // unconsumed capture; the native click still validates the current frame.
     observations.set(appId, { ...target, snapshotId, refs, ...capture });
     while (observations.size > MAX_APPS) observations.delete(observations.keys().next().value!);
-    const suffix = state.truncated || kept.length < lines.length ? truncationHint : "";
+    const truncated = state.truncated === true || shortened || kept.length < lines.length;
+    const suffix = truncated ? truncationHint : "";
     return {
       tree: `${header}\n${kept.join("\n")}${suffix}${degradation}`,
       windowId: String(target.windowId),
-      truncated: state.truncated === true || kept.length < lines.length,
+      truncated,
       omittedLines: lines.length - kept.length,
       ...(capture ? { captureId: capture.captureId } : {}),
     };
@@ -677,12 +784,17 @@ const make = Effect.gen(function* () {
       case "click":
         if (!observed.refs.has(action.ref))
           return yield* new ComputerUseError({ reason: "stale_observation" });
+        args.element_token = action.ref.slice(action.ref.lastIndexOf("/") + 1);
+        if (action.count === 2 && (action.button ?? "left") === "left") {
+          // `click` counts only clicks at coordinates and presses an element once. The tool for
+          // two clicks takes no `target`.
+          tool = "double_click";
+          delete args.target;
+          Object.assign(args, { pid: target.pid, window_id: target.windowId });
+          break;
+        }
         tool = "click";
-        Object.assign(args, {
-          element_token: action.ref.slice(action.ref.lastIndexOf("/") + 1),
-          button: action.button ?? "left",
-          count: action.count ?? 1,
-        });
+        args.button = action.button ?? "left";
         break;
       case "clickAt":
         if (
@@ -736,7 +848,10 @@ const make = Effect.gen(function* () {
       refs: observed.refs,
       ...(observed.snapshotId ? { snapshotId: observed.snapshotId } : {}),
     });
-    const result = yield* decode(ActionOutput, yield* call(tool, args));
+    const result = yield* decode(
+      ActionOutput,
+      yield* call(tool, args, true, action.kind === "type" ? TYPE_TIMEOUT : undefined),
+    );
     if (result.effect === "refused")
       return yield* new ComputerUseError({
         reason: failureReason(result.error?.code ?? result.hint ?? "refused"),

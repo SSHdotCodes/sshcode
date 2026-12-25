@@ -5,7 +5,6 @@ import type {
   PullRequestStack,
   PullRequestMergeMethod,
 } from "@t3tools/contracts";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { RefreshCwIcon, TriangleAlertIcon } from "lucide-react";
 import { useState } from "react";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -25,6 +24,7 @@ import { toastManager } from "../ui/toast";
 import { PullRequestStackLayers } from "./PullRequestStackLayers";
 import { PullRequestStackHeader } from "./PullRequestStackHeader";
 import { PullRequestStackLayerContent } from "./PullRequestStackLayerContent";
+import { refusedPostToast } from "./pullRequestDetail.logic";
 import { PullRequestGlyph } from "./pullRequestIcons";
 
 export function PullRequestStackMenu({
@@ -54,7 +54,13 @@ export function PullRequestStackMenu({
   onActed: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [confirmation, setConfirmation] = useState<"merge" | "update-branch" | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  // Kept after the dialog closes: it still shows its words while it fades out.
+  const [confirmation, setConfirmation] = useState<"merge" | "update-branch">("merge");
+  const confirm = (action: "merge" | "update-branch") => {
+    setConfirmation(action);
+    setConfirming(true);
+  };
   const [pending, setPending] = useState(false);
   const runAction = useAtomCommand(pullRequestEnvironment.runAction, { reportFailure: false });
   const top = stack.layers.at(-1);
@@ -79,7 +85,7 @@ export function PullRequestStackMenu({
   const run = async () => {
     if (
       pending ||
-      !confirmation ||
+      !confirming ||
       (confirmation === "merge" ? !canMerge || mergeDisabled : !canRebase || rebaseDisabled)
     )
       return;
@@ -90,7 +96,7 @@ export function PullRequestStackMenu({
       layer.headSha ? [{ number: layer.number, headSha: layer.headSha }] : [],
     );
     setPending(true);
-    setConfirmation(null);
+    setConfirming(false);
     const toastId = toastManager.add({
       type: "loading",
       title: action === "merge" ? "Merging stack…" : "Rebasing stack…",
@@ -109,11 +115,13 @@ export function PullRequestStackMenu({
     setPending(false);
     onActed();
     if (result._tag === "Failure") {
-      toastManager.update(toastId, {
-        type: "error",
-        title: action === "merge" ? "Could not merge the stack" : "Could not rebase the stack",
-        description: String(squashAtomCommandFailure(result)),
-      });
+      toastManager.update(
+        toastId,
+        refusedPostToast(
+          action === "merge" ? "Could not merge the stack" : "Could not rebase the stack",
+          result,
+        ),
+      );
     } else {
       toastManager.update(toastId, {
         type: "success",
@@ -155,7 +163,7 @@ export function PullRequestStackMenu({
         <MenuPopup align="start">
           <MenuGroup>
             <PullRequestStackHeader number={stack.number} notice={notice} stale={!!onRetry} />
-            {onRetry ? <MenuItem onClick={onRetry}>Retry stack refresh</MenuItem> : null}
+            {onRetry ? <MenuItem onClick={onRetry}>Load the stack again</MenuItem> : null}
             <PullRequestStackLayers
               stack={stack}
               reference={reference}
@@ -174,16 +182,13 @@ export function PullRequestStackMenu({
             <>
               <MenuSeparator />
               {canMerge ? (
-                <MenuItem disabled={mergeDisabled} onClick={() => setConfirmation("merge")}>
+                <MenuItem disabled={mergeDisabled} onClick={() => confirm("merge")}>
                   <PullRequestGlyph.merged aria-hidden />
                   Merge stack ({mergeLayers.length})
                 </MenuItem>
               ) : null}
               {canRebase ? (
-                <MenuItem
-                  disabled={rebaseDisabled}
-                  onClick={() => setConfirmation("update-branch")}
-                >
+                <MenuItem disabled={rebaseDisabled} onClick={() => confirm("update-branch")}>
                   <RefreshCwIcon aria-hidden />
                   Rebase stack
                 </MenuItem>
@@ -206,7 +211,7 @@ export function PullRequestStackMenu({
                   variant="default"
                   size="xs"
                   disabled={mergeDisabled}
-                  onClick={() => setConfirmation("merge")}
+                  onClick={() => confirm("merge")}
                 >
                   <PullRequestGlyph.merged aria-hidden className="size-3.5" />
                   Merge stack
@@ -221,17 +226,16 @@ export function PullRequestStackMenu({
         </Tooltip>
       ) : null}
       <Dialog
-        open={confirmation !== null}
+        open={confirming}
         onOpenChange={(value) => {
-          if (!value) setConfirmation(null);
+          if (!value) setConfirming(false);
         }}
       >
         <DialogPopup className="max-w-md">
           <DialogHeader>
             <DialogTitle>
-              {confirmation === "merge"
-                ? `Merge ${mergeLayers.length} pull requests?`
-                : `Rebase ${unmerged.length} pull requests?`}
+              {confirmation === "merge" ? "Merge" : "Rebase"} {confirmationLayers.length}{" "}
+              {confirmationLayers.length === 1 ? "pull request" : "pull requests"}?
             </DialogTitle>
             <DialogDescription>
               {confirmation === "merge"
@@ -252,7 +256,7 @@ export function PullRequestStackMenu({
             </ul>
           </DialogPanel>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setConfirmation(null)}>
+            <Button variant="outline" onClick={() => setConfirming(false)}>
               Cancel
             </Button>
             <Button onClick={() => void run()}>

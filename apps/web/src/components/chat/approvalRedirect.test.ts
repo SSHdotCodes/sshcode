@@ -4,10 +4,10 @@ import { TurnItemId, type OrchestrationV2ThreadProjection } from "@t3tools/contr
 import { RuntimeRequestId } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
-  approvalRedirectDraftFingerprint,
   composerApprovalState,
   prepareApprovalRedirect,
-} from "./approvalRedirect";
+} from "@t3tools/client-runtime/state/approval-redirect";
+import { approvalRedirectDraftFingerprint } from "./approvalRedirect";
 import { createEmptyThreadDraft } from "../../composerDraftStore";
 import type { PendingApproval } from "../../session-logic";
 

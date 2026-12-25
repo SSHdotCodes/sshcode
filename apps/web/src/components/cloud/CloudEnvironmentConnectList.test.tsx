@@ -20,6 +20,7 @@ const discovery = vi.hoisted(() => ({
   needsConfirming: new Set<string>(),
 }));
 
+vi.mock("~/hooks/usePrivacyMode", () => import("~/test/namesShown"));
 vi.mock("~/state/relay", () => ({
   relayEnvironmentDiscovery: { refresh: discovery.refreshCommand },
 }));

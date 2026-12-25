@@ -3,6 +3,8 @@ import { isOrchestrationV2WorkActive } from "@t3tools/contracts";
 import { deriveSubagentElapsedMs } from "@t3tools/shared/orchestrationTiming";
 import { useEffect, useRef, useState } from "react";
 
+import { readNowSecond, subscribeNowSecond } from "../../hooks/useNowSecond";
+
 function formatElapsedSeconds(totalSeconds: number): string {
   const seconds = Math.max(0, Math.floor(totalSeconds));
   const minutes = Math.floor(seconds / 60);
@@ -39,7 +41,7 @@ export function AgentElapsed({
   compact?: boolean;
 }) {
   const format = compact ? formatCompactElapsedSeconds : formatElapsedSeconds;
-  const [firstNowMs] = useState(() => Date.now());
+  const [firstNowMs] = useState(readNowSecond);
   const textRef = useRef<HTMLSpanElement>(null);
   const live = isOrchestrationV2WorkActive(agent.status);
   const startedAt = agent.startedAt;
@@ -49,20 +51,18 @@ export function AgentElapsed({
     if (!startedAt) {
       return;
     }
-    const update = () => {
+    const update = (nowMs: number) => {
       if (textRef.current) {
         const elapsedMs = deriveSubagentElapsedMs(
           { status: agent.status, startedAt, completedAt },
-          Date.now(),
+          nowMs,
         );
         const text = elapsedMs === null ? "" : format(elapsedMs / 1000);
         if (textRef.current.textContent !== text) textRef.current.textContent = text;
       }
     };
-    update();
-    if (!live) return;
-    const id = setInterval(update, 1000);
-    return () => clearInterval(id);
+    if (live) return subscribeNowSecond(update);
+    update(readNowSecond());
   }, [live, startedAt, completedAt, agent.status, format]);
 
   const elapsedMs = deriveSubagentElapsedMs(agent, firstNowMs);

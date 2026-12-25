@@ -3,6 +3,7 @@ import * as HttpServerRespondable from "effect/http/HttpServerRespondable";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import {
+  ClientRequestId,
   IsoDateTime,
   NonNegativeInt,
   PositiveInt,
@@ -923,6 +924,8 @@ export const PullRequestDetail = Schema.Struct({
   autoMergeEnabled: Schema.optional(Schema.Boolean),
   /** The strategy the host will use for an armed auto-merge, where it reports one. */
   autoMergeMethod: Schema.optional(PullRequestMergeMethod),
+  /** A merge only puts this in line behind others, and it stays open until its turn. */
+  mergeQueueEnabled: Schema.optional(Schema.Boolean),
   /** GitHub Actions runs on this head commit that are waiting for a maintainer's approval. */
   workflowApprovalsRequired: Schema.optional(NonNegativeInt),
 });
@@ -1100,6 +1103,11 @@ export const PullRequestSetFilesViewedInput = Schema.Struct({
       viewed: Schema.Boolean,
     }),
   ).check(Schema.isMaxLength(MAX_FILES_VIEWED_PRESSES)),
+  /**
+   * The head commit of the diff the files were ticked in. Ticks are refused when the branch got
+   * other commits since. Absent from older clients, whose ticks count for the newest version.
+   */
+  expectedHeadSha: Schema.optional(TrimmedNonEmptyString),
 });
 export type PullRequestSetFilesViewedInput = typeof PullRequestSetFilesViewedInput.Type;
 
@@ -1121,8 +1129,15 @@ export const PullRequestActionInput = Schema.Struct({
    * than at the moment it happens. Absent means the host's own default.
    */
   mergeMethod: Schema.optional(PullRequestMergeMethod),
+  /**
+   * The head commit the reader was looking at. A merge or a workflow approval is refused when the
+   * branch got other commits since, where the host reports its head commit at all.
+   */
+  expectedHeadSha: Schema.optional(TrimmedNonEmptyString),
   /** Only read for `update-branch`, where absent means the host's own default. */
   updateMethod: Schema.optional(PullRequestUpdateMethod),
+  /** Sent with `revert`, the one action that makes something new each time it runs. */
+  clientRequestId: ClientRequestId,
 });
 export type PullRequestActionInput = typeof PullRequestActionInput.Type;
 
@@ -1131,12 +1146,6 @@ export type PullRequestActionInput = typeof PullRequestActionInput.Type;
 // enforced here to keep oversized payloads off the wire and out of subprocess plumbing; the
 // service rejects a body that is only whitespace.
 const CommentBody = Schema.String.check(Schema.isNonEmpty()).check(Schema.isMaxLength(65_536));
-
-/**
- * One id per post, kept when the same post is sent again because its answer was lost: the server
- * then posts it once. A server that does not know the field posts every request.
- */
-const ClientRequestId = Schema.optionalKey(Schema.String.check(Schema.isMaxLength(128)));
 
 export const PullRequestCommentInput = Schema.Struct({
   ...PullRequestRef.fields,
@@ -1159,6 +1168,8 @@ export const PullRequestUpdateInput = Schema.Struct({
   ...PullRequestRef.fields,
   title: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(1024))),
   body: Schema.optional(Schema.String.check(Schema.isMaxLength(65_536))),
+  /** The description the edit started from. A host that holds another one by now is left alone. */
+  expectedBody: Schema.optional(Schema.String),
 });
 export type PullRequestUpdateInput = typeof PullRequestUpdateInput.Type;
 
@@ -1222,6 +1233,11 @@ export const PullRequestSubmitReviewInput = Schema.Struct({
   ...PullRequestRef.fields,
   clientRequestId: ClientRequestId,
   verdict: PullRequestReviewVerdict,
+  /**
+   * The head commit the review was written on, so its line comments stay on the code they are
+   * about when more commits arrive. Absent, or on a host that cannot take it, the newest commit.
+   */
+  headSha: Schema.optional(TrimmedNonEmptyString),
   /** The review's own words. May be empty, which is how an approval with no remarks is sent. */
   body: Schema.String.check(Schema.isMaxLength(65_536)),
   comments: Schema.Array(PullRequestReviewCommentDraft),
@@ -1323,7 +1339,7 @@ const PROVIDER_REQUIREMENT = new Map<
     "github",
     {
       missing:
-        "No GitHub credential on the server. Set GH_TOKEN, or install the GitHub CLI (https://cli.github.com/) and run `gh auth login`.",
+        "GitHub is not connected on this computer. Save a token in Settings › Source control, or install the GitHub CLI (https://cli.github.com/) and run `gh auth login`.",
       unauthenticated:
         "GitHub has no working credential for this host. Run `gh auth login`, or check the account and hosts in Settings › Source Control.",
     },
@@ -1342,7 +1358,7 @@ const PROVIDER_REQUIREMENT = new Map<
     {
       missing:
         "GitLab CLI (`glab`) is required to browse change requests on this host. Install it from https://gitlab.com/gitlab-org/cli and reload.",
-      unauthenticated: "GitLab CLI is not authenticated. Run `glab auth login` and retry.",
+      unauthenticated: "GitLab CLI is not authenticated. Run `glab auth login`, then try again.",
     },
   ],
   [
@@ -1350,7 +1366,7 @@ const PROVIDER_REQUIREMENT = new Map<
     {
       missing:
         "Azure CLI (`az`) with the Azure DevOps extension is required. Install `az`, then run `az extension add --name azure-devops`.",
-      unauthenticated: "Azure CLI is not signed in. Run `az login` and retry.",
+      unauthenticated: "Azure CLI is not signed in. Run `az login`, then try again.",
     },
   ],
   [
@@ -1405,6 +1421,8 @@ export function pullRequestHostOf(
  * Null viewer where the host has not said who the reader is; the filter then stands as typed,
  * which is the same answer a search for a user named "me" would give.
  *
+ * GitHub's search names an app's account `app/dependabot`, while its rows carry the plain login.
+ *
  * Shared between the server and the page so both narrow by the same login.
  */
 export function resolvePullRequestAuthorFilter(
@@ -1412,8 +1430,15 @@ export function resolvePullRequestAuthorFilter(
   viewer: string | null | undefined,
 ): string {
   const trimmed = author.trim();
-  if (!/^@?me$/i.test(trimmed)) return trimmed;
+  if (!/^@?me$/i.test(trimmed)) return trimmed.replace(/^app\//i, "");
   return viewer === null || viewer === undefined || viewer.trim().length === 0 ? trimmed : viewer;
+}
+
+/** The author filter that finds this account's pull requests; see `resolvePullRequestAuthorFilter`. */
+export function pullRequestAuthorFilterValue(
+  author: Pick<PullRequestActor, "login" | "isBot">,
+): string {
+  return author.isBot === true ? `app/${author.login}` : author.login;
 }
 
 /**
@@ -1477,7 +1502,8 @@ export class PullRequestOperationError extends Schema.TaggedError<PullRequestOpe
   {
     operation: Schema.String,
     detail: TrimmedNonEmptyString,
-    reason: Schema.optional(Schema.Literal("not-found")),
+    /** `changed`: the text to replace, or the files to tick, are no longer those the reader saw. */
+    reason: Schema.optional(Schema.Literals(["not-found", "changed"])),
     cause: Schema.optional(Schema.Defect()),
   },
   { httpApiStatus: 502 },
@@ -1487,6 +1513,6 @@ export class PullRequestOperationError extends Schema.TaggedError<PullRequestOpe
   }
 
   override get message(): string {
-    return `Pull request operation ${this.operation} failed: ${this.detail}`;
+    return this.detail;
   }
 }

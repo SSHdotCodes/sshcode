@@ -180,10 +180,11 @@ const largeUploadClaimedBytes = new Map<string, number>();
 /**
  * Holds disk room for a large upload until the scope closes, or gives false when there is none.
  * A send copies the upload into its thread, so a file needs its size twice, plus a reserve.
+ * What an earlier request of the same upload stored is on the disk already.
  * The check and the claim are one synchronous step, so two requests cannot take the same room.
  */
-const reserveLargeUploadSpace = (directory: string, sizeBytes: number) => {
-  const claimBytes = sizeBytes * 2;
+const reserveLargeUploadSpace = (directory: string, sizeBytes: number, storedBytes: number) => {
+  const claimBytes = sizeBytes * 2 - storedBytes;
   const claimedBytes = () => largeUploadClaimedBytes.get(directory) ?? 0;
   return Effect.acquireRelease(
     Effect.suspend(() => {
@@ -319,7 +320,7 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
       offset === undefined ? `${relativePath}.${partId}.part` : resumablePartRelativePath(claims),
   });
   if (!finalPath || !partPath) {
-    return { ok: false, status: 500, detail: "Failed to resolve attachment path." };
+    return { ok: false, status: 500, detail: "This file could not be saved. Attach it again." };
   }
 
   const fileSystem = yield* FileSystem.FileSystem;
@@ -335,17 +336,17 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
     const directory = path.dirname(finalPath);
     // Made first, so a new attachments directory still gets its free space checked.
     yield* fileSystem.makeDirectory(directory, { recursive: true });
-    if (
-      claims.sizeBytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES &&
-      !(yield* reserveLargeUploadSpace(directory, claims.sizeBytes))
-    ) {
-      return {
-        ok: false,
-        status: 507,
-        detail: "Not enough disk space for this file.",
-      } satisfies StoreAttachmentUploadResult;
-    }
+    const hasRoom =
+      claims.sizeBytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES
+        ? reserveLargeUploadSpace(directory, claims.sizeBytes, offset ?? 0)
+        : Effect.succeed(true);
+    const noRoom = {
+      ok: false,
+      status: 507,
+      detail: "Not enough disk space for this file.",
+    } satisfies StoreAttachmentUploadResult;
     if (offset === undefined) {
+      if (!(yield* hasRoom)) return noRoom;
       yield* Stream.run(bodyStream, fileSystem.sink(partPath));
     } else {
       const writer = yield* takeOverPartialUpload(partPath);
@@ -372,6 +373,8 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
         }
         yield* fileSystem.truncate(partPath, offset);
       }
+      // Asked only now: the older request has given its room back, and its bytes are kept.
+      if (!(yield* hasRoom)) return noRoom;
       yield* Stream.run(
         bodyStream.pipe(Stream.interruptWhen(Deferred.await(writer.stop))),
         fileSystem.sink(partPath, { flag: offset === 0 ? "w" : "a" }),
@@ -434,7 +437,8 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
         Effect.as({
           ok: false,
           status: 500,
-          detail: "Failed to persist upload.",
+          detail:
+            "This file could not be saved. Check that the disk is not full, then attach it again.",
         } satisfies StoreAttachmentUploadResult),
       ),
     ),

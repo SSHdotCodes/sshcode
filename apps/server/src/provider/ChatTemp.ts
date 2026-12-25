@@ -32,6 +32,34 @@ export class ChatTemp extends Context.Service<
   }
 >()("t3/provider/ChatTemp") {}
 
+/** Refuses anything but a real folder at `path`, and closes it to other users. */
+const closeFolder = async (path: string, name: string) => {
+  const info = await NodeFSP.lstat(path);
+  if (!info.isDirectory()) throw new Error(`Invalid ${name}`);
+  if ((info.mode & 0o777) !== 0o700) await NodeFSP.chmod(path, 0o700);
+};
+
+/**
+ * Makes the folder of a chat, or takes the one that is there. An agent's program starts only
+ * after this, and each step waits for the event loop, so it takes no step it can do without.
+ */
+const prepareFolder = async (root: string, directory: string) => {
+  await closeFolder(root, "chat temp root").catch(async (error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    await NodeFSP.mkdir(root, { recursive: true, mode: 0o700 });
+    await closeFolder(root, "chat temp root");
+  });
+  const isNew = await NodeFSP.mkdir(directory, { mode: 0o700 }).then(
+    () => true,
+    (error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw error;
+      return false;
+    },
+  );
+  if (isNew) return;
+  await closeFolder(directory, "chat temp directory");
+};
+
 /** The first change found after `since`, or undefined when nothing in the tree is newer. */
 const modifiedAfter = async (path: string, since: number): Promise<number | undefined> => {
   const info = await NodeFSP.lstat(path);
@@ -76,19 +104,7 @@ const make = Effect.gen(function* () {
         folders.withLock(
           name,
           Effect.tryPromise(async () => {
-            await NodeFSP.mkdir(root, { recursive: true, mode: 0o700 });
-            if (!(await NodeFSP.lstat(root)).isDirectory())
-              throw new Error("Invalid chat temp root");
-            await NodeFSP.chmod(root, 0o700);
-            await NodeFSP.mkdir(directory, { mode: 0o700 }).catch(
-              (error: NodeJS.ErrnoException) => {
-                if (error.code !== "EEXIST") throw error;
-              },
-            );
-            const info = await NodeFSP.lstat(directory);
-            if (!info.isDirectory() || info.isSymbolicLink())
-              throw new Error("Invalid chat temp directory");
-            await NodeFSP.chmod(directory, 0o700);
+            await prepareFolder(root, directory);
             leases.set(name, (leases.get(name) ?? 0) + 1);
             revisions.set(name, ++nextRevision);
           }),

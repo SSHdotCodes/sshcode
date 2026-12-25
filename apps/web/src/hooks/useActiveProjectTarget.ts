@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "./usePrivacyMode";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 
@@ -8,6 +9,7 @@ import { useHandleNewThread } from "./useHandleNewThread";
 export interface ActiveProjectTarget {
   readonly environmentId: EnvironmentId;
   readonly cwd: string;
+  /** As this window may show it: an alias while names are hidden. */
   readonly projectName: string;
   readonly threadRef: ScopedThreadRef;
 }
@@ -20,6 +22,7 @@ export interface ActiveProjectTarget {
 export function useActiveProjectTarget(): ActiveProjectTarget | null {
   const { activeDraftThread, activeThread } = useHandleNewThread();
   const projects = useProjects();
+  const privateLabel = usePrivacyLabel();
   const thread = activeThread ?? activeDraftThread;
   const threadId = activeThread?.id ?? activeDraftThread?.threadId;
   const project = thread
@@ -35,7 +38,7 @@ export function useActiveProjectTarget(): ActiveProjectTarget | null {
   return {
     environmentId: project.environmentId,
     cwd,
-    projectName: project.title,
+    projectName: privateLabel("Project", project.id, project.title),
     threadRef: scopeThreadRef(thread.environmentId, threadId),
   };
 }

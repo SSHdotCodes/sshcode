@@ -1,13 +1,17 @@
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SchemaGetter from "effect/SchemaGetter";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
 
 import {
   AuthClientMetadataDeviceType,
+  AuthEnvironmentScope,
   AuthEnvironmentScopes,
   AuthSessionId,
   ClientSurface,
@@ -167,6 +171,43 @@ const AuthSessionRawDbRow = Schema.Struct({
 });
 
 const decodeAuthSessionDbRow = Schema.decodeUnknownEffect(AuthSessionDbRow);
+
+/**
+ * A field for a list of sign-ins or pairing links, with what stands there when the saved value is
+ * damaged or from a newer build. Such a row must stay in the list, where the owner can end it and
+ * Require encryption does, and must not cost the rest. What it may do is decided by the strict reads.
+ */
+export const listedOr = <S extends Schema.Constraint>(field: S, standIn: S["Type"]) =>
+  Schema.catchDecoding<S>(() => Effect.succeedSome(standIn))(field);
+
+/** The permissions this build knows. */
+export const ListedScopes = listedOr(
+  Schema.fromJsonString(Schema.Array(Schema.String)).pipe(
+    Schema.decodeTo(AuthEnvironmentScopes, {
+      decode: SchemaGetter.transform((scopes) => scopes.filter(Schema.is(AuthEnvironmentScope))),
+      encode: SchemaGetter.passthrough(),
+    }),
+  ),
+  [],
+);
+export const ListedStart = listedOr(Schema.DateTimeUtcFromString, DateTime.makeUnsafe(0));
+// Lists leave out what has ended, so an end that can't be read counts as one far away.
+export const ListedEnd = listedOr(
+  Schema.DateTimeUtcFromString,
+  DateTime.makeUnsafe("9999-01-01T00:00:00.000Z"),
+);
+
+const decodeListedSessionRow = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    ...AuthSessionDbRow.fields,
+    scopes: ListedScopes,
+    method: listedOr(ServerAuthSessionMethod, "bearer-access-token"),
+    clientDeviceType: listedOr(AuthSessionDbRow.fields.clientDeviceType, "unknown"),
+    issuedAt: ListedStart,
+    expiresAt: ListedEnd,
+    lastConnectedAt: listedOr(AuthSessionDbRow.fields.lastConnectedAt, null),
+  }),
+);
 
 function toAuthSessionRecord(row: typeof AuthSessionDbRow.Type): AuthSessionRecord {
   return {
@@ -453,7 +494,7 @@ export const make = Effect.gen(function* () {
       ),
       Effect.flatMap((rows) =>
         Effect.forEach(rows, (row) =>
-          decodeAuthSessionDbRow(row).pipe(
+          decodeListedSessionRow(row).pipe(
             Effect.mapError((cause) =>
               PersistenceDecodeError.fromSchemaError(
                 "AuthSessionRepository.listActive:decodeRows",
@@ -527,3 +568,35 @@ export const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(AuthSessionRepository, make);
+
+/** Long after a renewal ends, its row only decides between two ways to refuse it. */
+const EXPIRED_RENEWAL_RETENTION = Duration.days(30);
+const PRUNE_BATCH_SIZE = 500;
+
+/**
+ * Deletes the rows of renewals that ended long ago: a paired app and a linked computer get a new
+ * one every hour. Every other sign-in keeps its row, which can still say that it only expired.
+ * Runs once after a start, when no open connection can go back that far: `awaitInvalidation`
+ * ends a connection when a row of its chain is gone.
+ */
+export const pruneExpiredRenewals = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const cutoff = DateTime.formatIso(
+    DateTime.subtractDuration(yield* DateTime.now, EXPIRED_RENEWAL_RETENTION),
+  );
+  let pruned = 0;
+  while (true) {
+    const { length } = yield* sql`
+      DELETE FROM auth_sessions
+      WHERE rowid IN (
+        SELECT rowid FROM auth_sessions
+        WHERE method = 'dpop-access-token' AND expires_at < ${cutoff}
+        LIMIT ${PRUNE_BATCH_SIZE}
+      )
+      RETURNING session_id
+    `;
+    pruned += length;
+    if (length < PRUNE_BATCH_SIZE) return pruned;
+    yield* Effect.yieldNow;
+  }
+}).pipe(Effect.withSpan("AuthSessions.pruneExpiredRenewals"));

@@ -88,7 +88,7 @@ import {
   isMiniMaxCode,
   MINIMAX_API_KEY_ENV,
   MINIMAX_DATA_DIR_ENV,
-  withMiniMaxPrivacyEnvironment,
+  withMiniMaxEnvironment,
 } from "./minimaxAcp.ts";
 import { readMiniMaxUsageLimits } from "./minimaxUsageLimits.ts";
 import {
@@ -121,7 +121,8 @@ const makeUnsupportedTextGeneration = (): ProviderTextGeneration => {
     Effect.fail(
       new TextGenerationError({
         operation,
-        detail: "ACP Registry instances do not provide application text generation.",
+        detail:
+          "This agent cannot write titles and messages for SSHCode. Pick another model in Settings.",
       }),
     );
   return {
@@ -229,22 +230,21 @@ export function acpRegistrySnapshotReadiness(
         installed: false,
         version: null,
         status: "warning",
-        message:
-          "Select an ACP Registry agent or configure a local ACP executable before starting a thread.",
+        message: "Pick an agent from the list, or enter the program that starts your own.",
       };
     case "not_found":
       return {
         installed: false,
         version: null,
         status: "error",
-        message: `ACP Registry does not contain agent '${inspection.agentId}'.`,
+        message: `The list of agents has no '${inspection.agentId}'. It may have been removed.`,
       };
     case "unsupported":
       return {
         installed: false,
         version: inspection.version,
         status: "error",
-        message: `ACP Registry agent '${inspection.agentId}' has no compatible distribution for this environment.`,
+        message: `'${inspection.agentId}' has no version for this kind of computer.`,
       };
     case "missing_runner":
       return {
@@ -253,15 +253,15 @@ export function acpRegistrySnapshotReadiness(
         status: "error",
         message:
           inspection.distribution === "local"
-            ? "Local ACP executable is not available on this environment's PATH."
-            : `ACP executable '${inspection.runner}' is not available on this environment's PATH.`,
+            ? "The program of this agent was not found on this computer. Check its name or path."
+            : `This agent needs '${inspection.runner}', which was not found on this computer. Install it, then try again.`,
       };
     case "unprepared":
       return {
         installed: false,
         version: inspection.version,
         status: "warning",
-        message: `ACP Registry agent '${inspection.agentId}' has not been prepared on this environment.`,
+        message: `'${inspection.agentId}' is not installed on this computer yet.`,
       };
     case "failed":
       return {
@@ -490,7 +490,7 @@ const buildInitialAcpRegistrySnapshot = Effect.fn("AcpRegistryDriver.buildInitia
       status: "warning",
       auth: { status: "unknown" },
       message: input.settings.enabled
-        ? "Checking ACP Registry agent readiness..."
+        ? "Checking this agent…"
         : "ACP Registry is disabled in SSHCode settings.",
     });
   },
@@ -610,7 +610,7 @@ export const checkAcpRegistryProviderStatus = Effect.fn("AcpRegistryDriver.check
         checkedAt,
         inspection: {
           status: "failed",
-          message: `Could not inspect ACP Registry agent: ${inspected.failure.message}`,
+          message: `This agent could not be checked. ${inspected.failure.message}`,
         },
       });
     }
@@ -631,7 +631,7 @@ export const checkAcpRegistryProviderStatus = Effect.fn("AcpRegistryDriver.check
           checkedAt,
           inspection: {
             status: "failed",
-            message: `Could not download ACP Registry agent '${agentId}': ${reinspected.failure.message}`,
+            message: `'${agentId}' could not be installed. ${reinspected.failure.message}`,
           },
         });
       }
@@ -715,7 +715,7 @@ export const checkAcpRegistryProviderReadiness = Effect.fn(
     inspection: Result.isFailure(inspected)
       ? {
           status: "failed",
-          message: `Could not inspect ACP Registry agent: ${inspected.failure.message}`,
+          message: `This agent could not be checked. ${inspected.failure.message}`,
         }
       : inspected.success,
   });
@@ -723,7 +723,7 @@ export const checkAcpRegistryProviderReadiness = Effect.fn(
     ? {
         ...snapshot,
         refreshing: true,
-        message: "Checking ACP authentication, models, and commands in the background...",
+        message: "Checking its sign-in, models and commands…",
       }
     : snapshot;
 });
@@ -785,7 +785,16 @@ function applyModelScopeCatalog(
     });
   return {
     ...provider,
-    ...(warning !== undefined && provider.message === undefined ? { message: warning } : {}),
+    // With models kept from an earlier read, nothing is missing that the warning could name.
+    ...(warning !== undefined &&
+    provider.message === undefined &&
+    models.every(
+      (model) =>
+        model.isCustom ||
+        stripAcpAuthTypeSuffix(model.slug) === MODELSCOPE_FIXED_QWEN4_MAX_MODEL_ID,
+    )
+      ? { message: warning }
+      : {}),
     models,
   };
 }
@@ -864,7 +873,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
               { name: "QWEN_HOME", value: modelScopeQwenHome, sensitive: false },
             ]
           : isMiniMax
-            ? withMiniMaxPrivacyEnvironment(
+            ? withMiniMaxEnvironment(
                 environment,
                 path.join(host.paths.stateDir, "minimax-code", instanceId),
               )
@@ -917,7 +926,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
             new ProviderDriverError({
               driver: DRIVER_KIND,
               instanceId,
-              detail: "Failed to build ACP Registry orchestration adapter.",
+              detail: "SSHCode could not set up this agent. It tries again by itself.",
               cause,
             }),
         ),
@@ -1115,6 +1124,12 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         Effect.tap((provider) =>
           isMistral && provider.enabled ? refreshVibeAliases : Effect.void,
         ),
+        // An earlier chat says nothing about a program that is gone since.
+        Effect.tap((provider) =>
+          provider.enabled && !provider.installed && !awaitsRegistryDownload(provider)
+            ? clearLiveState
+            : Effect.void,
+        ),
         Effect.flatMap(withLiveRuntimeState),
       );
       const devinUsageProbe = isDevin
@@ -1204,14 +1219,19 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
           ? current
           : { ...current, failureBackoff: { ...current.failureBackoff, nextRetryAt: 0 } },
       );
-      const invalidateEnrichmentCache = Ref.update(enrichmentCache, (current) => ({
-        generation: current.generation + 1,
-        entry: null,
-        failureBackoff: null,
-      })).pipe(
-        Effect.andThen(Ref.set(seededAuthMethodsRef, null)),
-        Effect.andThen(devinUsageProbe?.clear ?? Effect.void),
-      );
+      const forgetEnrichment = (keepFailures: boolean) =>
+        Ref.update(enrichmentCache, (current) => ({
+          generation: current.generation + 1,
+          entry: null,
+          failureBackoff:
+            keepFailures && current.failureBackoff !== null
+              ? { ...current.failureBackoff, nextRetryAt: 0 }
+              : null,
+        })).pipe(
+          Effect.andThen(Ref.set(seededAuthMethodsRef, null)),
+          Effect.andThen(devinUsageProbe?.clear ?? Effect.void),
+        );
+      const invalidateEnrichmentCache = forgetEnrichment(false);
       const enrichProviderCached = (
         baseSnapshot: ServerProvider,
         published: ReadonlyArray<ServerProviderModel>,
@@ -1286,6 +1306,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
             const syncResult = yield* syncModelScopeQwenHomeSettings({
               qwenHome: modelScopeQwenHome,
               models: discovery.models,
+              keepListed: discovery.status === "models_unavailable",
               ...(modelScopeEndpoints?.inferenceBaseUrl
                 ? { inferenceBaseUrl: modelScopeEndpoints.inferenceBaseUrl }
                 : {}),
@@ -1588,7 +1609,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
             new ProviderDriverError({
               driver: DRIVER_KIND,
               instanceId,
-              detail: "Failed to build the ACP Registry provider snapshot.",
+              detail: "SSHCode could not set up this agent. It tries again by itself.",
               cause,
             }),
         ),
@@ -1692,7 +1713,9 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
           ? runtimeCoordinator.value.clearLiveConfiguration(instanceId)
           : Effect.void
         ).pipe(
-          Effect.andThen(liveSnapshotSemaphore.withPermit(invalidateEnrichmentCache)),
+          // The Refresh button comes through here. An agent that fails each time it is asked must
+          // get to say why, so asking does not start the count of failures again.
+          Effect.andThen(liveSnapshotSemaphore.withPermit(forgetEnrichment(true))),
           Effect.andThen(snapshot.invalidate ?? Effect.void),
         ),
         orchestrationAdapter,

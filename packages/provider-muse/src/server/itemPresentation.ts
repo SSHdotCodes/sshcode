@@ -28,6 +28,18 @@ const decodeWebSearchOutput = Schema.decodeUnknownOption(
   ),
 );
 
+/** A finished `bash` call: what the command printed, inside the JSON its model reads. */
+const decodeShellOutput = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      chunk_id: Schema.String,
+      terminal_status: Schema.String,
+      output: Schema.String,
+      exit_code: Schema.optional(Schema.Int),
+    }),
+  ),
+);
+
 const patchCoordinate = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const decodePatch = Schema.decodeUnknownOption(
   Schema.fromJsonString(
@@ -148,7 +160,11 @@ export function museToolPresentation(
         ? item.entryId || "Workflow"
         : toolName;
   const detail =
-    status === "failed" ? item.failureReason || `Muse reported ${item.status}.` : undefined;
+    status === "failed"
+      ? item.failureReason ||
+        // Its connection broke first, which the turn's own error says.
+        (item.status === "inProgress" ? undefined : `Muse reported ${item.status}.`)
+      : undefined;
   const shared = { status, title: detail ? `${title}: ${detail}` : title };
   if (nativePatch !== undefined) {
     return { ...shared, type: "file_change", ...nativePatch };
@@ -162,17 +178,21 @@ export function museToolPresentation(
     item.fallbackText ??
     item.objective ??
     "";
-  const output = detail ? [detail, text].filter(Boolean).join("\n") : text;
+  const withDetail = (shown: string) =>
+    detail ? [detail, shown].filter(Boolean).join("\n") : shown;
 
   if (item.kind === "userShell" || /shell|bash|exec_command/i.test(item.tool ?? "")) {
+    const shell = Option.getOrUndefined(decodeShellOutput(text));
+    const exitCode = item.exitCode ?? shell?.exit_code;
     return {
       ...shared,
       type: "command_execution",
       input: item.commandText ?? stringArg("command", "cmd") ?? item.args ?? "",
-      output,
-      ...(item.exitCode === undefined ? {} : { exitCode: item.exitCode }),
+      output: withDetail(shell?.output ?? text),
+      ...(exitCode === undefined ? {} : { exitCode }),
     };
   }
+  const output = withDetail(text);
   if (item.kind === "toolCall" && /write|edit|patch/i.test(toolName)) {
     const fileName = stringArg("file_path", "path", "filePath")?.trim();
     if (fileName) {

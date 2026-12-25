@@ -73,6 +73,7 @@ import {
   resolveDesktopUpdateChannel,
   resolveDesktopWebAssetBrand,
   resolveResourceMonitorRustTargets,
+  resolveMacFileExclusions,
   resolveWindowsServerAsarIgnoreGlobs,
   ResourceMonitorEmbedsBuildRootsError,
   resourceMonitorEncodedRustFlags,
@@ -948,6 +949,8 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       "!**/node_modules/@cursor/sdk-*/**/*",
       "!apps/desktop/prod-resources/cursor-sdk",
       "!apps/desktop/prod-resources/cursor-sdk/**/*",
+      "!**/node_modules/@cursor/sdk/dist/esm/**/*",
+      "!**/node_modules/@cursor/sdk/dist/bundled/**/*",
       "!**/node_modules/@anthropic-ai/claude-agent-sdk-*/**/*",
       "!**/*.map",
       "!**/*.d.cts",
@@ -1115,14 +1118,31 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     }).pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })))),
   );
 
-  it("excludes foreign node-pty prebuilds from macOS and Linux packages", () => {
-    assert.deepStrictEqual(MAC_FILE_EXCLUSIONS, [
-      "!**/node_modules/node-pty/prebuilds/win32-*/**/*",
-      "!**/node_modules/node-pty/third_party/conpty/**/*",
+  it("ships only the native files its own platform loads", () => {
+    const pty = "node_modules/node-pty";
+    const onnx = "node_modules/onnxruntime-node/bin/napi-v6";
+    const files = [
+      `${pty}/prebuilds/win32-x64/pty.node`,
+      `${pty}/third_party/conpty/1.23/win10-x64/OpenConsole.exe`,
+      `${pty}/prebuilds/darwin-arm64/pty.node`,
+      `${onnx}/win32/arm64/onnxruntime_binding.node`,
+      `${onnx}/darwin/arm64/onnxruntime_binding.node`,
+      `${onnx}/darwin/arm64/libonnxruntime.1.dylib`,
+      `${onnx}/darwin/arm64/libonnxruntime.1.30.0.dylib`,
+      `${onnx}/linux/x64/onnxruntime_binding.node`,
+      `${onnx}/linux/x64/libonnxruntime.so.1`,
+      `${onnx}/linux/x64/libonnxruntime_providers_cuda.so`,
+    ];
+    const shipped = (exclusions: ReadonlyArray<string>) =>
+      files.filter((file) => !exclusions.some((glob) => NodePath.matchesGlob(file, glob.slice(1))));
+    assert.deepStrictEqual(shipped(resolveMacFileExclusions("arm64")), [
+      `${pty}/prebuilds/darwin-arm64/pty.node`,
+      `${onnx}/darwin/arm64/onnxruntime_binding.node`,
+      `${onnx}/darwin/arm64/libonnxruntime.1.dylib`,
     ]);
-    assert.deepStrictEqual(LINUX_FILE_EXCLUSIONS, [
-      ...MAC_FILE_EXCLUSIONS,
-      "!**/node_modules/node-pty/prebuilds/darwin-*/**/*",
+    assert.deepStrictEqual(shipped(LINUX_FILE_EXCLUSIONS), [
+      `${onnx}/linux/x64/onnxruntime_binding.node`,
+      `${onnx}/linux/x64/libonnxruntime.so.1`,
     ]);
   });
 

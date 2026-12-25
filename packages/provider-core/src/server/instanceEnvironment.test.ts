@@ -80,6 +80,7 @@ describe("mergeProviderInstanceEnvironment", () => {
       const base = {
         T3CODE_DEV_AUTH_TOKEN: "admin",
         T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN: "relay",
+        T3_SERVICE_LAUNCHER_CONTEXT: "{}",
         PATH: "/bin",
         OPENAI_API_KEY: "provider",
       };
@@ -90,6 +91,7 @@ describe("mergeProviderInstanceEnvironment", () => {
         const env = yield* mergeProviderInstanceEnvironment(overrides, base);
         expect(env.T3CODE_DEV_AUTH_TOKEN).toBeUndefined();
         expect(env.T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN).toBeUndefined();
+        expect(env.T3_SERVICE_LAUNCHER_CONTEXT).toBeUndefined();
         expect(env.PATH).toBe("/bin");
         expect(env.OPENAI_API_KEY).toBe("provider");
         // Effect's spawn merge spreads explicit undefined values over process.env.

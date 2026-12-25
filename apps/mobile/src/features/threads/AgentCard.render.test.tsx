@@ -3,6 +3,7 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import {
   buildCardReplyContext,
   validateAndNormalizeCardInput,
+  type CardLockedState,
   type CardSpec,
 } from "@t3tools/shared/cards";
 import { act, type ReactNode, useLayoutEffect } from "react";
@@ -302,6 +303,39 @@ describe("AgentCard (iPhone React Native)", () => {
     expect(visibleDays).toEqual(weekdays);
   });
 
+  it("can be answered again after its answer was undone", async () => {
+    const card = makeCard({ title: "Merge?", actions: [{ label: "Merge", reply: "Merge it" }] });
+    const show = (lockedState: CardLockedState) =>
+      act(() =>
+        root.render(
+          <AgentCard
+            itemId="item-undone-1"
+            card={card}
+            lockedState={lockedState}
+            environmentId={envId}
+            threadId={threadId}
+            conversationThreadId={threadId}
+            workspaceRoot="/workspace"
+            themeAppearance="dark"
+            messageRunActive={false}
+            canOperateMessage={true}
+            onPressPreview={vi.fn()}
+          />,
+        ),
+      );
+    const merge = () =>
+      Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Merge")!;
+
+    show({ locked: false });
+    await act(async () => merge().click());
+    expect(merge().disabled).toBe(true);
+    show({ locked: true, selectedActionIndex: 0 });
+    expect(merge().disabled).toBe(true);
+
+    show({ locked: false });
+    expect(merge().disabled).toBe(false);
+  });
+
   it("renders all block types, opens known chats and image viewer, and stacks >2 actions", async () => {
     const knownChat = ThreadId.make("thread-known");
     mocks.threads.set(knownChat, { id: knownChat, title: "iOS build", deletedAt: null });
@@ -419,6 +453,7 @@ describe("AgentCard (iPhone React Native)", () => {
           kind: "action",
           actionIndex: 0,
           label: "Ship",
+          reply: "Ship it now.",
         }),
       }),
     );

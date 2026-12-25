@@ -2,6 +2,7 @@ import {
   CHAT_ONLY_WAKE_STREAK_LIMIT,
   isHelperThreadId,
   isProviderNativeSubagentThread,
+  SCHEDULE_PAUSED_CHAT_DELETED,
   type CommandId,
   type EnvironmentId,
   type NeedsYouItem,
@@ -15,9 +16,14 @@ import {
   type ThreadId,
   type UserInputImage,
 } from "@t3tools/contracts";
+import { isDiskFullMessage } from "@t3tools/shared/diskFull";
+import { isRefusedKey } from "@t3tools/shared/refusedKey";
 import * as DateTime from "effect/DateTime";
 
+import { resolveChatStatus } from "./state/chatOrder.ts";
 import type { EnvironmentThreadShell } from "./state/models.ts";
+import { displayThreadTitle } from "./privacy.ts";
+import { formatProviderResetTime, signedOutByRun } from "./providerHealth.ts";
 import { failureNeedsYou, UNOPENED_FAILURE_ATTENTION_MS } from "./state/threadInbox.ts";
 import { effectiveSnoozed } from "./state/threadSettled.ts";
 import { remoteHeldNeedsYouText, remoteLinkPeerName, threadLinksOf } from "./threadLinks.ts";
@@ -61,7 +67,7 @@ export type NeedsYouAction =
       /** The option's picture, shown small above its button. */
       readonly image?: UserInputImage;
     }
-  | { readonly type: "retry"; readonly label: "Retry" }
+  | { readonly type: "retry"; readonly label: "Try again" }
   | { readonly type: "continue"; readonly label: "Continue" }
   | { readonly type: "continue-link"; readonly label: "Continue"; readonly linkId: CommandId }
   | { readonly type: "unlink"; readonly label: "Unlink"; readonly linkId: CommandId }
@@ -101,6 +107,8 @@ export interface NeedsYouRow {
   readonly shell: EnvironmentThreadShell | null;
   readonly scheduledTask: ScheduledTask | null;
   readonly signIn: OutsideAgentSignIn | null;
+  /** On a sign-in row: how many chats stopped because of it. Absent for none. */
+  readonly stoppedChats?: number;
 }
 
 export interface NeedsYouEnvironment {
@@ -166,6 +174,10 @@ const FAILURE_WORDS: Record<string, string> = {
   validation_error: "The provider rejected the request",
 };
 
+/** The agent's own program ended. No connection was lost, and the message says how it ended. */
+const PROGRAM_ENDED =
+  /\b(?:killed by signal|(?:exited|stopped) unexpectedly|stopped before it finished|stopped sending responses|could not read what the agent.s program sent)\b/iu;
+
 /** The error class in plain words; the raw message only when there is no class. */
 export function failureText(shell: Pick<EnvironmentThreadShell, "runtime">): string {
   return failureWords(shell.runtime?.lastErrorClass, shell.runtime?.lastError);
@@ -175,7 +187,17 @@ export function failureWords(
   errorClass: OrchestrationV2ProviderFailureClass | null | undefined,
   lastError: string | null | undefined,
 ): string {
-  const words = errorClass ? FAILURE_WORDS[errorClass] : undefined;
+  if (errorClass === "authentication_error" && isRefusedKey(lastError ?? ""))
+    return "Stopped: the API key was refused";
+  if (isDiskFullMessage(lastError ?? "")) return "Stopped: the disk is full";
+  const words =
+    errorClass &&
+    !(
+      (errorClass === "transport_error" || errorClass === "provider_error") &&
+      PROGRAM_ENDED.test(lastError ?? "")
+    )
+      ? FAILURE_WORDS[errorClass]
+      : undefined;
   if (words) return words;
   const message = lastError?.trim();
   if (!message) return "Failed";
@@ -202,7 +224,8 @@ export function failureWords(
 
 function firstLine(text: string): string {
   const line = text.split("\n").find((part) => part.trim().length > 0) ?? text;
-  return line.length > 240 ? `${line.slice(0, 239)}…` : line;
+  // Never end on the first half of an emoji.
+  return line.length > 240 ? `${line.slice(0, 239).replace(/[\uD800-\uDBFF]$/u, "")}…` : line;
 }
 
 function epochMs(value: string | null | undefined): number | null {
@@ -339,7 +362,7 @@ function subagentFailureNeedsYou(
   lead: EnvironmentThreadShell | null,
   now: number,
 ): boolean {
-  if (shell.runtime?.status !== "failed") return false;
+  if (shell.runtime?.status !== "failed" || shell.runtime.retryAt !== undefined) return false;
   const failedAt = epochMs(shell.latestRun?.completedAt ?? shell.updatedAt);
   if (failedAt === null || now - failedAt >= UNOPENED_FAILURE_ATTENTION_MS) return false;
   const visitedAt = epochMs(shell.lastVisitedAt);
@@ -390,8 +413,8 @@ export function needsYouEnvironmentRows(
       openThreadId: shell.id,
       ...row,
       threadId: shell.id,
-      title: shell.title,
-      leadTitle: lead?.title ?? null,
+      title: displayThreadTitle(shell.title),
+      leadTitle: lead && displayThreadTitle(lead.title),
       providerInstanceId: shell.providerInstanceId,
       shell,
     };
@@ -429,7 +452,7 @@ export function needsYouEnvironmentRows(
           kind: "remote-held",
           threadId: shell.id,
           openThreadId: shell.id,
-          title: shell.title,
+          title: displayThreadTitle(shell.title),
           providerInstanceId: null,
           text: remoteHeldNeedsYouText(remote.heldCount ?? 0, name),
           since: now,
@@ -464,7 +487,7 @@ export function needsYouEnvironmentRows(
           kind: "link-paused",
           threadId: shell.id,
           openThreadId: null,
-          title: `“${shell.title}” and “${peer.title}” are only talking`,
+          title: `“${displayThreadTitle(shell.title)}” and “${displayThreadTitle(peer.title)}” are only talking`,
           providerInstanceId: null,
           text: `Paused after ${CHAT_ONLY_WAKE_STREAK_LIMIT} messages with no work in between.`,
           since: epochMs(link.pausedAt) ?? now,
@@ -538,6 +561,8 @@ export function needsYouEnvironmentRows(
         );
         break;
       case "plan":
+        // The agent is at work again, as `chatNeedsYou` has it.
+        if (resolveChatStatus(shell) === "working") break;
         rows.push(
           chatRow(shell, {
             key,
@@ -584,25 +609,51 @@ export function needsYouEnvironmentRows(
     environment.items === null
       ? null
       : new Set(environment.items.filter((item) => item.kind === "plan").map((i) => i.threadId));
+  const signedOut = environment.providers.filter(
+    (provider) =>
+      provider.enabled &&
+      provider.installed &&
+      (provider.auth.status === "unauthenticated" || signedOutByRun(provider) !== null),
+  );
+  // One sign-in fixes them all, so its row counts these chats instead of one row for each.
+  const stoppedBySignOut = new Map(
+    signedOut.map((provider) => [provider.instanceId, { chats: 0, lastAt: 0 }]),
+  );
   for (const shell of environment.shells) {
     if (!live(shell)) continue;
-    if (
+    const failed =
       failureNeedsYou(shell, now) ||
-      (isSubagent(shell) && subagentFailureNeedsYou(shell, leadShell(shell, byId), now))
-    ) {
+      (isSubagent(shell) && subagentFailureNeedsYou(shell, leadShell(shell, byId), now));
+    const stopped =
+      shell.runtime?.lastErrorClass === "authentication_error" &&
+      !isRefusedKey(shell.runtime.lastError ?? "")
+        ? stoppedBySignOut.get(shell.providerInstanceId)
+        : undefined;
+    const failedAt = failed
+      ? (epochMs(shell.latestRun?.completedAt ?? shell.updatedAt) ?? now)
+      : now;
+    if (failed && stopped !== undefined) {
+      stopped.chats++;
+      stopped.lastAt = Math.max(stopped.lastAt, failedAt);
+    } else if (failed) {
       const limited = shell.runtime?.lastErrorClass === "usage_limit";
       rows.push(
         chatRow(shell, {
           key: `${environmentId}:failed:${shell.id}:${shell.latestRun?.runId ?? ""}`,
           kind: "failed",
           text: failureText(shell),
-          since: epochMs(shell.latestRun?.completedAt ?? shell.updatedAt) ?? now,
+          since: failedAt,
           resetsAt: limited ? epochMs(shell.runtime?.usageLimitResetAt) : null,
-          actions: retryable(shell, now) ? [{ type: "retry", label: "Retry" }, OPEN] : [OPEN],
+          actions: retryable(shell, now) ? [{ type: "retry", label: "Try again" }, OPEN] : [OPEN],
         }),
       );
     }
-    if (shell.hasActionableProposedPlan && listedPlans !== null && !listedPlans.has(shell.id)) {
+    if (
+      shell.hasActionableProposedPlan &&
+      resolveChatStatus(shell) !== "working" &&
+      listedPlans !== null &&
+      !listedPlans.has(shell.id)
+    ) {
       // The server's list is behind the shell for a moment; show the plan anyway.
       rows.push(
         chatRow(shell, {
@@ -616,18 +667,19 @@ export function needsYouEnvironmentRows(
     }
   }
 
-  for (const provider of environment.providers) {
-    if (!provider.enabled || !provider.installed || provider.auth.status !== "unauthenticated")
-      continue;
+  for (const provider of signedOut) {
+    const { chats: stopped, lastAt } = stoppedBySignOut.get(provider.instanceId)!;
     // Only when it blocks work: a chat on it still waits to go on.
-    const blocked = environment.shells.some(
-      (shell) =>
-        live(shell) &&
-        !isSubagent(shell) &&
-        shell.providerInstanceId === provider.instanceId &&
-        shell.settledOverride !== "settled" &&
-        shell.settledAt === null,
-    );
+    const blocked =
+      stopped > 0 ||
+      environment.shells.some(
+        (shell) =>
+          live(shell) &&
+          !isSubagent(shell) &&
+          shell.providerInstanceId === provider.instanceId &&
+          shell.settledOverride !== "settled" &&
+          shell.settledAt === null,
+      );
     if (!blocked) continue;
     rows.push({
       ...base,
@@ -637,26 +689,36 @@ export function needsYouEnvironmentRows(
       openThreadId: null,
       title: providerTitle(environment.providers, provider.instanceId),
       providerInstanceId: provider.instanceId,
-      text: "Needs you to sign in",
-      since: epochMs(provider.checkedAt) ?? now,
+      text:
+        stopped === 0
+          ? "Needs you to sign in"
+          : `Needs you to sign in. ${stopped} ${stopped === 1 ? "chat" : "chats"} stopped.`,
+      // The account keeps the time it was first found signed out; a chat can stop days later.
+      since:
+        stopped > 0
+          ? lastAt
+          : (epochMs(signedOutByRun(provider)?.occurredAt ?? provider.checkedAt) ?? now),
       actions: [{ type: "sign-in", label: "Sign in" }],
+      ...(stopped === 0 ? {} : { stoppedChats: stopped }),
     });
   }
 
   for (const task of environment.scheduledTasks) {
-    if (!task.enabled || task.lastRunStatus !== "failed") continue;
+    // One that turned itself off is told once, and waits to be moved to another chat or deleted.
+    const pausedItself = !task.enabled && task.lastRunError === SCHEDULE_PAUSED_CHAT_DELETED;
+    if ((!task.enabled && !pausedItself) || task.lastRunStatus !== "failed") continue;
     const shell = task.threadId === null ? undefined : byId.get(String(task.threadId));
     rows.push({
       ...base,
       key: `${environmentId}:task:${task.id}:${task.lastRunAt ?? ""}`,
       kind: "scheduled-task",
       threadId: task.threadId,
-      openThreadId: task.threadId,
+      openThreadId: pausedItself ? null : task.threadId,
       title: task.title,
       providerInstanceId: null,
       text: task.lastRunError ? firstLine(task.lastRunError) : "Its last run failed",
       since: epochMs(task.lastRunAt) ?? now,
-      actions: [{ type: "run-now", label: "Run now" }, OPEN],
+      actions: pausedItself ? [OPEN] : [{ type: "run-now", label: "Run now" }, OPEN],
       shell: shell ?? null,
       scheduledTask: task,
     });
@@ -709,6 +771,12 @@ export function needsYouDetailText(row: Pick<NeedsYouRow, "kind" | "item" | "tex
   return row.kind === "link-paused" ? row.text : `${needsYouKindLabel(row)} · ${row.text}`;
 }
 
+/** When a limited row's allowance is back; a weekly limit's names its day. */
+export function needsYouResetLabel(resetsAt: number, now: number): string {
+  if (resetsAt <= now) return "Limit has reset";
+  return `Resets ${formatProviderResetTime(DateTime.formatIso(DateTime.makeUnsafe(resetsAt)), now)}`;
+}
+
 /** The Link command a pause row's Continue or Unlink sends, or null for any other action. */
 export function needsYouLinkCommand(
   row: Pick<NeedsYouRow, "threadId">,
@@ -756,12 +824,16 @@ export function buildNeedsYouRows(
 /**
  * Rows the person just acted on stay hidden until the next list no longer has
  * them, so a row leaves at once instead of waiting for the server round trip.
+ * A held-messages row knows only how many wait, so the next message brings its key back: it
+ * leaves with that number instead.
  */
 export function withoutResolved(
   rows: ReadonlyArray<NeedsYouRow>,
   resolved: ReadonlySet<string>,
 ): ReadonlyArray<NeedsYouRow> {
-  return resolved.size === 0 ? rows : rows.filter((row) => !resolved.has(row.key));
+  return resolved.size === 0
+    ? rows
+    : rows.filter((row) => row.kind === "remote-held" || !resolved.has(row.key));
 }
 
 /** "4m", "2h", "3d": how long a row has waited, in the same short form as other chat times. */

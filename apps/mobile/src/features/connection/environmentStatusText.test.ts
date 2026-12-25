@@ -20,7 +20,7 @@ function compatibilityMessage(serverProtocolVersion: number): string {
 
 describe("environment status text", () => {
   it.each([
-    ["a newer server", ORCHESTRATION_PROTOCOL_VERSION + 1, "Update your app"],
+    ["a newer server", ORCHESTRATION_PROTOCOL_VERSION + 1, "Update SSHCode on this device"],
     ["an older server", ORCHESTRATION_PROTOCOL_VERSION - 1, "Update SSHCode on Studio Mac"],
   ])("tells the user what to update for %s", (_, serverProtocolVersion, guidance) => {
     const text = environmentStatusText({

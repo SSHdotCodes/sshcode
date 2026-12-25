@@ -1,3 +1,7 @@
+import {
+  allowedPullRequestMergeMethods,
+  canPerformPullRequestAction,
+} from "@t3tools/client-runtime/pull-request-actions";
 import { useAtomRefresh, useAtomSet, useAtomValue } from "@effect/atom-react";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { PullRequestDetail, PullRequestMergeMethod } from "@t3tools/contracts";
@@ -12,17 +16,12 @@ import { MaterialIconButton } from "../../components/MaterialIconButton";
 import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../state/preferences";
 import { composerPullRequests } from "../../state/pull-requests";
 import { useAtomCommand } from "../../state/use-atom-command";
-import {
-  allowedMergeMethods,
-  canPerformPullRequestAction,
-  mergeUnavailableReason,
-  MERGE_CONFLICT_REASON,
-  MERGE_METHODS,
-} from "./pullRequestActions";
+import { mergeUnavailableReason, MERGE_CONFLICT_REASON, MERGE_METHODS } from "./pullRequestActions";
 import { pullRequestStackMerge, singlePullRequestMergeAllowed } from "./pullRequestStack";
 import { pullRequestTarget, type PullRequestParams } from "./usePullRequestDiff";
 import { usePullRequestPermissions } from "./usePullRequestPermissions";
 import type { PullRequestStackState } from "./usePullRequestStack";
+import { pullRequestFailureText } from "./pullRequestFailure";
 
 export function PullRequestMergeControls(props: {
   readonly pr: PullRequestDetail;
@@ -40,7 +39,7 @@ export function PullRequestMergeControls(props: {
   const [selectedMethod, setSelectedMethod] = useState<PullRequestMergeMethod | null>(null);
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
-  const methods = allowedMergeMethods(pr);
+  const methods = allowedPullRequestMergeMethods(pr);
   const preferred =
     selectedMethod ??
     (AsyncResult.isSuccess(preferences) ? preferences.value.pullRequestMergeMethod : undefined) ??
@@ -101,6 +100,7 @@ export function PullRequestMergeControls(props: {
         input: {
           ...target.input,
           action,
+          ...(action !== "disable-auto-merge" && pr.headSha ? { expectedHeadSha: pr.headSha } : {}),
           ...(action === "merge" && method && stack.stack && scope
             ? {
                 stackNumber: stack.stack.number,
@@ -112,7 +112,7 @@ export function PullRequestMergeControls(props: {
                   resolveMergeMethod: (fresh) => {
                     if (
                       !canPerformPullRequestAction(fresh, "merge") ||
-                      !allowedMergeMethods(fresh).includes(method)
+                      !allowedPullRequestMergeMethods(fresh).includes(method)
                     )
                       throw new Error("The pull request changed. Refresh before merging.");
                     return method;
@@ -125,10 +125,7 @@ export function PullRequestMergeControls(props: {
       });
       if (response._tag === "Failure") throw squashAtomCommandFailure(response);
     } catch (cause) {
-      Alert.alert(
-        "Couldn't complete the merge action",
-        cause instanceof Error ? cause.message : "Try again.",
-      );
+      Alert.alert("Couldn't complete the merge action", pullRequestFailureText(cause));
     } finally {
       // A stack can partly merge before the provider reports a failure.
       refreshDetail();

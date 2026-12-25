@@ -14,6 +14,7 @@ import { GlassSurface } from "../../components/GlassSurface";
 import { NativeHeaderToolbar, NativeStackScreenOptions } from "../../native/StackHeader";
 import { relativeTime } from "../../lib/time";
 import { composerPullRequests } from "../../state/pull-requests";
+import { sendOnce } from "../../state/sendOnce";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useEnvironmentQuery } from "../../state/query";
 import { PullRequestMarkdown, PullRequestMarkdownRepository } from "./PullRequestMarkdown";
@@ -21,6 +22,7 @@ import { PullRequestAvatar } from "./PullRequestPresentation";
 import { pullRequestTarget, type PullRequestParams } from "./usePullRequestDiff";
 import { usePullRequestPermissions } from "./usePullRequestPermissions";
 import { pullRequestReviewKey } from "./pullRequestReviewDrafts";
+import { pullRequestFailureText } from "./pullRequestFailure";
 
 export function PullRequestDiscussionScreen({
   route,
@@ -66,9 +68,7 @@ function Discussion({ params }: { params: PullRequestParams & { readonly discuss
     try {
       await run();
     } catch (cause) {
-      setError(
-        cause instanceof Error ? cause.message : "The provider could not complete this action.",
-      );
+      setError(pullRequestFailureText(cause, "The provider could not complete this action."));
     } finally {
       pending.current = false;
       setBusy(false);
@@ -78,10 +78,13 @@ function Discussion({ params }: { params: PullRequestParams & { readonly discuss
     operation(async () => {
       if (!permissions.canReply || !body.trim() || !thread) return;
       const submitted = body;
-      const response = await reply({
-        ...target,
-        input: { ...target.input, threadId: thread.id, body: submitted },
-      });
+      const words = ["reply", target, thread.id, submitted];
+      const response = await sendOnce(words, (clientRequestId) =>
+        reply({
+          ...target,
+          input: { ...target.input, clientRequestId, threadId: thread.id, body: submitted },
+        }),
+      );
       if (response._tag === "Failure") throw squashAtomCommandFailure(response);
       setBody((current) => (current === submitted ? "" : current));
       setNotice("Reply posted.");
@@ -120,6 +123,7 @@ function Discussion({ params }: { params: PullRequestParams & { readonly discuss
     <PullRequestMarkdownRepository
       params={params}
       value={detail.data?.provider === "github" ? detail.data.url : null}
+      url={detail.data?.url}
     >
       <KeyboardAvoidingView automaticOffset behavior="height" className="flex-1 bg-screen">
         <NativeStackScreenOptions

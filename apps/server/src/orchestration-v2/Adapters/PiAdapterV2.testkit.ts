@@ -25,6 +25,7 @@ import {
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -442,6 +443,16 @@ function makePiReplaySpawner(
   );
 }
 
+/** The files the recorded Pi wrote. The adapter looks whether one is still there. */
+const layerRecordedSessionFiles = Layer.effect(
+  FileSystem.FileSystem,
+  Effect.map(FileSystem.FileSystem, (fileSystem) => ({
+    ...fileSystem,
+    exists: (file: string) =>
+      file.startsWith("/pi-sessions/") ? Effect.succeed(true) : fileSystem.exists(file),
+  })),
+).pipe(Layer.provide(NodeServices.layer));
+
 /**
  * Registry with the real Pi driver on the given spawner. The recorder passes a
  * spawner that tees a live `pi`; replay passes the transcript-backed one. The
@@ -469,7 +480,7 @@ export function layer<E, R>(input: {
     Layer.provide(
       Layer.mergeAll(
         TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
-        NodeServices.layer,
+        Layer.merge(NodeServices.layer, layerRecordedSessionFiles),
         IdAllocator.layer,
       ),
     ),

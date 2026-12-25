@@ -7,6 +7,7 @@ import {
   CheckpointScopeId,
   NodeId,
   PlanId,
+  PROVIDER_WAIT_CODE,
   ProviderInstanceId,
   ProviderThreadId,
   RunAttemptId,
@@ -20,10 +21,14 @@ import {
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import type { ThreadRuntimeSummary } from "@t3tools/client-runtime/state/shell";
-import { deriveMessagesTimelineRows } from "./components/chat/MessagesTimeline.logic";
+import {
+  deriveMessagesTimelineRows,
+  workEntryDisplayLabel,
+} from "./components/chat/MessagesTimeline.logic";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
+import { findLatestProposedPlan } from "@t3tools/client-runtime/state/proposed-plan";
 import {
   deriveActivePlanState,
   deriveCanInterruptRunningThread,
@@ -31,7 +36,6 @@ import {
   deriveTimelineEntriesFromVisibleTurnItemsWithState,
   deriveRevertTurnCountByUserMessageId,
   derivePhase,
-  findLatestProposedPlan,
   isLatestRunSettled,
   selectHandoffImageResources,
   selectMessageImageResources,
@@ -169,7 +173,7 @@ describe("V2 session presentation", () => {
           scheduledAt: null,
         },
       }).detail,
-    ).toContain("retry manually");
+    ).toContain("Send a message to try this model again.");
 
     expect(
       providerErrorPresentation({
@@ -227,6 +231,59 @@ describe("V2 session presentation", () => {
         completedAt: now,
       }),
     ).toMatchObject({ label: "Provider error after 10/10 retries" });
+  });
+
+  it("shows a silent provider as a wait and not as an error", () => {
+    const now = DateTime.makeUnsafe("2026-06-20T00:00:00.000Z");
+    const entryOf = (
+      status: "running" | "completed" | "failed",
+      message: string,
+      code: string | null = PROVIDER_WAIT_CODE,
+    ) => {
+      const item = {
+        id: TurnItemId.make("item-quiet"),
+        threadId: ThreadId.make("thread-quiet"),
+        runId: RunId.make("run-quiet"),
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status,
+        title: "Waiting for the provider",
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+        type: "error",
+        failure: { class: "provider_error", message, code, retryable: null },
+      } satisfies Extract<OrchestrationV2TurnItem, { readonly type: "error" }>;
+      const [entry] = deriveTimelineEntriesFromVisibleTurnItems({
+        visibleTurnItems: [
+          {
+            item,
+            position: 0,
+            visibility: "local",
+            sourceThreadId: item.threadId,
+            sourceItemId: item.id,
+          },
+        ],
+        optimisticMessages: [],
+      });
+      if (entry?.kind !== "work") throw new Error("Expected provider work");
+      return entry.entry;
+    };
+    const waiting = entryOf("running", "The provider has sent nothing for over a minute.");
+    expect(waiting.sourceActivityKind).not.toBe("runtime.error");
+    expect(workEntryDisplayLabel(waiting, undefined)).toBe(
+      "The provider has sent nothing for over a minute.",
+    );
+    const answered = entryOf("completed", "The provider answered after 1m 30s.");
+    expect(answered.sourceActivityKind).not.toBe("runtime.error");
+    expect(workEntryDisplayIndicatesToolFailure(answered)).toBe(false);
+    // Any other row without a retry stays a notice of its own, also once it is over.
+    for (const status of ["completed", "failed"] as const)
+      expect(entryOf(status, "It broke.", null).sourceActivityKind).toBe("runtime.error");
   });
 
   it("selects the latest proposed plan for a run", () => {
@@ -1720,6 +1777,46 @@ describe("incremental v2 timeline entries", () => {
     };
     expect(deriveTimelineEntriesFromVisibleTurnItemsWithState(streamedInput, next).entries).toEqual(
       deriveTimelineEntriesFromVisibleTurnItems(streamedInput),
+    );
+  });
+
+  it("drops the restart notice when the row that resumed the turn is added", () => {
+    const fixture = makeStreamingTimelineFixture();
+    const base = fixture.visibleTurnItems.find((row) => row.item.type === "dynamic_tool")!;
+    const cutRunId = RunId.make("run-cut");
+    const row = (index: number, item: Partial<OrchestrationV2TurnItem>) =>
+      ({ ...base, position: 100 + index, item: { ...base.item, ...item } }) as typeof base;
+    const input = {
+      visibleTurnItems: [
+        ...fixture.visibleTurnItems,
+        row(0, {
+          type: "system_notice",
+          id: TurnItemId.make("turn-item:run:run-cut:signal:server-restart"),
+          runId: cutRunId,
+          message: "The server shut down before this turn finished.",
+        }),
+      ],
+      optimisticMessages: [],
+    };
+    const previous = deriveTimelineEntriesFromVisibleTurnItemsWithState(input);
+    expect(previous.entries.at(-1)!.id).toContain("server-restart");
+    const nextInput = {
+      ...input,
+      visibleTurnItems: [
+        ...input.visibleTurnItems,
+        row(1, {
+          type: "notification",
+          id: TurnItemId.make(
+            `turn-item:message:${encodeURIComponent("message:restart-continuation:run-cut")}`,
+          ),
+          source: { kind: "system" },
+          outcome: "updated",
+          summary: "SSHCode restarted and resumed this turn",
+        }),
+      ],
+    };
+    expect(deriveTimelineEntriesFromVisibleTurnItemsWithState(nextInput, previous).entries).toEqual(
+      deriveTimelineEntriesFromVisibleTurnItems(nextInput),
     );
   });
 

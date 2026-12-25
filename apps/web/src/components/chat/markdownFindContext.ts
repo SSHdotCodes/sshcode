@@ -5,6 +5,12 @@ import { createContext, useCallback } from "react";
 export const MarkdownFindContext = createContext(false);
 
 /**
+ * The sections of a chat's answers the reader opened or closed. A long chat
+ * drops rows that scroll away, and a section must come back as it was left.
+ */
+export const MarkdownToggledSectionsContext = createContext<Set<string> | null>(null);
+
+/**
  * Find dispatches `beforematch` on hidden or clipped ancestors of the selected
  * match, like the browser's own find-in-page. `onReveal` must be stable.
  */

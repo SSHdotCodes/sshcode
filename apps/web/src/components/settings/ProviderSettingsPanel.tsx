@@ -1,3 +1,4 @@
+import { usePrivacyMode, usePrivateComputers } from "../../hooks/usePrivacyMode";
 import { SettingsGroup } from "./SettingsGroup";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import {
@@ -8,7 +9,6 @@ import {
 import { useEnvironmentScope, readEnvironmentScope } from "../../state/session";
 import { useAtomValue } from "@effect/atom-react";
 import { connectionStatusTitle } from "@t3tools/client-runtime/connection";
-import { safeErrorLogAttributes } from "@t3tools/client-runtime/errors";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -43,6 +43,7 @@ import * as Result from "effect/Result";
 import { PlusIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
+import { requestConfirmDialog } from "../../confirmDialog";
 import { isDesktopLocalConnectionTarget } from "../../connection/desktopLocal";
 import {
   useEnvironmentSettings,
@@ -85,13 +86,7 @@ import {
   EmptyTitle,
 } from "../ui/empty";
 import { ListState } from "../ui/list-state";
-import {
-  NumberField,
-  NumberFieldDecrement,
-  NumberFieldGroup,
-  NumberFieldIncrement,
-  NumberFieldInput,
-} from "../ui/number-field";
+import { IntervalSecondsField } from "./IntervalSecondsField";
 import { ScrollArea } from "../ui/scroll-area";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -99,6 +94,7 @@ import { stackedThreadToast, toastManager } from "../ui/toast";
 import { AddProviderInstanceDialog } from "./AddProviderInstanceDialog";
 import { ExpandableText } from "./ExpandableText";
 import { ProviderInstanceCard } from "./ProviderInstanceCard";
+import { deriveProviderSettingsFields } from "./ProviderSettingsForm";
 import { UsageProviderSettings } from "./UsageProviderSettings";
 import { SharedKeysSettings } from "./SharedKeysSettings";
 import { ApiKeysSettings } from "./ApiKeysSettings";
@@ -112,7 +108,6 @@ import {
   backgroundActivityOverrideSettings,
   buildProviderInstanceUpdatePatch,
   durationToSeconds,
-  normalizeIntervalSeconds,
   PROVIDER_HEALTH_INTERVAL_STEP_SECONDS,
 } from "./SettingsPanels.logic";
 import {
@@ -147,6 +142,20 @@ function providerConfigString(config: unknown, key: string): string | null {
   if (config === null || typeof config !== "object") return null;
   const value = (config as Record<string, unknown>)[key];
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+/** Whether a reset would erase a key or password that is saved only here. A shared key stays. */
+function savesOwnSecret(instance: ProviderInstanceConfig): boolean {
+  const definition = providerClients.get(instance.driver);
+  return (
+    (instance.environment ?? []).some(
+      (variable) => variable.sensitive && variable.sharedKey === undefined,
+    ) ||
+    (definition !== undefined &&
+      deriveProviderSettingsFields(definition).some(
+        (field) => field.secret && providerConfigString(instance.config, field.key) !== null,
+      ))
+  );
 }
 
 const PROVIDER_SETTINGS = providerClients.definitions.map((definition) => ({
@@ -185,12 +194,15 @@ function ProviderLastChecked({ lastCheckedAt }: { lastCheckedAt: string | null }
   );
 }
 
-function providerEnvironmentDetail(environment: EnvironmentPresentation): string {
-  if (environment.entry.target._tag === "PrimaryConnectionTarget") return "Primary device";
+function providerEnvironmentDetail(
+  environment: EnvironmentPresentation,
+  hideNames: boolean,
+): string {
+  if (environment.entry.target._tag === "PrimaryConnectionTarget") return "This computer";
   if (environment.relayManaged) return "T3 Connect";
   if (environment.entry.target._tag === "SshConnectionTarget") return "SSH";
-  if (isDesktopLocalConnectionTarget(environment.entry.target)) return "Local device";
-  return environment.displayUrl ?? "Remote device";
+  if (isDesktopLocalConnectionTarget(environment.entry.target)) return "On this computer";
+  return (hideNames ? null : environment.displayUrl) ?? "Another computer";
 }
 
 // Shared by the editor grid and the placeholder states so switching devices
@@ -253,7 +265,7 @@ function EnvironmentUnavailablePlaceholder({
   const title = isLoading
     ? "Loading provider settings"
     : access.kind === "error"
-      ? "Could not connect to this device"
+      ? "Could not connect to this computer"
       : "Provider settings are unavailable";
   // Keep the description to a short status; the raw failure can be a
   // multi-paragraph CLI dump, so it goes below, clamped and expandable.
@@ -309,7 +321,9 @@ export function ProviderSettingsPanel(target: ProviderSettingsTarget) {
 }
 
 function ProviderSettingsPanelContent(target: ProviderSettingsTarget) {
-  const { environments, isReady } = useEnvironments();
+  const { environments: catalog, isReady } = useEnvironments();
+  const environments = usePrivateComputers(catalog);
+  const hideNames = usePrivacyMode();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const searchTargetId = useSettingsSearchTargetId();
   const options = useMemo(
@@ -387,7 +401,7 @@ function ProviderSettingsPanelContent(target: ProviderSettingsTarget) {
     !target.scoped && !onlyPrimaryDevice && options.length > 0 ? (
       <ScrollArea radius="none" hideScrollbars scrollFade className="h-11 min-w-0 flex-1">
         <ToggleGroup
-          aria-label="Devices"
+          aria-label="Computers"
           variant="segmented"
           className="my-2"
           value={effectiveEnvironmentId ? [effectiveEnvironmentId] : []}
@@ -398,7 +412,7 @@ function ProviderSettingsPanelContent(target: ProviderSettingsTarget) {
         >
           {options.map((environment) => {
             const machine = resolveEnvironmentMachineKind(environment.serverConfig);
-            const detail = providerEnvironmentDetail(environment);
+            const detail = providerEnvironmentDetail(environment, hideNames);
             const statusText = connectionStatusTitle(environment.connection);
             return (
               <Tooltip key={environment.environmentId}>
@@ -439,14 +453,14 @@ function ProviderSettingsPanelContent(target: ProviderSettingsTarget) {
         <ProviderSettingsPlaceholder
           deviceTabs={deviceTabs}
           icon={<EnvironmentMachineIcon kind={resolveEnvironmentMachineKind(null)} />}
-          title="Device unavailable"
-          description="Reconnect this device to set up its provider, or select another device."
+          title="Computer unavailable"
+          description="Reconnect this computer to set up its provider, or select another one."
         />
       ) : null}
       {options.length === 0 && !targetEnvironmentMissing ? (
         <ProviderSettingsPlaceholder
           icon={<EnvironmentMachineIcon kind={resolveEnvironmentMachineKind(null)} />}
-          title={isReady ? "No connected devices" : "Loading devices"}
+          title={isReady ? "No connected computers" : "Loading computers"}
           description={
             isReady
               ? "Connect a computer before configuring providers."
@@ -540,24 +554,35 @@ function AccessGatedProviderSettings({
     hasServerConfig: environment.serverConfig !== null,
     operateAccess,
   });
-  if (access.kind !== "editable" && access.kind !== "read-only") {
-    return (
-      <EnvironmentUnavailablePlaceholder
-        environment={environment}
-        access={access}
-        deviceTabs={deviceTabs}
-      />
-    );
+  const unavailable = access.kind === "editable" || access.kind === "read-only" ? null : access;
+  // Null until the settings were shown once. After that they wait behind the notice while the
+  // connection is lost: the picked provider, an open dialog and what is half typed stay.
+  const [readOnly, setReadOnly] = useState<boolean | null>(null);
+  if (unavailable === null && readOnly !== (access.kind === "read-only")) {
+    setReadOnly(access.kind === "read-only");
   }
   return (
-    <EnvironmentProviderSettings
-      environmentId={environment.environmentId}
-      environmentLabel={environment.label}
-      readOnly={access.kind === "read-only"}
-      deviceTabs={deviceTabs}
-      targetInstanceId={targetInstanceId}
-      projectIds={projectIds}
-    />
+    <>
+      {unavailable !== null ? (
+        <EnvironmentUnavailablePlaceholder
+          environment={environment}
+          access={unavailable}
+          deviceTabs={deviceTabs}
+        />
+      ) : null}
+      {readOnly !== null ? (
+        <div className={unavailable === null ? "contents" : "hidden"}>
+          <EnvironmentProviderSettings
+            environmentId={environment.environmentId}
+            environmentLabel={environment.label}
+            readOnly={readOnly}
+            deviceTabs={deviceTabs}
+            targetInstanceId={targetInstanceId}
+            projectIds={projectIds}
+          />
+        </div>
+      ) : null}
+    </>
   );
 }
 
@@ -709,10 +734,11 @@ export function EnvironmentProviderSettings({
       refreshingRef.current = false;
       setIsRefreshingProviders(false);
       if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-        console.warn("Failed to refresh providers", {
-          operation: "refresh-providers",
-          environmentId,
-          ...safeErrorLogAttributes(squashAtomCommandFailure(result)),
+        const error = squashAtomCommandFailure(result);
+        toastManager.add({
+          type: "error",
+          title: "Could not check the providers",
+          description: error instanceof Error ? error.message : "Try again.",
         });
       }
     })();
@@ -968,10 +994,18 @@ export function EnvironmentProviderSettings({
     }
   };
 
-  const resetDefaultInstance = async (instanceId: ProviderInstanceId) => {
+  const resetDefaultInstance = async (row: InstanceRow, name: string) => {
+    // Nothing brings back a key typed here, so only then it asks first.
+    if (savesOwnSecret(row.instance)) {
+      const message = `Reset ${name}?\nIts saved keys are removed too.`;
+      const confirmed =
+        (await requestConfirmDialog(message, { variant: "destructive" })) ??
+        window.confirm(message);
+      if (!confirmed) return;
+    }
     const result = await persistProviderInstance({
       operation: "remove",
-      instanceId,
+      instanceId: row.instanceId,
     });
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
@@ -1146,7 +1180,7 @@ export function EnvironmentProviderSettings({
           mode === "editor" && row.isDefault && row.isDirty ? (
             <SettingResetButton
               label={`${resetLabel} provider settings`}
-              onClick={() => resetDefaultInstance(row.instanceId)}
+              onClick={() => resetDefaultInstance(row, resetLabel)}
             />
           ) : null
         }
@@ -1320,7 +1354,10 @@ export function EnvironmentProviderSettings({
                     className="flex w-full cursor-pointer items-center gap-3 px-3 py-3 text-left text-sm text-muted-foreground transition-colors outline-none hover:bg-sidebar-row-hover hover:text-foreground focus-visible:bg-sidebar-row-hover focus-visible:text-foreground sm:px-4"
                     onClick={() => setIsAddInstanceDialogOpen(true)}
                   >
-                    <PlusIcon className="size-4 shrink-0" />
+                    {/* As wide as a provider's logo, so the words start under the names. */}
+                    <span className="flex size-5 shrink-0 items-center justify-center">
+                      <PlusIcon className="size-4" />
+                    </span>
                     Add provider
                   </button>
                 ) : null}
@@ -1377,13 +1414,12 @@ export function EnvironmentProviderSettings({
             <span className="inline-flex items-center gap-1.5">
               {searchableSetting("provider-health-check-interval").title}
               <PolicyTooltip>
-                This interval is configured here, then the shared Background activity policy decides
-                whether provider probes may run when the timer fires. Custom intervals appear as
-                Advanced in General settings.
+                Background activity in General decides whether a check that is due may run. Your own
+                interval shows there as Advanced.
               </PolicyTooltip>
             </span>
           }
-          description="Refresh provider status, versions, and models in the background. Set to 0 to disable."
+          description="Refresh provider status, versions, and models in the background. 0 turns it off."
           resetAction={
             providerHealthRefreshIntervalSeconds !== defaultProviderHealthRefreshIntervalSeconds ? (
               <span
@@ -1414,33 +1450,20 @@ export function EnvironmentProviderSettings({
                 !canWriteSettings && "opacity-50 select-none",
               )}
             >
-              <NumberField
+              <IntervalSecondsField
+                label="Provider health check interval"
                 value={providerHealthRefreshIntervalSeconds}
-                min={0}
                 step={PROVIDER_HEALTH_INTERVAL_STEP_SECONDS}
-                size="sm"
-                className="w-32"
-                onValueChange={(value) =>
+                onCommit={(seconds) =>
                   updateSettings(
                     backgroundActivityOverrideSettings(
                       settings.backgroundActivity,
                       resolvedBackgroundActivity,
-                      {
-                        providerHealthRefreshInterval: Duration.seconds(
-                          normalizeIntervalSeconds(value),
-                        ),
-                      },
+                      { providerHealthRefreshInterval: Duration.seconds(seconds) },
                     ),
                   )
                 }
-              >
-                <NumberFieldGroup>
-                  <NumberFieldDecrement aria-label="Decrease provider health check interval" />
-                  <NumberFieldInput aria-label="Provider health check interval in seconds" />
-                  <NumberFieldIncrement aria-label="Increase provider health check interval" />
-                </NumberFieldGroup>
-              </NumberField>
-              <span className="text-xs text-muted-foreground">seconds</span>
+              />
             </div>
           }
         />

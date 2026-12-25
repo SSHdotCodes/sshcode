@@ -19,6 +19,25 @@ describe("source control presentation", () => {
     });
   });
 
+  it("recognizes GitHub's SSH address for networks that block port 22", () => {
+    expect(
+      detectSourceControlProviderFromRemoteUrl("ssh://git@ssh.github.com:443/team/repo.git"),
+    ).toEqual({ kind: "github", name: "GitHub", baseUrl: "https://github.com" });
+    expect(
+      detectSourceControlProviderFromRemoteUrl("git@ssh.github.example.com:team/repo.git"),
+    ).toMatchObject({ name: "GitHub Self-Hosted", baseUrl: "https://ssh.github.example.com" });
+  });
+
+  it.each([
+    ["ssh://git@ssh.github.com:443/acme/web.git", "GitHub", "https://github.com"],
+    ["git@github.com-work:acme/web.git", "GitHub", "https://github.com"],
+    ["git@gitlab.com-work:acme/web.git", "GitLab", "https://gitlab.com"],
+    ["git@bitbucket.org-work:acme/web.git", "Bitbucket", "https://bitbucket.org"],
+    ["git@github.com-evil.test:acme/web.git", "GitHub Self-Hosted", "https://github.com-evil.test"],
+  ])("asks the host itself about a remote reached as %s", (remote, name, baseUrl) => {
+    expect(detectSourceControlProviderFromRemoteUrl(remote)).toMatchObject({ name, baseUrl });
+  });
+
   it("uses merge request terminology for GitLab", () => {
     expect(getChangeRequestTerminologyForKind(SourceControlProviderKind.make("gitlab"))).toEqual({
       shortLabel: "MR",

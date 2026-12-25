@@ -28,6 +28,7 @@ import {
   type ModelRouteRef,
   type ModelRouteSource,
 } from "./modelMakers.ts";
+import { namedReset } from "./providerHealth.ts";
 
 /** The chat a route is being chosen for. */
 export interface AccountRouteSession {
@@ -89,6 +90,14 @@ function compareCanonicalRoutes<T extends ModelRouteSource>(
   );
 }
 
+/** Whether an account can start this model and has room left: its backup (`backupFor`) waits. */
+export function holdsItsBackup(provider: ServerProvider, slug: string, now: number): boolean {
+  return (
+    providerCanStartModel(provider, slug) &&
+    accountStandingForModel(provider, slug, now).state !== "out"
+  );
+}
+
 /** A backup account (`backupFor`) waits until the one it backs up is out, however much room it has. */
 function withoutHeldBackups<T extends ModelRouteSource>(
   routes: ReadonlyArray<ModelRoute<T>>,
@@ -97,17 +106,14 @@ function withoutHeldBackups<T extends ModelRouteSource>(
 ): ReadonlyArray<ModelRoute<T>> {
   if (now === undefined) return routes;
   const providerOf = (id: string) => providers.find((provider) => provider.instanceId === id);
-  return routes.filter(({ source }) => {
+  const free = routes.filter(({ source }) => {
     const primary = providerOf(source.instanceId)?.backupFor;
     const route = primary && routes.find((other) => other.source.instanceId === primary);
     const provider = primary && providerOf(primary);
-    return (
-      !route ||
-      !provider ||
-      !providerCanStartModel(provider, route.source.slug) ||
-      accountStandingForModel(provider, route.source.slug, now).state === "out"
-    );
+    return !route || !provider || !holdsItsBackup(provider, route.source.slug, now);
   });
+  // Accounts set as each other's backup would all wait.
+  return free.length > 0 ? free : routes;
 }
 
 /**
@@ -568,7 +574,8 @@ export function rankAccountRoutes<T extends ModelRouteSource>(
       (provider) => allowed.has(provider.instanceId),
     );
     if (!pool.byInstance.size) continue;
-    if (byRoute.size === 0) newChatNote = pool.newChatNote;
+    // A new chat stays with the program it is on: another one's accounts say nothing about it.
+    if (route === active) newChatNote = pool.newChatNote;
     const group = new Map<string, AccountStanding>();
     for (const candidate of matching) {
       const standing = pool.byInstance.get(candidate.source.instanceId);
@@ -598,14 +605,15 @@ const resetFormat = () =>
   });
 const HOUR = 3_600_000;
 
-/** On the viewer's clock: "Fri", "7 AM" within the day, "Nov 23" past the week; null
-    without a reset still to come. */
+/** On the viewer's clock: "Fri", "7 AM" within the day, "Nov 23" from six days on, when "Fri" could
+    be today; null without a reset still to come. */
 export function accountResetLabel(resetsAt: string | undefined, now: number): string | null {
   const at = resetsAt === undefined ? Number.NaN : Date.parse(resetsAt);
   if (!Number.isFinite(at) || at <= now) return null;
   const format = resetFormat();
-  if (at - now < 18 * HOUR) return format.time.format(at).replace(":00", "");
-  return at - now < 6.5 * 24 * HOUR ? format.weekday.format(at) : format.day.format(at);
+  const named = namedReset(at);
+  if (at - now < 18 * HOUR) return format.time.format(named).replace(":00", "");
+  return at - now < 6 * 24 * HOUR ? format.weekday.format(named) : format.day.format(named);
 }
 
 /**
@@ -633,6 +641,7 @@ export function accountRoomLabel(
   if (standing === undefined) return null;
   // Trouble with the account is not a limit: no reading describes it and no reset ends it.
   if (standing.refusal === "sign-in") return "Signed out";
+  if (standing.refusal === "key") return "API key refused";
   if (standing.refusal === "billing") return "Billing problem";
   if (standing.refusal === "plan") return "Plan turned down";
   const limit = standing.blockedBy ?? standing.limit;

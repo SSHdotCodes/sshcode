@@ -33,6 +33,7 @@ const commands = vi.hoisted(() => ({
 }));
 
 const grants = vi.hoisted(() => ({ scopes: new Set<string>() }));
+vi.mock("~/hooks/usePrivacyMode", () => import("~/test/namesShown"));
 vi.mock("~/state/session", async (original) => ({
   ...(await original<typeof import("~/state/session")>()),
   useEnvironmentScope: (_id: unknown, scope: string) => grants.scopes.has(scope),
@@ -241,13 +242,23 @@ describe("AcpSessionManagementSection", () => {
 
   it("logs out the provider instance through the owning environment", async () => {
     const tree = render();
-    (findByLabel(tree, "Log out").props.onClick as (() => void) | undefined)?.();
+    (findByLabel(tree, "Sign out").props.onClick as (() => void) | undefined)?.();
     await flushPromises();
 
     expect(commands.logout).toHaveBeenCalledWith({
       environmentId,
       input: { instanceId },
     });
+  });
+
+  it("asks before logging out, which stops running chats", async () => {
+    dialogs.confirm.mockResolvedValueOnce(false);
+    (findByLabel(render(), "Sign out").props.onClick as (() => void) | undefined)?.();
+    await flushPromises();
+
+    expect(dialogs.confirm.mock.lastCall?.[0]).toContain("stops running chats");
+    expect(commands.logout).not.toHaveBeenCalled();
+    expect(findByLabel(render(), "Sign out").props.disabled).toBe(false);
   });
 
   it("deletes unimported native sessions after destructive confirmation", async () => {

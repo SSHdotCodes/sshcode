@@ -17,6 +17,9 @@ describe("project thread title", () => {
   it("keeps ordinary titles and the empty-prompt fallback", () => {
     expect(deriveThreadTitleFromPrompt("  Fix\n the parser  ")).toBe("Fix the parser");
     expect(deriveThreadTitleFromPrompt(" \n ")).toBe("New thread");
+    expect(deriveThreadTitleFromPrompt("Use DB_PASSWORD=made-up-secret-1 here")).toBe(
+      "Use DB_PASSWORD=[REDACTED] here",
+    );
     expect(deriveThreadTitleFromPrompt(`${"x".repeat(68)}😀 tail`)).toBe(`${"x".repeat(68)}...`);
   });
 

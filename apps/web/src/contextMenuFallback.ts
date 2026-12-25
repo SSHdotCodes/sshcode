@@ -70,6 +70,11 @@ const ICON_PATHS: Record<string, ReadonlyArray<{ tag: string; attrs: Record<stri
     { tag: "rect", attrs: { width: "18", height: "18", x: "3", y: "3", rx: "2" } },
     { tag: "path", attrs: { d: "M12 3v18" } },
   ],
+  "rows-3": [
+    { tag: "rect", attrs: { width: "18", height: "18", x: "3", y: "3", rx: "2" } },
+    { tag: "path", attrs: { d: "M21 9H3" } },
+    { tag: "path", attrs: { d: "M21 15H3" } },
+  ],
   share: [
     { tag: "path", attrs: { d: "M12 2v13" } },
     { tag: "path", attrs: { d: "m16 6-4-4-4 4" } },

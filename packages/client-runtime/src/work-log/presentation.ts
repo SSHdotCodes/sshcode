@@ -184,7 +184,8 @@ function resolveT3McpToolPresentation(
           : status === "declined"
             ? `Declined to ${action.toLowerCase()}`
             : status === "stopped"
-              ? `Stopped ${running.toLowerCase()}`
+              ? // "Stopped stopping a workflow" says nothing.
+                `${running.startsWith("Stopping") ? "Cancelled" : "Stopped"} ${running.toLowerCase()}`
               : running;
 
   const actionKind =
@@ -367,147 +368,22 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function nonEmptyString(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? value : null;
-}
-
-function commandResultContent(value: unknown): string | null {
-  const direct = nonEmptyString(value);
-  if (direct) return direct;
-
-  const directContent = Array.isArray(value) ? value : null;
-  const record = asRecord(value);
-  const content = record?.content;
-  const contentText = nonEmptyString(content);
-  if (contentText) return contentText;
-  const blocks = directContent ?? (Array.isArray(content) ? content : null);
-  if (!blocks) return null;
-
-  const chunks = blocks.flatMap((entry) => {
-    const text = nonEmptyString(entry) ?? nonEmptyString(asRecord(entry)?.text);
-    return text ? [text] : [];
-  });
-  return chunks.length > 0 ? chunks.join("\n") : null;
-}
-
-/** Returns provider command output before it is formatted for a work-log row. */
-export function extractCommandOutputText(dataValue: unknown): string | null {
-  const data = asRecord(dataValue);
-  const item = asRecord(data?.item);
-  const itemResult = asRecord(item?.result);
-  const rawOutput = asRecord(data?.rawOutput);
-  const outputStreams = [
-    nonEmptyString(rawOutput?.stdout),
-    nonEmptyString(rawOutput?.stderr),
-  ].filter((value): value is string => value !== null);
-  const acpContent = Array.isArray(data?.content)
-    ? data.content
-        .flatMap((entryValue) => {
-          const entry = asRecord(entryValue);
-          const content = asRecord(entry?.content);
-          const text = entry?.type === "content" ? nonEmptyString(content?.text) : null;
-          return text ? [text] : [];
-        })
-        .join("\n")
-    : null;
-
-  const candidates = [
-    item?.aggregatedOutput,
-    itemResult?.content,
-    data?.rawOutput,
-    rawOutput?.content,
-    outputStreams.length > 0 ? outputStreams.join("\n") : null,
-    rawOutput?.output,
-    acpContent,
-    data?.result,
-  ];
-  for (const candidate of candidates) {
-    const text = commandResultContent(candidate);
-    if (text) return text;
-  }
-  return null;
-}
-
-/**
- * Ingestion caps tool details at 180 chars and appends "...", so a long command
- * echo no longer equals the command it repeats. Treat a truncated prefix of the
- * command as the same echo.
- */
-function textRepeatsCommand(text: string, commands: ReadonlyArray<string | null>): boolean {
-  const truncated = text.endsWith("...")
-    ? text.slice(0, -3)
-    : text.endsWith("\u2026")
-      ? text.slice(0, -1)
-      : null;
-  return commands.some((candidate) => {
-    const command = candidate?.trim();
-    if (!command) return false;
-    if (command === text) return true;
-    return (
-      truncated !== null &&
-      truncated.length > 0 &&
-      command.length > truncated.length &&
-      command.startsWith(truncated)
-    );
-  });
-}
-
-/**
- * Decides whether a command row's `detail` is a synthetic echo of the command
- * rather than real output. OpenCode stores completed output in `detail` with no
- * other output channel, so plain equality is only treated as synthetic when the
- * payload shape shows the detail came from the command: Codex item metadata,
- * an ACP tool call (`data.toolCallId`, `kind: "execute"`), a Claude tool-name
- * prefix, or no structured command at all.
- */
-export function commandDetailRepeatsCommand(input: {
-  readonly detail: string;
-  readonly command: string | null;
-  readonly rawCommand: string | null;
-  readonly toolName: unknown;
-  readonly data: unknown;
-}): boolean {
-  const toolName = nonEmptyString(input.toolName)?.trim();
-  const detail = input.detail.trim();
-  const commands = [input.command, input.rawCommand];
-  if (toolName) {
-    const prefix = `${toolName}:`;
-    if (detail.toLowerCase().startsWith(prefix.toLowerCase())) {
-      const unprefixed = detail.slice(prefix.length).trim();
-      if (textRepeatsCommand(unprefixed, commands)) return true;
-    }
-  }
-
-  if (!textRepeatsCommand(detail, commands)) return false;
-
-  const data = asRecord(input.data);
-  const item = asRecord(data?.item);
-  const itemInput = asRecord(item?.input);
-  const itemResult = asRecord(item?.result);
-  const hasStructuredCommand = [
-    item?.command,
-    itemInput?.command,
-    itemResult?.command,
-    data?.command,
-  ].some((value) =>
-    Array.isArray(value)
-      ? value.some((part) => nonEmptyString(part) !== null)
-      : nonEmptyString(value) !== null,
-  );
-  return (
-    !hasStructuredCommand ||
-    item !== null ||
-    data?.toolCallId !== undefined ||
-    nonEmptyString(data?.kind)?.toLowerCase() === "execute"
-  );
-}
-
 function workLogEntryIsToolLike(entry: WorkLogPresentationEntry): boolean {
   if (entry.tone === "tool" || entry.tone === "thinking" || entry.tone === "error") return true;
   if (entry.command !== undefined && entry.command.trim().length > 0) return true;
   if (entry.requestKind !== undefined) return true;
   return entry.itemType !== undefined && isToolLifecycleItemType(entry.itemType);
 }
+
+/** Here `detail` is what was searched, thought, asked or answered, never what a tool printed. */
+const DETAIL_IS_NOT_OUTPUT: ReadonlySet<WorkLogPresentationEntry["itemType"]> = new Set([
+  "approval_request",
+  "file_search",
+  "reasoning",
+  "subagent",
+  "user_input_request",
+  "web_search",
+]);
 
 function workEntryIndicatesToolFailureFromOutput(
   entry: WorkLogPresentationEntry,
@@ -534,7 +410,7 @@ function workEntryIndicatesToolFailureFromOutput(
     }
     // Older servers/caches can still carry output. Read only the previous
     // preview-sized prefix for status, without exposing it in the row detail.
-    if (item.output && toolOutputIndicatesFailure(item.output.slice(0, 32_768))) {
+    if (item.output && toolOutputIndicatesFailure(item.output, 32_768)) {
       return true;
     }
   }
@@ -543,6 +419,7 @@ function workEntryIndicatesToolFailureFromOutput(
   return (
     (entry.detail !== undefined &&
       entry.detail.length > 0 &&
+      !DETAIL_IS_NOT_OUTPUT.has(entry.itemType) &&
       toolOutputIndicatesFailure(entry.detail)) ||
     (includeCommand &&
       entry.command !== undefined &&
@@ -711,21 +588,29 @@ export function resolveViewedImageAsset(
   return { resource: media.resource, alt: media.name, srcFragment: media.srcFragment };
 }
 
+/** A read names its file in its input, its viewed picture or, for ACP agents, its locations. */
+function readFilePaths(entry: WorkLogPresentationEntry): ReadonlyArray<string> {
+  const path =
+    entry.viewedImagePath ??
+    collectToolFilePaths(workEntryToolInput(entry))[0] ??
+    collectToolFilePaths(entry.toolData)[0];
+  return path === undefined ? [] : [path];
+}
+
+/** Reads and edits count files, not calls: a file read in five parts is one file. */
 function toolGroupActionCount(
   action: ToolGroupAction,
   entries: ReadonlyArray<WorkLogPresentationEntry>,
 ): number {
-  if (action !== "edit") return entries.length;
-  const changedFiles = new Set<string>();
-  let editsWithoutFileDetails = 0;
+  if (action !== "edit" && action !== "read") return entries.length;
+  const files = new Set<string>();
+  let callsWithoutFile = 0;
   for (const entry of entries) {
-    if (!entry.changedFiles || entry.changedFiles.length === 0) {
-      editsWithoutFileDetails += 1;
-    } else {
-      for (const file of entry.changedFiles) changedFiles.add(file);
-    }
+    const paths = action === "read" ? readFilePaths(entry) : (entry.changedFiles ?? []);
+    if (paths.length === 0) callsWithoutFile += 1;
+    for (const path of paths) files.add(path);
   }
-  return changedFiles.size + editsWithoutFileDetails;
+  return files.size + callsWithoutFile;
 }
 
 function toolGroupActionLabel(action: ToolGroupAction, count: number): string {
@@ -958,8 +843,8 @@ export function liveThoughtLine(markdown: string): string {
   const heading = /^\s*\*\*([^*\r\n]+)\*\*[ \t]*\r?(?:\n|$)/.exec(markdown)?.[1];
   const text = plainThoughtText(heading ?? markdown);
   if (heading !== undefined) return text;
-  // Cut after the first . ? or ! (plus a closing quote or paren) that a space follows.
-  const end = /[.?!]["'”’)]?(?=\s)/.exec(text);
+  // Cut after the first . ? or ! (plus a closing quote or paren) that a space follows, not after "e.g.".
+  const end = /(?<!\b(?:e\.g|i\.e))[.?!]["'”’)]?(?=\s)/i.exec(text);
   return end ? text.slice(0, end.index + end[0].length) : text;
 }
 
@@ -980,12 +865,13 @@ function plainThoughtText(markdown: string): string {
   return (
     markdown
       // Every `[` before the same `]` fails alike, so brackets that are no link are matched and kept whole.
-      .replace(/!?\[([^\]]*)(?:$|\](\([^)]*\))?)/g, (match, label: string, destination?: string) =>
-        destination === undefined ? match : label,
+      .replace(
+        /!?\[([^\]]*)(?:$|\](\((?:(?:[^()\n]|\([^()\n]*\))*\)|\S*$))?)/g,
+        (match, label: string, destination?: string) => (destination === undefined ? match : label),
       )
       .replace(/^[ \t]*(?:#{1,6}|[-*+]|\d+\.)[ \t]+/gm, "")
       .replace(/`+|\*\*|~~/g, "")
-      .replace(/(^|[^\w*])[*_]([^*_\n]+)[*_](?![\w*])/g, "$1$2")
+      .replace(/(^|[^\w*])[*_]([^\s*_](?:[^*_\n]*[^\s*_])?)[*_](?![\w*])/g, "$1$2")
       .replace(/\s+/g, " ")
       .trim()
   );

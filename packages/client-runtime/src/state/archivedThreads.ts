@@ -142,7 +142,7 @@ export function createArchivedThreadSnapshotsAtomFamily<E>(options: {
 
         if (result._tag === "Failure") {
           failedEnvironmentIds.push(environmentId);
-          error ??= "Failed to load archived threads.";
+          error ??= "Could not load archived threads.";
         }
       }
 

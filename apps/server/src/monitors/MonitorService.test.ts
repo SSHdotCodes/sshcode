@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { ThreadId } from "@t3tools/contracts";
 import type * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -85,9 +86,12 @@ const withMonitor = <A, E, R>(
     child: Effect.Success<typeof makeProcess>,
   ) => Effect.Effect<A, E, R>,
   beforeSpawn: Effect.Effect<void> = Effect.void,
+  /** Runs before each file write, such as a disk that takes its time. */
+  beforeWrite: Effect.Effect<void> = Effect.void,
 ) =>
   Effect.gen(function* () {
     const child = yield* makeProcess;
+    const fs = yield* FileSystem.FileSystem;
     const spawner = ChildProcessSpawner.make(() =>
       beforeSpawn.pipe(
         Effect.andThen(Effect.acquireRelease(Effect.succeed(child.handle), () => child.release)),
@@ -99,6 +103,13 @@ const withMonitor = <A, E, R>(
       Effect.provide(
         MonitorService.layer.pipe(
           Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner)),
+          Layer.provide(
+            Layer.succeed(FileSystem.FileSystem, {
+              ...fs,
+              writeFileString: (...args) =>
+                Effect.andThen(beforeWrite, fs.writeFileString(...args)),
+            }),
+          ),
         ),
       ),
     );
@@ -195,17 +206,24 @@ describe("MonitorService", () => {
     ),
   );
 
-  it.effect("explicit silence alerts still wake an exit-only monitor", () =>
-    withMonitor((service, child) =>
-      Effect.gen(function* () {
-        yield* service.start({ ...input, wakeOn: false, silenceMs: 60_000 });
-        yield* child.stdout("progress\n");
-        yield* TestClock.adjust("1 minute");
-        const [event] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
-        expect(event?.notification.summary).toBe("Build: no output for 1 min");
-        yield* service.stopThread(threadId);
-      }),
-    ),
+  it.effect.each([
+    [60_000, "1 min"],
+    [90_000, "90 s"],
+    [2_700_000, "45 min"],
+    [5_400_000, "1.5 h"],
+  ] as const)(
+    "explicit silence alerts still wake an exit-only monitor, after %s ms",
+    ([silenceMs, told]) =>
+      withMonitor((service, child) =>
+        Effect.gen(function* () {
+          yield* service.start({ ...input, wakeOn: false, persistent: true, silenceMs });
+          yield* child.stdout("progress\n");
+          yield* TestClock.adjust(silenceMs);
+          const [event] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+          expect(event?.notification.summary).toBe(`Build: no output for ${told}`);
+          yield* service.stopThread(threadId);
+        }),
+      ),
   );
 
   it.effect.each([
@@ -484,42 +502,228 @@ describe("MonitorService", () => {
     ),
   );
 
-  it.effect("stops runaway output with a final notice", () =>
+  it.effect("a flood of output keeps its start and its last lines, where the result is", () =>
     withMonitor((service, child) =>
       Effect.gen(function* () {
         yield* service.start(input);
         const events = yield* service.events.pipe(
-          Stream.takeUntil((event) => event.notification.outcome === "failed"),
+          Stream.take(1),
           Stream.runCollect,
           Effect.forkChild,
         );
-        yield* child.stdout("noise\n".repeat(10_001));
-        const result = yield* Fiber.join(events);
-        expect(result.at(-1)?.notification.summary).toContain("output rate limit exceeded");
-        expect(child.released()).toBe(true);
+        const lines = Array.from({ length: 300 }, (_, index) => `test ${index} passed`);
+        yield* child.stdout(`${lines.join("\n")}\nTests: 3 failed\n`);
+        yield* child.finish(1);
+        const detail = (yield* Fiber.join(events))[0]!.notification.detail!.split("\n");
+        expect(detail[0]).toBe("test 0 passed");
+        expect(detail.at(-1)).toBe("Tests: 3 failed");
+        expect(detail).toHaveLength(51);
+        // The note stands where the lines are missing.
+        const gap = detail.indexOf("[251 lines omitted]");
+        expect(detail[gap - 1]).toBe(`test ${gap - 1} passed`);
+        expect(detail[gap + 1]).toBe(`test ${gap + 251} passed`);
       }),
     ),
   );
 
-  it.effect("persists the output hashes when a restartable watcher exceeds the wake limit", () =>
+  it.effect.each([undefined, "^never$", false] as const)(
+    "a command that prints a lot runs to its own end (wakeOn=%s)",
+    (wakeOn) =>
+      withMonitor((service, child) =>
+        Effect.gen(function* () {
+          yield* service.start({ ...input, ...(wakeOn === undefined ? {} : { wakeOn }) });
+          const events = yield* service.events.pipe(
+            Stream.takeUntil((event) => event.notification.outcome !== "updated"),
+            Stream.runCollect,
+            Effect.forkChild,
+          );
+          yield* child.stdout("noise\n".repeat(10_001));
+          yield* child.stdout("x".repeat(1_100_000) + "\n");
+          expect(child.released()).toBe(false);
+          yield* child.stdout("done\n");
+          yield* child.finish(0);
+          expect((yield* Fiber.join(events)).at(-1)?.notification).toMatchObject({
+            outcome: "completed",
+            summary: "Build: exited with code 0",
+          });
+        }),
+      ),
+  );
+
+  it.effect("a command that keeps printing wakes less and less often, and loses no line", () =>
+    withMonitor((service, child) =>
+      Effect.gen(function* () {
+        yield* service.start(input);
+        const wakes: Array<{ readonly at: number; readonly lines: ReadonlyArray<string> }> = [];
+        yield* service.events.pipe(
+          Stream.runForEach((event) =>
+            Effect.map(Clock.currentTimeMillis, (at) => {
+              wakes.push({ at, lines: event.notification.detail!.split("\n") });
+            }),
+          ),
+          Effect.forkChild,
+        );
+        const step = (n: number) =>
+          child.stdout(`step ${n}\n`).pipe(Effect.andThen(TestClock.adjust("1500 millis")));
+        for (let n = 0; n < 200; n++) yield* step(n);
+        yield* TestClock.adjust("1 minute");
+        expect(child.released()).toBe(false);
+        // Five minutes of it: about one wake a minute, after a few quick ones.
+        expect(wakes.length).toBeLessThan(12);
+        expect(wakes.flatMap(({ lines }) => lines)).toEqual(
+          Array.from({ length: 200 }, (_, n) => `step ${n}`),
+        );
+        // After a quiet stretch the next line is news again and goes out at once.
+        yield* TestClock.adjust("10 minutes");
+        const seen = wakes.length;
+        const printedAt = yield* Clock.currentTimeMillis;
+        yield* step(200);
+        expect(wakes).toHaveLength(seen + 1);
+        expect(wakes.at(-1)!.at - printedAt).toBe(1_000);
+      }),
+    ),
+  );
+
+  it.effect("a matched line still held back goes out with the exit", () =>
+    withMonitor((service, child) =>
+      Effect.gen(function* () {
+        yield* service.start({ ...input, wakeOn: "^saved" });
+        const events = yield* Queue.unbounded<MonitorService.MonitorEvent>();
+        yield* service.events.pipe(
+          Stream.runForEach((event) => Queue.offer(events, event)),
+          Effect.forkChild,
+        );
+        yield* child.stdout("saved 1\n");
+        yield* TestClock.adjust("1 second");
+        expect((yield* Queue.take(events)).notification.detail).toBe("saved 1");
+        yield* child.stdout("saved 2\n" + "other\n".repeat(2_000));
+        yield* child.finish(0);
+        const { notification } = yield* Queue.take(events);
+        expect(notification.outcome).toBe("completed");
+        expect(notification.detail).toMatch(/^saved 2\n/);
+      }),
+    ),
+  );
+
+  it.effect(
+    "asked-for wakeOn lines that keep coming wait ten seconds at most, and do not wake each time",
+    () =>
+      withMonitor((service, child) =>
+        Effect.gen(function* () {
+          yield* service.start({ ...input, wakeOn: "^MILESTONE" });
+          const wakes: Array<{ readonly at: number; readonly detail: string }> = [];
+          yield* service.events.pipe(
+            Stream.runForEach((event) =>
+              Effect.map(Clock.currentTimeMillis, (at) => {
+                wakes.push({ at, detail: event.notification.detail ?? "" });
+              }),
+            ),
+            Effect.forkChild,
+          );
+          for (let i = 1; i <= 40; i++) {
+            yield* child.stdout(`MILESTONE ${i}\n`);
+            yield* TestClock.adjust("1500 millis");
+          }
+          expect(wakes.length).toBeLessThan(15);
+          const before = wakes.length;
+          yield* child.stdout("MILESTONE 41\n");
+          yield* TestClock.adjust("11 seconds");
+          expect(wakes.slice(before).some((wake) => wake.detail.includes("MILESTONE 41"))).toBe(
+            true,
+          );
+        }),
+      ),
+  );
+
+  it.effect("silence notices are marked urgent so delivery never holds them behind backoff", () =>
+    withMonitor((service, child) =>
+      Effect.gen(function* () {
+        yield* service.start({ ...input, silenceMs: 60_000 });
+        const events = yield* Queue.unbounded<MonitorService.MonitorEvent>();
+        yield* service.events.pipe(
+          Stream.runForEach((event) => Queue.offer(events, event)),
+          Effect.forkChild,
+        );
+        yield* child.stdout("starting\n");
+        yield* TestClock.adjust("1 second");
+        expect((yield* Queue.take(events)).urgent).toBeUndefined();
+        yield* TestClock.adjust("60 seconds");
+        const stuck = yield* Queue.take(events);
+        expect(stuck.notification.summary).toContain("no output for 1 min");
+        expect(stuck.urgent).toBe(true);
+      }),
+    ),
+  );
+
+  it.effect("output still being saved when the command ends is delivered before the end", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-slow-save-" });
+      const saving = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let slow = false;
+      yield* withMonitor(
+        (service, child) =>
+          Effect.gen(function* () {
+            yield* service.start(input);
+            const events = yield* service.events.pipe(
+              Stream.takeUntil((event) => event.notification.outcome !== "updated"),
+              Stream.runCollect,
+              Effect.forkChild,
+            );
+            slow = true;
+            yield* child.stdout("the answer is 42\n");
+            yield* TestClock.adjust("1 second");
+            yield* Deferred.await(saving);
+            yield* child.finish(0);
+            // Let the exit reach the monitor while the save still waits for the disk.
+            for (let turn = 0; turn < 20; turn++) yield* Effect.yieldNow;
+            slow = false;
+            yield* Deferred.succeed(release, undefined);
+            expect(
+              (yield* Fiber.join(events)).map(({ notification }) => [
+                notification.summary,
+                notification.detail,
+              ]),
+            ).toEqual([
+              ["Build: output", "the answer is 42"],
+              ["Build: exited with code 0", undefined],
+            ]);
+          }),
+        undefined,
+        Effect.suspend(() =>
+          slow
+            ? Effect.andThen(Deferred.succeed(saving, undefined), Deferred.await(release))
+            : Effect.void,
+        ),
+      ).pipe(Effect.provide(ServerConfig.layerTest(process.cwd(), home)));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("persists the output hashes when a restartable watcher keeps printing", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const home = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-wake-limit-" });
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-wake-gap-" });
       yield* withMonitor((service, child) =>
         Effect.gen(function* () {
           yield* service.start({ ...input, restartable: true });
-          const events = yield* Queue.unbounded<MonitorService.MonitorEvent>();
-          yield* service.events.pipe(
-            Stream.runForEach((event) => Queue.offer(events, event)),
+          const events = yield* service.events.pipe(
+            Stream.takeUntil((event) => event.notification.outcome !== "updated"),
+            Stream.runCollect,
             Effect.forkChild,
           );
-          for (let i = 0; i < 31; i++) {
-            yield* child.stdout(`line ${i}\n`);
+          const lines = Array.from({ length: 31 }, (_, i) => `line ${i}`);
+          for (const line of lines) {
+            yield* child.stdout(`${line}\n`);
             yield* TestClock.adjust("1 second");
-            const { notification } = yield* Queue.take(events);
-            expect(notification.outcome).toBe(i < 30 ? "updated" : "failed");
           }
+          yield* child.finish(0);
+          expect(
+            (yield* Fiber.join(events)).flatMap(
+              ({ notification }) => notification.detail?.split("\n") ?? [],
+            ),
+          ).toEqual(lines);
           const config = yield* ServerConfig.ServerConfig;
           const journal = JSON.parse(
             yield* fs.readFileString(path.join(config.stateDir, "monitors.json")),
@@ -562,6 +766,23 @@ describe("MonitorService", () => {
         expect((yield* service.start(input).pipe(Effect.flip)).reason).toBe("limit");
         yield* service.start({ ...input, threadId: ThreadId.make("other") });
         yield* service.stopThread(threadId);
+        expect(yield* service.list(threadId)).toEqual([]);
+      }),
+    ),
+  );
+
+  it.effect("tells apart a repeated request and one whose monitor is already over", () =>
+    withMonitor((service, child) =>
+      Effect.gen(function* () {
+        const request = { ...input, clientRequestId: "check" };
+        const started = yield* service.start(request);
+        yield* child.finish(1);
+        const [end] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+        // Its result is still on the way, so this can be the retry of a lost answer.
+        expect(yield* service.start(request)).toEqual(started);
+        yield* service.acknowledge(end!);
+        // The agent has the result and means another run, which would never wake it.
+        expect(yield* service.start(request)).toEqual({ ...started, ended: true });
         expect(yield* service.list(threadId)).toEqual([]);
       }),
     ),

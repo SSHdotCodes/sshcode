@@ -98,8 +98,9 @@ export function HtmlRenderFrame(props: {
   const cachedExpiresAt = assetUrl._tag === "Success" ? assetUrl.expiresAt : 0;
   const cacheFailed = assetUrl._tag === "Failure";
   const refresh = useAssetUrlRefresh(props.environmentId, resource);
-  // At most one mint per mount: expiry is server time and the check uses the
-  // client clock, so a skewed clock must not mint again on every update.
+  // At most one address minted per mount: expiry is server time and the check uses the
+  // client clock, so a skewed clock must not mint again on every update. A mint that failed,
+  // as while the computer is away, is tried again once the connection changes.
   const minting = useRef(false);
   useEffect(() => {
     if (src !== null || minting.current) return;
@@ -115,10 +116,13 @@ export function HtmlRenderFrame(props: {
       return;
     }
     minting.current = true;
-    void refresh().then(
-      (url) => (url === null ? setFailed(true) : setSrc(url)),
-      () => setFailed(true),
-    );
+    void refresh()
+      .catch(() => null)
+      .then((url) => {
+        if (url !== null) return setSrc(url);
+        minting.current = false;
+        setFailed(true);
+      });
   }, [cacheFailed, cachedExpiresAt, cachedUrl, refresh, src]);
 
   return (
@@ -173,7 +177,7 @@ export function HtmlRenderFrame(props: {
         </>
       ) : failed ? (
         <p className="flex size-full items-center justify-center text-muted-foreground text-xs">
-          Unable to load {title}
+          Could not load {title}
         </p>
       ) : null}
     </div>

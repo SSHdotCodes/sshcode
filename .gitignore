@@ -49,3 +49,6 @@ node_modules/
 # Bytecode embeds the build machine's absolute source paths.
 __pycache__/
 *.py[co]
+
+# Kept model answers of scripts/search-quality.
+/.search-quality/

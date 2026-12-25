@@ -13,6 +13,7 @@ import { NonNegativeInt, PositiveInt, ThreadId, TrimmedNonEmptyString } from "./
 import { BROWSER_PROFILE_MAX_COUNT, BrowserProfile, BrowserProfileId } from "./browserProfile.ts";
 
 export const PREVIEW_URL_MAX_LENGTH = 2_048;
+export const PREVIEW_TITLE_MAX_LENGTH = 512;
 export const CONFIGURED_LOCAL_SERVER_URLS_MAX_ITEMS = 32;
 
 const Url = TrimmedNonEmptyString.check(Schema.isMaxLength(PREVIEW_URL_MAX_LENGTH));
@@ -20,7 +21,7 @@ const Url = TrimmedNonEmptyString.check(Schema.isMaxLength(PREVIEW_URL_MAX_LENGT
 export const ConfiguredLocalServerUrls = Schema.Array(Url).check(
   Schema.isMaxLength(CONFIGURED_LOCAL_SERVER_URLS_MAX_ITEMS),
 );
-const Title = Schema.String.check(Schema.isMaxLength(512));
+const Title = Schema.String.check(Schema.isMaxLength(PREVIEW_TITLE_MAX_LENGTH));
 
 export const PreviewTabId = TrimmedNonEmptyString.check(Schema.isMaxLength(128));
 export type PreviewTabId = typeof PreviewTabId.Type;
@@ -193,6 +194,13 @@ export const PreviewStreamHostSetup = Schema.Struct({
 });
 export type PreviewStreamHostSetup = typeof PreviewStreamHostSetup.Type;
 export const PREVIEW_STREAM_HOST_SETUP_CLOSE_CODE = 4503;
+
+/** The longest text one message types into the page; clients send longer text in pieces. */
+export const PREVIEW_STREAM_TEXT_MAX_CHARS = 10_000;
+
+/** What one answer to a page's file picker may carry. The server refuses more. */
+export const PREVIEW_STREAM_UPLOAD_MAX_FILES = 20;
+export const PREVIEW_STREAM_UPLOAD_MAX_BYTES = 100 * 1024 * 1024;
 
 export const PreviewSessionSnapshot = Schema.Struct({
   threadId: TrimmedNonEmptyString,
@@ -415,7 +423,7 @@ export class PreviewSessionLookupError extends Schema.TaggedError<PreviewSession
   },
 ) {
   override get message() {
-    return `Unknown preview session: thread=${this.threadId}, tab=${this.tabId}`;
+    return "This browser tab is closed.";
   }
 }
 
@@ -429,8 +437,9 @@ export class PreviewInvalidUrlError extends Schema.TaggedError<PreviewInvalidUrl
   },
 ) {
   override get message() {
-    const protocol = this.protocol === undefined ? "" : `: ${this.protocol}`;
-    return `Invalid preview URL (${this.reason}${protocol}; input length ${this.inputLength}). Use one like https://example.com or localhost:3000.`;
+    return this.reason === "unsupported-protocol"
+      ? `The browser cannot open ${this.protocol ?? "this kind of"} addresses. Use one like https://example.com or localhost:3000.`
+      : "This is not a web address. Use one like https://example.com or localhost:3000.";
   }
 }
 
@@ -448,7 +457,7 @@ export class PreviewClearProfileError extends Schema.TaggedError<PreviewClearPro
   { profileId: Schema.String, cause: Schema.Defect() },
 ) {
   override get message() {
-    return "The environment could not delete this browser profile's data.";
+    return "This browser profile's data could not be deleted. Close its tabs, then try again.";
   }
 }
 

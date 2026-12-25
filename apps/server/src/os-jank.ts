@@ -1,4 +1,5 @@
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Semaphore from "effect/Semaphore";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
@@ -103,6 +104,24 @@ export const fixPath = Effect.fn("fixPath")(function* (options?: {
   );
 });
 
+/**
+ * Adds the folders where the agents' own installers put their program (`~/.local/bin` for Claude,
+ * Codex and others) as the last places to look. A new Mac or Linux account does not search them,
+ * and one may appear only while the server runs, so an agent installed from the app would stay
+ * "not installed".
+ */
+export const addInstallerPath = Effect.gen(function* () {
+  const platform = yield* HostProcess.Platform;
+  const env = yield* HostProcess.Environment;
+  const home = env.HOME?.trim();
+  // Without a PATH the system default applies, which one entry would replace.
+  if ((platform !== "darwin" && platform !== "linux") || !home || !env.PATH) return;
+  for (const folder of [".local/bin", ".grok/bin", ".opencode/bin"]) {
+    const directory = `${home}/${folder}`;
+    if (!env.PATH.split(":").includes(directory)) env.PATH = `${env.PATH}:${directory}`;
+  }
+});
+
 export const expandHomePath = Effect.fn(function* (input: string) {
   const { join } = yield* Path.Path;
   const home = yield* HostProcess.HomeDirectory;
@@ -130,6 +149,8 @@ const readLoginShellEnvironment = Effect.gen(function* () {
   const [shell] = listLoginShellCandidates(platform, (yield* HostProcess.Environment).SHELL);
   if (!shell) return {};
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const marker = "\0SSHC_ENV\0";
+  const endMarker = "\0SSHC_END\0";
   const output = yield* Effect.gen(function* () {
     const child = yield* spawner.spawn(
       ChildProcess.make(
@@ -143,16 +164,24 @@ const readLoginShellEnvironment = Effect.gen(function* () {
         },
       ),
     );
-    const [text, code] = yield* Effect.all(
-      [Stream.mkString(Stream.decodeText(child.stdout)), child.exitCode],
-      { concurrency: 2 },
+    // A program that a startup file left running keeps the output open after the shell ended,
+    // so the answer counts once it is complete and the shell is gone.
+    const complete = yield* Deferred.make<void>();
+    let text = "";
+    yield* child.stdout.pipe(
+      Stream.decodeText,
+      Stream.tap((chunk) => {
+        text += chunk;
+        return text.includes(endMarker) ? Deferred.succeed(complete, undefined) : Effect.void;
+      }),
+      Stream.interruptWhen(Effect.andThen(Deferred.await(complete), child.exitCode)),
+      Stream.runDrain,
     );
-    return code === 0 ? text : "";
+    return (yield* child.exitCode) === 0 ? text : "";
   }).pipe(Effect.scoped, Effect.timeout("5 seconds"), Effect.option);
-  const marker = "\0SSHC_ENV\0";
   const text = Option.getOrElse(output, () => "");
   const start = text.indexOf(marker);
-  const end = text.lastIndexOf("\0SSHC_END\0");
+  const end = text.lastIndexOf(endMarker);
   if (start === -1 || end < start + marker.length) return {};
   return Object.fromEntries(
     text

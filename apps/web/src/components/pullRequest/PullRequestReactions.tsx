@@ -12,7 +12,7 @@ import { cn } from "~/lib/utils";
 import { pullRequestEnvironment } from "~/state/pullRequests";
 
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
-import { toastManager } from "../ui/toast";
+import { toastCommandFailure } from "~/state/commandFailureToast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
   applyPendingPullRequestReactions,
@@ -93,7 +93,7 @@ export function PullRequestReactionBar({
         next.delete(content);
         return { signature: current.signature, values: next };
       });
-      toastManager.add({ type: "error", title: "The reaction could not be saved" });
+      toastCommandFailure(result, "Could not save the reaction", { cutOffToo: true });
       return;
     }
     onRefresh();

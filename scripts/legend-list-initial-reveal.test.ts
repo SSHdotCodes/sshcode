@@ -455,3 +455,50 @@ describe.each(["react.js", "react.mjs", "react-native.web.js", "react-native.web
     });
   },
 );
+
+describe.each(["react-native.js", "react-native.mjs"])("end correction (%s)", (bundle) => {
+  it("asks for no more frames once its list is gone, and carries on for one shown again", () => {
+    const source = NodeFS.readFileSync(
+      new URL(`../apps/mobile/node_modules/@legendapp/list/${bundle}`, import.meta.url),
+      "utf8",
+    );
+    const cut = (from: string, to: string) => {
+      const start = source.indexOf(from);
+      return source.slice(start, source.indexOf(to, start));
+    };
+    const frames = new Map<number, () => void>();
+    let nextFrame = 0;
+    const requestAdjust = vi.fn();
+    const api = NodeVM.runInNewContext(
+      `${cut("var ScheduledWork = class", "// src/core/ScrollAdjustHandler.ts")}
+      ${cut("function schedulePreservedEndAnchorCorrection(", "function clearFinishedBootstrapInitialScrollTargetIfMovedAway(")}
+      ({ ScheduledWork, start: schedulePreservedEndAnchorCorrection, carryOn: schedulePreservedEndAnchorCorrectionFrame })`,
+      {
+        requestAnimationFrame: (frame: () => void) => {
+          frames.set(++nextFrame, frame);
+          return nextFrame;
+        },
+        cancelAnimationFrame: (id: number) => frames.delete(id),
+        // The end stays 100 points away, as when no native scroll follows the request.
+        getPreservedEndAnchorOffsetDiff: () => 100,
+        DEFAULT_BOOTSTRAP_REVEAL_EPSILON: 1,
+        requestAdjust,
+      },
+    );
+    const runFrame = () => {
+      const batch = [...frames.values()];
+      frames.clear();
+      for (const frame of batch) frame();
+    };
+    const state = { scheduledWork: new api.ScheduledWork(), preservedEndAnchorCorrection: {} };
+    api.start({ state });
+    runFrame();
+    expect(frames.size).toBe(1);
+    state.scheduledWork.dispose();
+    expect(frames.size).toBe(0);
+    api.carryOn({ state }, state.preservedEndAnchorCorrection);
+    runFrame();
+    expect(frames.size).toBe(1);
+    expect(requestAdjust).toHaveBeenCalledTimes(1);
+  });
+});

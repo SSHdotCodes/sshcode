@@ -63,6 +63,9 @@ export interface ManagedRelayDpopProofInput {
   readonly plaintextChosen?: true;
 }
 
+const UNSIGNED_REQUEST =
+  "This device could not sign its request to T3 Connect. Close SSHCode and open it again.";
+
 export class ManagedRelayDpopKeyLoadError extends Schema.TaggedError<ManagedRelayDpopKeyLoadError>()(
   "ManagedRelayDpopKeyLoadError",
   {
@@ -71,7 +74,7 @@ export class ManagedRelayDpopKeyLoadError extends Schema.TaggedError<ManagedRela
   },
 ) {
   override get message(): string {
-    return "Could not load relay DPoP proof key.";
+    return "This device's key for T3 Connect could not be read. Close SSHCode and open it again.";
   }
 }
 
@@ -84,7 +87,7 @@ export class ManagedRelayDpopProofCreationError extends Schema.TaggedError<Manag
   },
 ) {
   override get message(): string {
-    return `Could not create the relay DPoP proof for ${this.method} ${this.url}.`;
+    return UNSIGNED_REQUEST;
   }
 }
 
@@ -109,6 +112,22 @@ export const ManagedRelayRequestAction = Schema.Literals([
   "read relay agent activity snapshot",
 ]);
 export type ManagedRelayRequestAction = typeof ManagedRelayRequestAction.Type;
+
+/** What a person reads after "Could not". The action itself names the request in logs. */
+const ACTION_WORDS: Record<ManagedRelayRequestAction, string> = {
+  "exchange relay DPoP access token": "sign this device in to T3 Connect",
+  "list relay-managed environments": "load your computers on T3 Connect",
+  "list relay client devices": "load your devices on T3 Connect",
+  "create relay environment link challenge": "link the computer to T3 Connect",
+  "link relay environment": "link the computer to T3 Connect",
+  "unlink relay environment": "unlink the computer from T3 Connect",
+  "get relay environment status": "ask T3 Connect whether the computer is online",
+  "connect relay environment": "connect to the computer through T3 Connect",
+  "register relay mobile device": "register this phone with T3 Connect",
+  "unregister relay mobile device": "remove this phone from T3 Connect",
+  "register relay live activity": "turn on Live Activities through T3 Connect",
+  "read relay agent activity snapshot": "load what your agents do from T3 Connect",
+};
 
 export const ManagedRelayRequestActivity = Schema.Literals([
   "Relay DPoP access token exchange",
@@ -138,7 +157,7 @@ export class ManagedRelayRequestTimeoutError extends Schema.TaggedError<ManagedR
   },
 ) {
   override get message(): string {
-    return `${this.activity} timed out. ${NETWORK_BLOCKING_HINT}`;
+    return `T3 Connect did not answer in time. ${NETWORK_BLOCKING_HINT}`;
   }
 }
 
@@ -149,7 +168,7 @@ export class ManagedRelayUrlInvalidError extends Schema.TaggedError<ManagedRelay
   },
 ) {
   override get message(): string {
-    return "Relay URL must be a secure absolute HTTPS origin.";
+    return "The address set for T3 Connect is not a secure https:// address.";
   }
 }
 
@@ -166,7 +185,7 @@ export class ManagedRelayRequestFailedError extends Schema.TaggedError<ManagedRe
   },
 ) {
   override get message(): string {
-    const message = `Could not ${this.action}.`;
+    const message = `Could not ${ACTION_WORDS[this.action]}.`;
     return this.transportFailed ? `${message} ${NETWORK_BLOCKING_HINT}` : message;
   }
 }
@@ -179,7 +198,7 @@ export class ManagedRelayAccessTokenScopesUnexpectedError extends Schema.TaggedE
   },
 ) {
   override get message(): string {
-    return "Relay granted unexpected DPoP access token scopes.";
+    return "T3 Connect gave this device other permissions than it asked for. Sign in again.";
   }
 }
 
@@ -192,7 +211,7 @@ export class ManagedRelayTokenProofCreationError extends Schema.TaggedError<Mana
   },
 ) {
   override get message(): string {
-    return "Could not create relay token DPoP proof.";
+    return UNSIGNED_REQUEST;
   }
 }
 
@@ -205,7 +224,7 @@ export class ManagedRelayRequestProofCreationError extends Schema.TaggedError<Ma
   },
 ) {
   override get message(): string {
-    return "Could not create relay request DPoP proof.";
+    return UNSIGNED_REQUEST;
   }
 }
 

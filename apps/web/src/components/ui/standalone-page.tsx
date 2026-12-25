@@ -20,7 +20,7 @@ export function StandalonePage({
   readonly children: ReactNode;
 }) {
   return (
-    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-background px-4 py-10 text-foreground sm:px-6">
+    <main className="relative flex min-h-screen items-center justify-center overflow-hidden bg-background px-4 py-10 text-foreground sm:px-6">
       <div className="pointer-events-none absolute inset-0 opacity-80" aria-hidden>
         <div className={backdropClassNames[tone]} />
         {tone === "pairing" ? (
@@ -41,7 +41,7 @@ export function StandalonePage({
         {masthead}
         <div className="p-6 sm:p-8">{children}</div>
       </section>
-    </div>
+    </main>
   );
 }
 

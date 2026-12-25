@@ -39,6 +39,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import { isUncPath } from "@t3tools/shared/path";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -57,6 +58,10 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import * as WarmWorktreePool from "../project/WarmWorktreePool.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as AccountLoadService from "../provider/AccountLoadService.ts";
+import {
+  ProviderStorageRetry,
+  repeatUntilStorageAvailable,
+} from "../persistence/retrySqliteFull.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { accountUnavailable } from "../provider/accountAvailability.ts";
 import { isUsageLimitReadingStale } from "../provider/usageLimitFreshness.ts";
@@ -225,6 +230,11 @@ export class ThreadLaunchService extends Context.Service<
     ) => Effect.Effect<void, ThreadLaunchBaseRefError>;
     /** True only when the project's folder is known not to be a Git repository. */
     readonly isNonGitProject: (projectId: ProjectId) => Effect.Effect<boolean>;
+    /**
+     * The branch a new worktree starts from when nobody picked one: "main", or what this
+     * project calls its main branch when it has no "main".
+     */
+    readonly mainBranch: (projectId: ProjectId) => Effect.Effect<string>;
     /** Dispatches prepared-run.retry and prepares the run's workspace again. */
     readonly retryPreparation: (input: ThreadLaunchPreparationInput) => Effect.Effect<
       Orchestrator.OrchestratorV2DispatchResult,
@@ -265,15 +275,7 @@ export const initialMessageCommandId = (launchCommandId: CommandId) =>
 
 const isThreadLaunchError = Schema.is(ThreadLaunchError);
 
-function failureDetail(error: unknown): string {
-  if (isThreadLaunchError(error)) {
-    const cause = error.cause;
-    const detail = cause instanceof Error ? cause.message : String(cause);
-    return `Workspace preparation failed during ${error.operation.replaceAll("-", " ")}: ${detail}`;
-  }
-  return `Workspace preparation failed: ${error instanceof Error ? error.message : String(error)}`;
-}
-
+/** What went wrong, without the step it happened in: the row's title says that already. */
 function errorText(error: unknown): string {
   const cause = isThreadLaunchError(error) ? error.cause : error;
   return cause instanceof Error ? cause.message : String(cause);
@@ -312,7 +314,15 @@ const make = Effect.gen(function* () {
     const separator = key.indexOf(" ");
     return git.hasCommit({ cwd: key.slice(separator + 1), refName: key.slice(0, separator) });
   });
-  yield* Effect.addFinalizer(() => Scope.close(preparationScope, Exit.void));
+  // Nobody cancelled what a closing server cuts: the next start goes on with those runs, as it does
+  // after a crash, in the checkout they have.
+  let closing = false;
+  yield* Effect.addFinalizer(() =>
+    Effect.suspend(() => {
+      closing = true;
+      return Scope.close(preparationScope, Exit.void);
+    }),
+  );
   const subagentSetupGates = new Map<string, Semaphore.Semaphore>();
   const subagentSetupGate = (repository: string) => {
     let gate = subagentSetupGates.get(repository);
@@ -548,12 +558,16 @@ const make = Effect.gen(function* () {
         : (reused?.sourcePath ?? project.workspaceRoot);
     const tracked = input.workspaceStrategy.type === "worktree" || reused !== undefined;
     let createdWorktreePath: string | null = null;
+    // Git makes the branch before the folder, and can stop between the two.
+    let createdBranch: string | null = null;
+    let createdFrom: string | null = null;
     let warmLease: NonNullable<Effect.Success<ReturnType<typeof warmWorktrees.claim>>> | undefined;
     let setupTerminalId: string | null = null;
     let missReason = "unavailable";
     let lastRefill: { readonly reason: string; readonly at: number } | undefined;
     let workspaceRecorded = false;
-    let runReleased = false;
+    // The chat may work in the checkout from here on, so an interrupted setup keeps it.
+    let handedOver = false;
     let releaseSetupGate: Effect.Effect<void> = Effect.void;
     if (input.workspaceStrategy.type === "worktree") {
       yield* setupTracker.begin({
@@ -722,6 +736,9 @@ const make = Effect.gen(function* () {
             warmLease = lease;
           },
         });
+        createdFrom = startRef;
+        // Nobody else has a name that was made up a moment ago.
+        if (warm === null && generatedTemporaryBranch) createdBranch = branch;
         const worktree =
           warm !== null
             ? { worktree: { path: warm.path, refName: branch! } }
@@ -739,6 +756,7 @@ const make = Effect.gen(function* () {
                       onWorktreeClaimed: (path) =>
                         Effect.sync(() => {
                           createdWorktreePath = path;
+                          createdBranch = branch;
                         }),
                       onCheckoutProgress: (progress) =>
                         setupTracker.stage(threadId, "checkout", { percent: progress.percent }),
@@ -806,6 +824,11 @@ const make = Effect.gen(function* () {
               oldBranch,
               newBranch,
               ...(exactName ? { exactName: true } : {}),
+            }),
+          ),
+          Effect.tap((renamed) =>
+            Effect.sync(() => {
+              if (createdBranch === oldBranch) createdBranch = renamed.branch;
             }),
           ),
           Effect.flatMap((renamed) =>
@@ -1020,7 +1043,7 @@ const make = Effect.gen(function* () {
               Effect.catchCause((cause) =>
                 setupTracker.stage(threadId, "setup-script", {
                   status: "failed",
-                  detail: failureDetail(Cause.squash(cause)),
+                  detail: errorText(Cause.squash(cause)),
                 }),
               ),
             );
@@ -1064,7 +1087,7 @@ const make = Effect.gen(function* () {
             Effect.mapError(mapError(input, "release-run", threadId)),
             Effect.tap(() =>
               Effect.sync(() => {
-                runReleased = true;
+                handedOver = true;
               }),
             ),
             Effect.uninterruptible,
@@ -1078,6 +1101,7 @@ const make = Effect.gen(function* () {
       }
       // The checkout is bound and can no longer be cancelled. An asynchronous
       // setup script may keep reporting progress while the first turn runs.
+      handedOver = true;
       yield* releaseWorkspace;
       yield* awaitAsyncSetup;
       yield* setupTracker.finish(threadId, "done");
@@ -1096,16 +1120,29 @@ const make = Effect.gen(function* () {
           yield* setupTracker.finish(
             threadId,
             cancelled ? "cancelled" : "failed",
-            cancelled ? null : failureDetail(Cause.squash(cause)),
+            cancelled ? null : errorText(Cause.squash(cause)),
           );
           if (cancelled && setupTerminalId)
             yield* terminals
               .close({ threadId, terminalId: setupTerminalId, deleteHistory: true })
               .pipe(Effect.ignore);
+          // Only the branch made here, and only while nothing was committed on it.
+          const dropUnusedBranch = Effect.gen(function* () {
+            if (createdBranch === null || createdFrom === null) return;
+            const refName = createdBranch;
+            const tip = yield* git.resolveCommit({
+              cwd: sourceCwd,
+              revision: `refs/heads/${refName}`,
+            });
+            const start = yield* git.resolveCommit({ cwd: sourceCwd, revision: createdFrom });
+            if (tip.commitSha !== start.commitSha) return;
+            yield* git.deleteLocalBranch({ cwd: sourceCwd, refName, force: true });
+          }).pipe(Effect.ignoreCause);
+          if (createdWorktreePath === null) yield* dropUnusedBranch;
           if (
             tracked &&
             createdWorktreePath &&
-            ((cancelled && !runReleased) || !workspaceRecorded)
+            ((cancelled && !handedOver && !(closing && runId !== null)) || !workspaceRecorded)
           ) {
             const removedPath = createdWorktreePath;
             if (yield* checkoutIsShared(threadId, removedPath)) return;
@@ -1115,6 +1152,7 @@ const make = Effect.gen(function* () {
             yield* git
               .removeWorktree({ cwd: sourceCwd, path: removedPath, force: true }, { abandon: true })
               .pipe(
+                Effect.andThen(dropUnusedBranch),
                 Effect.andThen(
                   threads
                     .dispatch({
@@ -1164,12 +1202,13 @@ const make = Effect.gen(function* () {
             runId,
             failure: makeProviderFailure({
               cause,
-              message: failureDetail(cause),
+              message: errorText(cause),
               class: "validation_error",
               retryable: false,
             }),
           })
           .pipe(
+            repeatUntilStorageAvailable,
             Effect.catchCause((persistCause) =>
               Effect.logWarning("Failed to persist thread workspace preparation failure", {
                 commandId: input.commandId,
@@ -1216,29 +1255,42 @@ const make = Effect.gen(function* () {
       const afterSequence = yield* threads.getThreadEventSequence(threadId);
       const projection = yield* threads.getThreadRecords(threadId, ["runs"]);
       if (projection.runs.find((run) => run.id === runId)?.status !== "preparing") return;
+      // Only the first status after "preparing" counts. A Stop after the run is released
+      // ends the turn, not a setup script that still runs beside it.
       const interruption = threads
         .streamStoredEventsFrom({ threadId, afterSequence, eventType: "run.updated" })
         .pipe(
-          Stream.filter(
-            (stored) =>
-              stored.event.type === "run.updated" &&
-              stored.event.payload.id === runId &&
-              (stored.event.payload.status === "interrupted" ||
-                stored.event.payload.status === "cancelled"),
+          Stream.filterMap((stored) =>
+            stored.event.type === "run.updated" &&
+            stored.event.payload.id === runId &&
+            stored.event.payload.status !== "preparing"
+              ? Result.succeed(stored.event.payload.status)
+              : Result.failVoid,
           ),
           Stream.runHead,
-          Effect.flatMap((event) => (Option.isSome(event) ? Effect.interrupt : Effect.never)),
+          Effect.flatMap((status) =>
+            Option.contains(status, "interrupted") || Option.contains(status, "cancelled")
+              ? Effect.interrupt
+              : Effect.never,
+          ),
         );
       yield* Effect.raceFirst(prepare, interruption);
     });
     yield* preparation.pipe(
       Effect.interruptible,
-      Effect.onError((cause) => {
-        const failure = Cause.hasInterruptsOnly(cause)
-          ? "Worktree setup cancelled."
-          : Cause.squash(cause);
-        return failPreparedRun(input, threadId, runId, failure);
-      }),
+      Effect.onError((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? closing
+            ? Effect.void
+            : failPreparedRun(input, threadId, runId, "Worktree setup cancelled.")
+          : // Nothing else ends this run before a restart, so its failure waits for a database
+            // that is locked or cannot be written, as when a full disk stopped the setup. A
+            // closing server does not wait for it.
+            failPreparedRun(input, threadId, runId, Cause.squash(cause)).pipe(
+              Effect.provideService(ProviderStorageRetry, "until_available"),
+              Effect.interruptible,
+            ),
+      ),
       Effect.ignoreCause,
       Effect.ensuring(Effect.andThen(releasePreparation(reservation), releaseWorkspace)),
       Effect.forkIn(preparationScope),
@@ -1602,7 +1654,12 @@ const make = Effect.gen(function* () {
       );
     }).pipe(Effect.exit);
     if (Exit.isFailure(scheduled)) {
-      yield* failPreparedRun(input, input.threadId, input.runId, Cause.squash(scheduled.cause));
+      yield* failPreparedRun(
+        input,
+        input.threadId,
+        input.runId,
+        Cause.squash(scheduled.cause),
+      ).pipe(Effect.provideService(ProviderStorageRetry, "until_available"));
     }
   });
 
@@ -1814,10 +1871,40 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const mainBranch: ThreadLaunchService["Service"]["mainBranch"] = Effect.fn(
+    "ThreadLaunchService.mainBranch",
+  )(function* (projectId) {
+    return yield* Effect.gen(function* () {
+      const project = Option.getOrUndefined(yield* projects.getById(projectId));
+      if (project === undefined) return "main";
+      const cwd = project.workspaceRoot;
+      const exists = Effect.fn(function* (name: string) {
+        return (
+          (yield* git.hasCommit({ cwd, refName: name })) ||
+          (yield* git.hasCommit({ cwd, refName: `refs/remotes/origin/${name}` }))
+        );
+      });
+      if (yield* exists("main")) return "main";
+      // The first page always holds the checked out branch and origin's default.
+      const listed = yield* git.listRefs({ cwd });
+      const byDefault = listed.refs.find((ref) => ref.isDefault);
+      if (byDefault !== undefined)
+        return byDefault.isRemote === true && byDefault.remoteName !== undefined
+          ? byDefault.name.slice(byDefault.remoteName.length + 1)
+          : byDefault.name;
+      if (yield* exists("master")) return "master";
+      // Origin may have a "main" that was never fetched, so only a local repository
+      // settles for the branch that is checked out.
+      const current = listed.refs.find((ref) => ref.current);
+      return listed.hasPrimaryRemote || current === undefined ? "main" : current.name;
+    }).pipe(Effect.orElseSucceed(() => "main"));
+  });
+
   return ThreadLaunchService.of({
     launch,
     checkWorktreeBase,
     isNonGitProject,
+    mainBranch,
     retryPreparation,
     prepareRun,
     startUserSubagent,

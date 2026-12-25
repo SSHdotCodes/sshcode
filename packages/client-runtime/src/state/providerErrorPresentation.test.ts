@@ -29,7 +29,7 @@ it("heads a failed turn with its own title, or with the limit it hit", () => {
   );
   const limit = { ...failure, class: "usage_limit", message: "Weekly limit reached." };
   expect(providerFailureLabel(error({ failure: limit }), "3:00 PM")).toBe(
-    "Weekly limit reached. Retry after 3:00 PM.",
+    "Weekly limit reached. Try again after 3:00 PM.",
   );
   expect(
     providerFailureLabel(error({ failure: { ...limit, summary: "Opus is used up." } }), null),

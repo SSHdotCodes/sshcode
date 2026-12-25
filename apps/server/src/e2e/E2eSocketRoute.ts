@@ -179,6 +179,8 @@ export const layer = Layer.unwrap(
                     false,
                     directOwner,
                     serverScope,
+                    undefined,
+                    yield* Effect.scope,
                   ).pipe(
                     Layer.provide(
                       Layer.succeed(ThreadUsageService.ThreadUsageService, threadUsage),

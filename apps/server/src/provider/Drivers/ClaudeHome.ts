@@ -6,6 +6,7 @@ import * as Schema from "effect/Schema";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { commandInFolder } from "./signInCommand.ts";
 
 const quotePath = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 
@@ -194,14 +195,7 @@ export function claudeSignInCommand(
   configDir: string | undefined,
   platform: NodeJS.Platform,
 ): string {
-  if (configDir === undefined) return "claude auth login";
-  if (platform === "win32") {
-    return `$env:CLAUDE_CONFIG_DIR = '${configDir.replaceAll("'", "''")}'; claude auth login`;
-  }
-  const word = /^[\w@%+=:,./-]+$/u.test(configDir)
-    ? configDir
-    : `'${configDir.replaceAll("'", `'\\''`)}'`;
-  return `CLAUDE_CONFIG_DIR=${word} claude auth login`;
+  return commandInFolder("CLAUDE_CONFIG_DIR", configDir, "claude auth login", platform);
 }
 
 export const CLAUDE_SIGNED_OUT_PREFIX = "Claude could not authenticate.";
@@ -218,10 +212,14 @@ export const isClaudeSignedOutMessage = (message: string | null | undefined): bo
 export const claudeSignedOutMessage = (input: {
   readonly configDir: string | undefined;
   readonly cwd: string;
+  /** The account runs on an API key, which `claude auth login` does not renew. */
+  readonly usesKey?: boolean;
 }): string => {
+  if (input.usesKey)
+    return `${CLAUDE_SIGNED_OUT_PREFIX} Its API key was refused, so replace it in Settings, then send your message again.`;
   const configuration =
     input.configDir !== undefined
       ? ` from ${quotePath(input.cwd)}, with CLAUDE_CONFIG_DIR set to ${quotePath(input.configDir)}`
       : "";
-  return `${CLAUDE_SIGNED_OUT_PREFIX} For subscription login, run \`claude auth login\` on this environment's machine${configuration}, then send your message again. For API-key authentication, check this instance's configured credentials.`;
+  return `${CLAUDE_SIGNED_OUT_PREFIX} In a terminal on the computer this chat runs on, run \`claude auth login\`${configuration}, then send your message again. If you use an API key, check it in Settings › Providers.`;
 };

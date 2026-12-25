@@ -46,6 +46,7 @@ import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
 import * as TeamBoard from "../teamBoard/TeamBoard.ts";
 import { shouldRefreshAfterTool } from "../teamBoard/TeamBoardGit.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import type { PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -53,6 +54,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import { makeProviderFailureTurnItem } from "@t3tools/provider-core/server/failure";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { stripUnservedToolOutputImageBytes, withViewedImagePath } from "./toolOutputImageBytes.ts";
+import { closeUndoneTurnRequests } from "./undoneTurns.ts";
 import { keepViewedImageCopy, linkedImagePaths } from "../assets/viewedImageCopies.ts";
 import * as ServerConfig from "../config.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -277,6 +279,29 @@ const CONVERSATION_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
   "interrupted",
   "failed",
 ]);
+
+/** After a rewind outside SSHCode, stops the subagents of the turns that fell off with it. */
+const stopRewoundSubagents = (
+  input: ProviderEventIngestInput,
+  events: ReadonlyArray<OrchestrationV2DomainEvent>,
+): ReadonlyArray<PendingOrchestrationEffectV2> => {
+  if (
+    input.event.type !== "provider_thread.updated" ||
+    input.event.retainedNativeTurnIds === undefined
+  )
+    return [];
+  const undone = events.find((event) => event.type === "run.updated");
+  if (undone?.type !== "run.updated") return [];
+  const commandId = CommandId.make(`command:rewound:${undone.payload.id}`);
+  return [
+    {
+      id: `effect:${commandId}:delegated-tasks.stop`,
+      commandId,
+      threadId: undone.threadId,
+      request: { type: "delegated-tasks.stop", undoneTurnsOnly: true },
+    },
+  ];
+};
 
 /**
  * Settled runs on a provider thread that a native rewind left off the active
@@ -614,8 +639,8 @@ export const layer: Layer.Layer<
 
     /**
      * The provider rewound its conversation outside T3. Retire the runs that
-     * fell off its active branch with the same run, root-node, and checkpoint
-     * updates CheckpointRollbackService writes for a T3 revert. The run
+     * fell off its active branch with the same run, root-node, checkpoint and
+     * request updates CheckpointRollbackService writes for a T3 revert. The run
      * reporting the rewind performed it and stays, so it keeps lastRunOrdinal.
      */
     const rollBackRewoundRuns = Effect.fn("ProviderEventIngestor.rollBackRewoundRuns")(function* (
@@ -687,6 +712,14 @@ export const layer: Layer.Layer<
           });
         }
       }
+      events.push(
+        ...(yield* closeUndoneTurnRequests(projections, {
+          threadId: rewind.threadId,
+          runIds,
+          now,
+          eventId,
+        })),
+      );
       return events;
     });
 
@@ -958,10 +991,15 @@ export const layer: Layer.Layer<
         case "plan.updated": {
           const occurredAt = yield* DateTime.now;
           const plan = input.event.plan;
-          const previous =
-            plan.kind === "todo_list"
-              ? yield* projections.getPlan(plan.threadId, plan.id)
-              : undefined;
+          const previous = yield* projections.getPlan(plan.threadId, plan.id);
+          // A new proposal replaces the ones before it, or its chat would still say "Plan ready"
+          // for them after this one is carried out.
+          const replaced =
+            plan.kind === "proposed_plan" &&
+            plan.status === "active" &&
+            (previous === undefined || previous.status === "draft")
+              ? yield* projections.getOpenProposedPlans(plan.threadId)
+              : [];
           const payload =
             plan.kind === "todo_list"
               ? withPlanStepDurations(
@@ -970,16 +1008,18 @@ export const layer: Layer.Layer<
                   occurredAt,
                 )
               : plan;
-          return [
-            yield* makeDomainEvent(input, {
-              type: "plan.updated",
-              threadId: plan.threadId,
-              payload,
-              runId: plan.runId,
-              nodeId: plan.nodeId,
-              occurredAt,
-            }),
-          ];
+          return yield* Effect.forEach(
+            [...replaced.map((open) => ({ ...open, status: "superseded" as const })), payload],
+            (changed) =>
+              makeDomainEvent(input, {
+                type: "plan.updated",
+                threadId: changed.threadId,
+                payload: changed,
+                runId: changed.runId,
+                nodeId: changed.nodeId,
+                occurredAt,
+              }),
+          );
         }
         case "background_work.lost":
         case "command_output.delta":
@@ -1047,6 +1087,7 @@ export const layer: Layer.Layer<
         update.payload.type === "user_message"
           ? { moveTurnItemToEnd: update.payload.id }
           : {};
+      const effects = stopRewoundSubagents(input, events);
       if (input.writeIfProviderThreadOwner !== undefined) {
         const ownerResult = yield* eventSink
           .writeIfProviderThreadOwner({
@@ -1055,9 +1096,15 @@ export const layer: Layer.Layer<
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
             ...input.writeIfProviderThreadOwner,
             events,
+            effects,
           })
           .pipe((write) => retryLockTimeoutAs(write, mapWriteError));
         return ownerResult.storedEvents;
+      }
+      if (input.writeIfRunCurrent === undefined && effects.length > 0) {
+        return yield* eventSink
+          .writeWithEffects({ events, effects })
+          .pipe((write) => retryLockTimeoutAs(write, mapWriteError));
       }
       if (input.writeIfRunCurrent === undefined) {
         return yield* eventSink
@@ -1080,6 +1127,7 @@ export const layer: Layer.Layer<
           threadId: input.threadId,
           ...input.writeIfRunCurrent,
           events,
+          effects,
         })
         .pipe((write) => retryLockTimeoutAs(write, mapWriteError));
       return result.storedEvents;

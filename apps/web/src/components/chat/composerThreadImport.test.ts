@@ -286,8 +286,8 @@ describe("importComposerThreadAttachment", () => {
       if (outcome === "inactive") activeTargetKey = "new-draft";
       expect(pendingImports.get("new-draft") ?? 0).toBe(0);
       if (outcome === "failure") {
-        const failed = expect(importing).rejects.toThrow("Failed to load");
-        transcript.reject(new Error("Failed to load"));
+        const failed = expect(importing).rejects.toThrow("Could not load");
+        transcript.reject(new Error("Could not load"));
         await failed;
       } else {
         transcript.resolve(new File(["transcript"], "stale-thread.txt"));

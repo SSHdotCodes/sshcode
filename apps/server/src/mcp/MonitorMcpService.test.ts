@@ -148,13 +148,18 @@ const withToolkit = <A, E, R>(
                       },
                     ]),
                   ),
-                  Effect.as({ monitorId: "monitor:test" }),
+                  Effect.as({
+                    monitorId: "monitor:test",
+                    ...(input.clientRequestId === "used" ? { ended: true } : {}),
+                  }),
                 ),
               list: () => Ref.get(roster),
               stop: (_threadId, monitorId) =>
                 monitorId === "monitor:foreign"
                   ? Effect.fail(new MonitorError({ reason: "not-found" }))
-                  : stopping.pipe(Effect.andThen(Ref.set(roster, [])), Effect.as(true)),
+                  : monitorId !== "monitor:test"
+                    ? Effect.succeed(false)
+                    : stopping.pipe(Effect.andThen(Ref.set(roster, [])), Effect.as(true)),
             }),
           ),
           Layer.provideMerge(McpServer.McpServer.layer),
@@ -186,12 +191,41 @@ describe("monitor MCP tools", () => {
           expect(input).toMatchObject({ durable: true, wakeOn: "(?i:error|failed)" });
           expect(input).not.toHaveProperty("restartable");
           expect(input).not.toHaveProperty("silenceMs");
+          // The same written as in code. Without flags it may be a path to wait for.
+          for (const [wakeOn, read] of [
+            ["/error|failed/i", "(?i:error|failed)"],
+            ["/^ok$/gm", "(?m:^ok$)"],
+            ["/done/g", "done"],
+            ["/tmp/out/", "/tmp/out/"],
+            ["/tmp/build.log", "/tmp/build.log"],
+          ]) {
+            yield* invoke("monitor_start", { ...base, wakeOn });
+            expect((yield* Ref.get(starts)).at(-1)?.wakeOn).toBe(read);
+          }
+          const before = (yield* Ref.get(starts)).length;
           const refused = yield* invoke("monitor_start", { ...base, wakeOn: "done (" });
           expect(refused.isError).toBe(true);
           expect(JSON.stringify(refused.content)).toContain("not a valid JavaScript regex");
-          expect(yield* Ref.get(starts)).toHaveLength(1);
+          expect(yield* Ref.get(starts)).toHaveLength(before);
         }),
       ),
+  );
+
+  it.effect("says that nothing was started for a request id whose monitor is over", () =>
+    withToolkit(({ invoke }) =>
+      Effect.gen(function* () {
+        const base = { command: "echo", description: "Watch it" };
+        const repeated = yield* invoke("monitor_start", { ...base, clientRequestId: "used" });
+        expect(repeated.structuredContent).toEqual({
+          monitorId: "monitor:test",
+          wakePolicy: "None",
+          warning:
+            "Nothing was started: the monitor with this clientRequestId has ended. Use a new clientRequestId to run it again.",
+        });
+        const fresh = yield* invoke("monitor_start", { ...base, clientRequestId: "new" });
+        expect(fresh.structuredContent).not.toHaveProperty("warning");
+      }),
+    ),
   );
 
   it.effect("starts in the calling thread's scratch/worktree directory, lists and stops", () =>
@@ -216,7 +250,16 @@ describe("monitor MCP tools", () => {
         const listed = (yield* invoke("monitor_list", {})).structuredContent;
         expect(listed).toMatchObject({ monitors: [{ description: "Wait for server" }] });
         expect(listed).not.toHaveProperty("notice");
-        expect((listed as { monitors: object[] }).monitors[0]).not.toHaveProperty("output");
+        expect((listed as { monitors: object[] }).monitors[0]).toEqual({
+          monitorId: "monitor:test",
+          description: "Wait for server",
+          age: "0s",
+          timeoutMs: 3_600_000,
+        });
+        // An id that never was must not read like a job that has ended.
+        expect(
+          (yield* invoke("monitor_stop", { monitorId: "monitor:old" })).structuredContent,
+        ).toEqual({ stopped: false, running: ["monitor:test (Wait for server)"] });
         // Asking again with nothing changed says the monitor wakes the thread itself.
         expect((yield* invoke("monitor_list", {})).structuredContent).toMatchObject({
           monitors: [{ description: "Wait for server" }],

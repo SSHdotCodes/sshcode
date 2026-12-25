@@ -30,6 +30,7 @@ function Grade(props: { readonly environmentId: EnvironmentId; readonly taskId: 
       <TooltipTrigger
         render={
           <span
+            role="img"
             aria-label={`Lead's grade ${grade} of ${SUBAGENT_GRADE_MAX}`}
             className="shrink-0 rounded-sm bg-muted px-1 py-px text-2xs font-medium text-muted-foreground tabular-nums"
           />

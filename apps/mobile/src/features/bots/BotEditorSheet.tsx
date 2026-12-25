@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   BOT_COLOR_KEYS,
   BOT_PERMISSION_ROWS,
@@ -28,6 +29,7 @@ import { AppText as Text, AppTextInput as TextInput } from "../../components/App
 import { ListSection } from "../../components/ListSection";
 import { ListToggleRow } from "../../components/ListToggleRow";
 import { appAtomRegistry } from "../../state/atom-registry";
+import { useThreadShell } from "../../state/entities";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { environmentThreadShells } from "../../state/threads";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
@@ -109,7 +111,10 @@ function BotEditorForm(props: {
   const [permissions, setPermissions] = useState<BotPermissions>(
     () => editing?.bot.permissions ?? DEFAULT_BOT_PERMISSIONS,
   );
-  const [chosen, setChosen] = useState<ModelSelection | null>(() => editing?.bot.target ?? null);
+  const [chosen, setChosen] = useState<ModelSelection | null>(null);
+  // The message box can switch the chat's model too, so the chat's own is the one in use.
+  const chat = useThreadShell(editing ? scopeThreadRef(environmentId, editing.bot.threadId) : null);
+  const inUse = chat?.modelSelection ?? editing?.bot.target;
   const [busy, setBusy] = useState(false);
   const run = useBotMutation();
 
@@ -117,7 +122,7 @@ function BotEditorForm(props: {
     if (recent?.environmentId === environmentId) return recent.modelSelection;
     return config?.settings.defaultModelSelection ?? null;
   }, [config, environmentId, recent]);
-  const selection = chosen ?? fallbackModel;
+  const selection = chosen ?? inUse ?? fallbackModel;
   const pickModel = useCallback((next: ModelSelection) => setChosen(next), []);
 
   const cleanName = cleanBotName(name);
@@ -134,7 +139,7 @@ function BotEditorForm(props: {
             botId: editing.bot.id,
             name: cleanName,
             color,
-            target: selection,
+            ...(chosen ? { target: chosen } : {}),
             personality: trimmedPersonality,
             permissions,
           },

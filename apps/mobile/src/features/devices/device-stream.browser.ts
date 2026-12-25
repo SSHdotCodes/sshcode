@@ -183,6 +183,8 @@ export function start(configuration: DeviceStreamConfiguration) {
     client.sendKey(event, "down");
   });
   frame.addEventListener("keyup", (event) => client.sendKey(event, "up"));
+  // The key-up of a key held while the screen loses focus goes elsewhere.
+  frame.addEventListener("blur", () => client.releaseKeys());
   window.addEventListener("pagehide", stop, { once: true });
   post({ type: "input", connected: false });
   client.start();

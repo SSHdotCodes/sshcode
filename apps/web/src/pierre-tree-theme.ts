@@ -12,6 +12,7 @@ export const PIERRE_TREE_UNSAFE_CSS = `
     --trees-selected-focused-border-color-override: var(--ring);
     --trees-font-family-override: var(--font-sans);
     --trees-font-size-override: 0.75rem;
+    --trees-git-ignored-color-override: var(--muted-foreground);
   }
   button[data-type='item'], button[data-type='item']::before { border-radius: var(--radius-md); }
   svg[data-icon-name='t3-tree-icon-loading'] { opacity: 0.6; }

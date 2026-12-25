@@ -4,14 +4,18 @@ import {
   type GrepCursor,
   type GrepOptions,
   type GrepResult,
+  type WatchBatchCallback,
+  type WatchEvent,
 } from "@ff-labs/fff-node";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterEach, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import * as WorkspaceSearchIndex from "./WorkspaceSearchIndex.ts";
@@ -52,6 +56,37 @@ it.live("keeps leading file filters in case-insensitive regex searches", () =>
     expect(yield* paths("Api/uSERS")).toEqual(["src/api.ts"]);
     expect(yield* paths("src/ api/users")).toEqual(["src/api.ts"]);
     expect(yield* paths("/api/")).toEqual(["src/api.ts"]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("lists the shortest of the names that fit equally well first", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-search-names-" });
+    yield* fileSystem.makeDirectory(path.join(cwd, "src"));
+    for (const name of [
+      "_chat.overview.tsx",
+      "ChatView.earlySend.test.tsx",
+      "ChatView.logic.test.ts",
+      "ChatView.logic.ts",
+      "ChatView.pointer.ts",
+      "ChatView.tsx",
+    ])
+      yield* fileSystem.writeFileString(path.join(cwd, "src", name), "text");
+    const searchIndex = yield* WorkspaceSearchIndex.make(cwd);
+    const names = (query: string, limit: number, kind?: "file") =>
+      searchIndex
+        .search(query, limit, kind)
+        .pipe(Effect.map(({ entries }) => entries.map((entry) => entry.path)));
+    expect(yield* names("chat view", 1)).toEqual(["src/ChatView.tsx"]);
+    expect(yield* names("chat view", 1, "file")).toEqual(["src/ChatView.tsx"]);
+    expect((yield* names("chat view", 10)).slice(0, 2)).toEqual([
+      "src/ChatView.tsx",
+      "src/ChatView.logic.ts",
+    ]);
+    expect(yield* names("view logic", 1)).toEqual(["src/ChatView.logic.ts"]);
+    expect(yield* names("ChatView.logic.test", 1)).toEqual(["src/ChatView.logic.test.ts"]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -99,6 +134,121 @@ it.effect("filters image searches before applying the result limit", () =>
       expect(resultWithDirectoryKind.entries).toEqual([{ kind: "file", path: "public/icon.svg" }]);
       expect(fileSearch).toHaveBeenCalledTimes(2);
       expect(fileSearch).toHaveBeenCalledWith("", { pageSize: 25_002 });
+    }),
+  ),
+);
+
+it.effect("scans again before the next search once the library may have missed a change", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const onDisk = [fileItem("src/first.ts")];
+      let indexed = [...onDisk];
+      const ok = <A>(value: A) => ({ ok: true as const, value });
+      let report: WatchBatchCallback = () => {};
+      let watcherIsUp = false;
+      const scanFiles = vi.fn(() => {
+        indexed = [...onDisk];
+        return ok(undefined);
+      });
+      vi.spyOn(FileFinder, "create").mockReturnValueOnce(
+        ok({
+          destroy: vi.fn(),
+          waitForIndexReady: async () => ok(true),
+          scanFiles,
+          watch: (callback: WatchBatchCallback) => {
+            if (!watcherIsUp) return { ok: false as const, error: "no watcher yet" };
+            report = callback;
+            return ok(() => {});
+          },
+          fileSearch: () =>
+            ok({ items: indexed, scores: [], totalMatched: indexed.length, totalFiles: 1 }),
+        } as unknown as FileFinder),
+      );
+      const searchIndex = yield* WorkspaceSearchIndex.make("/project");
+      const found = searchIndex
+        .search("", 9_000, "file")
+        .pipe(Effect.map(({ entries }) => entries.length));
+      const change = (kind: WatchEvent["kind"], path: string) => ({ kind, path });
+
+      // What changed before the library's watcher was up never reached it.
+      expect(yield* found).toBe(1);
+      onDisk.push(fileItem("src/early.ts"));
+      watcherIsUp = true;
+      expect(yield* found).toBe(2);
+      expect(scanFiles).toHaveBeenCalledTimes(1);
+
+      // The library follows a few new files and any number of edits by itself.
+      report(Array.from({ length: 3_000 }, () => change("modified", "/project/src/first.ts")));
+      report(Array.from({ length: 1_000 }, (_, i) => change("created", `/project/${i}.ts`)));
+      expect(yield* found).toBe(2);
+      expect(scanFiles).toHaveBeenCalledTimes(1);
+
+      // It reports no more than 1,024 new files after a scan, however many there are.
+      onDisk.push(...Array.from({ length: 6_000 }, (_, i) => fileItem(`${i}.ts`)));
+      report(Array.from({ length: 24 }, (_, i) => change("created", `/project/b${i}.ts`)));
+      expect(yield* Effect.all([found, found], { concurrency: 2 })).toEqual([6_002, 6_002]);
+      expect(yield* found).toBe(6_002);
+      expect(scanFiles).toHaveBeenCalledTimes(2);
+
+      // It answers the first change of the ignore rules with a scan of its own, and no later one.
+      for (const kind of ["created", "modified", "removed"] as const) {
+        onDisk.pop();
+        report([change(kind, "/project/src/.gitignore")]);
+        expect(yield* found).toBe(onDisk.length);
+      }
+      expect(scanFiles).toHaveBeenCalledTimes(5);
+    }),
+  ),
+);
+
+it.effect("answers from the previous scan while a slow one takes in missed changes", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const ok = <A>(value: A) => ({ ok: true as const, value });
+      let report: WatchBatchCallback = () => {};
+      let ready = async () => ok(true);
+      let items = [fileItem("before.ts")];
+      const scanFiles = vi.fn(() => ok(undefined));
+      vi.spyOn(FileFinder, "create").mockReturnValueOnce(
+        ok({
+          destroy: vi.fn(),
+          waitForIndexReady: () => ready(),
+          scanFiles,
+          watch: (callback: WatchBatchCallback) => {
+            report = callback;
+            return ok(() => {});
+          },
+          fileSearch: () => ok({ items, scores: [], totalMatched: items.length, totalFiles: 1 }),
+        } as unknown as FileFinder),
+      );
+      const searchIndex = yield* WorkspaceSearchIndex.make("/home/someone");
+      const found = searchIndex
+        .search("", 10, "file")
+        .pipe(Effect.map(({ entries }) => entries.map((entry) => entry.path)));
+      const change = () => report([{ kind: "modified", path: "/home/someone/.gitignore" }]);
+
+      const finish = Promise.withResolvers<ReturnType<typeof ok<boolean>>>();
+      ready = () => finish.promise;
+      change();
+      const first = yield* found.pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      expect(first.pollUnsafe()).toBeUndefined();
+      yield* TestClock.adjust("1 second");
+      expect(yield* Fiber.join(first)).toEqual(["before.ts"]);
+      // The next key typed does not wait for it all over again, and starts no second scan.
+      change();
+      expect(yield* found).toEqual(["before.ts"]);
+      expect(scanFiles).toHaveBeenCalledTimes(1);
+
+      // It outlasts the longest wait: from then on this folder is not scanned again for changes.
+      finish.resolve(ok(false));
+      yield* Effect.yieldNow;
+      items = [fileItem("after.ts")];
+      yield* Effect.promise(() => finish.promise);
+      yield* Effect.yieldNow;
+      change();
+      expect(yield* found).toEqual(["after.ts"]);
+      expect(scanFiles).toHaveBeenCalledTimes(1);
     }),
   ),
 );
@@ -314,7 +464,7 @@ it.effect("preserves search and refresh failures with operation context", () =>
         _tag: "WorkspaceSearchIndexSearchFailed",
         cwd: "/workspace/project",
         queryLength: query.length,
-        pageSize: 4,
+        pageSize: 200,
         reason: "FileFinder.mixedSearch threw unexpectedly.",
         cause: searchCause,
       });
@@ -360,7 +510,7 @@ it.effect("keeps returned search diagnostics out of the cause chain", () =>
         _tag: "WorkspaceSearchIndexSearchFailed",
         cwd: "/workspace/project",
         queryLength: query.length,
-        pageSize: 4,
+        pageSize: 200,
         reason: "native query rejected",
       });
       expect(searchError).not.toHaveProperty("query");

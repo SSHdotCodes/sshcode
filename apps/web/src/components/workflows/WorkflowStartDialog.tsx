@@ -39,6 +39,7 @@ export function WorkflowStartDialog({
   readonly workflowName: string;
   readonly issues: ReadonlyArray<WorkflowIssue>;
   readonly onShowIssues: () => void;
+  /** Null once the run started; otherwise what went wrong, and the task stays for the next try. */
   readonly onStart: (task: string) => Promise<string | null>;
   /** Prefills the task, e.g. to run a finished run again. */
   readonly initialTask?: string;
@@ -60,8 +61,8 @@ export function WorkflowStartDialog({
     setError(null);
     const failure = await onStart(trimmed);
     setStarting(false);
-    if (failure) setError(failure);
-    else setTask("");
+    if (failure === null) setTask("");
+    else setError(failure);
   };
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

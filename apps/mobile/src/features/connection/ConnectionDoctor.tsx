@@ -45,7 +45,13 @@ export function ConnectionDoctor({ environmentId }: { readonly environmentId: En
       ? Option.getOrNull(discovered.status)
       : null;
   const doctor = entry
-    ? connectionDoctorPresentation({ entry, state, network, relayStatus })
+    ? connectionDoctorPresentation({
+        computer: { name: entry.target.label },
+        entry,
+        state,
+        network,
+        relayStatus,
+      })
     : null;
   if (entry === undefined) return null;
   const details = connectionDetailsPresentation({ entry, state });

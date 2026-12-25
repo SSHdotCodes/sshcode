@@ -7,11 +7,32 @@ import * as Effect from "effect/Effect";
 const workerSource = `
 const { parentPort, workerData } = require("node:worker_threads");
 const pattern = new RegExp(workerData);
+// Each state of a progress bar, which redraws its line after a carriage return, counts. A match
+// far into a long line is told from shortly before it, or the text shown would end too soon.
+const matched = (line) => {
+  for (const part of line.split("\\r")) {
+    const found = pattern.exec(part);
+    if (found !== null) return found.index > 1000 ? "…" + part.slice(found.index - 200) : line;
+  }
+};
 parentPort.on("message", (lines) => {
-  parentPort.postMessage(lines.filter((line) => pattern.test(line)));
+  parentPort.postMessage(lines.map(matched).filter((line) => line !== undefined));
 });
 parentPort.postMessage(null);
 `;
+
+/**
+ * Fails `answer` after some seconds, waited in short steps: when the server itself stood still
+ * for longer, only one step passed, and an answer that came meanwhile is still heard.
+ */
+const within = <A>(answer: Effect.Effect<A, MonitorError>, seconds: number) =>
+  Effect.raceFirst(
+    answer,
+    Effect.sleep("250 millis").pipe(
+      Effect.repeat({ times: seconds * 4 - 1 }),
+      Effect.andThen(Effect.fail(new MonitorError({ reason: "match" }))),
+    ),
+  );
 
 /** One sequential matcher per follower. A stuck regex loses its worker, never its job. */
 export const make = (source: string) =>
@@ -53,23 +74,12 @@ export const make = (source: string) =>
       return Effect.sync(cleanup);
     });
     // Startup gets its own allowance; matching has a shorter deadline.
-    yield* receive.pipe(
-      Effect.timeoutOrElse({
-        duration: "5 seconds",
-        orElse: () => Effect.fail(new MonitorError({ reason: "match" })),
-      }),
-    );
+    yield* within(receive, 5);
     return (lines: ReadonlyArray<string>) =>
       Effect.gen(function* () {
         // eslint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a browser targetOrigin.
         worker.postMessage(lines);
-        return (yield* receive) ?? [];
-      }).pipe(
         // Generous: a busy machine must not disable a wake. Runaway patterns never finish.
-        Effect.timeoutOrElse({
-          duration: "2 seconds",
-          orElse: () => Effect.fail(new MonitorError({ reason: "match" })),
-        }),
-        Effect.onError(() => Effect.promise(() => worker.terminate()).pipe(Effect.asVoid)),
-      );
+        return (yield* within(receive, 2)) ?? [];
+      }).pipe(Effect.onError(() => Effect.promise(() => worker.terminate()).pipe(Effect.asVoid)));
   });

@@ -175,9 +175,22 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
       return { sequence: 1, storedEvents: [] };
     });
   const layerDependencies = Layer.mergeAll(
+    // As after a quiet minute: a repository is known only to a caller that waits for it.
     Layer.mock(ProjectService.ProjectService)({
-      getShell: () => Effect.succeed(Option.fromNullishOr(project)),
-      listShells: () => Effect.succeed(options.projects ?? (project ? [project] : [])),
+      getShell: (_projectId, read) =>
+        Effect.succeed(
+          Option.fromNullishOr(
+            project && !read?.awaitRepositoryIdentity
+              ? { ...project, repositoryIdentity: null }
+              : project,
+          ),
+        ),
+      listShells: (read) =>
+        Effect.succeed(
+          (options.projects ?? (project ? [project] : [])).map((entry) =>
+            read?.awaitRepositoryIdentity ? entry : { ...entry, repositoryIdentity: null },
+          ),
+        ),
     }),
     Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({
       get: () => Effect.succeed(NO_GUIDE),

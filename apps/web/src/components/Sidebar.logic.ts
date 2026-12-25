@@ -10,6 +10,7 @@ import {
   type ChatOrderInput,
   type ChatStatus,
   type ChatStatusInput,
+  chatNeedsYou,
   chatPlace,
   compareChatPlaces,
   hasUnseenCompletion,
@@ -24,6 +25,7 @@ import * as DateTime from "effect/DateTime";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { turnWait } from "@t3tools/shared/chatControls";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
+import { messagePreviewLine } from "@t3tools/shared/messagePreview";
 import * as React from "react";
 import {
   isAtomCommandInterrupted,
@@ -63,7 +65,6 @@ import type { DiscordMachine } from "./discord/DiscordNavigation";
 import { createKeeper, sameFlatEntries } from "../lib/keepValue";
 import { cn, normalizeSearchText } from "../lib/utils";
 import { arrayElementsEqual } from "@t3tools/client-runtime/state/entities";
-import { useElementState } from "../hooks/useElementState";
 import { isLatestRunSettled } from "../session-logic";
 import { threadMessagePreview } from "./threadMessagePreview";
 
@@ -89,6 +90,28 @@ export function shouldNavigateAfterThreadPark(input: {
     (input.action === "settle"
       ? input.thread.settledOverride === "settled"
       : effectiveSnoozed(input.thread, { now: input.now }))
+  );
+}
+
+/**
+ * Where the reader goes when the chat they read is settled or snoozed: to the chat beside it in
+ * split view, else the next row of the list, from the top again after the last. Null when every
+ * other chat is put away too.
+ */
+export function nextThreadKeyAfterPark(input: {
+  readonly orderedKeys: readonly string[];
+  readonly parkedKey: string;
+  readonly besideKey: string | null;
+  readonly isPutAway: (key: string) => boolean;
+}): string | null {
+  const { orderedKeys, parkedKey, besideKey, isPutAway } = input;
+  if (besideKey !== null && !isPutAway(besideKey)) return besideKey;
+  const index = orderedKeys.indexOf(parkedKey);
+  if (index === -1) return null;
+  return (
+    [...orderedKeys.slice(index + 1), ...orderedKeys.slice(0, index)].find(
+      (key) => !isPutAway(key),
+    ) ?? null
   );
 }
 
@@ -177,6 +200,27 @@ export function sidebarLastMessagePreview(items: readonly OrchestrationV2Project
   return null;
 }
 
+/**
+ * The last message a hover card can show without asking the chat's computer, or null to ask it.
+ * The copy stored here is as old as the last visit from this device. `replyPreview` is how the
+ * chat's latest reply opens, so it tells a copy the chat has left behind, and stands in for it.
+ */
+export function sidebarStoredPreview(input: {
+  readonly stored: Parameters<typeof threadMessagePreview>[0];
+  readonly replyPreview: string | null | undefined;
+  readonly isWorking: boolean;
+}): ReturnType<typeof threadMessagePreview> {
+  const { replyPreview, stored } = input;
+  if (
+    stored !== null &&
+    (!replyPreview ||
+      (stored.role === "assistant" && messagePreviewLine(stored.text) === replyPreview))
+  )
+    return threadMessagePreview(stored);
+  // While the agent works, the person may have written after its latest words.
+  return replyPreview && !input.isWorking ? { label: "Agent", text: replyPreview } : null;
+}
+
 export function resolveSidebarRowAccessibility(input: {
   readonly title: string;
   readonly statusLabel: string | null;
@@ -204,35 +248,27 @@ const SIDEBAR_ROW_SUBSCRIPTION_OVERSCAN_PX = 160;
 
 export function useSidebarRowSubscriptionLease(isActive: boolean): {
   readonly leaseLiveStatus: boolean;
-  readonly rowRef: (row: HTMLElement | null) => void;
+  readonly rowRef: (row: HTMLElement | null) => (() => void) | undefined;
 } {
-  // Settings hides the list without unmounting it, which detaches every row's ref: plain
-  // state would render all rows again on the way in and on the way back.
-  const [row, rowRef] = useElementState<HTMLElement>();
   const [isNearViewport, setIsNearViewport] = React.useState(isActive);
-
-  React.useEffect(() => {
-    if (isActive) {
-      setIsNearViewport(true);
-      return;
-    }
+  // Watched from the ref itself: the element as state would draw every new row a second time.
+  // Settings hides the list without unmounting it, which only stops the watching.
+  const rowRef = React.useCallback((row: HTMLElement | null) => {
     if (row === null) return;
     if (typeof IntersectionObserver === "undefined") {
       setIsNearViewport(true);
       return;
     }
-
-    const scrollRoot = row.closest<HTMLElement>('[data-slot="scroll-area-viewport"]');
     const observer = new IntersectionObserver(
       ([entry]) => setIsNearViewport(entry?.isIntersecting === true),
       {
-        root: scrollRoot,
+        root: row.closest<HTMLElement>('[data-slot="scroll-area-viewport"]'),
         rootMargin: `${SIDEBAR_ROW_SUBSCRIPTION_OVERSCAN_PX}px 0px`,
       },
     );
     observer.observe(row);
     return () => observer.disconnect();
-  }, [isActive, row]);
+  }, []);
 
   return {
     leaseLiveStatus: isActive || isNearViewport,
@@ -943,33 +979,6 @@ export function sidebarThreadAttentionLabel(thread: SidebarThreadSummary): strin
   return thread.hasActionableProposedPlan ? "Plan ready" : null;
 }
 
-/** What the "Needs you" filter and its count include: requests and plans
-    always, a failure only until the chat has been opened. */
-export function sidebarThreadNeedsYou(
-  thread: SidebarThreadSummary,
-  localLastVisitedAt: string | undefined,
-  now: number,
-): boolean {
-  if (
-    thread.archivedAt !== null ||
-    thread.deletedAt !== null ||
-    (thread.snoozedUntil != null && effectiveSnoozed(thread, { now: new Date(now).toISOString() }))
-  )
-    return false;
-  const status = resolveSidebarThreadStatus(thread);
-  if (status === "approval" || status === "input" || thread.hasActionableProposedPlan) return true;
-  return (
-    (status === "failed" || status === "limited") &&
-    failureNeedsYou(
-      {
-        ...thread,
-        lastVisitedAt: resolveThreadLastVisitedAt(thread.lastVisitedAt, localLastVisitedAt),
-      },
-      now,
-    )
-  );
-}
-
 export function sidebarThreadIsUnread(
   thread: SidebarThreadSummary,
   localLastVisitedAt: string | undefined,
@@ -1009,7 +1018,7 @@ export function filterSidebarThreads<T extends SidebarThreadSummary>(
   for (const thread of threads) {
     const visitedAt = visits[`${thread.environmentId}:${thread.id}`];
     const unread = sidebarThreadIsUnread(thread, visitedAt, includeLatestMessage, now);
-    const needsYou = sidebarThreadNeedsYou(thread, visitedAt, now);
+    const needsYou = chatNeedsYou(thread, visitedAt, now);
     if (unread) unreadCount++;
     if (needsYou) needsYouCount++;
     if (filter === "unread" ? unread : filter === "needs-you" && needsYou) matches.push(thread);
@@ -1263,7 +1272,10 @@ export function sortSidebarSessions<T extends ChatOrderInput>(
     .map(({ thread }) => thread);
 }
 
-export { holdOrderedItems as holdSidebarOrder } from "@t3tools/client-runtime/state/thread-sort";
+export {
+  holdOrderedItems as holdSidebarOrder,
+  joinHeldOrder,
+} from "@t3tools/client-runtime/state/thread-sort";
 
 export type SidebarV2TopStatusKind =
   | "approval"
@@ -1434,7 +1446,12 @@ export function resolveThreadStatusPill(input: {
     };
   }
 
-  if (thread.runtime?.status === "running" || thread.runtime?.status === "waiting") {
+  if (
+    thread.runtime?.status === "running" ||
+    thread.runtime?.status === "waiting" ||
+    // A failed turn that is tried again by itself.
+    thread.runtime?.retryAt !== undefined
+  ) {
     // A turn that only waits (a sleep, or other chats) is calm, as after its turn.
     if (thread.source !== undefined && turnWait(thread.source) !== null) return WAITING_PILL;
     return {
@@ -1506,35 +1523,7 @@ export function resolveProjectStatusIndicator(
   return highestPriorityStatus;
 }
 
-type FallbackThreadLineage = Pick<
-  Thread["lineage"],
-  "parentThreadId" | "relationshipToParent" | "rootThreadId"
->;
-
-function isSubagentDescendantOfDeletedThread<
-  T extends Pick<Thread, "id"> & { readonly lineage: FallbackThreadLineage },
->(input: {
-  readonly thread: T;
-  readonly threads: readonly T[];
-  readonly deletedThreadId: T["id"];
-}): boolean {
-  const { thread, threads, deletedThreadId } = input;
-  if (thread.lineage.relationshipToParent !== "subagent") return false;
-  // Every descendant of a deleted root shares that root, even when an idle middle row is
-  // omitted from the shell. For a deleted intermediate subagent, walk the visible parent chain.
-  if (thread.lineage.rootThreadId === deletedThreadId) return true;
-  const threadsById = new Map(threads.map((candidate) => [candidate.id, candidate]));
-  const seen = new Set<T["id"]>([thread.id]);
-  let parentThreadId = thread.lineage.parentThreadId;
-  while (parentThreadId !== null) {
-    if (parentThreadId === deletedThreadId) return true;
-    if (seen.has(parentThreadId)) return false;
-    seen.add(parentThreadId);
-    parentThreadId = threadsById.get(parentThreadId)?.lineage.parentThreadId ?? null;
-  }
-  return false;
-}
-
+/** Another chat to open in place of a deleted one. A subagent has no row, so it is never that. */
 export function getFallbackThreadIdAfterDelete<
   T extends Pick<Thread, "id" | "projectId" | "createdAt" | "updatedAt" | "lineage"> &
     ThreadSortInput,
@@ -1557,7 +1546,7 @@ export function getFallbackThreadIdAfterDelete<
           thread.projectId === deletedThread.projectId &&
           thread.id !== deletedThreadId &&
           !deletedThreadIds?.has(thread.id) &&
-          !isSubagentDescendantOfDeletedThread({ thread, threads, deletedThreadId }),
+          !isSidebarSubagentThread(thread),
       ),
       sortOrder,
     )[0]?.id ?? null

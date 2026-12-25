@@ -1,3 +1,4 @@
+import { setAtomWhileHidden } from "@t3tools/client-runtime/state/runtime";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -73,6 +74,50 @@ describe("kept chat pane registry", () => {
     pane.releaseHeld();
     await settle();
     expect(mounted()).toBe(false);
+  });
+
+  it("holds the quieter atom of a hidden view, and the full one again once shown", async () => {
+    const registry = AtomRegistry.make();
+    let asksForAll = 0;
+    let asksForLocal = 0;
+    const value = Atom.make("main").pipe(Atom.setIdleTTL(0));
+    const local = Atom.make((get) => {
+      asksForLocal++;
+      get.addFinalizer(() => asksForLocal--);
+      return get(value);
+    }).pipe(Atom.setIdleTTL(0));
+    const full = setAtomWhileHidden(
+      Atom.make((get) => {
+        asksForAll++;
+        get.addFinalizer(() => asksForAll--);
+        return get(value);
+      }).pipe(Atom.setIdleTTL(0)),
+      local,
+    );
+    // Settings opens over the chat area: only the outer pane is told.
+    const area = createPaneRegistry(registry);
+    const chat = createPaneRegistry(area.registry);
+    const releaseView = chat.registry.subscribe(full, () => {});
+    chat.registry.get(full);
+    registry.set(value, "feature");
+    await settle();
+    expect([asksForAll, asksForLocal]).toEqual([1, 0]);
+
+    area.setHidden(true);
+    releaseView();
+    await settle();
+    expect([asksForAll, asksForLocal]).toEqual([0, 1]);
+
+    area.setHidden(false);
+    const releaseShown = chat.registry.subscribe(full, () => {});
+    expect(chat.registry.get(full)).toBe("feature");
+    area.releaseHeld();
+    await settle();
+    expect([asksForAll, asksForLocal]).toEqual([1, 0]);
+
+    releaseShown();
+    await settle();
+    expect([asksForAll, asksForLocal]).toEqual([0, 0]);
   });
 
   it("holds a shown chat's atoms while the area around it is hidden", async () => {

@@ -26,16 +26,6 @@ export const GitStackedAction = Schema.Literals([
 export type GitStackedAction = typeof GitStackedAction.Type;
 export const GitActionProgressPhase = Schema.Literals(["branch", "commit", "push", "pr"]);
 export type GitActionProgressPhase = typeof GitActionProgressPhase.Type;
-export const GitActionProgressKind = Schema.Literals([
-  "action_started",
-  "phase_started",
-  "hook_started",
-  "hook_output",
-  "hook_finished",
-  "action_finished",
-  "action_failed",
-]);
-export type GitActionProgressKind = typeof GitActionProgressKind.Type;
 export const GitActionProgressStream = Schema.Literals(["stdout", "stderr"]);
 export type GitActionProgressStream = typeof GitActionProgressStream.Type;
 const GitCommitStepStatus = Schema.Literals([
@@ -134,6 +124,12 @@ export const GitRunStackedActionInput = Schema.Struct({
   /** The thread the action runs beside; a pull request it creates is linked to it. */
   threadId: Schema.optional(ThreadId),
   projectId: Schema.optional(ProjectId),
+  /**
+   * Asks only for the progress and result of the action already sent under this `actionId`, after
+   * the connection dropped. A server that no longer knows it fails instead of running it again.
+   * Send it only to servers with the `gitActionResume` capability.
+   */
+  resume: Schema.optionalKey(Schema.Boolean),
 });
 export type GitRunStackedActionInput = typeof GitRunStackedActionInput.Type;
 
@@ -252,6 +248,8 @@ const VcsStatusLocalShape = {
   branchChanges: Schema.optional(
     Schema.Struct({
       baseRef: Schema.NullOr(TrimmedNonEmptyStringSchema),
+      /** Changed files, also those without a changed line. Absent on older servers. */
+      files: Schema.optionalKey(NonNegativeInt),
       insertions: NonNegativeInt,
       deletions: NonNegativeInt,
     }),
@@ -396,9 +394,9 @@ export class GitCommandError extends Schema.TaggedError<GitCommandError>()("GitC
   detail: Schema.String,
   cause: Schema.optional(Schema.Defect()),
 }) {
+  /** What a person reads. Where it failed stays in the fields, for logs. */
   override get message(): string {
-    const reason = this.reason === undefined ? "" : ` (${this.reason})`;
-    return `Git command failed in ${this.operation} (${this.cwd}): ${this.detail}${reason}`;
+    return this.detail;
   }
 }
 
@@ -412,7 +410,7 @@ export class TextGenerationError extends Schema.TaggedError<TextGenerationError>
   },
 ) {
   override get message(): string {
-    return `Text generation failed in ${this.operation}: ${this.detail}`;
+    return this.detail;
   }
 }
 
@@ -423,7 +421,7 @@ export class GitManagerError extends Schema.TaggedError<GitManagerError>()("GitM
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {
-    return `Git manager failed in ${this.operation}: ${this.detail}`;
+    return this.detail;
   }
 }
 
@@ -435,11 +433,14 @@ export class GitPullRequestMaterializationError extends Schema.TaggedError<GitPu
     headRepository: Schema.NullOr(TrimmedNonEmptyStringSchema),
     headBranch: TrimmedNonEmptyStringSchema,
     localBranch: TrimmedNonEmptyStringSchema,
+    /** Why the branch itself could not be fetched. */
+    detail: Schema.optional(Schema.String),
     cause: Schema.Defect(),
   },
 ) {
   override get message(): string {
-    return `Failed to materialize pull request #${this.pullRequestNumber} branch ${this.headBranch} as ${this.localBranch}.`;
+    const reason = this.detail === undefined ? "" : ` ${this.detail}`;
+    return `Could not fetch pull request #${this.pullRequestNumber}.${reason}`;
   }
 }
 

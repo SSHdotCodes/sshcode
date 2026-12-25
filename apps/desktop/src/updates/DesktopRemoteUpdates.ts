@@ -121,7 +121,7 @@ export const listen: Effect.Effect<
             prepared.value.status === "committing" &&
             state.errorContext === "install"
           ) {
-            const reason = state.message ?? "The desktop app failed to install the update.";
+            const reason = state.message ?? "The update could not be installed. Try again.";
             if (yield* recordPreparedFailure(prepared.value.requestId, reason)) {
               yield* publishReport(state, { outcome: "failed", reason }, prepared.value.requestId);
             }
@@ -170,7 +170,7 @@ export const listen: Effect.Effect<
             yield* updates.getState,
             {
               outcome: "failed",
-              reason: "A prepared desktop update is already in progress.",
+              reason: "This computer is already being updated.",
             },
             request.requestId,
           );
@@ -240,7 +240,7 @@ export const listen: Effect.Effect<
                     state,
                     {
                       outcome: "failed",
-                      reason: "The desktop app lost the downloaded update.",
+                      reason: "The downloaded update is gone. Try again.",
                     },
                     request.requestId,
                   );
@@ -394,7 +394,7 @@ export const listen: Effect.Effect<
           yield* updates.getState,
           {
             outcome: "failed",
-            reason: "This desktop update is no longer prepared.",
+            reason: "This update is no longer ready. Start it again.",
           },
           commit.requestId,
         );
@@ -405,7 +405,7 @@ export const listen: Effect.Effect<
           current,
           {
             outcome: "failed",
-            reason: claim.prepared.failureReason ?? "The desktop app failed to install the update.",
+            reason: claim.prepared.failureReason ?? "The update could not be installed. Try again.",
           },
           commit.requestId,
         );
@@ -416,7 +416,7 @@ export const listen: Effect.Effect<
       }
       yield* Ref.set(activeRequestIdRef, Option.some(commit.requestId));
       if (current.downloadedVersion !== claim.prepared.downloadedVersion) {
-        const reason = "This desktop update is no longer prepared.";
+        const reason = "This update is no longer ready. Start it again.";
         if (yield* recordPreparedFailure(commit.requestId, reason)) {
           yield* publishReport(current, { outcome: "failed", reason }, commit.requestId);
         }

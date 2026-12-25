@@ -6,6 +6,7 @@ import {
 } from "@t3tools/contracts";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { resolveNewChatModelSelection } from "@t3tools/shared/projectSettings";
+import { startCpuTimer } from "@t3tools/shared/testing/cpuTime";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -293,6 +294,25 @@ it("ranks two account pools independently when one model runs on both harnesses"
   expect(ranked.newChatNote).toContain("Max 2");
 });
 
+it("does not say new chats start on another program's accounts", () => {
+  // One Claude account, two of a program that also runs the model: the chat opens on Claude Code.
+  const gateway2 = { ...gateway, instanceId: ProviderInstanceId.make("opencode_work") };
+  const pool = [first, gateway, gateway2];
+  const routes = groupModelsByMaker(
+    pool.map((provider): ModelRouteSource => ({
+      ...sources[0]!,
+      instanceId: provider.instanceId,
+      driver: provider.driver,
+      instanceName: provider.instanceId,
+    })),
+  )[0]!.models[0]!.routes;
+  const rank = (instanceId: string) =>
+    rankAccountRoutes(routes, pool, { instanceId, model }, NOW, () => true);
+  expect(rank(first.instanceId).newChatNote).toBeNull();
+  expect(rank(first.instanceId).byRoute.size).toBe(2);
+  expect(rank(gateway.instanceId).newChatNote).toMatch(/^New chats start on opencode:/);
+});
+
 describe("accountsByRoom", () => {
   const rows = ["gateway", "claudeAgent", "claudeAgent_work"];
   const idOf = (row: string) => row;
@@ -392,6 +412,13 @@ describe("accountRoomLabel", () => {
     expect(accountResetLabel("2026-11-17T23:51:00.000Z", NOW)).toBe("3:51 PM");
     expect(accountResetLabel("2026-11-20T23:51:00.000Z", NOW)).toBe("Fri");
     expect(accountResetLabel("2026-12-10T12:00:00.000Z", NOW)).toBe("Dec 10");
+    // On a Thursday evening, "Thu" would read as today.
+    const thursday = Date.parse("2026-12-24T21:00:00-05:00");
+    expect(accountResetLabel("2026-12-31T06:00:00-05:00", thursday)).toBe("Dec 31");
+    expect(accountResetLabel("2026-12-30T20:00:00-05:00", thursday)).toBe("Wed");
+    // Claude's own check names 4 AM and midnight on Friday like this.
+    expect(accountResetLabel("2026-11-17T11:59:58.000Z", NOW)).toBe("4 AM");
+    expect(accountResetLabel("2026-11-20T07:59:59.943Z", NOW)).toBe("Fri");
     expect(accountResetLabel("2026-11-17T07:00:00.000Z", NOW)).toBeNull();
     expect(accountResetLabel(undefined, NOW)).toBeNull();
   });
@@ -659,6 +686,14 @@ describe("foldProviderPlanRoutes and order-independent plan picking", () => {
     expect(pickNew([emptier, busier])).toBe("antigravity");
     expect(pickNew([emptier, ultraOut])).toBe("antigravity_pro");
 
+    // Settings that name two accounts as each other's backup still leave one to pick.
+    expect(
+      pickNew([
+        { ...googlePro, backupFor: googleUltra.instanceId },
+        { ...busier, backupFor: googlePro.instanceId },
+      ]),
+    ).toBe("antigravity");
+
     // A running chat or hand-picked pin on Google Pro stays on Google Pro.
     expect(
       pickProviderPlanRoute(neonModel.routes, pair, {
@@ -863,7 +898,7 @@ describe("foldProviderPlanRoutes and order-independent plan picking", () => {
     );
     const models = groups.flatMap((group) => group.models);
     slugReads = 0;
-    const start = performance.now();
+    const spent = startCpuTimer();
     const folded = models.flatMap((entry) =>
       foldProviderPlanRoutes(entry.routes, providers, {
         now: snapNow,
@@ -871,7 +906,7 @@ describe("foldProviderPlanRoutes and order-independent plan picking", () => {
         balance: true,
       }),
     );
-    const elapsedMs = performance.now() - start;
+    const elapsedMs = spent();
     expect(folded).toHaveLength(size);
     expect(slugReads).toBeLessThanOrEqual(size * providers.length);
     expect(elapsedMs).toBeLessThan(200);

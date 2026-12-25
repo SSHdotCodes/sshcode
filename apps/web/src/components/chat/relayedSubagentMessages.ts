@@ -31,6 +31,16 @@ export function readRelayedSubagentMessages(
   return messages;
 }
 
+/** Every subagent has an entry of its own, so the ones with nothing left to show are taken out. */
+function forgetOldMessages(storage: Storage, now: number): void {
+  const names = Array.from({ length: storage.length }, (_, index) => storage.key(index));
+  for (const name of names) {
+    if (!name?.startsWith(relayedSubagentMessagesStorageKey(""))) continue;
+    const messages = decodeRelayedSubagentMessages(storage.getItem(name));
+    if (recentRelayedSubagentMessages(messages, now).length === 0) storage.removeItem(name);
+  }
+}
+
 export function rememberRelayedSubagentMessage(threadId: string, text: string): void {
   const now = Date.now();
   const messages = recentRelayedSubagentMessages(
@@ -39,6 +49,7 @@ export function rememberRelayedSubagentMessage(threadId: string, text: string): 
   );
   cache.set(threadId, messages);
   try {
+    forgetOldMessages(window.localStorage, now);
     window.localStorage.setItem(
       relayedSubagentMessagesStorageKey(threadId),
       JSON.stringify(messages),

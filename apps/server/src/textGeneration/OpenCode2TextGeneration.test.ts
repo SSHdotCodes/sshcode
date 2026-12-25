@@ -432,7 +432,7 @@ it.layer(layer)("OpenCode2TextGeneration", (it) => {
               failure.detail,
               scenario === "other route"
                 ? "The selected model is not available. Choose another model."
-                : "OpenCode model unavailable. Retry or choose another.",
+                : "This OpenCode model is not available. Try again, or pick another one.",
             );
           }
         }

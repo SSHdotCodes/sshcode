@@ -12,7 +12,6 @@ import {
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import {
-  agentChatTarget,
   compactWorkflowPlan,
   layoutWorkflow,
   resolveWorkflowArrows,
@@ -353,50 +352,5 @@ describe("workflowRunDiagnostics", () => {
         status: "running",
       }),
     ).toEqual([]);
-  });
-});
-
-describe("agentChatTarget", () => {
-  const nova = (environmentId: string) => environmentId === "env-nova";
-  const local = { threadId: ThreadId.make("t-1") };
-
-  it("opens local agents in this environment", () => {
-    expect(agentChatTarget(local, "env-mac", nova)).toEqual({
-      kind: "app",
-      environmentId: "env-mac",
-      threadId: "t-1",
-    });
-  });
-
-  it("opens a remote agent in the app when its environment is connected", () => {
-    const agent = { ...local, threadLink: "https://nova.example/env-nova/t%3A2" };
-    expect(agentChatTarget(agent, "env-mac", nova)).toEqual({
-      kind: "app",
-      environmentId: "env-nova",
-      threadId: "t:2",
-    });
-  });
-
-  it("falls back to the web link when the environment is not connected", () => {
-    const remote = { ...local, threadLink: "https://nova.example/env-nova/t-2" };
-    expect(agentChatTarget(remote, "env-mac", () => false)).toEqual({
-      kind: "web",
-      url: "https://nova.example/env-nova/t-2",
-    });
-    const other = { ...local, threadLink: "https://other.example/env-x/t-2" };
-    expect(agentChatTarget(other, "env-mac", nova)).toEqual({
-      kind: "web",
-      url: "https://other.example/env-x/t-2",
-    });
-  });
-
-  it("never routes to a non-web link and survives a malformed one", () => {
-    const script = { ...local, threadLink: "javascript:alert(1)" };
-    expect(agentChatTarget(script, "env-mac", nova).kind).toBe("app");
-    const broken = { ...local, threadLink: "https://nova.example/%E0%A4%A/t-2" };
-    expect(agentChatTarget(broken, "env-mac", nova)).toEqual({
-      kind: "web",
-      url: "https://nova.example/%E0%A4%A/t-2",
-    });
   });
 });

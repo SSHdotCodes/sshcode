@@ -56,10 +56,7 @@ describe("DesktopUpdates", () => {
     assert.equal(reportedError.message, "Desktop updater download operation reported an error.");
     assert.strictEqual(unexpectedActionError.cause, cause);
     assert.equal(unexpectedActionError.action, "install");
-    assert.equal(
-      unexpectedActionError.message,
-      "Desktop update install action failed unexpectedly.",
-    );
+    assert.equal(unexpectedActionError.message, "The update could not be installed. Try again.");
   });
 
   it.effect("configures the updater and runs startup checks on the test clock", () => {
@@ -470,7 +467,7 @@ describe("DesktopUpdates", () => {
         assert.notInclude(Object.values(loggedAnnotation).map(String).join(" "), "secret");
         assert.equal(
           state.message,
-          "Electron updater failed to check for updates on channel default.",
+          "SSHCode could not look for updates. Check the connection, then try again.",
         );
         assert.notInclude(state.message ?? "", "secret");
       }),
@@ -553,7 +550,7 @@ describe("DesktopUpdates", () => {
         const failedState = yield* updates.getState;
         assert.equal(failedState.status, "available");
         assert.equal(failedState.errorContext, "download");
-        assert.equal(failedState.message, "Desktop update download action failed unexpectedly.");
+        assert.equal(failedState.message, "The update could not be downloaded. Try again.");
 
         const changedState = yield* updates.setChannel("nightly");
         assert.equal(changedState.channel, "nightly");
@@ -622,7 +619,7 @@ describe("DesktopUpdates", () => {
         const failedState = yield* updates.getState;
         assert.equal(failedState.status, "downloaded");
         assert.equal(failedState.errorContext, "install");
-        assert.equal(failedState.message, "Desktop update install action failed unexpectedly.");
+        assert.equal(failedState.message, "The update could not be installed. Try again.");
 
         const changedState = yield* updates.setChannel("nightly");
         assert.equal(changedState.channel, "nightly");
@@ -1036,7 +1033,10 @@ describe("DesktopUpdates", () => {
         assert.equal(error.channel, "nightly");
         assert.strictEqual(error.cause, settingsFailure);
         assert.strictEqual(error.cause.cause, diskFailure);
-        assert.equal(error.message, "Failed to persist the nightly desktop update channel.");
+        assert.equal(
+          error.message,
+          "The update track was not saved. Check that the disk is not full, then try again.",
+        );
         assert.notInclude(error.message, diskFailure.message);
 
         const checkResult = yield* updates.check("manual");
@@ -1283,6 +1283,45 @@ describe("install when idle", () => {
     );
   });
 
+  // A newer release found meanwhile would throw the downloaded one away, and
+  // nothing would be left to install once the chats are done.
+  it.effect("keeps the promised update when a newer release appears during the wait", () => {
+    let working = Option.some(2);
+    const harness: ReturnType<typeof makeHarness> = makeHarness({
+      workingChats: () => working,
+      checkForUpdates: Effect.sync(() => harness.emit("update-available", { version: "1.2.5" })),
+    });
+    const settle = Effect.repeat(flushCallbacks, { times: 20 });
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* settle;
+        assert.equal(harness.checkCount(), 1);
+        harness.emit("update-downloaded", { version: "1.2.4" });
+        yield* flushCallbacks;
+        yield* updates.installWhenIdle;
+
+        yield* TestClock.adjust(Duration.minutes(5));
+        yield* settle;
+        assert.equal((yield* updates.getState).downloadedVersion, "1.2.4");
+
+        // Check for Updates in the menu.
+        assert.equal((yield* updates.check("menu")).state.status, "downloaded");
+        yield* settle;
+        assert.equal((yield* updates.getState).downloadedVersion, "1.2.4");
+
+        working = Option.some(0);
+        yield* TestClock.adjust(Duration.seconds(5));
+        yield* settle;
+        yield* TestClock.adjust(Duration.seconds(2));
+        yield* settle;
+        assert.equal(harness.quitAndInstalls(), 1);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
   it.effect("cancelling stops the wait; installing now ends it", () => {
     let working = Option.some(2);
     const { harness, settle, run } = downloaded(() => working);
@@ -1306,6 +1345,94 @@ describe("install when idle", () => {
       }),
     );
   });
+
+  it.effect("changing the update track ends the wait", () => {
+    const { settle, run } = downloaded(() => Option.some(2));
+    return run((updates) =>
+      Effect.gen(function* () {
+        yield* updates.installWhenIdle;
+        yield* updates.setChannel("nightly");
+        yield* TestClock.adjust(Duration.seconds(5));
+        yield* settle;
+        const state = yield* updates.getState;
+        assert.isNull(state.downloadedVersion);
+        assert.isUndefined(state.installWhenIdle);
+      }),
+    );
+  });
+
+  it.effect("a cancel that comes while the servers already stop does not strand the app", () =>
+    Effect.gen(function* () {
+      let working = 1;
+      const stopping = yield* Deferred.make<void>();
+      const stopped = yield* Deferred.make<void>();
+      const harness = makeHarness({
+        workingChats: () => Option.some(working),
+        stopBackend: Deferred.succeed(stopping, undefined).pipe(
+          Effect.andThen(Deferred.await(stopped)),
+        ),
+      });
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const updates = yield* DesktopUpdates.DesktopUpdates;
+          yield* updates.configure;
+          harness.emit("update-downloaded", { version: "1.2.4" });
+          yield* flushCallbacks;
+          yield* updates.installWhenIdle;
+          working = 0;
+          yield* TestClock.adjust(Duration.seconds(5));
+          yield* Effect.repeat(flushCallbacks, { times: 20 });
+          yield* TestClock.adjust(Duration.seconds(2));
+          yield* Deferred.await(stopping);
+
+          const cancel = yield* updates.cancelInstallWhenIdle.pipe(Effect.forkScoped);
+          yield* Effect.repeat(flushCallbacks, { times: 5 });
+          yield* Deferred.succeed(stopped, undefined);
+          yield* Fiber.join(cancel);
+          assert.equal(harness.quitAndInstalls(), 1);
+        }),
+      ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+    }),
+  );
+
+  it.effect("a cancel that comes while a check for updates still runs is a cancel", () =>
+    Effect.gen(function* () {
+      let working = 1;
+      const answered = yield* Deferred.make<void>();
+      const harness: ReturnType<typeof makeHarness> = makeHarness({
+        workingChats: () => Option.some(working),
+        checkForUpdates: Deferred.await(answered).pipe(
+          Effect.andThen(Effect.sync(() => harness.emit("update-available", { version: "1.2.4" }))),
+        ),
+      });
+      const settle = Effect.repeat(flushCallbacks, { times: 20 });
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const updates = yield* DesktopUpdates.DesktopUpdates;
+          yield* updates.configure;
+          harness.emit("update-downloaded", { version: "1.2.4" });
+          yield* settle;
+          yield* updates.installWhenIdle;
+          // The check of the app's start comes during the wait and gets no answer yet.
+          yield* TestClock.adjust(Duration.seconds(16));
+          yield* settle;
+          assert.equal(harness.checkCount(), 1);
+          working = 0;
+          yield* TestClock.adjust(Duration.seconds(5));
+          yield* settle;
+          yield* TestClock.adjust(Duration.seconds(2));
+          yield* settle;
+
+          const cancel = yield* updates.cancelInstallWhenIdle.pipe(Effect.forkScoped);
+          yield* settle;
+          yield* Deferred.succeed(answered, undefined);
+          yield* settle;
+          yield* Fiber.join(cancel);
+          assert.equal(harness.quitAndInstalls(), 0);
+        }),
+      ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+    }),
+  );
 
   // Review: under require, a single transient control error (401 challenge eviction/expiry or
   // 500 DB lock) falls back to a 404 main route and returns Option.none(). Once chats are

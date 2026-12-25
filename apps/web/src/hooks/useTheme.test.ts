@@ -274,6 +274,87 @@ describe("Discord mode", () => {
   });
 });
 
+/** A page in the default theme whose stylesheet paints the body `page.css`. */
+async function openPage(storage: Storage) {
+  const page = { css: "rgb(255, 255, 255)", listeners: new Map<string, (event: object) => void>() };
+  const dataset: Record<string, string> = {};
+  const body = { style: { backgroundColor: "" } };
+  vi.stubGlobal("window", {
+    addEventListener: (type: string, listener: (event: object) => void) =>
+      page.listeners.set(type, listener),
+    removeEventListener: () => undefined,
+    localStorage: storage,
+  });
+  vi.stubGlobal("document", {
+    body,
+    documentElement: {
+      dataset,
+      classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+      style: { setProperty() {}, removeProperty() {}, getPropertyValue: () => "" },
+    },
+    head: { append: () => undefined, appendChild: () => undefined },
+    createElement: () => ({ setAttribute: () => undefined }),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  });
+  vi.stubGlobal("getComputedStyle", (element: object) => ({
+    backgroundColor: (element === body && body.style.backgroundColor) || page.css,
+    getPropertyValue: () => "",
+  }));
+  vi.stubGlobal("requestAnimationFrame", (callback: () => void) => callback());
+  return { page, body, dataset, theme: await import("./useTheme") };
+}
+
+describe("a page without the sidebar, such as the welcome steps", () => {
+  it("takes the new theme's background behind it, not the one it was given before", async () => {
+    const { page, body, theme } = await openPage(createStorage());
+    theme.syncBrowserChromeTheme();
+    expect(body.style.backgroundColor).toBe("rgb(255, 255, 255)");
+    page.css = "rgb(10, 10, 10)";
+    theme.syncBrowserChromeTheme();
+    expect(body.style.backgroundColor).toBe("rgb(10, 10, 10)");
+  });
+});
+
+describe("the look of the chat on screen", () => {
+  it("stays when a second view of a chat comes and goes beside it", async () => {
+    const { dataset, theme } = await openPage(createStorage());
+    const leaveChat = theme.claimHarnessTheme("grok");
+    const leaveSecondView = theme.claimHarnessTheme("codex");
+    expect(dataset.harnessTheme).toBe("codex");
+
+    leaveSecondView();
+    await Promise.resolve();
+    expect(dataset.harnessTheme).toBe("grok");
+
+    leaveChat();
+    await Promise.resolve();
+    expect(dataset.harnessTheme).toBeUndefined();
+  });
+});
+
+describe("another window that clears what the app saved", () => {
+  it("takes this window out of Discord mode too", async () => {
+    vi.doMock("react", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("react")>()),
+      useSyncExternalStore: (subscribe: (listener: () => void) => void, read: () => unknown) => {
+        subscribe(() => undefined);
+        return read();
+      },
+    }));
+    const storage = createStorage();
+    const { page, dataset, theme } = await openPage(storage);
+    theme.useUiMode();
+    expect(theme.setUiModePreference("discord")).toBe(true);
+    expect(dataset.uiMode).toBe("discord");
+
+    storage.clear();
+    page.listeners.get("storage")!({ key: null });
+    expect(dataset.uiMode).toBeUndefined();
+    expect(theme.useUiMode()[0]).toBe("default");
+  });
+});
+
 describe("theme transitions", () => {
   it("keeps transitions off through the next frame after each theme change", async () => {
     const style = new Map<string, string>();

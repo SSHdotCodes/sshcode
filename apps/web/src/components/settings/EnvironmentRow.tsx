@@ -5,7 +5,11 @@ import {
   connectionRouteLabel,
   connectionRoutes,
 } from "@t3tools/client-runtime/connection";
-import type { DesktopSshEnvironmentTarget, EnvironmentMachineKind } from "@t3tools/contracts";
+import type {
+  DesktopSshEnvironmentTarget,
+  EnvironmentId,
+  EnvironmentMachineKind,
+} from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import type { ReactNode } from "react";
 
@@ -61,6 +65,7 @@ export function environmentTransportLabel(
  */
 export function EnvironmentRow({
   kind,
+  environmentId,
   label,
   subtitle,
   below,
@@ -70,6 +75,8 @@ export function EnvironmentRow({
   children,
 }: {
   readonly kind: EnvironmentMachineKind;
+  readonly environmentId: EnvironmentId;
+  /** The real name; the row hides it while names are hidden. */
   readonly label: string;
   readonly subtitle: ReactNode;
   /** Extra content under the subtitle, such as update progress. */
@@ -93,7 +100,7 @@ export function EnvironmentRow({
       <EnvironmentMachineIcon aria-hidden kind={kind} className="size-4 text-muted-foreground" />
       <div className="min-w-0">
         <p className="truncate text-sm font-medium text-foreground">
-          {privateLabel("Computer", label, label)}
+          {privateLabel("Computer", environmentId, label)}
         </p>
         <div className="truncate text-xs text-muted-foreground">
           {privacy ? "Connection details hidden" : subtitle}

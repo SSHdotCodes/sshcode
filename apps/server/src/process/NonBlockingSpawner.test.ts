@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - the spawner's checks are node:fs/promises calls, which the test spies on.
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -147,6 +148,60 @@ describe.skipIf(!wrapping)("NonBlockingSpawner", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  // A Mac without Apple's developer tools: `/usr/bin/git` only opens an install dialog and fails.
+  it.live("never starts the git that only asks to install developer tools", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const root = yield* fileSystem.makeTempDirectoryScoped();
+      yield* fileSystem.writeFileString(`${root}/git`, "#!/bin/sh\necho own git\n");
+      yield* fileSystem.chmod(`${root}/git`, 0o755);
+      const tools = "/Library/Developer/CommandLineTools";
+      let installed = false;
+      using _access = vi.spyOn(NodeFSP, "access").mockImplementation(async (path) => {
+        const file = String(path);
+        if (/xcode_select_link|Xcode\.app|CommandLineTools/.test(file)) {
+          if (installed && file === tools) return;
+        } else if (file === "/usr/bin/git" || NodeFS.existsSync(file)) return;
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      });
+      const started: Array<string> = [];
+      const recording = Layer.effect(
+        ChildProcessSpawner.ChildProcessSpawner,
+        Effect.map(ChildProcessSpawner.ChildProcessSpawner, (native) =>
+          ChildProcessSpawner.make((command) => {
+            if (command._tag === "StandardCommand") started.push(command.args.join(" "));
+            return native.spawn(ChildProcess.make("true"));
+          }),
+        ),
+      ).pipe(Layer.provideMerge(NodeServices.layer));
+      const env = { PATH: "/usr/bin:/bin" };
+      const git = [
+        ChildProcess.make("git", ["config", "user.name"], { env }),
+        ChildProcess.make("nice", ["-n", "15", "git", "status"], { env }),
+        ChildProcess.make("/usr/bin/git", ["--version"]),
+      ];
+      yield* Effect.gen(function* () {
+        for (const command of git)
+          expect(yield* outcome(command)).toMatchObject({ reason: "NotFound" });
+        expect(started).toEqual([]);
+
+        const own = { env: { PATH: `${root}:/usr/bin:/bin` } };
+        expect(yield* outcome(ChildProcess.make("git", ["--version"], own))).toEqual({
+          output: "",
+        });
+        expect(started).toEqual(["-- git --version"]);
+
+        // Installing the tools needs no restart.
+        installed = true;
+        for (const command of git) expect(yield* outcome(command)).toEqual({ output: "" });
+        expect(started).toHaveLength(4);
+      }).pipe(
+        Effect.provide(NonBlockingSpawner.layer.pipe(Layer.provide(recording))),
+        Effect.provideService(HostProcess.Platform, "darwin"),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.live("checks at most two paths at once, however many directories hang", () =>
     Effect.gen(function* () {
       const allArrived = yield* Deferred.make<void>();
@@ -201,5 +256,76 @@ describe.skipIf(!wrapping)("NonBlockingSpawner", () => {
       yield* Fiber.join(spawns);
       expect(mostRunning).toBe(2);
     }),
+  );
+
+  it.live("looks for a program first where it was last found", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-spawn-found-" });
+      const [first, second, third] = ["1", "2", "3"].map((name) => path.join(directory, name));
+      for (const folder of [first!, second!, third!]) yield* fs.makeDirectory(folder);
+      const install = (folder: string) =>
+        fs
+          .writeFileString(
+            path.join(folder, "t3-hello"),
+            `#!/bin/sh\necho ${path.basename(folder)}\n`,
+          )
+          .pipe(Effect.andThen(fs.chmod(path.join(folder, "t3-hello"), 0o755)));
+      yield* install(third!);
+      const run = Effect.suspend(() => {
+        const looked = vi.mocked(NodeFSP.access).mock.calls.length;
+        return outcome(
+          ChildProcess.make("t3-hello", [], { env: { PATH: `${first}:${second}:${third}` } }),
+        ).pipe(
+          Effect.map((result) => ({
+            ...result,
+            looks: vi.mocked(NodeFSP.access).mock.calls.length - looked,
+          })),
+        );
+      });
+
+      expect(yield* run).toEqual({ output: "3\n", looks: 3 });
+      expect(yield* run).toEqual({ output: "3\n", looks: 1 });
+      // The child searches the PATH itself, so one that comes earlier runs from its first start on.
+      yield* install(first!);
+      expect(yield* run).toMatchObject({ output: "1\n" });
+      yield* fs.remove(path.join(third!, "t3-hello"));
+      expect(yield* run).toMatchObject({ output: "1\n" });
+      yield* fs.remove(path.join(first!, "t3-hello"));
+      expect(yield* run).toMatchObject({ reason: "NotFound" });
+    }).pipe(Effect.scoped, Effect.provide(wrapped)),
+  );
+
+  it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+    "starts programs in the same folder without a file thread, and still says what is missing",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const directory = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-spawn-again-" }),
+        );
+        const cwd = `${directory}/project`;
+        yield* fs.makeDirectory(cwd);
+        const command = ChildProcess.make("pwd", [], { cwd });
+        const threadLooks = () => vi.mocked(NodeFSP.access).mock.calls.length;
+        for (let before = -1; before !== threadLooks();) {
+          before = threadLooks();
+          expect(yield* outcome(command)).toEqual({ output: `${cwd}\n` });
+        }
+        // Many at once take no turns either.
+        const before = threadLooks();
+        const outcomes = yield* Effect.all(
+          Array.from({ length: 8 }, () => outcome(command)),
+          { concurrency: "unbounded" },
+        );
+        expect(outcomes).toEqual(Array.from({ length: 8 }, () => ({ output: `${cwd}\n` })));
+        expect(threadLooks()).toBe(before);
+
+        yield* fs.remove(cwd, { recursive: true });
+        const native = yield* outcome(command).pipe(Effect.provide(NodeServices.layer));
+        expect(yield* outcome(command)).toEqual(native);
+        expect(native).toMatchObject({ reason: "NotFound" });
+      }).pipe(Effect.scoped, Effect.provide(wrapped)),
   );
 });

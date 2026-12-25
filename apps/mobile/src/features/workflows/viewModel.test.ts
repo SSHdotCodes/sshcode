@@ -19,6 +19,8 @@ import {
   hiddenWorkflowThreadIds,
   newWorkflow,
   resizeWorkflow,
+  runAgentCount,
+  runStatuses,
   runTree,
   workflowCards,
   workflowCommand,
@@ -179,6 +181,24 @@ describe("run tree", () => {
       { slot: 0, threadId: "chat-retry", status: "running" },
     ]);
   });
+  it("counts a retried agent once, with its newest attempt's result", () => {
+    const workflow = fixture();
+    const agent = (id: string, status: WorkflowRunAgent["status"], retryOf?: string) =>
+      ({
+        nodeId: workflow.nodes[1]!.id,
+        slot: 0,
+        threadId: ThreadId.make(id),
+        status,
+        ...(retryOf ? { retryOf: ThreadId.make(retryOf) } : {}),
+      }) as WorkflowRunAgent;
+    const run = {
+      ...runFixture(workflow),
+      agents: [agent("first", "failed"), agent("second", "completed", "first")],
+    };
+    expect(runAgentCount(run)).toBe(1);
+    expect(runStatuses(run).get(workflow.nodes[1]!.id)).toBe("completed");
+  });
+
   it("carries the remote chat link so remote agents open in their own environment", () => {
     const workflow = fixture();
     const worker = workflow.nodes[1] as WorkflowAgentNode;

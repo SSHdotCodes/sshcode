@@ -687,6 +687,7 @@ it.live("a workspace handoff on an exclusive session ends the handoff's tool cal
         threadId,
         branch: "repro-handoff",
         worktreePath: handoffCwd,
+        expectedWorktreePath: cwd,
       });
       yield* worker.drain();
       yield* Fiber.join(settled);
@@ -1112,6 +1113,11 @@ it.live("detaches the old provider session after an active provider handoff", ()
       assert.equal(result.projection.contextHandoffs.length, 1);
       assert.equal(result.captured.closedSessionCount, 1);
       assert.equal(yield* Ref.get(targetStartCount), 1);
+      // Undo, Terminal and the context meter follow the agent that took over.
+      assert.equal(
+        result.projection.thread.activeProviderThreadId,
+        result.projection.runs[0]!.providerThreadId,
+      );
     }),
   ),
 );

@@ -1206,6 +1206,8 @@ export function AgentCard(props: MobileAgentCardProps) {
     readonly submittedValues?: CardInputValues;
   } | null>(null);
   const [sending, setSending] = useState(false);
+  // The chat holds the answer now. Undoing it there must open the card again.
+  if (props.lockedState.locked && localReply !== null) setLocalReply(null);
 
   const isLocked =
     props.lockedState.locked || localReply !== null || sending || !props.canOperateMessage;
@@ -1248,6 +1250,7 @@ export function AgentCard(props: MobileAgentCardProps) {
           kind: "action",
           actionIndex: index,
           label: action.label,
+          reply: action.reply,
         }),
       );
     } catch {

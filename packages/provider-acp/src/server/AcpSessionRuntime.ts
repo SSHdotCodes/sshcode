@@ -105,8 +105,17 @@ export interface AcpSpawnInput {
   readonly shell?: false;
 }
 
+type HttpMcpServer = Extract<
+  EffectAcpSchema.McpServer,
+  { readonly url: string; readonly type: "http" }
+>;
+const isHttpMcpServer = (server: EffectAcpSchema.McpServer): server is HttpMcpServer =>
+  "type" in server && server.type === "http";
+
 export interface AcpSessionRuntimeOptions {
   readonly acceptsUnadvertisedHttpMcp?: boolean;
+  /** The stdio entry an http server becomes for an agent that takes only stdio ones (Hermes). */
+  readonly bridgeHttpMcpServer?: ((server: HttpMcpServer) => EffectAcpSchema.McpServer) | undefined;
   readonly spawn: AcpSpawnInput;
   readonly cwd: string;
   readonly resumeSessionId?: string;
@@ -1479,9 +1488,12 @@ export const make = (
     const configOptionsRef = yield* Ref.make(sessionConfigOptionsFromSetup(undefined));
     const initializeStateRef = yield* Ref.make<AcpInitializeState>({ _tag: "NotStarted" });
     const startStateRef = yield* Ref.make<AcpStartState>({ _tag: "NotStarted" });
-    const startupMetadataRef = yield* Ref.make<ReadonlyArray<EffectAcpSchema.SessionNotification>>(
-      [],
-    );
+    const startupMetadataRef = yield* Ref.make<
+      ReadonlyArray<{
+        readonly notification: EffectAcpSchema.SessionNotification;
+        readonly wireSequence: number;
+      }>
+    >([]);
     const notificationSemaphore = yield* Semaphore.make(1);
     const terminationErrorRef = yield* Ref.make<Option.Option<EffectAcpErrors.AcpError>>(
       Option.none(),
@@ -2009,8 +2021,78 @@ export const make = (
           notification.update.sessionUpdate === "agent_thought_chunk"))
         ? Effect.void
         : processSessionUpdate(notification);
+    // Sessions being opened on an agent that already runs one.
+    let openingSessions = 0;
+    const openingTargetSessionIds = new Map<string, { count: number; minWireSequence: number }>();
+    const withResponseSequence = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.gen(function* () {
+        let responseSequence: number | undefined;
+        const result = yield* effect.pipe(
+          Effect.provideService(EffectAcpProtocol.AcpResponseSequence, (sequence) => {
+            responseSequence = sequence;
+          }),
+        );
+        return { result, responseSequence };
+      });
+    const applyStartupMetadata = Effect.fnUntraced(function* (
+      sessionId: string,
+      setupResponse:
+        | EffectAcpSchema.ForkSessionResponse
+        | EffectAcpSchema.LoadSessionResponse
+        | EffectAcpSchema.NewSessionResponse
+        | EffectAcpSchema.ResumeSessionResponse,
+      responseSequence: number | undefined,
+      minWireSequence = 0,
+    ) {
+      const responseMode = parseSessionModeState(setupResponse);
+      const entries = yield* Ref.modify(startupMetadataRef, (current) => {
+        const matching: typeof current extends ReadonlyArray<infer T> ? Array<T> : never = [];
+        const remaining: typeof current extends ReadonlyArray<infer T> ? Array<T> : never = [];
+        for (const entry of current) {
+          if (entry.notification.sessionId === sessionId) matching.push(entry);
+          else remaining.push(entry);
+        }
+        return [matching, remaining] as const;
+      });
+      for (const { notification, wireSequence } of entries) {
+        if (wireSequence <= minWireSequence) continue;
+        // Updates that arrived on the wire before the RPC reply are older than the reply itself;
+        // updates after the reply happened later and must always win.
+        if (responseSequence !== undefined && wireSequence < responseSequence) {
+          if (
+            notification.update.sessionUpdate === "current_mode_update" &&
+            responseMode !== undefined
+          ) {
+            continue;
+          }
+          if (notification.update.sessionUpdate === "config_option_update") {
+            if (setupResponse.configOptions != null) continue;
+            if (responseMode !== undefined) {
+              const patched = withCurrentModeOption(
+                notification.update.configOptions,
+                responseMode.currentModeId,
+              );
+              const patchedMode = parseSessionModeState({ configOptions: patched });
+              if (
+                patchedMode !== undefined &&
+                patchedMode.currentModeId !== responseMode.currentModeId
+              ) {
+                continue;
+              }
+              yield* processSessionUpdate({
+                ...notification,
+                update: { ...notification.update, configOptions: patched },
+              });
+              continue;
+            }
+          }
+        }
+        yield* processSessionUpdate(notification);
+      }
+    });
     const handleUpdateAroundStart = (notification: EffectAcpSchema.SessionNotification) =>
       Effect.gen(function* () {
+        const wireSequence = acp.raw.incomingWireSequence();
         const gate = Ref.getUnsafe(sessionLoadGateRef);
         // A different session can still have an in-flight prompt while this
         // load replays history, so quarantine only the loading session.
@@ -2035,21 +2117,31 @@ export const make = (
           return;
         }
         const startState = Ref.getUnsafe(startStateRef);
-        if (startState._tag === "Starting") {
-          if (isStartupMetadataUpdate(notification)) {
-            yield* Ref.update(startupMetadataRef, (current) =>
-              [
-                ...current.filter(
-                  (previous) =>
-                    previous.sessionId !== notification.sessionId ||
-                    previous.update.sessionUpdate !== notification.update.sessionUpdate,
-                ),
-                notification,
-              ].slice(-maxStartupMetadataUpdates),
-            );
-          }
-          return;
+        const reopeningActiveSession =
+          startState._tag === "Started" &&
+          notification.sessionId === startState.result.sessionId &&
+          (openingTargetSessionIds.get(notification.sessionId)?.count ?? 0) > 0;
+        if (
+          isStartupMetadataUpdate(notification) &&
+          (startState._tag === "Starting" ||
+            (openingSessions > 0 &&
+              (startState._tag !== "Started" ||
+                notification.sessionId !== startState.result.sessionId ||
+                reopeningActiveSession)))
+        ) {
+          yield* Ref.update(startupMetadataRef, (current) =>
+            [
+              ...current.filter(
+                (previous) =>
+                  previous.notification.sessionId !== notification.sessionId ||
+                  previous.notification.update.sessionUpdate !== notification.update.sessionUpdate,
+              ),
+              { notification, wireSequence },
+            ].slice(-maxStartupMetadataUpdates),
+          );
         }
+        if (startState._tag === "Starting") return;
+        if (reopeningActiveSession && isStartupMetadataUpdate(notification)) return;
         if (loadingThisSession) {
           if (notification.update.sessionUpdate === "config_option_update") {
             const candidateConfigOptions = notification.update.configOptions;
@@ -2069,7 +2161,9 @@ export const make = (
           if (Option.isSome(Ref.getUnsafe(terminationErrorRef))) return Effect.void;
           const startState = Ref.getUnsafe(startStateRef);
           // Nearly every update belongs to a started session that loads no history.
-          return startState._tag === "Started" && Option.isNone(Ref.getUnsafe(sessionLoadGateRef))
+          return startState._tag === "Started" &&
+            openingSessions === 0 &&
+            Option.isNone(Ref.getUnsafe(sessionLoadGateRef))
             ? sessionUpdateIsReplay(notification)
               ? Effect.void
               : forwardSessionUpdate(notification, startState)
@@ -2176,6 +2270,11 @@ export const make = (
     ) {
       const configOptions = sessionConfigOptionsFromSetup(response);
       yield* Ref.set(configOptionsRef, configOptions);
+      // One changed option can move the others: a new model can start in another mode.
+      yield* Ref.update(
+        modeStateRef,
+        (current) => parseSessionModeState({ configOptions }) ?? current,
+      );
       yield* Queue.offer(eventQueue, {
         _tag: "ConfigOptionsUpdated",
         configOptions,
@@ -2235,6 +2334,95 @@ export const make = (
         return nextState;
       });
 
+    /** Adopts the session `request` opens, with the settings the agent reported for it meanwhile. */
+    const openSession = <
+      A extends
+        | EffectAcpSchema.ForkSessionResponse
+        | EffectAcpSchema.LoadSessionResponse
+        | EffectAcpSchema.NewSessionResponse
+        | EffectAcpSchema.ResumeSessionResponse,
+    >(
+      request: Effect.Effect<A, EffectAcpErrors.AcpError>,
+      sessionIdOf: (response: A) => string,
+      targetSessionId?: string,
+    ): Effect.Effect<AcpSessionRuntimeStartResult, EffectAcpErrors.AcpError> =>
+      Effect.acquireUseRelease(
+        notificationSemaphore.withPermit(
+          Effect.sync(() => {
+            const wireSequence = acp.raw.incomingWireSequence();
+            openingSessions++;
+            if (targetSessionId !== undefined) {
+              const existing = openingTargetSessionIds.get(targetSessionId);
+              if (existing !== undefined) {
+                existing.count += 1;
+              } else {
+                openingTargetSessionIds.set(targetSessionId, {
+                  count: 1,
+                  minWireSequence: wireSequence,
+                });
+              }
+            }
+            return wireSequence;
+          }),
+        ),
+        (startedWireSequence) =>
+          withResponseSequence(request).pipe(
+            Effect.flatMap(({ result: response, responseSequence }) =>
+              notificationSemaphore.withPermit(
+                adoptSession(sessionIdOf(response), response).pipe(
+                  Effect.tap((adopted) =>
+                    applyStartupMetadata(
+                      adopted.sessionId,
+                      response,
+                      responseSequence,
+                      startedWireSequence,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        (startedWireSequence, exit) =>
+          notificationSemaphore.withPermit(
+            Effect.gen(function* () {
+              openingSessions--;
+              let replaySince = startedWireSequence;
+              if (targetSessionId !== undefined) {
+                const entry = openingTargetSessionIds.get(targetSessionId);
+                const remaining = (entry?.count ?? 1) - 1;
+                if (remaining <= 0) {
+                  if (entry !== undefined) replaySince = entry.minWireSequence;
+                  openingTargetSessionIds.delete(targetSessionId);
+                } else if (entry !== undefined) {
+                  entry.count = remaining;
+                }
+              }
+              const startState = Ref.getUnsafe(startStateRef);
+              const targetSettled =
+                targetSessionId !== undefined && !openingTargetSessionIds.has(targetSessionId);
+              // The running chat goes on after it could not be reopened, in the mode it reported.
+              if (
+                Exit.isFailure(exit) &&
+                targetSettled &&
+                startState._tag === "Started" &&
+                startState.result.sessionId === targetSessionId
+              ) {
+                for (const { notification, wireSequence } of Ref.getUnsafe(startupMetadataRef)) {
+                  if (notification.sessionId !== targetSessionId) continue;
+                  if (wireSequence > replaySince) yield* processSessionUpdate(notification);
+                }
+              }
+              if (openingSessions === 0 && startState._tag !== "Starting") {
+                yield* Ref.set(startupMetadataRef, []);
+              } else if (targetSettled) {
+                yield* Ref.update(startupMetadataRef, (current) =>
+                  current.filter((entry) => entry.notification.sessionId !== targetSessionId),
+                );
+              }
+            }),
+          ),
+      );
+
     const runLoadSessionWithReplayIdle = (
       loadPayload: EffectAcpSchema.LoadSessionRequest,
       initializeResult: EffectAcpSchema.InitializeResponse,
@@ -2266,18 +2454,18 @@ export const make = (
               status: "started",
             });
 
+            const loadSession = acp.agent.loadSession(loadPayload);
             const loadOrReplayIdle =
               options.sessionLoadReplayIdleReadiness === true
                 ? Effect.gen(function* () {
                     const idleFiber = yield* waitForSessionLoadReplayIdle({
                       gateRef: sessionLoadGateRef,
                     }).pipe(Effect.forkIn(runtimeScope));
-                    return yield* Effect.raceFirst(
-                      acp.agent.loadSession(loadPayload),
-                      Fiber.join(idleFiber),
-                    ).pipe(Effect.ensuring(Fiber.interrupt(idleFiber).pipe(Effect.ignore)));
+                    return yield* Effect.raceFirst(loadSession, Fiber.join(idleFiber)).pipe(
+                      Effect.ensuring(Fiber.interrupt(idleFiber).pipe(Effect.ignore)),
+                    );
                   })
-                : acp.agent.loadSession(loadPayload);
+                : loadSession;
             const loaded = yield* loadOrReplayIdle.pipe(
               Effect.timeoutOption(sessionLoadTimeout),
               Effect.flatMap((result) =>
@@ -2294,6 +2482,9 @@ export const make = (
                     ),
                   onSome: Effect.succeed,
                 }),
+              ),
+              Effect.catch((error) =>
+                enrichProcessExitWithStderr(error).pipe(Effect.flatMap(Effect.fail)),
               ),
               Effect.tap((result) =>
                 logRequest({
@@ -2317,17 +2508,37 @@ export const make = (
             const candidateConfigOptions = Option.isSome(gate)
               ? gate.value.candidateConfigOptions
               : undefined;
-            return loaded.configOptions == null && candidateConfigOptions !== undefined
-              ? { ...loaded, configOptions: candidateConfigOptions }
+            const loadedMode = parseSessionModeState(loaded);
+            const syncedCandidate =
+              candidateConfigOptions === undefined || loadedMode === undefined
+                ? candidateConfigOptions
+                : withCurrentModeOption(candidateConfigOptions, loadedMode.currentModeId);
+            return loaded.configOptions == null && syncedCandidate !== undefined
+              ? { ...loaded, configOptions: syncedCandidate }
               : loaded;
           }).pipe(Effect.ensuring(Ref.set(sessionLoadGateRef, Option.none())));
         }),
       );
 
+    // Settings whose last change the agent has not answered. It may still apply them, so what is
+    // known here can be wrong and the next change is sent even when it looks like no change.
+    const unansweredChanges = new Set<string>();
+    const awaitingAnswer = <A, E, R>(setting: string, request: Effect.Effect<A, E, R>) =>
+      Effect.suspend(() => {
+        unansweredChanges.add(setting);
+        return request.pipe(
+          Effect.onExit((exit) =>
+            Effect.sync(() => {
+              if (!Exit.hasInterrupts(exit)) unansweredChanges.delete(setting);
+            }),
+          ),
+        );
+      });
+
     const setConfigOption = (
       configId: string,
       value: string | boolean,
-      selectionOptions?: { readonly allowUnlistedValue?: boolean },
+      selectionOptions?: { readonly allowUnlistedValue?: boolean; readonly force?: boolean },
     ): Effect.Effect<EffectAcpSchema.SetSessionConfigOptionResponse, EffectAcpErrors.AcpError> =>
       validateConfigOptionValue(
         configId,
@@ -2339,7 +2550,12 @@ export const make = (
           Ref.get(configOptionsRef).pipe(
             Effect.flatMap((configOptions) => {
               const existing = findSessionConfigOption(configOptions, configId);
-              if (existing && configOptionCurrentValueMatches(existing, value)) {
+              if (
+                selectionOptions?.force !== true &&
+                existing &&
+                configOptionCurrentValueMatches(existing, value) &&
+                !unansweredChanges.has(configId)
+              ) {
                 return Effect.succeed({
                   configOptions,
                 } satisfies EffectAcpSchema.SetSessionConfigOptionResponse);
@@ -2357,10 +2573,13 @@ export const make = (
                       configId,
                       value: String(value),
                     } satisfies EffectAcpSchema.SetSessionConfigOptionRequest);
-              return runLoggedRequest(
-                "session/set_config_option",
-                requestPayload,
-                acp.agent.setSessionConfigOption(requestPayload),
+              return awaitingAnswer(
+                configId,
+                runLoggedRequest(
+                  "session/set_config_option",
+                  requestPayload,
+                  acp.agent.setSessionConfigOption(requestPayload),
+                ),
               ).pipe(Effect.tap((response) => updateConfigOptions(response)));
             }),
           ),
@@ -2430,7 +2649,13 @@ export const make = (
         options.acceptsUnadvertisedHttpMcp ||
         initializeResult.agentCapabilities?.mcpCapabilities?.http === true
           ? servers
-          : servers.filter((server) => !("type" in server) || server.type !== "http");
+          : servers.flatMap((server) =>
+              !isHttpMcpServer(server)
+                ? [server]
+                : options.bridgeHttpMcpServer === undefined
+                  ? []
+                  : [options.bridgeHttpMcpServer(server)],
+            );
       return options.mapMcpServers?.(supported, initializeResult) ?? supported;
     };
 
@@ -2563,7 +2788,8 @@ export const make = (
           } else {
             return yield* new EffectAcpErrors.AcpRequestError({
               code: -32601,
-              errorMessage: "ACP agent does not advertise session/load or session/resume support",
+              errorMessage:
+                "This agent cannot go on with an earlier conversation. Start a new chat with it.",
             });
           }
         } else {
@@ -2587,11 +2813,16 @@ export const make = (
           acp.agent.authenticate(authenticatePayload),
         );
       }
-      const { sessionId, sessionSetupResult } = yield* setupSession.pipe(
+      const {
+        result: { sessionId, sessionSetupResult },
+        responseSequence,
+      } = yield* withResponseSequence(setupSession).pipe(
         Effect.catch((error) =>
           !isAcpAuthenticationRequired(error) || options.authenticateOnAuthRequired === false
             ? Effect.fail(error)
-            : authenticateAfterRequired(error).pipe(Effect.andThen(setupSession)),
+            : authenticateAfterRequired(error).pipe(
+                Effect.andThen(withResponseSequence(setupSession)),
+              ),
         ),
       );
 
@@ -2604,7 +2835,7 @@ export const make = (
         sessionSetupResult,
         modelConfigId: extractModelConfigId(sessionSetupResult),
       } satisfies AcpStartedState;
-      return nextState;
+      return { result: nextState, responseSequence };
     });
 
     const start = Effect.gen(function* () {
@@ -2622,7 +2853,7 @@ export const make = (
           case "NotStarted":
             return [
               startOnce.pipe(
-                Effect.tap((result) =>
+                Effect.tap(({ result, responseSequence }) =>
                   notificationSemaphore.withPermit(
                     Effect.gen(function* () {
                       const error = yield* Ref.get(terminationErrorRef);
@@ -2630,20 +2861,27 @@ export const make = (
                         return yield* error.value;
                       }
                       yield* Ref.set(startStateRef, { _tag: "Started", result });
-                      const metadata = yield* Ref.getAndSet(startupMetadataRef, []);
-                      for (const notification of metadata) {
-                        if (notification.sessionId === result.sessionId) {
-                          yield* processSessionUpdate(notification);
-                        }
-                      }
+                      yield* applyStartupMetadata(
+                        result.sessionId,
+                        result.sessionSetupResult,
+                        responseSequence,
+                      );
                       yield* Deferred.succeed(deferred, result);
                     }),
                   ),
                 ),
+                Effect.map(({ result }) => result),
                 Effect.onError((cause) =>
                   Deferred.failCause(deferred, cause).pipe(
-                    Effect.andThen(Ref.set(startStateRef, { _tag: "NotStarted" })),
-                    Effect.andThen(Ref.set(startupMetadataRef, [])),
+                    Effect.andThen(
+                      notificationSemaphore.withPermit(
+                        Ref.set(startStateRef, { _tag: "NotStarted" }).pipe(
+                          Effect.andThen(
+                            openingSessions === 0 ? Ref.set(startupMetadataRef, []) : Effect.void,
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -2781,8 +3019,12 @@ export const make = (
       getConfigOptions: Ref.get(configOptionsRef),
       createSession: (activationOptions) =>
         start.pipe(
-          Effect.flatMap((started) => createSession(started.initializeResult, activationOptions)),
-          Effect.flatMap((response) => adoptSession(response.sessionId, response)),
+          Effect.flatMap((started) =>
+            openSession(
+              createSession(started.initializeResult, activationOptions),
+              (response) => response.sessionId,
+            ),
+          ),
         ),
       loadSession: (sessionId, activationOptions) =>
         start.pipe(
@@ -2795,9 +3037,12 @@ export const make = (
                 : {}),
               mcpServers: sessionMcpServers(started.initializeResult, activationOptions),
             } satisfies EffectAcpSchema.LoadSessionRequest;
-            return runLoadSessionWithReplayIdle(requestPayload, started.initializeResult);
+            return openSession(
+              runLoadSessionWithReplayIdle(requestPayload, started.initializeResult),
+              () => sessionId,
+              sessionId,
+            );
           }),
-          Effect.flatMap((response) => adoptSession(sessionId, response)),
         ),
       resumeSession: (sessionId, activationOptions) =>
         start.pipe(
@@ -2810,13 +3055,16 @@ export const make = (
                 : {}),
               mcpServers: sessionMcpServers(started.initializeResult, activationOptions),
             } satisfies EffectAcpSchema.ResumeSessionRequest;
-            return runLoggedRequest(
-              "session/resume",
-              requestPayload,
-              acp.agent.resumeSession(requestPayload),
+            return openSession(
+              runLoggedRequest(
+                "session/resume",
+                requestPayload,
+                acp.agent.resumeSession(requestPayload),
+              ),
+              () => sessionId,
+              sessionId,
             );
           }),
-          Effect.flatMap((response) => adoptSession(sessionId, response)),
         ),
       forkSession: (sessionId, activationOptions) =>
         start.pipe(
@@ -2829,13 +3077,15 @@ export const make = (
                 : {}),
               mcpServers: sessionMcpServers(started.initializeResult, activationOptions),
             } satisfies EffectAcpSchema.ForkSessionRequest;
-            return runLoggedRequest(
-              "session/fork",
-              requestPayload,
-              acp.agent.forkSession(requestPayload),
+            return openSession(
+              runLoggedRequest(
+                "session/fork",
+                requestPayload,
+                acp.agent.forkSession(requestPayload),
+              ),
+              (response) => response.sessionId,
             );
           }),
-          Effect.flatMap((response) => adoptSession(response.sessionId, response)),
         ),
       listSessions: (cursor) => {
         const requestPayload = {
@@ -2848,7 +3098,7 @@ export const make = (
             () =>
               new EffectAcpErrors.AcpRequestError({
                 code: -32601,
-                errorMessage: "ACP agent does not advertise session/list support",
+                errorMessage: "This agent has no list of its sessions.",
               }),
           ),
           Effect.andThen(
@@ -2880,7 +3130,7 @@ export const make = (
             () =>
               new EffectAcpErrors.AcpRequestError({
                 code: -32601,
-                errorMessage: "ACP agent does not advertise session/delete support",
+                errorMessage: "This agent cannot delete its sessions.",
               }),
           ),
           Effect.andThen(
@@ -2897,7 +3147,7 @@ export const make = (
           () =>
             new EffectAcpErrors.AcpRequestError({
               code: -32601,
-              errorMessage: "ACP agent does not advertise provider configuration support",
+              errorMessage: "The settings of this agent cannot be changed from here.",
             }),
         ),
         Effect.andThen(runLoggedRequest("providers/list", {}, acp.agent.listProviders({}))),
@@ -2909,7 +3159,7 @@ export const make = (
             () =>
               new EffectAcpErrors.AcpRequestError({
                 code: -32601,
-                errorMessage: "ACP agent does not advertise provider configuration support",
+                errorMessage: "The settings of this agent cannot be changed from here.",
               }),
           ),
           Effect.andThen(
@@ -2937,7 +3187,7 @@ export const make = (
             () =>
               new EffectAcpErrors.AcpRequestError({
                 code: -32601,
-                errorMessage: "ACP agent does not advertise provider configuration support",
+                errorMessage: "The settings of this agent cannot be changed from here.",
               }),
           ),
           Effect.andThen(
@@ -2951,7 +3201,7 @@ export const make = (
           () =>
             new EffectAcpErrors.AcpRequestError({
               code: -32601,
-              errorMessage: "ACP agent does not advertise logout support",
+              errorMessage: "This agent cannot be signed out from here. Use its own program.",
             }),
         ),
         Effect.andThen(runLoggedRequest("logout", {}, acp.agent.logout({}))),
@@ -3052,20 +3302,33 @@ export const make = (
       setMode: (modeId) =>
         Effect.gen(function* () {
           const modeState = yield* Ref.get(modeStateRef);
-          if (modeState?.currentModeId === modeId) {
-            return {} satisfies EffectAcpSchema.SetSessionModeResponse;
-          }
           const modeConfigOption = (yield* Ref.get(configOptionsRef))?.find(
             (option) => option.category === "mode" && option.type === "select",
           );
+          const setting = modeConfigOption?.id ?? "mode";
+          const configMatches =
+            modeConfigOption === undefined ||
+            configOptionCurrentValueMatches(modeConfigOption, modeId);
+          if (
+            modeState?.currentModeId === modeId &&
+            configMatches &&
+            !unansweredChanges.has(setting)
+          ) {
+            return {} satisfies EffectAcpSchema.SetSessionModeResponse;
+          }
           if (modeConfigOption === undefined && modeState !== undefined) {
             const started = yield* getStartedState;
             const payload = { sessionId: started.sessionId, modeId };
-            yield* runLoggedRequest("session/set_mode", payload, acp.agent.setSessionMode(payload));
+            yield* awaitingAnswer(
+              setting,
+              runLoggedRequest("session/set_mode", payload, acp.agent.setSessionMode(payload)),
+            );
             yield* updateCurrentModeId(modeId);
             return {} satisfies EffectAcpSchema.SetSessionModeResponse;
           }
-          const response = yield* setConfigOption(modeConfigOption?.id ?? "mode", modeId);
+          const response = yield* setConfigOption(setting, modeId, {
+            force: modeState !== undefined && modeState.currentModeId !== modeId,
+          });
           // The agent answers with its config options, so the mode it reports
           // is the mode it runs in, even when it kept another one.
           const reported = parseSessionModeState({ configOptions: response.configOptions });
@@ -3183,6 +3446,9 @@ const handleSessionUpdate = ({
       yield* Ref.update(modeStateRef, (current) =>
         current === undefined ? current : updateModeState(current, parsed.modeId!),
       );
+      yield* Ref.update(configOptionsRef, (current) =>
+        withCurrentModeOption(current, parsed.modeId!.trim()),
+      );
     }
     for (const event of parsed.events) {
       if (event._tag === "ToolCallUpdated") {
@@ -3269,6 +3535,30 @@ function updateModeState(modeState: AcpSessionModeState, nextModeId: string): Ac
         currentModeId: normalized,
       }
     : modeState;
+}
+
+/** An agent that leaves its mode by itself may say so without sending its options again. */
+function withCurrentModeOption(
+  configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+  modeId: string,
+): ReadonlyArray<EffectAcpSchema.SessionConfigOption> {
+  const index = (() => {
+    const categorized = configOptions.findIndex(
+      (option) => option.category === "mode" && option.type === "select",
+    );
+    if (categorized !== -1) return categorized;
+    return configOptions.findIndex(
+      (option) =>
+        option.type === "select" &&
+        ["mode", "sessionmode"].includes(option.id.toLowerCase().replace(/[^a-z0-9]/g, "")),
+    );
+  })();
+  const option = configOptions[index];
+  return option?.type !== "select" ||
+    option.currentValue === modeId ||
+    !collectSessionConfigOptionValues(option).includes(modeId)
+    ? configOptions
+    : configOptions.with(index, { ...option, currentValue: modeId });
 }
 
 const assistantItemId = (sessionId: string, runtimeId: string, segmentIndex: number) =>

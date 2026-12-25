@@ -205,6 +205,8 @@ function OpenContentSearchDialog(props: {
         disabled: !search.canReadFiles,
         placeholder: `Search in ${target.projectName}`,
         onKeyDown: (event) => {
+          // Arrows and Enter pick a word while an input method converts.
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
           if (event.key === "ArrowDown" && matches.length > 0) {
             event.preventDefault();
             setSelectedIndex((current) => (current + 1) % matches.length);
@@ -293,7 +295,8 @@ function OpenContentSearchDialog(props: {
                         match.resultIndex === selectedIndex && "bg-accent text-accent-foreground",
                       )}
                       disabled={!canOpenMatches}
-                      onMouseEnter={() => setSelectedIndex(match.resultIndex)}
+                      // Not on enter: the arrow keys scroll rows under a resting pointer.
+                      onMouseMove={() => setSelectedIndex(match.resultIndex)}
                       onClick={() => openMatch(match)}
                     >
                       <span className="w-10 shrink-0 text-right tabular-nums text-muted-foreground">

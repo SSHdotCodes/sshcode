@@ -1,6 +1,6 @@
 import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { AuthProvidersManageScope } from "@t3tools/contracts";
-import { useEnvironmentScope } from "../../state/session";
+import { useEnvironmentScope, useOwnerActionsRefused } from "../../state/session";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -218,6 +218,9 @@ function ManagedCodexSetup({
 }) {
   const target = { environmentId, input: { instanceId } };
   const authQuery = useEnvironmentQuery(serverEnvironment.providerAuthState(target));
+  const setupReadError = useOwnerActionsRefused(environmentId)
+    ? "Connect ChatGPT in the SSHCode desktop app, or run `codex login` in a terminal on that computer."
+    : "Could not read Codex setup status. Reconnect and try again.";
   const installQuery = useEnvironmentQuery(serverEnvironment.providerInstallState(target));
   const [handoff, setHandoff] = useState<{
     environmentId: EnvironmentId;
@@ -277,7 +280,9 @@ function ManagedCodexSetup({
   const [awaitingProvider, setAwaitingProvider] = useState<"sign-in" | "handoff" | null>(null);
   const pendingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
-  const continueWithSignIn = useRef<string | null>(null);
+  const [interrupted, setInterrupted] = useState(false);
+  /** The sign-in that follows an installation, and which installation that is. */
+  const continueWithSignIn = useRef<{ methodId: string; operationId?: string | null } | null>(null);
   const openRequested = useRef(false);
   const openedFlow = useRef<string | null>(null);
   const [autoStartHandled, setAutoStartHandled] = useState(false);
@@ -299,6 +304,21 @@ function ManagedCodexSetup({
       setAwaitingProvider(null);
     }
   }, [authenticated, auth?.phase]);
+  // A computer that restarts, or a changed setting of this account, drops the sign-in it had open.
+  const lastPhase = useRef(auth?.phase);
+  useEffect(() => {
+    if (!auth) return;
+    const previous = lastPhase.current;
+    lastPhase.current = auth.phase;
+    if (
+      awaitingProvider === "sign-in" &&
+      auth.phase === "idle" &&
+      (previous === "starting" || previous === "waiting" || previous === "verifying")
+    ) {
+      setAwaitingProvider(null);
+      setInterrupted(true);
+    }
+  }, [auth, awaitingProvider]);
   useEffect(() => {
     if (awaitingProvider && auth?.phase === "succeeded") {
       void refreshProviders({ environmentId, input: { instanceId } });
@@ -402,10 +422,29 @@ function ManagedCodexSetup({
     return run(() => cancelAuth({ environmentId, input: { instanceId, flowId: auth!.flowId! } }));
   }, [handoff, run, cancelAuth, environmentId, instanceId, auth]);
 
+  // Nothing to cancel in a sign-in another window has open.
+  const canStopSignIn =
+    startingAutomatically ||
+    awaitingProvider !== null ||
+    handoff !== null ||
+    auth?.flowId != null ||
+    onSignInCancelled !== undefined;
+  const stopSignIn = () => {
+    openRequested.current = false;
+    if (startingAutomatically) {
+      setAutoStartHandled(true);
+      onAutoStartConsumed();
+    }
+    if (handoff || auth?.flowId) void cancelSignIn();
+    else setAwaitingProvider(null);
+    onSignInCancelled?.();
+  };
+
   const signIn = useCallback(
     async (methodId = "chatgpt") => {
       if (pendingRef.current) return;
       openRequested.current = true;
+      setInterrupted(false);
       setTransferFailed(false);
       setRequestedMethodId(methodId);
       const returnUrl = new URL(desktopLinkForPage(window.location.href));
@@ -467,8 +506,16 @@ function ManagedCodexSetup({
       if (installed && !updateAvailable) {
         await signIn(methodId);
       } else {
-        continueWithSignIn.current = methodId;
-        if (!(await run(() => startInstall({ environmentId, input: { instanceId } })))) {
+        const next: NonNullable<typeof continueWithSignIn.current> = { methodId };
+        continueWithSignIn.current = next;
+        if (
+          !(await run(
+            () => startInstall({ environmentId, input: { instanceId } }),
+            ({ operationId }) => {
+              next.operationId = operationId;
+            },
+          ))
+        ) {
           continueWithSignIn.current = null;
         }
       }
@@ -512,14 +559,16 @@ function ManagedCodexSetup({
 
   useEffect(() => {
     if (!continueWithSignIn.current || pending || installActive) return;
+    // The answer to the start can come before the installation's own first news.
+    if (installation?.operationId !== continueWithSignIn.current.operationId) return;
     if (installation?.phase === "failed" || installation?.phase === "cancelled") {
       continueWithSignIn.current = null;
     } else if (installed) {
-      const methodId = continueWithSignIn.current;
+      const { methodId } = continueWithSignIn.current;
       continueWithSignIn.current = null;
       void signIn(methodId);
     }
-  }, [pending, installActive, installation?.phase, installed, signIn]);
+  }, [pending, installActive, installation?.operationId, installation?.phase, installed, signIn]);
 
   const receivingCallback = useRef<string | null>(null);
   const flowId = auth?.flowId;
@@ -533,8 +582,13 @@ function ManagedCodexSetup({
             return;
           }
           receivingCallback.current = authorizationUrl;
-          const callbackUrl = await receive(authorizationUrl);
-          if (receivingCallback.current !== authorizationUrl) return;
+          const callbackUrl = await receive(authorizationUrl).catch((failure: unknown) => {
+            // Cancelled or started again meanwhile: nothing went wrong.
+            if (receivingCallback.current !== authorizationUrl) return null;
+            receivingCallback.current = null;
+            throw failure;
+          });
+          if (callbackUrl === null || receivingCallback.current !== authorizationUrl) return;
           receivingCallback.current = null;
           await run(() =>
             completeAuth({ environmentId, input: { instanceId, flowId, callbackUrl } }),
@@ -589,7 +643,16 @@ function ManagedCodexSetup({
     runtimeDescription
   ) : authActive || auth?.phase === "failed" || auth?.phase === "cancelled" ? (
     auth?.phase === "waiting" && requestedAccountEmail ? (
-      `Continue as ${requestedAccountEmail} on OpenAI.`
+      <>
+        Continue as{" "}
+        <RedactedSensitiveText
+          value={requestedAccountEmail}
+          ariaLabel="Toggle account email visibility"
+          revealTooltip="Click to reveal email"
+          hideTooltip="Click to hide email"
+        />{" "}
+        on OpenAI.
+      </>
     ) : (
       (auth?.message ?? "Finish signing in with your browser.")
     )
@@ -608,8 +671,15 @@ function ManagedCodexSetup({
     ) : (
       "Signed in with ChatGPT."
     )
+  ) : reconnectEmail ? (
+    <RedactedSensitiveText
+      value={reconnectEmail}
+      ariaLabel="Toggle account email visibility"
+      revealTooltip="Click to reveal email"
+      hideTooltip="Click to hide email"
+    />
   ) : (
-    (reconnectEmail ?? "Use your ChatGPT subscription.")
+    "Use your ChatGPT subscription."
   );
 
   const handoffUrl =
@@ -645,7 +715,7 @@ function ManagedCodexSetup({
         ? "Finishing sign-in…"
         : handoffQuery.data?.phase === "finished"
           ? transferFailed
-            ? "Retry connection"
+            ? "Try again"
             : "Finishing sign-in…"
           : auth?.phase === "waiting"
             ? remoteWeb
@@ -715,7 +785,7 @@ function ManagedCodexSetup({
           <details>
             <summary className="cursor-pointer">Other ways to connect</summary>
             <Button className="mt-2" size="sm" variant="outline" render={<a href={handoffUrl} />}>
-              Use SSHCode desktop for automatic return
+              Use the SSHCode app for automatic return
             </Button>
           </details>
         ) : null}
@@ -745,6 +815,7 @@ function ManagedCodexSetup({
     <ChatGptAccountPicker
       open={accountPickerOpen}
       methods={auth?.methods ?? []}
+      stopsChats={authenticated}
       onClose={() => setAccountPickerOpen(false)}
       onSelect={(methodId) => {
         setAccountPickerOpen(false);
@@ -760,12 +831,18 @@ function ManagedCodexSetup({
   const logoutWarning =
     auth?.phase === "idle" && auth.message?.startsWith("Signed out locally.") ? auth.message : null;
 
+  const shownError =
+    error ??
+    (interrupted && !authenticated && auth?.phase === "idle"
+      ? "Sign-in was interrupted. Try again."
+      : null);
+
   if (presentation === "onboarding") {
     const setupError =
       logoutWarning ??
-      error ??
+      shownError ??
       (authQuery.error || installQuery.error
-        ? "Could not read setup status. Reconnect and try again."
+        ? setupReadError
         : installation?.phase === "failed"
           ? installation.message
           : null);
@@ -845,11 +922,10 @@ function ManagedCodexSetup({
               <Button
                 size="sm"
                 variant="ghost-muted"
-                disabled={pending || readOnly}
+                disabled={pending || readOnly || (!installActive && !canStopSignIn)}
                 onClick={() => {
-                  openRequested.current = false;
                   continueWithSignIn.current = null;
-                  if (handoff || (authActive && auth?.flowId)) void cancelSignIn();
+                  if (!installActive) stopSignIn();
                   else if (installation?.operationId)
                     void run(() =>
                       cancelInstall({
@@ -908,13 +984,8 @@ function ManagedCodexSetup({
                   <Button
                     size="sm"
                     variant="ghost"
-                    disabled={pending || readOnly}
-                    onClick={() => {
-                      if (!handoff && !auth?.flowId) return;
-                      openRequested.current = false;
-                      void cancelSignIn();
-                      onSignInCancelled?.();
-                    }}
+                    disabled={pending || readOnly || !canStopSignIn}
+                    onClick={stopSignIn}
                   >
                     Cancel
                   </Button>
@@ -964,7 +1035,15 @@ function ManagedCodexSetup({
                   size="sm"
                   variant="ghost"
                   disabled={unavailable || busy}
-                  onClick={() => void run(() => logoutAuth(target))}
+                  onClick={() =>
+                    void ensureLocalApi()
+                      .dialogs.confirm(
+                        `Disconnect ${displayName || provider?.displayName || "Codex"}? This stops running chats that share this sign-in. Chat history is kept.`,
+                      )
+                      .then((confirmed) => {
+                        if (confirmed) void run(() => logoutAuth(target));
+                      })
+                  }
                 >
                   Disconnect
                 </Button>
@@ -1015,12 +1094,9 @@ function ManagedCodexSetup({
         </p>
       ) : null}
       {callbackFallback ? <div className="px-3 py-3 sm:px-4">{callbackFallback}</div> : null}
-      {error || authQuery.error || installQuery.error || installation?.phase === "failed" ? (
+      {shownError || authQuery.error || installQuery.error || installation?.phase === "failed" ? (
         <p role="alert" className="px-3 py-2 text-xs text-destructive sm:px-4">
-          {error ??
-            (installation?.phase === "failed"
-              ? installation.message
-              : "Could not read Codex setup status. Reconnect and try again.")}
+          {shownError ?? (installation?.phase === "failed" ? installation.message : setupReadError)}
         </p>
       ) : null}
     </section>

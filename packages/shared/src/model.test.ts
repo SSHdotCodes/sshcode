@@ -433,6 +433,20 @@ describe("readCustomModelEntries", () => {
     expect(readCustomModelEntries("not a list")).toEqual([]);
   });
 
+  it("keeps what an entry says about the model itself, with or without options", () => {
+    const facts = { contextWindow: 200_000, imageInput: true, audioInput: false };
+    const stored = [
+      { slug: "x", capabilities: { ...facts, ...capabilities } },
+      { slug: "y", capabilities: facts },
+    ];
+    const entries = readCustomModelEntries(stored);
+    expect(entries.map((entry) => entry.capabilities)).toEqual([
+      { ...facts, ...capabilities },
+      facts,
+    ]);
+    expect(entries.map(toCustomModelSetting)).toEqual(stored);
+  });
+
   it("writes the compact stored shape back", () => {
     expect(toCustomModelSetting({ slug: "x", name: "x", capabilities: null })).toBe("x");
     expect(

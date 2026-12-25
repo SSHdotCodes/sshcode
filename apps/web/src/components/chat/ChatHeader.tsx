@@ -6,6 +6,7 @@ import {
   remoteLinkFolderAccess,
   remoteLinkPeerName,
   remoteLinkRowLabel,
+  standingLinkEntries,
   supportsRemoteThreadLinks,
   threadLinkEntries,
   threadLinkEntryById,
@@ -13,6 +14,7 @@ import {
 import { useOpenChatBeside } from "../../hooks/useOpenChatBeside";
 import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { resolveRenameCommit } from "../../lib/renameCommit";
+import { renameOrOfferAgain } from "../../lib/renameFailedToast";
 import { DiscordMemberList } from "../discord/DiscordMemberList";
 import { Dialog, DialogHeader, DialogPopup, DialogTitle } from "../ui/dialog";
 import { CasualVoiceControl } from "../discord/CasualVoiceControl";
@@ -28,10 +30,6 @@ import {
 } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
 import {
   ChevronDownIcon,
   FolderIcon,
@@ -84,6 +82,7 @@ import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import * as Schema from "effect/Schema";
 import { useClientSettings } from "../../hooks/useSettings";
+import { formatDayAwareTimestamp } from "../../timestampFormat";
 import { WorkflowRunCrumb } from "../workflows/WorkflowRunCrumb";
 import { RemoteLinkSettingsDialog } from "./RemoteLinkSettingsDialog";
 import { ChatLookDialogFor } from "../sessionAura/ChatLookDialogFor";
@@ -169,6 +168,7 @@ export const ChatHeader = memo(function ChatHeader({
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
   const interfaceFont = useClientSettings((settings) => settings.fontFamilySans);
   const casualVoice = useClientSettings((settings) => settings.casualVoice);
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const breadcrumbContainerRef = useRef<HTMLDivElement>(null);
   const [collapseParentTitle, setCollapseParentTitle] = useState(false);
   const activeThreadRef = useMemo(
@@ -277,19 +277,12 @@ export const ChatHeader = memo(function ChatHeader({
         return;
       }
       if (resolution.action === "noop") return;
-      void updateThreadMetadata({
-        environmentId: activeThreadEnvironmentId,
-        input: { threadId: activeThreadId, title: resolution.title },
-      }).then((result) => {
-        if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-          const error = squashAtomCommandFailure(result);
-          toastManager.add({
-            type: "error",
-            title: "Failed to rename chat",
-            description: error instanceof Error ? error.message : "An error occurred.",
-          });
-        }
-      });
+      void renameOrOfferAgain(() =>
+        updateThreadMetadata({
+          environmentId: activeThreadEnvironmentId,
+          input: { threadId: activeThreadId, title: resolution.title },
+        }),
+      );
     },
     [activeThreadEnvironmentId, activeThreadId, activeThreadTitle, renaming, updateThreadMetadata],
   );
@@ -317,7 +310,6 @@ export const ChatHeader = memo(function ChatHeader({
   };
   const { openMenu, closeMenu } = useThreadActionMenu({
     threadRef: isServerThread ? activeThreadRef : null,
-    projectCwd: activeProjectCwd,
     onStartRename: startRename,
     onLinkChat: () => setLinkDialogFor(activeThreadId),
     onOpenLinkedChat: openLinkedChat,
@@ -337,25 +329,29 @@ export const ChatHeader = memo(function ChatHeader({
     serverConfigs.get(activeThreadEnvironmentId)?.environment.capabilities ?? {},
   );
   const allLinkEntries = threadLinkEntries(headerThread);
-  const linkEntries = remoteSupported
-    ? allLinkEntries
-    : allLinkEntries.filter((entry) => entry.kind === "local");
+  const linkEntries = standingLinkEntries(
+    remoteSupported ? allLinkEntries : allLinkEntries.filter((entry) => entry.kind === "local"),
+  );
   const firstLink = linkEntries[0];
   const firstRemote = firstLink?.kind === "remote" ? firstLink.remote : undefined;
   const firstLinkName =
     firstLink === undefined
       ? null
       : firstLink.kind === "remote"
-        ? remoteLinkPeerName(firstLink.remote)
+        ? privateLabel("Chat", firstLink.link.id, remoteLinkPeerName(firstLink.remote))
         : peerTitle;
   const remoteOfflineText =
     firstRemote?.offlineSince == null
       ? null
-      : `“${firstLinkName}” · offline since ${new Date(firstRemote.offlineSince).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true })}`;
+      : `“${firstLinkName}” · offline since ${formatDayAwareTimestamp(firstRemote.offlineSince, timestampFormat)}`;
   const linkedSummary =
     linkEntries.length === 1 && firstLink?.kind === "remote"
       ? `${firstRemote === undefined ? null : remoteLinkRowLabel(firstRemote, remoteOfflineText)}${firstRemote?.state === "active" ? ` · Their folder: ${remoteLinkFolderAccess(firstRemote.peerFolder)}` : ""}`
       : linkedChatsSummary(firstLinkName, linkEntries.length);
+  const linkedChatHint =
+    firstLink?.kind === "local" && firstLinkName !== null
+      ? `Linked with “${firstLinkName}”. Click to open it beside this chat.`
+      : linkedSummary;
   const linkedChatControl =
     linkedSummary === null || firstLink === undefined ? null : (
       <Tooltip>
@@ -363,15 +359,17 @@ export const ChatHeader = memo(function ChatHeader({
           render={
             <button
               type="button"
-              onClick={() => {
+              data-abandons-rename
+              onClick={(event) => {
                 if (firstLink.kind === "local") openLinkedChat(firstLink.link.id);
                 else if (linkEntries.length === 1) setSettingsLinkId(firstLink.link.id);
+                else {
+                  // Several links: the chat's menu lists them.
+                  const { left, bottom } = event.currentTarget.getBoundingClientRect();
+                  openMenu({ x: left, y: bottom + 4 });
+                }
               }}
-              aria-label={
-                firstLink.kind === "local"
-                  ? `Linked with “${firstLinkName}”. Click to open it beside this chat.`
-                  : linkedSummary
-              }
+              aria-label={linkedChatHint ?? undefined}
               className="inline-flex min-w-0 max-w-[45%] shrink items-center gap-1 whitespace-nowrap rounded-sm text-xs text-muted-foreground hover:text-foreground focus-visible:outline-ring"
             />
           }
@@ -380,9 +378,7 @@ export const ChatHeader = memo(function ChatHeader({
           <span className="truncate">{linkedSummary}</span>
         </TooltipTrigger>
         <TooltipPopup side="top">
-          {firstLink.kind === "local"
-            ? `Linked with “${firstLinkName}”. Click to open it beside this chat.`
-            : linkedSummary}
+          {linkedChatHint}
           {direction && <div>{direction}</div>}
         </TooltipPopup>
       </Tooltip>
@@ -552,7 +548,7 @@ export const ChatHeader = memo(function ChatHeader({
           />
         ) : movedAway ? (
           <div className="dc-chat-title">
-            <h2>{displayThreadTitle}</h2>
+            <h1>{displayThreadTitle}</h1>
           </div>
         ) : (
           <button
@@ -564,7 +560,7 @@ export const ChatHeader = memo(function ChatHeader({
             onBlur={cancelPendingTitleMenu}
             aria-label={`Chat actions for ${displayThreadTitle}`}
           >
-            <h2>{displayThreadTitle}</h2>
+            <h1>{displayThreadTitle}</h1>
           </button>
         )}
         {linkedChatControl}
@@ -728,12 +724,17 @@ export const ChatHeader = memo(function ChatHeader({
               <Tooltip>
                 <TooltipTrigger
                   render={
-                    <button
-                      type="button"
-                      aria-label={`New chat in ${activeProjectName}`}
-                      onClick={onNewThreadInProject}
-                      className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                    />
+                    onNewThreadInProject ? (
+                      <button
+                        type="button"
+                        aria-label={`New chat in ${activeProjectName}`}
+                        onClick={onNewThreadInProject}
+                        data-abandons-rename
+                        className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      />
+                    ) : (
+                      <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 text-muted-foreground" />
+                    )
                   }
                 >
                   <ProjectFavicon project={activeProject} className="size-3.5" />
@@ -799,6 +800,7 @@ export const ChatHeader = memo(function ChatHeader({
                       type="button"
                       aria-label={`Open parent chat: ${parentTitle}`}
                       onClick={() => onOpenThread(parentThreadLink.threadId)}
+                      data-abandons-rename
                       className="inline-flex min-w-0 max-w-full cursor-pointer items-center rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     />
                   }
@@ -838,11 +840,11 @@ export const ChatHeader = memo(function ChatHeader({
               defaultValue={renamingTitle}
               onBlur={(event) => {
                 if (renameCommittedRef.current) return;
-                // Focus landing on a navigation button means the rename was
-                // abandoned — discard it rather than persisting a half-draft.
+                // Leaving by a breadcrumb button abandons an unfinished title;
+                // every other blur saves it.
                 if (
                   event.relatedTarget instanceof HTMLElement &&
-                  event.relatedTarget.closest("button")
+                  event.relatedTarget.closest("[data-abandons-rename]")
                 ) {
                   setRenaming(null);
                   return;
@@ -868,9 +870,9 @@ export const ChatHeader = memo(function ChatHeader({
                   />
                 }
               >
-                <h2 className="min-w-0">
+                <h1 className="min-w-0">
                   <WorkspaceBreadcrumbText>{displayThreadTitle}</WorkspaceBreadcrumbText>
-                </h2>
+                </h1>
                 <ChevronDownIcon
                   aria-hidden
                   data-thread-title-chevron
@@ -882,7 +884,7 @@ export const ChatHeader = memo(function ChatHeader({
           ) : (
             <Tooltip>
               <TooltipTrigger
-                render={<h2 aria-label={displayThreadTitle} className="min-w-0 flex-1" />}
+                render={<h1 aria-label={displayThreadTitle} className="min-w-0 flex-1" />}
               >
                 <WorkspaceBreadcrumbText>{displayThreadTitle}</WorkspaceBreadcrumbText>
               </TooltipTrigger>
@@ -905,6 +907,7 @@ export const ChatHeader = memo(function ChatHeader({
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
       {linkDialog}
+      {linkSettingsDialog}
       {casualVoice ? (
         <CasualVoiceControl
           plain

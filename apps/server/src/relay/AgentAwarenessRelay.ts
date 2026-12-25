@@ -1,9 +1,11 @@
-import type {
-  EnvironmentId,
-  OrchestrationV2DomainEvent,
-  OrchestrationV2ThreadShell,
-  OrchestrationV2TurnItem,
-  Project,
+import {
+  type EnvironmentId,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2Run,
+  type OrchestrationV2ThreadShell,
+  type OrchestrationV2TurnItem,
+  type Project,
+  type RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -19,6 +21,7 @@ import {
 import { turnItemUpdateCanEndBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
+import { sanitizeDiagnosticText } from "@t3tools/shared/secretText";
 import {
   normalizeRelayIssuer,
   RELAY_ACTIVITY_PUBLISH_TYP,
@@ -39,6 +42,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -51,10 +55,14 @@ import {
   isAgentActivityPublishingEnabledValue,
   PUBLISH_AGENT_ACTIVITY_SECRET,
   RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
+  LIVE_AGENT_ACTIVITY_SECRET,
   RELAY_ISSUER_SECRET,
   RELAY_URL_SECRET,
 } from "../cloud/config.ts";
-import { getOrCreateEnvironmentKeyPairFromSecretStore } from "../cloud/environmentKeys.ts";
+import {
+  getOrCreateEnvironmentKeyPairFromSecretStore,
+  isDamagedEnvironmentKeyPair,
+} from "../cloud/environmentKeys.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -70,7 +78,7 @@ export class AgentAwarenessRelay extends Context.Service<
   {
     readonly publishThread: (threadId: ThreadId) => Effect.Effect<void>;
     readonly drain: Effect.Effect<void>;
-    /** Retries a pending catch-up publish now. Call after this process links or enables publishing. */
+    /** Publishes the active threads now. Call after this process links or enables publishing. */
     readonly requestCatchUp: () => Effect.Effect<void>;
     readonly start: () => Effect.Effect<void, never, Scope.Scope>;
   }
@@ -95,6 +103,7 @@ export const AGENT_AWARENESS_EVENT_TYPES: ReadonlyArray<OrchestrationV2DomainEve
   "thread.unarchived",
   "thread.deleted",
   "thread.snoozed",
+  "thread.unsnoozed",
   "thread.metadata-updated",
   "thread.pull-request-link-updated",
   "thread.pull-request-synced",
@@ -151,6 +160,7 @@ export function shouldPublishAgentAwarenessEvent(
     case "thread.unarchived":
     case "thread.deleted":
     case "thread.snoozed":
+    case "thread.unsnoozed":
     case "thread.metadata-updated":
     case "thread.pull-request-link-updated":
     case "thread.pull-request-synced":
@@ -172,7 +182,6 @@ export function shouldPublishAgentAwarenessEvent(
       );
     case "thread.settled":
     case "thread.unsettled":
-    case "thread.unsnoozed":
     case "thread.auto-settle-set":
     case "thread.pinned":
     case "thread.unpinned":
@@ -207,6 +216,38 @@ export function shouldPublishAgentAwarenessEvent(
     case "context-transfer.updated":
       return false;
   }
+}
+
+const WORKING_RUN_STATUSES: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
+  "preparing",
+  "starting",
+  "running",
+  "waiting",
+]);
+
+/**
+ * `shouldPublishAgentAwarenessEvent` without the tool calls that end while their own run is still
+ * at work. The chat is working whatever ends then, and the run's own end comes after them. Every
+ * busy agent ends one every second or so, and each made its reader read the chat's whole row.
+ *
+ * For one subscription, as it remembers the runs it saw start: a run it did not see is not left
+ * out, so nothing is lost after a gap in the events.
+ */
+export function makeAgentAwarenessEventFilter() {
+  const working = new Set<RunId>();
+  return (event: OrchestrationV2DomainEvent): boolean => {
+    if (event.type === "run.created" || event.type === "run.updated") {
+      if (WORKING_RUN_STATUSES.has(event.payload.status)) working.add(event.payload.id);
+      else working.delete(event.payload.id);
+    }
+    if (!shouldPublishAgentAwarenessEvent(event)) return false;
+    return !(
+      event.type === "turn-item.updated" &&
+      event.payload.type !== "secret_request" &&
+      event.payload.runId !== null &&
+      working.has(event.payload.runId)
+    );
+  };
 }
 
 export const makeAgentAwarenessPublishWorker = Effect.fnUntraced(function* <R>(
@@ -259,7 +300,8 @@ function sanitizeRelayAgentActivityState(
   if (state === null) {
     return null;
   }
-  const { detail: _detail, ...rest } = state;
+  const { detail: _detail, ...shown } = state;
+  const rest = { ...shown, threadTitle: sanitizeDiagnosticText(shown.threadTitle) };
   const detail = (state.phase === "failed" ? REDACTED_RELAY_AGENT_FAILURE_DETAIL : state.detail)
     ?.trim()
     .slice(0, RELAY_AGENT_ACTIVITY_DETAIL_MAX_LENGTH)
@@ -456,6 +498,27 @@ export function resolveAgentAwarenessRelayActiveThreadIds(input: {
     .map((thread) => thread.id);
 }
 
+/**
+ * How often a chat still at work is told again. The relay drops a working row it has not heard of
+ * for two hours, as its computer may be gone, and a long turn changes nothing worth sending.
+ */
+const WORKING_ROW_REPEAT_MS = 60 * 60_000;
+
+/** How long the relay keeps a finished chat among the working ones. */
+const FINISHED_ROW_SHOWN_MS = 15 * 60_000;
+
+/** The relay rings for an end under two minutes old by its own clock, so this leaves some room. */
+const END_STILL_RINGS_MS = 60_000;
+
+/** An end that could not be sent for longer, as while the computer slept, comes without a ring. */
+const END_STILL_NEWS_MS = 60 * 60_000;
+
+const LiveThreadIdsJson = Schema.fromJsonString(Schema.Array(ThreadId));
+const encodeLiveThreadIds = Schema.encodeSync(LiveThreadIdsJson);
+const decodeLiveThreadIdsJson = Schema.decodeUnknownOption(LiveThreadIdsJson);
+const decodeLiveThreadIds = (bytes: Uint8Array): ReadonlyArray<ThreadId> =>
+  Option.getOrElse(decodeLiveThreadIdsJson(new TextDecoder().decode(bytes)), () => []);
+
 /** Longest relay secrets stay cached while their backing `.bin` file stats are unchanged. */
 export const RELAY_SECRET_CACHE_MAX_AGE_MS = 5 * 60_000;
 
@@ -469,12 +532,50 @@ export const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const crypto = yield* Crypto.Crypto;
   const scope = yield* Effect.scope;
-  const cloudLinkKeyPair = yield* getOrCreateEnvironmentKeyPairFromSecretStore(secrets);
+  // A damaged key file is never replaced: T3 Connect knows this computer by the key in it. The
+  // server starts all the same, and what needs the key asks for it again.
+  const readKeyPair = getOrCreateEnvironmentKeyPairFromSecretStore(secrets);
+  let cloudLinkKeyPair = yield* readKeyPair.pipe(
+    Effect.catch((cause) =>
+      Effect.logError(
+        isDamagedEnvironmentKeyPair(cause)
+          ? "T3 Connect is off: this computer's signing key is damaged. Put cloud-link-ed25519-key-pair.bin back from a backup, or delete it and link this computer again."
+          : "This computer's signing key for T3 Connect could not be read. It is read again when T3 Connect needs it.",
+        { cause },
+      ).pipe(Effect.as(undefined)),
+    ),
+  );
   const startedAt = (yield* DateTime.now).epochMilliseconds;
   const activeSnapshotPublishedRef = yield* Ref.make(false);
   // Holds at most one pending wake, so a burst of requests costs one retry.
   const catchUpRequests = yield* Queue.dropping<void>(1);
-  const publishedStateByThreadRef = yield* Ref.make(new Map<ThreadId, string>());
+  // The chats the phone shows as working or waiting. A server that starts takes them over, or the
+  // phone would go on showing one that ended while no server could say so.
+  const liveOnPhone = new Set<ThreadId>(
+    yield* secrets.get(LIVE_AGENT_ACTIVITY_SECRET).pipe(
+      Effect.map(Option.match({ onNone: () => [], onSome: decodeLiveThreadIds })),
+      Effect.orElseSucceed(() => []),
+    ),
+  );
+  const rememberLiveOnPhone = (threadId: ThreadId, live: boolean) =>
+    Effect.suspend(() => {
+      if (liveOnPhone.has(threadId) === live) return Effect.void;
+      if (live) liveOnPhone.add(threadId);
+      else liveOnPhone.delete(threadId);
+      return secrets
+        .set(
+          LIVE_AGENT_ACTIVITY_SECRET,
+          new TextEncoder().encode(encodeLiveThreadIds([...liveOnPhone])),
+        )
+        .pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("could not remember which chats the phone shows", { cause }),
+          ),
+        );
+    });
+  const publishedStateByThreadRef = yield* Ref.make(
+    new Map<ThreadId, string>([...liveOnPhone].map((id) => [id, "by an earlier server"])),
+  );
 
   const statSecretFile = (name: string): Effect.Effect<string | null> => {
     const dir = secrets.directory;
@@ -557,6 +658,38 @@ export const make = Effect.gen(function* () {
   // What each muted chat last had to say, so unmuting it does not send that late.
   const keptQuiet = new Map<ThreadId, string>();
 
+  // When each finished chat finished, as first seen here. The relay rings the phone for an end
+  // under two minutes old, and renaming or unarchiving a chat moves its `updatedAt`.
+  const finishes = new Map<
+    ThreadId,
+    {
+      readonly runId: string | null;
+      readonly phase: string;
+      readonly at: string;
+      readonly told: boolean;
+    }
+  >();
+  const datedByFinish = (
+    thread: OrchestrationV2ThreadShell,
+    state: RelayAgentActivityState,
+  ): RelayAgentActivityState => {
+    if (state.phase !== "completed" && state.phase !== "failed") {
+      finishes.delete(thread.id);
+      return state;
+    }
+    const known = finishes.get(thread.id);
+    if (known?.runId === thread.latestRunId && known.phase === state.phase) {
+      return { ...state, updatedAt: known.at };
+    }
+    finishes.set(thread.id, {
+      runId: thread.latestRunId,
+      phase: state.phase,
+      at: state.updatedAt,
+      told: false,
+    });
+    return state;
+  };
+
   // Deadlines for publishes that need confirmation (tombstones and
   // completions). The confirming publish is re-enqueued through
   // the same drainable worker as every other publish, so a confirmed
@@ -577,10 +710,35 @@ export const make = Effect.gen(function* () {
     Effect.forEach([...publishRetries.keys()], cancelPublishRetry, { discard: true }),
   );
   let schedulePublishRetry: (threadId: ThreadId) => Effect.Effect<void> = () => Effect.void;
+  // Chats whose retries ran out: what they have to say is still unsaid.
+  const chatsGivenUp = () =>
+    [...publishRetries]
+      .filter(
+        ([, retry]) =>
+          retry.timer === undefined &&
+          retry.attempts === RELAY_AGENT_ACTIVITY_RETRY_DELAYS_MS.length,
+      )
+      .map(([threadId]) => threadId);
+  // Chats that were in another state since the relay last took one, which it was not told. Back in
+  // the state it knows, such a chat may have done a whole turn or asked something else meanwhile.
+  const movedOnUntold = new Set<ThreadId>();
+  // Chats the relay took the last row off. A snoozed or archived chat that goes on working has an
+  // event for each step of its agents, and every publish makes the relay write to all phones.
+  const clearedRows = new Set<ThreadId>();
+  let relayAnswers = true;
+  let publishChatsGivenUp: Effect.Effect<void> = Effect.void;
+  const workingRowsSentAt = new Map<ThreadId, number>();
+  const workingRowIsDue = (threadId: ThreadId, now: number) =>
+    now - (workingRowsSentAt.get(threadId) ?? now) >= WORKING_ROW_REPEAT_MS;
+  // When each snoozed chat wakes, which no event says. One that waits for an answer has none after.
+  const snoozedUntil = new Map<ThreadId, number>();
   const resetPublishedConnection = Effect.gen(function* () {
+    workingRowsSentAt.clear();
     publishedRelayConfig = undefined;
     cachedRelayClient = undefined;
     publishConfirmDeadlines.clear();
+    movedOnUntold.clear();
+    clearedRows.clear();
     yield* Ref.set(publishedStateByThreadRef, new Map());
   });
 
@@ -604,13 +762,14 @@ export const make = Effect.gen(function* () {
       return;
     }
     if (
-      publishedRelayConfig?.url !== relayConfig.url ||
-      publishedRelayConfig.issuer !== relayConfig.issuer ||
-      publishedRelayConfig.environmentCredential !== relayConfig.environmentCredential
+      publishedRelayConfig !== undefined &&
+      (publishedRelayConfig.url !== relayConfig.url ||
+        publishedRelayConfig.issuer !== relayConfig.issuer ||
+        publishedRelayConfig.environmentCredential !== relayConfig.environmentCredential)
     ) {
       yield* resetPublishedConnection;
-      publishedRelayConfig = relayConfig;
     }
+    publishedRelayConfig = relayConfig;
     const environmentId = yield* serverEnvironment.getEnvironmentId;
 
     // Only the relay interaction (signing the proof and the call) is exported;
@@ -625,6 +784,7 @@ export const make = Effect.gen(function* () {
           cachedRelayClient = yield* makeRelayClient(relayConfig);
         }
         const relayClient = cachedRelayClient;
+        cloudLinkKeyPair ??= yield* readKeyPair;
         const proof = yield* makePublishProof({
           privateKey: cloudLinkKeyPair.privateKey,
           relayIssuer: relayConfig.issuer,
@@ -690,13 +850,15 @@ export const make = Effect.gen(function* () {
     const muted = threadShell?.notificationsMuted === true;
     if (threadShell === null) {
       keptQuiet.delete(threadId);
+      finishes.delete(threadId);
     } else if (muted || keptQuiet.has(threadId)) {
       const state = alertingState(environmentId, threadShell);
       if (muted) {
         if (state === null) keptQuiet.delete(threadId);
         else keptQuiet.set(threadId, state);
-        // Its row was cleared when it was muted.
-        if (!(yield* Ref.get(publishedStateByThreadRef)).has(threadId)) return;
+        // Its row was cleared when it was muted. The relay may also hold one it did not confirm.
+        const published = yield* Ref.get(publishedStateByThreadRef);
+        if (!published.has(threadId) && !movedOnUntold.has(threadId)) return;
       } else {
         if (keptQuiet.get(threadId) === state) {
           publishConfirmDeadlines.delete(threadId);
@@ -706,23 +868,31 @@ export const make = Effect.gen(function* () {
       }
     }
     // A snoozed chat keeps working but stays quiet on the phone until it wakes:
-    // its row clears now, and its next event after the wake time publishes again.
+    // its row clears now and comes back at the wake time.
     const snoozed =
       threadShell?.snoozedUntil != null &&
       DateTime.isGreaterThan(threadShell.snoozedUntil, yield* DateTime.now);
+    if (snoozed) snoozedUntil.set(threadId, threadShell.snoozedUntil.epochMilliseconds);
+    else snoozedUntil.delete(threadId);
     const thread =
-      threadShell === null || threadShell.archivedAt !== null || botChat || snoozed || muted
+      threadShell === null || threadShell.archivedAt !== null || botChat || muted
         ? Option.none<OrchestrationV2ThreadShell>()
         : Option.some(threadShell);
     const project = Option.isSome(thread)
       ? yield* projects.getById(thread.value.projectId)
       : Option.none<Project>();
-    const snapshot = resolveAgentAwarenessRelayPublishSnapshot({
+    const { state: projected, ...found } = resolveAgentAwarenessRelayPublishSnapshot({
       environmentId,
       threadId,
       thread,
       project,
     });
+    // Also while snoozed, so waking the chat later does not ring for an end that is long past.
+    const dated =
+      projected === null || Option.isNone(thread)
+        ? projected
+        : datedByFinish(thread.value, projected);
+    const snapshot = { ...found, state: snoozed ? null : dated };
     const publishIdentity = agentAwarenessPublishIdentity(snapshot.state);
     const publishedStateByThread = yield* Ref.get(publishedStateByThreadRef);
     if (
@@ -733,7 +903,13 @@ export const make = Effect.gen(function* () {
       // produce an initial terminal alert; historical threads remain quiet.
       if (Option.isNone(thread) || !terminalWorkSinceStart(thread.value, startedAt)) return;
     }
-    if (publishedStateByThread.get(threadId) === publishIdentity) {
+    const now = yield* DateTime.now;
+    const repeats = workingRowIsDue(threadId, now.epochMilliseconds);
+    const relayKnows =
+      snapshot.state === null
+        ? clearedRows.has(threadId)
+        : publishedStateByThread.get(threadId) === publishIdentity;
+    if (relayKnows && !repeats && !movedOnUntold.has(threadId)) {
       // The projection is back at (or never left) the last published state, so
       // any pending deferred confirmation is moot. Leaving the deadline in
       // place would let a much later transient null find it already expired
@@ -759,10 +935,7 @@ export const make = Effect.gen(function* () {
     //   an instant. Either would send a Done push for a chat still working.
     // Defer, schedule a re-publish through the ordinary worker queue, and
     // only publish if the projection still holds when it drains.
-    const requiresConfirmation =
-      (snapshot.state === null &&
-        publishedStateByThread.get(threadId) !== agentAwarenessPublishIdentity(null)) ||
-      snapshot.state?.phase === "completed";
+    const requiresConfirmation = snapshot.state === null || snapshot.state.phase === "completed";
     if (requiresConfirmation) {
       const nowMs = (yield* DateTime.now).epochMilliseconds;
       const deadline = publishConfirmDeadlines.get(threadId);
@@ -805,11 +978,49 @@ export const make = Effect.gen(function* () {
       });
     }
 
+    const working = snapshot.state?.phase === "running" || snapshot.state?.phase === "starting";
+    // New activity ends the retries, but not what they were for.
+    const failedBefore = publishRetries.has(threadId) || movedOnUntold.has(threadId);
+    if (publishedStateByThread.get(threadId) !== publishIdentity) movedOnUntold.add(threadId);
+    // The relay counts from the time given here. A working chat's last event may be hours old,
+    // and an end that could not be sent for a few minutes is still news to the phone.
+    const wentOn =
+      snapshot.state !== null &&
+      now.epochMilliseconds - DateTime.makeUnsafe(snapshot.state.updatedAt).epochMilliseconds >=
+        WORKING_ROW_REPEAT_MS;
+    const finish =
+      snapshot.state?.phase === "completed" || snapshot.state?.phase === "failed"
+        ? finishes.get(threadId)
+        : undefined;
+    const finishAgeMs =
+      finish === undefined || finish.told || !failedBefore
+        ? 0
+        : now.epochMilliseconds - DateTime.makeUnsafe(finish.at).epochMilliseconds;
+    const sentLate = finishAgeMs > END_STILL_RINGS_MS && finishAgeMs < END_STILL_NEWS_MS;
+    const live =
+      snapshot.state !== null &&
+      snapshot.state.phase !== "completed" &&
+      snapshot.state.phase !== "failed";
+    if (live) yield* rememberLiveOnPhone(threadId, true);
     yield* publishState({
       projectId: snapshot.projectId,
-      state: snapshot.state,
+      state:
+        snapshot.state !== null && ((working && (repeats || wentOn)) || sentLate)
+          ? { ...snapshot.state, updatedAt: DateTime.formatIso(now) }
+          : snapshot.state,
       reason: snapshot.reason,
     });
+    movedOnUntold.delete(threadId);
+    if (snapshot.state === null) clearedRows.add(threadId);
+    else clearedRows.delete(threadId);
+    if (!relayAnswers) {
+      relayAnswers = true;
+      yield* publishChatsGivenUp;
+    }
+    if (finish !== undefined) finishes.set(threadId, { ...finish, told: true });
+    if (working) workingRowsSentAt.set(threadId, now.epochMilliseconds);
+    else workingRowsSentAt.delete(threadId);
+    if (!live) yield* rememberLiveOnPhone(threadId, false);
     publishConfirmDeadlines.delete(threadId);
     yield* Ref.update(publishedStateByThreadRef, (publishedStates) => {
       const nextPublishedStates = new Map(publishedStates);
@@ -833,6 +1044,7 @@ export const make = Effect.gen(function* () {
       Effect.tap(() => cancelPublishRetry(threadId)),
       Effect.catchCause((cause) => {
         if (Cause.hasInterruptsOnly(cause)) return Effect.void;
+        relayAnswers = false;
         return Effect.logWarning("agent activity publish failed", {
           threadId,
           cause: Cause.pretty(cause),
@@ -843,6 +1055,9 @@ export const make = Effect.gen(function* () {
   });
 
   const worker = yield* makeAgentAwarenessPublishWorker(processThreadPublish);
+  publishChatsGivenUp = Effect.suspend(() =>
+    Effect.forEach(chatsGivenUp(), worker.enqueue, { discard: true }),
+  );
   const enqueueThreadPublish = (threadId: ThreadId) =>
     cancelPublishRetry(threadId).pipe(Effect.andThen(worker.enqueue(threadId)));
   const publishThread: AgentAwarenessRelay["Service"]["publishThread"] = (threadId) =>
@@ -909,18 +1124,22 @@ export const make = Effect.gen(function* () {
       // projectThreadAwarenessV2 ignores subagent chats, including running ones.
       threads.getShellSnapshot({ location: "active", excludeSubagents: true }),
     ]);
-    const activeThreadIds = resolveAgentAwarenessRelayActiveThreadIds({
-      environmentId,
-      startedAt,
-      projects: projectSnapshot.projects,
-      threads: shellSnapshot.threads,
-    });
-    if (activeThreadIds.length === 0) {
+    const activeThreadIds = new Set([
+      ...resolveAgentAwarenessRelayActiveThreadIds({
+        environmentId,
+        // The server may have run for days before it was linked or publishing was turned on.
+        startedAt: Math.max(startedAt, (yield* Clock.currentTimeMillis) - FINISHED_ROW_SHOWN_MS),
+        projects: projectSnapshot.projects,
+        threads: shellSnapshot.threads,
+      }),
+      ...liveOnPhone,
+    ]);
+    if (activeThreadIds.size === 0) {
       yield* Effect.logDebug("agent activity snapshot has no publishable threads");
       return "published" as const;
     }
     yield* Effect.logInfo("publishing active agent activity snapshot", {
-      count: activeThreadIds.length,
+      count: activeThreadIds.size,
     });
     yield* Effect.forEach(activeThreadIds, enqueueThreadPublish, { discard: true });
     yield* worker.drain;
@@ -1000,11 +1219,51 @@ export const make = Effect.gen(function* () {
       yield* forkParked(
         Effect.sleep("1 second").pipe(
           Effect.andThen(publishActiveThreadsOnceWhenConfigured(startupState !== "enabled")),
+          // A new link starts without rows, and a chat at work or waiting for an answer may
+          // have no event for hours that would publish it there.
+          Effect.andThen(
+            Queue.take(catchUpRequests).pipe(
+              Effect.andThen(Ref.set(activeSnapshotPublishedRef, false)),
+              Effect.andThen(publishActiveThreadsOnceWhenConfigured(true)),
+              Effect.forever,
+            ),
+          ),
         ),
       );
-      const awarenessEvents = ThreadManagement.streamDomainEventsFiltered(threads, {
-        eventTypes: AGENT_AWARENESS_EVENT_TYPES,
-        filter: shouldPublishAgentAwarenessEvent,
+      yield* forkParked(
+        Effect.sleep("1 minute").pipe(
+          Effect.andThen(Clock.currentTimeMillis),
+          Effect.flatMap((now) => {
+            const awake = [...snoozedUntil].filter(([, until]) => until <= now).map(([id]) => id);
+            for (const threadId of awake) snoozedUntil.delete(threadId);
+            const due = [...workingRowsSentAt.keys()].filter(
+              (id) => workingRowIsDue(id, now) && !publishRetries.has(id),
+            );
+            return Effect.forEach([...awake, ...due], worker.enqueue, { discard: true });
+          }),
+          Effect.forever,
+        ),
+      );
+      // After a longer outage one chat finds out that the relay answers again, for all of them.
+      yield* forkParked(
+        Effect.sleep("5 minutes").pipe(
+          Effect.andThen(
+            Effect.suspend(() =>
+              Effect.forEach(chatsGivenUp().slice(0, 1), worker.enqueue, { discard: true }),
+            ),
+          ),
+          Effect.forever,
+        ),
+      );
+      const awarenessEvents = Stream.suspend(() => {
+        const matters = makeAgentAwarenessEventFilter();
+        return ThreadManagement.streamDomainEventsFiltered(threads, {
+          eventTypes: AGENT_AWARENESS_EVENT_TYPES,
+          // A chat whose last publish failed takes any sign of life as a reason to try again.
+          filter: (event) =>
+            matters(event) ||
+            (publishRetries.has(event.threadId) && shouldPublishAgentAwarenessEvent(event)),
+        });
       });
       yield* forkParked(
         Stream.runForEach(awarenessEvents, (event) => {

@@ -12,7 +12,7 @@ export class ClipboardApiUnavailableError extends Schema.TaggedError<ClipboardAp
   },
 ) {
   override get message(): string {
-    return `Clipboard API is unavailable while copying ${this.target}.`;
+    return "This page may not copy, because it is not open over https. Select the text and copy it yourself.";
   }
 }
 
@@ -24,7 +24,7 @@ export class ClipboardWriteError extends Schema.TaggedError<ClipboardWriteError>
   },
 ) {
   override get message(): string {
-    return `Failed to copy ${this.target} to the clipboard.`;
+    return "The clipboard did not take it. Click into the window, then copy again.";
   }
 }
 
@@ -35,7 +35,7 @@ export class ClipboardReadUnavailableError extends Schema.TaggedError<ClipboardR
   },
 ) {
   override get message(): string {
-    return `Clipboard API is unavailable while reading ${this.target}.`;
+    return "This page may not read the clipboard, because it is not open over https. Paste with the keyboard.";
   }
 }
 
@@ -47,7 +47,7 @@ export class ClipboardReadError extends Schema.TaggedError<ClipboardReadError>()
   },
 ) {
   override get message(): string {
-    return `Failed to read ${this.target} from the clipboard.`;
+    return "SSHCode may not read the clipboard here. Paste with the keyboard.";
   }
 }
 

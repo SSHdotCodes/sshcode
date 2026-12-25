@@ -66,6 +66,24 @@ describe("inlineCodeFilePathCandidate", () => {
     ["Qwen/Qwen2.5-Coder", null],
     ["meta-llama/Llama-3.1-8B", null],
     ["share/man/ls.1", "share/man/ls.1"],
+    // Folders and files as web frameworks name them, and names beyond ASCII.
+    ["app/(auth)/page.tsx:12", "app/(auth)/page.tsx:12"],
+    ["app/[id]/page.tsx", "app/[id]/page.tsx"],
+    ["app/shop/[[...slug]]/page.tsx", "app/shop/[[...slug]]/page.tsx"],
+    ["app/@modal/page.tsx", "app/@modal/page.tsx"],
+    ["routes/posts.$id.tsx", "routes/posts.$id.tsx"],
+    ["src/routes/+page.svelte", "src/routes/+page.svelte"],
+    ["docs/übung/erklärung.md", "docs/übung/erklärung.md"],
+    // The same characters in flags, variables, imports, calls and patterns name no file.
+    ["--out=dist/app.js", null],
+    ["FOO=bar/baz.ts", null],
+    ["$HOME/.zshrc", null],
+    ["@/ui/button.tsx", null],
+    ["@scope/pkg/index.js", null],
+    ["read(src/a.ts)", null],
+    ["src/{a,b}/c.ts", null],
+    ["src/**/*.ts", null],
+    ["git@github.com:me/shop.git", null],
     ["usr/lib/libfoo.so.1", "usr/lib/libfoo.so.1"],
     ["vendor/jquery-3.6.0.min.js", "vendor/jquery-3.6.0.min.js"],
     ["./models/glm-5.3", "./models/glm-5.3"],
@@ -138,6 +156,16 @@ describe("splitFilePathPosition", () => {
   });
 });
 
+it("reads long paths with a pattern in them at once", () => {
+  const started = performance.now();
+  // Each letter once doubled the time, so a path this long took minutes.
+  for (const name of ["{Chats,Overview}Screen.tsx", "**/*.test.ts"])
+    expect(
+      inlineCodeFilePathCandidate(`apps/mobile-nitro/src/sshcode/screens/git/${name}`),
+    ).toBeNull();
+  expect(performance.now() - started).toBeLessThan(1_000);
+});
+
 describe("parseMarkdownFileLink", () => {
   // Both clients consume this table, so a path the web app recognizes is one
   // the mobile app recognizes too.
@@ -163,6 +191,14 @@ describe("parseMarkdownFileLink", () => {
     ["AGENTS.md", "AGENTS.md"],
     ["script.ts:10", "script.ts"],
     ["/tmp/clip%23one.mp4#t=2", "/tmp/clip#one.mp4"],
+    ["app/(auth)/page.tsx#L12", "app/(auth)/page.tsx"],
+    ["app/%5Bid%5D/page.tsx", "app/[id]/page.tsx"],
+    ["app/@modal/page.tsx:3", "app/@modal/page.tsx"],
+    ["routes/$id.tsx", "routes/$id.tsx"],
+    ["src/routes/+page.svelte", "src/routes/+page.svelte"],
+    ["docs/%C3%BCbung/a.md", "docs/übung/a.md"],
+    ["notes%20(old).md", "notes (old).md"],
+    ["src/components/", "src/components/"],
   ])("recognizes %s as a file", (href, path) => {
     expect(parseMarkdownFileLink(href)?.path).toBe(path);
   });
@@ -173,6 +209,9 @@ describe("parseMarkdownFileLink", () => {
     "//cdn.example.com/clip.mp4",
     "https://example.com/docs",
     "mailto:someone@example.com",
+    "someone@example.com",
+    "git@github.com:me/shop.git",
+    "{{site.url}}/guide",
     "javascript:alert(1)",
     "/chat/settings",
     "/chat/settings#L3",
@@ -295,6 +334,12 @@ describe("extractMarkdownLinkHrefs", () => {
     ["```text\n[link](src/main.ts)\n```", ["src/main.ts"]],
     ["[empty]() [valid](src/main.ts 'title')", ["src/main.ts"]],
     ['[angle](<src/My File.ts> "title")', ["src/My File.ts"]],
+    [
+      '[page.tsx](app/(auth)/page.tsx) [page.tsx](app/(shop)/(x)/page.tsx "Shop") ([b](b.ts))',
+      ["app/(auth)/page.tsx", "app/(shop)/(x)/page.tsx", "b.ts"],
+    ],
+    ["[a](foo(bar) [b](ok)", ["foo(bar", "ok"]],
+    ["[a](foo(a)".repeat(8_000), Array(8_000).fill("foo(a")],
   ])("extracts links from incomplete and nested text", (markdown, hrefs) => {
     expect(extractMarkdownLinkHrefs(markdown)).toEqual(hrefs);
   });

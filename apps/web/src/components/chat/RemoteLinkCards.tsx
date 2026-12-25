@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { CommandId, type ThreadLinkError, type ThreadLinkRemoteShell } from "@t3tools/contracts";
 import {
   type AtomCommandResult,
@@ -16,7 +16,9 @@ import {
   remoteThreadLinkEntries,
   supportsRemoteThreadLinks,
 } from "@t3tools/client-runtime/thread-links";
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { useServerConfigs, useThreadShell } from "~/state/entities";
+import { useConnectedEnvironmentIds } from "~/state/environments";
 import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import { randomUUID } from "~/lib/utils";
 import { serverEnvironment } from "~/state/server";
@@ -49,19 +51,22 @@ export function RemoteLinkRequestCard({
   threadId,
   linkId,
   remote,
+  onDeclined,
   framed = true,
 }: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly linkId: CommandId;
   readonly remote: ThreadLinkRemoteShell;
+  readonly onDeclined?: () => void;
   readonly framed?: boolean;
 }) {
   const remoteCommand = useAtomCommand(serverEnvironment.threadLinksRemote);
   const [busy, setBusy] = useState<"approve" | "decline" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const ended = remote.state === "ended";
-  const name = remoteLinkPeerName(remote);
+  const privateLabel = usePrivacyLabel();
+  const name = privateLabel("Chat", linkId, remoteLinkPeerName(remote));
 
   const answer = async (action: "approve" | "decline") => {
     setBusy(action);
@@ -84,7 +89,7 @@ export function RemoteLinkRequestCard({
       // A stale approval after the other answer stays in place and explains itself instead of
       // reviving the request.
       if (text !== null) setError(text);
-    }
+    } else if (action === "decline") onDeclined?.();
   };
 
   return (
@@ -99,7 +104,7 @@ export function RemoteLinkRequestCard({
         </p>
         <p className="text-sm text-muted-foreground">
           {remote.peerFolder
-            ? `Their folder: “${remote.peerFolder.label}” (${remoteLinkFolderAccess(remote.peerFolder)})`
+            ? `Their folder: “${privateLabel("Folder", remote.peerFolder.label, remote.peerFolder.label)}” (${remoteLinkFolderAccess(remote.peerFolder)})`
             : "Their folder: not shared"}
         </p>
       </div>
@@ -156,6 +161,7 @@ export function RemoteLinkHeldMessageCard({
   linkId,
   remote,
   held,
+  onAnswered,
   framed = true,
 }: {
   readonly environmentId: EnvironmentId;
@@ -163,13 +169,15 @@ export function RemoteLinkHeldMessageCard({
   readonly linkId: CommandId;
   readonly remote: ThreadLinkRemoteShell;
   readonly held: { readonly heldId: string; readonly text: string; readonly receivedAt: string };
+  readonly onAnswered?: () => void;
   readonly framed?: boolean;
 }) {
   const remoteCommand = useAtomCommand(serverEnvironment.threadLinksRemote);
   const [busy, setBusy] = useState<"deliver" | "discard" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const ended = remote.state === "ended";
-  const name = remoteLinkPeerName(remote);
+  const privateLabel = usePrivacyLabel();
+  const name = privateLabel("Chat", linkId, remoteLinkPeerName(remote));
   const visible = visibleGuestPrompt(held.text);
 
   const answer = async (action: "deliver-held" | "discard-held") => {
@@ -190,7 +198,7 @@ export function RemoteLinkHeldMessageCard({
       const text = failureText(result);
       // Unlinking makes held rows stale; the server refusal is shown and no message is dispatched.
       if (text !== null) setError(text);
-    }
+    } else onAnswered?.();
   };
 
   return (
@@ -261,13 +269,21 @@ type ComposerCardDescriptor =
 /** Remote request/review cards docked directly above the composer. */
 export function RemoteLinkComposerCards({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
   const thread = useThreadShell(threadRef);
+  const privateLabel = usePrivacyLabel();
   const configs = useServerConfigs();
   const remoteCommand = useAtomCommand(serverEnvironment.threadLinksRemote, {
     reportFailure: false,
   });
   const [cachedEntries, setCachedEntries] = useState<ReadonlyArray<RemoteThreadLinkEntry>>([]);
+  // Requests declined here: their card has nothing left to say.
+  const [declinedIds, setDeclinedIds] = useState<ReadonlyArray<string>>([]);
   const [heldByLinkId, setHeldByLinkId] = useState<Record<string, ReadonlyArray<HeldMessage>>>({});
   const [manuallyExpandedId, setManuallyExpandedId] = useState<string | null>(null);
+  // A chat at work asks again before the last answer is in: each answer newer than the one on
+  // screen counts, or a slow line would never show anything.
+  const heldReads = useRef({ asked: 0, shown: 0 });
+  // What could not be read while the computer was away is read once it is back.
+  const connected = useConnectedEnvironmentIds().includes(threadRef.environmentId);
   const liveEntries = useMemo(
     () => (thread === null ? [] : remoteThreadLinkEntries(thread)),
     [thread],
@@ -293,11 +309,18 @@ export function RemoteLinkComposerCards({ threadRef }: { readonly threadRef: Sco
     });
   }, [liveEntries]);
 
+  // Answered here: its card goes now, not once the line has read what still waits.
+  const forgetHeld = (linkId: string, heldId: string) =>
+    setHeldByLinkId((current) => ({
+      ...current,
+      [linkId]: (current[linkId] ?? []).filter((message) => message.heldId !== heldId),
+    }));
+
   const liveIds = new Set(liveEntries.map((entry) => entry.link.id));
   const displayEntries = [
     ...liveEntries.map((entry) => ({ entry, stale: false })),
     ...cachedEntries
-      .filter((entry) => !liveIds.has(entry.link.id))
+      .filter((entry) => !liveIds.has(entry.link.id) && !declinedIds.includes(entry.link.id))
       .map((entry) => ({ entry, stale: true })),
   ];
   const heldFetchKey = displayEntries
@@ -306,8 +329,18 @@ export function RemoteLinkComposerCards({ threadRef }: { readonly threadRef: Sco
 
   useEffect(() => {
     const targets = liveEntries.filter((entry) => (entry.remote.heldCount ?? 0) > 0);
-    if (heldFetchKey === "" || targets.length === 0) return;
-    let cancelled = false;
+    const reads = heldReads.current;
+    const asked = ++reads.asked;
+    // Where none waits any more, the next message does not bring the answered ones back.
+    if (targets.length === 0) reads.shown = asked;
+    const answered = new Set(
+      liveEntries.filter((entry) => !targets.includes(entry)).map((entry) => String(entry.link.id)),
+    );
+    setHeldByLinkId((current) => {
+      const waiting = Object.entries(current).filter(([id]) => !answered.has(id));
+      return waiting.length === Object.keys(current).length ? current : Object.fromEntries(waiting);
+    });
+    if (!connected || heldFetchKey === "" || targets.length === 0) return;
     void Promise.all(
       targets.map(async (entry) => {
         const result = await remoteCommand({
@@ -319,19 +352,24 @@ export function RemoteLinkComposerCards({ threadRef }: { readonly threadRef: Sco
             linkId: entry.link.id,
           },
         });
-        return [
-          String(entry.link.id),
-          result._tag === "Success" ? (result.value.held ?? []) : [],
-        ] as const;
+        // Not read is not none: the messages on screen stay.
+        return result._tag === "Success"
+          ? [[String(entry.link.id), result.value.held ?? []] as const]
+          : [];
       }),
     ).then((results) => {
-      if (cancelled) return;
-      setHeldByLinkId((current) => ({ ...current, ...Object.fromEntries(results) }));
+      if (asked < reads.shown || results.every((read) => read.length === 0)) return;
+      reads.shown = asked;
+      setHeldByLinkId((current) => ({ ...current, ...Object.fromEntries(results.flat()) }));
     });
-    return () => {
-      cancelled = true;
-    };
-  }, [heldFetchKey, liveEntries, remoteCommand, threadRef.environmentId, threadRef.threadId]);
+  }, [
+    connected,
+    heldFetchKey,
+    liveEntries,
+    remoteCommand,
+    threadRef.environmentId,
+    threadRef.threadId,
+  ]);
 
   const remoteSupported = supportsRemoteThreadLinks(
     configs.get(threadRef.environmentId)?.environment.capabilities ?? {},
@@ -391,14 +429,16 @@ export function RemoteLinkComposerCards({ threadRef }: { readonly threadRef: Sco
   return (
     <div
       data-remote-link-composer-stack
-      className="mx-auto -mb-[calc(1rem+1px)] flex max-h-[50vh] w-full flex-col gap-2 overflow-y-auto"
+      // As the strip's last piece the strip itself already tucks it under the composer.
+      className="mx-auto -mb-[calc(1rem+1px)] flex max-h-[50vh] w-full flex-col gap-2 overflow-y-auto last:mb-0"
     >
       {cards.map((card, cardIndex) => {
         const expanded = expandedIds.has(card.id);
+        const from = privateLabel("Chat", card.entry.link.id, remoteLinkPeerName(card.remote));
         const collapsedLabel =
           card.kind === "request"
-            ? `Link request from “${remoteLinkPeerName(card.remote)}”`
-            : `Message from “${remoteLinkPeerName(card.remote)}” to review`;
+            ? `Link request from “${from}”`
+            : `Message from “${from}” to review`;
         return (
           <div key={card.id} data-remote-link-composer-card={card.kind} className="flex-none">
             <ComposerBanner.Root
@@ -413,6 +453,7 @@ export function RemoteLinkComposerCards({ threadRef }: { readonly threadRef: Sco
                     threadId={threadRef.threadId}
                     linkId={card.entry.link.id}
                     remote={card.remote}
+                    onDeclined={() => setDeclinedIds((ids) => [...ids, card.entry.link.id])}
                     framed={false}
                   />
                 ) : (
@@ -422,6 +463,7 @@ export function RemoteLinkComposerCards({ threadRef }: { readonly threadRef: Sco
                     linkId={card.entry.link.id}
                     remote={card.remote}
                     held={card.held}
+                    onAnswered={() => forgetHeld(String(card.entry.link.id), card.held.heldId)}
                     framed={false}
                   />
                 )

@@ -35,6 +35,7 @@ import {
   app,
   type Session,
   clipboard,
+  dialog,
   nativeImage,
   shell,
   webContents,
@@ -127,10 +128,12 @@ const ZOOM_LEVELS: ReadonlyArray<number> = [
 const DEFAULT_ZOOM_FACTOR = 1.0;
 const ZOOM_EPSILON = 0.001;
 /**
- * A `[role]` container's innerText is its whole subtree, which turned one
- * snapshot's element list into 60 KB of repeated page text. Names are labels,
- * not content, so cap them where they are read.
+ * How many windows and tabs a page may open between two clicks or keys. Electron has no popup
+ * blocker, so a page could otherwise cover the screen with windows nobody asked for.
  */
+const PAGE_OPENS_PER_INPUT = 5;
+/** Past that, one more after each pause: clicks inside another site's frame are never reported. */
+const PAGE_OPEN_PAUSE_MS = 5_000;
 /** How long an armed tab keeps the exclusive display-media slot before another tab may take it. */
 const RECORDING_ARM_GRACE_MS = 10_000;
 const PICTURE_IN_PICTURE_FRAME_INTERVAL_MS = Math.ceil(1_000 / 12);
@@ -495,8 +498,8 @@ const POPUP_WINDOW_OPTIONS = {
  *
  * `"new-tab"` hands a `target="_blank"` link (a tab disposition) to the web
  * app, which opens it as another preview tab so the page that held the link
- * stays put. A form POST with a body keeps loading in place, since a new tab
- * could only reopen it as a GET.
+ * stays put. A form POST gets a real window instead: only Chromium's own window
+ * carries the body over, with the right `Origin` and same-site cookies.
  *
  * `"deny"` is for anything but http(s). A blank window (`""` or `about:blank`)
  * cannot get a real window (see `POPUP_PROTOCOLS`), and loading it into the
@@ -512,9 +515,8 @@ export const previewWindowOpenAction = (details: {
   // "navigate" loads from the main process, past Chromium's own limits on what
   // a page may open (file:, the app's t3code:, javascript:), so only the web may.
   if (!isPopupUrl(details.url)) return "deny";
-  if (details.disposition === "new-window") return "popup";
-  return !details.postBody &&
-    (details.disposition === "foreground-tab" || details.disposition === "background-tab")
+  if (details.disposition === "new-window" || details.postBody) return "popup";
+  return details.disposition === "foreground-tab" || details.disposition === "background-tab"
     ? "new-tab"
     : "navigate";
 };
@@ -654,6 +656,18 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       try: evaluate,
       catch: (cause) => new PreviewOperationError({ ...errorContext, cause }),
     });
+  /** One capture, which fails when Chromium stalls; see `CAPTURE_PAGE_ATTEMPT_TIMEOUT_MS`. */
+  const capturePageOnce = (errorContext: PreviewOperationContext, wc: Electron.WebContents) =>
+    Effect.tryPromise({
+      // An abort-signal parameter makes a stalled promise interruptible.
+      try: (_signal) => wc.capturePage(),
+      catch: (cause) => new PreviewOperationError({ ...errorContext, cause }),
+    }).pipe(
+      Effect.timeout(CAPTURE_PAGE_ATTEMPT_TIMEOUT_MS),
+      Effect.catchTags({
+        TimeoutError: (cause) => Effect.fail(new PreviewOperationError({ ...errorContext, cause })),
+      }),
+    );
   const capturePageWithRetry = Effect.fn("PreviewManager.capturePageWithRetry")(function* (
     errorContext: PreviewOperationContext,
     tabId: string,
@@ -668,17 +682,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     const capture = Effect.gen(function* () {
       // Check after the retry delay, and again before accepting its result.
       yield* requireCurrentGuest;
-      const image = yield* Effect.tryPromise({
-        // An abort-signal parameter makes a stalled promise interruptible.
-        try: (_signal) => wc.capturePage(),
-        catch: (cause) => new PreviewOperationError({ ...errorContext, cause }),
-      }).pipe(
-        Effect.timeout(CAPTURE_PAGE_ATTEMPT_TIMEOUT_MS),
-        Effect.catchTags({
-          TimeoutError: (cause) =>
-            Effect.fail(new PreviewOperationError({ ...errorContext, cause })),
-        }),
-      );
+      const image = yield* capturePageOnce(errorContext, wc);
       yield* requireCurrentGuest;
       return image;
     });
@@ -1261,13 +1265,18 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
             // White matches the webview's existing white backing, so light pages look
             // the same; Chromium still swaps in its dark canvas for dark-scheme pages.
             // Sent first because a document that paints before it arrives keeps the
-            // transparent base until its next load.
-            yield* attemptPromise(
-              { operation: "initializeDebugger.defaultBackground", webContentsId: wc.id },
-              () =>
-                wcDebugger.sendCommand("Emulation.setDefaultBackgroundColorOverride", {
-                  color: { r: 255, g: 255, b: 255, a: 1 },
-                }),
+            // transparent base until its next load. The answer is not awaited: a page
+            // that hangs gives none, and every other tab's session waits for this lock.
+            yield* Effect.forkIn(
+              attemptPromise(
+                { operation: "initializeDebugger.defaultBackground", webContentsId: wc.id },
+                () =>
+                  wcDebugger.sendCommand("Emulation.setDefaultBackgroundColorOverride", {
+                    color: { r: 255, g: 255, b: 255, a: 1 },
+                  }),
+              ).pipe(Effect.ignore),
+              scope,
+              { startImmediately: true },
             );
             return [
               control,
@@ -1315,6 +1324,27 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       !(history.getActiveIndex() === 1 && history.getEntryAtIndex(0)?.url === "about:blank")
     );
   };
+
+  type LoadFailure = Extract<PreviewNavStatus, { kind: "LoadFailed" }>;
+  /** A guest's main frame failing to load; null for a frame inside it or a load given up. */
+  const loadFailure = (
+    wc: Electron.WebContents,
+    code: number,
+    description: string,
+    validatedUrl: string,
+    isMainFrame: boolean,
+  ): LoadFailure | null =>
+    code === -3 || !isMainFrame
+      ? null
+      : {
+          kind: "LoadFailed",
+          url: validatedUrl || wc.getURL(),
+          title: wc.getTitle(),
+          code,
+          description,
+        };
+  // A server that is down refuses faster than a busy window claims the guest for its tab.
+  const failuresBeforeRegistration = new WeakMap<Electron.WebContents, LoadFailure>();
 
   const computeNavStatus = (wc: Electron.WebContents): PreviewNavStatus => {
     const url = wc.getURL();
@@ -1521,22 +1551,14 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       validatedUrl: string,
       isMainFrame: boolean,
     ): void => {
-      if (code === -3 || !isMainFrame) return;
-      runFork(
-        update(tabId, {
-          navStatus: {
-            kind: "LoadFailed",
-            url: validatedUrl || wc.getURL(),
-            title: wc.getTitle(),
-            code,
-            description,
-          },
-        }),
-      );
+      const navStatus = loadFailure(wc, code, description, validatedUrl, isMainFrame);
+      if (navStatus) runFork(update(tabId, { navStatus }));
     };
+    let humanInputs = 0;
     const handleHumanInput = Effect.fn("PreviewManager.handleHumanInput")(function* (
       rawSignal?: unknown,
     ) {
+      const input = ++humanInputs;
       yield* update(
         tabId,
         { controller: "human" },
@@ -1545,6 +1567,8 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           : undefined,
       );
       yield* Effect.sleep(750);
+      // Someone still typing or clicking keeps the page theirs.
+      if (input !== humanInputs) return;
       const tabs = yield* SynchronizedRef.get(tabsRef);
       if (tabs.get(tabId)?.controller === "human") {
         yield* update(tabId, { controller: "none" });
@@ -1568,7 +1592,10 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         }),
       );
     };
+    let opensSinceInput = 0;
+    let lastOpenAt = 0;
     const humanInput = (_event: unknown, rawSignal?: unknown): void => {
+      opensSinceInput = 0;
       runFork(handleHumanInput(rawSignal));
     };
     const mouseNavigate = (_event: unknown, payload?: unknown): void => {
@@ -1697,6 +1724,13 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         detachPasskeys = passkeys.attachGuest(wc);
         wc.setWindowOpenHandler((details) => {
           const action = previewWindowOpenAction(details);
+          if (action === "popup" || action === "new-tab") {
+            const now = performance.now();
+            if (opensSinceInput >= PAGE_OPENS_PER_INPUT && now - lastOpenAt < PAGE_OPEN_PAUSE_MS)
+              return { action: "deny" };
+            opensSinceInput += 1;
+            lastOpenAt = now;
+          }
           if (action === "popup") {
             return { action: "allow", overrideBrowserWindowOptions: POPUP_WINDOW_OPTIONS };
           }
@@ -1985,12 +2019,19 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
             tabs,
           ] as const;
         }
-        const pendingUrl = current.navStatus.kind === "Loading" ? current.navStatus.url : null;
+        // A guest already on the address the tab waits for reports its own state.
+        const pendingUrl =
+          current.navStatus.kind === "Loading" && current.navStatus.url !== wc.getURL()
+            ? current.navStatus.url
+            : null;
         const { favicon: _favicon, ...currentWithoutFavicon } = current;
         const next: PreviewTabState = {
           ...currentWithoutFavicon,
           webContentsId,
-          navStatus: pendingUrl === null ? computeNavStatus(wc) : current.navStatus,
+          navStatus:
+            pendingUrl !== null
+              ? current.navStatus
+              : (failuresBeforeRegistration.get(wc) ?? computeNavStatus(wc)),
           canGoBack: canGoBack(wc),
           canGoForward: wc.navigationHistory.canGoForward(),
           audible: attachedAudible,
@@ -2076,6 +2117,13 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       wc.setWindowOpenHandler(() => ({ action: "deny" }));
       wc.on("will-navigate", keepNavigationOnWeb);
       wc.on("will-redirect", keepNavigationOnWeb);
+      wc.on("did-fail-load", (_event, code, description, validatedUrl, isMainFrame) => {
+        const failure = loadFailure(wc, code, description, validatedUrl, isMainFrame);
+        if (failure) failuresBeforeRegistration.set(wc, failure);
+      });
+      wc.on("did-start-navigation", (event) => {
+        if (event.isMainFrame && !event.isSameDocument) failuresBeforeRegistration.delete(wc);
+      });
     }).pipe(Effect.ignore);
     yield* rendererHistory.register(wc, { surface: "preview" });
     // A guest destroyed before any tab claims it has no other cleanup path.
@@ -2101,27 +2149,27 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     const updatedAt = yield* currentIso;
     const pending = yield* SynchronizedRef.modify(tabsRef, (tabs) => {
       const current = tabs.get(tabId);
+      // Everything else carries across navigation: the server that drives the tab, the mute a
+      // person chose, and audibility, which the old document keeps until loadURL replaces it
+      // and Chromium then reports itself.
       const next: PreviewTabState = {
-        tabId,
-        webContentsId: current?.webContentsId ?? null,
+        ...(current ?? {
+          tabId,
+          webContentsId: null,
+          canGoBack: false,
+          canGoForward: false,
+          zoomFactor: DEFAULT_ZOOM_FACTOR,
+          pictureInPicture: false,
+          colorScheme: "system",
+          audioMuted: false,
+          audible: false,
+          controller: "none",
+        }),
         navStatus: {
           kind: "Loading",
           url,
           title: current?.navStatus.kind === "Idle" || !current ? "" : current.navStatus.title,
         },
-        canGoBack: current?.canGoBack ?? false,
-        canGoForward: current?.canGoForward ?? false,
-        zoomFactor: current?.zoomFactor ?? DEFAULT_ZOOM_FACTOR,
-        pictureInPicture: current?.pictureInPicture ?? false,
-        colorScheme: current?.colorScheme ?? "system",
-        // Both carry across navigation. Mute is user intent, and the old
-        // document keeps playing until loadURL actually replaces it, so
-        // clearing audibility here would drop the speaker with no transition
-        // left to restore it. Chromium reports the change when it happens.
-        audioMuted: current?.audioMuted ?? false,
-        audible: current?.audible ?? false,
-        controller: current?.controller ?? "none",
-        ...(current?.favicon ? { favicon: current.favicon } : {}),
         updatedAt,
       };
       return [
@@ -2396,7 +2444,8 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         const onNavigated = (
           event: Electron.Event<Electron.WebContentsDidStartNavigationEventParams>,
         ) => {
-          if (event.isMainFrame) settle(null);
+          // A page that only changes its address, as routers and scroll markers do, keeps its overlay.
+          if (event.isMainFrame && !event.isSameDocument) settle(null);
         };
         const registerPickElement = Effect.fn("PreviewManager.registerPickElement")(function* () {
           // Two picks on one tab can overlap. Swap this session in and cancel
@@ -2662,13 +2711,13 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     if (!captureSession?.consumers.has("picture-in-picture") || captureSession.scope === null)
       return;
     const wc = yield* requireWebContents(tabId);
-    const image = yield* attemptPromise(
+    const image = yield* capturePageOnce(
       {
         operation: "frameCapture.capturePage",
         tabId,
         webContentsId: wc.id,
       },
-      () => wc.capturePage(),
+      wc,
     );
     const currentCaptureSession = yield* Effect.all(
       [SynchronizedRef.get(frameCaptureSessionsRef), SynchronizedRef.get(tabsRef)],
@@ -3296,13 +3345,13 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         yield* attempt({ operation: "recording.cursor", tabId, webContentsId: wc.id }, () =>
           wc.send(RECORDING_CURSOR_CHANNEL, true, options, tab?.controller),
         );
-        yield* attemptPromise(
+        yield* capturePageOnce(
           {
             operation: "recording.warmSource",
             tabId,
             webContentsId: wc.id,
           },
-          () => wc.capturePage().then(() => undefined),
+          wc,
         ).pipe(Effect.retry({ times: 1 }), Effect.ignore);
         const currentWebContents = yield* requireWebContents(tabId);
         if (currentWebContents !== wc || wc.isDestroyed()) {
@@ -3475,15 +3524,22 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     if (!tab || (tab.capturing === true) === capture.capturing) return;
     yield* update(tab.tabId, { capturing: capture.capturing });
   });
-  // Listening starts with the first tab of the desktop's own server.
+  // Listening starts with the first tab of the desktop's own server, before the server hears of
+  // that tab: a report nobody listens to yet is lost.
   let pointersStarted = false;
   const listenForAgentPointers = Effect.suspend(() => {
     if (pointersStarted) return Effect.void;
     pointersStarted = true;
     return Effect.all(
       [
-        browserHost.pointers.pipe(Stream.runForEach(emitAgentPointer), Effect.forkIn(parentScope)),
-        browserHost.captures.pipe(Stream.runForEach(markServerCapture), Effect.forkIn(parentScope)),
+        browserHost.pointers.pipe(
+          Stream.runForEach(emitAgentPointer),
+          Effect.forkIn(parentScope, { startImmediately: true }),
+        ),
+        browserHost.captures.pipe(
+          Stream.runForEach(markServerCapture),
+          Effect.forkIn(parentScope, { startImmediately: true }),
+        ),
       ],
       { discard: true },
     );
@@ -3830,6 +3886,8 @@ export const make = Effect.gen(function* PreviewManagerMake() {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const runForkDownload = Effect.runForkWith(yield* Effect.context<never>());
+  // One at a time, so two files of one name that end together both find a free one.
+  const copyingToDownloads = yield* Semaphore.make(1);
   /** Puts a copy in Downloads under a name that never replaces a file already there. */
   const copyToDownloads = Effect.fn("PreviewManager.copyToDownloads")(function* (
     source: string,
@@ -3838,7 +3896,7 @@ export const make = Effect.gen(function* PreviewManagerMake() {
     const directory = app.getPath("downloads");
     const extension = path.extname(fileName);
     const stem = path.basename(fileName, extension) || "download";
-    for (let attempt = 0; attempt < 100; attempt += 1) {
+    for (let attempt = 0; ; attempt += 1) {
       const target = path.join(
         directory,
         attempt === 0 ? `${stem}${extension}` : `${stem} (${attempt})${extension}`,
@@ -3848,23 +3906,60 @@ export const make = Effect.gen(function* PreviewManagerMake() {
       shell.showItemInFolder(target);
       return;
     }
-  });
+  }, copyingToDownloads.withPermit);
+  let downloadTrouble = false;
+  /** Says that a download did not arrive. Several at once, as on a full disk, get one box. */
+  const tellDownloadTrouble = (fileName: string, detail: string) =>
+    Effect.suspend(() => {
+      if (downloadTrouble) return Effect.void;
+      downloadTrouble = true;
+      const owner = BrowserWindow.getFocusedWindow();
+      const options = {
+        type: "warning" as const,
+        message: `“${fileName}” was not saved`,
+        detail,
+        buttons: ["OK"],
+      };
+      return Effect.tryPromise(() =>
+        owner ? dialog.showMessageBox(owner, options) : dialog.showMessageBox(options),
+      ).pipe(
+        Effect.ignore,
+        Effect.ensuring(
+          Effect.sync(() => {
+            downloadTrouble = false;
+          }),
+        ),
+      );
+    });
   // Server tabs save downloads where the server's engine reads them. Downloads
   // the person starts in a tab the server is not driving keep Electron's dialog.
   const placeServerDownloads = (session: Electron.Session) => {
     if (downloadSessions.has(session)) return;
     downloadSessions.add(session);
     session.on("will-download", (_event, item, source) => {
-      // Decided before the server's path is set: placing it consumes the guid.
-      const human = browserHost.humanStartedDownload(source);
-      if (!browserHost.placeDownload(source, item) || !human) return;
+      if (browserHost.placeDownload(source, item) !== "person") return;
       // The server keeps its copy for agents; the person who clicked gets theirs.
       item.once("done", (_doneEvent, state) => {
+        if (state === "interrupted")
+          runForkDownload(
+            tellDownloadTrouble(
+              item.getFilename(),
+              "The download broke off. Check the network connection, then start it again.",
+            ),
+          );
         if (state !== "completed") return;
         runForkDownload(
           copyToDownloads(item.getSavePath(), item.getFilename()).pipe(
+            Effect.andThen(fileSystem.remove(item.getSavePath(), { force: true })),
             Effect.catch((error) =>
-              Effect.logWarning("preview download copy failed", { cause: error }),
+              Effect.logWarning("preview download copy failed", { cause: error }).pipe(
+                Effect.andThen(
+                  tellDownloadTrouble(
+                    item.getFilename(),
+                    "SSHCode could not put it in your Downloads folder. Check that the disk is not full and that SSHCode may use that folder, then download it again.",
+                  ),
+                ),
+              ),
             ),
           ),
         );

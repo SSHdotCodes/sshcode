@@ -9,8 +9,9 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
+import { searchChats } from "../../chatSearch.ts";
 import {
-  normalizeAnswerKeys,
+  answersToQuestions,
   pendingUserQuestion,
   pendingUserQuestionIds,
 } from "../../pendingQuestions.ts";
@@ -36,10 +37,9 @@ import {
   unavailable,
 } from "../../threadAccess.ts";
 import { LINK_PEER_WRITE_DENIED } from "../../../orchestration-v2/ThreadLinks.ts";
-import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { requestAgentQueue } from "../../requestAgentQueue.ts";
-import { PendingRequestToolkit, ThreadToolkit } from "./tools.ts";
+import { PendingRequestToolkit, ThreadSearchToolkit, ThreadToolkit } from "./tools.ts";
 
 const MAX_OWNED_SUBAGENT_QUESTION_CHECKS = 20;
 const AMBIGUOUS_PENDING_REQUEST_MESSAGE =
@@ -219,6 +219,7 @@ const pendingRequestHandlers: McpToolAccess.Handlers<(typeof PendingRequestToolk
       }
       // A linked chat's subagent answers as that chat for the link's limits.
       const actor = (yield* linkOwner(threads, caller)) ?? caller;
+      const answers = yield* answersToQuestions(input.answers, item.questions);
       const result = yield* threads
         .dispatch({
           type: "runtime-request.respond",
@@ -226,10 +227,7 @@ const pendingRequestHandlers: McpToolAccess.Handlers<(typeof PendingRequestToolk
           commandId: yield* newCommandId(),
           requestId: input.requestId,
           ...(actor === undefined ? {} : { mcpCallerThreadId: actor.id }),
-          answers: normalizeAnswerKeys(
-            input.answers,
-            new Set(item.questions.map((question) => question.id)),
-          ),
+          answers,
         })
         .pipe(Effect.mapError(dispatchFailure));
       return { sequence: result.sequence };
@@ -243,8 +241,26 @@ export const layerPendingRequests = McpToolAccess.toLayer(
   pendingRequestHandlers,
 );
 
+const threadSearchHandlers: McpToolAccess.Handlers<(typeof ThreadSearchToolkit)["tools"]> = {
+  t3_thread_search: McpToolAccess.reads((input) =>
+    Effect.gen(function* () {
+      const { caller, threads } = yield* readCaller();
+      const access = yield* callerThreadAccess(threads, caller);
+      // Null for a caller t3_thread_read refuses nothing, else the chats it opens for this one.
+      const readable = yield* allowedThreadIdsForCaller(threads, access, caller, {
+        includeLocalLinkPeers: true,
+      });
+      return yield* searchChats(input, readable, caller?.id);
+    }),
+  ),
+};
+
+/** Only the chat search, for the same surface. */
+export const layerThreadSearch = McpToolAccess.toLayer(ThreadSearchToolkit, threadSearchHandlers);
+
 export const layer = McpToolAccess.toLayer(ThreadToolkit, {
   ...pendingRequestHandlers,
+  ...threadSearchHandlers,
   run_scheduled_task_now: McpToolAccess.writesEnvironment((input, check) =>
     Effect.gen(function* () {
       const scheduler = yield* ScheduledTasks.ScheduledTaskService;
@@ -270,37 +286,6 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         lastRunError: task.lastRunError,
         runCount: task.runCount,
         nextRunAt: task.nextRunAt,
-      };
-    }),
-  ),
-  t3_thread_search: McpToolAccess.reads((input) =>
-    Effect.gen(function* () {
-      const { caller, threads } = yield* readCaller();
-      const { projectId: requested, ...query } = input;
-      // Like the other project tools, an omitted project means the caller's own; a client
-      // outside a thread searches every project.
-      const projectId = requested ?? caller?.projectId;
-      const threadSearch = yield* ThreadSearch.ThreadSearch;
-      const { nextCursor: _nextCursor, ...result } = yield* threadSearch
-        .search({ ...query, mode: query.mode ?? "hybrid" })
-        .pipe(Effect.mapError(unavailable));
-      const inProject =
-        projectId === undefined
-          ? result.matches
-          : result.matches.filter((match) => match.projectId === projectId);
-      // A linked chat (and its bound descendants) only sees matches in its own tree
-      // (plus a directly linked chat's own local link peers); unshared chats see all matches.
-      const access = yield* callerThreadAccess(threads, caller);
-      if (!access.restricted || inProject.length === 0) return { ...result, matches: inProject };
-      const allowedIds = yield* allowedThreadIdsForCaller(threads, access, caller, {
-        includeLocalLinkPeers: true,
-      });
-      return {
-        ...result,
-        matches:
-          allowedIds === null
-            ? inProject
-            : inProject.filter((match) => allowedIds.has(match.threadId)),
       };
     }),
   ),

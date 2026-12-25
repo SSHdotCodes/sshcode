@@ -15,13 +15,13 @@ import {
   CommandId,
   ProjectId,
   MessageId,
-  type OrchestrationSearchThreadsInput,
   EnvironmentId,
   NodeId,
   OrchestratorMcpThreadReadResult,
   ProviderDriverKind,
   ProviderInstanceId,
   RunId,
+  type ServerProvider,
   ThreadId,
   TurnItemId,
   type OrchestrationV2ProjectedTurnItem,
@@ -81,7 +81,12 @@ const layerOrchestratorToolkit = McpHttpServer.layerOrchestratorToolkit.pipe(
       folderForThread: () => Effect.succeedNone,
     }),
   ),
-  Layer.provide(Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) })),
+  Layer.provide(
+    Layer.mock(UsageLimitSources.UsageLimitSources)({
+      current: Effect.succeed([]),
+      refreshStale: Effect.void,
+    }),
+  ),
   Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({})),
   Layer.provide(
     Layer.mock(MonitorService.MonitorService)({
@@ -301,7 +306,7 @@ it("bounds public command rejections and redacts internal dispatch causes", () =
   });
 });
 
-it.effect.each(["html", "path", "worktree-path"] as const)(
+it.effect.each(["html", "path", "worktree-path", "path-blank-html"] as const)(
   "returns an HTML render reference for %s that Codex and Claude tool rows both carry",
   (source) => {
     let workspaceRoot = "";
@@ -317,6 +322,8 @@ it.effect.each(["html", "path", "worktree-path"] as const)(
           name: "html_render",
           arguments: {
             ...(source === "html" ? { html: "<p>Revenue</p>" } : { path: page }),
+            // Some models fill in every optional field.
+            ...(source === "path-blank-html" ? { html: " " } : {}),
             title: "Revenue",
             height: 240,
           },
@@ -729,6 +736,35 @@ it.effect(
   },
 );
 
+const quotaProviders: ReadonlyArray<ServerProvider> = [
+  {
+    instanceId: ProviderInstanceId.make("codex"),
+    driver: ProviderDriverKind.make("codex"),
+    displayName: "Codex Pro",
+    enabled: true,
+    installed: true,
+    version: "test",
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-10-16T11:59:00.000Z",
+    models: [],
+    slashCommands: [],
+    skills: [],
+    usageLimits: {
+      checkedAt: "2026-10-16T11:59:00.000Z",
+      windows: [
+        {
+          id: "primary",
+          kind: "session",
+          label: "5-hour",
+          usedPercent: 35,
+          resetsAt: "2026-10-16T14:10:00.000Z",
+        },
+      ],
+    },
+  },
+];
+
 it.effect("returns one compact quota result to a read-only client", () =>
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
@@ -764,7 +800,10 @@ it.effect("returns one compact quota result to a read-only client", () =>
     const validate = new AjvJsonSchemaValidator().getValidator(tool.outputSchema as JsonSchemaType);
     expect(validate(result.structuredContent).valid).toBe(true);
     const missing = yield* call({ providerInstanceId: "missing" });
-    expect(missing.structuredContent).toMatchObject({ providers: [], sources: [] });
+    expect(declaredFailure(missing)).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringContaining('No provider "missing". Use one of: codex'),
+    });
     const denied = yield* call({}, { ...clientScope("read-only"), capabilities: new Set() });
     expect(declaredFailure(denied)).toMatchObject({ code: "capability_denied" });
     expect(denied.content).toHaveLength(1);
@@ -777,35 +816,8 @@ it.effect("returns one compact quota result to a read-only client", () =>
         Layer.provide(ServerSettings.layerTest()),
         Layer.provide(
           Layer.mock(ProviderRegistry.ProviderRegistry)({
-            getProvidersForUsageLimits: () =>
-              Effect.succeed([
-                {
-                  instanceId: ProviderInstanceId.make("codex"),
-                  driver: ProviderDriverKind.make("codex"),
-                  displayName: "Codex Pro",
-                  enabled: true,
-                  installed: true,
-                  version: "test",
-                  status: "ready",
-                  auth: { status: "authenticated" },
-                  checkedAt: "2026-10-16T11:59:00.000Z",
-                  models: [],
-                  slashCommands: [],
-                  skills: [],
-                  usageLimits: {
-                    checkedAt: "2026-10-16T11:59:00.000Z",
-                    windows: [
-                      {
-                        id: "primary",
-                        kind: "session",
-                        label: "5-hour",
-                        usedPercent: 35,
-                        resetsAt: "2026-10-16T14:10:00.000Z",
-                      },
-                    ],
-                  },
-                },
-              ]),
+            getProviders: Effect.succeed(quotaProviders),
+            getProvidersForUsageLimits: () => Effect.succeed(quotaProviders),
           }),
         ),
         Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
@@ -1138,35 +1150,52 @@ it.effect("only the caller that prepared a pending upload can discard it", () =>
 );
 
 it.effect(
-  "chat search keeps the agent contract compatible and returns hybrid message targets",
+  "chat search answers every kind of caller with short hits t3_thread_read can open",
   () => {
-    const calls: OrchestrationSearchThreadsInput[] = [];
+    const calls: Array<Parameters<ThreadSearch.ThreadSearch["Service"]["said"]>[0]> = [];
     const projectId = ProjectId.make("search-project");
+    const inProject = {
+      threadId: ThreadId.make("found-chat"),
+      projectId,
+      source: "user" as const,
+      by: "user" as const,
+      snippet: "Credentials are stored in the system keychain",
+      messageCreatedAt: "2026-12-01T10:20:30.000Z",
+      messageId: MessageId.make("found-message"),
+      title: "Credential store",
+      archived: true,
+      activityAt: "2026-12-02T10:20:30.000Z",
+      literal: true,
+      matchStrength: 1,
+    };
     const layer = McpHttpServer.layerThreadToolkit.pipe(
       Layer.provide(
         Layer.mock(ThreadSearch.ThreadSearch)({
-          search: (input) => {
+          said: (input) => {
             calls.push(input);
             return Effect.succeed({
               matches: [
+                inProject,
                 {
-                  threadId: ThreadId.make("found-chat"),
-                  projectId,
-                  source: "user",
-                  snippet: "Credentials are stored in the system keychain",
-                  messageCreatedAt: null,
-                  messageId: MessageId.make("found-message"),
-                  title: "Credential store",
-                  archived: true,
+                  ...inProject,
+                  threadId: ThreadId.make("told-chat"),
+                  by: "agent",
+                  messageId: MessageId.make("sent-by-another-agent"),
                 },
                 {
-                  threadId: ThreadId.make("outside-project"),
+                  threadId,
                   projectId: ProjectId.make("another-project"),
-                  source: "assistant",
-                  snippet: "Outside the requested project",
+                  source: "user",
+                  by: "user",
+                  snippet: "My own title",
                   messageCreatedAt: null,
+                  messageId: null,
+                  title: "My own title",
+                  activityAt: "2026-12-03T10:20:30.000Z",
                 },
               ],
+              nextCursor: {},
+              ...(input.query === "the" ? { complete: false } : {}),
             });
           },
         }),
@@ -1176,33 +1205,57 @@ it.effect(
       Layer.provide(NodeCrypto.layer),
       Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
     );
+    const search = (
+      args: Record<string, unknown>,
+      caller: McpInvocationContext.McpInvocationScope = scope,
+    ) =>
+      McpServer.McpServer.pipe(
+        Effect.flatMap((server) => server.callTool({ name: "t3_thread_search", arguments: args })),
+        Effect.provideService(McpInvocationContext.McpInvocationContext, caller),
+        Effect.provideService(McpSchema.McpServerClient, client),
+      );
+    const hit = {
+      threadId: "found-chat",
+      title: "Credential store",
+      at: "2026-12-01T10:20Z",
+      by: "user",
+      snippet: "Credentials are stored in the system keychain",
+      itemId: "found-message",
+    };
+    const told = {
+      ...hit,
+      threadId: "told-chat",
+      by: "agent",
+      itemId: "sent-by-another-agent",
+    };
+    const titleOnly = { threadId, title: "My own title", at: "2026-12-03T10:20Z" };
+    const query = "secure password storage";
     return Effect.gen(function* () {
-      const server = yield* McpServer.McpServer;
-      for (const mode of [undefined, "keyword"] as const) {
-        const result = yield* server
-          .callTool({
-            name: "t3_thread_search",
-            arguments: {
-              query: "secure password storage",
-              limit: 5,
-              projectId,
-              ...(mode ? { mode } : {}),
-            },
-          })
-          .pipe(
-            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
-            Effect.provideService(McpSchema.McpServerClient, client),
-          );
-        expect(result.isError).toBe(false);
-        expect(calls.at(-1)).toEqual({
-          query: "secure password storage",
-          limit: 5,
-          mode: mode ?? "hybrid",
+      // Every project, ten hits.
+      expect((yield* search({ query })).structuredContent).toEqual({
+        matches: [hit, told, { ...titleOnly, thisChat: true }],
+        more: true,
+      });
+      expect(calls).toEqual([{ query, limit: 10 }]);
+
+      // A project narrows; a hit outside it never comes back.
+      expect((yield* search({ query, projectId, limit: 5 })).structuredContent).toEqual({
+        matches: [hit, told],
+        more: true,
+      });
+      expect(calls.at(-1)).toEqual({ query, limit: 5, projectId });
+
+      // Cut short on a word found everywhere, it says what to do.
+      expect((yield* search({ query: "the" })).structuredContent).toMatchObject({
+        notice: expect.stringContaining("Add a rarer word"),
+      });
+
+      // A client signed in from outside reads every chat, whatever it was approved for.
+      for (const access of ["full-access", "read-only"] as const)
+        expect((yield* search({ query }, clientScope(access))).structuredContent).toEqual({
+          matches: [hit, told, titleOnly],
+          more: true,
         });
-        expect(result.structuredContent).toMatchObject({
-          matches: [{ threadId: "found-chat", messageId: "found-message", archived: true }],
-        });
-      }
     }).pipe(Effect.provide(layer));
   },
 );
@@ -1268,19 +1321,23 @@ it.effect(
 
       let shellReads = 0;
       let snapshotReads = 0;
+      let receivedAllowed: ReadonlyArray<ThreadId> | undefined;
       const layer = McpHttpServer.layerThreadToolkit.pipe(
         Layer.provide(
           Layer.mock(ThreadSearch.ThreadSearch)({
-            search: () =>
-              Effect.succeed({
+            said: (input) => {
+              receivedAllowed = input.threadIds;
+              return Effect.succeed({
                 matches: all.map((shell) => ({
                   threadId: shell.id,
                   projectId,
                   source: "assistant" as const,
+                  by: "assistant" as const,
                   snippet: "secret",
                   messageCreatedAt: null,
                 })),
-              }),
+              });
+            },
           }),
         ),
         Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
@@ -1340,6 +1397,8 @@ it.effect(
         result.structuredContent as { matches: ReadonlyArray<{ threadId: string }> }
       ).matches.map((m) => m.threadId);
       expect(matchIds).toEqual([leftId, rightId, leftSubId, rightSubId]);
+      // The search itself keeps to them, so other chats never take their places.
+      expect(receivedAllowed).toEqual([leftId, rightId, leftSubId, rightSubId]);
       // Only 1 getThreadShell call to load the caller itself; 0 per-row lookups for the 25 matches.
       expect(shellReads).toBe(1);
       expect(snapshotReads).toBe(2);

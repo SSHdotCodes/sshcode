@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "@effect/vitest";
 import type { OrchestrationV2PlanStep } from "@t3tools/contracts";
+import { liveProgressCard } from "@t3tools/shared/liveProgress";
 import * as DateTime from "effect/DateTime";
 
 import {
@@ -31,6 +32,20 @@ const report = (
 beforeEach(() => resetLiveProgressStoreForTest({ enabled: true }));
 
 describe("applyLiveProgressReport", () => {
+  it("keeps the active stage among more stages than the card holds", () => {
+    const stages = Array.from({ length: 16 }, (_, index) => ({
+      title: `Stage ${index + 1}`,
+      status: index < 13 ? ("done" as const) : index === 13 ? ("active" as const) : "pending",
+      minutes: 5,
+    })) as NonNullable<Parameters<typeof applyLiveProgressReport>[0]["report"]["stages"]>;
+    const { progress } = report(T0 + 65 * MINUTE, { stages });
+    expect(progress.stages).toHaveLength(12);
+    expect(liveProgressCard(progress, T0 + 65 * MINUTE)).toMatchObject({
+      title: "Stage 14",
+      timeLeft: "about 15 min left",
+    });
+  });
+
   it("keeps when each stage started, times finished ones and learns from them", () => {
     report(T0 + 30_000, {
       stages: [
@@ -143,6 +158,25 @@ describe("applyLiveProgressTodo", () => {
       updates: [],
       percent: 25,
     });
+  });
+
+  it("shows where the agent is in a list longer than the card, not that it is almost done", () => {
+    const list = (done: number) =>
+      Array.from({ length: 20 }, (_, index) =>
+        step(
+          `Step ${index + 1}`,
+          index < done ? "completed" : index === done ? "running" : "pending",
+        ),
+      );
+    const at = (done: number, nowMs: number) => {
+      applyLiveProgressTodo({ threadId: THREAD, workStartedAt: T0, nowMs, steps: list(done) });
+      const progress = liveProgressFor(THREAD)!;
+      const card = liveProgressCard(progress, nowMs);
+      return [progress.stages.length, progress.percent, card.title, card.timeLeft];
+    };
+    expect(at(14, T0 + 70 * MINUTE)).toEqual([12, 70, "Step 15", "about 30 min left"]);
+    expect(at(19, T0 + 95 * MINUTE)).toEqual([12, 95, "Step 20", "about 5 min left"]);
+    expect(at(20, T0 + 100 * MINUTE)).toEqual([12, 100, "Step 20", "almost done"]);
   });
 
   it("gives way to the agent's own reports", () => {

@@ -9,20 +9,22 @@ import {
   type OverviewScopedStuckRow,
 } from "@t3tools/client-runtime/overview-digest";
 import { failedRunContinuation, NEEDS_YOU_CONTINUE_TEXT } from "@t3tools/client-runtime/needsYou";
-import { AuthOrchestrationReadScope } from "@t3tools/contracts";
+import { AuthOrchestrationReadScope, type ThreadCatchUp } from "@t3tools/contracts";
 import { privacyLabel } from "@t3tools/client-runtime/privacy";
+import * as DateTime from "effect/DateTime";
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useMemo, useState } from "react";
 
 import { useNowSecond } from "../../hooks/useNowSecond";
 import { usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { toastCommandFailure } from "../../state/commandFailureToast";
 import { useEnvironment } from "../../state/environments";
-import { useServerConfigs } from "../../state/entities";
+import { useProjects, useServerConfigs } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { cn } from "../../lib/utils";
+import { groupOverviewRowsByProject, OVERVIEW_DENSE_FROM } from "./overviewRows.logic";
 import { threadEnvironment } from "../../state/threads";
 import { sendOnce, sentMessageIds } from "../../state/sendOnce";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
@@ -72,7 +74,61 @@ export function OverviewDigestSection(props: {
 }) {
   const { title, rows, now, since, opened, namesComputers } = props;
   const [showAll, setShowAll] = useState(false);
+  const hidden = usePrivacyMode();
+  const projects = useProjects();
+  // Many chats at work read as a table: one line each, under the project they belong to.
+  const dense = title === "In progress" && rows.length >= OVERVIEW_DENSE_FROM;
+  const groups = useMemo(
+    () =>
+      dense
+        ? groupOverviewRowsByProject(rows, (row) => {
+            const project = projects.find(
+              (entry) =>
+                entry.environmentId === row.environmentId && entry.id === row.shell.projectId,
+            );
+            return project
+              ? privacyLabel(hidden, "Project", project.id, project.title)
+              : "No project";
+          })
+        : [],
+    [dense, hidden, projects, rows],
+  );
   if (!rows.length) return null;
+  if (dense) {
+    return (
+      <section aria-label={title} className="flex flex-col gap-1">
+        <h2 className="text-sm font-medium text-muted-foreground">
+          {title}
+          <span className="ml-1.5 font-normal">{rows.length}</span>
+        </h2>
+        {groups.map((group) => (
+          <div key={group.project} className="flex flex-col">
+            {groups.length > 1 ? (
+              <h3 className="pt-2 pb-1 text-xs font-medium text-muted-foreground">
+                {group.project}
+                <span className="ml-1.5 font-normal">{group.rows.length}</span>
+              </h3>
+            ) : null}
+            <ul className={OVERVIEW_LIST_CLASS + " border-y border-border/60"}>
+              {group.rows.map((row) => (
+                <OverviewJob
+                  key={row.environmentId + ":" + row.shell.id}
+                  row={row}
+                  working
+                  dense
+                  now={now}
+                  since={since}
+                  opened={opened}
+                  namesComputers={namesComputers}
+                  readHistory={false}
+                />
+              ))}
+            </ul>
+          </div>
+        ))}
+      </section>
+    );
+  }
   const limited = rows.length > OVERVIEW_FINISHED_LIMIT && !showAll;
   return (
     <section aria-label={title} className="flex flex-col gap-1">
@@ -105,6 +161,7 @@ export function OverviewDigestSection(props: {
 function OverviewJob({
   row,
   working,
+  dense = false,
   now,
   since,
   opened,
@@ -113,6 +170,8 @@ function OverviewJob({
 }: {
   row: OverviewScopedRow;
   working: boolean;
+  /** One line: name, what it is doing now and how long. Its words and history open below. */
+  dense?: boolean;
   now: number;
   since: number | null;
   opened: number;
@@ -137,7 +196,17 @@ function OverviewJob({
   const { data } = useEnvironmentQuery(
     input ? serverEnvironment.threadCatchUp({ environmentId, input }) : null,
   );
-  const reportedAt = overviewReportAt(row, input ? (data ?? undefined) : undefined);
+  // Every return to the window asks again; until that answer is here, the last one about the
+  // same request stands, so the row does not shrink and grow.
+  const asked = shell.latestUserAuthoredMessageAt ?? shell.latestUserMessageAt;
+  const askedAt = asked ? DateTime.toEpochMillis(asked) : 0;
+  const [answered, setAnswered] = useState<{ askedAt: number; data: ThreadCatchUp } | null>(null);
+  if (data !== null && (answered?.data !== data || answered.askedAt !== askedAt))
+    setAnswered({ askedAt, data });
+  const history = input
+    ? (data ?? (answered?.askedAt === askedAt ? answered.data : undefined))
+    : undefined;
+  const reportedAt = overviewReportAt(row, history);
   const minute = useNowSecond(working, (ms) => overviewMinute(ms, row.at, reportedAt));
   const job = overviewJob(
     row,
@@ -146,10 +215,79 @@ function OverviewJob({
     since,
     hidden,
     machine,
-    input ? (data ?? undefined) : undefined,
+    history,
   );
   const title = privacyLabel(hidden, "Chat", shell.id, shell.title);
   const footer = job.source !== "" || job.expandable;
+  const earlier =
+    expanded && job.earlier.length ? (
+      <ol className="mb-2 ml-5.5 grid gap-3 border-t border-border/50 pt-3 text-sm">
+        {job.earlier.map((item) => (
+          <li key={String(item.at) + item.text} className="grid gap-1">
+            <span className="text-xs tabular-nums text-muted-foreground">{item.when}</span>
+            <span className="break-words">{item.text}</span>
+          </li>
+        ))}
+      </ol>
+    ) : null;
+  if (dense) {
+    return (
+      <li className="min-w-0 px-3">
+        <div className="flex h-9 min-w-0 items-center gap-1 text-sm">
+          <button
+            type="button"
+            onClick={() => open(row)}
+            className="group/open flex h-full min-w-0 flex-1 items-center gap-2 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            <span aria-hidden className="flex w-3.5 shrink-0 justify-center">
+              <span className="size-2 rounded-full bg-info-foreground" />
+            </span>
+            <span className="w-[45%] shrink-0 truncate font-medium group-hover/open:underline group-hover/open:underline-offset-4">
+              {title}
+            </span>
+            <span
+              className={cn(
+                "min-w-0 flex-1 truncate text-xs",
+                job.current ? "font-medium text-info-foreground" : "text-muted-foreground",
+              )}
+            >
+              {/* What the list already knows, so forty rows ask the server for nothing. */}
+              {job.current || job.excerpt || (hidden ? null : row.detail)}
+            </span>
+            <span className="w-12 shrink-0 text-end text-xs tabular-nums text-muted-foreground">
+              {job.time}
+            </span>
+          </button>
+          <button
+            type="button"
+            aria-label={"Updates for " + title}
+            aria-expanded={expanded}
+            onClick={() => setExpanded(!expanded)}
+            className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            <ChevronDownIcon
+              aria-hidden
+              className={expanded ? "size-3.5 rotate-180" : "size-3.5"}
+            />
+          </button>
+        </div>
+        {expanded ? (
+          <div className="flex flex-col gap-1 pb-3 pl-5.5 text-sm">
+            {job.latest ? (
+              <span className="break-words leading-relaxed">{job.latest.text}</span>
+            ) : null}
+            {job.source ? (
+              <span className="text-xs text-muted-foreground">{job.source}</span>
+            ) : null}
+            {!job.latest && !job.source ? (
+              <span className="text-xs text-muted-foreground">No update yet.</span>
+            ) : null}
+          </div>
+        ) : null}
+        {earlier}
+      </li>
+    );
+  }
   return (
     <li className={cn("min-w-0 px-3 pt-3", footer ? "pb-1" : "pb-3")}>
       <button
@@ -195,16 +333,7 @@ function OverviewJob({
           ) : null}
         </div>
       ) : null}
-      {expanded && job.earlier.length ? (
-        <ol className="mb-2 ml-5.5 grid gap-3 border-t border-border/50 pt-3 text-sm">
-          {job.earlier.map((item) => (
-            <li key={String(item.at) + item.text} className="grid gap-1">
-              <span className="text-xs tabular-nums text-muted-foreground">{item.when}</span>
-              <span className="break-words">{item.text}</span>
-            </li>
-          ))}
-        </ol>
-      ) : null}
+      {earlier}
     </li>
   );
 }
@@ -277,7 +406,7 @@ export function OverviewStuckChat({
       <div className="flex shrink-0 gap-1">
         {kind === "failed" ? (
           <Button size="sm" disabled={busy} onClick={() => void change()}>
-            Retry
+            Try again
           </Button>
         ) : null}
         <Button size="sm" variant="outline" onClick={() => open(row)}>

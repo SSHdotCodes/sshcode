@@ -1,6 +1,12 @@
 import {
+  COMPOSER_CONTEXT_ANNOTATION_MAX_ELEMENTS,
+  COMPOSER_CONTEXT_ANNOTATION_MAX_STYLE_CHANGES,
+  COMPOSER_CONTEXT_ELEMENT_STYLES_MAX_CHARS,
+  COMPOSER_CONTEXT_PREVIEW_COMMENT_MAX_CHARS,
   COMPOSER_CONTEXT_REVIEW_DIFF_MAX_CHARS,
+  COMPOSER_CONTEXT_REVIEW_SECTION_ID_MAX_CHARS,
   COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS,
+  COMPOSER_CONTEXT_TERMINAL_TEXT_MAX_CHARS,
 } from "@t3tools/contracts";
 import type {
   ComposerContextId,
@@ -34,7 +40,7 @@ import {
 } from "./composerContextReferences";
 import type { ComposerFileAttachment, ComposerImageAttachment } from "~/composerDraftStore";
 import type { AttachmentUploadState } from "./attachmentUploadState";
-import { normalizeElementContextSelection } from "./elementContext";
+import { clipPageText, normalizeElementContextSelection } from "./elementContext";
 import {
   formatTerminalContextLabel,
   normalizeTerminalContextText,
@@ -171,6 +177,26 @@ export function threadContextRecord(ref: ScopedThreadRef, title: string): Thread
   };
 }
 
+const TERMINAL_CUT_MARKER = "… earlier output left out …";
+
+/** A selection too long for one message keeps its end, where an error or a result stands. */
+function clampTerminalSelection(
+  selection: Pick<TerminalContextRecord, "text" | "lineStart" | "lineEnd">,
+): typeof selection {
+  const { text, lineStart, lineEnd } = selection;
+  if (text.length <= COMPOSER_CONTEXT_TERMINAL_TEXT_MAX_CHARS) return selection;
+  const tail = text.slice(
+    TERMINAL_CUT_MARKER.length + 1 - COMPOSER_CONTEXT_TERMINAL_TEXT_MAX_CHARS,
+  );
+  const firstBreak = tail.indexOf("\n");
+  const kept = `${TERMINAL_CUT_MARKER}${firstBreak === -1 ? ` ${tail}` : tail.slice(firstBreak)}`;
+  return {
+    text: kept,
+    lineStart: Math.max(lineStart, lineEnd - kept.split("\n").length + 1),
+    lineEnd,
+  };
+}
+
 export function terminalContextRecord(context: TerminalContextDraft): TerminalContextRecord {
   return {
     version: 1,
@@ -179,9 +205,11 @@ export function terminalContextRecord(context: TerminalContextDraft): TerminalCo
     label: sanitizeComposerContextLabel(formatTerminalContextLabel(context), "terminal"),
     terminalId: context.terminalId,
     terminalLabel: context.terminalLabel,
-    lineStart: context.lineStart,
-    lineEnd: context.lineEnd,
-    text: normalizeTerminalContextText(context.text),
+    ...clampTerminalSelection({
+      lineStart: context.lineStart,
+      lineEnd: context.lineEnd,
+      text: normalizeTerminalContextText(context.text),
+    }),
   };
 }
 
@@ -193,7 +221,8 @@ export function reviewCommentContextRecord(
     contextId: reviewCommentContextId(comment.id),
     kind: "review-comment",
     label: sanitizeComposerContextLabel(reviewCommentContextLabel(comment), "review-comment"),
-    sectionId: comment.sectionId,
+    // Holds the file's path, which may be longer; `filePath` below has all of it.
+    sectionId: comment.sectionId.slice(0, COMPOSER_CONTEXT_REVIEW_SECTION_ID_MAX_CHARS),
     sectionTitle: comment.sectionTitle,
     filePath: comment.filePath,
     startIndex: comment.startIndex,
@@ -216,14 +245,28 @@ function previewAnnotationTargetSummary(annotation: PreviewAnnotationPayload): s
   return parts.join(", ");
 }
 
+/** One value over the wire limit would drop the whole annotation, so each is cut to it. */
 export function previewAnnotationContextRecord(
   annotation: PreviewAnnotationPayload,
   options?: { screenshotContextId?: string | undefined },
 ): PreviewAnnotationContextRecord {
-  const targets = annotation.elements.flatMap((target) => {
-    const element = normalizeElementContextSelection(target.element);
-    return element ? [{ id: target.id, element }] : [];
-  });
+  const targets = annotation.elements
+    .flatMap((target) => {
+      const element = normalizeElementContextSelection(target.element);
+      return element ? [{ id: target.id, element }] : [];
+    })
+    .slice(0, COMPOSER_CONTEXT_ANNOTATION_MAX_ELEMENTS);
+  const styleChanges = annotation.styleChanges
+    .slice(0, COMPOSER_CONTEXT_ANNOTATION_MAX_STYLE_CHANGES)
+    .map((change) => ({
+      ...change,
+      selector: change.selector === null ? null : clipPageText(change.selector),
+      previousValue: clampContextText(
+        change.previousValue,
+        COMPOSER_CONTEXT_ELEMENT_STYLES_MAX_CHARS,
+      ),
+      value: clampContextText(change.value, COMPOSER_CONTEXT_ELEMENT_STYLES_MAX_CHARS),
+    }));
   return {
     version: 1,
     contextId: previewAnnotationContextId(annotation.id),
@@ -233,12 +276,15 @@ export function previewAnnotationContextRecord(
       "preview-annotation",
     ),
     annotationId: annotation.id,
-    pageUrl: annotation.pageUrl,
-    pageTitle: annotation.pageTitle,
-    comment: annotation.comment.trim(),
+    pageUrl: clipPageText(annotation.pageUrl),
+    pageTitle: annotation.pageTitle == null ? null : clipPageText(annotation.pageTitle),
+    comment: clampContextText(
+      annotation.comment.trim(),
+      COMPOSER_CONTEXT_PREVIEW_COMMENT_MAX_CHARS,
+    ),
     targetSummary: previewAnnotationTargetSummary(annotation),
-    styleChanges: annotation.styleChanges.map(
-      (change) => `${change.property}: ${change.previousValue || "(unset)"} → ${change.value}`,
+    styleChanges: styleChanges.map((change) =>
+      clipPageText(`${change.property}: ${change.previousValue || "(unset)"} → ${change.value}`),
     ),
     ...(targets.length > 0
       ? {
@@ -246,7 +292,7 @@ export function previewAnnotationContextRecord(
           elementIds: targets.map((target) => target.id),
         }
       : {}),
-    styleChangeDetails: annotation.styleChanges.map((change) => ({ ...change })),
+    styleChangeDetails: styleChanges,
     ...(annotation.regions.length > 0 ? { regionCount: annotation.regions.length } : {}),
     ...(annotation.strokes.length > 0 ? { strokeCount: annotation.strokes.length } : {}),
     ...(options?.screenshotContextId !== undefined
@@ -271,15 +317,20 @@ export function fileContextReference(file: ComposerFileAttachment): ComposerCont
   };
 }
 
+/** Only names an attachment, so a picture whose bytes are on the server will do. */
+type NamedAttachment =
+  | (Omit<ComposerImageAttachment, "file"> & { file?: File | null })
+  | ComposerFileAttachment;
+
 /** Binds a draft attachment to the id the receiving side will know it by. */
 export interface BoundComposerAttachment {
-  attachment: ComposerImageAttachment | ComposerFileAttachment;
+  attachment: NamedAttachment;
   attachmentId: string;
 }
 
 /** Clipboard payloads may only point at attachments that already exist on the server. */
 export function uploadedAttachmentContextRecord(
-  attachment: ComposerImageAttachment | ComposerFileAttachment,
+  attachment: NamedAttachment,
   upload: AttachmentUploadState | undefined,
 ): ImageContextRecord | FileContextRecord | null {
   const attachmentId =

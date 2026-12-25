@@ -15,6 +15,28 @@ describe("messagePreviewLine", () => {
     );
   });
 
+  it("drops all of an address that holds parentheses", () => {
+    expect(
+      messagePreviewLine("Fixed [page.tsx](app/(auth)/page.tsx#L12) and ![shot](/tmp/a(1).png)."),
+    ).toBe("Fixed page.tsx and shot.");
+  });
+
+  it("reads a link named after a path with brackets", () => {
+    expect(
+      messagePreviewLine("Fixed [app/[id]/page.tsx](app/[id]/page.tsx) in [two](b) files[0]."),
+    ).toBe("Fixed app/[id]/page.tsx in two files[0].");
+  });
+
+  it("drops an address that goes on past the part it reads", () => {
+    const folder = `/Users/someone/${"project/".repeat(15)}`;
+    expect(
+      messagePreviewLine(
+        `Changed [a.ts](${folder}a.ts), [b.ts](${folder}b.ts) and [c.ts](${folder}(auth)/c.ts).`,
+      ),
+    ).toBe("Changed a.ts, b.ts and c.ts");
+    expect(messagePreviewLine(`See [c.ts](/x/(${"y".repeat(500)}).`)).toBe("See c.ts");
+  });
+
   it("skips code blocks, rules and blank lines", () => {
     expect(messagePreviewLine("```ts\nconst a = 1;\n```\n---\n\nIt now passes.")).toBe(
       "It now passes.",
@@ -31,6 +53,15 @@ describe("messagePreviewLine", () => {
 
   it("keeps identifiers with single underscores and stars intact", () => {
     expect(messagePreviewLine("Renamed my_var and 2 * 3.")).toBe("Renamed my_var and 2 * 3.");
+  });
+
+  it("reads slanted words without their marks", () => {
+    expect(messagePreviewLine("Some *slanted words* and _one_ more, *both*.")).toBe(
+      "Some slanted words and one more, both.",
+    );
+    expect(messagePreviewLine("Read src/*.ts and test/*.ts, __init__ too.")).toBe(
+      "Read src/*.ts and test/*.ts, init too.",
+    );
   });
 
   it("cuts a long opening with an ellipsis", () => {

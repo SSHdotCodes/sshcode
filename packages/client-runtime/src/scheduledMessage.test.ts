@@ -42,7 +42,7 @@ it("offers a run by hand only where it does something", () => {
   const action = (task: Partial<Parameters<typeof scheduledTaskRunAction>[0]>) =>
     scheduledTaskRunAction({ schedule: once, nextRunAt: null, lastRunStatus: "never", ...task });
   expect(action({ lastRunStatus: "succeeded" })).toEqual({ label: "Already sent", done: true });
-  expect(action({ lastRunStatus: "failed" })?.label).toBe("Retry delivery");
+  expect(action({ lastRunStatus: "failed" })?.label).toBe("Send again");
   expect(action({ nextRunAt: once.runAt })?.label).toBe("Send now");
   expect(action({ schedule: { type: "interval", everyMs: 60_000 } })?.label).toBe("Run now");
   expect(

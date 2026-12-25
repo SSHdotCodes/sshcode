@@ -231,6 +231,9 @@ describe("owner model-routing signals", () => {
         expect(yield* change({})).toHaveLength(1);
         expect(yield* change({ latestRunId: null })).toEqual([]);
         expect(yield* change({ lastErrorClass: "usage_limit" })).toEqual([]);
+        // The turn broke off: any other model would do.
+        expect(yield* change({ lastErrorClass: "transport_error" })).toEqual([]);
+        expect(yield* change({ status: "failed" })).toEqual([]);
         // Signed out, or its account is gone.
         expect(
           yield* change({}, [

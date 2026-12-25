@@ -39,7 +39,16 @@ export function combinePullRequestDiffPages(
     cache.set(page.result, value);
     return value;
   });
-  const files = parsed.flatMap((page) => (page.kind === "files" ? page.files : []));
+  // A file whose lines the host withheld still changed: it reported the counts.
+  const withheld = new Map(
+    pages.flatMap((page) => page.result.omittedFileStats ?? []).map((file) => [file.path, file]),
+  );
+  const files = parsed
+    .flatMap((page) => (page.kind === "files" ? page.files : []))
+    .map((file) => {
+      const counts = file.additions + file.deletions === 0 ? withheld.get(file.path) : undefined;
+      return counts ? { ...file, additions: counts.additions, deletions: counts.deletions } : file;
+    });
   if (files.length === 0) return parsed[0] ?? { kind: "empty" };
   return {
     kind: "files",

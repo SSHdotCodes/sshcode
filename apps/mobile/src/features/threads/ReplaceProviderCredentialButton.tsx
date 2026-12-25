@@ -1,7 +1,6 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
-  MessageId,
   type EnvironmentId,
   type OrchestrationV2Run,
   type OrchestrationV2AppThread,
@@ -18,7 +17,7 @@ import { AppSheet } from "../../components/AppSheet";
 import { AppText as Text, AppTextInput as TextInput } from "../../components/AppText";
 import { MaterialButton } from "../../components/MaterialButton";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
-import { uuidv4 } from "../../lib/uuid";
+import { sendOnce, sentMessageIds } from "../../state/sendOnce";
 import { serverEnvironment } from "../../state/server";
 import {
   environmentThreadDetails,
@@ -137,22 +136,22 @@ function ReplaceCredentialSheet(props: {
         setSaved(true);
       }
       if (!active.current) return;
-      const result = await startTurn({
-        environmentId: props.threadRef.environmentId,
-        input: {
-          threadId: props.threadRef.threadId,
-          continueWorkOfRunId: props.run.id,
-          message: {
-            messageId: MessageId.make(uuidv4()),
-            role: "user",
-            text: "Continue.",
-            attachments: [],
+      const words = ["continue", props.threadRef.environmentId, props.run.id];
+      const result = await sendOnce(words, (id) => {
+        const { commandId, messageId } = sentMessageIds(id);
+        return startTurn({
+          environmentId: props.threadRef.environmentId,
+          input: {
+            commandId,
+            threadId: props.threadRef.threadId,
+            continueWorkOfRunId: props.run.id,
+            message: { messageId, role: "user", text: "Continue.", attachments: [] },
+            modelSelection: props.run.modelSelection,
+            runtimeMode: props.thread.runtimeMode,
+            interactionMode: props.thread.interactionMode,
+            dispatchMode: "auto",
           },
-          modelSelection: props.run.modelSelection,
-          runtimeMode: props.thread.runtimeMode,
-          interactionMode: props.thread.interactionMode,
-          dispatchMode: "auto",
-        },
+        });
       });
       if (!active.current) return;
       if (result._tag === "Success") close();

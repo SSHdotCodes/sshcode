@@ -77,6 +77,7 @@ export const desktopProfilePort = (
     for (const c of put) await set(c, false);
     await cookies.flushStore();
   },
+  flush: () => cookies.flushStore(),
 });
 
 /** The wizard registers a new named profile only after the import succeeds. */

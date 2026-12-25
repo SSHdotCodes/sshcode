@@ -16,6 +16,7 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import {
   hasOnlyAllowedKeys,
+  isNonNegativeInt,
   isPlainObject,
   isProviderInstanceId,
   isTrimmedNonEmptyString,
@@ -76,7 +77,10 @@ const SELECT_OPTION_DESCRIPTOR_KEYS = new Set([
   "acpSessionMode",
   "promptInjectedValues",
   "role",
+  "effortSource",
+  "harnessValue",
 ]);
+const EFFORT_SOURCES = new Set<unknown>(["personal", "harness", "native"]);
 const BOOLEAN_OPTION_DESCRIPTOR_KEYS = new Set([
   "id",
   "label",
@@ -85,7 +89,18 @@ const BOOLEAN_OPTION_DESCRIPTOR_KEYS = new Set([
   "currentValue",
   "trainsOnContent",
 ]);
-const MODEL_CAPABILITIES_KEYS = new Set(["optionDescriptors", "imageInput"]);
+const MODEL_CAPABILITIES_KEYS = new Set([
+  "optionDescriptors",
+  "imageInput",
+  "audioInput",
+  "contextWindow",
+  "compaction",
+]);
+const COMPACTION_OFF_KEYS = new Set(["kind"]);
+const COMPACTION_KEYS = new Set(["kind", "tokens"]);
+const COMPACTION_KINDS = new Set<unknown>(["limit", "estimate", "window", "budget", "body"]);
+const PUBLISHED_KEYS = new Set(["maker", "prices"]);
+const PRICE_KEYS = new Set(["input", "output", "cachedInput"]);
 const MODEL_KEYS = new Set([
   "family",
   "slug",
@@ -99,6 +114,9 @@ const MODEL_KEYS = new Set([
   "isLegacy",
   "unavailableReason",
   "capabilities",
+  "published",
+  "aliasFor",
+  "releasedAt",
 ]);
 const WORKSPACE_SNAPSHOT_KEYS = new Set([
   "cwd",
@@ -199,7 +217,9 @@ function isValidOptionDescriptor(value: unknown): boolean {
       isOptionalBoolean(value.acpSessionMode) &&
       (value.promptInjectedValues === undefined ||
         isTrimmedStringArray(value.promptInjectedValues)) &&
-      (value.role === undefined || value.role === "reasoning")
+      (value.role === undefined || value.role === "reasoning") &&
+      (value.effortSource === undefined || EFFORT_SOURCES.has(value.effortSource)) &&
+      isOptionalTrimmedNonEmptyString(value.harnessValue)
     );
   }
   if (value.type === "boolean") {
@@ -209,10 +229,26 @@ function isValidOptionDescriptor(value: unknown): boolean {
   return false;
 }
 
+function isPositiveInt(value: unknown): boolean {
+  return isNonNegativeInt(value) && value > 0;
+}
+
+function isValidCompaction(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  if (value.kind === "off") return hasOnlyAllowedKeys(value, COMPACTION_OFF_KEYS);
+  return (
+    hasOnlyAllowedKeys(value, COMPACTION_KEYS) &&
+    COMPACTION_KINDS.has(value.kind) &&
+    isPositiveInt(value.tokens)
+  );
+}
+
 function isValidModelCapabilities(value: unknown): boolean {
   if (value === null) return true;
   if (!isPlainObject(value) || !hasOnlyAllowedKeys(value, MODEL_CAPABILITIES_KEYS)) return false;
-  if (!isOptionalBoolean(value.imageInput)) return false;
+  if (!isOptionalBoolean(value.imageInput) || !isOptionalBoolean(value.audioInput)) return false;
+  if (value.contextWindow !== undefined && !isPositiveInt(value.contextWindow)) return false;
+  if (value.compaction !== undefined && !isValidCompaction(value.compaction)) return false;
   if (value.optionDescriptors !== undefined) {
     if (!Array.isArray(value.optionDescriptors)) return false;
     for (let index = 0; index < value.optionDescriptors.length; index += 1) {
@@ -222,7 +258,26 @@ function isValidModelCapabilities(value: unknown): boolean {
   return true;
 }
 
-function isValidModel(value: unknown): boolean {
+function isReferencePrice(value: unknown): boolean {
+  return typeof value === "number" && value >= 0 && value <= 100_000;
+}
+
+function isValidPublished(value: unknown): boolean {
+  if (!isPlainObject(value) || !hasOnlyAllowedKeys(value, PUBLISHED_KEYS)) return false;
+  if (!isTrimmedNonEmptyString(value.maker, 80)) return false;
+  const prices = value.prices;
+  if (prices === undefined) return true;
+  return (
+    isPlainObject(prices) &&
+    hasOnlyAllowedKeys(prices, PRICE_KEYS) &&
+    isReferencePrice(prices.input) &&
+    isReferencePrice(prices.output) &&
+    (prices.cachedInput === undefined || isReferencePrice(prices.cachedInput))
+  );
+}
+
+/** False only costs time: one model it does not know sends its whole provider through Schema. */
+export function isValidModel(value: unknown): boolean {
   if (!isPlainObject(value) || !hasOnlyAllowedKeys(value, MODEL_KEYS)) return false;
   if (!("capabilities" in value) || !isValidModelCapabilities(value.capabilities)) return false;
   return (
@@ -236,7 +291,10 @@ function isValidModel(value: unknown): boolean {
     typeof value.isCustom === "boolean" &&
     isOptionalBoolean(value.isDefault) &&
     isOptionalBoolean(value.isLegacy) &&
-    isOptionalTrimmedNonEmptyString(value.unavailableReason, 200)
+    isOptionalTrimmedNonEmptyString(value.unavailableReason, 200) &&
+    (value.published === undefined || isValidPublished(value.published)) &&
+    isOptionalTrimmedNonEmptyString(value.aliasFor) &&
+    isOptionalTrimmedNonEmptyString(value.releasedAt)
   );
 }
 

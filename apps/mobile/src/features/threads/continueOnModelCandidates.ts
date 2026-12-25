@@ -1,5 +1,6 @@
 import {
   activeProviderFailure,
+  failureModels,
   type ModelSelection,
   type ProviderInteractionMode,
   type ServerConfig as T3ServerConfig,
@@ -68,7 +69,8 @@ export function phoneContinueCandidates(
   });
   const allowed = continueOnProviders(providers, failedInstanceId);
   const limited = (provider: (typeof providers)[number] | undefined, model: string) =>
-    (provider?.recentFailure?.modelIds !== undefined &&
+    (provider?.recentFailure !== undefined &&
+      failureModels(provider.recentFailure) !== undefined &&
       activeProviderFailure(provider, now, model) !== null) ||
     (provider?.snapshot !== undefined &&
       usageWindowsForModel(provider.snapshot, model).some((window) =>

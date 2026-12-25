@@ -1,6 +1,8 @@
 import {
+  isOneEditApart,
   makeThreadSearchContextMatcher,
   makeThreadSearchTitleStrength,
+  SEARCH_FILLER_WORDS,
 } from "@t3tools/shared/threadSearch";
 import { TEAM_BOARD_NOTE_PREFIX } from "@t3tools/shared/teamBoardNote";
 import * as NodeWorkerThreads from "node:worker_threads";
@@ -9,6 +11,8 @@ import * as Schema from "effect/Schema";
 import {
   OrchestrationSearchThreadsResult,
   type OrchestrationSearchThreadsInput,
+  type ProjectId,
+  type ThreadId,
 } from "@t3tools/contracts";
 
 export class SearchIndexError extends Schema.TaggedError<SearchIndexError>()("SearchIndexError", {
@@ -44,14 +48,18 @@ export interface SearchThread {
 const source = String.raw`
 const makeThreadSearchContextMatcher = ${makeThreadSearchContextMatcher.toString()};
 const makeThreadSearchTitleStrength = ${makeThreadSearchTitleStrength.toString()};
+const oneEdit = ${isOneEditApart.toString()};
 const boardNotePrefix = ${JSON.stringify(TEAM_BOARD_NOTE_PREFIX)};
 const { parentPort, workerData } = require('node:worker_threads');
 const { DatabaseSync } = require('node:sqlite');
 const fs = require('node:fs');
-let db;
+let db = null;
 let generation = 0;
+// The meaning of every piece, one signed byte per number and side by side: a million pieces of
+// 512 numbers take half a gigabyte this way, against four as float arrays in maps.
+const blockSlots = 16384;
 let vectors = null;
-const byMessage = new Map();
+let loading = null;
 const vectorIdleTtlMs = workerData.vectorIdleTtlMs ?? 5 * 60_000;
 const notifyRelease = workerData.notifyRelease === true;
 let vectorIdleTimer = null;
@@ -62,7 +70,7 @@ function releaseVectors(notify) {
   }
   const hadVectors = vectors !== null;
   vectors = null;
-  byMessage.clear();
+  loading = null;
   if (notify && hadVectors && notifyRelease) {
     parentPort.postMessage({ event: 'vectors-released' });
   }
@@ -80,9 +88,44 @@ function scheduleVectorRelease() {
 // disposable indexes can be reused without a schema change.
 const threadMetadata = new Map();
 const maxThreadMetadata = 4096;
+// How many messages each chat has here, counted by the first search and kept up to date after it.
+let messageCounts = null;
+function countOf(threadId) {
+  if (messageCounts === null) {
+    messageCounts = new Map();
+    for (const {threadId, count} of db.prepare('SELECT threadId, count(*) AS count FROM documents GROUP BY threadId').iterate()) {
+      messageCounts.set(threadId, count);
+    }
+  }
+  return messageCounts.get(threadId) ?? 0;
+}
+function counted(threadId, change) {
+  messageCounts?.set(threadId, (messageCounts.get(threadId) ?? 0) + change);
+}
+function close() {
+  try { db?.close(); } catch {}
+  db = null;
+  releaseVectors(false);
+}
+// A power cut or a full disk can leave the file unreadable. All of it can be read again from the
+// chats, so it is made anew. (SQLite's codes: 11 malformed, 26 not a database.)
+function discardDamaged(error) {
+  if (workerData.filename === ':memory:' || ![11, 26].includes((error?.errcode ?? 0) & 255)) return false;
+  close();
+  for (const end of ['', '-wal', '-shm']) fs.rmSync(workerData.filename + end, { force: true });
+  return true;
+}
 function open() {
+  try { create(); } catch (error) {
+    if (discardDamaged(error)) return create();
+    close();
+    throw error;
+  }
+}
+function create() {
   generation++;
   threadMetadata.clear();
+  messageCounts = null;
   db = new DatabaseSync(workerData.filename);
   if (workerData.filename !== ':memory:') fs.chmodSync(workerData.filename, 0o600);
   db.exec("PRAGMA recursive_triggers=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=1000;");
@@ -95,42 +138,111 @@ function open() {
   db.exec("CREATE TABLE IF NOT EXISTS documents(messageId TEXT PRIMARY KEY, threadId TEXT NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL, source TEXT NOT NULL, createdAt TEXT, updatedAt TEXT NOT NULL);");
   db.exec("CREATE TABLE IF NOT EXISTS chunks(id TEXT PRIMARY KEY,messageId TEXT NOT NULL,offset INTEGER NOT NULL,text TEXT NOT NULL,vector BLOB);");
   db.exec("CREATE INDEX IF NOT EXISTS chunks_message ON chunks(messageId);");
-  db.exec("CREATE INDEX IF NOT EXISTS chunks_pending ON chunks(id) WHERE vector IS NULL;");
+  // Every entry is NULL, so the rows lie in the order they came: the newest are found at the end
+  // without sorting all of them. (The first version was ordered by random ids.)
+  db.exec("CREATE INDEX IF NOT EXISTS chunks_unread ON chunks(vector) WHERE vector IS NULL; DROP INDEX IF EXISTS chunks_pending;");
   db.exec("CREATE INDEX IF NOT EXISTS documents_thread ON documents(threadId);");
   db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(title, text, content='documents', content_rowid='rowid', tokenize='unicode61', prefix='2 3');");
   db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS fragments USING fts5(title, text, content='documents', content_rowid='rowid', tokenize='trigram');");
+  db.exec("CREATE VIRTUAL TABLE temp.vocabulary USING fts5vocab('main', 'words', 'row');");
   for (const name of ['words', 'fragments']) {
     db.exec('CREATE TRIGGER IF NOT EXISTS ' + name + '_ai AFTER INSERT ON documents BEGIN INSERT INTO ' + name + '(rowid,title,text) VALUES(new.rowid,new.title,new.text); END;');
     db.exec('CREATE TRIGGER IF NOT EXISTS ' + name + '_ad AFTER DELETE ON documents BEGIN INSERT INTO ' + name + '(' + name + ',rowid,title,text) VALUES(\'delete\',old.rowid,old.title,old.text); END;');
     db.exec('CREATE TRIGGER IF NOT EXISTS ' + name + '_au AFTER UPDATE ON documents BEGIN INSERT INTO ' + name + '(' + name + ',rowid,title,text) VALUES(\'delete\',old.rowid,old.title,old.text); INSERT INTO ' + name + '(rowid,title,text) VALUES(new.rowid,new.title,new.text); END;');
   }
 }
-open();
+// Without room or rights for the file, the next operation tries again.
+try { open(); } catch {}
 function forget(messageId) {
-  for (const id of byMessage.get(messageId) ?? []) vectors?.delete(id);
-  byMessage.delete(messageId);
+  if (vectors === null) return;
+  for (const {rowid} of db.prepare('SELECT rowid FROM chunks WHERE messageId=?').all(messageId)) {
+    const slot = vectors.slotOf.get(rowid);
+    if (slot === undefined) continue;
+    vectors.slotOf.delete(rowid);
+    const last = --vectors.count;
+    if (slot === last) continue;
+    // The last one moves into the gap.
+    const {dimensions, blocks, scales, rowids, slotOf} = vectors;
+    const from = (last % blockSlots) * dimensions;
+    blocks[Math.floor(slot / blockSlots)].set(
+      blocks[Math.floor(last / blockSlots)].subarray(from, from + dimensions), (slot % blockSlots) * dimensions);
+    scales[slot] = scales[last];
+    rowids[slot] = rowids[last];
+    slotOf.set(rowids[slot], slot);
+  }
 }
-function remember(row) {
-  const bytes = row.vector.byteOffset % 4 === 0 ? row.vector : row.vector.slice();
-  const vector = new Float32Array(bytes.buffer,bytes.byteOffset,bytes.byteLength/4);
-  vectors.set(row.id, {messageId:row.messageId,vector});
-  if (!byMessage.has(row.messageId)) byMessage.set(row.messageId,new Set());
-  byMessage.get(row.messageId).add(row.id);
+function grown(values, length) {
+  if (values.length > length) return values;
+  const next = new values.constructor(Math.max(1024, values.length * 2));
+  next.set(values);
+  return next;
 }
-function transaction(f) { db.exec('BEGIN'); try { const result = f(); db.exec('COMMIT'); return result; } catch(e) { db.exec('ROLLBACK'); throw e; } }
+function shrink(vector, out, at) {
+  let most = 0;
+  for (let i = 0; i < vector.length; i++) most = Math.max(most, Math.abs(vector[i]));
+  const scale = most / 127 || 1;
+  for (let i = 0; i < vector.length; i++) out[at + i] = Math.round(vector[i] / scale);
+  return scale;
+}
+function remember(rowid, stored) {
+  if (stored.byteLength !== vectors.dimensions * 4) return;
+  const bytes = stored.byteOffset % 4 === 0 ? stored : stored.slice();
+  const {dimensions, blocks, slotOf} = vectors;
+  const slot = slotOf.get(rowid) ?? vectors.count++;
+  slotOf.set(rowid, slot);
+  const block = Math.floor(slot / blockSlots);
+  blocks[block] ??= new Int8Array(blockSlots * dimensions);
+  vectors.scales = grown(vectors.scales, slot);
+  vectors.rowids = grown(vectors.rowids, slot);
+  vectors.scales[slot] = shrink(
+    new Float32Array(bytes.buffer, bytes.byteOffset, dimensions), blocks[block], (slot % blockSlots) * dimensions);
+  vectors.rowids[slot] = rowid;
+}
+// In small steps, so that searches by words and new messages are answered in between.
+async function loadVectors(dimensions) {
+  const mine = vectors = {
+    dimensions, count: 0, blocks: [], scales: new Float32Array(1024), rowids: new Float64Array(1024), slotOf: new Map(),
+  };
+  const read = db.prepare('SELECT rowid,vector FROM chunks WHERE rowid>? AND vector IS NOT NULL AND messageId NOT GLOB ? ORDER BY rowid LIMIT 1000');
+  let after = -1;
+  try {
+    while (vectors === mine) {
+      const rows = read.all(after, boardNotePrefix + '*');
+      for (const row of rows) remember(row.rowid, row.vector);
+      if (rows.length < 1000) return;
+      after = rows[rows.length - 1].rowid;
+      await new Promise(setImmediate);
+    }
+  } catch {
+    // The file was replaced under it, or could not be read: the next search loads again.
+    if (vectors === mine) vectors = null;
+  }
+}
+function transaction(f) { db.exec('BEGIN'); try { const result = f(); db.exec('COMMIT'); return result; } catch(e) { try { db.exec('ROLLBACK'); } catch {} throw e; } }
 function fold(text) {
   return text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
 }
 function tokens(text) {
   return text.match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu) ?? [];
 }
+// Without accents, as the index matches, but with every character at its place.
+function foldInPlace(text) {
+  const folded = fold(text);
+  if (folded.length === text.length) return folded;
+  let result = '';
+  for (const character of text) {
+    const plain = fold(character);
+    result += plain.length === character.length ? plain : character;
+  }
+  return result;
+}
 // Chips and quotes read as their names, and are named before the cut so no half link is left.
 const chipLink = /!?\[([^\]\n]*)\]\(t3-(?:context|citation):[^)\s]*\)/g;
 function snippet(text, query) {
   text = text.replace(chipLink, '$1').replace(/\s+/g, ' ').trim();
   if (text.length <= 240) return text;
-  const lower = text.toLowerCase();
-  const phrase = query.toLowerCase().replace(/\s+/g, ' ');
+  const lower = foldInPlace(text);
+  const phrase = fold(query).replace(/\s+/g, ' ');
   let offset = phrase.length ? lower.indexOf(phrase) : 0;
   if (offset < 0) {
     for (const word of phrase.split(' ').sort((a, b) => b.length - a.length)) {
@@ -143,16 +255,6 @@ function snippet(text, query) {
   let end = start + 238;
   if (end < text.length && /[\uDC00-\uDFFF]/.test(text[end])) end--;
   return (start ? '…' : '') + text.slice(start, end) + (end < text.length ? '…' : '');
-}
-function oneEdit(left, right) {
-  if (Math.abs(left.length - right.length) > 1) return false;
-  let index = 0;
-  while (index < left.length && left[index] === right[index]) index++;
-  if (left.length < right.length) return left.slice(index) === right.slice(index + 1);
-  if (left.length > right.length) return left.slice(index + 1) === right.slice(index);
-  if (left.slice(index + 1) === right.slice(index + 1)) return true;
-  return left[index] === right[index + 1] && left[index + 1] === right[index] &&
-    left.slice(index + 2) === right.slice(index + 2);
 }
 function nameMatch(query, terms, title, metadata) {
   const name = fold(title).trim().replace(/\s+/g, ' ');
@@ -189,7 +291,9 @@ function nameMatch(query, terms, title, metadata) {
 }
 function compareCandidates(a, b) {
   return Number(b.literal === true) - Number(a.literal === true) ||
+    Number(b.matchStrength !== 0) - Number(a.matchStrength !== 0) ||
     b.score - a.score || (b.matchStrength ?? 0) - (a.matchStrength ?? 0) ||
+    (b.closeness ?? 0) - (a.closeness ?? 0) ||
     b.updatedAt.localeCompare(a.updatedAt) ||
     a.threadId.localeCompare(b.threadId);
 }
@@ -243,6 +347,18 @@ function namedCandidates(query, cancel, titleStrengths) {
   }
   return candidates;
 }
+// Words that hold a question together. They need not be in the chat, unless there is nothing else.
+const filler = new Set(${JSON.stringify(SEARCH_FILLER_WORDS)});
+function neededWords(words) {
+  const needed = words.filter(word => !filler.has(tokens(fold(word)).join('')));
+  return needed.length ? needed : words;
+}
+// A large chat touches on everything once: in at most one of fifty of its messages, a word says
+// nothing about it.
+function isPassing(threadId, hits) {
+  const count = countOf(threadId);
+  return count >= 100 && hits * 50 < count;
+}
 function quote(text) { return '"' + text.replaceAll('"', '""') + '"'; }
 function markMessageHit(row, candidates, priority, titleStrengths) {
   if (row.messageId.startsWith(boardNotePrefix)) return;
@@ -256,6 +372,9 @@ function markMessageHit(row, candidates, priority, titleStrengths) {
     candidates.set(row.threadId, candidate);
   }
   candidate.literal = true;
+  // The two forms of the index find the same messages, so each counts for itself.
+  const counter = priority === 2 ? 'fragmentHits' : 'wordHits';
+  if (priority < 3) candidate[counter] = (candidate[counter] ?? 0) + 1;
   if (priority < 3 && metadata?.firstUserMessageId === row.messageId) candidate.score = 1;
   const hit = candidate.hit;
   // Preserve the best excerpt within the first matching query form.
@@ -274,30 +393,34 @@ function appendMessageHits(table, expression, candidates, priority, titleStrengt
     markMessageHit(row, candidates, priority, titleStrengths);
   }
 }
+function chatsWithWord(word) {
+  // A title counts too, so that one word may be in it and the other in a message.
+  return db.prepare(
+    'SELECT d.threadId, max(CASE WHEN d.createdAt IS NULL THEN 0 ELSE d.rowid END) AS rowid FROM words JOIN documents d ON d.rowid=words.rowid' +
+    ' WHERE words MATCH ? AND d.messageId NOT GLOB ? GROUP BY d.threadId').iterate('text : ' + quote(word) + '*', boardNotePrefix + '*');
+}
 function appendDistributedMessageHits(words, candidates, titleStrengths, cancel) {
   // Intersect the sets of chats for each term using the existing FTS postings.
   // Keep one message for the excerpt without loading any message bodies here.
-  const termHits = db.prepare(
-    'SELECT d.threadId, max(d.rowid) AS rowid FROM words JOIN documents d ON d.rowid=words.rowid' +
-    ' WHERE words MATCH ? AND d.createdAt IS NOT NULL AND d.messageId NOT GLOB ? GROUP BY d.threadId');
   let matching;
   for (const word of words) {
     const next = new Map();
-    for (const row of termHits.iterate('text : ' + quote(word) + '*', boardNotePrefix + '*')) {
+    for (const row of chatsWithWord(word)) {
       if (cancel && Atomics.load(cancel, 0)) return;
       if (!matching) next.set(row.threadId, row.rowid);
-      else if (matching.has(row.threadId)) next.set(row.threadId, matching.get(row.threadId));
+      else if (matching.has(row.threadId)) next.set(row.threadId, matching.get(row.threadId) || row.rowid);
     }
     if (!next.size) return;
     matching = next;
   }
   const document = db.prepare('SELECT messageId FROM documents WHERE rowid=?');
   for (const [threadId, rowid] of matching ?? []) {
-    if (candidates.get(threadId)?.literal) continue;
+    // Without a message, every word is in the title, which is a match of its own.
+    if (!rowid || candidates.get(threadId)?.literal) continue;
     markMessageHit({threadId, rowid, ...document.get(rowid), rank: 0}, candidates, 3, titleStrengths);
   }
 }
-function resultPage(candidates, query, limit, cursor) {
+function resultPage(candidates, query, limit, cursor, messageFirst) {
   const ordered = [...candidates.values()]
     .filter(candidate => !cursor || compareCandidates(candidate, cursor) > 0)
     .sort(compareCandidates);
@@ -305,88 +428,326 @@ function resultPage(candidates, query, limit, cursor) {
     ' FROM documents d JOIN threads t ON t.threadId=d.threadId WHERE d.rowid=?');
   const page = limit > 0 ? ordered.slice(0, limit) : [];
   const matches = page.flatMap(candidate => {
-    const {threadId, updatedAt, score, literal, matchStrength, name, hit} = candidate;
-    const order = {about: score === 1, literal, matchStrength, ...(updatedAt ? {activityAt: updatedAt} : {})};
-    if (name && (!hit || name.literal)) return [{...name, ...order}];
+    const {threadId, updatedAt, score, literal, matchStrength, closeness, name, hit, corrected} = candidate;
+    const order = {
+      about: score === 1, literal, matchStrength,
+      ...(closeness === undefined ? {} : {closeness}),
+      ...(updatedAt ? {activityAt: updatedAt} : {}),
+      ...(corrected ? {titleCorrection: corrected.correction} : {}),
+    };
+    if (name && (!hit || (name.literal && !messageFirst))) return [{...name, ...order}];
     const row = hit ? document.get(hit.rowid) : undefined;
     if (!row) return [];
     return [{
       ...order, threadId, projectId: row.projectId, title: row.title, archived: !!row.archived,
-      source: row.source, snippet: snippet(row.text, query), messageId: row.messageId,
+      source: row.source, snippet: snippet(row.text, corrected?.text ?? query), messageId: row.messageId,
       messageCreatedAt: row.createdAt,
     }];
   });
   if (page.length === 0 || ordered.length <= page.length) return {matches};
-  const {score, literal, matchStrength, updatedAt, threadId} = page[page.length - 1];
-  return {matches, nextCursor: {names: {score, literal, matchStrength, archived: 0, updatedAt, threadId}}};
+  const {score, literal, matchStrength, closeness, updatedAt, threadId} = page[page.length - 1];
+  return {matches, nextCursor: {names: {score, literal, matchStrength, ...(closeness === undefined ? {} : {closeness}), archived: 0, updatedAt, threadId}}};
 }
-function keyword({query, limit, cursor}, cancel) {
+function findByWords(query, cancel) {
   const cancelled = () => cancel && Atomics.load(cancel, 0);
   const titleStrengths = new Map();
   const candidates = namedCandidates(query, cancel, titleStrengths);
-  if (cancelled()) return {matches: []};
-  const position = cursor?.names;
-  const parts = [...new Set(query.trim().split(/\s+/))].slice(0, 20);
+  if (cancelled()) return candidates;
+  const parts = neededWords([...new Set(query.trim().split(/\s+/))].slice(0, 20));
   const words = parts.filter(part => /[\p{L}\p{N}]/u.test(part));
   if (words.length) {
     const exact = quote(query.trim());
     appendMessageHits('words', 'text : ' + exact, candidates, 0, titleStrengths, cancel);
-    if (cancelled()) return {matches: []};
+    if (cancelled()) return candidates;
     const prefix = words.map(part => quote(part) + '*').join(' AND ');
     appendMessageHits('words', 'text : ((' + prefix + ') NOT ' + exact + ')', candidates, 1, titleStrengths, cancel);
-    if (cancelled()) return {matches: []};
+    if (cancelled()) return candidates;
   }
   if (parts.every(part => [...part].length >= 3)) {
     appendMessageHits('fragments', 'text : (' + parts.map(quote).join(' AND ') + ')', candidates, 2, titleStrengths, cancel);
-    if (cancelled()) return {matches: []};
+    if (cancelled()) return candidates;
   }
   if (words.length > 1) appendDistributedMessageHits(words, candidates, titleStrengths, cancel);
+  if (cancelled()) return candidates;
+  // Among chats not about the words themselves, together in one message is worth more than spread
+  // over a small chat, and that more than a passing mention in a large one.
+  for (const candidate of candidates.values()) {
+    if (!candidate.hit || candidate.score > 0) continue;
+    const hits = Math.max(candidate.wordHits ?? 0, candidate.fragmentHits ?? 0);
+    if (!isPassing(candidate.threadId, hits)) candidate.matchStrength += (hits > 0 ? 2 : 1) * words.length;
+    else if (hits === 0 && candidate.matchStrength === 1) {
+      // Every word came up at some time in a chat this large. It says less than a close meaning.
+      candidate.literal = false;
+      candidate.matchStrength = 0;
+      candidate.closeness = 0;
+    }
+  }
+  return candidates;
+}
+// Chats that have most of the words, for a search no chat has all words of.
+function appendMostWords(query, candidates, cancel) {
+  const words = neededWords([...new Set(query.trim().split(/\s+/))].slice(0, 20)).filter(part => /[\p{L}\p{N}]/u.test(part));
+  if (words.length < 3) return;
+  const found = new Map();
+  for (const word of words) {
+    for (const {threadId, rowid} of chatsWithWord(word)) {
+      if (cancel && Atomics.load(cancel, 0)) return;
+      const chat = found.get(threadId);
+      if (!chat) found.set(threadId, {count: 1, rowid});
+      else { chat.count++; chat.rowid ||= rowid; }
+    }
+  }
+  const thread = db.prepare('SELECT projectId, title, archived FROM threads WHERE threadId=?');
+  const document = db.prepare('SELECT messageId FROM documents WHERE rowid=?');
+  for (const [threadId, {count, rowid}] of found) {
+    if (count * 3 < words.length * 2 || candidates.has(threadId) || countOf(threadId) >= 100) continue;
+    const row = thread.get(threadId);
+    if (!row) continue;
+    candidates.set(threadId, {
+      threadId, updatedAt: threadMetadata.get(threadId)?.activityAt ?? '', score: 0,
+      literal: false, matchStrength: 0, closeness: count - words.length,
+      ...(rowid ? {hit: {rowid, ...document.get(rowid)}} : {name: {
+        threadId, ...row, archived: !!row.archived, source: 'user', snippet: row.title.slice(0, 240),
+        messageId: null, messageCreatedAt: null,
+      }}),
+    });
+  }
+}
+// Puts a word that is in no message or title right, from the words that are: the most used one
+// that a single letter makes of it. Null when there is nothing to put right.
+function corrected(query, cancel, projectId, allowedSet) {
+  if (allowedSet !== null) {
+    const ids = [...allowedSet];
+    if (ids.length === 0) return null;
+    const placeholders = ids.map(() => '?').join(',');
+    const docs = db.prepare(
+      'SELECT d.title, d.text FROM documents d JOIN threads t ON t.threadId=d.threadId WHERE d.threadId IN (' +
+        placeholders + ')' + (projectId === undefined ? '' : ' AND t.projectId=?'),
+    );
+    const rows = projectId === undefined ? docs.all(...ids) : docs.all(...ids, projectId);
+    const freq = new Map();
+    for (const row of rows) {
+      const seen = new Set();
+      for (const raw of tokens(fold(row.title + ' ' + row.text))) {
+        if (/^\p{L}{5,}$/u.test(raw) && !seen.has(raw)) {
+          seen.add(raw);
+          freq.set(raw, (freq.get(raw) ?? 0) + 1);
+        }
+      }
+    }
+    let correction = null;
+    const text = query.replace(/[\p{L}\p{N}\p{M}]+/gu, (typed) => {
+      const word = fold(typed);
+      if (!/^\p{L}{5,32}$/u.test(word)) return typed;
+      for (const term of freq.keys()) if (term.startsWith(word)) return typed;
+      let best = null;
+      for (const [term, doc] of freq) {
+        if (cancel && Atomics.load(cancel, 0)) return typed;
+        if (term.length > 32 || Math.abs(term.length - word.length) > 1 || (best && best.doc >= doc)) continue;
+        if (oneEdit(word, term)) best = {term, doc};
+      }
+      if (best) correction ??= best.term;
+      return best?.term ?? typed;
+    });
+    return correction && {text, correction};
+  }
+  const known = projectId === undefined
+    ? db.prepare('SELECT 1 FROM words WHERE words MATCH ? LIMIT 1')
+    : db.prepare(
+        'SELECT 1 FROM words JOIN documents d ON d.rowid=words.rowid JOIN threads t ON t.threadId=d.threadId' +
+        ' WHERE words MATCH ? AND t.projectId=? LIMIT 1',
+      );
+  const isKnown = (expr) => projectId === undefined ? known.get(expr) : known.get(expr, projectId);
+  const near = db.prepare('SELECT term, doc FROM temp.vocabulary WHERE term>=? AND term<?');
+  let correction = null;
+  const text = query.replace(/[\p{L}\p{N}\p{M}]+/gu, (typed) => {
+    const word = fold(typed);
+    if (!/^\p{L}{5,32}$/u.test(word) || isKnown(quote(word) + '*')) return typed;
+    let best = null;
+    for (const {term, doc} of near.iterate(word[0], word[0] + '\u{10FFFF}')) {
+      if (cancel && Atomics.load(cancel, 0)) return typed;
+      if (Math.abs(term.length - word.length) > 1 || (best && best.doc >= doc)) continue;
+      if (oneEdit(word, term) && (projectId === undefined || isKnown(quote(term)))) best = {term, doc};
+    }
+    if (best) correction ??= best.term;
+    return best?.term ?? typed;
+  });
+  return correction && {text, correction};
+}
+// Leaves only the chats in the requested project and allowed thread set, before the best are taken.
+function keepScope(candidates, projectId, allowedSet) {
+  if (allowedSet !== null) {
+    for (const threadId of candidates.keys()) {
+      if (!allowedSet.has(threadId)) candidates.delete(threadId);
+    }
+  }
+  if (projectId === undefined) return;
+  const project = db.prepare('SELECT projectId FROM threads WHERE threadId=?');
+  for (const threadId of candidates.keys()) {
+    if (project.get(threadId)?.projectId !== projectId) candidates.delete(threadId);
+  }
+}
+function keyword({query, limit, cursor, projectId, allowedThreadIds}, cancel) {
+  const allowedSet = allowedThreadIds === undefined ? null : new Set(allowedThreadIds);
+  if (allowedSet !== null && allowedSet.size === 0) return {matches: []};
+  const cancelled = () => cancel && Atomics.load(cancel, 0);
+  const candidates = findByWords(query, cancel);
+  keepScope(candidates, projectId, allowedSet);
+  if (!cancelled() && ![...candidates.values()].some(({literal}) => literal)) {
+    const fixed = corrected(query, cancel, projectId, allowedSet);
+    if (fixed && !cancelled()) {
+      for (const [threadId, candidate] of findByWords(fixed.text, cancel)) {
+        // A title keeps its own spelling of the word.
+        const correction = candidates.get(threadId)?.name?.titleCorrection ?? fixed.correction;
+        candidates.set(threadId, {...candidate, literal: false, corrected: {text: fixed.text, correction}});
+      }
+      keepScope(candidates, projectId, allowedSet);
+    }
+    if (![...candidates.values()].some(({matchStrength}) => matchStrength > 0)) {
+      appendMostWords(fixed?.text ?? query, candidates, cancel);
+    }
+    keepScope(candidates, projectId, allowedSet);
+  }
   if (cancelled()) return {matches: []};
+  const position = cursor?.names;
   const pageAfter = position && {
     ...position,
     literal: position.literal ?? candidates.get(position.threadId)?.literal ?? false,
     matchStrength: position.matchStrength ?? candidates.get(position.threadId)?.matchStrength ?? 1,
+    closeness: position.closeness ?? candidates.get(position.threadId)?.closeness,
   };
   return resultPage(candidates, query, limit, pageAfter);
 }
-function semantic(vector, limit, cancel) {
-  if (vectors === null) {
-    vectors = new Map(); byMessage.clear();
-    for (const row of db.prepare('SELECT id,messageId,vector FROM chunks WHERE vector IS NOT NULL').iterate()) remember(row);
+// What was said, for an agent: each chat's newest message with all the words, out of the chats it
+// may read. Ranking every message with a word found nearly everywhere takes seconds, so this goes
+// from the newest message back and says so (complete: false) when its time is up.
+function said({query, limit, projectId, threadIds, budgetMs}, cancel) {
+  const end = performance.now() + budgetMs;
+  const titleStrengths = new Map();
+  const candidates = namedCandidates(query, cancel, titleStrengths);
+  const own = db.prepare('SELECT rowid FROM documents WHERE threadId=?');
+  const rowsOf = threadIds => {
+    const rows = new Set();
+    for (const threadId of threadIds) for (const {rowid} of own.iterate(threadId)) rows.add(rowid);
+    return rows;
+  };
+  // The rows of the chats asked for, or undefined for every chat.
+  let asked;
+  if (projectId !== undefined || threadIds) {
+    const allowed = threadIds && new Set(threadIds);
+    const wanted = projectId === undefined
+      ? allowed
+      : new Set(db.prepare('SELECT threadId FROM threads WHERE projectId=?').all(projectId)
+          .map(row => row.threadId).filter(threadId => !allowed || allowed.has(threadId)));
+    for (const threadId of candidates.keys()) if (!wanted.has(threadId)) candidates.delete(threadId);
+    asked = rowsOf(wanted);
   }
+  const document = db.prepare('SELECT threadId, messageId, rowid FROM documents WHERE rowid=? AND createdAt IS NOT NULL');
+  let complete = true;
+  // Until visit says it has enough.
+  const newestFirst = (table, expression, rows, until, visit) => {
+    const hits = db.prepare(rows
+      ? 'SELECT rowid FROM ' + table + ' WHERE ' + table + ' MATCH ? ORDER BY rowid DESC'
+      : 'SELECT d.threadId, d.messageId, d.rowid FROM ' + table + ' JOIN documents d ON d.rowid = ' + table +
+        '.rowid WHERE ' + table + ' MATCH ? AND d.createdAt IS NOT NULL ORDER BY ' + table + '.rowid DESC');
+    let read = 0;
+    for (const hit of hits.iterate('text : (' + expression + ')')) {
+      if (++read % 256 === 0 && (performance.now() > until || (cancel && Atomics.load(cancel, 0)))) {
+        complete = false;
+        return;
+      }
+      const row = rows ? (rows.has(hit.rowid) ? document.get(hit.rowid) : undefined) : hit;
+      if (row && !row.messageId.startsWith(boardNotePrefix) && visit(row)) return;
+    }
+  };
+  const mark = priority => row => markMessageHit({...row, rank: 0}, candidates, priority, titleStrengths);
+  const lacking = () => complete && [...candidates.values()].filter(({hit}) => hit).length < limit;
+  const parts = [...new Set(query.trim().split(/\s+/))].slice(0, 20);
+  const words = neededWords(parts.filter(part => /[\p{L}\p{N}]/u.test(part))).map(part => quote(part) + '*');
+  if (words.length) newestFirst('words', words.join(' AND '), asked, end, mark(1));
+  // Only when the chats with all the words in one message are few: the words spread over a chat,
+  // then parts of words.
+  if (lacking() && words.length > 1) {
+    const some = db.prepare('SELECT count(*) AS count FROM (SELECT rowid FROM words WHERE words MATCH ? LIMIT 2000)');
+    const rarestFirst = words.map(word => ({word, count: some.get('text : ' + word).count}))
+      .sort((a, b) => a.count - b.count);
+    let matching;
+    for (const {word} of rarestFirst) {
+      const next = new Map();
+      const near = matching?.size <= 200 ? rowsOf(matching.keys()) : asked;
+      newestFirst('words', word, near, end, row => {
+        if (!next.has(row.threadId) && (!matching || matching.has(row.threadId)))
+          next.set(row.threadId, matching?.get(row.threadId) ?? row);
+        return next.size === matching?.size;
+      });
+      matching = next;
+      if (!matching.size) break;
+    }
+    for (const row of matching.values()) if (!candidates.get(row.threadId)?.hit) mark(3)(row);
+  }
+  if (lacking() && parts.every(part => [...part].length >= 3))
+    newestFirst('fragments', parts.map(quote).join(' AND '), asked, end, mark(2));
+  return {...resultPage(candidates, query, limit, undefined, true), ...(complete ? {} : {complete})};
+}
+async function semantic({vector, limit, projectId, allowedThreadIds}, cancel) {
+  const allowedSet = allowedThreadIds === undefined ? null : new Set(allowedThreadIds);
+  if (allowedSet !== null && allowedSet.size === 0) return [];
+  if (vectors !== null && vectors.dimensions !== vector.length) releaseVectors(false);
+  if (vectors === null) loading = loadVectors(vector.length);
+  // Loading goes on when this search is typed past: the next letter needs it too.
+  await loading;
+  if (vectors === null) return [];
   scheduleVectorRelease();
+  const allowedRowids = allowedSet === null
+    ? null
+    : new Set(
+        db.prepare(
+          'SELECT c.rowid FROM chunks c JOIN documents d ON d.messageId=c.messageId WHERE d.threadId IN (' +
+            [...allowedSet].map(() => '?').join(',') + ')',
+        ).all(...allowedSet).map((row) => row.rowid),
+      );
   const scored = [];
-  let count = 0, sum = 0, squares = 0;
-  for (const [id, row] of vectors) {
-    if (cancel && Atomics.load(cancel, 0)) return [];
-    if (row.messageId.startsWith(boardNotePrefix)) continue;
-    if(row.vector.length !== vector.length) continue;
-    let score = 0;
-    for(let i=0;i<vector.length;i++) score += vector[i]*row.vector[i];
-    count++; sum += score; squares += score*score;
-    if(score >= 0.725) scored.push({id,score});
+  const {dimensions, count, blocks, scales, rowids} = vectors;
+  const wanted = new Int8Array(dimensions);
+  const wantedScale = shrink(vector, wanted, 0);
+  let evaluated = 0, sum = 0, squares = 0;
+  for (let slot = 0; slot < count; slot++) {
+    if (slot % 1024 === 0 && cancel && Atomics.load(cancel, 0)) return [];
+    if (allowedRowids !== null && !allowedRowids.has(rowids[slot])) continue;
+    const block = blocks[Math.floor(slot / blockSlots)];
+    const at = (slot % blockSlots) * dimensions;
+    let total = 0;
+    for (let i = 0; i < dimensions; i++) total += wanted[i] * block[at + i];
+    const score = total * scales[slot] * wantedScale;
+    evaluated++; sum += score; squares += score*score;
+    if (score >= 0.69) scored.push({rowid: rowids[slot], score});
   }
-  // On the Mac index, unrelated queries topped out at 0.720 while relevant queries
-  // had hits above 0.725. Large indexes also require separation from the query's baseline.
-  const mean = count ? sum/count : 0;
-  const standsOut = count >= 200 ? mean + 3.5*Math.sqrt(Math.max(0, squares/count - mean*mean)) : 0;
+  // On the Mac index unrelated searches topped out at 0.720 while relevant ones had hits above 0.725.
+  // Some searches score lower throughout: there a hit counts from 0.69 when it stands out more than
+  // the best of as many random pieces would. A small index has no baseline to stand out from.
+  const mean = evaluated ? sum/evaluated : 0;
+  const spread = Math.sqrt(Math.max(0, evaluated ? squares/evaluated - mean*mean : 0));
+  const standsOut = evaluated >= 200 ? mean + 3.5*spread : 0;
+  const clearly = evaluated >= 200 ? mean + Math.max(3.5, Math.sqrt(2*Math.log(evaluated)))*spread : Infinity;
+  const enough = ({score}) => score >= standsOut && (score >= 0.725 || score >= clearly);
   const candidates = new Map();
-  const lookup = db.prepare('SELECT d.threadId FROM chunks c JOIN documents d ON d.messageId=c.messageId WHERE c.id=?');
-  for (const {id} of scored.filter(({score}) => score >= standsOut).sort((a,b) => b.score-a.score)) {
+  const lookup = db.prepare('SELECT d.threadId FROM chunks c JOIN documents d ON d.messageId=c.messageId WHERE c.rowid=?');
+  for (const {rowid, score} of scored.filter(enough).sort((a,b) => b.score-a.score)) {
     if (cancel && Atomics.load(cancel, 0)) return [];
-    const row = lookup.get(id);
+    const row = lookup.get(rowid);
     if (!row || candidates.has(row.threadId)) continue;
     candidates.set(row.threadId, {
-      id, threadId: row.threadId, score: 0, updatedAt: threadMetadata.get(row.threadId)?.activityAt ?? '',
+      rowid, threadId: row.threadId, score: 0, matchStrength: 0, closeness: Math.round(score * 50), updatedAt: threadMetadata.get(row.threadId)?.activityAt ?? '',
     });
   }
+  keepScope(candidates, projectId, allowedSet);
   const get = db.prepare('SELECT d.messageId,d.threadId,d.title,d.source,d.createdAt,c.text AS chunkText,t.projectId,t.archived' +
-    ' FROM chunks c JOIN documents d ON d.messageId=c.messageId JOIN threads t ON t.threadId=d.threadId WHERE c.id=?');
-  return [...candidates.values()].sort(compareCandidates).slice(0, limit).flatMap(({id,updatedAt}) => {
-    const row = get.get(id);
+    ' FROM chunks c JOIN documents d ON d.messageId=c.messageId JOIN threads t ON t.threadId=d.threadId WHERE c.rowid=?');
+  return [...candidates.values()].sort(compareCandidates).slice(0, limit).flatMap(({rowid,updatedAt,closeness}) => {
+    const row = get.get(rowid);
     if (!row) return [];
     return [{
-      matchStrength: 0,
+      matchStrength: 0, closeness,
       ...(updatedAt ? {activityAt: updatedAt} : {}),
       threadId:row.threadId,projectId:row.projectId,title:row.title,archived:!!row.archived,
       source:row.source,snippet:snippet(row.chunkText,''),messageId:row.messageId,messageCreatedAt:row.createdAt,
@@ -399,6 +760,7 @@ function removeThread(threadId) {
     forget(messageId);
     db.prepare('DELETE FROM chunks WHERE messageId=?').run(messageId);
   }
+  messageCounts?.delete(threadId);
   db.prepare('DELETE FROM documents WHERE threadId=?').run(threadId);
   db.prepare('DELETE FROM threads WHERE threadId=?').run(threadId);
 }
@@ -421,7 +783,8 @@ function upsertThread(t, keepModelMetadata) {
 }
 function run(op, input, cancel) {
   // An unlinked cache is reopened on the next operation; deleting it is always safe.
-  if (workerData.filename !== ':memory:' && !fs.existsSync(workerData.filename)) { db.close(); releaseVectors(false); open(); }
+  if (workerData.filename !== ':memory:' && !fs.existsSync(workerData.filename)) close();
+  if (db === null) open();
   switch(op) {
     case 'generation': return generation;
     case 'configure': return transaction(() => {
@@ -453,27 +816,48 @@ function run(op, input, cancel) {
         const old = db.prepare('SELECT text,updatedAt FROM documents WHERE messageId=?').get(d.messageId);
         if(old && (old.updatedAt > d.updatedAt || (old.text === d.text && old.updatedAt === d.updatedAt))) continue;
         forget(d.messageId);
+        if (!old) counted(d.threadId, 1);
         db.prepare('DELETE FROM chunks WHERE messageId=?').run(d.messageId);
-        for(let offset=0;offset<d.text.length;offset+=1320) {
+        const offsets = d.text.length ? [0] : [];
+        while (offsets.length && offsets[offsets.length - 1] + 1500 < d.text.length) offsets.push(offsets.length * 1320);
+        // The last piece first: the model gets the newest row first, so it starts at the beginning.
+        for (const offset of offsets.reverse()) {
           db.prepare('INSERT INTO chunks VALUES(?,?,?,?,NULL)').run(d.messageId+':'+offset,d.messageId,offset,d.text.slice(offset,offset+1500));
-          if(offset+1500>=d.text.length) break;
         }
         db.prepare('INSERT INTO documents VALUES(?,?,?,?,?,?,?) ON CONFLICT(messageId) DO UPDATE SET title=excluded.title,text=excluded.text,source=excluded.source,updatedAt=excluded.updatedAt').run(d.messageId,d.threadId,thread.title,d.text,d.source,d.createdAt,d.updatedAt);
       }
     });
-    case 'removeMessage': return transaction(() => { forget(input); db.prepare('DELETE FROM chunks WHERE messageId=?').run(input); db.prepare('DELETE FROM documents WHERE messageId=?').run(input); });
-    case 'pending': return db.prepare('SELECT c.id,c.text,d.title,d.updatedAt FROM chunks c JOIN documents d ON d.messageId=c.messageId WHERE c.vector IS NULL ORDER BY d.updatedAt DESC,c.offset LIMIT ?').all(input);
+    case 'removeMessages': return transaction(() => {
+      for (const messageId of input) {
+        const old = db.prepare('SELECT threadId FROM documents WHERE messageId=?').get(messageId);
+        if (!old) continue;
+        counted(old.threadId, -1);
+        forget(messageId);
+        db.prepare('DELETE FROM chunks WHERE messageId=?').run(messageId);
+        db.prepare('DELETE FROM documents WHERE messageId=?').run(messageId);
+      }
+    });
+    case 'pending': return db.prepare('SELECT c.id,c.text,d.title,d.updatedAt FROM chunks c INDEXED BY chunks_unread JOIN documents d ON d.messageId=c.messageId WHERE c.vector IS NULL ORDER BY c.rowid DESC LIMIT ?').all(input);
     case 'vectors': return transaction(() => { for(const v of input) {
       // A batch finishing after an edit/deletion cannot put stale vectors back.
-      const row = db.prepare('SELECT c.id,c.messageId FROM chunks c JOIN documents d ON d.messageId=c.messageId WHERE c.id=? AND d.updatedAt=? AND c.text=? AND d.title=?').get(v.id,v.updatedAt,v.text,v.title);
+      const row = db.prepare('SELECT c.rowid FROM chunks c JOIN documents d ON d.messageId=c.messageId WHERE c.id=? AND d.updatedAt=? AND c.text=? AND d.title=?').get(v.id,v.updatedAt,v.text,v.title);
       if(!row) continue;
       const data = new Float32Array(v.vector);
       const bytes = new Uint8Array(data.buffer);
       db.prepare('UPDATE chunks SET vector=? WHERE id=?').run(bytes,v.id);
-      if(vectors !== null) remember({...row,vector:bytes});
+      if(vectors !== null) remember(row.rowid,bytes);
     } });
-    case 'semantic': return { matches:semantic(input.vector,input.limit ?? 50,cancel) };
-    case 'stats': return db.prepare('SELECT count(*) AS totalChunks,count(vector) AS embeddedChunks FROM chunks').get();
+    case 'semantic': return semantic(input,cancel).then(matches => ({matches}));
+    case 'progress': return db.prepare("SELECT value FROM metadata WHERE key='progress'").get()?.value ?? '';
+    case 'saveProgress': db.prepare("INSERT INTO metadata VALUES('progress',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(input); return;
+    case 'emptyThreads': return db.prepare("SELECT threadId FROM threads t WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.threadId=t.threadId AND d.messageId<>'title:'||t.threadId)").all().map(row => row.threadId);
+    // Marked done with nothing in it: no search matches it, and it does not come up again.
+    case 'skipVector': db.prepare("UPDATE chunks SET vector=x'' WHERE id=?").run(input); return;
+    case 'stats': {
+      const {total} = db.prepare('SELECT count(*) AS total FROM chunks').get();
+      const {unread} = db.prepare('SELECT count(*) AS unread FROM chunks INDEXED BY chunks_unread WHERE vector IS NULL').get();
+      return {totalChunks: total, embeddedChunks: total - unread};
+    }
     case 'names': {
       const candidates = namedCandidates(input.query, cancel);
       if (cancel && Atomics.load(cancel, 0)) return {matches: []};
@@ -481,16 +865,24 @@ function run(op, input, cancel) {
       return {matches: resultPage(names, input.query, input.limit).matches};
     }
     case 'keyword': return keyword(input, cancel);
-    case 'cachedVectorCount': return vectors === null ? 0 : vectors.size;
+    case 'said': return said(input, cancel);
+    case 'cachedVectorCount': return vectors === null ? 0 : vectors.count;
     case 'count': return db.prepare("SELECT count(*) AS count FROM documents WHERE messageId NOT LIKE 'title:%'").get().count;
-    case 'rebuild': db.exec('DELETE FROM chunks; DELETE FROM documents; DELETE FROM threads;'); releaseVectors(false); threadMetadata.clear(); return;
+    case 'rebuild': db.exec("DELETE FROM chunks; DELETE FROM documents; DELETE FROM threads; DELETE FROM metadata WHERE key='progress';"); releaseVectors(false); threadMetadata.clear(); messageCounts = null; return;
     default: throw new Error('Unknown search operation');
   }
 }
 parentPort.on('message', ({id,op,input,cancel}) => {
   if (cancel && Atomics.load(cancel, 0)) return;
-  try { parentPort.postMessage({id,value:run(op,input,cancel)}); }
-  catch (error) { parentPort.postMessage({id,error}); }
+  const fail = (error) => {
+    try { discardDamaged(error); } catch {}
+    parentPort.postMessage({id,error});
+  };
+  try {
+    const value = run(op,input,cancel);
+    if (value instanceof Promise) value.then(value => parentPort.postMessage({id,value}), fail);
+    else parentPort.postMessage({id,value});
+  } catch (error) { fail(error); }
 });
 `;
 
@@ -501,6 +893,14 @@ const PendingChunk = Schema.Struct({
   updatedAt: Schema.String,
 });
 const VectorStats = Schema.Struct({ totalChunks: Schema.Number, embeddedChunks: Schema.Number });
+
+/** Words said in these chats: in every one when neither the project nor the ids are given. */
+export interface SaidSearch {
+  readonly query: string;
+  readonly limit: number;
+  readonly projectId?: ProjectId | undefined;
+  readonly threadIds?: ReadonlyArray<ThreadId> | undefined;
+}
 
 export interface OpenSearchIndexOptions {
   readonly vectorIdleTtlMs?: number;
@@ -566,7 +966,7 @@ export const openSearchIndex = Effect.fnUntraced(function* (
       }
       const id = ++nextId;
       const cancel =
-        op === "keyword" || op === "names" || op === "semantic"
+        op === "keyword" || op === "said" || op === "names" || op === "semantic"
           ? new Int32Array(new SharedArrayBuffer(4))
           : undefined;
       pending.set(id, (result) =>
@@ -593,8 +993,25 @@ export const openSearchIndex = Effect.fnUntraced(function* (
     storeVectors: (
       rows: ReadonlyArray<typeof PendingChunk.Type & { readonly vector: ReadonlyArray<number> }>,
     ) => request("vectors", rows).pipe(Effect.asVoid),
-    semantic: (vector: ReadonlyArray<number>, limit = 50) =>
-      request("semantic", { vector, limit }).pipe(
+    skipVector: (chunkId: string) => request("skipVector", chunkId).pipe(Effect.asVoid),
+    /** Text only the caller reads; it lives and dies with the index file. */
+    progress: request("progress").pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(Schema.String)),
+      Effect.mapError((cause) => new SearchIndexError({ cause })),
+    ),
+    saveProgress: (progress: string) => request("saveProgress", progress).pipe(Effect.asVoid),
+    /** Chats the index knows without a single message of theirs. */
+    emptyThreads: request("emptyThreads").pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(Schema.String))),
+      Effect.mapError((cause) => new SearchIndexError({ cause })),
+    ),
+    semantic: (
+      vector: ReadonlyArray<number>,
+      limit = 50,
+      projectId?: ProjectId,
+      allowedThreadIds?: ReadonlyArray<ThreadId>,
+    ) =>
+      request("semantic", { vector, limit, projectId, allowedThreadIds }).pipe(
         Effect.flatMap(Schema.decodeUnknownEffect(OrchestrationSearchThreadsResult)),
         Effect.mapError((cause) => new SearchIndexError({ cause })),
       ),
@@ -610,7 +1027,10 @@ export const openSearchIndex = Effect.fnUntraced(function* (
     }) => request("patchThreads", patch).pipe(Effect.asVoid),
     upsert: (documents: ReadonlyArray<SearchDocument>) =>
       request("documents", documents).pipe(Effect.asVoid),
-    removeMessage: (messageId: string) => request("removeMessage", messageId).pipe(Effect.asVoid),
+    removeMessage: (messageId: string) =>
+      request("removeMessages", [messageId]).pipe(Effect.asVoid),
+    removeMessages: (messageIds: ReadonlyArray<string>) =>
+      request("removeMessages", messageIds).pipe(Effect.asVoid),
     names: (query: string, limit = 50) =>
       request("names", { query, limit }).pipe(
         Effect.flatMap(Schema.decodeUnknownEffect(OrchestrationSearchThreadsResult)),
@@ -618,8 +1038,19 @@ export const openSearchIndex = Effect.fnUntraced(function* (
       ),
     updateActivity: (input: Pick<SearchThread, "threadId" | "activityAt" | "firstUserMessageId">) =>
       request("activity", input).pipe(Effect.asVoid),
-    keyword: (query: string, limit = 50, cursor?: OrchestrationSearchThreadsInput["cursor"]) =>
-      request("keyword", { query, limit, cursor }).pipe(
+    keyword: (
+      query: string,
+      limit = 50,
+      cursor?: OrchestrationSearchThreadsInput["cursor"],
+      projectId?: ProjectId,
+      allowedThreadIds?: ReadonlyArray<ThreadId>,
+    ) =>
+      request("keyword", { query, limit, cursor, projectId, allowedThreadIds }).pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(OrchestrationSearchThreadsResult)),
+        Effect.mapError((cause) => new SearchIndexError({ cause })),
+      ),
+    said: (input: SaidSearch & { readonly budgetMs: number }) =>
+      request("said", input).pipe(
         Effect.flatMap(Schema.decodeUnknownEffect(OrchestrationSearchThreadsResult)),
         Effect.mapError((cause) => new SearchIndexError({ cause })),
       ),

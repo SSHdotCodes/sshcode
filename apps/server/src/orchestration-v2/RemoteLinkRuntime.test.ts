@@ -6,7 +6,11 @@ import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 
 import { InvalidLinkInviteError } from "../link/inviteUrl.ts";
-import { alwaysOffLinkRequireGate, type LinkRuntimeService } from "../link/LinkRuntime.ts";
+import {
+  alwaysOffLinkRequireGate,
+  LinkRuntimeError,
+  type LinkRuntimeService,
+} from "../link/LinkRuntime.ts";
 import { LinkRemoteStoreError, type LinkInbox } from "../link/LinkRemoteStore.ts";
 import { makeRemoteLinkMessageSeam, makeRuntimeTransport } from "./RemoteLinkRuntime.ts";
 import type { RemoteLinkServiceShape } from "./RemoteLinkService.ts";
@@ -88,7 +92,7 @@ it.effect("keeps held messages in L4's store and tells paste errors apart", () =
         Effect.sync(() => {
           inbox = next;
         }),
-      acceptInvite: () => Effect.fail(new InvalidLinkInviteError({ message: "bad" })),
+      redeemInvite: () => Effect.fail(new InvalidLinkInviteError({ message: "bad" })),
     } as Partial<LinkRuntimeService> as LinkRuntimeService;
     const transport = makeRuntimeTransport({ runtime, requireGate: alwaysOffLinkRequireGate });
     assert.isUndefined(yield* transport.loadState(linkId));
@@ -104,14 +108,7 @@ it.effect("keeps held messages in L4's store and tells paste errors apart", () =
     assert.deepEqual((yield* transport.loadState(linkId))?.held, held);
     yield* transport.saveState(linkId, undefined);
     assert.isUndefined(inbox);
-    const pasted = yield* Effect.flip(
-      transport.pasteInvite({
-        linkId,
-        threadId: ThreadId.make("own"),
-        inviteUrl: "http://x",
-        facts: { t: "facts", rev: 1, name: "A", working: false },
-      }),
-    );
+    const pasted = yield* Effect.flip(transport.pasteInvite("http://x"));
     assert.instanceOf(pasted, ThreadLinkError);
     assert.equal(pasted.reason, "invite-invalid");
     // Without L3's host seam an invite explains what is missing.
@@ -140,5 +137,25 @@ it.effect("a failed inbox write leaves a held message eligible for retry", () =>
       }),
     );
     assert.isUndefined(yield* transport.loadState(linkId));
+  }),
+);
+
+it.effect.each([
+  new LinkRemoteStoreError({ reason: "io", message: "Disk full" }),
+  new LinkRuntimeError({ reason: "outbox-full", message: "Too many" }),
+])("a message this computer did not keep says so, not that the link has ended: %s", (error) =>
+  Effect.gen(function* () {
+    const runtime = {
+      sendMessage: () => Effect.fail(error),
+    } as Partial<LinkRuntimeService> as LinkRuntimeService;
+    const transport = makeRuntimeTransport({ runtime, requireGate: alwaysOffLinkRequireGate });
+    const failed = yield* transport
+      .send({
+        linkId,
+        frame: { t: "msg", id: "m1", text: "Hi", sentAt: "2026-12-24T20:00:00.000Z" },
+      })
+      .pipe(Effect.flip);
+    assert.include(failed.message, "Not sent");
+    assert.notInclude(failed.message, "ended");
   }),
 );

@@ -7,8 +7,9 @@ import {
   type ComponentProps,
   type CSSProperties,
 } from "react";
-import { ChatCanvasContext } from "./ChatCanvasContext";
+import { ChatCanvasContext, type ReportedDetailsCard } from "./ChatCanvasContext";
 import {
+  detailsCardMeetsMascot,
   laneDetailsCard,
   resolveChatCanvasLayout,
   type ChatCanvasPreview,
@@ -65,9 +66,9 @@ export function ChatCanvas({
   const [preview, setPreview] = useState<ChatCanvasPreview | null>(null);
   const [details, setDetails] = useState({ card: lastCanvas.detailsCard, reported: false });
   const detailsCard = details.card;
-  const reportDetailsCard = useCallback((next: DetailsCard | "measuring") => {
+  const reportDetailsCard = useCallback((next: ReportedDetailsCard | null) => {
     setDetails((current) => {
-      const card = next === "measuring" ? current.card : next;
+      const card = next && { ...next, bottom: next.bottom ?? current.card?.bottom ?? 0 };
       return current.reported &&
         current.card?.left === card?.left &&
         current.card?.right === card?.right &&
@@ -192,6 +193,7 @@ export function ChatCanvas({
       registerTimeline,
       reportDetailsCard,
       detailsCardTopInset: findBar?.bottom ?? 0,
+      mascotCovered: detailsCardMeetsMascot(detailsCard, container),
     };
   }, [
     measurements,

@@ -22,7 +22,6 @@ interface DiffPanelStoreState {
   selectLatestTurn: (ref: ScopedThreadRef) => void;
   selectTurn: (ref: ScopedThreadRef, turnId: RunId, filePath?: string) => void;
   reconcileTurnSelection: (ref: ScopedThreadRef, availableTurnIds: ReadonlyArray<RunId>) => void;
-  removeThread: (ref: ScopedThreadRef) => void;
 }
 
 function normalizeBaseRef(baseRef: string | null): string | null {
@@ -117,17 +116,6 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
               [threadKey]: { ...previous, turnId: latestTurnId },
             },
           };
-        }),
-      removeThread: (ref) =>
-        set((state) => {
-          const threadKey = scopedThreadKey(ref);
-          if (!(threadKey in state.byThreadKey) && !(threadKey in state.branchBaseRefByThreadKey)) {
-            return state;
-          }
-          const { [threadKey]: _removed, ...byThreadKey } = state.byThreadKey;
-          const { [threadKey]: _removedBaseRef, ...branchBaseRefByThreadKey } =
-            state.branchBaseRefByThreadKey;
-          return { byThreadKey, branchBaseRefByThreadKey };
         }),
     }),
     {

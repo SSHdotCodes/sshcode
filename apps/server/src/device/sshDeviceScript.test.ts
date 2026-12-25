@@ -47,6 +47,37 @@ it.effect("preserves shell metacharacters and newlines in remote arguments", () 
   }),
 );
 
+it.effect("a damaged hub file never makes a stop end anything but a hub", () =>
+  Effect.gen(function* () {
+    if ((yield* HostProcess.Platform) === "win32") return;
+    yield* Effect.promise(async () => {
+      const home = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-remote-hub-"));
+      try {
+        const state = NodePath.join(home, ".t3/device/hosts/one");
+        await NodeFSP.mkdir(state, { recursive: true });
+        const script = NodePath.join(home, "stop.cjs");
+        // The group of process 1 is every process of this user: signals are only written down.
+        await NodeFSP.writeFile(
+          script,
+          `const sent = []; process.kill = (pid, signal) => { sent.push([pid, signal]); throw Object.assign(new Error(), { code: "ESRCH" }); };
+process.on("exit", () => console.log(JSON.stringify(sent)));
+${remoteDeviceScript("one", "stop")}`,
+        );
+        for (const pid of [1, 0, -1]) {
+          const hub = { owner: "one", pid, port: "", entryPath: "" };
+          await NodeFSP.writeFile(NodePath.join(state, "hub.json"), JSON.stringify(hub));
+          const result = await exec(process.execPath, [script], {
+            env: { ...process.env, HOME: home },
+          });
+          expect(JSON.parse(result.stdout), `pid ${pid}`).toEqual([]);
+        }
+      } finally {
+        await NodeFSP.rm(home, { recursive: true, force: true });
+      }
+    });
+  }),
+);
+
 describe("remote helper lifecycle", () => {
   it.effect("reuses its own healthy helpers and stops only its own runtime", () =>
     Effect.gen(function* () {

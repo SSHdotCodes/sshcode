@@ -1,5 +1,6 @@
 import type { ProviderOptionDescriptor } from "@t3tools/contracts";
 
+import { formatModelSlugName } from "@t3tools/shared/model";
 import { pickerNameFromId } from "@t3tools/shared/modelPickerRelease";
 
 /** Label a saved pick when its exact row disappeared. Never add it back to the menu. */
@@ -11,16 +12,40 @@ export function retainedModelDisplay(
   return undefined;
 }
 
+/** What can follow a model after a colon: a size, a build, a gateway's variant or an effort. */
+const MODEL_TAG =
+  /^(?:latest|cloud|instruct|free|beta|extended|thinking|online|nitro|floor|tee|none|minimal|low|medium|high|xhigh|max|(?:e|\d+x)?\d+(?:\.\d+)?[bm](?:[-_.].*)?|q\d.*|fp\d.*|bf16)$/i;
+export const isModelTag = (text: string) => MODEL_TAG.test(text);
+
+/**
+ * The model in an id that names its route or a tag. The last part of `custom:lab:glm-5.3` is the
+ * model; in `gpt-oss:20b`, as Ollama names every model, it only says which build of the one before.
+ */
+export function modelOfId(id: string): string {
+  const parts = id.split("/").at(-1)!.split(":");
+  let model = parts.pop()!;
+  let tags = "";
+  while (parts.length > 0 && isModelTag(model)) {
+    if (model.toLowerCase() !== "latest") tags = `-${model}${tags}`;
+    model = parts.pop()!;
+  }
+  return model + tags;
+}
+
 /** Match the readable picker label when a harness returns an id or a host note. */
 export function modelDisplayLabel(name: string) {
   const label = name.replace(/\s+\([^()]*\bhosted\)$/i, "");
   if (!/^[\w./:-]+$/.test(label) || !/[-_]/.test(label) || /[A-Z]/.test(label)) return label;
-  const id = label
-    .split(/[/:]/)
-    .at(-1)!
+  const id = modelOfId(label)
     .replace(/^zai-(?=glm-)/, "")
     .replace(/[._]/g, "-");
   return pickerNameFromId(id) || label;
+}
+
+/** The name of a model no account lists any more, read from its id without the gateway's part. */
+export function goneModelName(slug: string) {
+  const id = /^[\w.:/@+-]+$/.test(slug) ? slug.split("/").at(-1) || slug : slug;
+  return modelDisplayLabel(formatModelSlugName(id));
 }
 
 function stripLeadingQualifier(value: string, qualifier: string | null | undefined): string {

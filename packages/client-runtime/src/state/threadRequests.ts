@@ -266,6 +266,26 @@ export function carryDisplacedCustomAnswerIntoPrompt(
   return prompt === customAnswer ? prompt : appendUnsentAnswers(prompt, [customAnswer ?? ""]);
 }
 
+/** Well inside the ten minutes the server waits before it answers a question itself. */
+const KEEP_QUESTION_OPEN_EVERY_MS = 2 * 60_000;
+
+/**
+ * Whether work on a question card (a pick, a typed letter, opening its chat) should tell the
+ * server to start its wait over. A card answered soon after it appears never needs it.
+ */
+export function shouldKeepQuestionOpen(
+  request: Pick<ThreadPendingUserInput, "createdAt" | "questions" | "responseCapability">,
+  lastKeptOpenAt: number | undefined,
+  now: number,
+): boolean {
+  return (
+    request.responseCapability !== "not_resumable" &&
+    !request.questions.some((question) => question.waitsForUser === true) &&
+    now - Math.max(Date.parse(request.createdAt), lastKeptOpenAt ?? 0) >=
+      KEEP_QUESTION_OPEN_EVERY_MS
+  );
+}
+
 /**
  * Stop cancels an open question and a provider timeout expires it; neither sends
  * the typed answers, so they go back into the thread draft after whatever is

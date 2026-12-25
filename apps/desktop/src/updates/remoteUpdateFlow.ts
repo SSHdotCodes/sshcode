@@ -62,7 +62,7 @@ export function nextRemoteDesktopUpdateStep(
     return {
       action: "done",
       outcome: "failed",
-      reason: `Update ${state.notAppliedVersion} did not apply on this machine. Retry it from the desktop app there.`,
+      reason: `Update ${state.notAppliedVersion} was not installed on this computer. Try again from the desktop app there.`,
     };
   }
   // Mirror installDownloadedUpdate's own admission rule exactly, so the run

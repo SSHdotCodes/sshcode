@@ -73,13 +73,19 @@ function writableQueryFamily<A, E>(
     readonly input: PullRequestRef;
   }) => Atom.Atom<AsyncResult.AsyncResult<A, E>>,
 ) {
-  const writable = Atom.family((source: Atom.Atom<AsyncResult.AsyncResult<A, E>>) =>
-    Atom.writable(
+  const writable = Atom.family((source: Atom.Atom<AsyncResult.AsyncResult<A, E>>) => {
+    const answers = new WeakMap<AtomRegistry.AtomRegistry, A>();
+    return Atom.writable(
       (get) => {
         const result = get(source);
-        if (result._tag === "Success" && !result.waiting) return result;
         const previous = get.self<AsyncResult.AsyncResult<A, E>>();
         const value = Option.flatMap(previous, AsyncResult.value);
+        if (result._tag === "Success" && !result.waiting) {
+          // Without a connection the query repeats its last answer, which lacks edits made since.
+          const repeated = answers.get(get.registry) === result.value;
+          answers.set(get.registry, result.value);
+          if (!repeated) return result;
+        }
         if (Option.isNone(value)) return result;
         return result._tag === "Failure"
           ? AsyncResult.failureWithPrevious(result.cause, { previous, waiting: result.waiting })
@@ -87,8 +93,8 @@ function writableQueryFamily<A, E>(
       },
       (context, value: AsyncResult.AsyncResult<A, E>) => context.setSelf(value),
       (refresh) => refresh(source),
-    ).pipe(Atom.setIdleTTL(5 * 60_000)),
-  );
+    ).pipe(Atom.setIdleTTL(5 * 60_000));
+  });
   return ({
     environmentId,
     input: { projectId, host, repository, number, allowStale },
@@ -405,7 +411,14 @@ export function createPullRequestEnvironmentAtoms<R, E>(
                     cause instanceof Error ? cause.message : "Could not choose a merge method.",
                 }),
             });
-            preparedInput = { ...actionInput, mergeMethod };
+            preparedInput = {
+              ...actionInput,
+              mergeMethod,
+              // The commit that was just found ready to merge, not one pushed in between.
+              ...(actionInput.expectedHeadSha === undefined && detail.headSha
+                ? { expectedHeadSha: detail.headSha }
+                : {}),
+            };
           }
           return yield* routedRequest(WS_METHODS.pullRequestsRunAction, preparedInput);
         }),

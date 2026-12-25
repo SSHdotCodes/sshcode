@@ -1,13 +1,16 @@
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { DEFAULT_AGENT_BEHAVIOR, ThreadId, type AgentBehaviorLevels } from "@t3tools/contracts";
 import { registerAgentBehavior } from "@t3tools/provider-core/server/orchestrationInstructions";
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import * as ChatControls from "./chatControls.ts";
@@ -101,6 +104,58 @@ describe("chat controls store", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("saves a busy server's activity once a minute and a person's choice at once", () =>
+    Effect.gen(function* () {
+      const saves = yield* Queue.unbounded<string>();
+      const storage = FileSystem.layerNoop({
+        readFileString: () => Effect.succeed('{"version":1,"threads":{}}'),
+        writeFileString: (_path, content) => Queue.offer(saves, content).pipe(Effect.asVoid),
+        rename: () => Effect.void,
+      });
+      const { store, load } = make();
+      yield* load.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            storage,
+            NodePath.layer,
+            Layer.succeed(ServerConfig.ServerConfig, {
+              stateDir: "/isolated",
+            } as ServerConfig.ServerConfig["Service"]),
+          ),
+        ),
+      );
+      const turnStarts = (at: string) => store.observeActivity(THREAD, [at]);
+      for (let second = 10; second < 40; second += 1) {
+        turnStarts(`2026-12-24T12:00:${second}.000Z`);
+        yield* TestClock.adjust("1 second");
+      }
+      expect(yield* Queue.size(saves)).toBe(0);
+      yield* TestClock.adjust("30 seconds");
+      expect(yield* Queue.take(saves)).toContain("2026-12-24T12:00:39.000Z");
+
+      turnStarts("2026-12-24T12:05:00.000Z");
+      yield* store.command({ action: "subagents", threadId: THREAD, enabled: false });
+      const chosen = yield* Queue.take(saves);
+      expect(chosen).toContain('"subagents":false');
+      expect(chosen).toContain("2026-12-24T12:05:00.000Z");
+      yield* TestClock.adjust("10 minutes");
+      expect(yield* Queue.size(saves)).toBe(0);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("a notice put back untold is due again, unless the switch went back meanwhile", () =>
+    Effect.gen(function* () {
+      const chatControls = make().store;
+      yield* chatControls.command({ action: "subagents", threadId: THREAD, enabled: false });
+      chatControls.takeSubagentNotice(THREAD, true)!();
+      const putBack = chatControls.takeSubagentNotice(THREAD, true);
+      expect(putBack).not.toBeNull();
+      yield* chatControls.command({ action: "subagents", threadId: THREAD, enabled: true });
+      putBack!();
+      expect(chatControls.takeSubagentNotice(THREAD, true)).toBeNull();
+    }),
+  );
+
   it.effect("announces re-enabled subagents once, only after an off-to-on transition", () =>
     Effect.gen(function* () {
       const chatControls = make().store;
@@ -115,6 +170,66 @@ describe("chat controls store", () => {
       yield* chatControls.command({ action: "subagents", threadId: THREAD, enabled: true });
       expect(chatControls.consumeSubagentNotice(THREAD, true)).toBe(false);
     }),
+  );
+
+  it.effect("a new turn encodes its own chat again, not every chat there ever was", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-controls-size-" });
+      const config = Layer.succeed(ServerConfig.ServerConfig, {
+        stateDir,
+      } as ServerConfig.ServerConfig["Service"]);
+      const threads = Object.fromEntries(
+        Array.from({ length: 500 }, (_, index) => [
+          `chat-${index}`,
+          { days: ["2026-11-03", "2026-11-04"], lastActiveAt: "2026-11-04T15:00:00.000Z" },
+        ]),
+      );
+      yield* fs.writeFileString(
+        `${stateDir}/chat-controls.json`,
+        JSON.stringify({ version: 1, threads }),
+      );
+      const saves = yield* Queue.unbounded<string>();
+      const watched = Layer.succeed(FileSystem.FileSystem, {
+        ...fs,
+        writeFileString: (path, text, options) =>
+          fs
+            .writeFileString(path, text, options)
+            .pipe(Effect.andThen(Queue.offer(saves, text)), Effect.asVoid),
+      });
+      const { store, load } = make();
+      yield* load.pipe(Effect.provide(Layer.merge(config, watched)));
+      // A turn is saved within the minute.
+      yield* TestClock.adjust("1 minute").pipe(
+        Effect.andThen(TestClock.withLive(Effect.sleep("5 millis"))),
+        Effect.forever,
+        Effect.forkScoped,
+      );
+      store.observeActivity("chat-7", ["2026-11-05T15:00:00.000Z"]);
+      yield* Queue.take(saves);
+
+      const stringify = vi.spyOn(JSON, "stringify");
+      yield* Effect.addFinalizer(() => Effect.sync(() => stringify.mockRestore()));
+      store.observeActivity("chat-8", ["2026-11-06T15:00:00.000Z"]);
+      const saved = yield* Queue.take(saves);
+      const encoded = stringify.mock.results.map((result) => String(result.value)).join("");
+      expect(encoded).toContain("2026-11-06");
+      expect(encoded.length).toBeLessThan(1_000);
+      expect(JSON.parse(saved)).toEqual({
+        version: 1,
+        threads: {
+          ...threads,
+          "chat-7": {
+            days: ["2026-11-03", "2026-11-04", "2026-11-05"],
+            lastActiveAt: "2026-11-05T15:00:00.000Z",
+          },
+          "chat-8": {
+            days: ["2026-11-03", "2026-11-04", "2026-11-06"],
+            lastActiveAt: "2026-11-06T15:00:00.000Z",
+          },
+        },
+      });
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect(

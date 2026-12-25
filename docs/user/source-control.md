@@ -138,7 +138,11 @@ make your first commit before pushing.
 ## Create a pull request
 
 Use a thread's Git actions to commit, push, and create a pull request. SSHCode can generate commit
-messages, review titles, and descriptions from your changes.
+messages, review titles, and descriptions from your changes. When no model can write a review's
+text, for example at a usage limit, it is taken from the commits; you can edit it afterwards.
+
+When the branch got new commits elsewhere, **Commit & push** takes them first. If they change the
+same files as you did, your commit is made but not pushed, and the two need a merge or rebase.
 
 An existing fork PR can appear beside the branch even if you pushed without setting an upstream.
 If its badge is missing because several remotes hold that branch, set the branch's upstream to
@@ -152,6 +156,9 @@ uses the project's instructions and recent commit subjects.
 Open **Pull requests** to review changes and comments, request reviewers, check out a branch,
 or merge. You can edit review titles and descriptions and your own comments where the host allows it.
 GitLab calls these merge requests.
+
+On GitHub, a merge takes the commits the page shows. If the branch got others since, the merge is
+refused and the page reads them. A review stays with the commit it was written on.
 
 On mobile, **Pull requests** lists reviews across your connected environments. Open a review
 to read its description, activity, commits, and changed files. Line comments stay as drafts
@@ -281,7 +288,8 @@ conflict. Threads in a project that watch the same pull request share one check.
 first asks whether anything changed and reads the pull request only when it did, which keeps
 watching inside GitHub's rate limit. Comments from your own account do not wake it. Watching ends
 when the pull request merges or closes, after 10 wakes in a row that bring only comments, after 8
-failed reads in a row, or when you press Stop on the thread. A rate limit only pauses watching.
+failed reads in a row, or when you press Stop on the thread. A rate limit only pauses watching, and
+so does being offline for up to a day.
 Settling or archiving a thread also ends all its watches. Unsettle the thread before starting a new
 watch. Subagents cannot watch pull requests; the thread that delegated to them does. To start or stop
 it yourself, use the row menu in the **Linked pull requests** panel. In the thread details card, a

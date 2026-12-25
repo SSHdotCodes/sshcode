@@ -6,6 +6,7 @@ import {
   type ChatAttachment,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import {
@@ -15,6 +16,7 @@ import {
   resolveAttachmentPath,
 } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
+import { IMAGE_TYPE_HEADER_BYTES, sniffImageMimeType } from "../imageMime.ts";
 
 export class AttachmentClaimError extends Schema.TaggedError<AttachmentClaimError>()(
   "AttachmentClaimError",
@@ -52,6 +54,18 @@ export const releaseClaimedAttachments = Effect.fn("AttachmentClaims.releaseClai
   },
 );
 
+/** A stored picture's type by its first bytes; null when they are no picture a provider takes. */
+const storedImageMimeType = (path: string) =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const file = yield* fileSystem.open(path, { flag: "r" });
+    const header = yield* file.readAlloc(IMAGE_TYPE_HEADER_BYTES);
+    return Option.isSome(header) ? sniffImageMimeType(header.value) : null;
+  }).pipe(
+    Effect.scoped,
+    Effect.orElseSucceed(() => null),
+  );
+
 /**
  * Claims pending uploads into the target thread's attachment store before the
  * command enters the orchestrator: verifies the staged file, copies it under a
@@ -71,7 +85,7 @@ export const claimPendingAttachments = Effect.fn("AttachmentClaims.claimPendingA
       input.attachments.length
     ) {
       return yield* new AttachmentClaimError({
-        message: "Duplicate attachment ids are not allowed.",
+        message: "The same attachment is in this message twice. Remove one of them.",
       });
     }
     if (!input.attachments.some(attachmentIsPendingUpload)) {
@@ -94,21 +108,21 @@ export const claimPendingAttachments = Effect.fn("AttachmentClaims.claimPendingA
           });
           if (!claim.ok) {
             return yield* new AttachmentClaimError({
-              message: `Attachment '${attachment.name}' cannot be sent: ${claim.reason}.`,
+              message: `"${attachment.name}" was not sent: its upload is gone. Attach it again.`,
             });
           }
           const info = yield* fileSystem.stat(claim.currentPath).pipe(
             Effect.mapError(
               (cause) =>
                 new AttachmentClaimError({
-                  message: `Attachment '${attachment.name}' cannot be sent: attachment not found.`,
+                  message: `"${attachment.name}" was not sent: its upload is gone. Attach it again.`,
                   cause,
                 }),
             ),
           );
           if (Number(info.size) !== attachment.sizeBytes) {
             return yield* new AttachmentClaimError({
-              message: `Attachment '${attachment.name}' cannot be sent: stored size does not match.`,
+              message: `"${attachment.name}" was not sent: it did not arrive whole. Attach it again.`,
             });
           }
           let original =
@@ -131,7 +145,7 @@ export const claimPendingAttachments = Effect.fn("AttachmentClaims.claimPendingA
               }
             }
           }
-          const normalized: ChatAttachment = {
+          const declared: ChatAttachment = {
             ...attachment,
             id: ChatAttachmentId.make(claim.finalId),
             mimeType: attachment.mimeType.toLowerCase(),
@@ -146,19 +160,30 @@ export const claimPendingAttachments = Effect.fn("AttachmentClaims.claimPendingA
           };
           const expectedPath = resolveAttachmentPath({
             attachmentsDir: serverConfig.attachmentsDir,
-            attachment: normalized,
+            attachment: declared,
           });
           if (expectedPath !== claim.finalPath) {
             return yield* new AttachmentClaimError({
-              message: `Attachment '${attachment.name}' cannot be sent: attachment type does not match the upload.`,
+              message: `"${attachment.name}" was not sent: it is another kind of file than it was named. Attach it again.`,
             });
           }
+          // Pictures saved from the web are often a JPEG or WebP named ".png". A model refuses one
+          // sent under the wrong type, and with it every later request that carries the chat.
+          const imageMimeType =
+            attachment.type === "image" ? yield* storedImageMimeType(claim.currentPath) : null;
+          const normalized: ChatAttachment =
+            imageMimeType === null ? declared : { ...declared, mimeType: imageMimeType };
+          const finalPath =
+            resolveAttachmentPath({
+              attachmentsDir: serverConfig.attachmentsDir,
+              attachment: normalized,
+            }) ?? claim.finalPath;
           const copyClaimedFile = (source: string, destination: string) =>
             fileSystem.copyFile(source, destination).pipe(
               Effect.mapError(
                 (cause) =>
                   new AttachmentClaimError({
-                    message: `Failed to claim attachment '${attachment.name}' for this thread.`,
+                    message: `"${attachment.name}" could not be saved. Check that this computer's disk is not full, then try again.`,
                     cause,
                   }),
               ),
@@ -167,8 +192,8 @@ export const claimPendingAttachments = Effect.fn("AttachmentClaims.claimPendingA
           // A copy, not a hard link: an agent editing the delivered file must
           // not mutate the retry source. Register each destination before its
           // uninterruptible copy settles so rollback also removes partial files.
-          claimedPaths.push(claim.finalPath);
-          yield* copyClaimedFile(claim.currentPath, claim.finalPath);
+          claimedPaths.push(finalPath);
+          yield* copyClaimedFile(claim.currentPath, finalPath);
           if (original && claim.currentOriginalPath && claim.finalOriginalPath) {
             claimedPaths.push(claim.finalOriginalPath);
             yield* copyClaimedFile(claim.currentOriginalPath, claim.finalOriginalPath);

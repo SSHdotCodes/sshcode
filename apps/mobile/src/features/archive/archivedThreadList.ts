@@ -26,12 +26,11 @@ function archiveTimestamp(thread: EnvironmentThreadShell): number {
   return Number.isNaN(timestamp) ? 0 : timestamp;
 }
 
-function matchesTerms(
-  values: ReadonlyArray<string | null>,
-  terms: ReadonlyArray<string>,
-): boolean {
+function matchesTerms(values: ReadonlyArray<string | null>, terms: ReadonlyArray<string>): boolean {
   if (terms.length === 0) return true;
-  const haystack = foldSearchText(values.filter((value): value is string => value !== null).join(" "));
+  const haystack = foldSearchText(
+    values.filter((value): value is string => value !== null).join(" "),
+  );
   return terms.every((term) => haystack.includes(term));
 }
 

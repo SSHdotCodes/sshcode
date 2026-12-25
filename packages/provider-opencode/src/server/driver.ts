@@ -53,6 +53,7 @@ import {
   loadOpenCode2Workspace,
   makeOpenCode2ModelLoader,
   makePendingOpenCodeProvider,
+  nameBrokenOpenCodeConfig,
   openCode2CommandsToServerProviderSlashCommands,
   openCode2SkillsToServerProviderSkills,
   openCodeSkillsToServerProviderSkills,
@@ -350,7 +351,7 @@ export const OpenCodeDriver: ProviderDriver<
             new ProviderDriverError({
               driver: DRIVER_KIND,
               instanceId,
-              detail: "Failed to build OpenCode orchestration adapter.",
+              detail: "SSHCode could not set up OpenCode. It tries again by itself.",
               cause,
             }),
         ),
@@ -388,6 +389,20 @@ export const OpenCodeDriver: ProviderDriver<
         ),
       });
       let catalogGeneration = 0;
+      const configDir = pathService.resolve(
+        host.paths.cwd,
+        processEnv.XDG_CONFIG_HOME || pathService.join(home, ".config"),
+        "opencode",
+      );
+      const configFiles = [
+        pathService.join(configDir, "opencode.json"),
+        pathService.join(configDir, "opencode.jsonc"),
+        ...(processEnv.OPENCODE_CONFIG?.trim()
+          ? [pathService.resolve(host.paths.cwd, processEnv.OPENCODE_CONFIG.trim())]
+          : []),
+        pathService.join(host.paths.cwd, "opencode.json"),
+        pathService.join(host.paths.cwd, "opencode.jsonc"),
+      ];
       const openCode2CatalogStatKey =
         isLocalBinary && binaryStatKey !== undefined
           ? Effect.gen(function* () {
@@ -404,24 +419,13 @@ export const OpenCodeDriver: ProviderDriver<
                 processEnv.XDG_DATA_HOME || pathService.join(home, ".local", "share"),
                 "opencode",
               );
-              const configDir = pathService.resolve(
-                host.paths.cwd,
-                processEnv.XDG_CONFIG_HOME || pathService.join(home, ".config"),
-                "opencode",
-              );
               const dbPath = pathService.resolve(dataDir, dbFilename);
               const paths = [
                 dbPath,
                 `${dbPath}-wal`,
                 pathService.join(dataDir, "auth.json"),
-                pathService.join(configDir, "opencode.json"),
-                pathService.join(configDir, "opencode.jsonc"),
                 pathService.join(configDir, "config.json"),
-                ...(processEnv.OPENCODE_CONFIG?.trim()
-                  ? [pathService.resolve(host.paths.cwd, processEnv.OPENCODE_CONFIG.trim())]
-                  : []),
-                pathService.join(host.paths.cwd, "opencode.json"),
-                pathService.join(host.paths.cwd, "opencode.jsonc"),
+                ...configFiles,
               ];
               const filesFp = yield* statPathsFingerprint(paths).pipe(
                 Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -565,6 +569,16 @@ export const OpenCodeDriver: ProviderDriver<
         loadOpenCode2Models,
         outputLimits,
       ).pipe(
+        Effect.flatMap((provider) =>
+          runtimeProbe.lastSuccess.pipe(
+            Effect.flatMap((probed) =>
+              isLocalBinary && Option.getOrUndefined(probed)?.generation === "v2"
+                ? nameBrokenOpenCodeConfig(provider, configFiles)
+                : Effect.succeed(provider),
+            ),
+          ),
+        ),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.map(stampIdentity),
         Effect.provideService(OpenCodeServerOwner.OpenCodeServerOwner, serverOwner),
         Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
@@ -662,7 +676,7 @@ export const OpenCodeDriver: ProviderDriver<
             new ProviderDriverError({
               driver: DRIVER_KIND,
               instanceId,
-              detail: "Could not identify the OpenCode API key store.",
+              detail: "The saved OpenCode keys could not be found. Try again.",
               cause,
             }),
         ),
@@ -701,7 +715,7 @@ export const OpenCodeDriver: ProviderDriver<
             new ProviderDriverError({
               driver: DRIVER_KIND,
               instanceId,
-              detail: "Failed to replace the OpenCode API key.",
+              detail: "The OpenCode API key could not be saved. Try again.",
               cause,
             }),
         ),
@@ -741,7 +755,7 @@ export const OpenCodeDriver: ProviderDriver<
             new ProviderDriverError({
               driver: DRIVER_KIND,
               instanceId,
-              detail: `Failed to build OpenCode snapshot: ${cause.message ?? String(cause)}`,
+              detail: `SSHCode could not set up OpenCode. It tries again by itself. (${cause.message ?? String(cause)})`,
               cause,
             }),
         ),
@@ -768,7 +782,8 @@ export const OpenCodeDriver: ProviderDriver<
                         new ProviderDriverError({
                           driver: DRIVER_KIND,
                           instanceId,
-                          detail: `Failed to list OpenCode commands and skills for '${cwd}'`,
+                          detail:
+                            "The OpenCode commands and skills of this project could not be read. Try again.",
                           cause,
                         }),
                     ),
@@ -797,7 +812,8 @@ export const OpenCodeDriver: ProviderDriver<
                       new ProviderDriverError({
                         driver: DRIVER_KIND,
                         instanceId,
-                        detail: `Failed to probe OpenCode commands and skills for '${cwd}'`,
+                        detail:
+                          "The OpenCode commands and skills of this project could not be read. Try again.",
                         cause,
                       }),
                   ),

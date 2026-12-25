@@ -13,11 +13,7 @@
  * capabilities from `providers`, then decode their own allowlisted adapter
  * payload separately.
  */
-import {
-  ModelCapabilities,
-  TrimmedNonEmptyString,
-  type ProviderDriverKind,
-} from "@t3tools/contracts";
+import { ModelCapabilities, TrimmedNonEmptyString, ProviderDriverKind } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -33,7 +29,10 @@ import { ServerConfig } from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { hasValidClaudeManifestAdapters } from "./ClaudeModelManifest.ts";
 import bundledManifestJson from "./model-manifest.json" with { type: "json" };
-import { ProviderCompatibilityPolicy } from "./providerCompatibility.ts";
+import {
+  ProviderCompatibilityPolicy,
+  resolveProviderCompatibility,
+} from "./providerCompatibility.ts";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 
 // SSHCode's own copy, so upstream does not control the catalog; the bundled copy is the fallback.
@@ -127,6 +126,19 @@ const decodeManifest = Schema.decodeUnknownEffect(ModelManifestSchema);
 
 export const BUNDLED_MODEL_MANIFEST: ModelManifestData =
   Schema.decodeUnknownSync(ModelManifestSchema)(bundledManifestJson);
+
+/** This version of an agent's program is too old for this SSHCode, going by the bundled list. */
+export function isProviderVersionTooOld(
+  driver: "claudeAgent" | "codex",
+  version: string | null,
+): boolean {
+  const status = resolveProviderCompatibility(
+    BUNDLED_MODEL_MANIFEST.compatibility,
+    ProviderDriverKind.make(driver),
+    version,
+  )?.status;
+  return status === "unsupported" || status === "broken";
+}
 
 /** Epoch millis of the manifest's `updatedAt`, or 0 when absent or unparsable. */
 function manifestUpdatedAtMs(manifest: ModelManifestData): number {
@@ -287,12 +299,11 @@ export const make = Effect.gen(function* () {
     );
     // A CDN can still serve an earlier edit after a release. Apply the same
     // freshness rule as the disk cache so it cannot undo bundled version gates.
-    if (fetched === null || manifestUpdatedAtMs(fetched) < manifestUpdatedAtMs(manifest)) {
-      return manifest;
-    }
+    if (fetched === null) return manifest;
+    fetchedAtMs = now;
+    if (manifestUpdatedAtMs(fetched) < manifestUpdatedAtMs(manifest)) return manifest;
 
     manifest = fetched;
-    fetchedAtMs = now;
     yield* encodeManifestCache({ fetchedAtMs: now, manifest: fetched }).pipe(
       Effect.flatMap((contents) => writeFileStringAtomically({ filePath: cachePath, contents })),
       Effect.provideService(FileSystem.FileSystem, fileSystem),

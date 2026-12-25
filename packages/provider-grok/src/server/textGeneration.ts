@@ -80,7 +80,7 @@ export const makeGrokTextGeneration = Effect.fn("makeGrokTextGeneration")(functi
           mapError: (cause) =>
             new TextGenerationError({
               operation,
-              detail: "Failed to set Grok ACP base model for text generation.",
+              detail: "Grok could not use this model. Pick another one in Settings.",
               cause,
             }),
         });
@@ -93,7 +93,10 @@ export const makeGrokTextGeneration = Effect.fn("makeGrokTextGeneration")(functi
           Option.match({
             onNone: () =>
               Effect.fail(
-                new TextGenerationError({ operation, detail: "Grok ACP request timed out." }),
+                new TextGenerationError({
+                  operation,
+                  detail: "Grok took too long to answer. Try again.",
+                }),
               ),
             onSome: (value) => Effect.succeed(value),
           }),
@@ -103,7 +106,7 @@ export const makeGrokTextGeneration = Effect.fn("makeGrokTextGeneration")(functi
             ? cause
             : new TextGenerationError({
                 operation,
-                detail: "Grok ACP request failed.",
+                detail: "Grok did not answer. Try again.",
                 cause,
               }),
         ),
@@ -115,19 +118,19 @@ export const makeGrokTextGeneration = Effect.fn("makeGrokTextGeneration")(functi
           operation,
           detail:
             promptResult.stopReason === "cancelled"
-              ? "Grok ACP request was cancelled."
-              : "Grok Agent returned empty output.",
+              ? "Grok stopped before it was done. Try again."
+              : "Grok gave an empty answer. Try again.",
         });
       }
 
-      return yield* TextGenerationOperations.decodeJsonReply(request, "Grok Agent", trimmed);
+      return yield* TextGenerationOperations.decodeJsonReply(request, "Grok", trimmed);
     }).pipe(
       Effect.mapError((cause) =>
         isTextGenerationError(cause)
           ? cause
           : new TextGenerationError({
               operation,
-              detail: "Grok ACP text generation failed.",
+              detail: "Grok could not write this text. Try again.",
               cause,
             }),
       ),

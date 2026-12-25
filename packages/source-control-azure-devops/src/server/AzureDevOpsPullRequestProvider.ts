@@ -18,6 +18,7 @@ import {
 } from "./azureDevOpsDiff.ts";
 import {
   PullRequestProviderError,
+  requireUnmovedHead,
   type PullRequestProviderFailure,
   type ProviderChangeRequest,
   type ProviderChangeRequestActivity,
@@ -368,6 +369,7 @@ export const make = Effect.gen(function* () {
               );
         const detail: ProviderChangeRequestDetail = {
           ...toChangeRequest(pullRequest),
+          headSha: pullRequest.headSha,
           body: pullRequest.body,
           changedFiles,
           mergedAt: pullRequest.state === "merged" ? pullRequest.closedAt : null,
@@ -386,7 +388,6 @@ export const make = Effect.gen(function* () {
 
     getChangeRequestActivity: (input) =>
       cli.getPullRequest({ cwd: input.cwd, number: input.number }).pipe(
-        Effect.mapError(fail("getChangeRequestActivity")),
         Effect.flatMap((pullRequest) =>
           (pullRequest.location === null
             ? Effect.succeed({ comments: [], truncated: true })
@@ -398,7 +399,12 @@ export const make = Effect.gen(function* () {
                 })
                 .pipe(
                   Effect.map((comments) => ({ comments, truncated: false })),
-                  Effect.orElseSucceed(() => ({ comments: [], truncated: true })),
+                  // A limit or a missing sign-in is the host's state, which the caller has to know.
+                  Effect.catchIf(
+                    (error) =>
+                      ["failed", "not-found"].includes(azureDevOpsProviderFailure(error).reason),
+                    () => Effect.succeed({ comments: [], truncated: true }),
+                  ),
                 )
           ).pipe(
             Effect.map((conversation): ProviderChangeRequestActivity => ({
@@ -410,6 +416,7 @@ export const make = Effect.gen(function* () {
             })),
           ),
         ),
+        Effect.mapError(fail("getChangeRequestActivity")),
       ),
 
     // No request at all: Azure has nothing to say about the viewer that a pull request read can
@@ -578,18 +585,39 @@ export const make = Effect.gen(function* () {
             if (!revisions.has(path)) revisions.set(path, "");
           }
         }
-        return { revisions };
+        if (!input.withHeadSha) return { revisions };
+        // From where the page has its head commit, which can trail the pushes listed above.
+        const { headSha } = yield* cli.getPullRequest({ cwd: input.cwd, number: input.number });
+        return { revisions, headSha };
       }).pipe(Effect.mapError(fail("getFileRevisions"))),
 
+    // `az` completes whatever the branch holds by then, so the commit is compared just before.
     runAction: (input) =>
-      cli
-        .runPullRequestAction({
-          cwd: input.cwd,
-          number: input.number,
-          action: input.action,
-          ...(input.mergeMethod === undefined ? {} : { mergeMethod: input.mergeMethod }),
-        })
-        .pipe(Effect.mapError(fail("runAction"))),
+      (input.action === "merge" && input.expectedHeadSha !== undefined
+        ? cli.getPullRequest({ cwd: input.cwd, number: input.number }).pipe(
+            Effect.mapError(fail("runAction")),
+            Effect.flatMap(({ headSha }) =>
+              requireUnmovedHead({
+                provider: SourceControlProviderKind.make("azure-devops"),
+                operation: "runAction",
+                expected: input.expectedHeadSha,
+                current: headSha,
+              }),
+            ),
+          )
+        : Effect.void
+      ).pipe(
+        Effect.andThen(
+          cli
+            .runPullRequestAction({
+              cwd: input.cwd,
+              number: input.number,
+              action: input.action,
+              ...(input.mergeMethod === undefined ? {} : { mergeMethod: input.mergeMethod }),
+            })
+            .pipe(Effect.mapError(fail("runAction"))),
+        ),
+      ),
 
     updateChangeRequest: (input) =>
       cli

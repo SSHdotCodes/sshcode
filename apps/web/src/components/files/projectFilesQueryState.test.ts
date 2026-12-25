@@ -76,7 +76,7 @@ describe("project files queries", () => {
     canWrite = false;
     initial.dispose();
     closePreview();
-    await vi.runAllTimersAsync();
+    await vi.advanceTimersByTimeAsync(60_000);
     drainRegistryTasks();
 
     expect(persist).not.toHaveBeenCalled();

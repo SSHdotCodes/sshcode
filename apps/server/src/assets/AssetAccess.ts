@@ -2,6 +2,7 @@ import { threadMediaIndex, threadMediaOccurrenceId } from "@t3tools/client-runti
 import type { AssetResource } from "@t3tools/contracts";
 import {
   AssetAttachmentNotFoundError,
+  AssetFileSaveError,
   AssetGitHubMediaUrlValidationError,
   AssetPreviewTypeValidationError,
   AssetProjectFaviconInspectionError,
@@ -14,6 +15,7 @@ import {
   AssetWorkspacePathValidationError,
   AssetWorkspaceResolutionError,
   AssetWorkspaceRootNormalizationError,
+  AuthSessionId,
   isProviderSendTurnSupportedImageMimeType,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
   ThreadId,
@@ -34,6 +36,7 @@ import {
   readImageDimensions,
   type ImageDimensions,
 } from "@t3tools/shared/imageDimensions";
+import { base64BodyEnd } from "@t3tools/shared/base64Body";
 import { githubMediaFetchUrl, githubMediaFileName } from "@t3tools/shared/githubMedia";
 import { MCP_APP_MAX_HTML_BYTES } from "@t3tools/shared/mcpApp";
 import {
@@ -51,6 +54,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import {
   base64UrlDecodeUtf8,
@@ -59,7 +63,10 @@ import {
   timingSafeEqualBase64Url,
 } from "../auth/utils.ts";
 import * as E2eRequestSession from "../auth/E2eRequestSession.ts";
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as SessionStore from "../auth/SessionStore.ts";
+import { isTrustedOwnerKey } from "../auth/TrustedOwnerKeys.ts";
 import {
   parseAttachmentFileExtension,
   resolveAttachmentOriginalPathById,
@@ -70,6 +77,13 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
+import {
+  FILE_SAVE_TICKET_TTL_MS,
+  FILE_SAVE_URL_NAME,
+  inspectFileToSave,
+  openFileToSave,
+  type FileToSave,
+} from "./FileSave.ts";
 import * as NativeAppIconResolver from "./NativeAppIconResolver.ts";
 import { extractIcnsPng } from "./icns.ts";
 import {
@@ -94,12 +108,13 @@ const PROJECT_FAVICON_VERSION_PREFIX = "v";
 // Clients draw project icons from a 96px thumbnail at most.
 const PROJECT_FAVICON_ICNS_MIN_SIZE = 96;
 const INLINE_VIDEO_MIME_TYPE_PATTERN = /^video\/[\w!#$&^.+-]+$/i;
-// Extensions a document viewer or audio player may request inline. The extension comes from
+// Extensions a document viewer, image or audio player may request inline. The extension comes from
 // the attachment id the server assigned, never from the client's mime type.
 const INLINE_PREVIEW_MIME_TYPES: Record<string, string> = {
   pdf: "application/pdf",
   html: "text/html",
   htm: "text/html",
+  svg: "image/svg+xml",
 };
 const inlinePreviewMimeTypeForExtension = (extension: string) =>
   INLINE_PREVIEW_MIME_TYPES[extension] ?? audioMimeTypeFromExtension(`.${extension}`) ?? undefined;
@@ -136,8 +151,23 @@ const AssetClaimsSchema = Schema.Union([
     version: Schema.Literal(1),
     kind: Schema.Literal("media-file-exact"),
     filePath: Schema.String,
+    /** What the link to a picture without an ending says it is, see `pictureLinkType`. */
+    pictureType: Schema.optionalKey(Schema.String),
     device: Schema.String,
     inode: Schema.String,
+    expiresAt: Schema.Number,
+  }),
+  Schema.Struct({
+    version: Schema.Literal(1),
+    kind: Schema.Literal("file-save"),
+    ticketId: Schema.String,
+    filePath: Schema.String,
+    fileName: Schema.String,
+    device: Schema.String,
+    inode: Schema.String,
+    fileRevision: Schema.optionalKey(Schema.String),
+    sessionId: Schema.optionalKey(Schema.String),
+    trustedOwnerKey: Schema.optionalKey(Schema.String),
     expiresAt: Schema.Number,
   }),
   Schema.Struct({
@@ -205,6 +235,28 @@ const AssetClaimsJson = Schema.fromJsonString(AssetClaimsSchema);
 const decodeAssetClaims = Schema.decodeUnknownOption(AssetClaimsJson);
 const encodeAssetClaims = Schema.encodeSync(AssetClaimsJson);
 
+const MAX_PENDING_FILE_SAVE_TICKETS = 4096;
+const pendingFileSaveTickets = new Map<string, number>();
+
+const registerFileSaveTicket = (ticketId: string, expiresAt: number, now: number) => {
+  for (const [id, expiry] of pendingFileSaveTickets) {
+    if (expiry <= now) pendingFileSaveTickets.delete(id);
+  }
+  while (pendingFileSaveTickets.size >= MAX_PENDING_FILE_SAVE_TICKETS) {
+    const oldest = pendingFileSaveTickets.keys().next();
+    if (oldest.done) break;
+    pendingFileSaveTickets.delete(oldest.value);
+  }
+  pendingFileSaveTickets.set(ticketId, expiresAt);
+};
+
+const consumeFileSaveTicket = (ticketId: string, now: number): boolean => {
+  const expiresAt = pendingFileSaveTickets.get(ticketId);
+  if (expiresAt === undefined) return false;
+  pendingFileSaveTickets.delete(ticketId);
+  return expiresAt > now;
+};
+
 export type ResolvedAsset =
   | {
       readonly kind: "file";
@@ -216,6 +268,7 @@ export type ResolvedAsset =
       readonly renderIntent?: "mcp-app";
       readonly workspaceHtmlScriptsAllowed?: boolean;
     }
+  | FileToSave
   | {
       readonly kind: "bytes";
       readonly bytes: Uint8Array;
@@ -322,14 +375,16 @@ const readMessageInlineImage = Effect.fn("AssetAccess.readMessageInlineImage")(f
       threadMediaOccurrenceId(input.threadId, input.itemId, "markdown", input.index),
   );
   if (!media || media.target.type !== "url") return null;
-  const match = /^data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/]*={0,2})$/i.exec(media.target.url);
+  const { url } = media.target;
+  const match = /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(url);
   if (
     !match ||
     !isProviderSendTurnSupportedImageMimeType(match[1]!) ||
-    match[2]!.length > MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH
+    url.length - match[0].length > MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH ||
+    base64BodyEnd(url, match[0].length) !== url.length
   )
     return null;
-  const bytes = Buffer.from(match[2]!, "base64");
+  const bytes = Buffer.from(url.slice(match[0].length), "base64");
   if (!bytes.length || bytes.length > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) return null;
   return { mimeType: match[1]!.toLowerCase(), bytes };
 });
@@ -592,6 +647,15 @@ const inspectImage = (
     );
   });
 
+/**
+ * A download cache, as Hugging Face's, keeps `photo.png` as a link to a file named by its checksum.
+ * Such a file is served as the picture its link names, when its own bytes are a picture's.
+ */
+const pictureLinkType = (linkExtension: string, targetExtension: string) =>
+  targetExtension === "" && HEADER_IMAGE_EXTENSIONS.has(linkExtension.toLowerCase())
+    ? mediaMimeTypeFromExtension(linkExtension)
+    : null;
+
 const finalizeAbsoluteMediaFileAsset = Effect.fn("AssetAccess.finalizeAbsoluteMediaFileAsset")(
   function* (input: {
     readonly requestedPath: string;
@@ -613,10 +677,13 @@ const finalizeAbsoluteMediaFileAsset = Effect.fn("AssetAccess.finalizeAbsoluteMe
     if (!canonicalFile) {
       return yield* new AssetWorkspaceAssetNotFoundError({ resource: input.resource });
     }
-    if (hostPreviewMimeTypeFromExtension(path.extname(canonicalFile)) === null) {
+    const extension = path.extname(canonicalFile);
+    const pictureType = pictureLinkType(path.extname(input.requestedPath), extension);
+    if (pictureType === null && hostPreviewMimeTypeFromExtension(extension) === null) {
       return yield* new AssetPreviewTypeValidationError({ resource: input.resource });
     }
-    const wantsDimensions = HEADER_IMAGE_EXTENSIONS.has(path.extname(canonicalFile).toLowerCase());
+    const wantsDimensions =
+      pictureType !== null || HEADER_IMAGE_EXTENSIONS.has(extension.toLowerCase());
     let opened: {
       readonly fileRevision: string;
       readonly identity: { readonly device: string; readonly inode: string };
@@ -682,11 +749,15 @@ const finalizeAbsoluteMediaFileAsset = Effect.fn("AssetAccess.finalizeAbsoluteMe
     if (!opened) {
       return yield* new AssetWorkspaceAssetNotFoundError({ resource: input.resource });
     }
+    if (pictureType !== null && opened.dimensions === null) {
+      return yield* new AssetPreviewTypeValidationError({ resource: input.resource });
+    }
     return {
       claims: {
         version: 1 as const,
         kind: "media-file-exact" as const,
         filePath: canonicalFile,
+        ...(pictureType !== null ? { pictureType } : {}),
         ...opened.identity,
         expiresAt: input.expiresAt,
       },
@@ -798,6 +869,13 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
   readonly projectFaviconPath?: string;
   /** The project's clone has not landed, so its icon is reported missing without a lookup. */
   readonly projectCheckoutPending?: boolean;
+  /** The caller checked that the owner asks. Without it no `save` ticket is made. */
+  readonly ownerSaves?: boolean;
+  /** The owner's authenticated session, bound into `file-save` tickets so no other device or revoked session can use them. */
+  readonly ownerSession?: Pick<
+    EnvironmentAuth.AuthenticatedSession,
+    "sessionId" | "subject" | "proofKeyThumbprint"
+  >;
 }) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -814,6 +892,44 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
       const resource = input.resource;
       let requestedPath = expandHomePath(resource.path, yield* HostProcess.HomeDirectory);
       const isAbsolute = path.isAbsolute(requestedPath);
+      if (resource.save) {
+        if (!input.ownerSaves) return yield* new AssetFileSaveError({ reason: "not_owner" });
+        if (!isAbsolute && !input.workspaceRoot) {
+          return yield* new AssetWorkspaceContextNotFoundError({ resource });
+        }
+        const file = yield* inspectFileToSave(
+          path.resolve(input.workspaceRoot ?? "/", requestedPath),
+        ).pipe(Effect.mapError(({ reason }) => new AssetFileSaveError({ reason })));
+        const now = yield* Clock.currentTimeMillis;
+        expiresAt = now + FILE_SAVE_TICKET_TTL_MS;
+        const crypto = yield* Crypto.Crypto;
+        const ticketId = yield* crypto.randomUUIDv4().pipe(Effect.orDie);
+        registerFileSaveTicket(ticketId, expiresAt, now);
+        fileName = FILE_SAVE_URL_NAME;
+        fileRevision = file.fileRevision;
+        const mintedBy =
+          input.ownerSession ??
+          Option.getOrUndefined(yield* Effect.serviceOption(E2eRequestSession.E2eRequestSession))
+            ?.session;
+        const trustedOwnerKey =
+          mintedBy?.proofKeyThumbprint && isTrustedOwnerKey(mintedBy.proofKeyThumbprint)
+            ? mintedBy.proofKeyThumbprint
+            : undefined;
+        claims = {
+          version: 1,
+          kind: "file-save",
+          ticketId,
+          filePath: file.filePath,
+          fileName: file.fileName,
+          device: file.device,
+          inode: file.inode,
+          fileRevision: file.fileRevision,
+          ...(mintedBy !== undefined ? { sessionId: mintedBy.sessionId } : {}),
+          ...(trustedOwnerKey !== undefined ? { trustedOwnerKey } : {}),
+          expiresAt,
+        };
+        break;
+      }
       const isRelativeImage =
         (!isAbsolute || resource.hostOnly) && isWorkspaceImagePreviewPath(requestedPath);
       let relativeImage: { workspaceRoot: string; relativePath: string } | undefined;
@@ -1278,8 +1394,8 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
   token: string,
   relativePath: string,
 ) {
-  const [encodedPayload, signature] = token.split(".");
-  if (!encodedPayload || !signature) return null;
+  const [encodedPayload, signature, unexpectedSegment] = token.split(".");
+  if (!encodedPayload || !signature || unexpectedSegment !== undefined) return null;
 
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
   const signingSecret = yield* secretStore.getOrCreateRandom(SIGNING_SECRET_NAME, 32).pipe(
@@ -1290,7 +1406,8 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
   if (!timingSafeEqualBase64Url(signature, signPayload(encodedPayload, signingSecret))) return null;
 
   const claims = decodeClaims(encodedPayload);
-  if (!claims || claims.expiresAt <= (yield* Clock.currentTimeMillis)) return null;
+  const now = yield* Clock.currentTimeMillis;
+  if (!claims || claims.expiresAt <= now) return null;
   if (
     E2eRequestSession.isFlagged(base64UrlDecodeUtf8(encodedPayload)) &&
     !(yield* E2eRequestSession.isInside)
@@ -1389,6 +1506,57 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
 
   const decodedPath = decodeRelativePath(relativePath);
   if (decodedPath === null) return null;
+  if (claims.kind === "file-save") {
+    if (decodedPath !== FILE_SAVE_URL_NAME) return null;
+    if (claims.trustedOwnerKey !== undefined && !isTrustedOwnerKey(claims.trustedOwnerKey)) {
+      return null;
+    }
+    const inside = Option.getOrUndefined(
+      yield* Effect.serviceOption(E2eRequestSession.E2eRequestSession),
+    );
+    const auth = Option.getOrUndefined(
+      yield* Effect.serviceOption(EnvironmentAuth.EnvironmentAuth),
+    );
+    if (claims.sessionId === undefined) {
+      if (inside !== undefined || auth !== undefined) return null;
+    } else if (inside !== undefined) {
+      if (inside.session.sessionId !== claims.sessionId) return null;
+      if (!claims.sessionId.startsWith("e2e-device:")) {
+        const sessions = Option.getOrUndefined(
+          yield* Effect.serviceOption(SessionStore.SessionStore),
+        );
+        if (sessions !== undefined) {
+          const active = yield* sessions.isSessionActive(
+            AuthSessionId.make(claims.sessionId),
+            inside.session.proofKeyThumbprint,
+          );
+          if (!active) return null;
+        }
+      }
+    } else if (auth !== undefined) {
+      const request = Option.getOrUndefined(
+        yield* Effect.serviceOption(HttpServerRequest.HttpServerRequest),
+      );
+      if (request === undefined) return null;
+      const caller = yield* auth
+        .authenticateHttpRequest(request)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (caller === null || caller.sessionId !== claims.sessionId) return null;
+    } else {
+      const sessions = Option.getOrUndefined(
+        yield* Effect.serviceOption(SessionStore.SessionStore),
+      );
+      if (sessions !== undefined) {
+        const active = yield* sessions.isSessionActive(
+          AuthSessionId.make(claims.sessionId),
+          claims.trustedOwnerKey,
+        );
+        if (!active) return null;
+      }
+    }
+    if (!consumeFileSaveTicket(claims.ticketId, now)) return null;
+    return yield* openFileToSave(claims);
+  }
   const path = yield* Path.Path;
   if (claims.kind === "media-file-exact") {
     if (decodedPath !== path.basename(claims.filePath)) return null;
@@ -1402,7 +1570,8 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
       Effect.orElseSucceed(() => null),
     );
     if (canonicalFile !== claims.filePath) return null;
-    const mimeType = hostPreviewMimeTypeFromExtension(path.extname(canonicalFile));
+    const mimeType =
+      hostPreviewMimeTypeFromExtension(path.extname(canonicalFile)) ?? claims.pictureType;
     if (!mimeType) return null;
     const file = yield* openMediaFile(canonicalFile, claims).pipe(
       Effect.tapError((cause) =>
@@ -1410,6 +1579,13 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
       ),
       Effect.orElseSucceed(() => null),
     );
+    // The file may have been written over since its link was made.
+    if (
+      file &&
+      claims.pictureType !== undefined &&
+      (yield* readImageDimensionsFromOpenFile(canonicalFile, file)) === null
+    )
+      return null;
     return file
       ? ({ kind: "file", path: canonicalFile, mimeType, file } satisfies ResolvedAsset)
       : null;

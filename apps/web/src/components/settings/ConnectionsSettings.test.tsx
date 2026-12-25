@@ -1,0 +1,596 @@
+// @vitest-environment jsdom
+import { EnvironmentId } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
+import { AsyncResult } from "effect/reactivity";
+import { act, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+const mocks = vi.hoisted(() => ({
+  commands: {} as Record<string, (input: unknown) => Promise<unknown>>,
+  queries: {} as Record<string, { data?: unknown; error?: string | null; isPending?: boolean }>,
+  scopes: null as ReadonlyArray<string> | null,
+  session: null as object | null,
+  environments: [] as ReadonlyArray<unknown>,
+  confirm: vi.fn<(message: string) => Promise<boolean>>(),
+  toast: vi.fn(),
+  revokeOthers: vi.fn(async () => 2),
+  revokeSession: vi.fn(async () => true),
+}));
+
+vi.mock("@effect/atom-react", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@effect/atom-react")>()),
+  useAtomValue: (atom: unknown) => (atom === "update-state" ? { status: "idle" } : []),
+}));
+vi.mock("~/state/query", () => ({
+  useEnvironmentQuery: (atom: string | null) => ({
+    data: null,
+    error: null,
+    isPending: false,
+    refresh: () => undefined,
+    ...(atom === null ? {} : mocks.queries[atom]),
+  }),
+}));
+vi.mock("../../state/use-atom-command", () => ({
+  useAtomCommand: (name: string) => (input: unknown) => mocks.commands[name]!(input),
+}));
+vi.mock("~/state/auth", () => ({ authEnvironment: { accessChanges: () => "access" } }));
+vi.mock("~/state/server", () => ({
+  primaryServerKeybindingsAtom: "keybindings",
+  serverEnvironment: { updateStateAtom: () => "update-state" },
+}));
+vi.mock("~/state/desktopNetworkAccess", () => ({
+  desktopNetworkAccessStateAtom: "network",
+  refreshDesktopNetworkAccessState: () => undefined,
+}));
+vi.mock("~/state/desktopWslState", () => ({
+  desktopWslStateAtom: "wsl",
+  refreshDesktopWslState: () => undefined,
+}));
+vi.mock("~/state/desktopSshHosts", () => ({
+  desktopSshHostsStateAtom: "ssh-hosts",
+  filterDiscoveredSshHosts: (hosts: unknown) => hosts,
+}));
+vi.mock("~/state/session", () => {
+  const allowed = (_id: string, scope: string) =>
+    mocks.scopes === null || mocks.scopes.includes(scope);
+  return {
+    readEnvironmentScope: allowed,
+    useEnvironmentScope: allowed,
+    usePreparedConnection: () => Option.none(),
+  };
+});
+vi.mock("~/state/environments", () => {
+  const primary = {
+    environmentId: "mac",
+    label: "Mac",
+    serverConfig: null,
+    connection: { phase: "connected" },
+    entry: { enabled: true, target: { _tag: "PrimaryConnectionTarget" } },
+  };
+  return {
+    useEnvironments: () => ({ environments: [primary, ...mocks.environments] }),
+    usePrimaryEnvironment: () => primary,
+    usePrimaryEnvironmentId: () => primary.environmentId,
+    useRelayEnvironmentDiscovery: () => ({ environments: new Map() }),
+  };
+});
+vi.mock("~/connection/catalog", () => ({
+  environmentCatalog: {
+    removeByUser: "remove",
+    register: "register",
+    setEnabled: "set-enabled",
+    connectWithoutEncryption: "plain",
+    stopConnectingWithoutEncryption: "encrypt",
+  },
+}));
+vi.mock("~/connection/onboarding", () => ({
+  connectPairing: "pair",
+  connectSshEnvironment: "ssh",
+}));
+vi.mock("~/environments/primary", () => ({
+  createServerPairingCredential: vi.fn(),
+  revokeOtherServerClientSessions: mocks.revokeOthers,
+  revokeServerClientSession: mocks.revokeSession,
+  revokeServerPairingLink: vi.fn(),
+  usePrimarySessionState: () => ({ data: mocks.session }),
+}));
+vi.mock("~/confirmDialog", () => ({ requestConfirmDialog: mocks.confirm }));
+vi.mock("../ui/toast", () => ({
+  toastManager: { add: mocks.toast },
+  stackedThreadToast: (toast: unknown) => toast,
+}));
+vi.mock("~/cloud/publicConfig", () => ({ hasCloudPublicConfig: () => false }));
+vi.mock("@t3tools/shared/cliRelease", async (original) => ({
+  ...(await original<object>()),
+  // As in a build whose servers can be downloaded, which SSH needs.
+  serverDownloadsUnavailable: () => null,
+}));
+vi.mock("~/cloud/useCloudLinkController", () => ({ useCloudLinkController: () => null }));
+vi.mock("./settingsLayout", () => ({
+  SettingsPageContainer: ({ children }: { children: ReactNode }) => <main>{children}</main>,
+  SettingsSection: (props: { title: string; headerAction?: ReactNode; children: ReactNode }) => (
+    <section>
+      <h2>{props.title}</h2>
+      {props.headerAction}
+      {props.children}
+    </section>
+  ),
+  SettingsRow: (props: {
+    title: ReactNode;
+    description?: ReactNode;
+    status?: ReactNode;
+    control?: ReactNode;
+  }) => (
+    <div>
+      <h3>{props.title}</h3>
+      <div>{props.description}</div>
+      <div>{props.status}</div>
+      {props.control}
+    </div>
+  ),
+  useRelativeTimeTick: () => Date.parse("2026-12-24T20:00:00Z"),
+  useSettingsSearchTarget: () => () => undefined,
+  useSettingsSearchTargetId: () => null,
+}));
+vi.mock("./EnvironmentRow", () => ({
+  environmentTransportLabel: () => "Remote link",
+  formatDesktopSshTarget: (target: { alias: string }) => target.alias,
+  EnvironmentRow: (props: { label: string; detail: ReactNode; children: ReactNode }) => (
+    <div>
+      <h3>{props.label}</h3>
+      {props.detail}
+      {props.children}
+    </div>
+  ),
+}));
+vi.mock("../ServerUpdateAction", () => ({
+  OutdatedServerUpdateAction: () => null,
+  ServerUpdateAction: () => null,
+  ServerUpdateProgress: () => null,
+  ServerUpdatesAction: () => null,
+}));
+vi.mock("./RemoteLinksSwitchSetting", () => ({ RemoteLinksSwitchSetting: () => null }));
+vi.mock("./SessionPermissions", () => ({ SessionPermissions: () => null }));
+vi.mock("./LocalEnvironmentSetting", () => ({ LocalEnvironmentSetting: () => null }));
+vi.mock("./LocalVersionSettingsRow", () => ({ LocalVersionSettingsRow: () => null }));
+vi.mock("./EnvironmentIconPicker", () => ({ EnvironmentIconMenu: () => null }));
+vi.mock("./EnvironmentRoutesList", () => ({
+  EnvironmentRoutesList: (props: { onAddRoute: () => void }) => (
+    <button onClick={props.onAddRoute}>Another way to connect</button>
+  ),
+}));
+vi.mock("./OutsideAgentsSettings", () => ({
+  isOutsideAgentSession: () => false,
+  OutsideAgentsSettings: () => null,
+}));
+vi.mock("./EncryptedDevicesSection", () => ({ EncryptedDevicesSections: () => null }));
+vi.mock("./OwnerPhonesSection", () => ({ OwnerPhonesSections: () => null }));
+vi.mock("./LoadBalancingSettings", () => ({ LoadBalancingSettings: () => null }));
+vi.mock("./GitHubRoutingSettings", () => ({ GitHubRoutingSettings: () => null }));
+vi.mock("../cloud/CloudEnvironmentConnectList", () => ({
+  CloudEnvironmentConnectRows: () => null,
+}));
+vi.mock("../clerk/RemoveT3ConnectEnvironmentDialog", () => ({
+  RemoveT3ConnectEnvironmentDialog: () => null,
+}));
+
+import { __setClientSettingsForTests } from "~/hooks/useSettings";
+import { ConnectionsSettings } from "./ConnectionsSettings";
+
+const client = (sessionId: string, label: string, current = false) => ({
+  sessionId,
+  subject: "client",
+  scopes: ["orchestration:read"],
+  client: { label, deviceType: "unknown" },
+  issuedAt: DateTime.makeUnsafe("2026-12-24T10:00:00Z"),
+  expiresAt: DateTime.makeUnsafe("2027-12-24T10:00:00Z"),
+  lastConnectedAt: null,
+  connected: true,
+  current,
+});
+const access = {
+  data: {
+    type: "snapshot",
+    payload: {
+      pairingLinks: [],
+      clientSessions: [client("a", "This Mac", true), client("b", "iPhone")],
+    },
+  },
+};
+const tower = {
+  environmentId: EnvironmentId.make("tower"),
+  label: "Tower",
+  serverConfig: null,
+  relayManaged: false,
+  displayUrl: "https://tower.example",
+  connection: { phase: "connected" },
+  entry: {
+    enabled: true,
+    target: { _tag: "BearerConnectionTarget", environmentId: "tower", connectionId: "one" },
+    profile: Option.none(),
+  },
+};
+
+let root: Root;
+let container: HTMLElement;
+
+async function mount() {
+  container = document.body.appendChild(document.createElement("div"));
+  root = createRoot(container);
+  await act(async () => root.render(<ConnectionsSettings />));
+}
+const button = (text: string, within: ParentNode = document) =>
+  [...within.querySelectorAll("button")].find((node) => node.textContent?.trim() === text)!;
+const click = (node: HTMLElement) =>
+  act(async () => {
+    node.click();
+    await Promise.resolve();
+  });
+const type = (input: HTMLInputElement, value: string) =>
+  act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+const failure = (message: string) => AsyncResult.failure(Cause.fail(new Error(message)));
+
+beforeEach(() => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  mocks.commands = {};
+  mocks.queries = { access };
+  mocks.scopes = null;
+  mocks.session = null;
+  mocks.environments = [];
+  mocks.confirm.mockResolvedValue(true);
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  container.remove();
+  delete window.desktopBridge;
+  vi.clearAllMocks();
+});
+
+describe("adding a computer", () => {
+  it("does not open with the failure of another action", async () => {
+    mocks.environments = [tower];
+    mocks.commands["set-enabled"] = async () => failure("Saved computers could not be written.");
+    await mount();
+    await click(document.querySelector<HTMLElement>('[aria-label="Switch off Tower"]')!);
+    expect(mocks.toast).toHaveBeenCalledOnce();
+
+    await click(button("Add computer"));
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Pairing code");
+    expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain(
+      "Saved computers could not be written.",
+    );
+  });
+
+  it("says that SSH failed although the dialog was closed meanwhile", async () => {
+    window.desktopBridge = {} as NonNullable<typeof window.desktopBridge>;
+    let fail = () => {};
+    mocks.commands.ssh = () =>
+      new Promise((resolve) => (fail = () => resolve(failure("Connection refused"))));
+    await mount();
+    await click(button("Add computer"));
+    const dialog = document.querySelector('[role="dialog"]')!;
+    await click(
+      [...dialog.querySelectorAll("button")].find((b) => b.textContent?.startsWith("SSH"))!,
+    );
+    await type(document.querySelector<HTMLInputElement>("#saved-backend-ssh-host")!, "devbox");
+    await click(button("Add computer", dialog));
+    expect(button("Adding…", dialog)).toBeDefined();
+    await act(async () => fail());
+    expect(mocks.toast).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        title: "Could not add computer",
+        description: "Connection refused",
+      }),
+    );
+  });
+});
+
+it("refuses an SSH port that is not a number instead of reading its first digits", async () => {
+  window.desktopBridge = {} as NonNullable<typeof window.desktopBridge>;
+  const connect = vi.fn(async () => failure("Connection refused"));
+  mocks.commands.ssh = connect;
+  await mount();
+  await click(button("Add computer"));
+  const dialog = document.querySelector('[role="dialog"]')!;
+  await click(
+    [...dialog.querySelectorAll("button")].find((b) => b.textContent?.startsWith("SSH"))!,
+  );
+  await type(document.querySelector<HTMLInputElement>("#saved-backend-ssh-host")!, "devbox");
+  await type(document.querySelector<HTMLInputElement>('input[placeholder="22"]')!, "22abc");
+  await click(button("Add computer", dialog));
+  expect(connect).not.toHaveBeenCalled();
+  expect(dialog.textContent).toContain("SSH port must be between 1 and 65535.");
+});
+
+it("names no computer while names are hidden, also in the question before it is removed", async () => {
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: true });
+  mocks.environments = [tower];
+  mocks.confirm.mockResolvedValueOnce(false);
+  await mount();
+  const more = document.querySelector<HTMLElement>('[aria-label^="More actions for Computer "]')!;
+  const name = more.getAttribute("aria-label")!.replace("More actions for ", "");
+  await click(more);
+  await click(
+    [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((item) =>
+      item.textContent?.startsWith("Remove"),
+    )!,
+  );
+  expect(mocks.confirm.mock.calls[0]![0]).toContain(`Remove ${name} from this device?`);
+  expect(document.querySelector("h2")?.textContent).toMatch(/^Computer [0-9a-z]{7}$/);
+});
+
+describe("authorized clients", () => {
+  it("asks before every other device loses access", async () => {
+    mocks.confirm.mockResolvedValueOnce(false);
+    await mount();
+    await click(button("Revoke others"));
+    expect(mocks.confirm).toHaveBeenCalledOnce();
+    expect(mocks.revokeOthers).not.toHaveBeenCalled();
+
+    await click(button("Revoke others"));
+    expect(mocks.revokeOthers).toHaveBeenCalledOnce();
+  });
+
+  it("names the device before it loses access", async () => {
+    mocks.confirm.mockResolvedValueOnce(false);
+    await mount();
+    await click(button("Authorized clients2 clients"));
+    await click(button("Revoke"));
+    expect(mocks.confirm.mock.calls[0]?.[0]).toContain("Revoke iPhone?");
+    expect(mocks.revokeSession).not.toHaveBeenCalled();
+
+    await click(button("Revoke"));
+    expect(mocks.revokeSession).toHaveBeenCalledExactlyOnceWith("b");
+  });
+
+  it("counts no pairing link that ran out", async () => {
+    const link = (id: string, expiresAt: string) => ({
+      id,
+      scopes: ["orchestration:read"],
+      subject: "client",
+      createdAt: DateTime.makeUnsafe("2026-12-24T19:00:00Z"),
+      expiresAt: DateTime.makeUnsafe(expiresAt),
+    });
+    const { payload } = access.data;
+    const pairingLinks = [
+      link("over", "2026-12-24T19:59:00Z"),
+      link("open", "2026-12-24T20:30:00Z"),
+    ];
+    mocks.queries = {
+      access: { data: { type: "snapshot", payload: { ...payload, pairingLinks } } },
+    };
+    await mount();
+    expect(button("Authorized clients2 clients · 1 pairing link")).toBeDefined();
+  });
+
+  it.each([
+    ["may not see them", ["access:write"], access],
+    ["could not load them", null, { error: "The connection was lost." }],
+    ["still loads them", null, { isPending: true }],
+  ])("counts no clients while this connection %s", async (_, scopes, query) => {
+    mocks.scopes = scopes;
+    mocks.queries = { access: query };
+    await mount();
+    const heading = [...document.querySelectorAll("button")].find((node) =>
+      node.textContent?.startsWith("Authorized clients"),
+    )!;
+    expect(heading.textContent).toBe("Authorized clients");
+    await click(heading);
+    expect(container.textContent).not.toContain("No connected clients");
+  });
+});
+
+it("stops saying Loading when network access could not be read", async () => {
+  window.desktopBridge = {} as NonNullable<typeof window.desktopBridge>;
+  mocks.queries = {
+    access,
+    network: { error: "The network settings of this computer could not be read. Try again." },
+  };
+  await mount();
+  expect(container.textContent).toContain(
+    "The network settings of this computer could not be read. Try again.",
+  );
+  expect(container.textContent).not.toContain("Loading…");
+});
+
+it("names no computer in the message after a route was added while names are hidden", async () => {
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: true });
+  mocks.environments = [tower];
+  mocks.commands.pair = async () => AsyncResult.success("tower");
+  await mount();
+  await click(document.querySelector<HTMLElement>('[aria-label^="More actions for Computer "]')!);
+  await click(
+    [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (item) => item.textContent === "Routes",
+    )!,
+  );
+  await click(button("Another way to connect"));
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+  await type(
+    dialog.querySelector<HTMLInputElement>('input[placeholder="backend.example.com"]')!,
+    "https://tower.example/pair#token=ABCD",
+  );
+  await click(button("Add route", dialog));
+  expect(mocks.toast).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      title: "Route added",
+      description: expect.stringMatching(/^Computer [0-9a-z]{7} now has another way to connect/),
+    }),
+  );
+});
+
+describe("adding a computer, the rest", () => {
+  const openDialog = async (label = "Add computer") => {
+    await click(button(label));
+    return document.querySelector<HTMLElement>('[role="dialog"]')!;
+  };
+  const press = (node: HTMLElement, key: string) =>
+    act(async () => {
+      node.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+      await Promise.resolve();
+    });
+  const host = () =>
+    document.querySelector<HTMLInputElement>('input[placeholder="backend.example.com"]')!;
+  const code = () => document.querySelector<HTMLInputElement>('input[placeholder="PAIRCODE"]')!;
+
+  it("adds the computer with Enter, like the SSH form", async () => {
+    const pair = vi.fn(async (_input: unknown) => failure("No answer"));
+    mocks.commands.pair = pair;
+    await mount();
+    await openDialog();
+    await type(host(), "tower.example");
+    await press(host(), "Enter");
+    // Nothing to send yet, and it says what is missing.
+    expect(pair).not.toHaveBeenCalled();
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+      "Enter a pairing code.",
+    );
+    await type(code(), "ABCD");
+    await press(code(), "Enter");
+    expect(pair).toHaveBeenCalledExactlyOnceWith({ host: "tower.example", pairingCode: "ABCD" });
+  });
+
+  it("reads a whole pairing link pasted into the pairing code", async () => {
+    await mount();
+    await openDialog();
+    await type(code(), "https://tower.example/pair#token=ABCD");
+    expect([host().value, code().value]).toEqual(["https://tower.example", "ABCD"]);
+    await type(code(), "WXYZ");
+    expect([host().value, code().value]).toEqual(["https://tower.example", "WXYZ"]);
+  });
+});
+
+it("a cancelled pairing link leaves nothing behind for the next one", async () => {
+  mocks.session = {
+    authenticated: true,
+    scopes: ["orchestration:read", "access:write"],
+    auth: {},
+  };
+  await mount();
+  await click(button("Create link"));
+  const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
+  const manage = () =>
+    [...dialog().querySelectorAll("label")]
+      .find((label) => label.textContent?.includes("Manage access"))!
+      .querySelector<HTMLElement>('[role="checkbox"]')!;
+  const before = manage().getAttribute("aria-checked");
+  await click(manage());
+  await type(dialog().querySelector<HTMLInputElement>("input[placeholder]")!, "Old iPad");
+  expect(manage().getAttribute("aria-checked")).not.toBe(before);
+  await click(button("Cancel", dialog()));
+  await click(button("Create link"));
+  expect(manage().getAttribute("aria-checked")).toBe(before);
+  expect(dialog().querySelector<HTMLInputElement>("input[placeholder]")!.value).toBe("");
+});
+
+describe("a dialog that is closing", () => {
+  // A fade that is still running, which is what keeps a closing dialog on screen.
+  beforeEach(() => {
+    Element.prototype.getAnimations = () => [
+      { finished: new Promise<Animation>(() => undefined) } as Animation,
+    ];
+  });
+  afterEach(() => {
+    Reflect.deleteProperty(Element.prototype, "getAnimations");
+  });
+
+  it("keeps the words of the WSL question", async () => {
+    window.desktopBridge = {} as NonNullable<typeof window.desktopBridge>;
+    mocks.queries = {
+      access,
+      wsl: {
+        data: {
+          available: true,
+          enabled: true,
+          wslOnly: false,
+          distro: null,
+          distros: [{ name: "Ubuntu", isDefault: true }],
+          preflightError: null,
+        },
+      },
+    };
+    await mount();
+    await click(document.querySelector<HTMLElement>('[aria-label="Run WSL only"]')!);
+    const dialog = document.querySelector<HTMLElement>('[role="alertdialog"]')!;
+    const asked = dialog.textContent;
+    expect(asked).toContain("Run only the WSL backend?");
+    await click(button("Cancel", dialog));
+    expect(dialog.isConnected).toBe(true);
+    expect(dialog.textContent).toBe(asked);
+  });
+
+  it("keeps the address in the Tailscale setup", async () => {
+    window.desktopBridge = {} as NonNullable<typeof window.desktopBridge>;
+    mocks.queries = {
+      access,
+      network: {
+        data: {
+          serverExposureState: { mode: "local-only", tailscaleServePort: 443 },
+          advertisedEndpoints: [
+            {
+              id: "tailscale-magicdns:mac",
+              label: "Tailscale HTTPS",
+              httpBaseUrl: "https://mac.tail.ts.net",
+              status: "unavailable",
+              reachability: "private-network",
+              provider: { id: "tailscale" },
+              compatibility: { hostedHttpsApp: "compatible" },
+            },
+          ],
+        },
+      },
+    };
+    await mount();
+    await click(document.querySelector<HTMLElement>('[aria-label="Enable Tailscale HTTPS"]')!);
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    const asked = dialog.textContent;
+    expect(asked).toContain("https://mac.tail.ts.net");
+    await click(button("Cancel", dialog));
+    expect(dialog.isConnected).toBe(true);
+    expect(dialog.textContent).toBe(asked);
+  });
+});
+
+it("shows a Tailscale failure at Tailscale, not at network access", async () => {
+  window.desktopBridge = {
+    setTailscaleServeEnabled: async () => {
+      throw new Error("Tailscale is stopped.");
+    },
+  } as unknown as NonNullable<typeof window.desktopBridge>;
+  mocks.queries = {
+    access,
+    network: {
+      data: {
+        serverExposureState: { mode: "local-only", tailscaleServePort: 443 },
+        advertisedEndpoints: [
+          {
+            id: "tailscale-magicdns:mac",
+            label: "Tailscale HTTPS",
+            httpBaseUrl: "https://mac.tail.ts.net",
+            status: "available",
+            reachability: "private-network",
+            provider: { id: "tailscale" },
+            compatibility: { hostedHttpsApp: "compatible" },
+          },
+        ],
+      },
+    },
+  };
+  await mount();
+  await click(document.querySelector<HTMLElement>('[aria-label="Enable Tailscale HTTPS"]')!);
+  await click(button("Restart and disable"));
+  const row = (title: string) =>
+    [...container.querySelectorAll("h3")].find((node) => node.textContent === title)!
+      .parentElement!;
+  expect(row("Tailscale HTTPS").textContent).toContain("Tailscale is stopped.");
+  expect(row("Network access").textContent).not.toContain("Tailscale is stopped.");
+});

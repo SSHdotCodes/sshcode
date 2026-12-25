@@ -69,7 +69,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ChatControls from "../sessionBoxes/chatControls.ts";
 import * as AgentToolPolicy from "./AgentToolPolicy.ts";
 import { attachBoardToolResults, settleBoardReads } from "./teamBoardToolResults.ts";
-import { toolInputRepairer } from "./repairToolInput.ts";
+import { type ToolInput, toolInputReader } from "./repairToolInput.ts";
 import { withoutDeleteBytes } from "../utils/deleteCharacters.ts";
 import {
   agentToolListForScope,
@@ -114,7 +114,11 @@ import { ProjectListToolkit, ProjectToolkit } from "./toolkits/project/tools.ts"
 import * as ProjectHandlers from "./toolkits/project/handlers.ts";
 import { AttachmentToolkit } from "./toolkits/attachment/tools.ts";
 import * as AttachmentHandlers from "./toolkits/attachment/handlers.ts";
-import { PendingRequestToolkit, ThreadToolkit } from "./toolkits/thread/tools.ts";
+import {
+  PendingRequestToolkit,
+  ThreadSearchToolkit,
+  ThreadToolkit,
+} from "./toolkits/thread/tools.ts";
 import * as ThreadHandlers from "./toolkits/thread/handlers.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
@@ -152,6 +156,7 @@ import * as BotHandlers from "./toolkits/bots/handlers.ts";
 import { BotToolkit } from "./toolkits/bots/tools.ts";
 import { guardBotToolCall, setShowCardAvailable } from "../bots/botsRuntime.ts";
 import { registerListedAgentTools } from "./listedAgentTools.ts";
+import { onToolSwitched } from "./toolSwitch.ts";
 
 /** Where an MCP client discovers how to sign in (RFC 9728), at this request's own origin. */
 export const mcpResourceMetadataUrl = (request: HttpServerRequest.HttpServerRequest) =>
@@ -224,12 +229,32 @@ type McpAuthMiddleware = (
   HttpServerRequest.HttpServerRequest
 >;
 
-const withoutDeleteCharactersInBody = (
+/**
+ * Text that was cut to a length can end in half an emoji, which JSON writes as an escape of its own.
+ * Codex cannot read an answer with one: the call fails there although the tool did its work. The
+ * escape of U+FFFD has the same length.
+ */
+const withoutHalfCharacterBytes = (bytes: Uint8Array): Uint8Array => {
+  const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (!buffer.includes("\\ud")) return bytes;
+  // Latin-1 keeps every byte as it is.
+  const text = buffer
+    .toString("latin1")
+    .replace(/\\(?:\\|ud[89a-f][0-9a-f]{2})/g, (escape) =>
+      escape === "\\\\" ? escape : "\\ufffd",
+    );
+  return Buffer.from(text, "latin1");
+};
+
+const readableBytes = (bytes: Uint8Array): Uint8Array =>
+  withoutHalfCharacterBytes(withoutDeleteBytes(bytes));
+
+const withReadableTextInBody = (
   response: HttpServerResponse.HttpServerResponse,
 ): HttpServerResponse.HttpServerResponse => {
   const body = response.body;
   if (body._tag === "Uint8Array") {
-    const bytes = withoutDeleteBytes(body.body);
+    const bytes = readableBytes(body.body);
     return bytes === body.body
       ? response
       : HttpServerResponse.setBody(response, HttpBody.uint8Array(bytes, body.contentType));
@@ -237,11 +262,7 @@ const withoutDeleteCharactersInBody = (
   if (body._tag === "Stream") {
     return HttpServerResponse.setBody(
       response,
-      HttpBody.stream(
-        Stream.map(body.stream, withoutDeleteBytes),
-        body.contentType,
-        body.contentLength,
-      ),
+      HttpBody.stream(Stream.map(body.stream, readableBytes), body.contentType, body.contentLength),
     );
   }
   return response;
@@ -251,7 +272,7 @@ export const normalizeMcpHttpResponse = (
   sent: HttpServerResponse.HttpServerResponse,
 ): HttpServerResponse.HttpServerResponse => {
   // Tool results carry command output and other chats' text into an agent's context.
-  const response = withoutDeleteCharactersInBody(sent);
+  const response = withReadableTextInBody(sent);
   const bodyIsEmpty =
     response.body._tag === "Empty" ||
     (response.body._tag === "Uint8Array" && response.body.contentLength === 0) ||
@@ -626,9 +647,10 @@ export class PreviewScreenshotSaveError extends Schema.TaggedError<PreviewScreen
   { screenshotPath: Schema.String, cause: Schema.Defect() },
 ) {
   override get message(): string {
-    return `Could not save preview screenshot to ${this.screenshotPath}.`;
+    return `Could not save the screenshot to ${this.screenshotPath}. Without \`save\` you still get the picture.`;
   }
 }
+const isPreviewScreenshotSaveError = Schema.is(PreviewScreenshotSaveError);
 
 const MAX_SCREENSHOT_SITE_SLUG_LENGTH = 40;
 
@@ -687,7 +709,9 @@ const previewSnapshotFailure = <E>(cause: Cause.Cause<E>) => {
   // and it tells the agent what to do next, such as falling back to a shell browser.
   // Parameter errors describe the agent's own input, such as an invalid includeImage.
   const message =
-    isPreviewAutomationError(firstFailure) || AiError.isAiError(firstFailure)
+    isPreviewAutomationError(firstFailure) ||
+    isPreviewScreenshotSaveError(firstFailure) ||
+    AiError.isAiError(firstFailure)
       ? firstFailure.message
       : undefined;
   const result = new McpSchema.CallToolResult({
@@ -778,6 +802,7 @@ function recordedMcpToolOutput(result: McpSchema.CallToolResult): unknown | unde
   return textBlocks;
 }
 
+/** `payload` is what the program sent, unrepaired: its adapter finds the result by that. */
 const recordMcpToolCallResult = (
   mcpSessions: McpProviderSessions.McpProviderSessions["Service"] | undefined,
   toolName: string,
@@ -796,6 +821,34 @@ const recordMcpToolCallResult = (
   );
 };
 
+/** Adds to an answer which arguments the call sent in vain, so nobody trusts a filter that never ran. */
+const tellIgnored =
+  (note: string | undefined) =>
+  <A, E, R>(answer: Effect.Effect<A, E, R>) => {
+    if (note === undefined) return answer;
+    return answer.pipe(
+      Effect.mapError((error) =>
+        isInvalidParams(error)
+          ? new McpSchema.InvalidParams({ ...error, message: `${error.message}\n${note}` })
+          : error,
+      ),
+      Effect.map((result) =>
+        isCallToolResult(result)
+          ? new McpSchema.CallToolResult({
+              ...result,
+              content: [...result.content, { type: "text", text: note }],
+              // Claude Code shows its model structuredContent in place of the text.
+              ...(Predicate.isObject(result.structuredContent)
+                ? {
+                    structuredContent: Object.assign({}, result.structuredContent, { _note: note }),
+                  }
+                : {}),
+            })
+          : result,
+      ),
+    );
+  };
+
 const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot")(function* () {
   const server = yield* McpServer.McpServer;
   const mcpSessions = Option.getOrUndefined(
@@ -811,7 +864,7 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
   const built = yield* PreviewSnapshotToolkit;
   const observations = yield* BrowserObservations.BrowserObservations;
   const tool = PreviewSnapshotTool;
-  const repairInput = toolInputRepairer(tool);
+  const readInput = toolInputReader(tool);
   yield* server.addTool({
     tool: new McpSchema.Tool({
       name: tool.name,
@@ -832,7 +885,8 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
     // preview_snapshot is registered by hand, so the policy gate has to sit here
     // rather than in registerImageTool. A denial returns before the broker.
     handle: (sent) => {
-      const payload = repairInput(sent) as Tool.Parameters<typeof tool>;
+      const { input, note } = readInput(sent);
+      const payload = input as Tool.Parameters<typeof tool>;
       return AgentToolPolicy.refuseUnavailableAgentTool(tool.name).pipe(
         Effect.flatMap((denied) => {
           if (denied !== undefined) return Effect.succeed(denied);
@@ -907,9 +961,9 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                 onSuccess: Effect.succeed,
               }),
             );
-          });
+          }).pipe(tellIgnored(note));
         }),
-        Effect.tap((result) => recordMcpToolCallResult(mcpSessions, tool.name, payload, result)),
+        Effect.tap((result) => recordMcpToolCallResult(mcpSessions, tool.name, sent, result)),
       );
     },
   });
@@ -998,7 +1052,7 @@ const registerImageTool = <T extends Tool.Any, E, R>(
     const mcpSessions = Option.getOrUndefined(
       yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions),
     );
-    const repairInput = toolInputRepairer(tool);
+    const readInput = toolInputReader(tool);
     yield* server.addTool({
       tool: new McpSchema.Tool({
         name: tool.name,
@@ -1017,7 +1071,7 @@ const registerImageTool = <T extends Tool.Any, E, R>(
       }),
       annotations: tool.annotations,
       handle: (sent) => {
-        const payload = repairInput(sent);
+        const { input: payload, note } = readInput(sent);
         return AgentToolPolicy.refuseUnavailableAgentTool(tool.name).pipe(
           Effect.flatMap((denied) => {
             if (denied !== undefined) return Effect.succeed(denied);
@@ -1064,9 +1118,9 @@ const registerImageTool = <T extends Tool.Any, E, R>(
                   },
                 }),
               );
-            });
+            }).pipe(tellIgnored(note));
           }),
-          Effect.tap((result) => recordMcpToolCallResult(mcpSessions, tool.name, payload, result)),
+          Effect.tap((result) => recordMcpToolCallResult(mcpSessions, tool.name, sent, result)),
         );
       },
     });
@@ -1091,7 +1145,7 @@ const registerDeviceScreenshot = Effect.fn("McpHttpServer.registerDeviceScreensh
       ),
     "screenshot",
     (error) =>
-      isDeviceToolError(error) || isOrchestratorMcpFailure(error)
+      isDeviceToolError(error) || isOrchestratorMcpFailure(error) || AiError.isAiError(error)
         ? error.message
         : "Device screenshot failed.",
   );
@@ -1118,7 +1172,7 @@ const registerComputerScreenshot = Effect.fn("McpHttpServer.registerComputerScre
         ),
       "screenshot",
       (error) =>
-        isComputerUseError(error) || isOrchestratorMcpFailure(error)
+        isComputerUseError(error) || isOrchestratorMcpFailure(error) || AiError.isAiError(error)
           ? error.message
           : "Computer screenshot failed.",
     );
@@ -1226,8 +1280,8 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
           ...server,
           addTool: (entry) => {
             const source = toolkit.tools[entry.tool.name];
-            const repairInput =
-              source === undefined ? (input: unknown) => input : toolInputRepairer(source);
+            const readInput: (input: unknown) => ToolInput =
+              source === undefined ? (input) => ({ input }) : toolInputReader(source);
             return server.addTool({
               ...entry,
               tool: new McpSchema.Tool({
@@ -1245,7 +1299,7 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
               }),
               handle: (sent) => {
                 // Repaired first, so the guards below judge the call that runs.
-                const payload = repairInput(sent);
+                const { input: payload, note } = readInput(sent);
                 return AgentToolPolicy.refuseUnavailableAgentTool(entry.tool.name).pipe(
                   Effect.flatMap((denied) =>
                     denied !== undefined
@@ -1274,10 +1328,11 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
                                 content: [...result.content, { type: "text", text: summary }],
                               });
                       }),
+                      tellIgnored(note),
                     );
                   }),
                   Effect.tap((result) =>
-                    recordMcpToolCallResult(mcpSessions, entry.tool.name, payload, result),
+                    recordMcpToolCallResult(mcpSessions, entry.tool.name, sent, result),
                   ),
                 );
               },
@@ -1390,6 +1445,10 @@ export const layerThreadToolkit = toolkitRegistration(ThreadToolkit, ThreadHandl
 export const layerPendingRequestToolkit = toolkitRegistration(
   PendingRequestToolkit,
   ThreadHandlers.layerPendingRequests,
+);
+const layerThreadSearchToolkit = toolkitRegistration(
+  ThreadSearchToolkit,
+  ThreadHandlers.layerThreadSearch,
 );
 
 const layerWorktreeToolkitRegistration = toolkitRegistration(
@@ -1534,6 +1593,7 @@ export const layerAgentTools = Layer.mergeAll(
   layerModelPreferencesToolkit,
   layerProgressToolkit,
   layerPendingRequestToolkit,
+  layerThreadSearchToolkit,
   layerMcpServerManagementToolkit,
   layerProjectListToolkit,
   layerDeviceToolkit,
@@ -1594,6 +1654,14 @@ const layerAgentToolListNotifications = Layer.effectDiscard(
       ),
       Stream.changes,
       Stream.runForEach(() => publishListChanged),
+      Effect.forkScoped,
+    );
+    const switched = yield* Queue.sliding<void>(1);
+    const stopSwitches = onToolSwitched(() => void Queue.offerUnsafe(switched, undefined));
+    yield* Effect.addFinalizer(() => Effect.sync(stopSwitches));
+    yield* Queue.take(switched).pipe(
+      Effect.andThen(publishListChanged),
+      Effect.forever,
       Effect.forkScoped,
     );
     // A per-chat switch hides tools for that thread only, so wake only that

@@ -310,6 +310,36 @@ describe("GhosttyTerminalSurface visibility", () => {
     },
   );
 
+  it("keeps the lines on screen readable without the drawing, in one go for a stream", async () => {
+    const harness = createHarness();
+    const surface = await harness.create();
+    harness.flushFrame();
+    vi.advanceTimersByTime(1_000);
+    const written = vi.fn();
+    let text = "";
+    Object.defineProperty(surface.screenText, "textContent", {
+      get: () => text,
+      set: (next: string) => {
+        text = next;
+        written();
+      },
+    });
+    for (let line = 0; line < 20; line += 1) {
+      surface.write(`line ${line}\r\n`);
+      harness.flushFrame();
+    }
+    vi.advanceTimersByTime(1_000);
+    expect(text.split("\n").at(-1)).toBe("line 19");
+    expect(written).toHaveBeenCalledTimes(1);
+
+    surface.scrollbar.dispatchEvent(
+      Object.assign(new Event("keydown", { cancelable: true }), { key: "Home" }),
+    );
+    harness.flushFrame();
+    vi.advanceTimersByTime(1_000);
+    expect(text.split("\n")[0]).toBe("line 0");
+  });
+
   it("forwards navigation presses and releases when scrollback state is unavailable", async () => {
     vi.stubGlobal("navigator", { platform: "Linux x86_64" });
     const harness = createHarness();
@@ -327,6 +357,50 @@ describe("GhosttyTerminalSurface visibility", () => {
     expect(harness.onData).toHaveBeenCalledTimes(4);
     expect(harness.onData.mock.calls[1]?.[0]).toContain(":3");
     expect(harness.onData.mock.calls[3]?.[0]).toContain(":3");
+  });
+
+  it.each(["c", "s", "Z"])("types nothing into the shell for Cmd+%s on macOS", async (letter) => {
+    vi.stubGlobal("navigator", { platform: "MacIntel" });
+    const harness = createHarness();
+    const surface = await harness.create({ beforeKey: () => true });
+    const code = `Key${letter.toUpperCase()}`;
+    const press = { metaKey: true, shiftKey: letter === "Z" };
+    expect(key(surface, letter, code, press).defaultPrevented).toBe(false);
+    key(surface, letter, code, { ...press, altKey: true });
+    key(surface, letter, code, { ...press, ctrlKey: true });
+    expect(harness.onData).not.toHaveBeenCalled();
+
+    // A program in Kitty mode asked to hear about Cmd.
+    surface.write("\x1b[>1u");
+    key(surface, letter, code, press);
+    expect(harness.onData).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("\x1b["));
+  });
+
+  it("types the characters a Mac keyboard has on Option", async () => {
+    vi.stubGlobal("navigator", { platform: "MacIntel" });
+    const harness = createHarness();
+    const surface = await harness.create({ beforeKey: () => true });
+    // A German keyboard: @ is Option+L, | is Option+7, \ is Option+Shift+7.
+    key(surface, "@", "KeyL", { altKey: true });
+    key(surface, "|", "Digit7", { altKey: true });
+    key(surface, "\\", "Digit7", { altKey: true, shiftKey: true });
+    surface.write("\x1b[>1u");
+    key(surface, "@", "KeyL", { altKey: true });
+    expect(harness.onData.mock.calls.map(([data]) => data)).toEqual(["@", "|", "\\", "@"]);
+
+    // Option that changes nothing about the letter is still Alt for the program.
+    harness.onData.mockClear();
+    surface.write("\x1b[<u");
+    key(surface, "b", "KeyB", { altKey: true });
+    expect(harness.onData).toHaveBeenCalledExactlyOnceWith("\x1bb");
+  });
+
+  it("keeps Alt chords for the program elsewhere", async () => {
+    vi.stubGlobal("navigator", { platform: "Linux x86_64" });
+    const harness = createHarness();
+    const surface = await harness.create({ beforeKey: () => true });
+    key(surface, ".", "Period", { altKey: true });
+    expect(harness.onData).toHaveBeenCalledExactlyOnceWith("\x1b.");
   });
 
   it("selects full history and keeps selection coordinates available outside the viewport", async () => {
@@ -588,6 +662,158 @@ describe("GhosttyTerminalSurface visibility", () => {
     expect(resizePty).toHaveBeenCalledOnce();
   });
 
+  it("reads wide characters without gaps, in links and for screen readers", async () => {
+    vi.stubGlobal("navigator", { platform: "Linux x86_64" });
+    const harness = createHarness();
+    const openLink = vi.fn();
+    const surface = await harness.create({ onLinkActivate: openLink });
+    // 20 columns: the path wraps, and the wide character that no longer fits leaves column 20 free.
+    surface.write("see /tmp/文档/abc报告.txt ok");
+    harness.flushFrame();
+    vi.advanceTimersByTime(1_000);
+    expect(surface.screenText.textContent).toBe("see /tmp/文档/abc报\n告.txt ok");
+    const path = "/tmp/文档/abc报告.txt";
+    const rows = harness.renderedSnapshot.rowData;
+    expect(terminalLinkAtPositionWithRange(rows, 0, 5)?.text).toBe(path);
+    expect(terminalLinkAtPositionWithRange(rows, 1, 1)).toEqual({
+      text: path,
+      range: { start: { x: 4, y: 0 }, end: { x: 5, y: 1 } },
+    });
+    expect(terminalLinkAtPositionWithRange(rows, 0, 2)).toBeNull();
+
+    surface.resetAndWrite("cat ./報告");
+    harness.flushFrame();
+    // The right half of the last character belongs to the link, and is underlined with it.
+    expect(terminalLinkAtPositionWithRange(harness.renderedSnapshot.rowData, 0, 9)).toEqual({
+      text: "./報告",
+      range: { start: { x: 4, y: 0 }, end: { x: 9, y: 0 } },
+    });
+  });
+
+  it("repaints only the changed line when output arrives without a selection", async () => {
+    const harness = createHarness();
+    const surface = await harness.create();
+    surface.write("one\r\ntwo\r\nthree");
+    harness.flushFrame();
+    surface.write("!");
+    harness.paint.mockClear();
+    // The host drops a selection with every piece of output.
+    surface.clearSelection();
+    harness.flushFrame();
+    const painted = harness.paint.mock.calls.flatMap(([operation, [text]]) =>
+      operation === "fillText" ? [text] : [],
+    );
+    expect(painted).toEqual(["three!"]);
+  });
+
+  it.each(["1000", "1003"])(
+    "offers a link only when a click would open it (mouse mode %s)",
+    async (mode) => {
+      vi.stubGlobal("navigator", { platform: "Linux x86_64" });
+      const harness = createHarness();
+      const openLink = vi.fn();
+      const surface = await harness.create({ onLinkActivate: openLink });
+      surface.write(`https://t3.codes\x1b[?${mode}h\x1b[?1006h`);
+      harness.flushFrame();
+      // The program gets this click, so nothing may look like a link, also after new output.
+      harness.pointer("pointermove", 5, 0);
+      expect(surface.canvas.style.cursor).toBe("default");
+      surface.write("\r\nmore");
+      harness.flushFrame();
+      expect(surface.canvas.style.cursor).toBe("default");
+      harness.pointer("pointerdown", 5, 1);
+      harness.pointer("pointerup", 5, 0);
+      expect(surface.canvas.style.cursor).toBe("default");
+      expect(openLink).not.toHaveBeenCalled();
+
+      harness.pointer("pointermove", 5, 0, { ctrlKey: true });
+      expect(surface.canvas.style.cursor).toBe("pointer");
+      harness.pointer("pointerdown", 5, 1, { ctrlKey: true });
+      harness.pointer("pointerup", 5, 0, { ctrlKey: true });
+      expect(openLink).toHaveBeenCalledOnce();
+
+      // The program ends and gives the mouse back.
+      harness.pointer("pointermove", 5, 0);
+      surface.write(`\x1b[?${mode}l`);
+      harness.flushFrame();
+      expect(surface.canvas.style.cursor).toBe("pointer");
+    },
+  );
+
+  it("sends nothing for Ctrl+Shift+C without a selection", async () => {
+    vi.stubGlobal("navigator", { platform: "Linux x86_64" });
+    const harness = createHarness();
+    const surface = await harness.create({ beforeKey: () => true });
+    surface.write("log");
+    const event = key(surface, "C", "KeyC", { ctrlKey: true, shiftKey: true });
+    // Chrome would open its developer tools.
+    expect(event.defaultPrevented).toBe(true);
+    expect(harness.onData).not.toHaveBeenCalled();
+    key(surface, "c", "KeyC", { ctrlKey: true });
+    expect(harness.onData).toHaveBeenCalledExactlyOnceWith("\x03");
+  });
+
+  it.each([
+    ["file://tower/home/me/a%20b.txt", "/home/me/a b.txt"],
+    ["file:///repo/src/main.ts#L12", "/repo/src/main.ts:12"],
+    ["file:///repo/100%.txt", "/repo/100%.txt"],
+    ["file:///C:/repo/main.ts", "C:/repo/main.ts"],
+    ["https://t3.codes/a%20b", "https://t3.codes/a%20b"],
+    ["mailto:me@example.com", null],
+  ])("opens what a program linked to with %s", async (uri, target) => {
+    vi.stubGlobal("navigator", { platform: "Linux x86_64" });
+    const harness = createHarness();
+    const openLink = vi.fn();
+    const surface = await harness.create({ onLinkActivate: openLink });
+    surface.write(`\x1b]8;;${uri}\x1b\\main.ts\x1b]8;;\x1b\\`);
+    harness.flushFrame();
+    harness.pointer("pointermove", 5, 0);
+    expect(surface.canvas.style.cursor).toBe(target === null ? "" : "pointer");
+    harness.pointer("pointerdown", 5, 1);
+    harness.pointer("pointerup", 5, 0);
+    expect(openLink.mock.calls.map(([text]) => text)).toEqual(target === null ? [] : [target]);
+  });
+
+  it("keeps earlier output readable when the terminal starts out of sight", async () => {
+    const harness = createHarness();
+    harness.mount.clientWidth = 0;
+    harness.mount.clientHeight = 0;
+    const surface = await harness.create();
+    surface.write("loading 10%\rloading 99%\r\nab\x1b[2Dxy\r\n");
+    harness.mount.clientWidth = 168;
+    harness.mount.clientHeight = 104;
+    harness.resize();
+    harness.flushFrame();
+    expect(harness.renderedSnapshot.rowData.map((row) => row.text).slice(0, 3)).toEqual([
+      "loading 99%",
+      "xy",
+      "",
+    ]);
+  });
+
+  it("opens without its symbol font on a slow connection and redraws once it is there", async () => {
+    const harness = createHarness();
+    let arrive = (_face: unknown) => {};
+    vi.stubGlobal(
+      "FontFace",
+      class {
+        load = () => new Promise((resolve) => (arrive = resolve));
+      },
+    );
+    let surface: GhosttyTerminalSurface | undefined;
+    const creating = harness.create().then((created) => (surface = created));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(surface).toBeDefined();
+    surface!.write("\ue0b0 main");
+    harness.flushFrame();
+    harness.paint.mockClear();
+    arrive({});
+    await creating;
+    await vi.advanceTimersByTimeAsync(0);
+    harness.flushFrame();
+    expect(harness.paint).toHaveBeenCalledWith("fillText", expect.arrayContaining(["\ue0b0 main"]));
+  });
+
   it("sends the settled grid when a resize drag is released", async () => {
     const harness = createHarness();
     const onResize = vi.fn<(cols: number, rows: number) => void>();
@@ -838,6 +1064,40 @@ describe("GhosttyTerminalSurface visibility", () => {
 
     expect(selectionAtContextMenu).toBe(selected);
   });
+
+  it.each(["a key", "typed text", "a pasted clipboard", "a middle click paste"])(
+    "returns from history to the prompt on %s",
+    async (input) => {
+      vi.stubGlobal("navigator", { platform: "Linux x86_64" });
+      const harness = createHarness();
+      const surface = await harness.create({ beforeKey: () => true });
+      surface.write(Array.from({ length: 40 }, (_, index) => `line ${index}`).join("\r\n"));
+      key(surface, "PageUp", "PageUp", { shiftKey: true });
+      // A bare modifier may only be starting a copy or paging shortcut.
+      surface.write("\x1b[>11u");
+      key(surface, "Shift", "ShiftLeft", { shiftKey: true });
+      expect(harness.onData).toHaveBeenCalledTimes(1);
+      expect(surface.isAtBottom()).toBe(false);
+      surface.write("\x1b[<u");
+
+      if (input === "a key") key(surface, "Enter", "Enter");
+      else if (input === "typed text") {
+        surface.input.value = "l";
+        surface.input.dispatchEvent(Object.assign(new Event("input"), { data: "l" }));
+      } else if (input === "a pasted clipboard") {
+        surface.input.dispatchEvent(
+          Object.assign(new Event("paste", { cancelable: true }), {
+            clipboardData: { getData: () => "ls" },
+          }),
+        );
+      } else {
+        await surface.pasteFromClipboard(async () => "ls");
+      }
+
+      expect(harness.onData).toHaveBeenCalledTimes(2);
+      expect(surface.isAtBottom()).toBe(true);
+    },
+  );
 
   it("pastes the terminal selection, and only that, on a Linux middle click", async () => {
     const harness = createHarness();

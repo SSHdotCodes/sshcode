@@ -129,7 +129,7 @@ const make = Effect.gen(function* () {
   ) {
     if (!canRecordAutoModelFeedback(session)) {
       return yield* new EnvironmentAuthorizationError({
-        message: "Only an owner session may record Auto model feedback.",
+        message: "Only the owner can rate the picks of Auto.",
         ...authScopeRequiredResponse(AuthSettingsWriteScope),
       });
     }

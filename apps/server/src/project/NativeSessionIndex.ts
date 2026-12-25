@@ -3,12 +3,15 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import * as NodeStream from "node:stream";
+import * as NodeZlib from "node:zlib";
 import type {
   AgentSessionSource,
   NativeSessionDiscoverInput,
   ProviderInstanceId,
 } from "@t3tools/contracts";
 import { NativeSessionError } from "@t3tools/contracts";
+import { isCompressedTranscript } from "../usage/usageTranscriptReader.ts";
 
 export interface NativeSessionRoot {
   readonly directory: string;
@@ -29,6 +32,12 @@ export interface NativeSessionHead {
   readonly firstPrompt: string;
 }
 
+/**
+ * Whether a Claude file holds a subagent's work. Older versions put it beside the session that it
+ * belongs to, whose id it also carries.
+ */
+export const isClaudeSubagentFile = (name: string) => name.startsWith("agent-");
+
 /** Walk entries lazily, including empty directories, so each request can yield. Never follow symlinks. */
 async function* walk(
   root: NativeSessionRoot,
@@ -43,7 +52,11 @@ async function* walk(
       const filePath = NodePath.join(directory, entry.name);
       if (entry.isDirectory() && depth < 6 && entry.name !== "subagents") {
         yield* walk(root, filePath, depth + 1);
-      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+      } else if (
+        entry.isFile() &&
+        !(root.provider === "claudeAgent" && isClaudeSubagentFile(entry.name)) &&
+        (entry.name.endsWith(".jsonl") || isCompressedTranscript(entry.name))
+      ) {
         const info = await NodeFSP.stat(filePath).catch(() => null);
         if (info?.isFile())
           yield {
@@ -248,20 +261,71 @@ export class NativeSessionIndex {
   }
 }
 
+const CHUNK_BYTES = 32 * 1024;
+
+async function* storedChunks(handle: NodeFSP.FileHandle, size: number): AsyncGenerator<Buffer> {
+  for (let offset = 0; offset < size;) {
+    const chunk = Buffer.allocUnsafe(Math.min(CHUNK_BYTES, size - offset));
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
+    if (!bytesRead) return;
+    offset += bytesRead;
+    yield chunk.subarray(0, bytesRead);
+  }
+}
+
+/**
+ * The text of a session file from its start, as far as it was written when it was listed. Codex
+ * compresses the sessions it has not used for a while.
+ */
+export async function* nativeSessionChunks(
+  handle: NodeFSP.FileHandle,
+  file: NativeSessionFile,
+): AsyncGenerator<Buffer> {
+  const stored = storedChunks(handle, file.size);
+  // `pipeline` ends the text with an error when the file cannot be read.
+  yield* isCompressedTranscript(file.filePath)
+    ? NodeStream.pipeline(
+        stored,
+        NodeZlib.createZstdDecompress({ chunkSize: CHUNK_BYTES }),
+        () => {},
+      )
+    : stored;
+}
+
+const TAIL_BYTES = 512 * 1024;
+
 /** Read only complete tail records. The head supplies identity even when the tail starts mid-turn. */
 export async function readNativeSessionTail(file: NativeSessionFile) {
   const handle = await NodeFSP.open(file.filePath, "r");
   try {
+    if (isCompressedTranscript(file.filePath)) {
+      let tail = Buffer.alloc(0);
+      let chunks: Buffer[] = [];
+      let length = 0;
+      const join = () => {
+        const all = Buffer.concat([tail, ...chunks]);
+        tail = all.subarray(Math.max(0, all.length - TAIL_BYTES));
+        chunks = [];
+      };
+      for await (const chunk of nativeSessionChunks(handle, file)) {
+        chunks.push(chunk);
+        length += chunk.length;
+        if (chunks.length === 32) join();
+      }
+      join();
+      return completeRecords(tail, length > TAIL_BYTES);
+    }
     const info = await handle.stat();
-    const start = Math.max(0, info.size - 512 * 1024);
-    const buffer = Buffer.alloc(Math.min(info.size, 512 * 1024));
+    const start = Math.max(0, info.size - TAIL_BYTES);
+    const buffer = Buffer.alloc(Math.min(info.size, TAIL_BYTES));
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
-    const text = buffer.subarray(0, bytesRead).toString("utf8");
-    return {
-      contents: start > 0 ? text.slice(text.indexOf("\n") + 1) : text,
-      truncated: start > 0,
-    };
+    return completeRecords(buffer.subarray(0, bytesRead), start > 0);
   } finally {
     await handle.close();
   }
+}
+
+function completeRecords(tail: Buffer, truncated: boolean) {
+  const text = tail.toString("utf8");
+  return { contents: truncated ? text.slice(text.indexOf("\n") + 1) : text, truncated };
 }

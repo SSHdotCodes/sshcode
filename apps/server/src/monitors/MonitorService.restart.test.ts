@@ -8,13 +8,16 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as MonitorDelivery from "./MonitorDelivery.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { useWatchedSignals } from "@t3tools/shared/testing/watchedSignals";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
@@ -25,6 +28,7 @@ import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
 import { makeNeedsYouTracker, NeedsYouTracker } from "../overview/NeedsYouTracker.ts";
+import { linuxGroupStartTime } from "../process/processGroup.ts";
 import * as MonitorService from "./MonitorService.ts";
 
 const threadId = ThreadId.make("thread:monitor-restart-test");
@@ -94,6 +98,8 @@ const start = (
     ...input,
   });
 
+const watchSignals = useWatchedSignals();
+
 describe("monitors across a server restart", () => {
   it.live("ends the watchers a killed server left before it starts them again", () =>
     Effect.gen(function* () {
@@ -154,6 +160,36 @@ describe("monitors across a server restart", () => {
       );
       yield* Fiber.interrupt(killed);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  // The group of process 1 is `kill(-1)`: every process of this user, this server too.
+  it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+    "starts a watcher again whose saved shell is process 1, and ends nothing for it",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-first-" });
+        const { monitorId } = yield* serverRun(baseDir)((service) =>
+          start(service, { command: "sleep 600", restartable: true }),
+        );
+        const file = yield* journalFile(baseDir);
+        const saved = JSON.parse(yield* fs.readFileString(file)) as {
+          monitors: Array<Record<string, unknown>>;
+        };
+        const startTime = yield* Effect.promise(() => linuxGroupStartTime(1));
+        saved.monitors[0]!.shell = { pid: 1, startTime: startTime ?? "" };
+        yield* fs.writeFileString(file, JSON.stringify(saved));
+
+        yield* serverRun(baseDir)((service) =>
+          Effect.gen(function* () {
+            const signalled = watchSignals();
+            yield* service.recover(() => Effect.succeed("ok"));
+            expect(service.hasOpenWork(threadId)).toBe(true);
+            expect(signalled.filter((pid) => Math.abs(pid) <= 1)).toEqual([]);
+            expect(yield* service.stop(threadId, monitorId)).toBe(true);
+          }),
+        );
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.live("restores a restartable watcher after its working directory comes back", () =>
@@ -365,6 +401,33 @@ describe("monitors across a server restart", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.live.each([{ restartable: false }, { restartable: true }, { durable: true }])(
+    "a saved result still reaches a chat that was put into plan mode (%o)",
+    (options) =>
+      Effect.gen(function* () {
+        if ((yield* HostProcess.Platform) === "win32") return;
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-denied-result-" });
+        const original = yield* serverRun(baseDir)((service) =>
+          Effect.gen(function* () {
+            yield* start(service, { command: "echo finished", ...options });
+            const [event] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+            expect(event?.notification.summary).toBe("Restart test: exited with code 0");
+            return event!;
+          }),
+        );
+        yield* serverRun(baseDir)((service) =>
+          Effect.gen(function* () {
+            yield* service.recover(() => Effect.succeed("denied"));
+            const [replayed] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+            expect(replayed?.notification).toEqual(original.notification);
+            yield* service.acknowledge(replayed!);
+          }),
+        );
+        expect(yield* readJournal(baseDir)).toEqual([]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.live("stops an individual restartable watcher before recovery can relaunch it", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -531,6 +594,37 @@ describe("monitors across a server restart", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.live("a relaunched watcher that repeats the same line is not called quiet", () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-heartbeat-" });
+      const marker = path.join(baseDir, "started");
+      yield* serverRun(baseDir)((service) =>
+        Effect.gen(function* () {
+          const heartbeats =
+            "i=0; while [ $i -lt 30 ]; do echo waiting; sleep 0.1; i=$((i+1)); done";
+          yield* start(service, {
+            command: `if [ -f '${marker}' ]; then ${heartbeats}; else touch '${marker}'; for i in $(seq 100); do echo waiting; done; sleep 600; fi`,
+            restartable: true,
+            silenceMs: 1_500,
+          });
+          const [output] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+          expect(output?.notification.summary).toContain("output");
+          yield* service.acknowledge(output!);
+        }),
+      );
+      yield* serverRun(baseDir)((service) =>
+        Effect.gen(function* () {
+          yield* service.recover(() => Effect.succeed("ok"));
+          const [next] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+          expect(next?.notification.summary).toBe("Restart test: exited with code 0");
+        }),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.live("wakes once when the command goes quiet, and again only after new output", () =>
     Effect.gen(function* () {
       if ((yield* HostProcess.Platform) === "win32") return;
@@ -547,7 +641,7 @@ describe("monitors across a server restart", () => {
         const events = yield* service.events.pipe(Stream.take(2), Stream.runCollect);
         expect(events.map((event) => event.notification.summary)).toEqual([
           "Training: output",
-          "Training: no output for 0 min",
+          "Training: no output for 2 s",
         ]);
         expect(events[1]?.notification.outcome).toBe("updated");
         // Still quiet: no second silence wake.
@@ -562,6 +656,51 @@ describe("monitors across a server restart", () => {
         Effect.provide(MonitorService.layer.pipe(Layer.provide(NodeServices.layer))),
       );
     }),
+  );
+
+  it.live("does not count the hours a laptop slept as the command being quiet", () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const clock = yield* Clock.Clock;
+      let slept = 0;
+      const now = () => clock.currentTimeMillisUnsafe() + slept;
+      // Waits end as soon as the laptop is awake again, like timers of a real one.
+      const laptop = Object.assign(Object.create(clock) as Clock.Clock, {
+        currentTimeMillisUnsafe: now,
+        currentTimeMillis: Effect.sync(now),
+        sleep: (duration: Duration.Duration) =>
+          Effect.suspend(() => {
+            const until = now() + Duration.toMillis(duration);
+            const wait: Effect.Effect<void> = Effect.suspend(() =>
+              now() >= until
+                ? Effect.void
+                : clock
+                    .sleep(Duration.millis(Math.min(20, until - now())))
+                    .pipe(Effect.andThen(wait)),
+            );
+            return wait;
+          }),
+      });
+      const baseDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+        prefix: "monitor-asleep-",
+      });
+      yield* serverRun(baseDir)((service) =>
+        Effect.gen(function* () {
+          yield* start(service, {
+            command: "echo started; sleep 600",
+            restartable: true,
+            persistent: true,
+            silenceMs: 3_000,
+          });
+          yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+          slept = 8 * 60 * 60 * 1_000;
+          const opened = clock.currentTimeMillisUnsafe();
+          const [quiet] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+          expect(quiet?.notification.summary).toBe("Restart test: no output for 3 s");
+          expect(clock.currentTimeMillisUnsafe() - opened).toBeGreaterThan(1_000);
+        }),
+      ).pipe(Effect.provideService(Clock.Clock, laptop));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
 

@@ -94,6 +94,11 @@ export function make() {
       onChange?.();
       announceBoxChange(threadId);
     },
+    /** Drops the pictures of chats that were deleted. */
+    forget(threadIds: ReadonlyArray<string>) {
+      const known = threadIds.filter((threadId) => faces.delete(threadId));
+      if (known.length > 0) onChange?.();
+    },
     entries(): ReadonlyArray<readonly [string, SessionBoxIconId]> {
       return [...faces];
     },

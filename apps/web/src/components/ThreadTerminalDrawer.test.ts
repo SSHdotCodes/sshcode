@@ -221,3 +221,34 @@ it("retains visible output and selection until a replacement subscription receiv
   synchronizeTerminalOutput(terminal, cleared, observedCursor);
   expect(terminal.resetAndWrite).toHaveBeenLastCalledWith("");
 });
+
+it("keeps marked words while the program goes on printing", () => {
+  const terminal = { resetAndWrite: vi.fn(), write: vi.fn(), clearSelection: vi.fn() };
+  const started = applyTerminalAttachStreamEvent(nextTerminalAttachSeedState(), {
+    type: "snapshot",
+    snapshot: {
+      threadId: "thread",
+      terminalId: "term-1",
+      cwd: "/repo",
+      worktreePath: null,
+      status: "running",
+      pid: 123,
+      history: "first line",
+      exitCode: null,
+      exitSignal: null,
+      label: "Terminal 1",
+      updatedAt: "2026-09-05T00:00:00.000Z",
+    },
+  });
+  const cursor = synchronizeTerminalOutput(terminal, started, INITIAL_TERMINAL_OUTPUT_CURSOR);
+  expect(terminal.clearSelection).toHaveBeenCalledOnce();
+  const printed = applyTerminalAttachStreamEvent(started, {
+    type: "output",
+    threadId: "thread",
+    terminalId: "term-1",
+    data: "second line",
+  });
+  synchronizeTerminalOutput(terminal, printed, cursor);
+  expect(terminal.write).toHaveBeenCalledExactlyOnceWith("second line");
+  expect(terminal.clearSelection).toHaveBeenCalledOnce();
+});

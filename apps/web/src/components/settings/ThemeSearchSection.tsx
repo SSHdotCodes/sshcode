@@ -9,6 +9,7 @@ import {
   type OpenVsxThemeExtension,
   type OpenVsxThemeSort,
 } from "../../openVsxThemes";
+import { useKeptWhileClosing } from "../../hooks/useKeptWhileClosing";
 import { useDebouncedValue } from "../../state/queries";
 import {
   getCustomThemes,
@@ -93,6 +94,7 @@ export function ThemeSearchSection({
   const [isSearching, setIsSearching] = useState(false);
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [pendingUpdate, setPendingUpdate] = useState<OpenVsxThemeExtension | null>(null);
+  const pendingUpdateName = useKeptWhileClosing(pendingUpdate !== null, pendingUpdate?.name);
   const requestRef = useRef<AbortController | null>(null);
   // The (query, sort) pair the last search actually ran, so an install
   // finishing can tell a same-key rerun (which must not wipe an install
@@ -438,7 +440,7 @@ export function ThemeSearchSection({
       >
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>Update “{pendingUpdate?.name}”?</AlertDialogTitle>
+            <AlertDialogTitle>Update “{pendingUpdateName}”?</AlertDialogTitle>
             <AlertDialogDescription>
               This replaces its installed variants, including any local edits. Variants no longer in
               the extension will be removed.

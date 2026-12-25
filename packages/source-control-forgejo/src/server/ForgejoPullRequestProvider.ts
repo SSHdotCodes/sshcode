@@ -148,6 +148,8 @@ export const make = Effect.gen(function* () {
     }
     return { items, truncated: true };
   });
+  /** Each comment's are a read of their own, and one that fails must not take the conversation. */
+  const orNoReactions = Effect.orElseSucceed((): ReadonlyArray<typeof ForgejoReaction.Type> => []);
   const write = (input: ForgejoCli.ForgejoApiInput) => request(input).pipe(Effect.asVoid);
   const getPull = (input: ProviderRepositoryRef & { readonly number: number }) =>
     read(
@@ -303,7 +305,10 @@ export const make = Effect.gen(function* () {
             ),
             page({ ...input, path: `${pullPath(input)}/reviews` }, ForgejoReview),
             page({ ...input, path: `${pullPath(input)}/commits` }, ForgejoCommit),
-            page({ ...input, path: `${issuePath(input)}/reactions` }, ForgejoReaction),
+            page({ ...input, path: `${issuePath(input)}/reactions` }, ForgejoReaction).pipe(
+              Effect.map((result) => result.items),
+              orNoReactions,
+            ),
             getViewer(input),
           ],
           { concurrency: 5 },
@@ -347,7 +352,7 @@ export const make = Effect.gen(function* () {
               : readArray(
                   { ...input, path: `${repoPath(input)}/issues/comments/${reactionId}/reactions` },
                   ForgejoReaction,
-                )
+                ).pipe(orNoReactions)
             ).pipe(
               Effect.map((rows) => ({ ...comment, reactions: forgejoReactions(rows, viewer) })),
             ),
@@ -364,8 +369,9 @@ export const make = Effect.gen(function* () {
             ...forgejoReviewThread(comment),
             comments: [byId.get(String(comment.id)) ?? forgejoComment(comment)],
           })),
-          commits: commits.items.map(forgejoCommit),
-          reactions: forgejoReactions(reactions.items, viewer),
+          // Forgejo lists them newest first; every host answers oldest first.
+          commits: commits.items.map(forgejoCommit).toReversed(),
+          reactions: forgejoReactions(reactions, viewer),
         };
       },
     ),
@@ -378,7 +384,8 @@ export const make = Effect.gen(function* () {
       for (const path of input.paths) {
         if (!revisions.has(path)) revisions.set(path, "");
       }
-      return { revisions, complete: true };
+      const headSha = input.withHeadSha ? (yield* getPull(input)).head.sha : undefined;
+      return { revisions, complete: true, headSha };
     }),
     getDiff: (input) =>
       request({
@@ -437,7 +444,13 @@ export const make = Effect.gen(function* () {
             ...input,
             path: `${pullPath(input)}/merge`,
             method: "POST",
-            body: { Do: input.mergeMethod ?? "merge" },
+            body: {
+              Do: input.mergeMethod ?? "merge",
+              // Forgejo refuses the merge when the branch has moved to another commit.
+              ...(input.expectedHeadSha === undefined
+                ? {}
+                : { head_commit_id: input.expectedHeadSha }),
+            },
           });
         case "close":
         case "reopen":
@@ -495,7 +508,7 @@ export const make = Effect.gen(function* () {
                 ? "REQUEST_CHANGES"
                 : "COMMENT",
           body: input.body,
-          commit_id: pr.head.sha,
+          commit_id: input.headSha ?? pr.head.sha,
           comments: input.comments.map((comment) => {
             const position = comment.position;
             const old =
@@ -514,11 +527,15 @@ export const make = Effect.gen(function* () {
     listReviewerCandidates: Effect.fn("ForgejoPullRequestProvider.listReviewerCandidates")(
       function* (input) {
         const [pr, users] = yield* Effect.all(
-          [getPull(input), page({ ...input, path: `${repoPath(input)}/assignees` }, ForgejoUser)],
+          [
+            getPull(input),
+            // Everybody comes in one answer whatever page is asked for, like the issue comments.
+            readArray({ ...input, path: `${repoPath(input)}/assignees` }, ForgejoUser),
+          ],
           { concurrency: 2 },
         );
         return {
-          candidates: users.items
+          candidates: users
             .filter((user) => user.login !== pr.user?.login)
             .flatMap((user) => {
               const actor = forgejoActor(user);
@@ -535,7 +552,7 @@ export const make = Effect.gen(function* () {
                   ]
                 : [];
             }),
-          truncated: users.truncated,
+          truncated: false,
         };
       },
     ),

@@ -7,6 +7,7 @@ import {
   ProviderInstanceId,
   ProjectId,
   ScheduledTaskId,
+  ThreadId,
   type ScheduledTask,
 } from "@t3tools/contracts";
 import {
@@ -414,8 +415,11 @@ describe("scheduledTaskInput", () => {
         workspaceStrategy: { type: "worktree", baseRef: "main", startFromOrigin: true },
       },
     });
-    expect(problem({ ...ready, prompt: " " })).toBe("Incomplete task");
-    expect(problem({ ...ready, workspace: "existing_worktree" })).toBe("Incomplete task");
+    expect(problem({ ...ready, prompt: " " })).toBe("Scheduled task is incomplete");
+    expect(problem({ ...ready, workspace: "existing_worktree" })).toBe("Checkout path is required");
+    expect(problem({ ...ready, schedule: { ...ready.schedule, weekdays: [] } })).toBe(
+      "Invalid schedule",
+    );
     expect(problem(ready, { ...now, projects: [] })).toBe("Project unavailable");
     expect(problem({ ...ready, schedule: { ...ready.schedule, mode: "once" } })).toBe(
       "Update required",
@@ -426,6 +430,38 @@ describe("scheduledTaskInput", () => {
         schedule: { ...ready.schedule, mode: "webhook", maxDeliveryAgeMinutes: "0" },
       }),
     ).toBe("Invalid age limit");
+  });
+
+  it("sends the chat a draft writes in, and Auto only where the form offers it", () => {
+    const threadId = ThreadId.make("thread");
+    const sent = (draft: Parameters<typeof scheduledTaskInput>[0]) => {
+      const result = scheduledTaskInput(draft, now);
+      return "input" in result ? result.input : null;
+    };
+    expect(sent({ ...ready, threadId })?.threadId).toBe(threadId);
+    expect(sent(ready)).not.toHaveProperty("autoModel");
+    expect(sent({ ...ready, autoModel: true })?.autoModel).toBe(true);
+    expect(sent({ ...ready, autoModel: false })?.autoModel).toBe(false);
+    expect(hasScheduledTaskDraftChanges(ready, { ...ready, threadId })).toBe(true);
+    expect(
+      hasScheduledTaskDraftChanges({ ...ready, autoModel: false }, { ...ready, autoModel: true }),
+    ).toBe(true);
+  });
+
+  it("leaves a task paused that was paused elsewhere while it was edited", () => {
+    const task = { id: ScheduledTaskId.make("task"), enabled: true } as ScheduledTask;
+    const saved = (draft: { enabled: boolean; enabledChosen?: boolean }, live: boolean) => {
+      const result = scheduledTaskInput(
+        { ...ready, task, ...draft },
+        { ...now, task: { ...task, enabled: live } },
+      );
+      return "input" in result ? result.input.enabled : result;
+    };
+    expect(saved({ enabled: true }, false)).toBe(false);
+    expect(saved({ enabled: true }, true)).toBe(true);
+    // Switched in the form, that choice counts.
+    expect(saved({ enabled: true, enabledChosen: true }, false)).toBe(true);
+    expect(saved({ enabled: false, enabledChosen: true }, true)).toBe(false);
   });
 
   it("keeps an edited task's account pin only while it stays on that account", () => {

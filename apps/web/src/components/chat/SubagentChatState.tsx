@@ -1,6 +1,10 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { SUBAGENT_WAITS_ON_LEAD } from "@t3tools/client-runtime/state/subagent-display";
+import {
+  SUBAGENT_NEEDS,
+  SUBAGENT_WAITS_ON_LEAD,
+  subagentNeedsYou,
+} from "@t3tools/client-runtime/state/subagent-display";
 import { subagentWaitsOn } from "@t3tools/client-runtime/state/threads";
 import { type EnvironmentId, isTerminalRunStatus, type ThreadId } from "@t3tools/contracts";
 import { memo } from "react";
@@ -23,12 +27,10 @@ interface SubagentChatStateLabel {
 export function subagentChatState(
   shell: Pick<EnvironmentThreadShell, "latestRun" | "runtime" | "source">,
 ): SubagentChatStateLabel | null {
-  const waitsOn = subagentWaitsOn(shell.source);
-  if (waitsOn === "approval")
-    return { label: "Needs your approval", tone: "needs-you", since: null, at: null };
-  if (waitsOn === "user_input")
-    return { label: "Needs your answer", tone: "needs-you", since: null, at: null };
-  if (waitsOn === "lead")
+  const needs = subagentNeedsYou(shell.source);
+  if (needs !== null)
+    return { label: SUBAGENT_NEEDS[needs], tone: "needs-you", since: null, at: null };
+  if (subagentWaitsOn(shell.source) === "lead")
     return { label: SUBAGENT_WAITS_ON_LEAD, tone: "plain", since: null, at: null };
   const run = shell.latestRun;
   if (run === null) return null;
@@ -51,6 +53,9 @@ export function subagentChatState(
       since: shell.runtime.activityStartedAt ?? since,
       at: null,
     };
+  // Its turn failed and is about to be tried again by itself.
+  if (run.status === "failed" && shell.runtime?.retryAt !== undefined)
+    return { label: "Running", tone: "working", since, at: null };
   return run.status === "failed"
     ? { label: "Failed", tone: "failed", since: null, at: run.completedAt }
     : {

@@ -28,7 +28,9 @@ vi.mock("~/components/ui/scroll-area", () => ({
 vi.mock("./ReadOnlySourcePreview", () => ({
   default: ({ text }: { text: string }) => <pre>{text}</pre>,
 }));
-vi.mock("./fileSurfaceChrome", () => ({
+vi.mock("./fileSurfaceChrome", async (importOriginal) => ({
+  FileSurfaceNoPreview: (await importOriginal<typeof import("./fileSurfaceChrome")>())
+    .FileSurfaceNoPreview,
   FILE_SURFACE_SUBHEADER_CLASS: "",
   FileSurfaceAction: ({ label, onPress }: { label: string; onPress: () => void }) => (
     <button aria-label={label} onClick={onPress} />
@@ -37,6 +39,31 @@ vi.mock("./fileSurfaceChrome", () => ({
   FileSurfaceLoading: () => <div role="status">Loading</div>,
   FileSurfaceNotice: ({ children }: { children: ReactNode }) => <div>{children}</div>,
 }));
+
+describe("a picture this browser cannot draw", () => {
+  it.each([
+    ["scan.tiff", "image/tiff", "Save it to open in an app that supports tiff files."],
+    ["photo.png", "image/png", "Could not load image."],
+  ])("says for %s what the person can do", async (name, mimeType, message) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    refresh.mockReset().mockResolvedValue("https://environment.test/picture");
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        <AttachmentFilePreview
+          name={name}
+          mimeType={mimeType}
+          sizeBytes={100}
+          asset={{ environmentId: EnvironmentId.make("test-environment"), attachmentId: "picture" }}
+        />,
+      );
+    });
+    await act(async () => renderer.root.findByType("img").props.onError());
+    expect(JSON.stringify(renderer.toJSON())).toContain(message);
+    await act(() => renderer.unmount());
+    vi.unstubAllGlobals();
+  });
+});
 
 describe("attachment HTML preview recovery", () => {
   const originalUrl = "https://environment.test/original.html";

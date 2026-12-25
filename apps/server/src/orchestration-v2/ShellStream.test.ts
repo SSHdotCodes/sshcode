@@ -170,6 +170,28 @@ describe("coalesceStoredThreadEvents", () => {
       ]).map((stored) => stored.sequence),
     ).toEqual([3, 5]);
   });
+
+  it("a message that brings a chat back from the archive takes it off the archived list", () => {
+    const back = shellFixture({ archivedAt: null });
+    const items = coalesceStoredThreadEvents([
+      storedThreadEvent(2, "thread-a", { type: "thread.archived" }),
+      storedThreadEvent(3, "thread-a", { type: "thread.unarchived" }),
+      storedThreadEvent(4, "thread-a", { type: "message.updated" }),
+      storedThreadEvent(5, "thread-a", { type: "run.created" }),
+    ]).map((stored) => archivedShellStreamItemFromThreadShell({ stored, shell: back }));
+    expect(items).toEqual([{ kind: "thread.removed", sequence: 3, threadId: "thread-a" }]);
+  });
+
+  it("a deleted archived chat leaves the archived list though its agent stops right after", () => {
+    const items = coalesceStoredThreadEvents([
+      storedThreadEvent(3, "thread-a", {
+        type: "thread.deleted",
+        payload: { archivedAt: "2026-07-30T00:00:00.000Z" },
+      }),
+      storedThreadEvent(4, "thread-a", { type: "provider-session.updated" }),
+    ]).map((stored) => archivedShellStreamItemFromThreadShell({ stored, shell: null }));
+    expect(items).toEqual([{ kind: "thread.removed", sequence: 3, threadId: "thread-a" }]);
+  });
 });
 
 describe("shellStreamItemFromThreadShell", () => {
@@ -211,6 +233,7 @@ describe("shellStreamItemFromThreadShell", () => {
       sequence: 6,
       location: "active",
       threadId: "thread-a",
+      deleted: true,
     });
   });
 
@@ -228,6 +251,7 @@ describe("shellStreamItemFromThreadShell", () => {
       sequence: 6,
       location: "active",
       threadId: "thread-a",
+      deleted: true,
     });
   });
 });

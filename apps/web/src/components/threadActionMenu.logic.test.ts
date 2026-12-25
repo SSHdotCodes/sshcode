@@ -8,6 +8,7 @@ import {
 
 const baseState: ThreadActionMenuState = {
   canOperate: true,
+  operateRefusal: "This connection cannot change chats.",
   branch: null,
   projectFilter: null,
   hasProject: true,

@@ -126,10 +126,19 @@ export function isCommandMissingCause(error: unknown): boolean {
   return error instanceof PlatformError.PlatformError && error.reason._tag === "NotFound";
 }
 
-export const spawnAndCollect = (binaryPath: string, command: ChildProcess.Command) =>
+/**
+ * Run a program and read all it prints. One that ignores the request to stop is killed a second
+ * later: without that a caller's time limit waits for it for good.
+ */
+export const spawnAndCollect = (binaryPath: string, command: ChildProcess.StandardCommand) =>
   Effect.gen(function* () {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const child = yield* spawner.spawn(command);
+    const child = yield* spawner.spawn(
+      ChildProcess.make(command.command, command.args, {
+        forceKillAfter: "1 second",
+        ...command.options,
+      }),
+    );
     const [stdout, stderr, exitCode] = yield* Effect.all(
       [
         collectStreamAsString(child.stdout),
@@ -164,8 +173,8 @@ export function parseGenericCliVersion(output: string): string | null {
 
 /**
  * Append the user's custom models after the built-ins. A custom entry that
- * declares its own capabilities keeps them; a bare slug gets the driver's
- * default set. A named entry whose slug matches a built-in renames that
+ * declares its own capabilities keeps them; one without options of its own
+ * gets the driver's default ones. A named entry whose slug matches a built-in renames that
  * built-in instead (for example `{ "slug": "gpt-5.5", "name": "GPT" }` in
  * `settings.json`); other fields on such an entry are ignored.
  */
@@ -199,7 +208,13 @@ export function providerModelsFromSettings(
       slug: entry.slug,
       name: entry.name,
       isCustom: true,
-      capabilities: entry.capabilities ?? customModelCapabilities,
+      capabilities:
+        entry.capabilities && !entry.capabilities.optionDescriptors
+          ? {
+              ...entry.capabilities,
+              optionDescriptors: customModelCapabilities?.optionDescriptors ?? [],
+            }
+          : (entry.capabilities ?? customModelCapabilities),
     });
   }
 

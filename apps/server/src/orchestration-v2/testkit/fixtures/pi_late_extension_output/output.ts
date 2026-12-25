@@ -24,8 +24,13 @@ export function assertPiLateExtensionOutput(
     (item) =>
       item.type === "system_notice" || (item.type === "dynamic_tool" && item.toolName === "notify"),
   );
-  assert.lengthOf(notices, 2);
-  const [first, second] = notices;
+  assert.lengthOf(notices, 3);
+  const [startup, first, second] = notices;
+  // What an extension reports while Pi starts waits for the first turn.
+  assert.equal(startup?.runId, projection.runs[0]?.id);
+  assert.isTrue(startup?.type === "dynamic_tool");
+  if (startup?.type === "dynamic_tool")
+    assert.include(startup.input as object, { notifyType: "warning" });
   assert.equal(first?.runId, projection.runs[0]?.id);
   assert.isTrue(first?.type === "dynamic_tool");
   if (first?.type === "dynamic_tool")

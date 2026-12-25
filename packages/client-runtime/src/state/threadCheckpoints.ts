@@ -4,6 +4,7 @@ import type {
   CheckpointScopeId,
   MessageId,
   OrchestrationV2Checkpoint,
+  OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
   RunId,
 } from "@t3tools/contracts";
@@ -11,7 +12,7 @@ import * as DateTime from "effect/DateTime";
 
 /** How "edit and resend" rewinds to before a user message. */
 export interface MessageRewindPlan {
-  /** Run ordinal to roll back to: the run before the message's own run. */
+  /** Run ordinal to roll back to: the state before the message's own run. */
   readonly turnCount: number;
   /**
    * False when only the conversation can rewind: the workspace has no git checkpoints, or
@@ -21,8 +22,8 @@ export interface MessageRewindPlan {
   /** The message is the latest prompt and its run was stopped. */
   readonly stoppedLatestRun: boolean;
   /**
-   * The provider rewinds by starting a new session that forgets the whole
-   * earlier conversation, so the confirmation must say so.
+   * The provider rewinds by starting a new session that gets the earlier
+   * messages as text, so the confirmation must say so.
    */
   readonly startsNewSession: boolean;
   /**
@@ -34,7 +35,7 @@ export interface MessageRewindPlan {
 
 /** Confirmation sentence for a rewind that starts a new provider session. */
 export const REWIND_STARTS_NEW_SESSION_NOTICE =
-  "This agent cannot rewind a chat: it starts a new session and forgets the earlier conversation.";
+  "This agent cannot rewind a chat: it starts a new session and gets the earlier messages as text.";
 
 /** Whether the active provider session rewinds by starting a new session. */
 function activeRollbackStartsNewSession(
@@ -63,6 +64,14 @@ function isFileActivityItem(item: { readonly type: string; readonly runId: RunId
 }
 
 /**
+ * An earlier rewind took these runs out, and a message removed from the queue never ran. Neither
+ * is there to go back to; the server treats a rolled back run's checkpoint as gone.
+ */
+function isGoneRun(run: Pick<OrchestrationV2Run, "status" | "startedAt">): boolean {
+  return run.status === "rolled_back" || (run.status === "cancelled" && run.startedAt === null);
+}
+
+/**
  * Plans rewinding the conversation to before the user message that started
  * `runId`, or null when no usable checkpoint exists for it. Shared by web and
  * mobile so both offer the same choices.
@@ -86,7 +95,19 @@ export function deriveMessageRewindPlan(
     (candidate) => candidate.runId === run.id && isRewindableCheckpointStatus(candidate.status),
   );
   if (source === undefined || source.appRunOrdinal === null) return null;
-  const turnCount = Math.max(0, source.appRunOrdinal - 1);
+  const gone = new Set(projection.runs.filter(isGoneRun).map((candidate) => candidate.ordinal));
+  // The files saved before the run that replaced one of them carry its number, and no run.
+  const savedBefore = new Set(
+    projection.checkpoints.flatMap((candidate) =>
+      candidate.runId === null && isRewindableCheckpointStatus(candidate.status)
+        ? (candidate.appRunOrdinal ?? [])
+        : [],
+    ),
+  );
+  let turnCount = Math.max(0, source.appRunOrdinal - 1);
+  while (gone.has(turnCount) && !savedBefore.has(turnCount)) turnCount -= 1;
+  // With runs in between, the target's files are older than the ones the message started from.
+  const targetIsAdjacent = turnCount === Math.max(0, source.appRunOrdinal - 1);
   let target: OrchestrationV2Checkpoint | undefined;
   for (let index = projection.checkpoints.length - 1; index >= 0; index--) {
     const candidate = projection.checkpoints[index]!;
@@ -116,7 +137,8 @@ export function deriveMessageRewindPlan(
   const startsNewSession = activeRollbackStartsNewSession(projection);
   return {
     turnCount,
-    canRestoreFiles: target.status === "ready" && projection.thread.worktreePath !== null,
+    canRestoreFiles:
+      target.status === "ready" && projection.thread.worktreePath !== null && targetIsAdjacent,
     stoppedLatestRun,
     startsNewSession,
     skipConfirmation: stoppedLatestRun && changedNoFiles && !startsNewSession,
@@ -158,10 +180,13 @@ export interface ThreadCheckpointSummary {
 
 /** Derives the checkpoint/diff rows needed by review UIs from native V2 entities. */
 export function deriveThreadCheckpointSummaries(
-  projection: Pick<OrchestrationV2ThreadProjection, "checkpoints" | "messages">,
+  projection: Pick<OrchestrationV2ThreadProjection, "checkpoints" | "messages"> &
+    Partial<Pick<OrchestrationV2ThreadProjection, "visibleTurnItems">>,
 ): ReadonlyArray<ThreadCheckpointSummary> {
   let assistantMessageIdsByRun: Map<RunId, MessageId | null | undefined> | undefined;
   let nextMessageIndex = -1;
+  const rows = projection.visibleTurnItems ?? [];
+  let nextRowIndex = rows.length - 1;
   return projection.checkpoints.flatMap((checkpoint) => {
     if (checkpoint.appRunOrdinal === null || checkpoint.runId === null) return [];
     const messages = projection.messages;
@@ -186,6 +211,18 @@ export function deriveThreadCheckpointSummaries(
         assistantMessageIdsByRun.get(runId) === undefined
       ) {
         assistantMessageIdsByRun.set(runId, message.id ?? null);
+      }
+    }
+    // A turn loaded with an earlier page of the chat has rows but no message records.
+    while (nextRowIndex >= 0 && assistantMessageIdsByRun.get(checkpoint.runId) === undefined) {
+      const { item } = rows[nextRowIndex--]!;
+      if (
+        item.type === "assistant_message" &&
+        item.runId !== null &&
+        assistantMessageIdsByRun.has(item.runId) &&
+        assistantMessageIdsByRun.get(item.runId) === undefined
+      ) {
+        assistantMessageIdsByRun.set(item.runId, item.messageId);
       }
     }
     const assistantMessageId = assistantMessageIdsByRun.get(checkpoint.runId) ?? null;

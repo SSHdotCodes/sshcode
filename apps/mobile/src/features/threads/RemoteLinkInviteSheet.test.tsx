@@ -228,6 +228,19 @@ it("shows the code once an older host sends it on the link", async () => {
   };
   render();
   expect(host.textContent).toContain("Match code7319");
+  // The other side pressed Approve.
+  harness.thread = {
+    id: "Alpha",
+    threadLinks: [
+      {
+        id: "link-1",
+        memberIds: ["Alpha"],
+        remote: { state: "active", role: "dialer", peerName: "Studio" },
+      },
+    ],
+  };
+  render();
+  expect(host.textContent).not.toContain("Match code");
 });
 
 it("cancel drops the invite and closes", () => {

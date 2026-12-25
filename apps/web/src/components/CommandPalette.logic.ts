@@ -137,6 +137,7 @@ export interface CommandPaletteThreadContentMatch {
   readonly about?: boolean;
   readonly literal?: boolean;
   readonly matchStrength?: number;
+  readonly closeness?: number;
   readonly activityAt?: string;
   readonly messageCreatedAt?: string | null;
   readonly archived?: boolean;
@@ -501,12 +502,14 @@ function rankSearchFieldMatch(
 function rankCommandPaletteItemMatch(
   item: CommandPaletteActionItem | CommandPaletteSubmenuItem,
   terms: ReadonlyArray<string>,
+  shown: string,
   normalizedQuery: string,
   queryTokens: ReadonlyArray<string>,
 ): number {
-  if (terms.length === 0) {
-    return 0;
-  }
+  // The words on an action's row count as much as its first term when they are all typed, and as
+  // its second when some are.
+  const shownMatch = rankSearchFieldMatch(shown, normalizedQuery, queryTokens);
+  const shownRank = shownMatch === 3 ? 1_003 : 900 + shownMatch;
 
   // Exact IDs and other fields must survive a broad fuzzy search's result cap.
   const exactFieldRank = terms.includes(normalizedQuery) ? 975 : 0;
@@ -517,25 +520,30 @@ function rankCommandPaletteItemMatch(
         // All non-exact thread title matches share a tier so recency breaks the tie.
         return 1_000 + Number(fieldRank === 3);
       }
-      return Math.max(exactFieldRank, 1_000 - index * 100 + fieldRank);
+      return Math.max(exactFieldRank, shownRank, 1_000 - index * 100 + fieldRank);
     }
   }
 
-  return 0;
+  return Math.max(0, shownRank);
 }
 
 const itemSearchCache = new WeakMap<
   CommandPaletteItem,
-  { fields: string[]; haystack: string; title: string }
+  { fields: string[]; shown: string; haystack: string; title: string }
 >();
 
 function itemSearchData(item: CommandPaletteItem) {
   const cached = itemSearchCache.get(item);
   if (cached) return cached;
   const fields = item.searchTerms.map(normalizeSearchText).filter(Boolean);
+  // An action's own terms leave out words of its row, such as "Open" in "Open settings". A chat's
+  // first term is its title, which the row may show in other words.
+  const isChat = item.searchRecency !== undefined || item.threadSearchKey !== undefined;
+  const shown = !isChat && typeof item.title === "string" ? normalizeSearchText(item.title) : "";
   const data = {
     fields,
-    haystack: fields.join(" "),
+    shown,
+    haystack: [...fields, shown].join(" "),
     title: normalizeSearchText(item.searchTerms[0] ?? ""),
   };
   itemSearchCache.set(item, data);
@@ -656,6 +664,7 @@ export function filterCommandPaletteGroups(input: {
         about: boolean;
         literal: boolean;
         matchStrength: number;
+        closeness: number;
         activityAt: string | null;
       }> = [];
       const matchesContext = makeThreadSearchContextMatcher(searchQuery);
@@ -669,7 +678,7 @@ export function filterCommandPaletteGroups(input: {
         const literalMatch = queryTokens.every((token) => data.haystack.includes(token));
         // Fuzzy matching belongs to chat titles, not IDs, snippets or settings aliases.
         const literalRank = literalMatch
-          ? rankCommandPaletteItemMatch(item, data.fields, normalizedQuery, queryTokens)
+          ? rankCommandPaletteItemMatch(item, data.fields, data.shown, normalizedQuery, queryTokens)
           : Number.NEGATIVE_INFINITY;
         const fuzzyScore =
           literalRank < 950 && item.searchRecency !== undefined && fuzzyQuery.length >= 2
@@ -693,6 +702,8 @@ export function filterCommandPaletteGroups(input: {
           matchStrength:
             (contentMatch ? item.threadContentMatch?.matchStrength : undefined) ??
             (titleStrength && about ? 1 + titleStrength(item.searchTerms[0] ?? "") : 0),
+          // The typed letters themselves, such as a pasted chat ID, are closer than any meaning.
+          closeness: contentMatch ? (item.threadContentMatch?.closeness ?? 0) : 1_000,
           activityAt:
             item.activityAt ??
             item.threadContentMatch?.activityAt ??

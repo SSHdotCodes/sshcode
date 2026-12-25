@@ -14,6 +14,7 @@ import {
   MessageId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
@@ -398,6 +399,8 @@ it("keeps worktree and pending requests stable during output updates, then refle
   reads = 0;
   expect(publish()).toBe(withPrompt);
   expect(reads).toBe(0);
+  updateItem({ ...approval, updatedAt: DateTime.add(v2Now, { minutes: 5 }) });
+  expect(publish()).toBe(withPrompt);
   updateItem({ ...approval, prompt: "Updated question" });
   expect(publish()?.approvals[0]?.detail).toBe("Updated question");
   updateItem({ ...output, id: approval.id });

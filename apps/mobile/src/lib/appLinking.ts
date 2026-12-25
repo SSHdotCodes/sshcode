@@ -12,16 +12,24 @@ function hasControlChars(value: string): boolean {
 }
 // Internal confirmation and clone-destination screens require in-app context; an external URL must
 // never drop directly into them with attacker-supplied repository URLs or confirmation params.
-const BLOCKED_EXTERNAL_APP_LINK_PATH =
-  /^(?:new\/add-project(?:\/|$)|threads\/[^/?#]+\/[^/?#]+\/git-confirm(?:\/|$))/i;
+const isInternalScreen = ([first, second, , fourth]: ReadonlyArray<string>) =>
+  (first === "new" && second === "add-project") ||
+  (first === "threads" && fourth === "git-confirm");
 
-function appLinkRoutePath(url: string): string | null {
+/** The path's parts as the router reads them: repeated slashes and encoded letters change nothing. */
+function appLinkSegments(url: string): ReadonlyArray<string> | null {
   if (hasControlChars(url)) return null;
   const trimmed = url.trim();
   if (!trimmed || !APP_LINK_SCHEME.test(trimmed)) return null;
-  const withoutScheme = trimmed.slice(trimmed.indexOf("://") + 3);
-  const pathPart = withoutScheme.split(/[?#]/, 1)[0] ?? "";
-  return pathPart.replace(/^\/+/, "");
+  const path = trimmed.slice(trimmed.indexOf("://") + 3).split(/[?#]/, 1)[0] ?? "";
+  try {
+    return path
+      .split("/")
+      .filter((segment) => segment !== "")
+      .map((segment) => decodeURIComponent(segment).toLowerCase());
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -58,11 +66,8 @@ export function shouldHandleAppLink(url: string): boolean {
   ) {
     return false;
   }
-  const routePath = appLinkRoutePath(trimmed);
-  if (routePath === null || BLOCKED_EXTERNAL_APP_LINK_PATH.test(routePath)) {
-    return false;
-  }
-  return true;
+  const segments = appLinkSegments(trimmed);
+  return segments !== null && !isInternalScreen(segments);
 }
 
 /**

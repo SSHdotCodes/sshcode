@@ -3,8 +3,11 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import {
   buildCardReplyContext,
   validateAndNormalizeCardInput,
+  type CardLockedState,
   type CardSpec,
 } from "@t3tools/shared/cards";
+import { RegistryContext } from "@effect/atom-react";
+import { type Atom, AtomRegistry } from "effect/reactivity";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -19,6 +22,23 @@ vi.mock("@tanstack/react-router", () => ({
   ),
 }));
 
+// Needs the connections and settings of the whole app; AgentCard.links.test.tsx draws the real one.
+vi.mock("../ChatMarkdown", () => ({
+  default: ({ text }: { text: string }) => <p>{text}</p>,
+}));
+
+vi.mock("../../state/threads", async () => {
+  const { Atom } = await import("effect/reactivity");
+  const atom = Atom.make({ queuedRuns: [] as unknown[] }).pipe(Atom.keepAlive);
+  return { environmentThreadDetails: { queueWorkflowAtom: () => atom } };
+});
+
+const toast = vi.hoisted(() => vi.fn());
+vi.mock("../ui/toast", () => ({
+  stackedThreadToast: (options: unknown) => options,
+  toastManager: { add: toast },
+}));
+
 vi.mock("../../state/entities", () => ({
   useLinkedThreadShell: (ref: { threadId: ThreadId } | null) =>
     ref ? (linkedThreads.get(ref.threadId) ?? null) : null,
@@ -31,6 +51,7 @@ vi.mock("../../assets/assetUrls", () => ({
       : { _tag: "Idle" },
 }));
 
+import { environmentThreadDetails } from "../../state/threads";
 import { AgentCard, AgentCardSkeleton } from "./AgentCard";
 
 const envId = EnvironmentId.make("env-1");
@@ -52,6 +73,7 @@ afterEach(() => {
   });
   container.remove();
   linkedThreads.clear();
+  toast.mockClear();
   vi.unstubAllGlobals();
 });
 
@@ -232,12 +254,13 @@ describe("AgentCard (Mac React)", () => {
         kind: "action",
         actionIndex: 0,
         label: "Merge now",
+        reply: "Merge the branch now.",
       }),
     });
     expect(holdBtn.disabled).toBe(true);
   });
 
-  it("unlocks a card whose reply failed to send, and keeps it locked once one sends", async () => {
+  it("unlocks a card whose reply failed to send, says why, and keeps it locked once one sends", async () => {
     const onReply = vi
       .fn(async (_reply: { text: string; context?: unknown }) => undefined)
       .mockRejectedValueOnce(new Error("offline"));
@@ -269,6 +292,11 @@ describe("AgentCard (Mac React)", () => {
     });
     expect(onReply).toHaveBeenCalledTimes(1);
     expect(mergeBtn.disabled).toBe(false);
+    expect(toast).toHaveBeenCalledExactlyOnceWith({
+      type: "error",
+      title: "Could not send your answer",
+      description: "offline",
+    });
 
     await act(async () => {
       mergeBtn.click();
@@ -347,6 +375,224 @@ describe("AgentCard (Mac React)", () => {
     expect(onReply.mock.calls[0]?.[0]?.text).toBe(
       "Target: Prod; Traffic: 50%; Canary: Off; Note: Ship it",
     );
+  });
+
+  it("draws a slider's stops where its handle stands on them, also when the steps miss the end", () => {
+    // Bug covered: the stops were spread evenly, so on a scale of 1 to 10 by 2 the handle at 9
+    // stood beside its dot.
+    const card = makeCard({
+      title: "Tune",
+      inputs: [{ id: "n", kind: "slider", label: "Retries", min: 1, max: 10, step: 2, default: 9 }],
+    });
+    act(() =>
+      root.render(
+        <AgentCard
+          itemId="item-slider-stops"
+          card={card}
+          lockedState={{ locked: false }}
+          environmentId={envId}
+          threadId={threadId}
+          workspaceRoot="/workspace"
+          resolvedTheme="light"
+          onImageExpand={vi.fn()}
+          onReply={vi.fn()}
+        />,
+      ),
+    );
+    const marks = Array.from(
+      container.querySelectorAll<HTMLElement>('[role="slider"] span[style*="left"]'),
+      (mark) => Number.parseFloat(mark.style.left),
+    );
+    const handle = marks.at(-1);
+    // The mark of the default, six stops, the handle.
+    expect(marks).toHaveLength(8);
+    expect(marks.slice(1, -1).some((stop) => Math.abs(stop - handle!) < 0.01)).toBe(true);
+  });
+
+  it("keeps what was typed into its fields when the list drops the card and shows it again", () => {
+    const card = makeCard({
+      title: "Name the release",
+      inputs: [{ id: "name", kind: "text", label: "Name", default: "" }],
+    });
+    const view = (itemId: string) => (
+      <AgentCard
+        key={itemId}
+        itemId={itemId}
+        card={card}
+        lockedState={{ locked: false }}
+        environmentId={envId}
+        threadId={threadId}
+        workspaceRoot="/workspace"
+        resolvedTheme="dark"
+        onImageExpand={vi.fn()}
+        onReply={vi.fn(async () => undefined)}
+      />
+    );
+    const field = () => container.querySelector('input[type="text"]') as HTMLInputElement;
+
+    act(() => root.render(view("item-draft-1")));
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(field(), "Winter build");
+      field().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(field().value).toBe("Winter build");
+
+    act(() => root.render(null));
+    act(() => root.render(view("item-draft-1")));
+    expect(field().value).toBe("Winter build");
+
+    act(() => root.render(view("item-draft-2")));
+    expect(field().value).toBe("");
+  });
+
+  it("sends all that its text field takes", async () => {
+    // Bug covered: the field took any length, and the agent got the first 300 characters.
+    const onReply = vi.fn(async (_reply: { text: string; context?: unknown }) => undefined);
+    act(() =>
+      root.render(
+        <AgentCard
+          itemId="item-long-text"
+          card={makeCard({
+            title: "Name the release",
+            inputs: [{ id: "name", kind: "text", label: "Name", default: "" }],
+          })}
+          lockedState={{ locked: false }}
+          environmentId={envId}
+          threadId={threadId}
+          workspaceRoot="/workspace"
+          resolvedTheme="dark"
+          onImageExpand={vi.fn()}
+          onReply={onReply}
+        />,
+      ),
+    );
+    const field = container.querySelector('input[type="text"]') as HTMLInputElement;
+    const typed = "x".repeat(field.maxLength > 0 ? field.maxLength : 1_000);
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(field, typed);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const send = [...container.querySelectorAll("button")].find((b) => b.textContent === "Send")!;
+    await act(async () => send.click());
+    expect(onReply.mock.calls[0]?.[0].text).toBe(`Name: ${typed}`);
+  });
+
+  it("sends on Return in its text field, but not while a keyboard's word list is open", async () => {
+    const onReply = vi.fn(async (_reply: { text: string; context?: unknown }) => undefined);
+    act(() =>
+      root.render(
+        <AgentCard
+          itemId="item-return"
+          card={makeCard({
+            title: "Name the release",
+            inputs: [{ id: "name", kind: "text", label: "Name", default: "Aurora" }],
+          })}
+          lockedState={{ locked: false }}
+          environmentId={envId}
+          threadId={threadId}
+          workspaceRoot="/workspace"
+          resolvedTheme="dark"
+          onImageExpand={vi.fn()}
+          onReply={onReply}
+        />,
+      ),
+    );
+    const field = container.querySelector('input[type="text"]') as HTMLInputElement;
+    const press = (init: KeyboardEventInit) =>
+      act(async () => {
+        field.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, ...init }));
+      });
+    await press({ key: "Enter", isComposing: true });
+    await press({ key: "a" });
+    expect(onReply).not.toHaveBeenCalled();
+    await press({ key: "Enter" });
+    expect(onReply).toHaveBeenCalledTimes(1);
+    expect(onReply.mock.calls[0]?.[0].text).toBe("Name: Aurora");
+  });
+
+  it("can be answered again after its answer was undone", async () => {
+    const card = makeCard({ title: "Merge?", actions: [{ label: "Merge", reply: "Merge it" }] });
+    const view = (lockedState: CardLockedState) => (
+      <AgentCard
+        itemId="item-undone-1"
+        card={card}
+        lockedState={lockedState}
+        environmentId={envId}
+        threadId={threadId}
+        workspaceRoot="/workspace"
+        resolvedTheme="dark"
+        onImageExpand={vi.fn()}
+        onReply={vi.fn(async () => undefined)}
+      />
+    );
+    const merge = () =>
+      Array.from(container.querySelectorAll("button")).find((b) => b.textContent === "Merge")!;
+
+    act(() => root.render(view({ locked: false })));
+    await act(async () => merge().click());
+    expect(merge().disabled).toBe(true);
+    act(() => root.render(view({ locked: true, selectedActionIndex: 0 })));
+    expect(merge().disabled).toBe(true);
+
+    act(() => root.render(view({ locked: false })));
+    expect(merge().disabled).toBe(false);
+  });
+
+  it("stays answered while its answer waits in the queue, and opens when that is taken back", async () => {
+    // Bug covered: only the drawn row knew of an answer in the queue. Scrolled away and back, the
+    // card offered its buttons again, and a second answer went out.
+    const registry = AtomRegistry.make();
+    const queue = environmentThreadDetails.queueWorkflowAtom({ environmentId: envId, threadId });
+    const setQueue = (queuedRuns: unknown[]) =>
+      registry.set(queue as unknown as Atom.Writable<unknown>, { queuedRuns });
+    const card = makeCard({
+      title: "Merge?",
+      actions: [
+        { label: "Merge", reply: "Merge it" },
+        { label: "Hold", reply: "Hold off" },
+      ],
+    });
+    const view = (
+      <RegistryContext value={registry}>
+        <AgentCard
+          itemId="item-queued-1"
+          card={card}
+          lockedState={{ locked: false }}
+          environmentId={envId}
+          threadId={threadId}
+          threadRef={{ environmentId: envId, threadId }}
+          workspaceRoot="/workspace"
+          resolvedTheme="dark"
+          onImageExpand={vi.fn()}
+          onReply={vi.fn(async () => undefined)}
+        />
+      </RegistryContext>
+    );
+    const button = (label: string) =>
+      Array.from(container.querySelectorAll("button")).find((b) => b.textContent === label)!;
+    const answer = {
+      context: buildCardReplyContext({
+        itemId: "item-queued-1",
+        kind: "action",
+        actionIndex: 0,
+        label: "Merge",
+      }),
+    };
+
+    act(() => root.render(view));
+    await act(async () => button("Merge").click());
+    act(() => setQueue([answer]));
+    expect(button("Hold").disabled).toBe(true);
+
+    act(() => root.render(null));
+    act(() => root.render(view));
+    expect(button("Hold").disabled).toBe(true);
+    expect(button("Merge").querySelector("svg")).not.toBeNull();
+
+    act(() => setQueue([]));
+    expect(button("Hold").disabled).toBe(false);
   });
 
   it("renders streaming skeleton with title", () => {

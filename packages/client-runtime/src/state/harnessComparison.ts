@@ -306,7 +306,8 @@ export function compareHarnesses(computers: readonly HarnessComputer[]) {
         // Local engines and account-backed catalogs are per-machine. Never
         // infer a login, and keep model drift within a shared route visible.
         return (
-          /^(?:ollama|github-copilot|mistral)$/.test(integration) && !routes[1 - i]?.has(integration)
+          /^(?:ollama|github-copilot|mistral)$/.test(integration) &&
+          !routes[1 - i]?.has(integration)
         );
       }),
     );

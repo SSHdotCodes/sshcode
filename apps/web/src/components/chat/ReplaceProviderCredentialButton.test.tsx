@@ -6,7 +6,7 @@ import {
   ThreadId,
   type OrchestrationV2Run,
 } from "@t3tools/contracts";
-import { act, createContext } from "react";
+import { act, Activity, createContext } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
@@ -160,7 +160,7 @@ it("shows the key source and shared accounts in a password dialog", () => {
   expect(document.querySelector('a[href="https://example.com/keys"]')?.textContent).toBe(
     "Get API key",
   );
-  expect(button("Save and retry").disabled).toBe(true);
+  expect(button("Save and try again").disabled).toBe(true);
 });
 it("saves before retrying with the failed model and existing turn modes, then clears the key", async () => {
   const save = deferred<{ _tag: "Success" }>();
@@ -169,7 +169,7 @@ it("saves before retrying with the failed model and existing turn modes, then cl
   harness.start.mockReturnValueOnce(retry.promise);
   open();
   enter("test-replacement-key");
-  await act(async () => button("Save and retry").click());
+  await act(async () => button("Save and try again").click());
   expect(harness.replace).toHaveBeenCalledExactlyOnceWith({
     environmentId: threadRef.environmentId,
     input: { credentialRef: "secret-ref", value: "test-replacement-key" },
@@ -199,7 +199,7 @@ it("keeps save failures inline and never retries or displays the failed input", 
   harness.replace.mockRejectedValueOnce(new Error("test-replacement-key"));
   open();
   enter("test-replacement-key");
-  await act(async () => button("Save and retry").click());
+  await act(async () => button("Save and try again").click());
   expect(document.querySelector('[role="alert"]')?.textContent).toBe(
     "Could not save the API key. Try again.",
   );
@@ -210,12 +210,12 @@ it("can retry after a saved key without saving it again", async () => {
   harness.start.mockResolvedValueOnce({ _tag: "Failure" });
   open();
   enter("test-replacement-key");
-  await act(async () => button("Save and retry").click());
+  await act(async () => button("Save and try again").click());
   expect(document.querySelector('[role="alert"]')?.textContent).toBe(
-    "Key saved. Could not retry. Try again.",
+    "The key is saved, but the message was not sent again. Try again.",
   );
   expect(document.querySelector("input")).toBeNull();
-  await act(async () => button("Retry").click());
+  await act(async () => button("Try again").click());
   expect(harness.replace).toHaveBeenCalledOnce();
   expect(harness.start).toHaveBeenCalledTimes(2);
 });
@@ -224,7 +224,7 @@ it("clears a dismissed key and does not retry a save completed after closing", a
   harness.replace.mockReturnValueOnce(save.promise);
   open();
   enter("test-replacement-key");
-  await act(async () => button("Save and retry").click());
+  await act(async () => button("Save and try again").click());
   act(() => button("Cancel").click());
   await act(async () => save.resolve({ _tag: "Success" }));
   expect(harness.start).not.toHaveBeenCalled();
@@ -237,11 +237,49 @@ it("hides recovery when the shell queues newer work and does not retry an obsole
   harness.replace.mockReturnValueOnce(save.promise);
   open();
   enter("test-replacement-key");
-  await act(async () => button("Save and retry").click());
+  await act(async () => button("Save and try again").click());
   harness.latest = { runId: RunId.make("newer"), status: "queued" };
   render();
   expect(button("Replace API key")).toBeUndefined();
   expect(document.querySelector('[role="dialog"]')).toBeNull();
   await act(async () => save.resolve({ _tag: "Success" }));
   expect(harness.start).not.toHaveBeenCalled();
+});
+
+it("offers the retry again when the key was saved while its chat was hidden", async () => {
+  const save = deferred<{ _tag: "Success" }>();
+  harness.replace.mockReturnValueOnce(save.promise);
+  const show = (mode: "visible" | "hidden") =>
+    act(() =>
+      root.render(
+        <Activity mode={mode}>
+          <ReplaceProviderCredentialButton threadRef={threadRef} runId={runId} />
+        </Activity>,
+      ),
+    );
+  show("visible");
+  act(() => button("Replace API key").click());
+  enter("test-replacement-key");
+  await act(async () => button("Save and try again").click());
+  show("hidden");
+  await act(async () => save.resolve({ _tag: "Success" }));
+  expect(harness.start).not.toHaveBeenCalled();
+
+  show("visible");
+  expect(button("Try again").disabled).toBe(false);
+  await act(async () => button("Try again").click());
+  expect(harness.replace).toHaveBeenCalledOnce();
+  expect(harness.start).toHaveBeenCalledOnce();
+});
+
+it("leaves a dialog opened again alone when the retry of the cancelled one gets through", async () => {
+  const retry = deferred<{ _tag: "Success" }>();
+  harness.start.mockReturnValueOnce(retry.promise);
+  open();
+  enter("test-replacement-key");
+  await act(async () => button("Save and try again").click());
+  act(() => button("Cancel").click());
+  act(() => button("Replace API key").click());
+  await act(async () => retry.resolve({ _tag: "Success" }));
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
 });

@@ -1,5 +1,5 @@
 import { isFinishedOnceTask } from "@t3tools/client-runtime/scheduled-message";
-import type { ScheduledTask } from "@t3tools/contracts";
+import type { ScheduledTask, ScheduledTaskUpsertSchedule } from "@t3tools/contracts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -89,8 +89,9 @@ export function repeatLabel(weekdays: ReadonlyArray<number>): string {
   );
 }
 
-function describeSchedule(
-  schedule: ScheduledTask["schedule"],
+/** "Weekdays at 9:00 AM", "Once · …": when a task runs. */
+export function describeSchedule(
+  schedule: ScheduledTask["schedule"] | ScheduledTaskUpsertSchedule,
   formatInstant: (instant: string) => string,
 ): string {
   if (schedule.type === "webhook") return "On webhook";
@@ -102,7 +103,7 @@ function describeSchedule(
 
 /** The line under a task's name on both phones: when it runs, and what comes next. */
 export function describeScheduledTask(
-  task: Pick<ScheduledTask, "schedule" | "enabled" | "nextRunAt" | "lastRunStatus">,
+  task: Pick<ScheduledTask, "schedule" | "enabled" | "nextRunAt" | "lastRunStatus" | "missedRunAt">,
   now: number,
   formatInstant: (instant: string) => string = (instant) => new Date(instant).toLocaleString(),
 ): string {
@@ -117,5 +118,6 @@ export function describeScheduledTask(
       : task.nextRunAt
         ? formatNextScheduledTaskRun(task.nextRunAt, now)
         : "Not scheduled";
-  return `${describeSchedule(task.schedule, formatInstant)} · ${next}`;
+  const missed = task.missedRunAt ? ` · Missed ${formatInstant(task.missedRunAt)}` : "";
+  return `${describeSchedule(task.schedule, formatInstant)} · ${next}${missed}`;
 }

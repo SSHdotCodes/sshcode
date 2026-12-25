@@ -3,6 +3,7 @@ import {
   type VcsDiscoveryItem,
   type VcsDriverKind,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -69,6 +70,7 @@ export class SourceControlDiscovery extends Context.Service<
 /** @public Service construction is part of the canonical Effect module API. */
 export const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
+  const platform = yield* HostProcess.Platform;
   const process = yield* VcsProcess.VcsProcess;
   const sourceControlProviders = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
   const cached = yield* Ref.make<SourceControlDiscoveryResult | null>(null);
@@ -136,7 +138,16 @@ export const make = Effect.gen(function* () {
     cached: Ref.get(cached),
     discover: Effect.all({
       versionControlSystems: Effect.all(
-        VCS_PROBES.map((entry) => probe(entry)) as ReadonlyArray<Effect.Effect<VcsDiscoveryItem>>,
+        VCS_PROBES.map((entry) =>
+          probe(
+            entry.kind === "git" && platform === "darwin"
+              ? {
+                  ...entry,
+                  installHint: "Run `xcode-select --install` in Terminal to install Git.",
+                }
+              : entry,
+          ),
+        ) as ReadonlyArray<Effect.Effect<VcsDiscoveryItem>>,
         { concurrency: "unbounded" },
       ),
       sourceControlProviders: sourceControlProviders.discover,

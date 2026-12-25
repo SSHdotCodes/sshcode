@@ -1,17 +1,16 @@
 import type { ScopedThreadRef, ThreadMovedFrom } from "@t3tools/contracts";
 import { useEffect } from "react";
-import { useComposerDraftStore } from "../../composerDraftStore";
+import { composerDraftHasUserContent, useComposerDraftStore } from "../../composerDraftStore";
 
 /**
- * A half-written message follows its chat to the other computer: the original chat has no
- * message box left to send it from. Text already typed in the arrived chat wins.
+ * A half-written message follows its chat to the other computer, with the review comments,
+ * terminal lines, browser notes and chats added to it: the original chat has no message box left
+ * to send it from. Text already typed in the arrived chat wins.
  */
 export function carryMovedDraft(from: ScopedThreadRef, to: ScopedThreadRef): void {
   const { getComposerDraft, moveComposerPromptAndImages } = useComposerDraftStore.getState();
-  const left = getComposerDraft(from);
-  if (!left || (left.prompt.trim() === "" && left.images.length + left.files.length === 0)) return;
-  const typed = getComposerDraft(to);
-  if (typed && (typed.prompt.trim() !== "" || typed.images.length + typed.files.length > 0)) return;
+  if (!composerDraftHasUserContent(getComposerDraft(from))) return;
+  if (composerDraftHasUserContent(getComposerDraft(to))) return;
   moveComposerPromptAndImages(from, to);
 }
 

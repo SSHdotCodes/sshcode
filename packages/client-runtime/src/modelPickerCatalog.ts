@@ -1,4 +1,10 @@
-import { type ServerProvider, type ServerSettings } from "@t3tools/contracts";
+import {
+  isProviderAvailable,
+  type ProviderInstanceId,
+  type ServerProvider,
+  type ServerProviderModel,
+  type ServerSettings,
+} from "@t3tools/contracts";
 import { readCustomModelEntries, supersededModelVersions } from "@t3tools/shared/model";
 import {
   modelFamilySupersessions,
@@ -26,13 +32,17 @@ import {
 
 const releaseKey = (text: string) => text.toLowerCase().replace(/[^a-z0-9.]/g, "");
 
-/** Whether a search names this release outright: its name, name without the maker, or id. */
+/**
+ * Whether a search names this release outright: its name, name without the maker, or id. "GPT-6
+ * Sol" loses its version with the first word, and "Sol" alone names every release of that line.
+ */
 function namesRelease(source: { readonly name: string; readonly slug: string }, query: string) {
   const wanted = releaseKey(query);
   if (wanted.length < 2) return false;
+  const withoutMaker = source.name.split(/\s+/).slice(1).join(" ");
   return [
     source.name,
-    source.name.split(/\s+/).slice(1).join(" "),
+    /\d/.test(withoutMaker) ? withoutMaker : "",
     source.slug,
     source.slug.split("/").at(-1) ?? "",
   ].some((name) => releaseKey(name) === wanted);
@@ -256,6 +266,7 @@ function readPickerInventory(
       ...model,
     })),
   );
+  const inventoryByRef = new Map(inventory.map((source) => [routeKey(source), source]));
   const deliberateRefs = new Set(
     inventory
       .filter(
@@ -267,80 +278,6 @@ function readPickerInventory(
       .map(routeKey),
   );
   const isDeliberate = (source: ModelRouteSource) => deliberateRefs.has(routeKey(source));
-  const oldGenerations = supersededModelVersions(
-    inventory
-      .filter((source) => !isDeliberate(source))
-      .flatMap((source) => {
-        const generation = pickerGeneration(source, vendorFamilyOf(source));
-        return generation ? [generation] : [];
-      }),
-  );
-  const aliases = new Map(
-    inventory.flatMap((source) =>
-      (source.aliases ?? []).map(
-        (alias) =>
-          [
-            routeKey({ instanceId: source.instanceId, slug: alias }),
-            { instanceId: source.instanceId, slug: source.slug },
-          ] as const,
-      ),
-    ),
-  );
-  // This is the same cross-route release calculation used by orchestrator_capabilities.
-  const superseded = modelFamilySupersessions(providerList);
-  const modelMetadata = new Map(
-    providerList.flatMap((provider) =>
-      provider.models.map(
-        (model) =>
-          [
-            routeKey({ instanceId: provider.instanceId, slug: model.slug }),
-            {
-              isOld:
-                model.isLegacy ||
-                superseded.has(
-                  modelRankingSelectionKey({ instanceId: provider.instanceId, model: model.slug }),
-                ),
-              replacement: superseded.get(
-                modelRankingSelectionKey({ instanceId: provider.instanceId, model: model.slug }),
-              ),
-            },
-          ] as const,
-      ),
-    ),
-  );
-  const aliasIds = new Set(aliases.keys());
-  const currentByFamily = new Map<string, typeof inventory>();
-  const latestAlias = /(?:^|[-/.:])latest(?:$|[-/.:])/i;
-  for (const source of inventory) {
-    if (latestAlias.test(source.slug) || modelMetadata.get(routeKey(source))?.isOld) continue;
-    const key = `${source.instanceId}:${modelRankingFamily(source, { driver: source.driver })}`;
-    const models = currentByFamily.get(key) ?? [];
-    models.push(source);
-    currentByFamily.set(key, models);
-  }
-  const inventoryByRef = new Map(inventory.map((source) => [routeKey(source), source]));
-  for (const source of inventory) {
-    if (isDeliberate(source)) continue;
-    // Prefer the rolling release over a dated copy when the catalog lists both.
-    const rolling = source.slug.replace(/[-@](?:\d{4}-?\d{2}-?\d{2}|\d{4})$/, "");
-    const base = inventoryByRef.get(routeKey({ instanceId: source.instanceId, slug: rolling }));
-    if (base && base !== source && !keepsPublishedReleases(source)) {
-      aliasIds.add(routeKey(source));
-      aliases.set(routeKey(source), { instanceId: base.instanceId, slug: base.slug });
-    }
-    if (!latestAlias.test(source.slug)) continue;
-    const candidates =
-      currentByFamily.get(
-        `${source.instanceId}:${modelRankingFamily(source, { driver: source.driver })}`,
-      ) ?? [];
-    if (candidates.length === 0) continue;
-    aliasIds.add(routeKey(source));
-    const defaults = candidates.filter((candidate) => candidate.isDefault);
-    const target =
-      candidates.length === 1 ? candidates[0] : defaults.length === 1 ? defaults[0] : undefined;
-    if (target && !aliases.has(routeKey(source)))
-      aliases.set(routeKey(source), { instanceId: target.instanceId, slug: target.slug });
-  }
   const isNative = (source: ModelRouteSource) => {
     const icon = modelMakerForFamily(vendorFamilyOf(source)).icon;
     if (!icon || icon.driver !== source.driver) return false;
@@ -389,6 +326,133 @@ function readPickerInventory(
     }
     return registryAgentId(provider, configs.get(source.instanceId) ?? {}) === DEVIN_ACP_AGENT_ID;
   };
+  const nativeRoutingHides = (source: ModelRouteSource) => {
+    if (isPlanHarnessRoute(source)) return false;
+    const family = vendorFamilyOf(source);
+    if (family !== null && MODEL_PICKER_CURATION.sharedRouteFamilies.has(family)) return false;
+    if (
+      family !== null &&
+      !MODEL_PICKER_CURATION.nativeOnlyFamilies.has(family) &&
+      isDeliberate(source)
+    )
+      return false;
+    return family !== null && nativeFamilies.has(family) && !isOwnHarness(source);
+  };
+  /**
+   * A release retires an older one only where this picker offers it too. A gateway, or an account
+   * that is switched off, often lists the next release first, and its own harness's current one
+   * would then be hidden with nothing in its place.
+   */
+  const isOffered = (source: ModelRouteSource & Pick<ServerProviderModel, "unavailableReason">) => {
+    const provider = providers.get(source.instanceId);
+    return (
+      provider !== undefined &&
+      provider.enabled &&
+      provider.installed &&
+      isProviderAvailable(provider) &&
+      provider.auth.status !== "unauthenticated" &&
+      source.unavailableReason === undefined &&
+      !nativeRoutingHides(source)
+    );
+  };
+  const generationsOf = (sources: typeof inventory) =>
+    sources.flatMap((source) => {
+      const generation = isDeliberate(source)
+        ? null
+        : pickerGeneration(source, vendorFamilyOf(source));
+      return generation ? [generation] : [];
+    });
+  const oldGenerations = supersededModelVersions(
+    generationsOf(inventory),
+    new Set(generationsOf(inventory.filter(isOffered))),
+  );
+  const aliases = new Map(
+    inventory.flatMap((source) =>
+      (source.aliases ?? []).map(
+        (alias) =>
+          [
+            routeKey({ instanceId: source.instanceId, slug: alias }),
+            { instanceId: source.instanceId, slug: source.slug },
+          ] as const,
+      ),
+    ),
+  );
+  const replacedAnywhere = modelFamilySupersessions(providerList);
+  const replacementOffered = (instanceId: ProviderInstanceId, slug: string) =>
+    isOffered(inventoryByRef.get(routeKey({ instanceId, slug }))!);
+  const superseded = [...replacedAnywhere.values()].every((newer) =>
+    replacementOffered(newer.instanceId, newer.model),
+  )
+    ? replacedAnywhere
+    : modelFamilySupersessions(
+        providerList.map((provider) => ({
+          ...provider,
+          // The server files a model as legacy once anyone lists a newer one. Where that one is
+          // not offered, it is still what its own older versions were replaced by.
+          models: provider.models.map((model) =>
+            model.isLegacy &&
+            replacedAnywhere.has(
+              modelRankingSelectionKey({ instanceId: provider.instanceId, model: model.slug }),
+            )
+              ? { ...model, isLegacy: false }
+              : model,
+          ),
+        })),
+        (model, provider) => replacementOffered(provider.instanceId, model.slug),
+      );
+  const modelMetadata = new Map(
+    providerList.flatMap((provider) =>
+      provider.models.map(
+        (model) =>
+          [
+            routeKey({ instanceId: provider.instanceId, slug: model.slug }),
+            {
+              isOld:
+                model.isLegacy ||
+                superseded.has(
+                  modelRankingSelectionKey({ instanceId: provider.instanceId, model: model.slug }),
+                ),
+              replacement: superseded.get(
+                modelRankingSelectionKey({ instanceId: provider.instanceId, model: model.slug }),
+              ),
+            },
+          ] as const,
+      ),
+    ),
+  );
+  const aliasIds = new Set(aliases.keys());
+  const currentByFamily = new Map<string, typeof inventory>();
+  // Not Ollama's `qwen3:latest`, the tag a model has when none was asked for.
+  const latestAlias = /(?:^|[-/.])latest(?:$|[-/.:])/i;
+  for (const source of inventory) {
+    if (latestAlias.test(source.slug) || modelMetadata.get(routeKey(source))?.isOld) continue;
+    const key = `${source.instanceId}:${modelRankingFamily(source, { driver: source.driver })}`;
+    const models = currentByFamily.get(key) ?? [];
+    models.push(source);
+    currentByFamily.set(key, models);
+  }
+  for (const source of inventory) {
+    if (isDeliberate(source)) continue;
+    // Prefer the rolling release over a dated copy when the catalog lists both.
+    const rolling = source.slug.replace(/[-@](?:\d{4}-?\d{2}-?\d{2}|\d{4})$/, "");
+    const base = inventoryByRef.get(routeKey({ instanceId: source.instanceId, slug: rolling }));
+    if (base && base !== source && !keepsPublishedReleases(source)) {
+      aliasIds.add(routeKey(source));
+      aliases.set(routeKey(source), { instanceId: base.instanceId, slug: base.slug });
+    }
+    if (!latestAlias.test(source.slug)) continue;
+    const candidates =
+      currentByFamily.get(
+        `${source.instanceId}:${modelRankingFamily(source, { driver: source.driver })}`,
+      ) ?? [];
+    if (candidates.length === 0) continue;
+    aliasIds.add(routeKey(source));
+    const defaults = candidates.filter((candidate) => candidate.isDefault);
+    const target =
+      candidates.length === 1 ? candidates[0] : defaults.length === 1 ? defaults[0] : undefined;
+    if (target && !aliases.has(routeKey(source)))
+      aliases.set(routeKey(source), { instanceId: target.instanceId, slug: target.slug });
+  }
   // Devin's ids carry effort and variant suffixes ("gpt-5-4-none", "claude-opus-4-6-thinking-1m")
   // that no other route shares, so its frontier releases compare by name: an older line or
   // generation than the native harness's newest stays hidden (search still finds it).
@@ -411,11 +475,14 @@ function readPickerInventory(
     const newestNativeMajor = Math.max(
       -1,
       ...members.flatMap((source) => {
-        const major = isNative(source) ? nameMajor(source) : null;
+        const major = isNative(source) && isOffered(source) ? nameMajor(source) : null;
         return major === null ? [] : [major];
       }),
     );
-    const superseded = supersededModelVersions(members.map(planLine));
+    const superseded = supersededModelVersions(
+      members.map(planLine),
+      new Set(members.filter(isOffered).map(planLine)),
+    );
     for (const source of members) {
       if (!isPlanHarnessRoute(source)) continue;
       const major = nameMajor(source);
@@ -443,8 +510,7 @@ function readPickerInventory(
     modelMetadata,
     inventoryByRef,
     isOwnHarness,
-    nativeFamilies,
-    isPlanHarnessRoute,
+    nativeRoutingHides,
     oldPlanRoutes,
     instancesWithKnownMakers,
   };
@@ -463,9 +529,7 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
 ) {
   const {
     vendorFamilyOf,
-    providers,
     keepsPublishedReleases,
-    inventory,
     deliberateRefs,
     isDeliberate,
     oldGenerations,
@@ -474,23 +538,10 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
     modelMetadata,
     inventoryByRef,
     isOwnHarness,
-    nativeFamilies,
-    isPlanHarnessRoute,
+    nativeRoutingHides,
     oldPlanRoutes,
     instancesWithKnownMakers,
   } = pickerInventory(input.providers, input.providerInstances);
-  const nativeRoutingHides = (source: T) => {
-    if (isPlanHarnessRoute(source)) return false;
-    const family = vendorFamilyOf(source);
-    if (family !== null && MODEL_PICKER_CURATION.sharedRouteFamilies.has(family)) return false;
-    if (
-      family !== null &&
-      !MODEL_PICKER_CURATION.nativeOnlyFamilies.has(family) &&
-      isDeliberate(source)
-    )
-      return false;
-    return family !== null && nativeFamilies.has(family) && !isOwnHarness(source);
-  };
   const selected = new Set(input.selected?.map(routeKey));
   // A selected route keeps every route of its own release listed: an old snapshot's
   // picker alias launches it.
@@ -547,18 +598,18 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
   // Both clients pass a presentation option as the source. Join the release
   // metadata from the original catalog without changing the launch option.
   const pickerSources = sources.map((source): T => {
-      const key = routeKey(source);
-      const model = inventoryByRef.get(key);
-      const isConfigured = deliberateRefs.has(key);
-      const aliasFor = model?.aliasFor ?? aliases.get(key)?.slug;
-      if (!isConfigured && !model?.releasedAt && !aliasFor) return source;
-      return {
-        ...source,
-        ...(isConfigured ? { isConfigured: true } : {}),
-        ...(aliasFor ? { aliasFor } : {}),
-        ...(model?.releasedAt ? { releasedAt: model.releasedAt } : {}),
-      };
-    });
+    const key = routeKey(source);
+    const model = inventoryByRef.get(key);
+    const isConfigured = deliberateRefs.has(key);
+    const aliasFor = model?.aliasFor ?? aliases.get(key)?.slug;
+    if (!isConfigured && !model?.releasedAt && !aliasFor) return source;
+    return {
+      ...source,
+      ...(isConfigured ? { isConfigured: true } : {}),
+      ...(aliasFor ? { aliasFor } : {}),
+      ...(model?.releasedAt ? { releasedAt: model.releasedAt } : {}),
+    };
+  });
   const visibleSources = pickerSources.filter((source) => {
     if (selected.has(routeKey(source))) return true;
     // Frontier makers stay in their own harness even in search.

@@ -17,6 +17,7 @@ import * as Cache from "effect/Cache";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { HttpClient } from "effect/http";
@@ -99,8 +100,8 @@ function isClaudeNativeCommandPath(commandPath: string): boolean {
   );
 }
 
-const CLAUDE_NATIVE_LATEST_URL =
-  "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/latest";
+const CLAUDE_NATIVE_RELEASES =
+  "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases";
 
 const UPDATE = makePackageManagedProviderMaintenanceResolver({
   provider: DRIVER_KIND,
@@ -109,8 +110,34 @@ const UPDATE = makePackageManagedProviderMaintenanceResolver({
     args: ["update"],
     isCommandPath: isClaudeNativeCommandPath,
     // The channel `claude update` installs from, as Claude Code's install script reads it.
-    latestVersionUrl: CLAUDE_NATIVE_LATEST_URL,
+    latestVersionUrl: `${CLAUDE_NATIVE_RELEASES}/latest`,
   },
+});
+
+const decodeUpdateChannel = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ autoUpdatesChannel: Schema.Literal("stable") })),
+);
+
+/**
+ * `claude update` stays on the channel in the person's Claude settings. Compared with the newest of
+ * all, someone on "stable" would be offered an update for good that it never installs.
+ */
+export const resolveClaudeMaintenance = Effect.fn("resolveClaudeMaintenance")(function* (
+  options: Parameters<typeof resolveProviderMaintenanceCapabilitiesEffect>[1],
+) {
+  const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(UPDATE, options);
+  if (!capabilities.latestVersionUrl) return capabilities;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  // The updater runs with the server's own Claude folder, whichever account asks for it.
+  const folder = yield* resolveClaudeHomePath({ homePath: "" }, yield* HostProcess.Environment);
+  const stable = yield* fileSystem.readFileString(path.join(folder, "settings.json")).pipe(
+    Effect.map((contents) => Option.isSome(decodeUpdateChannel(contents))),
+    Effect.orElseSucceed(() => false),
+  );
+  return stable
+    ? { ...capabilities, latestVersionUrl: `${CLAUDE_NATIVE_RELEASES}/stable` }
+    : capabilities;
 });
 
 export type ClaudeDriverEnv =
@@ -216,7 +243,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         binaryPath: expandHomePath(config.binaryPath, yield* HostProcess.HomeDirectory),
       } satisfies ClaudeSettings;
       const resolveMaintenance = yield* makeCachedProviderMaintenanceResolution(
-        resolveProviderMaintenanceCapabilitiesEffect(UPDATE, {
+        resolveClaudeMaintenance({
           binaryPath: effectiveConfig.binaryPath,
           env: processEnv,
         }).pipe(
@@ -285,7 +312,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             new ProviderDriverError({
               driver: DRIVER_KIND,
               instanceId,
-              detail: "Failed to build Claude orchestration adapter.",
+              detail: "SSHCode could not set up Claude. It tries again by itself.",
               cause,
             }),
         ),
@@ -413,7 +440,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             new ProviderDriverError({
               driver: DRIVER_KIND,
               instanceId,
-              detail: `Failed to build Claude snapshot: ${cause.message ?? String(cause)}`,
+              detail: `SSHCode could not set up Claude. It tries again by itself. (${cause.message ?? String(cause)})`,
               cause,
             }),
         ),
@@ -452,7 +479,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
                 detail:
                   cause._tag === "ClaudeResetCreditError"
                     ? cause.message
-                    : "Claude could not redeem the reset.",
+                    : "Claude could not use the reset. Try again.",
                 cause,
               }),
           ),
@@ -501,8 +528,8 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             Effect.provideService(FileSystem.FileSystem, fileSystem),
             Effect.provideService(Path.Path, path),
           ),
-        // An instance on its own token has no login to sign in again: its token is what fails.
-        ...(ownToken !== undefined ? {} : { signInCommand }),
+        // An instance on its own token or key has no login to sign in again: that is what fails.
+        ...(ownToken !== undefined || !usesClaudeLogin(processEnv) ? {} : { signInCommand }),
         // An instance on its own token has no login to fall back from or return to.
         ...(login === undefined || ownToken !== undefined
           ? {}

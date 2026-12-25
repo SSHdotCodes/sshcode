@@ -14,13 +14,13 @@ function setFocusedPlan(plan: string | null) {
   for (const listener of listeners) listener();
 }
 
-/** Asks the Usage page to open on Limits with this plan (a limit pool's key) in view. */
-export const focusUsageLimitsPlan = (plan: string) => setFocusedPlan(plan);
+/** Asks the Usage page to open on Limits, with this plan (a limit pool's key) in view if any. */
+export const focusUsageLimitsPlan = (plan: string | null) => setFocusedPlan(plan ?? "");
 
-/** Once the plan is on screen, or the page that would show it is gone. */
+/** Once the plan is on screen, or another tab is chosen first. */
 export const clearUsageLimitsFocus = () => setFocusedPlan(null);
 
-/** The plan Usage was asked to show, until it has. */
+/** The plan Usage was asked to show, until it has; an empty one asks only for the Limits tab. */
 export function useUsageLimitsFocus(): string | null {
   return useSyncExternalStore(
     subscribe,

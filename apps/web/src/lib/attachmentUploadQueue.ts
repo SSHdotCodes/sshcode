@@ -9,7 +9,11 @@ import {
 import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import {
+  type AttachmentTransfer,
+  AttachmentTransferError,
   deletePendingAttachmentUpload,
+  encryptedAttachmentTransfer,
+  runAttachmentTransfer,
   runAttachmentUploadCycle,
   verifyPersistedAttachmentUpload,
   type PersistedAttachmentVerification,
@@ -34,7 +38,8 @@ import type { AttachmentUploadState, ReadyAttachmentUpload } from "./attachmentU
 import { environmentFetch, isEncryptedEnvironmentUrl } from "./environmentFetch";
 
 const MAX_UPLOADS_PER_ENVIRONMENT = 3;
-const UPLOAD_TIMEOUT_MS = 5 * 60_000;
+/** How long a connection may take no bytes before the upload asks what arrived and goes on. */
+const UPLOAD_STALL_MS = 60_000;
 
 interface AttachmentUploadStore {
   readonly uploadsByImageId: Readonly<Record<string, AttachmentUploadState>>;
@@ -154,59 +159,104 @@ function deletePendingUpload(environmentId: EnvironmentId, attachmentId: string)
   });
 }
 
+/** Runs one try of an upload, and breaks it off once no more bytes have left for a while. */
+async function untilStalled<A>(
+  signal: AbortSignal,
+  run: (signal: AbortSignal, progressed: () => void) => Promise<A>,
+): Promise<A> {
+  const stalled = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const progressed = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => stalled.abort(new Error("Upload stalled")), UPLOAD_STALL_MS);
+  };
+  progressed();
+  try {
+    return await run(AbortSignal.any([signal, stalled.signal]), progressed);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Posts the rest of a file, read from disk as it goes out. XHR reports progress, fetch does not. */
+function postFrom(input: {
+  readonly url: string;
+  readonly body: Blob;
+  readonly mimeType: string;
+  readonly signal: AbortSignal;
+  readonly onSent: (bytes: number) => void;
+}): Promise<number> {
+  return new Promise((resolve, reject) => {
+    // oxlint-disable-next-line t3code/no-plaintext-environment-io -- Native progress for existing plaintext uploads.
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", input.url, true);
+    xhr.setRequestHeader("Content-Type", input.mimeType);
+    xhr.upload.addEventListener("progress", (event) => input.onSent(event.loaded));
+    xhr.addEventListener("load", () => resolve(xhr.status));
+    xhr.addEventListener("error", () => {
+      // A file changed or deleted on disk ends the same way as a lost connection does.
+      input.body
+        .slice(0, 1)
+        .arrayBuffer()
+        .then(
+          () => reject(new Error("The upload did not work. Try again.")),
+          () =>
+            reject(
+              new AttachmentTransferError({
+                message: "The attachment changed or can no longer be read.",
+              }),
+            ),
+        );
+    });
+    xhr.addEventListener("abort", () => reject(new Error("Upload cancelled")));
+    input.signal.addEventListener("abort", () => xhr.abort(), { once: true });
+    xhr.send(input.body);
+  });
+}
+
+/** Sends a file. After a break it goes on from the bytes the computer already has. */
 function uploadBytes(input: {
   readonly url: string;
   readonly file: File;
   readonly mimeType: string;
   readonly onProgress: (progress: number) => void;
 }): { readonly done: Promise<void>; readonly abort: () => void } {
-  if (isEncryptedEnvironmentUrl(input.url)) {
-    const controller = new AbortController();
-    const timer = setTimeout(
-      () => controller.abort(new Error("Upload timed out")),
-      UPLOAD_TIMEOUT_MS,
-    );
-    const done = environmentFetch(input.url, {
-      method: "POST",
-      headers: { "Content-Type": input.mimeType, "Content-Length": String(input.file.size) },
-      body: input.file.stream(),
-      signal: controller.signal,
-      onUploadProgress: (sent) => {
-        if (input.file.size > 0) input.onProgress(sent / input.file.size);
-      },
-    })
-      .then(async (response) => {
-        await response.body?.cancel();
-        if (!response.ok) throw new Error(`Upload rejected (${response.status})`);
-      })
-      .finally(() => clearTimeout(timer));
-    return { done, abort: () => controller.abort(new Error("Upload cancelled")) };
-  }
-  // oxlint-disable-next-line t3code/no-plaintext-environment-io -- Native progress for existing plaintext uploads.
-  const xhr = new XMLHttpRequest();
-  const done = new Promise<void>((resolve, reject) => {
-    xhr.open("POST", input.url, true);
-    xhr.timeout = UPLOAD_TIMEOUT_MS;
-    xhr.setRequestHeader("Content-Type", input.mimeType);
-    xhr.upload.addEventListener("progress", (event) => {
-      if (event.lengthComputable && event.total > 0) {
-        input.onProgress(event.loaded / event.total);
-      }
-    });
-    xhr.addEventListener("load", () => {
-      if (xhr.status >= 200 && xhr.status < 300) {
-        resolve();
-      } else {
-        reject(new Error(`Upload rejected (${xhr.status})`));
-      }
-    });
-    xhr.addEventListener("error", () => reject(new Error("Upload failed")));
-    xhr.addEventListener("timeout", () => reject(new Error("Upload timed out")));
-    xhr.addEventListener("abort", () => reject(new Error("Upload cancelled")));
-    xhr.send(input.file);
+  const { file, url, mimeType, onProgress } = input;
+  let progressed = () => {};
+  const resumable = encryptedAttachmentTransfer({
+    url,
+    sizeBytes: file.size,
+    mimeType,
+    fetch: environmentFetch,
+    read: async (offset, maxBytes) =>
+      new Uint8Array(await file.slice(offset, offset + maxBytes).arrayBuffer()),
+    onProgress: (fraction) => {
+      progressed();
+      onProgress(fraction);
+    },
   });
-
-  return { done, abort: () => xhr.abort() };
+  const send: AttachmentTransfer["send"] = isEncryptedEnvironmentUrl(url)
+    ? resumable.send
+    : (offset, signal) =>
+        postFrom({
+          url: `${url}?offset=${offset}`,
+          body: file.slice(offset),
+          mimeType,
+          signal,
+          onSent: (bytes) => {
+            progressed();
+            onProgress((offset + bytes) / file.size);
+          },
+        });
+  return runAttachmentTransfer({
+    sizeBytes: file.size,
+    received: (signal) => untilStalled(signal, (limited) => resumable.received(limited)),
+    send: (offset, signal) =>
+      untilStalled(signal, (limited, restart) => {
+        progressed = restart;
+        return send(offset, limited);
+      }),
+  });
 }
 
 async function runUpload(job: UploadJob): Promise<void> {
@@ -265,8 +315,8 @@ async function runUpload(job: UploadJob): Promise<void> {
         environmentId: job.environmentId,
         reason:
           verification.status === "missing"
-            ? "Uploaded file expired. Remove it and attach it again."
-            : "Uploaded file could not be verified. Retry when the server reconnects.",
+            ? "The uploaded copy is gone. Remove the file and attach it again."
+            : "This file could not be checked. Try again once the computer is connected.",
         ...(job.previous ? { previous: job.previous } : {}),
       });
       return;
@@ -411,14 +461,14 @@ async function runUpload(job: UploadJob): Promise<void> {
     environmentId: job.environmentId,
     reason:
       result.step === "mint"
-        ? "Upload could not start"
+        ? "The upload could not start. Try again."
         : result.step === "resolve-url"
           ? readEnvironmentScope(job.environmentId, AuthOrchestrationOperateScope)
-            ? "Not connected"
+            ? "The computer is not connected. Try again once it is."
             : "This connection cannot upload attachments."
           : result.error instanceof Error
             ? result.error.message
-            : "Upload failed",
+            : "The upload did not work. Try again.",
     ...(result.attachmentId ? { attachmentId: result.attachmentId } : {}),
     ...(job.previous ? { previous: job.previous } : {}),
   });
@@ -444,7 +494,7 @@ function pumpUploads(): void {
           setUploadState(job.image.id, {
             status: "failed",
             environmentId: job.environmentId,
-            reason: "Upload failed",
+            reason: "The upload did not work. Try again.",
             ...(job.previous ? { previous: job.previous } : {}),
           });
         }
@@ -676,8 +726,21 @@ export function verifyStashedAttachmentUpload(input: {
   });
 }
 
+/** Resolves once none of these uploads runs any more, a second try after a reconnect included. */
 export async function awaitAttachmentUploads(imageIds: ReadonlyArray<string>): Promise<void> {
-  await Promise.all(imageIds.map((imageId) => jobsByImageId.get(imageId)?.settled));
+  await Promise.all(
+    imageIds.map(async (imageId) => {
+      let job = jobsByImageId.get(imageId);
+      while (job) {
+        await job.settled;
+        // The retry listens to the same promise and may come after this.
+        await Promise.resolve();
+        const current = jobsByImageId.get(imageId);
+        if (current === job) return;
+        job = current;
+      }
+    }),
+  );
 }
 
 /** Revalidate ready uploads at send time; a long-lived draft can outlive server cleanup. */
@@ -732,8 +795,8 @@ export async function refreshExpiredAttachmentUploads(input: {
         previous: upload,
         reason:
           verification.status === "missing"
-            ? "Uploaded attachment expired. Remove it and attach it again."
-            : "Uploaded attachment could not be verified. Retry when the server reconnects.",
+            ? "The uploaded copy is gone. Remove the file and attach it again."
+            : "This file could not be checked. Try again once the computer is connected.",
       });
     }),
   );

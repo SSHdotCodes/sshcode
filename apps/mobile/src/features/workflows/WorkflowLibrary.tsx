@@ -14,7 +14,6 @@ import {
   type WorkflowDefinition,
   type WorkflowOperation,
   type WorkflowRun,
-  type WorkflowRunAgent,
   type WorkflowRunStatus,
 } from "@t3tools/contracts";
 import { sketchExampleWorkflow } from "@t3tools/shared/workflowSketch";
@@ -35,7 +34,7 @@ import { STATUS_COLORS } from "./WorkflowCanvas";
 import { WorkflowButton, WorkflowField, WorkflowSheet } from "./WorkflowSheets";
 import { useSketchFont, WorkflowSketch, type SketchModel } from "./WorkflowSketch";
 import { mutateWorkflow, workflowsState } from "./state";
-import { newWorkflow, workflowElapsed } from "./viewModel";
+import { newWorkflow, runAgentCount, runStatuses, workflowElapsed } from "./viewModel";
 
 const RUN_LABEL: Record<WorkflowRunStatus, string> = {
   starting: "Starting",
@@ -53,35 +52,9 @@ const RUN_TONE: Record<WorkflowRunStatus, WorkflowAgentStatus> = {
   failed: "failed",
   cancelled: "cancelled",
 };
-// Work still going outranks a failure, which outranks a finish (as on the Mac).
-const STATUS_WEIGHT: Record<WorkflowAgentStatus, number> = {
-  running: 7,
-  waiting: 6,
-  pending: 5,
-  failed: 4,
-  interrupted: 3,
-  cancelled: 2,
-  completed: 1,
-  planned: 0,
-};
 
 const isLive = (status: WorkflowRunStatus) =>
   status === "starting" || status === "running" || status === "waiting";
-
-function boxStatus(agents: ReadonlyArray<WorkflowRunAgent>): WorkflowAgentStatus {
-  let status: WorkflowAgentStatus = "planned";
-  for (const agent of agents)
-    if (STATUS_WEIGHT[agent.status] > STATUS_WEIGHT[status]) status = agent.status;
-  return status;
-}
-
-function runStatuses(run: WorkflowRun) {
-  const statuses = new Map<string, WorkflowAgentStatus>();
-  for (const node of run.snapshot.nodes)
-    if (node.kind === "agent")
-      statuses.set(node.id, boxStatus(run.agents.filter((agent) => agent.nodeId === node.id)));
-  return statuses;
-}
 
 function failureText(result: AtomCommandResult<unknown, unknown>) {
   if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return null;
@@ -555,6 +528,7 @@ function RunRow({
   const title = useWorkflowRunTitle(environmentId, run);
   const live = isLive(run.status);
   const statuses = useMemo(() => [...runStatuses(run)], [run]);
+  const agentCount = runAgentCount(run);
   return (
     <View
       className={`flex-row items-center gap-3 px-4 py-3 ${first ? "" : "border-t border-border-subtle"}`}
@@ -577,7 +551,7 @@ function RunRow({
         <View className="flex-row items-center gap-2">
           <Text numberOfLines={1} className="flex-1 text-xs text-foreground-muted">
             {run.snapshot.name} · {relativeTime(run.createdAt)} ago ·{" "}
-            {run.agents.length === 1 ? "1 agent" : `${run.agents.length} agents`}
+            {agentCount === 1 ? "1 agent" : `${agentCount} agents`}
           </Text>
           <View className="flex-row items-center gap-1" accessibilityElementsHidden>
             {statuses.map(([id, status]) => (

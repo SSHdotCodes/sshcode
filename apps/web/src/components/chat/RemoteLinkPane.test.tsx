@@ -42,8 +42,8 @@ const source = {
 let container: HTMLDivElement;
 let root: Root;
 
-function render() {
-  act(() => root.render(<RemoteLinkPane source={source} />));
+function render(chat = source) {
+  act(() => root.render(<RemoteLinkPane source={chat} />));
 }
 function button(name: string) {
   const result = [...container.querySelectorAll("button")].find(
@@ -76,7 +76,7 @@ it.each([
   ],
   [
     "encryption-required",
-    'Turn off "require end-to-end encryption" to link with another computer.',
+    "Turn off “Only allow encrypted connections from away” on this computer to link with another one.",
   ],
 ] as const)(
   "offers no invite while the server says %s, says why, and keeps paste",
@@ -134,6 +134,40 @@ it("creates an invite, keeps the one-time link only while mounted, and loses it 
   expect(button("Create invite")).toBeDefined();
 });
 
+it("stops waiting once the other side approved a pasted invite, or used the one made here", async () => {
+  const chatWith = (state: "pending" | "active", role: "host" | "dialer") =>
+    ({
+      ...source,
+      threadLinks: [
+        { id: "link-1", memberIds: [source.id], remote: { state, role, peerName: "Studio" } },
+      ],
+    }) as unknown as EnvironmentThreadShell;
+  state.command.mockResolvedValue(
+    AsyncResult.success({
+      linkId: CommandId.make("link-1"),
+      inviteUrl: "https://share.example.test/link#secret",
+      matchCode: "4821",
+    }),
+  );
+  render();
+  const input = container.querySelector<HTMLInputElement>('input[placeholder="Invite link"]')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "x");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => button("Link").click());
+  render(chatWith("pending", "dialer"));
+  expect(container.textContent).toContain("Waiting for approval. Match code 4821");
+  render(chatWith("active", "dialer"));
+  expect(container.textContent).not.toContain("Waiting for approval");
+  expect(container.textContent).toContain("Linked with “Studio”");
+
+  await act(async () => button("Create invite").click());
+  render(chatWith("pending", "host"));
+  expect(container.querySelector("input[readonly]")).toBeNull();
+  expect(container.textContent).toContain("Approve the request in this chat");
+});
+
 it("shows the write warning before creating an invite in the shared Mac and web renderer", async () => {
   state.writing = true;
   state.command.mockResolvedValue(AsyncResult.success({}));
@@ -157,7 +191,7 @@ it.each([
   ],
   [
     "encryption-required",
-    "Links to other computers are off while this computer requires end-to-end encryption.",
+    "Turn off “Only allow encrypted connections from away” on this computer to link with another one.",
   ],
   ["invite-invalid", "This is not a valid SSHCode link invite, or it has expired."],
   ["peer-too-old", "The other SSHCode is too old for linking."],

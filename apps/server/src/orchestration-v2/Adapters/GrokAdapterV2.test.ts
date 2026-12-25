@@ -166,6 +166,7 @@ describe("GrokAdapterV2 capabilities", () => {
           providerThreadId: ProviderThreadId.make("thread"),
           providerTurnId: ProviderTurnId.make("turn"),
           messageId: MessageId.make("message"),
+          toolRunning: false,
           turnOver: { await: Effect.never, isDone: Effect.succeed(false) },
         }).pipe(Effect.result);
         assert.deepEqual(

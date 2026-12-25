@@ -607,6 +607,16 @@ function nestedGrepWorkspaceResults(success: Record<string, unknown>): Record<st
   return Object.fromEntries(
     Object.entries(workspaces).map(([workspace, rawWorkspaceResult]) => {
       const workspaceResult = unknownRecord(rawWorkspaceResult);
+      const files = unknownRecord(workspaceResult?.files);
+      if (files !== undefined) {
+        const found = Array.isArray(files.files) ? files.files : [];
+        return [workspace, { type: "files", output: { files: found, count: found.length } }];
+      }
+      const count = unknownRecord(workspaceResult?.count);
+      if (count !== undefined) {
+        const counts = nestedRecords(count.counts);
+        return [workspace, { type: "count", output: { counts, total: counts.length } }];
+      }
       const content = unknownRecord(workspaceResult?.content);
       const rawMatches = Array.isArray(content?.matches) ? content.matches : [];
       const matches = rawMatches.flatMap((rawFileMatch) => {
@@ -648,6 +658,21 @@ function nestedGrepWorkspaceResults(success: Record<string, unknown>): Record<st
       ];
     }),
   );
+}
+
+function nestedRecords(value: unknown): ReadonlyArray<Record<string, unknown>> {
+  if (!Array.isArray(value)) return [];
+  return value.map(unknownRecord).filter((entry) => entry !== undefined);
+}
+
+function nestedDirectoryNode(value: unknown): CursorLsDirectoryNode {
+  const node = unknownRecord(value);
+  return {
+    ...node,
+    absPath: typeof node?.absPath === "string" ? node.absPath : "",
+    childrenDirs: nestedRecords(node?.childrenDirs).map(nestedDirectoryNode),
+    childrenFiles: nestedRecords(node?.childrenFiles),
+  } as unknown as CursorLsDirectoryNode;
 }
 
 export function nestedToolCallFromEnvelope(
@@ -755,6 +780,46 @@ export function nestedToolCallFromEnvelope(
         } as unknown as ToolCall,
       };
     }
+    // Cursor leaves empty lists out of these steps; the cards need them.
+    case "lsToolCall":
+      return {
+        callId: nestedCallId,
+        toolCall: {
+          type: "ls",
+          args,
+          result: nestedToolResult(call.result, (value) => ({
+            directoryTreeRoot: nestedDirectoryNode(value.directoryTreeRoot),
+          })),
+        } as unknown as ToolCall,
+      };
+    case "readLintsToolCall":
+      return {
+        callId: nestedCallId,
+        toolCall: {
+          type: "readLints",
+          args: { paths: Array.isArray(args.paths) ? args.paths : [] },
+          result: nestedToolResult(call.result, (value) => ({
+            ...value,
+            fileDiagnostics: nestedRecords(value.fileDiagnostics).map((file) => ({
+              ...file,
+              diagnostics: nestedRecords(file.diagnostics),
+            })),
+          })),
+        } as unknown as ToolCall,
+      };
+    case "mcpToolCall":
+      return {
+        callId: nestedCallId,
+        toolCall: {
+          type: "mcp",
+          args,
+          result: nestedToolResult(call.result, (value) => ({
+            ...value,
+            content: nestedRecords(value.content),
+            isError: value.isError === true,
+          })),
+        } as unknown as ToolCall,
+      };
     default: {
       const type = wrapperName.slice(0, -"ToolCall".length);
       return {
@@ -1959,7 +2024,9 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           }
         });
 
-        const shellOutputText = (event: Record<string, unknown>): string => {
+        // The SDK sends `{ case: "stdout" | "stderr" | "start" | "exit", value: { data } }`.
+        const shellOutputText = (update: Record<string, unknown>): string => {
+          const event = unknownRecord(update.value) ?? update;
           const candidates = [
             event.text,
             event.output,

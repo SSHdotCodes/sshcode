@@ -3,7 +3,13 @@ import { Spinner } from "~/components/ui/spinner";
 import { threadSyncLabel, type ThreadSyncPhase } from "../../threadSync";
 import { ComposerBanner } from "./ComposerBanner";
 
-export function ComposerActivityRow({ phase }: { readonly phase: ThreadSyncPhase }) {
+export function ComposerActivityRow({
+  phase,
+  failed,
+}: {
+  readonly phase: ThreadSyncPhase;
+  readonly failed: boolean;
+}) {
   return (
     <ComposerBanner.Row>
       <ComposerBanner.Icon>
@@ -11,11 +17,11 @@ export function ComposerActivityRow({ phase }: { readonly phase: ThreadSyncPhase
       </ComposerBanner.Icon>
       <ComposerBanner.Content>
         <span
-          className="shrink-0 whitespace-nowrap text-muted-foreground"
+          className="min-w-0 truncate text-muted-foreground"
           data-composer-sync-status={phase}
           role="status"
         >
-          {threadSyncLabel(phase)}
+          {threadSyncLabel(phase, failed)}
         </span>
       </ComposerBanner.Content>
     </ComposerBanner.Row>

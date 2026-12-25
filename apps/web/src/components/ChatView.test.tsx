@@ -41,6 +41,18 @@ vi.mock("./chat/ChatHeader", () => ({
     </button>
   ),
 }));
+const details = vi.hoisted(() => ({
+  props: null as unknown as {
+    readonly envMode: string;
+    readonly onEnvModeChange: (mode: "worktree") => void;
+  },
+}));
+vi.mock("./chat/ThreadDetailsPanel", () => ({
+  ThreadDetailsPanel: (props: typeof details.props) => {
+    details.props = props;
+    return null;
+  },
+}));
 vi.mock("./chat/ThreadMediaGallery", () => ({
   ThreadMediaGallery: () => <div role="dialog" aria-label="Media" />,
 }));
@@ -131,6 +143,14 @@ it("closes media on returning to a kept chat", async () => {
   await render(false);
   expect(host.querySelector("#media")).toBe(media);
   expect(gallery()).toBeNull();
+});
+
+it("an empty chat keeps the new worktree picked for it while another chat is looked at", async () => {
+  await act(async () => details.props.onEnvModeChange("worktree"));
+  expect(details.props.envMode).toBe("worktree");
+  await render(true);
+  await render(false);
+  expect(details.props.envMode).toBe("worktree");
 });
 
 it("saves and announces a dequeued edit only once across kept chat returns", async () => {

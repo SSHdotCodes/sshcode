@@ -254,20 +254,29 @@ describe("AcpMcpStdioBridge", () => {
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
       expect(url).toBe("https://mcp.user.test/mcp");
       sent.push(new Headers(init.headers));
-      return Response.json({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-06-18" } });
+      return sent.length === 1
+        ? Response.json({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-06-18" } })
+        : new Response("broken", { status: 500 });
     });
     try {
-      input.end(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })}\n`);
+      input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })}\n`);
+      input.end(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })}\n`);
       await runAcpMcpCliFastPath("acp-mcp-bridge", []);
-      expect(sent).toHaveLength(1);
+      expect(sent).toHaveLength(2);
       expect(sent[0]?.get("x-api-key")).toBe("user-key");
       expect(sent[0]?.has("authorization")).toBe(false);
-      expect(JSON.parse(written.join(""))).toMatchObject({ id: 1 });
+      const answers = written
+        .join("")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(answers[0]).toMatchObject({ id: 1 });
+      expect(answers[1].error.message).toBe("The MCP server responded with HTTP 500.");
 
       vi.stubEnv("T3_ACP_MCP_HEADERS", JSON.stringify({ "x-api-key": 1 }));
       await runAcpMcpCliFastPath("acp-mcp-bridge", []);
       expect(process.exitCode).toBe(2);
-      expect(sent).toHaveLength(1);
+      expect(sent).toHaveLength(2);
     } finally {
       process.exitCode = exitCode;
       stdout.mockRestore();

@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { Button } from "../ui/button";
 import { Alert, AlertAction, AlertDescription } from "../ui/alert";
 import { SettingsPageContainer } from "./settingsLayout";
@@ -25,13 +26,20 @@ export function SettingsScopeNotice({
   const pathname = useLocation({ select: (location) => location.pathname });
   const { environments } = useEnvironments();
   const groups = useSettingsProjectGroups();
+  const privateLabel = usePrivacyLabel();
   const choices: { label: string; search: SettingsScopeSearch }[] =
     target === "checkout"
       ? groups
           .filter((group) => !search.project || group.projectKey === search.project)
           .flatMap((group) =>
             group.memberProjects.map((member) => ({
-              label: `${group.displayName} · ${member.environmentLabel ?? "Computer"} · ${member.workspaceRoot}`,
+              label: [
+                privateLabel("Project", group.projectKey, group.displayName),
+                member.environmentLabel
+                  ? privateLabel("Computer", member.environmentId, member.environmentLabel)
+                  : "Computer",
+                privateLabel("Folder", member.workspaceRoot, member.workspaceRoot),
+              ].join(" · "),
               search: {
                 project: group.projectKey,
                 machine: member.environmentId,
@@ -41,7 +49,7 @@ export function SettingsScopeNotice({
           )
       : target === "project"
         ? groups.map((group) => ({
-            label: group.displayName,
+            label: privateLabel("Project", group.projectKey, group.displayName),
             search: { project: group.projectKey },
           }))
         : target === "environment"
@@ -52,12 +60,16 @@ export function SettingsScopeNotice({
                   eligibleEnvironmentIds.includes(entry.environmentId),
               )
               .map((entry) => ({
-                label: environments.some(
-                  (other) =>
-                    other.environmentId !== entry.environmentId && other.label === entry.label,
-                )
-                  ? `${entry.label} · ${entry.displayUrl || entry.environmentId}`
-                  : entry.label,
+                label: privateLabel(
+                  "Computer",
+                  entry.environmentId,
+                  environments.some(
+                    (other) =>
+                      other.environmentId !== entry.environmentId && other.label === entry.label,
+                  )
+                    ? `${entry.label} · ${entry.displayUrl || entry.environmentId}`
+                    : entry.label,
+                ),
                 search: { machine: entry.environmentId },
               }))
           : [{ label: "Open all computers", search: {} }];

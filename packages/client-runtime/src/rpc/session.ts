@@ -514,7 +514,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
                 reason: "transport",
                 detail: `${
                   !wasConnected
-                    ? `${connection.label} could not establish a WebSocket connection.`
+                    ? `The connection to ${connection.label} did not open.`
                     : timedOut
                       ? `${connection.label} stopped responding.`
                       : `${connection.label} disconnected.`
@@ -566,6 +566,12 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
                 if (event.type === "open") {
                   e2eSession = event.session;
                   e2e.value.sessions.opened(connection.environmentId, event.session);
+                  e2e.value.platform.onEncryptedOnly?.(
+                    connection.environmentId,
+                    event.ready.require,
+                  );
+                } else if (event.type === "require-changed") {
+                  e2e.value.platform.onEncryptedOnly?.(connection.environmentId, event.require);
                 } else if ("stream" in event) {
                   e2e.value.sessions.dispatch(connection.environmentId, event);
                 }
@@ -854,6 +860,8 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
           }
         }),
       ),
+      // Not run when this session closes: the server cut the stream off, so it has ended.
+      Effect.catchCauseIf(Cause.hasInterruptsOnly, () => Effect.void),
       Effect.onExit((exit) => {
         if (Exit.isSuccess(exit)) {
           return Effect.all([

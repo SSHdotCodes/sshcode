@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
+import { NodeId, type OrchestrationV2Subagent } from "@t3tools/contracts";
+import { delegatedCompletionWakeDetail } from "../../orchestration-v2/NotificationMailbox.ts";
 import { AntigravityTurnFramingFilter } from "./AntigravityTurnFraming.ts";
 
 function stream(raw: string, instructions: readonly string[] = [], chunk = 1) {
@@ -82,12 +84,12 @@ describe("Antigravity assistant turn framing: legitimate replies", () => {
     ],
     [
       "a real subagent summary",
-      "Subagent abc: completed — all tests passed.\nSubagent tM62p_k45pXF0abc: completed (codex/gpt-5.4)\nAll tests passed.",
+      'Subagent abc: completed — all tests passed.\nSubagent "Check the build" (tM62p_k45pXF0abc) completed (codex/gpt-5.4)\nAll tests passed.',
     ],
     ["an App saw line alone", "App saw: 2 commands\nThat is the app's count."],
     [
       "quoted and indented subagent notices",
-      "> Subagent tM62p_k45pXF0abc: completed (codex/gpt-5.4)\n> App saw: 2 commands\n\n    Subagent tM62p_k45pXF0abc: completed (codex/gpt-5.4)\n    App saw: 2 commands\n\n```\nSubagent tM62p_k45pXF0abc: completed (codex/gpt-5.4)\nApp saw: 2 commands\n```",
+      '> Subagent "Check the build" (tM62p_k45pXF0abc) completed (codex/gpt-5.4)\n> App saw: 2 commands\n\n    Subagent "Check the build" (tM62p_k45pXF0abc) completed (codex/gpt-5.4)\n    App saw: 2 commands\n\n```\nSubagent "Check the build" (tM62p_k45pXF0abc) completed (codex/gpt-5.4)\nApp saw: 2 commands\n```',
     ],
   ])("leaves %s untouched", (_, raw) => {
     expectUntouched(raw);
@@ -215,14 +217,34 @@ describe("Antigravity assistant turn framing: fabricated turns", () => {
     expect(filter.cutLength).toBe(loop.length);
   });
 
-  it.each(["completed", "failed", "cancelled", "interrupted"])(
+  it.each(["completed", "failed", "cancelled", "interrupted"] as const)(
     "cuts the app's own subagent notice pair (%s)",
     (status) => {
-      const cut = `Subagent tM62p_k45pXF0abc: ${status} (codex_work/openai/gpt-5.4)\nApp saw: 2 commands\nSynthetic report.`;
-      const { filter, shown } = stream(`The delegated check is pending.\n\n${cut}`);
-      for (const text of shown) expect(text).not.toContain("Subagent");
-      expect(filter.text).toBe("The delegated check is pending.");
-      expect(filter.cutText).toBe(cut);
+      for (const title of ['Check the "build" cache', null]) {
+        const id = NodeId.make(`node:delegated-task:${status}`);
+        // As the lead reads it, so the two cannot drift apart.
+        const cut = delegatedCompletionWakeDetail(
+          [id],
+          [
+            {
+              id,
+              title,
+              prompt: title ?? "",
+              status,
+              createdBy: "agent",
+              providerInstanceId: "codex_work",
+              model: "openai/gpt-5.4",
+              seen: { commands: 2 },
+              result: "Synthetic report.",
+            } as OrchestrationV2Subagent,
+          ],
+        );
+        expect(cut).toContain("\nApp saw: 2 commands\n");
+        const { filter, shown } = stream(`The delegated check is pending.\n\n${cut}`);
+        for (const text of shown) expect(text).not.toContain("Subagent");
+        expect(filter.text).toBe("The delegated check is pending.");
+        expect(filter.cutText).toBe(cut);
+      }
     },
   );
 
@@ -333,7 +355,7 @@ describe("Antigravity assistant turn framing: quoting and code matrix", () => {
     ],
     [
       "final report listing real subagent results in bullets and prose",
-      "Final report:\n\n- Subagent tM62p_k45pXF0abc: completed (codex/gpt-5.4)\n  App saw: 2 commands\n  All checks passed.\n\nSubagent tN99q_z12aBC: completed (claude/opus)\nVerified cleanly.",
+      'Final report:\n\n- Subagent "Check the build" (tM62p_k45pXF0abc) completed (codex/gpt-5.4)\n  App saw: 2 commands\n  All checks passed.\n\nSubagent "Review" (tN99q_z12aBC) completed (claude/opus)\nVerified cleanly.',
     ],
     [
       "second candidate token inside fenced code after an unconfirmed prose token",

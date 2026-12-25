@@ -79,8 +79,9 @@ export function useDeviceControls(options: {
   }, [access, device.id, device.platform, visible]);
 
   const available = detail !== null && visible;
-  const act = async (body: ActionBody) => {
-    if (busy.current || !available) return;
+  /** Resolves to whether the device did it. */
+  const act = async (body: ActionBody): Promise<boolean> => {
+    if (busy.current || !available) return false;
     busy.current = true;
     // A settings read started before this action must not overwrite its confirmed result.
     const revision = ++generation.current;
@@ -91,14 +92,15 @@ export function useDeviceControls(options: {
       input: { ...target, ...body } as DeviceActionInput,
     })
       .then((result) => {
+        const done = result._tag === "Success";
         if (generation.current !== revision) {
           const request = visibleRead.current;
-          if (!request) return;
+          if (!request) return done;
           // Reopening can read settings before the host command finishes. Confirm them again
           // after it settles, keeping actions serialized through this refresh.
           const refreshRevision = ++generation.current;
           return readDetail(request).then((refreshed) => {
-            if (generation.current !== refreshRevision) return;
+            if (generation.current !== refreshRevision) return done;
             if (refreshed._tag === "Success") {
               setDetail(refreshed.value);
               setError(null);
@@ -106,10 +108,12 @@ export function useDeviceControls(options: {
               setDetail(null);
               setError(formatEnvironmentQueryError(refreshed.cause));
             }
+            return done;
           });
         }
         if (result._tag === "Success") setDetail(result.value);
         else setError(formatEnvironmentQueryError(result.cause));
+        return done;
       })
       .finally(() => {
         busy.current = false;

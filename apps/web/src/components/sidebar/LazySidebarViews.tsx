@@ -1,7 +1,8 @@
-import { lazy, Suspense, type ComponentProps } from "react";
+import { lazyChunk } from "~/lib/lazyWithPreload";
+import { Suspense, type ComponentProps } from "react";
 
-const LegacySidebar = lazy(() => import("../LegacySidebar"));
-const SettingsNavigation = lazy(() =>
+const LegacySidebar = lazyChunk(() => import("../LegacySidebar"));
+const SettingsNavigation = lazyChunk(() =>
   import("../settings/SettingsSidebarNav").then((module) => ({
     default: module.SettingsSidebarNav,
   })),

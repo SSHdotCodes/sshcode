@@ -124,12 +124,19 @@ describe("imageAttachmentOriginalResource", () => {
 describe("imageAttachmentOriginalCaption", () => {
   it("returns null without a full-size original", () => {
     expect(imageAttachmentOriginalCaption({})).toBeNull();
+    // Turned upright or converted at its full size: nothing was lost, so nothing is said.
+    expect(
+      imageAttachmentOriginalCaption({
+        original: { width: 1200, height: 1600 },
+        sentSize: { width: 1200, height: 1600 },
+      }),
+    ).toBeNull();
   });
 
   it("describes the sent size and the saved full size", () => {
-    expect(
-      imageAttachmentOriginalCaption({ original: { width: 4000, height: 3000 } }),
-    ).toBe("Sent to the model as a smaller copy · saving full size (4000 × 3000)");
+    expect(imageAttachmentOriginalCaption({ original: { width: 4000, height: 3000 } })).toBe(
+      "Sent to the model as a smaller copy · saving full size (4000 × 3000)",
+    );
     expect(
       imageAttachmentOriginalCaption({
         original: { width: 4000, height: 3000 },

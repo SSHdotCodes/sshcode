@@ -18,7 +18,12 @@ import {
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
-import { connectedMcpServers, connectionsFor, harnessEnvironment } from "./ConnectedTools.ts";
+import {
+  connectedMcpServers,
+  connectionsFor,
+  harnessEnvironment,
+  missingKeyReasons,
+} from "./ConnectedTools.ts";
 import { bridge, credentialFetch } from "../cli/connectedMcp.ts";
 import { launchTool, runConnectedTool, selectToolBindings } from "../cli/connectedTool.ts";
 import {
@@ -530,6 +535,37 @@ describe("owner-approved destinations", () => {
         expect(() => fetchOne(url + "/changed")).toThrow();
         expect(() => credentialFetch("http://example.invalid", [], [], send)).toThrow();
       }),
+  );
+  it.effect("says why a saved key keeps a server out, without reading a key", () =>
+    Effect.gen(function* () {
+      const keys = access(gateWith());
+      const why = (name: string, endpoint: string, value?: string) =>
+        missingKeyReasons(
+          [
+            {
+              name: McpServerName.make(name),
+              transport: {
+                type: "http",
+                url: endpoint,
+                headers: value ? [{ name: "X-Api-Key", value, sensitive: false }] : [],
+              },
+            },
+          ],
+          keys,
+        ).pipe(Effect.map((reasons) => reasons.get(name)));
+      expect(yield* why("test", url, "{{FIXTURE_SECRET}}")).toBeUndefined();
+      expect(yield* why("test", url + "/changed", "{{FIXTURE_SECRET}}")).toBe(
+        "its key is connected to another command, address or option",
+      );
+      expect(yield* why("other", url, "{{FIXTURE_SECRET}}")).toBe(
+        "the key FIXTURE_SECRET is not connected to it. Ask an agent to connect it",
+      );
+      expect(yield* why("other", url, "{{NO_SUCH_KEY}}")).toBe(
+        "there is no key NO_SUCH_KEY for all chats",
+      );
+      expect(yield* why("other", url)).toBeUndefined();
+      expect(reads).toBe(0);
+    }),
   );
   it.effect(
     "grants one private MCP stream with filtered output, re-checks sharing and expires unused grants",

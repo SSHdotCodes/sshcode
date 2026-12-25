@@ -7,6 +7,7 @@ import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { use, useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } from "react";
 import { composerPullRequests } from "../../state/pull-requests";
+import { pullRequestFailureText } from "./pullRequestFailure";
 import {
   appendPullRequestListPage,
   mergeEnvironmentPullRequestPages,
@@ -314,11 +315,7 @@ function requestErrors(
       .flatMap((result) =>
         result.status === "rejected" &&
         (!hasLoadedPullRequests || !isGitHubPullRequestCredentialError(result.reason))
-          ? [
-              result.reason instanceof Error
-                ? result.reason.message
-                : "Couldn't load pull requests.",
-            ]
+          ? [pullRequestFailureText(result.reason, "Couldn't load pull requests.")]
           : [],
       )
       .join("\n") || null

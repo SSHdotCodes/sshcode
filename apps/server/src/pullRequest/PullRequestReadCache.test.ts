@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
@@ -215,6 +216,52 @@ it.layer(NodeServices.layer)("PR filesystem cache", (it) => {
       yield* Deferred.succeed(release, undefined);
       assert.deepStrictEqual(yield* Fiber.join(pending), Array(10).fill("fresh"));
       assert.strictEqual(reads, 1);
+    }).pipe(Effect.provide(KeyValueStore.layerMemory)),
+  );
+
+  it.effect("clears one PR at once while GitHub still answers about another", () =>
+    Effect.gen(function* () {
+      const cache = yield* PullRequestReadCache.make;
+      const started = yield* Deferred.make<void>();
+      yield* cache
+        .get("other", Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)), [
+          "pr-2",
+        ])
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      const clearing = yield* cache
+        .invalidate("pr-1")
+        .pipe(Effect.timeoutOption("30 seconds"), Effect.forkChild);
+      yield* TestClock.adjust("30 seconds");
+      assert.isTrue(Option.isSome(yield* Fiber.join(clearing)));
+    }).pipe(Effect.provide(KeyValueStore.layerMemory)),
+  );
+
+  it.effect("never brings back a read that began before its PR was cleared", () =>
+    Effect.gen(function* () {
+      const cache = yield* PullRequestReadCache.make;
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const read = yield* cache
+        .get(
+          "summary",
+          Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.as("old"),
+          ),
+          ["pr"],
+        )
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      const clearing = yield* cache.invalidate("pr").pipe(Effect.forkChild);
+      yield* TestClock.adjust("20 seconds");
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(read);
+      yield* Fiber.join(clearing);
+      for (const wait of [0, 39, 1, 15]) {
+        yield* TestClock.adjust(Duration.seconds(wait));
+        assert.strictEqual(yield* cache.get("summary", Effect.succeed("new"), ["pr"]), "new");
+      }
     }).pipe(Effect.provide(KeyValueStore.layerMemory)),
   );
 

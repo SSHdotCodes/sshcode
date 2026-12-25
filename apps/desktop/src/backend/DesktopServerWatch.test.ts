@@ -212,23 +212,30 @@ describe("DesktopServerWatch", () => {
     );
   });
 
-  it.effect("does not count the hours a computer slept as silence", () => {
-    const { world, layer } = setup();
-    return Effect.gen(function* () {
-      // Timers stand still while the computer sleeps; only the time of day moves on.
+  /** Timers run on, while the time of day jumps by `offset.ms`: a sleep, or a changed clock. */
+  const withJumpingClock = <A, E, R>(
+    test: (offset: { ms: number }) => Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E, R> =>
+    Effect.gen(function* () {
       const awake = yield* Clock.Clock;
-      let sleptMs = 0;
+      const offset = { ms: 0 };
       const clock: Clock.Clock = {
         ...awake,
         sleep: (duration) => awake.sleep(duration),
-        currentTimeMillisUnsafe: () => awake.currentTimeMillisUnsafe() + sleptMs,
-        currentTimeMillis: Effect.map(awake.currentTimeMillis, (now) => now + sleptMs),
+        currentTimeMillisUnsafe: () => awake.currentTimeMillisUnsafe() + offset.ms,
+        currentTimeMillis: Effect.map(awake.currentTimeMillis, (now) => now + offset.ms),
       };
-      yield* watching(layer, (watch) =>
+      return yield* test(offset).pipe(Effect.provideService(Clock.Clock, clock));
+    });
+
+  it.effect("does not count the hours a computer slept as silence", () => {
+    const { world, layer } = setup();
+    return withJumpingClock((offset) =>
+      watching(layer, (watch) =>
         Effect.gen(function* () {
           world.answers = false;
           yield* TestClock.adjust("40 seconds");
-          sleptMs = 8 * 60 * 60_000;
+          offset.ms = 8 * 60 * 60_000;
           yield* TestClock.adjust("40 seconds");
           assert.isNull(yield* watch.trouble);
           world.answers = true;
@@ -236,8 +243,23 @@ describe("DesktopServerWatch", () => {
           assert.isNull(yield* watch.trouble);
           assert.deepEqual(world.sent, []);
         }),
-      ).pipe(Effect.provideService(Clock.Clock, clock));
-    });
+      ),
+    );
+  });
+
+  it.effect("still tells about a silent server after the clock was set back", () => {
+    const { world, layer } = setup();
+    return withJumpingClock((offset) =>
+      watching(layer, (watch) =>
+        Effect.gen(function* () {
+          world.answers = false;
+          yield* TestClock.adjust("40 seconds");
+          offset.ms = -60 * 60_000;
+          yield* TestClock.adjust("5 minutes");
+          assert.equal((yield* watch.trouble)?.kind, "not-answering");
+        }),
+      ),
+    );
   });
 
   it.effect("restarts the server when asked, and not while the app quits", () => {
@@ -302,6 +324,30 @@ describe("DesktopServerWatch", () => {
             world.snapshot = running;
           }),
         );
+      }),
+    );
+  });
+
+  it.effect("does not take its own starting server for a program that holds the port", () => {
+    const { world, layer } = setup({ fixedPort: 4100 });
+    return watching(layer, (watch) =>
+      Effect.gen(function* () {
+        world.writeError = diskError("ENOSPC");
+        world.snapshot = failing(5);
+        yield* TestClock.adjust("20 seconds");
+        const said = yield* watch.trouble;
+        assert.equal(said?.title, "SSHCode's server can't start because the disk is full");
+
+        // There is room again: the next try has the port and is not ready yet.
+        world.writeError = undefined;
+        world.takenPorts.add(4100);
+        world.snapshot = { ...failing(5), activePid: Option.some(8), restartScheduled: false };
+        yield* TestClock.adjust("4 seconds");
+        assert.deepEqual(yield* watch.trouble, said);
+
+        world.snapshot = running;
+        yield* TestClock.adjust("2 seconds");
+        assert.isNull(yield* watch.trouble);
       }),
     );
   });

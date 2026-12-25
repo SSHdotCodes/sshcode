@@ -1,11 +1,12 @@
 import { it, assert } from "@effect/vitest";
-import { MessageId, ThreadId } from "@t3tools/contracts";
+import { MessageId, ProjectId, ThreadId } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as FileSystem from "effect/FileSystem";
-import { openSearchIndex, type SearchDocument } from "./ThreadSearchIndex.ts";
+import { openSearchIndex, type SearchDocument, type SaidSearch } from "./ThreadSearchIndex.ts";
 
 const doc = (messageId: string, threadId: string, text: string): SearchDocument => ({
   messageId,
@@ -414,6 +415,27 @@ it.effect("centers a noncontiguous query excerpt near the words deep in a messag
   }).pipe(Effect.scoped),
 );
 
+it.effect("the excerpt shows a word found without its accents", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads(threads);
+    yield* index.upsert([
+      doc(
+        "message",
+        "one",
+        // The heart is two characters, one of which counts as an accent.
+        `❤️ ${"Background. ".repeat(100)}Meet at the Café Größe. ${"Background. ".repeat(100)}`,
+      ),
+    ]);
+    for (const query of ["cafe", "café", "meet cafe"])
+      assert.include(
+        (yield* index.keyword(query)).matches[0]?.snippet ?? "",
+        "Meet at the Café Größe",
+        query,
+      );
+  }).pipe(Effect.scoped),
+);
+
 it.effect("updates remove old text and survives deleting the disposable index", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -435,6 +457,23 @@ it.effect("updates remove old text and survives deleting the disposable index", 
     yield* index.removeMessage("a");
     assert.equal(yield* index.count, 0);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("removes several messages at once, also ones it never held", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads(threads);
+    yield* index.upsert([
+      doc("a", "one", "first needle"),
+      doc("b", "one", "second needle"),
+      doc("c", "two", "third needle"),
+    ]);
+    yield* index.removeMessages(["a", "never", "c"]);
+    assert.deepEqual(
+      (yield* index.keyword("needle")).matches.map((match) => String(match.messageId)),
+      ["b"],
+    );
+  }).pipe(Effect.scoped),
 );
 
 it.effect("finds paraphrases and invalidates vectors on edits, title changes and deletion", () =>
@@ -507,6 +546,48 @@ it.effect("meaning search returns the chats that stand out, not a padded list", 
       ["chat-00", "chat-01", "chat-02", "chat-03"],
     );
     assert.lengthOf((yield* index.semantic([0, 1])).matches, 0);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("puts the closest meaning first, and lets a weaker one count where it stands out", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    const day = (n: number) => `2026-12-${String(n).padStart(2, "0")}T12:00:00.000Z`;
+    const scores = new Map([
+      ["old", 0.8],
+      ["new", 0.74],
+      ["weaker", 0.7],
+    ]);
+    yield* index.syncThreads(
+      ["rest", "old", "new", "weaker"].map((threadId, i) => ({
+        threadId,
+        projectId: "project",
+        title: threadId,
+        archived: false,
+        activityAt: day(i + 1),
+      })),
+    );
+    const find = Effect.gen(function* () {
+      for (;;) {
+        const pending = yield* index.pending();
+        if (pending.length === 0) break;
+        yield* index.storeVectors(
+          pending.map((row, n) => {
+            const score =
+              scores.get(row.id.slice(0, row.id.lastIndexOf(":"))) ?? 0.4 + (n % 10) / 50;
+            return { ...row, vector: [score, Math.sqrt(1 - score * score)] };
+          }),
+        );
+      }
+      return (yield* index.semantic([1, 0])).matches.map(({ threadId }) => String(threadId));
+    });
+    yield* index.upsert([...scores.keys()].map((id) => doc(id, id, `About ${id}`)));
+    // Three pieces say nothing about what stands out.
+    assert.deepEqual(yield* find, ["old", "new"]);
+    yield* index.upsert(
+      Array.from({ length: 400 }, (_, i) => doc(`rest-${i}`, "rest", `Something else ${i}`)),
+    );
+    assert.deepEqual(yield* find, ["old", "new", "weaker"]);
   }).pipe(Effect.scoped),
 );
 
@@ -676,6 +757,397 @@ it.effect("releases idle semantic vector cache after TTL and lazily reloads on n
     assert.deepEqual(
       second.matches.map(({ messageId }) => String(messageId)),
       ["one:vec"],
+    );
+  }).pipe(Effect.scoped),
+);
+
+const direction = (angle: number, size = 64) =>
+  Array.from({ length: size }, (_, i) =>
+    i === 0 ? Math.cos(angle) : i === 1 ? Math.sin(angle) : 0,
+  );
+
+it.effect("answers a search by words while the meanings are still loading", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const filename = `${yield* fs.makeTempDirectoryScoped()}/index.sqlite`;
+    const index = yield* openSearchIndex(filename);
+    yield* index.syncThreads(threads);
+    const pieces = 4_500;
+    for (let start = 0; start < pieces; start += 500)
+      yield* index.upsert(
+        Array.from({ length: 500 }, (_, i) =>
+          doc(`piece-${start + i}`, "one", `piece${start + i}`),
+        ),
+      );
+    while (true) {
+      const pending = yield* index.pending(1_000);
+      if (pending.length === 0) break;
+      yield* index.storeVectors(
+        pending.map((piece) => ({
+          ...piece,
+          vector: direction(piece.text === "piece7" ? 0 : Math.PI / 2),
+        })),
+      );
+    }
+    const order: string[] = [];
+    const note = (name: string) => Effect.sync(() => order.push(name));
+    const asked = yield* index
+      .semantic(direction(0.1))
+      .pipe(Effect.tap(note("meaning")), Effect.forkChild({ startImmediately: true }));
+    yield* index.keyword("piece42").pipe(Effect.tap(note("words")));
+    const meaning = yield* Fiber.join(asked);
+    assert.deepEqual(order, ["words", "meaning"]);
+    assert.equal(meaning.matches[0]?.messageId, "piece-7");
+    assert.equal(yield* index.cachedVectorCount, pieces);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("forgets the meaning of edited and removed messages, keeping every other", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads(threads);
+    yield* index.upsert([
+      doc("a", "one", "first"),
+      doc("b", "two", "second"),
+      doc("c", "three", "third"),
+    ]);
+    const angles: Record<string, number> = { first: 0, second: 0.02, third: 0.04, changed: 1.5 };
+    const embedAll = Effect.gen(function* () {
+      const pending = yield* index.pending(16);
+      yield* index.storeVectors(
+        pending.map((piece) => ({ ...piece, vector: direction(angles[piece.text] ?? 1.5) })),
+      );
+    });
+    yield* embedAll;
+    const hits = index
+      .semantic(direction(0))
+      .pipe(Effect.map(({ matches }) => matches.map(({ messageId }) => messageId).sort()));
+    assert.deepEqual(
+      yield* hits,
+      ["a", "b", "c"].map((id) => MessageId.make(id)),
+    );
+    yield* index.removeMessage("a");
+    assert.deepEqual(
+      yield* hits,
+      ["b", "c"].map((id) => MessageId.make(id)),
+    );
+    yield* index.upsert([{ ...doc("b", "two", "changed"), updatedAt: "2026-10-28T00:00:00.000Z" }]);
+    assert.deepEqual(yield* hits, [MessageId.make("c")]);
+    yield* embedAll;
+    assert.deepEqual(yield* hits, [MessageId.make("c")]);
+    assert.equal(yield* index.cachedVectorCount, 2);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("gives the newest messages to the model first", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads(threads);
+    yield* index.upsert(Array.from({ length: 20 }, (_, i) => doc(`m${i}`, "one", `text ${i}`)));
+    assert.deepEqual(
+      (yield* index.pending(3)).map(({ text }) => text),
+      ["text 19", "text 18", "text 17"],
+    );
+    yield* index.skipVector("m19:0");
+    assert.equal((yield* index.pending(1))[0]?.text, "text 18");
+    assert.deepEqual(yield* index.stats, { totalChunks: 20, embeddedChunks: 1 });
+  }).pipe(Effect.scoped),
+);
+
+const idsOf = (result: { readonly matches: ReadonlyArray<{ readonly threadId: ThreadId }> }) =>
+  result.matches.map(({ threadId }) => String(threadId));
+const library = (
+  chats: Record<string, { readonly title: string; readonly day: number; readonly said: string[] }>,
+) =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads(
+      Object.entries(chats).map(([threadId, { title, day }]) => ({
+        threadId,
+        projectId: "project",
+        title,
+        archived: false,
+        activityAt: `2026-12-${String(day).padStart(2, "0")}T12:00:00.000Z`,
+      })),
+    );
+    yield* index.upsert(
+      Object.entries(chats).flatMap(([threadId, { said }]) =>
+        said.map((text, i) => doc(`${threadId}:${i}`, threadId, text)),
+      ),
+    );
+    return index;
+  });
+const talk = (count: number, ...said: string[]) => [
+  ...Array.from({ length: count }, (_, i) => `Something else entirely, part ${i}`),
+  ...said,
+];
+
+it.effect("finds the chat about the words above a large, newer one that mentions them", () =>
+  Effect.gen(function* () {
+    const index = yield* library({
+      lead: {
+        title: "Studio megathread",
+        day: 24,
+        said: talk(200, "The liveness check is done", "Next is the probe", "Zebra printer: later"),
+      },
+      pods: { title: "Pods restart", day: 3, said: talk(2, "The liveness probe hit the database") },
+      spread: { title: "Restarts", day: 2, said: ["Is liveness on?", "Yes, the probe runs"] },
+      labels: { title: "Parcel labels", day: 1, said: ["It prints on the Zebra printer"] },
+    });
+    assert.deepEqual(idsOf(yield* index.keyword("liveness probe")), ["pods", "spread", "lead"]);
+    assert.deepEqual(idsOf(yield* index.keyword("zebra")), ["labels", "lead"]);
+    // Paging keeps the same order.
+    const first = yield* index.keyword("liveness probe", 1);
+    const second = yield* index.keyword("liveness probe", 1, first.nextCursor);
+    const third = yield* index.keyword("liveness probe", 1, second.nextCursor);
+    assert.deepEqual([first, second, third].flatMap(idsOf), ["pods", "spread", "lead"]);
+    // The count follows what is added and removed.
+    yield* index.upsert(
+      Array.from({ length: 200 }, (_, i) => doc(`labels:more${i}`, "labels", `More of part ${i}`)),
+    );
+    assert.deepEqual(idsOf(yield* index.keyword("zebra")), ["lead", "labels"]);
+    for (let i = 0; i < 200; i++) yield* index.removeMessage(`labels:more${i}`);
+    assert.deepEqual(idsOf(yield* index.keyword("zebra")), ["labels", "lead"]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a question needs only the words that say something, in the title or a message", () =>
+  Effect.gen(function* () {
+    const index = yield* library({
+      labels: { title: "Parcel labels", day: 1, said: ["It prints on the Zebra printer"] },
+      postgres: { title: "Move Postgres to 17", day: 2, said: ["About 20 seconds of downtime"] },
+      who: { title: "Music", day: 3, said: ["Play something by The Who"] },
+    });
+    assert.deepEqual(idsOf(yield* index.keyword("which chat had the zebra printer")), ["labels"]);
+    const mixed = yield* index.keyword("postgres downtime");
+    assert.deepEqual(idsOf(mixed), ["postgres"]);
+    assert.equal(mixed.matches[0]?.messageId, "postgres:0");
+    // With nothing else in it, those words are what is searched for.
+    assert.deepEqual(idsOf(yield* index.keyword("the who")), ["who"]);
+    assert.lengthOf((yield* index.keyword("zebra downtime")).matches, 0);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("puts a mistyped word right only when nothing has it as typed", () =>
+  Effect.gen(function* () {
+    const index = yield* library({
+      video: { title: "Lesson videos", day: 1, said: ["One copy has the subtitles drawn in"] },
+      letter: { title: "Letter to the landlord", day: 2, said: ["It is 15 degrees in here"] },
+      odd: { title: "Odd names", day: 3, said: ["The class is called thumbnial"] },
+      pictures: { title: "Thumbnail memory", day: 4, said: ["Resize one at a time"] },
+    });
+    const video = yield* index.keyword("subtitels");
+    assert.deepInclude(video.matches[0], {
+      threadId: ThreadId.make("video"),
+      messageId: MessageId.make("video:0"),
+      literal: false,
+      titleCorrection: "subtitles",
+    });
+    assert.include(video.matches[0]?.snippet ?? "", "subtitles");
+    assert.deepEqual(idsOf(yield* index.keyword("landord degrees")), ["letter"]);
+    const typed = yield* index.keyword("thumbnial");
+    assert.deepEqual(
+      typed.matches.map(({ threadId, literal }) => [String(threadId), literal]),
+      [
+        ["odd", true],
+        ["pictures", false],
+      ],
+    );
+    assert.lengthOf((yield* index.keyword("xqzwvkj")).matches, 0);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("finds chats with most of the words only when no chat has them all", () =>
+  Effect.gen(function* () {
+    const index = yield* library({
+      trip: { title: "Trip along the river", day: 1, said: ["A campsite every evening"] },
+      river: { title: "River levels", day: 2, said: ["Read them every hour"] },
+    });
+    const found = yield* index.keyword("bicycle trip campsite");
+    assert.deepEqual(idsOf(found), ["trip"]);
+    assert.deepInclude(found.matches[0], { literal: false, matchStrength: 0, closeness: -1 });
+    assert.equal(found.matches[0]?.messageId, "trip:0");
+    // One word of three, or of two, says too little.
+    assert.lengthOf((yield* index.keyword("bicycle river weather")).matches, 0);
+    assert.lengthOf((yield* index.keyword("bicycle river")).matches, 0);
+    yield* index.upsert([doc("river:1", "river", "By bicycle, from the trip to the campsite")]);
+    assert.deepEqual(idsOf(yield* index.keyword("bicycle trip campsite")), ["river"]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a search in one project isn't filled up by the chats of another", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    const quiet = ProjectId.make("quiet"),
+      busy = ProjectId.make("busy");
+    const chats = [
+      { threadId: "wanted", projectId: quiet, title: "Old notes", archived: false },
+      ...Array.from({ length: 5 }, (_, i) => ({
+        threadId: `busy-${i}`,
+        projectId: busy,
+        title: "Harbour",
+        archived: false,
+      })),
+    ];
+    yield* index.syncThreads(chats);
+    yield* index.upsert(chats.map(({ threadId }) => doc(threadId, threadId, "Near the harbour")));
+    yield* index.storeVectors(
+      (yield* index.pending()).map((row) => ({
+        ...row,
+        vector: row.id.startsWith("wanted") ? [0.8, 0.6] : [1, 0],
+      })),
+    );
+    assert.deepEqual(idsOf(yield* index.keyword("harbour", 2)), ["busy-0", "busy-1"]);
+    assert.deepEqual(idsOf(yield* index.keyword("harbour", 2, undefined, quiet)), ["wanted"]);
+    assert.deepEqual(idsOf(yield* index.keyword("harbuor", 2, undefined, quiet)), ["wanted"]);
+    assert.deepEqual(idsOf(yield* index.semantic([1, 0], 2, quiet)), ["wanted"]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("scoped search does not leak words or existence of chats outside its allowed scope", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    const publicProject = ProjectId.make("public-project");
+    const secretProject = ProjectId.make("secret-project");
+    const sharedId = ThreadId.make("shared");
+    yield* index.syncThreads([
+      { threadId: sharedId, projectId: publicProject, title: "acmesecrer", archived: false },
+      {
+        threadId: "priv-same",
+        projectId: publicProject,
+        title: "Private in same project",
+        archived: false,
+      },
+      {
+        threadId: "priv-other",
+        projectId: secretProject,
+        title: "Private in other project",
+        archived: false,
+      },
+    ]);
+    yield* index.upsert([
+      doc("shared:0", sharedId, "alpha beta notes harbour"),
+      doc("priv-same:0", "priv-same", "alpha beta acmesecret secretword harbour"),
+      doc("priv-other:0", "priv-other", "alpha beta acmesecret othersecret"),
+    ]);
+    yield* index.storeVectors(
+      (yield* index.pending()).map((row) => ({
+        ...row,
+        vector: row.id.startsWith("shared:") ? [0.8, 0.6] : [1, 0],
+      })),
+    );
+    // 1. Typo correction never pulls a word from outside the requested project or allowed thread set.
+    const leakedProject = yield* index.keyword("acmesecrft", 10, undefined, publicProject, [
+      sharedId,
+    ]);
+    assert.notEqual(leakedProject.matches[0]?.titleCorrection, "acmesecret");
+    const leakedOther = yield* index.keyword("othersecre", 10, undefined, publicProject);
+    assert.lengthOf(leakedOther.matches, 0);
+    // Typo correction still works for words inside the allowed thread set.
+    const ownTypo = yield* index.keyword("harbuor", 10, undefined, publicProject, [sharedId]);
+    assert.deepEqual(idsOf(ownTypo), [sharedId]);
+    assert.equal(ownTypo.matches[0]?.titleCorrection, "harbour");
+    // 2. Forbidden chats matching a typo correction do not suppress appendMostWords on allowed chats.
+    const oracle = yield* index.keyword("alpha beta secretwor", 10, undefined, publicProject, [
+      sharedId,
+    ]);
+    assert.deepEqual(idsOf(oracle), [sharedId]);
+    // 3. Higher-ranked private chats in the same project do not starve allowed chats at limit 1.
+    const limitedKeyword = yield* index.keyword("harbour", 1, undefined, publicProject, [sharedId]);
+    assert.deepEqual(idsOf(limitedKeyword), [sharedId]);
+    const limitedSemantic = yield* index.semantic([1, 0], 1, publicProject, [sharedId]);
+    assert.deepEqual(idsOf(limitedSemantic), [sharedId]);
+  }).pipe(Effect.scoped),
+);
+
+const said = (
+  index: Effect.Success<ReturnType<typeof openSearchIndex>>,
+  query: string,
+  input: Partial<SaidSearch & { readonly budgetMs: number }> = {},
+) => index.said({ query, limit: 10, budgetMs: 60_000, ...input });
+
+it.effect("finds what was said only in the chats asked for, however many others match better", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    const others = Array.from({ length: 60 }, (_, at) => ({
+      ...threads[0]!,
+      threadId: `other-${at}`,
+      projectId: "elsewhere",
+      title: "Lantern plans",
+      activityAt: "2026-12-01T00:00:00.000Z",
+    }));
+    yield* index.syncThreads([...others, ...threads]);
+    yield* index.upsert([
+      ...others.map(({ threadId }) => doc(`message-${threadId}`, threadId, "lantern")),
+      doc("mine", "one", "Hang the lantern by the door"),
+      doc("archived", "three", "The lantern broke"),
+    ]);
+    const ids = (input: Partial<SaidSearch>) =>
+      said(index, "lantern", { limit: 2, ...input }).pipe(
+        Effect.map(({ matches }) => matches.map(({ threadId }) => threadId)),
+      );
+    const projectId = ProjectId.make("project");
+    const [one, two, three] = ["one", "two", "three"].map((id) => ThreadId.make(id));
+    // Archived chats count like any other.
+    assert.deepEqual(yield* ids({ projectId }), [one, three]);
+    assert.deepEqual(yield* ids({ threadIds: [two!, three!] }), [three]);
+    assert.deepEqual(yield* ids({ projectId, threadIds: [one!, ThreadId.make("other-1")] }), [one]);
+    assert.deepEqual(yield* ids({ threadIds: [] }), []);
+    assert.lengthOf(yield* ids({ limit: 50 }), 50);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("says what was said: the newest message with the words, also of a chat named so", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads([
+      { ...threads[0]!, title: "Lantern plans" },
+      { ...threads[1]!, title: "Lantern colors" },
+      threads[2]!,
+    ]);
+    yield* index.upsert([
+      doc("old", "one", "Hang the lantern by the door"),
+      doc("new", "one", "Now hang the lanterns by the gate"),
+      doc("later", "one", "Something else"),
+      doc("first-half", "three", "Which lantern?"),
+      doc("second-half", "three", "The one by the gate, in dashboardLantern.ts"),
+    ]);
+    const hits = (query: string) =>
+      said(index, query).pipe(
+        Effect.map(({ matches }) =>
+          Object.fromEntries(matches.map((match) => [match.threadId, match.messageId])),
+        ),
+      );
+    assert.deepEqual<unknown>(yield* hits("lantern"), {
+      one: "new",
+      two: null,
+      three: "first-half",
+    });
+    // The words in different messages of one chat, and a part of a word.
+    assert.deepEqual<unknown>(yield* hits("lantern dashboard"), { three: "second-half" });
+    // A word that only holds a question together is not asked for.
+    assert.deepEqual<unknown>(yield* hits("which gate"), { one: "new", three: "second-half" });
+    assert.deepEqual<unknown>(yield* hits("boardlan"), { three: "second-half" });
+    assert.deepEqual<unknown>(yield* hits("lantern nowhere"), {});
+  }).pipe(Effect.scoped),
+);
+
+it.effect("stops looking for a word found everywhere, with the newest chats in hand", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads(threads);
+    yield* index.upsert([
+      doc("oldest", "one", "the lantern"),
+      ...Array.from({ length: 2_000 }, (_, at) => doc(`newer-${at}`, "two", "the door")),
+    ]);
+    const inTime = yield* said(index, "the");
+    assert.isUndefined(inTime.complete);
+    assert.lengthOf(inTime.matches, 2);
+    const cutOff = yield* said(index, "the", { budgetMs: 0 });
+    assert.isFalse(cutOff.complete);
+    assert.deepEqual<unknown>(
+      cutOff.matches.map(({ threadId, messageId }) => [threadId, messageId]),
+      [["two", "newer-1999"]],
     );
   }).pipe(Effect.scoped),
 );

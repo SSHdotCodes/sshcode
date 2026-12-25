@@ -111,6 +111,33 @@ describe("published task speeds for plan models", () => {
   });
 });
 
+describe("a limit whose reset has passed", () => {
+  const pick = (resetsAtMs: number) =>
+    pickBestModels(
+      input({
+        routes: [used("swift-mini", 5, 1_000_000)],
+        limits: [
+          {
+            instanceId: "cloud",
+            id: "five_hour",
+            label: "Session",
+            kind: "session",
+            usedPercent: 100,
+            resetsAtMs,
+          },
+        ],
+      }),
+    );
+
+  it("no longer keeps the subscription's model out of the budget pick", () => {
+    expect(pick(NOW + 60_000).picks.frugal.winner).toBeNull();
+    const after = pick(NOW - 60_000);
+    expect(after.picks.frugal.winner?.key).toBe("swift-mini");
+    expect(after.candidates[0]?.limit).toBeUndefined();
+    expect(after.candidates[0]?.billing).toBe("subscription");
+  });
+});
+
 describe("model ids", () => {
   it("drops harness prefixes, account suffixes and punctuation variants", () => {
     expect(normalizeModelId("openrouter/vendor/Apex-2.5")).toBe("apex-2-5");
@@ -118,6 +145,32 @@ describe("model ids", () => {
     expect(normalizeModelId("cloud/apex-2@default")).toBe("apex-2");
     expect(normalizeModelId('["home","home-flash-1017"]')).toBe("home-flash-1017");
     expect(normalizeModelId("custom:relay:vendor/swift.mini")).toBe("swift-mini");
+    expect(normalizeModelId("custom:relay:swift.mini")).toBe("swift-mini");
+  });
+
+  it("keeps the model's name where the id ends in a tag", () => {
+    expect(normalizeModelId("openrouter/vendor/apex-2.5:free")).toBe("apex-2-5");
+    expect(normalizeModelId("ollama/apex-2.5:latest")).toBe("apex-2-5");
+    expect(normalizeModelId("ollama/apex:20b")).toBe("apex-20b");
+    expect(normalizeModelId("ollama/apex:120b-cloud")).toBe("apex-120b-cloud");
+    expect(normalizeModelId("us.maker.apex-2-5-v1:0")).toBe("us-maker-apex-2-5-v1");
+    expect(normalizeModelId("claude-opus-5-5[1m]")).toBe("claude-opus-5-5");
+    expect(normalizeModelId("custom:relay:apex-2.5:free")).toBe("apex-2-5");
+  });
+
+  it.each([
+    // Ollama names a build after the colon, a harness can name the effort there.
+    ["ollama/gemma4:e4b", "gemma4-e4b"],
+    ["ollama/gemma3n:e4b", "gemma3n-e4b"],
+    ["ollama/mixtral:8x7b", "mixtral-8x7b"],
+    ["ollama/apex-2:instruct", "apex-2-instruct"],
+    ["ollama/apex-2:q4_K_M", "apex-2-q4-k-m"],
+    ["lab/apex-2:high", "apex-2"],
+    ["lab/apex-2:free:high", "apex-2"],
+    ["relay:apex-2", "apex-2"],
+    ["custom:relay:apex-2", "apex-2"],
+  ])("reads the model in %s, not what follows its colon", (id, model) => {
+    expect(normalizeModelId(id)).toBe(model);
   });
 
   it("matches the longest benchmark name at word boundaries", () => {
@@ -135,6 +188,23 @@ describe("model ids", () => {
     expect(benchmarkFor("home/deep-v4.1-flash-1017-k3-high", table)?.label).toBe("Deep Flash");
     expect(benchmarkFor("vendor/mk3x", table)).toBeUndefined();
     expect(benchmarkFor("solid-latest(openai)", benchmarks)?.label).toBe("Solid 1.5");
+  });
+
+  it("does not take a newer version for the older one its id starts with", () => {
+    const table: PickBenchmarks = {
+      ...benchmarks,
+      models: [{ id: "claude-opus-5", label: "Claude Opus 5", scores: {} }],
+    };
+    expect(benchmarkFor("claude-opus-5-6", table)).toBeUndefined();
+    expect(benchmarkFor("openrouter/anthropic/claude-opus-5.6-high", table)).toBeUndefined();
+    for (const same of [
+      "claude-opus-5-0",
+      "claude-opus-5-high",
+      "claude-opus-5-20261101",
+      "claude-opus-5-256k",
+    ]) {
+      expect(benchmarkFor(same, table)?.label).toBe("Claude Opus 5");
+    }
   });
 });
 
@@ -184,6 +254,25 @@ describe("limit windows", () => {
     expect(limitWindowApplies("primary", "anything")).toBe(true);
     expect(limitWindowApplies("go_weekly", "cloud-go/solid-1.5")).toBe(true);
     expect(limitWindowApplies("go_weekly", "cloud/solid-1.5")).toBe(false);
+  });
+});
+
+describe("limits whose ids say more than a time span", () => {
+  // As the providers name them; a label with a scope ("Weekly · Fable") still narrows a limit.
+  it.each([
+    ["general:weekly", "Weekly", "MiniMax-M4", true],
+    ["image-01:weekly", "image-01 · Weekly", "MiniMax-M4", false],
+    ["vibe", "Vibe & Studio", "mistral-medium-3.5", true],
+    ["vibe_week", "Vibe & Studio · Weekly", "mistral-medium-3.5", true],
+    ["seven_day_fable", "Weekly · Fable", "claude-opus-5-6", false],
+    ["totalPercentUsed", "Overall", "composer-3", true],
+    ["autoPercentUsed", "Cursor Models", "composer-3", true],
+    ["autoPercentUsed", "Cursor Models", "grok-4.7", true],
+    ["autoPercentUsed", "Cursor Models", "claude-opus-5-6", false],
+    ["apiPercentUsed", "Other Models", "claude-opus-5-6", true],
+    ["apiPercentUsed", "Other Models", "composer-3", false],
+  ])("%s (%s) for %s: %s", (id, label, model, applies) => {
+    expect(limitWindowApplies(id, model, { label })).toBe(applies);
   });
 });
 
@@ -1095,6 +1184,29 @@ describe("pickBestModels", () => {
       expect(result.plans[0]?.limitMonthlyUsd).toBeCloseTo(400 * (MONTH / (7 * DAY)), 5);
     });
 
+    it("counts the priced part of a model's work when some of it has no price", () => {
+      const routes = [
+        used("apex-2", 3000, 30_000_000, { instanceId: "plan", costKnown: false }),
+        used("swift-mini", 100, 1_000_000, { instanceId: "plan" }),
+      ];
+      const result = pickBestModels(
+        input({
+          routes,
+          limits: [
+            {
+              ...weekly("plan", "seven_day", 20),
+              dailyRise: [{ day: "2026-11-09", percent: 62 }],
+            },
+          ],
+          plans: [{ instanceId: "plan", label: "Big Plan", monthlyUsd: 100 }],
+          usageSinceDay: () => routes,
+        }),
+      );
+      expect(result.plans[0]?.usedUsd).toBe(3100);
+      // $3,100 for 62 points: $5,000 a week.
+      expect(result.plans[0]?.limitMonthlyUsd).toBeCloseTo(5000 * (MONTH / (7 * DAY)), 5);
+    });
+
     it("takes a plan's own promise when no limit has been used enough to measure", () => {
       const routes = [used("swift-mini", 3, 2_000_000, { instanceId: "plan" })];
       const result = pickBestModels(
@@ -1303,6 +1415,40 @@ describe("pickBestModels", () => {
       value: 72,
       effort: "high",
     });
+  });
+
+  it.each(["ultra", "ultracode", "ultrathink", "persistent"])(
+    "keeps every measured model scored for someone who runs at %s",
+    (effort) => {
+      const scored = (at: string | undefined) =>
+        benchmarksAtEffort(MODEL_BENCHMARKS, at)
+          .models.filter((row) => Object.keys(row.scores).length > 0)
+          .map((row) => row.id);
+      expect(scored(effort)).toEqual(scored("max"));
+    },
+  );
+
+  it("reads a setting past the published scale at the effort it runs at", () => {
+    const table = {
+      asOf: "2026-11-10",
+      metrics: { index: { label: "Index" } },
+      models: [
+        {
+          id: "apex-2",
+          label: "Apex 2",
+          scores: { index: 80 },
+          efforts: {
+            max: { scores: { index: 80 } },
+            xhigh: { scores: { index: 70 } },
+            low: { scores: { index: 50 } },
+          },
+        },
+      ],
+    };
+    const at = (effort: string) => benchmarksAtEffort(table, effort).models[0]!.scoreEfforts?.index;
+    expect([at("ultra"), at("ultracode"), at("off")]).toEqual(["max", "xhigh", "low"]);
+    // No step on the scale: the headline figure, with no effort claimed for it.
+    expect(at("persistent")).toBeUndefined();
   });
 
   it("reads the tokens a task takes at the effort the user runs", () => {

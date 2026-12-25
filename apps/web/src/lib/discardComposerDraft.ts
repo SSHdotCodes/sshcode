@@ -1,3 +1,4 @@
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 
@@ -12,6 +13,7 @@ import {
 import { showThreadUndoNotice } from "../hooks/showThreadUndoNotice";
 import * as ThreadUndo from "../hooks/threadUndo";
 import { releaseDraftAttachments } from "./attachmentUploadQueue";
+import { forgetChatPanels } from "./forgetChatPanels";
 
 /**
  * Discards a draft's unsent content behind the sidebar undo notice. A new-thread
@@ -43,7 +45,7 @@ export function discardComposerDraft(target: ComposerThreadTarget): void {
   showThreadUndoNotice({
     action: "Discarded",
     claim,
-    failureTitle: "Failed to restore draft",
+    failureTitle: "Could not restore draft",
     undo: async () => {
       const current = useComposerDraftStore.getState().draftsByThreadKey[key];
       if (current && composerDraftHasUserContent(current)) {
@@ -80,6 +82,11 @@ export function discardComposerDraft(target: ComposerThreadTarget): void {
       });
       return AsyncResult.success(undefined);
     },
-    commit: () => releaseDraftAttachments([...draft.images, ...draft.files]),
+    commit: () => {
+      releaseDraftAttachments([...draft.images, ...draft.files]);
+      if (!discardsSession || !session) return;
+      const chat = scopedThreadKey(scopeThreadRef(session.environmentId, session.threadId));
+      forgetChatPanels((threadKey) => threadKey === chat);
+    },
   });
 }

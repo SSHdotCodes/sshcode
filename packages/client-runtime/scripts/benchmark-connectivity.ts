@@ -20,7 +20,11 @@ import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
-import { EnvironmentId, type OrchestrationV2ShellSnapshot, type ServerConfig } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  type OrchestrationV2ShellSnapshot,
+  type ServerConfig,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -54,10 +58,7 @@ import * as ClientCapabilities from "../src/platform/capabilities.ts";
 import * as Persistence from "../src/platform/persistence.ts";
 import { PlatformConnectionSource } from "../src/platform/source.ts";
 import * as ManagedRelay from "../src/relay/managedRelay.ts";
-import {
-  ServerConfigDigestCache,
-  WebSocketUpgradeHeaders,
-} from "../src/rpc/session.ts";
+import { ServerConfigDigestCache, WebSocketUpgradeHeaders } from "../src/rpc/session.ts";
 import { makeEnvironmentShellState } from "../src/state/shell.ts";
 import * as ShellSnapshotLoader from "../src/state/shellSnapshotHttp.ts";
 
@@ -203,7 +204,11 @@ async function startAuthBridge(input: {
     }
     const headers: Record<string, string | string[] | undefined> = { ...req.headers };
     headers.host = `127.0.0.1:${upstreamPort}`;
-    if (translateDpop && typeof headers.authorization === "string" && headers.authorization.startsWith("DPoP ")) {
+    if (
+      translateDpop &&
+      typeof headers.authorization === "string" &&
+      headers.authorization.startsWith("DPoP ")
+    ) {
       headers.authorization = `Bearer ${bearerToken}`;
       delete headers.dpop;
     }
@@ -382,7 +387,8 @@ async function startRouteProxy(input: {
     const nextDueAt = () => {
       const now = performance.now();
       const handshake = handshakeUntil > 0 ? Math.max(0, handshakeUntil - now) : 0;
-      const retransmit = oneWayMs > 0 && input.lossRate > 0 && rng() < input.lossRate ? input.rttMs : 0;
+      const retransmit =
+        oneWayMs > 0 && input.lossRate > 0 && rng() < input.lossRate ? input.rttMs : 0;
       const dueAt = Math.max(lastDueAt, now + oneWayMs + handshake + retransmit);
       lastDueAt = dueAt;
       return dueAt;
@@ -513,7 +519,10 @@ async function startRouteProxy(input: {
 }
 
 /** Mint a one-time pairing token from the isolated qa_sandbox base dir and exchange it for a bearer token in memory (never logged). */
-async function bootstrapSandboxAuth(serverPort: number, baseDir: string): Promise<{
+async function bootstrapSandboxAuth(
+  serverPort: number,
+  baseDir: string,
+): Promise<{
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly bearerToken: string;
@@ -556,16 +565,13 @@ function makeBenchTransport(routePortMap: ReadonlyMap<string, number>, debug = f
     const localPort = routePortMap.get(parsed.hostname);
     if (localPort === undefined) return rawUrl;
     const nextProtocol =
-      parsed.protocol === "https:"
-        ? "http:"
-        : parsed.protocol === "wss:"
-          ? "ws:"
-          : parsed.protocol;
+      parsed.protocol === "https:" ? "http:" : parsed.protocol === "wss:" ? "ws:" : parsed.protocol;
     return `${nextProtocol}//127.0.0.1:${localPort}${parsed.pathname}${parsed.search}`;
   };
 
   const benchFetch: typeof globalThis.fetch = (input, init) => {
-    const raw = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const raw =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     if (debug) console.log(`  [fetch +${performance.now().toFixed(1)}] ${raw}`);
     if (typeof input === "string") {
       return globalThis.fetch(rewriteUrl(input), init);
@@ -592,10 +598,14 @@ function makeBenchTransport(routePortMap: ReadonlyMap<string, number>, debug = f
         console.log(`  [ws-ok +${performance.now().toFixed(1)}] ${url}`),
       );
       wsAny.addEventListener("error", (ev) =>
-        console.log(`  [ws-er +${performance.now().toFixed(1)}] ${url} ${String((ev as { message?: string }).message ?? "")}`),
+        console.log(
+          `  [ws-er +${performance.now().toFixed(1)}] ${url} ${String((ev as { message?: string }).message ?? "")}`,
+        ),
       );
       wsAny.addEventListener("close", (ev) =>
-        console.log(`  [ws-cl +${performance.now().toFixed(1)}] ${url} code=${(ev as { code?: number }).code}`),
+        console.log(
+          `  [ws-cl +${performance.now().toFixed(1)}] ${url} code=${(ev as { code?: number }).code}`,
+        ),
       );
     }
     return ws;
@@ -628,8 +638,17 @@ async function runScenarioOnce(input: {
   readonly bearerToken: string;
   readonly debug?: boolean;
 }): Promise<RunResult> {
-  const { scenario, rttMs, lossRate, runIndex, serverPort, environmentId, label, bearerToken, debug } =
-    input;
+  const {
+    scenario,
+    rttMs,
+    lossRate,
+    runIndex,
+    serverPort,
+    environmentId,
+    label,
+    bearerToken,
+    debug,
+  } = input;
   const seedBase = (runIndex + 1) * 7919 + rttMs * 31;
 
   // Start the 3 route proxies for this run (fresh TCP state, clean PRNG).
@@ -677,7 +696,10 @@ async function runScenarioOnce(input: {
     [TS_HOST, tsProxy.port],
     [RELAY_HOST, relayProxy.port],
   ]);
-  const { benchFetch, benchWebSocketConstructor } = makeBenchTransport(routePortMap, debug === true);
+  const { benchFetch, benchWebSocketConstructor } = makeBenchTransport(
+    routePortMap,
+    debug === true,
+  );
 
   const lanTarget = new BearerConnectionTarget({
     environmentId,
@@ -739,8 +761,7 @@ async function runScenarioOnce(input: {
       lanProxy.stats.descriptorProbes +
       tsProxy.stats.descriptorProbes +
       relayProxy.stats.descriptorProbes,
-    wsOpens:
-      lanProxy.stats.wsUpgrades + tsProxy.stats.wsUpgrades + relayProxy.stats.wsUpgrades,
+    wsOpens: lanProxy.stats.wsUpgrades + tsProxy.stats.wsUpgrades + relayProxy.stats.wsUpgrades,
   });
   const resetAllStats = () => {
     lanProxy.resetStats();
@@ -902,7 +923,11 @@ async function runScenarioOnce(input: {
                 Effect.sleep(rttMs).pipe(
                   Effect.as({
                     environmentId,
-                    endpoint: { httpBaseUrl: relayUrl, wsBaseUrl: relayWs, providerKind: "t3_relay" },
+                    endpoint: {
+                      httpBaseUrl: relayUrl,
+                      wsBaseUrl: relayWs,
+                      providerKind: "t3_relay",
+                    },
                     credential: { _tag: "Bearer", token: "bench-bootstrap" } as never,
                   }),
                 ),

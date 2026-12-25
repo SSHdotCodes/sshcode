@@ -13,12 +13,15 @@ import type {
   DesktopSnapShotEvent,
 } from "@t3tools/contracts";
 import { exposeClerkBridge } from "@clerk/electron/preload";
-import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
+import { contextBridge, ipcRenderer as electronIpc, webFrame, webUtils } from "electron";
 
 import { chatWindowBridge } from "./chatWindowBridge.ts";
 import * as IpcChannels from "./ipc/channels.ts";
+import { plainIpcRenderer } from "./ipc/plainInvoke.ts";
 import { shouldExposeDesktopPreloadApi } from "./ipc/trustedOrigin.ts";
 import { mergeLegacyLocalStorage } from "./legacyLocalStorageMerge.ts";
+
+const ipcRenderer = plainIpcRenderer(electronIpc);
 
 const SNAP_SHOT_EVENT_TYPES = new Set([
   "requested",

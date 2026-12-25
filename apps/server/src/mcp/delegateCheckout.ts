@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 
 import * as JoinNext from "../orchestration-v2/joinNext.ts";
+import { branchNameFromHeadRef } from "../vcs/gitRefs.ts";
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 
 /** The checkout a delegated worktree starts from. */
@@ -39,11 +40,11 @@ export const makeCheckoutReads = Effect.fnUntraced(function* (
       .execute({
         operation: "OrchestratorMcpService.delegateTask.baseBranch",
         cwd,
-        args: ["symbolic-ref", "--quiet", "--short", "HEAD"],
+        args: ["symbolic-ref", "--quiet", "HEAD"],
         allowNonZeroExit: true,
       })
       .pipe(
-        Effect.map(({ stdout }) => stdout.trim()),
+        Effect.map(({ stdout }) => branchNameFromHeadRef(stdout) ?? ""),
         Effect.orElseSucceed(() => ""),
       );
   const readCheckout = yield* JoinNext.makeRead((cwd) =>

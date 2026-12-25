@@ -230,13 +230,16 @@ function nextRunLabel(input: LongRunningStatusInput): string | null {
     minute: "2-digit",
     timeZone: input.timeZone,
   }).format(next);
-  const weekday = today
+  // A weekday names one of the next six days; later than that only a date does.
+  const date = today
     ? ""
     : new Intl.DateTimeFormat(input.locale, {
-        weekday: "short",
+        ...(next - input.nowMs < 6 * 24 * 60 * 60_000
+          ? { weekday: "short" }
+          : { month: "short", day: "numeric" }),
         timeZone: input.timeZone,
       }).format(next) + " ";
-  return `Next run ${weekday}${time}`;
+  return `Next run ${date}${time}`;
 }
 
 /** First matching fact replaces the ordinary time label. */

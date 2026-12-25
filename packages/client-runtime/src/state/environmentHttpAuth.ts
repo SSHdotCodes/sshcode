@@ -78,7 +78,7 @@ const buildEnvironmentAuthHeaders = (
     }
     if (Option.isNone(signer)) {
       return yield* new RemoteEnvironmentAuthFetchError({
-        message: "No DPoP signer is available to authorize the environment request.",
+        message: "This device cannot sign in to that computer. Reload SSHCode, then try again.",
         cause: authorization._tag,
       });
     }
@@ -88,7 +88,8 @@ const buildEnvironmentAuthHeaders = (
         Effect.mapError(
           (cause) =>
             new RemoteEnvironmentAuthFetchError({
-              message: "Could not create the environment request authorization proof.",
+              message:
+                "This device could not sign in to that computer. Reload SSHCode, then try again.",
               cause,
             }),
         ),
@@ -162,7 +163,7 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
         const remote = input.remoteAuthorization;
         if (remote === undefined || Option.isNone(remote)) {
           return yield* new RemoteEnvironmentAuthFetchError({
-            message: "No relay authorization service is available for the environment request.",
+            message: "This device is not signed in to T3 Connect. Sign in, then try again.",
             cause: input.prepared.target._tag,
           });
         }
@@ -175,7 +176,7 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
             Effect.mapError(
               (cause) =>
                 new RemoteEnvironmentAuthFetchError({
-                  message: "Could not authorize the environment request.",
+                  message: "That computer did not accept this device's sign-in. Try again.",
                   cause,
                 }),
             ),
@@ -223,7 +224,7 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
           continue;
         }
         return yield* new RemoteEnvironmentAuthFetchError({
-          message: "The environment rejected the renewed session authorization.",
+          message: "That computer did not accept this device's sign-in. Connect to it again.",
           cause: result.success,
         });
       }

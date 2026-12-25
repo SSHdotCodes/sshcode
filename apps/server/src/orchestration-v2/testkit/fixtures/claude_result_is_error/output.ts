@@ -12,7 +12,7 @@ import {
 } from "../shared.ts";
 
 const AUTH_FAILURE_TEXT =
-  "Claude could not authenticate. For subscription login, run `claude auth login` on this environment's machine, then send your message again. For API-key authentication, check this instance's configured credentials.";
+  "Claude could not authenticate. In a terminal on the computer this chat runs on, run `claude auth login`, then send your message again. If you use an API key, check it in Settings › Providers.";
 
 export function assertClaudeResultIsErrorOutput(
   result: OrchestratorV2ScenarioResult,

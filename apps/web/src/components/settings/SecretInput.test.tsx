@@ -17,7 +17,7 @@ afterEach(async () => {
 });
 
 async function edit(value: string) {
-  await act(() => renderer.root.findByType("input").props.onFocus());
+  await act(() => renderer.root.findByType("input").props.onFocus?.());
   await act(() => renderer.root.findByType("input").props.onChange({ target: { value } }));
   await act(() => renderer.root.findByType("input").props.onBlur());
 }
@@ -49,7 +49,7 @@ describe("SecretInput", () => {
     await act(() => {
       renderer = create(<SecretInput configured value="" onCommit={onCommit} />);
     });
-    await act(() => renderer.root.findByType("input").props.onFocus());
+    await act(() => renderer.root.findByType("input").props.onFocus?.());
     await act(() =>
       renderer.root.findByType("input").props.onChange({ target: { value: "replacement" } }),
     );

@@ -232,6 +232,34 @@ describe("applyOrchestrationV2ProjectionEvent", () => {
     expect(next?.updatedAt).toEqual(archivedAt);
   });
 
+  // The server gives a queued run a new ordinal when a newer run went ahead of it.
+  it("lists runs in the order they ran, as the server does", () => {
+    const queued = { ...run, id: RunId.make("run-queued"), ordinal: 2 };
+    const retry = { ...run, id: RunId.make("run-retry"), ordinal: 3 };
+    const steps = [
+      ["run.created", run],
+      ["run.created", { ...queued, status: "queued" }],
+      ["run.created", retry],
+      ["run.updated", { ...queued, ordinal: 4, status: "starting" }],
+      ["run.updated", { ...queued, ordinal: 4, status: "failed" }],
+    ] as const;
+    let projection: OrchestrationV2ThreadProjection | null = emptyProjection;
+    for (const [type, payload] of steps) {
+      projection = applyOrchestrationV2ProjectionEvent(projection, {
+        id: `event-${type}`,
+        type,
+        threadId,
+        occurredAt: now,
+        payload,
+      } as OrchestrationV2DomainEvent);
+    }
+    expect(projection?.runs.map((entry) => [entry.id, entry.status])).toEqual([
+      ["run-reducer", "completed"],
+      ["run-retry", "completed"],
+      ["run-queued", "failed"],
+    ]);
+  });
+
   it("ignores events for another thread", () => {
     const event = {
       id: "event-other",
@@ -794,7 +822,7 @@ describe("provider-thread.updated", () => {
       payload,
     } as OrchestrationV2DomainEvent);
 
-  it("moves the thread's active provider thread to the new one", () => {
+  it("moves the chat to another agent's session with the run, not with session updates", () => {
     // The shell already knows the old thread, as it would after a provider switch.
     const projection = applyOrchestrationV2ProjectionEvent(emptyProjection, {
       id: "event-previous-thread",
@@ -814,7 +842,82 @@ describe("provider-thread.updated", () => {
       occurredAt: now,
       payload: providerThread("provider-thread-next"),
     } as OrchestrationV2DomainEvent);
-    expect(next?.thread.activeProviderThreadId).toBe(ProviderThreadId.make("provider-thread-next"));
+    // The session is there, but no run uses it yet.
+    expect(next?.thread.activeProviderThreadId).toBe(
+      ProviderThreadId.make("provider-thread-previous"),
+    );
+    const run = (id: string, providerThreadId: string, status: string) =>
+      ({
+        id: `event-run-${id}-${providerThreadId}-${status}`,
+        type: "run.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id,
+          threadId,
+          ordinal: 1,
+          providerThreadId: ProviderThreadId.make(providerThreadId),
+          status,
+        },
+      }) as unknown as OrchestrationV2DomainEvent;
+    const late = {
+      id: "event-late-previous-thread",
+      type: "provider-thread.updated",
+      threadId,
+      occurredAt: now,
+      payload: providerThread("provider-thread-previous", { status: "idle" }),
+    } as OrchestrationV2DomainEvent;
+    const activeAfter = (...events: ReadonlyArray<OrchestrationV2DomainEvent>) =>
+      events.reduce((current, event) => applyOrchestrationV2ProjectionEvent(current, event), next)
+        ?.thread.activeProviderThreadId;
+    const nextId = ProviderThreadId.make("provider-thread-next");
+    // A new message for the new agent; a late update of the old one changes nothing.
+    expect(activeAfter(run("run-next", "provider-thread-next", "starting"), late)).toBe(nextId);
+    // The new agent takes over a running turn.
+    expect(
+      activeAfter(
+        run("run", "provider-thread-previous", "running"),
+        run("run", "provider-thread-next", "starting"),
+        late,
+      ),
+    ).toBe(nextId);
+    // A queued run waits its turn before it moves the chat.
+    expect(activeAfter(run("run-next", "provider-thread-next", "queued"))).toBe(
+      ProviderThreadId.make("provider-thread-previous"),
+    );
+  });
+
+  // The same steps as the server's "provider roster updates preserve the admitted provider thread".
+  it("follows the turn that starts, not late news from the program used before", () => {
+    const first = ProviderThreadId.make("provider-thread-first");
+    const second = ProviderThreadId.make("provider-thread-second");
+    const run = (id: string, ordinal: number, providerThreadId: ProviderThreadId, status: string) =>
+      ({ id: RunId.make(id), threadId, ordinal, providerThreadId, status }) as OrchestrationV2Run;
+    const steps: ReadonlyArray<
+      readonly [OrchestrationV2DomainEvent["type"], unknown, ProviderThreadId]
+    > = [
+      // An empty pointer takes the first real one: native subagents have no runs of their own.
+      ["provider-thread.updated", providerThread(first), first],
+      ["run.created", run("first", 1, first, "starting"), first],
+      ["run.updated", run("first", 1, first, "completed"), first],
+      ["provider-thread.updated", providerThread(second), first],
+      ["run.created", run("second", 2, second, "queued"), first],
+      ["run.updated", run("second", 2, second, "starting"), second],
+      // The program used before ends its background work, or its last turn is still being closed.
+      ["provider-thread.updated", providerThread(first, { status: "idle" }), second],
+      ["run.updated", run("first", 1, first, "running"), second],
+    ];
+    let projection: OrchestrationV2ThreadProjection | null = emptyProjection;
+    for (const [type, payload, expected] of steps) {
+      projection = applyOrchestrationV2ProjectionEvent(projection, {
+        id: `event-${type}`,
+        type,
+        threadId,
+        occurredAt: now,
+        payload,
+      } as OrchestrationV2DomainEvent);
+      expect(projection?.thread.activeProviderThreadId).toBe(expected);
+    }
   });
 
   it("keeps the active provider thread for queued placeholders and other threads", () => {

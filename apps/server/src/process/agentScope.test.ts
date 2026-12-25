@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -102,12 +103,15 @@ const withFakeSystemd = <A, E>(
     swapKb = 2 * 1024 ** 2,
     noBinSh = false,
     noScopes = false,
+    answersAfterSeconds = 0,
   }: {
     readonly oomPolicy?: boolean;
     readonly journalTimestamp?: string;
     readonly stopFails?: boolean;
     readonly noBinSh?: boolean;
     readonly noScopes?: boolean;
+    /** How long the busy user manager takes for each answer. */
+    readonly answersAfterSeconds?: number;
     /** SwapTotal in /proc/meminfo; undefined leaves meminfo unreadable. */
     readonly swapKb?: number | undefined;
   } = {},
@@ -131,9 +135,17 @@ const withFakeSystemd = <A, E>(
       stderrInvalidUtf8: false,
     });
     const runner = ProcessRunner.ProcessRunner.of({
-      run: ({ command, args }) =>
-        Effect.sync(() => {
+      run: ({ command, args, timeout }) =>
+        Effect.gen(function* () {
           calls.push(args);
+          const timeoutMs = Duration.toMillis(timeout ?? "60 seconds");
+          if (timeoutMs < answersAfterSeconds * 1_000) {
+            return yield* new ProcessRunner.ProcessTimeoutError({
+              command,
+              argumentCount: args.length,
+              timeoutMs,
+            });
+          }
           if (NodePath.basename(command) === "journalctl") {
             return output(journalTimestamp ? journalTimestamp + " systemd: OOM" : "");
           }
@@ -317,6 +329,33 @@ describe("AgentScope service", () => {
         // Only the first launch looks for leftovers.
         expect(calls.filter(([, verb]) => verb === "stop")).toHaveLength(1);
       }),
+    ),
+  );
+
+  it.effect("a busy start still stops leftover agents and keeps scopes on", () =>
+    withFakeSystemd(
+      ({ scope, units, calls, stateDir }) =>
+        Effect.gen(function* () {
+          units.set(ownedAgentSlice(stateDir), { activeState: "active", result: "success" });
+          const launch = { command: "agent", args: [], name: "t", threadId: "a" };
+          // Asked once: without scopes now there would be none until the server restarts.
+          expect(sliceOf(yield* scope.wrap(launch))).toBe(ownedAgentSlice(stateDir));
+          expect(stopsOf(calls)).toEqual([["--user", "stop", ownedAgentSlice(stateDir)]]);
+        }),
+      { answersAfterSeconds: 8 },
+    ),
+  );
+
+  it.effect("starts agents without scopes when the user manager never answers", () =>
+    withFakeSystemd(
+      ({ scope, calls }) =>
+        Effect.gen(function* () {
+          const launch = { command: "agent", args: [], name: "t", threadId: "a" };
+          expect(unitOf(yield* scope.wrap(launch))).toBe("");
+          // One wait, not one for each question.
+          expect(calls).toHaveLength(1);
+        }),
+      { answersAfterSeconds: 3_600 },
     ),
   );
 
@@ -826,6 +865,13 @@ describe("agents a previous server left on macOS", () => {
           );
           expect(yield* scope.hasExtraLiveProcesses!(threadId)).toBe(false);
 
+          // One that ended between the list and the look at it is gone, not a reason to stay.
+          NodeFS.writeFileSync(
+            NodePath.join(cgroupRoot, controlGroup, "cgroup.procs"),
+            `${directAgent.pid}\n999999999\n`,
+          );
+          expect(yield* scope.hasExtraLiveProcesses!(threadId)).toBe(false);
+
           // Agent + detached child in cgroup.procs (even WITHOUT T3CODE_THREAD_ID) -> true (protected!).
           NodeFS.writeFileSync(
             NodePath.join(cgroupRoot, controlGroup, "cgroup.procs"),
@@ -837,6 +883,41 @@ describe("agents a previous server left on macOS", () => {
           expect(yield* scope.hasExtraLiveProcesses!("thread-untracked-no-marker")).toBe(true);
         }).pipe(Effect.scoped),
       ),
+  );
+
+  it.effect("macOS looks for leftover agents in a process list of any usual size", () =>
+    Effect.gen(function* () {
+      const limits: Array<number | undefined> = [];
+      const fileSystem = yield* FileSystem.FileSystem;
+      const bin = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-agent-scope-list-" });
+      NodeFS.writeFileSync(NodePath.join(bin, "agent"), "", { mode: 0o755 });
+      const scope = yield* make.pipe(
+        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provideService(HostProcess.Environment, { PATH: bin }),
+        Effect.provideService(ProcessRunner.ProcessRunner, {
+          run: ({ maxOutputBytes }) => {
+            limits.push(maxOutputBytes);
+            return Effect.succeed({ stdout: "", stderr: "", code: 0 } as never);
+          },
+        }),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fileSystem,
+          exists: (path) => (path === DARWIN_NICE ? Effect.succeed(true) : fileSystem.exists(path)),
+        }),
+      );
+      yield* scope.wrap({ command: "agent", args: [], name: "claude", threadId: "t1" });
+      yield* scope.hasExtraLiveProcesses!("t1");
+      // 1,500 processes with 20 KB of environment each.
+      expect(limits.every((limit) => limit !== undefined && limit >= 1_500 * 20_000)).toBe(true);
+      expect(limits).toHaveLength(2);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-scope-list-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
   );
 
   it.effect("macOS hasExtraLiveProcesses uses outputMode error so truncated ps fails closed", () =>

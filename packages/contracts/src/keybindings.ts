@@ -229,6 +229,6 @@ export class KeybindingsConfigError extends Schema.TaggedError<KeybindingsConfig
   },
 ) {
   override get message(): string {
-    return `Unable to parse keybindings config at ${this.configPath}: ${this.detail}`;
+    return `${this.detail} File: ${this.configPath}`;
   }
 }

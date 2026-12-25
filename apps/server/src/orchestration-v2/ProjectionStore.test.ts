@@ -48,7 +48,7 @@ import * as Schema from "effect/Schema";
 import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
 import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
-import * as SessionBoxes from "@t3tools/shared/sessionBoxes";
+import * as ReplyAttention from "@t3tools/shared/replyAttention";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
@@ -61,6 +61,7 @@ import {
   decodeThreadHistoryCursor,
   encodeThreadHistoryCursor,
   selectHistoryPageFromCursor,
+  THREAD_HISTORY_MAX_CHECKPOINT_FILES,
   THREAD_HISTORY_PAGE_POLICY,
   THREAD_HISTORY_TURN_SNAPSHOT_ROW_LIMIT,
 } from "./threadHistoryPaging.ts";
@@ -1178,6 +1179,63 @@ const threadWorktreePathsReadActiveThreads = Effect.gen(function* () {
       { threadId: ThreadId.make("thread:active"), worktreePath: "/worktrees/active" },
       { threadId: ThreadId.make("thread:archived"), worktreePath: "/worktrees/archived" },
       { threadId: ThreadId.make("thread:deleted"), worktreePath: "/worktrees/deleted" },
+    ],
+  );
+
+  // The undo check asks which chats used a folder: as their worktree, in a checkpoint of it
+  // before they moved, or in a session that can still write there.
+  yield* store.apply({
+    id: EventId.make("event:folders:scope"),
+    type: "checkpoint-scope.created",
+    threadId: ThreadId.make("thread:active"),
+    nodeId: NodeId.make("node:folders"),
+    providerInstanceId,
+    occurredAt: now,
+    payload: {
+      id: CheckpointScopeId.make("scope:folders"),
+      threadId: ThreadId.make("thread:active"),
+      runId: null,
+      nodeId: NodeId.make("node:folders"),
+      parentScopeId: null,
+      providerThreadId: null,
+      kind: "root_run",
+      ordinalWithinParent: 0,
+      advancesAppRunCount: true,
+      cwd: "/worktrees/before",
+      createdAt: now,
+    },
+  });
+  for (const status of ["error", "stopped"] as const)
+    yield* store.apply({
+      id: EventId.make(`event:folders:session:${status}`),
+      type: "provider-session.attached",
+      threadId: ThreadId.make("thread:local"),
+      driver,
+      providerInstanceId,
+      occurredAt: now,
+      payload: {
+        id: ProviderSessionId.make(`session:folders:${status}`),
+        driver,
+        providerInstanceId,
+        status,
+        cwd: `/sessions/${status}`,
+        model: modelSelection.model,
+        capabilities: CodexProviderCapabilitiesV2,
+        createdAt: now,
+        updatedAt: now,
+        lastError: null,
+      },
+    });
+  assert.sameDeepMembers(
+    (yield* store.getChatFolders()).flatMap(({ projectId, folder, threadIds }) =>
+      projectId === "project:worktree-paths" ? threadIds.map((id) => [folder, id]) : [],
+    ),
+    [
+      ["/worktrees/active", "thread:active"],
+      ["/worktrees/before", "thread:active"],
+      ["/worktrees/archived", "thread:archived"],
+      [null, "thread:local"],
+      ["/sessions/error", "thread:local"],
     ],
   );
 });
@@ -4427,6 +4485,68 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         }
       }
 
+      // The turns' own checkpoints come beside the rows, so their Changed files can be shown.
+      const insertCheckpoint = (ordinal: number, files: string) =>
+        sql`
+        INSERT INTO orchestration_v2_projection_checkpoints (
+          checkpoint_id, scope_id, thread_id, run_id, node_id, ordinal_within_scope,
+          app_run_ordinal, status, captured_at, payload_json
+        ) VALUES (
+          ${`checkpoint:${ordinal}`}, 'scope', ${threadId}, ${`run:${ordinal}`}, 'node',
+          ${ordinal}, ${ordinal}, 'ready', '2026-06-20T00:00:00.000Z',
+          ${encodeUnknownJsonString({
+            id: `checkpoint:${ordinal}`,
+            threadId,
+            scopeId: "scope",
+            runId: `run:${ordinal}`,
+            nodeId: "node",
+            parentCheckpointId: null,
+            ordinalWithinScope: ordinal,
+            appRunOrdinal: ordinal,
+            ref: `refs/t3/test/${ordinal}`,
+            status: "ready",
+            files: [],
+            capturedAt: "2026-06-20T00:00:00.000Z",
+          })}
+        )
+      `.pipe(
+          Effect.andThen(sql`
+          UPDATE orchestration_v2_projection_checkpoints
+          SET payload_json = json_set(payload_json, '$.files', json(${files}))
+          WHERE checkpoint_id = ${`checkpoint:${ordinal}`}
+        `),
+        );
+      const listOf = (count: number) =>
+        encodeUnknownJsonString(
+          Array.from({ length: count }, (_, index) => ({
+            path: `src/${index}.ts`,
+            kind: "modified",
+            additions: 1,
+            deletions: 0,
+          })),
+        );
+      yield* insertCheckpoint(3, listOf(2));
+      yield* insertCheckpoint(4, listOf(THREAD_HISTORY_MAX_CHECKPOINT_FILES + 1));
+      yield* insertCheckpoint(900, listOf(1));
+      const checkpointCursor = encodeThreadHistoryCursor({
+        snapshotSequence: 0,
+        sourceThreadId: threadId,
+        sourceItemId: TurnItemId.make("turn-item:bounded-sql-history:71"),
+        position: 70,
+      });
+      const checkpointPage = yield* projectionStore.getThreadHistoryPage(
+        threadId,
+        checkpointCursor,
+      );
+      assert.deepStrictEqual(
+        checkpointPage.checkpoints?.map(({ id, files }) => [String(id), files.length]),
+        [["checkpoint:3", 2]],
+      );
+      assert.isUndefined(
+        (yield* projectionStore.getThreadHistoryPage(threadId, checkpointCursor, undefined, true))
+          .checkpoints,
+      );
+
       // Fewer than 75 rows still need a byte pass after materializing wire payloads.
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
@@ -5560,7 +5680,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       });
       // A full Home load followed by individual chat updates should not classify the
       // same completed reply again.
-      const classify = vi.spyOn(SessionBoxes, "sessionBoxAttention");
+      const classify = vi.spyOn(ReplyAttention, "sessionBoxAttention");
       try {
         const baseline = yield* projectionStore.getShellSnapshot({
           location: "active",
@@ -5892,7 +6012,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       ]);
 
       // No decoding under the read transaction: a payload that cannot decode
-      // fails the returned step, not the read.
+      // fails the returned step, not the read. A list for people goes on without it.
       const [stored] = yield* sql<{ readonly payload_json: string }>`
         SELECT payload_json FROM orchestration_v2_projection_threads
         WHERE thread_id = ${laterThreadId}
@@ -5901,13 +6021,14 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         sql`UPDATE orchestration_v2_projection_threads SET payload_json = ${payload}
           WHERE thread_id = ${laterThreadId}`;
       yield* setPayload("{}");
-      const failure = yield* sql
-        .withTransaction(projectionStore.readShellSnapshot())
-        .pipe(
-          Effect.flatMap(Effect.flip),
-          Effect.ensuring(Effect.orDie(setPayload(stored!.payload_json))),
-        );
+      const [failure, listed] = yield* Effect.all([
+        sql.withTransaction(projectionStore.readShellSnapshot()).pipe(Effect.flatMap(Effect.flip)),
+        sql
+          .withTransaction(projectionStore.readShellSnapshot({ leaveOutUnreadable: true }))
+          .pipe(Effect.flatten),
+      ]).pipe(Effect.ensuring(Effect.orDie(setPayload(stored!.payload_json))));
       assert.strictEqual(failure._tag, "ProjectionStoreReadError");
+      assert.deepEqual(shellIds(listed), [readThreadId]);
     }),
   );
 
@@ -6418,6 +6539,37 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         }
       }
 
+      // A queue entry removed while the turn ran does not hide that the turn
+      // finished. One stopped after the turn ended is still the latest.
+      for (const [removed, latestRunId, status] of [
+        [now, runId, "completed"],
+        [DateTime.add(later, { hours: 1 }), "run:clock:newer", "cancelled"],
+      ] as const) {
+        yield* projectionStore.apply({
+          id: EventId.make(`event:clock:newer:removed:${status}`),
+          type: "run.updated",
+          threadId,
+          occurredAt: later,
+          payload: {
+            ...run,
+            id: RunId.make("run:clock:newer"),
+            ordinal: 2,
+            status: "cancelled",
+            startedAt: null,
+            completedAt: removed,
+          },
+        });
+        for (const removedShell of [
+          (yield* projectionStore.getThreadShell(threadId))!,
+          ProjectionStore.threadShellFromProjection(
+            yield* projectionStore.getThreadProjection(threadId),
+          ),
+        ]) {
+          assert.equal(removedShell.latestRunId, latestRunId);
+          assert.equal(removedShell.status, status);
+        }
+      }
+
       // A held queue waits for the user, so both shells present the run before
       // it rather than reporting queued work.
       yield* projectionStore.apply({
@@ -6698,6 +6850,123 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
+  it.effect.each([
+    { store: "SQL", layer: null },
+    { store: "memory", layer: ProjectionStore.layerMemory },
+  ])("reads the user's own last message, not a repeating schedule's ($store)", ({ layer }) => {
+    const read = Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = yield* addRolledBackRecoveryCandidate("own-message");
+      const own = Effect.map(
+        store.getThreadRecords(threadId, ["messages"], { latestOwnMessageOnly: true }),
+        ({ messages }) => messages.map((message) => message.id),
+      );
+      const write = (id: string, at: number, createdBy: "user" | "agent" = "user") =>
+        store.apply({
+          id: EventId.make(`event:own-message:${id}`),
+          type: "message.updated",
+          threadId,
+          occurredAt: DateTime.makeUnsafe(at),
+          payload: {
+            id: MessageId.make(id),
+            threadId,
+            runId: null,
+            nodeId: null,
+            createdBy,
+            creationSource: "web",
+            role: "user",
+            text: id,
+            attachments: [],
+            streaming: false,
+            createdAt: DateTime.makeUnsafe(at),
+            updatedAt: DateTime.makeUnsafe(at),
+          },
+        });
+      yield* write("scheduled-task-message:task:2026-10-20T12:00:00.000Z:scheduled", 1);
+      assert.deepEqual(yield* own, []);
+      yield* write("message:first", 2);
+      yield* write("message:last", 3);
+      yield* write("message:wake", 4, "agent");
+      yield* write("scheduled-task-message:task:2026-10-20T13:00:00.000Z:scheduled", 5);
+      yield* write("scheduled-task-message:task:webhook:delivery", 6);
+      assert.deepEqual(yield* own, ["message:last"]);
+      // "Schedule message" and "Run now" are the user's own.
+      for (const [index, id] of [
+        "scheduled-task-message:task:once:2026-10-20T14:00:00.000Z",
+        "scheduled-task-message:task:manual:0b1e",
+      ].entries()) {
+        yield* write(id, 7 + index);
+        assert.deepEqual(yield* own, [id]);
+      }
+    });
+    return layer === null ? read : read.pipe(Effect.provide(layer));
+  });
+
+  it.effect("says in SQL and memory shells while a failed turn is tried again by itself", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = yield* addRolledBackRecoveryCandidate("retry-shell");
+      const original = (yield* store.getThreadProjection(threadId)).runs[0]!;
+      const now = yield* DateTime.now;
+      const scheduledAt = "2026-10-20T12:00:05.000Z";
+      yield* store.apply({
+        id: EventId.make("event:retry-shell:run"),
+        type: "run.updated",
+        threadId,
+        occurredAt: now,
+        payload: { ...original, status: "failed" },
+      });
+      for (const status of ["scheduled", "started", "cancelled", "exhausted"] as const) {
+        yield* store.apply({
+          id: EventId.make(`event:retry-shell:error:${status}`),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make("retry-shell:error"),
+            threadId,
+            runId: original.id,
+            nodeId: original.rootNodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 2,
+            status: "failed",
+            title: "Provider busy",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "error",
+            failure: {
+              class: "provider_error",
+              message: "Overloaded",
+              code: null,
+              retryable: true,
+            },
+            automaticProviderRetry: {
+              attempt: 1,
+              status,
+              scheduledAt: status === "scheduled" ? scheduledAt : null,
+            },
+          },
+        });
+        const memory = ProjectionStore.threadShellFromProjection(
+          yield* store.getThreadProjection(threadId),
+        );
+        const sql = yield* store.getThreadShell(threadId);
+        for (const shell of [memory, sql!]) {
+          assert.equal(shell.status, "failed");
+          assert.equal(
+            shell.providerRetryAt,
+            status === "scheduled" ? scheduledAt : undefined,
+            status,
+          );
+        }
+      }
+    }),
+  );
+
   it.effect("projects only the latest failed root turn's limit into SQL and memory shells", () =>
     Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -6974,6 +7243,20 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         ),
       );
       const reset = DateTime.makeUnsafe(limitItem.failure.resetAt);
+      // Its reset passed unseen: it counts when it stopped since the last look, with the setting on.
+      const missed = (minutes: number, autoResume = true) =>
+        Effect.map(
+          store.getLimitRecoveryCandidates({
+            now: reset,
+            autoResume,
+            snooze: true,
+            missedSince: DateTime.add(original.completedAt ?? now, { minutes }),
+          }),
+          (rows) => rows.some((row) => row.id === threadId),
+        );
+      assert.isTrue(yield* missed(-1));
+      assert.isFalse(yield* missed(1));
+      assert.isFalse(yield* missed(-1, false));
       const recovery = {
         runId: original.id,
         resetAt: limitItem.failure.resetAt,
@@ -7185,6 +7468,21 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         );
         assert.deepEqual(
           yield* store.getSignedOutStops({ since: options.since, messageContains: "auth_login" }),
+          [],
+        );
+        // The kind of failure, however the program worded it. Other cases share this database.
+        assert.deepEqual(
+          (yield* store.getSignedOutStops({
+            since: options.since,
+            failureClass: "provider_error",
+          })).filter((stop) => stop.threadId === threadId),
+          expected,
+        );
+        assert.deepEqual(
+          yield* store.getSignedOutStops({
+            since: options.since,
+            failureClass: "authentication_error",
+          }),
           [],
         );
         // A stop older than the window is left alone.
@@ -9431,7 +9729,6 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             messageId: MessageId.make("message:projection-fork-source-rollback:legacy-import"),
             text: "legacy import before empty fork",
             streaming: false,
-            historyOrigin: "v1_import",
           })}
         )
       `;
@@ -10057,6 +10354,7 @@ it.effect.each([
     const now = yield* DateTime.now;
     const firstId = ProviderThreadId.make("provider-roster:first");
     const secondId = ProviderThreadId.make("provider-roster:second");
+    const thirdId = ProviderThreadId.make("provider-roster:third");
     const provider = (id: ProviderThreadId): OrchestrationV2ProviderThread => ({
       id,
       appThreadId: threadId,
@@ -10137,9 +10435,22 @@ it.effect.each([
     yield* assertSelected(secondId);
     yield* updateProvider(firstId, "late-background-update");
     yield* assertSelected(secondId);
+    // Another agent takes over the running turn: the same run moves to its thread.
+    yield* updateProvider(thirdId, "third-record");
+    yield* assertSelected(secondId);
+    yield* store.apply({
+      id: EventId.make("provider-roster:take-over-second"),
+      type: "run.updated",
+      threadId,
+      occurredAt: now,
+      payload: { ...secondRun, providerThreadId: thirdId },
+    });
+    yield* assertSelected(thirdId);
+    yield* updateProvider(secondId, "late-update-of-the-replaced-agent");
+    yield* assertSelected(thirdId);
     assert.lengthOf(
       (yield* store.getThreadRecords(threadId, ["providerThreads"])).providerThreads,
-      2,
+      3,
     );
     yield* store.apply({
       id: EventId.make("provider-roster:late-run-update"),
@@ -10148,7 +10459,7 @@ it.effect.each([
       occurredAt: now,
       payload: { ...firstRun, status: "running" },
     });
-    yield* assertSelected(secondId);
+    yield* assertSelected(thirdId);
     yield* store.apply({
       id: EventId.make("provider-roster:explicit-transition"),
       type: "thread.provider-switched",

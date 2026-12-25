@@ -1,5 +1,6 @@
 import {
   ClientSettingsSchema,
+  DEFAULT_SERVER_SETTINGS,
   type ClientSettingsPatch,
   type EnvironmentId,
   isNullableProjectSettingsOverride,
@@ -18,12 +19,17 @@ import {
   resolveWorktreeCleanup,
   type ProjectSettingSource,
 } from "@t3tools/shared/projectSettings";
+import { normalizeBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import * as Equal from "effect/Equal";
 import * as Cause from "effect/Cause";
 
 import type { ResolvedSettingsScope } from "./settingsScope";
 
 export type ScopedSettingsPatch = ServerSettingsPatch & ClientSettingsPatch;
+/** A function where a patch is built on what each computer has now, as one object replaces it whole. */
+export type ScopedSettingsUpdate =
+  | ScopedSettingsPatch
+  | ((current: ServerSettings) => ServerSettingsPatch);
 
 interface ScopedSettingsEnvironment {
   readonly environmentId: EnvironmentId;
@@ -219,8 +225,13 @@ function projectOverrideWrites(
 export function planScopedSettingsPatch(
   scope: ResolvedSettingsScope,
   environments: readonly ScopedSettingsEnvironment[],
-  patch: ScopedSettingsPatch,
+  update: ScopedSettingsUpdate,
 ) {
+  const { connectedEnvironments } = selectScopedSettingsEnvironments(scope, environments, null);
+  const patch: ScopedSettingsPatch =
+    typeof update === "function"
+      ? update(connectedEnvironments[0]?.serverConfig?.settings ?? DEFAULT_SERVER_SETTINGS)
+      : update;
   const clientPatch = Object.fromEntries(
     Object.entries(patch).filter(([key]) => CLIENT_KEYS.has(key) && !SERVER_KEYS.has(key)),
   ) as ClientSettingsPatch;
@@ -228,7 +239,6 @@ export function planScopedSettingsPatch(
     Object.entries(patch).filter(([key]) => SERVER_KEYS.has(key)),
   ) as ServerSettingsPatch;
   const serverKeys = Object.keys(serverPatch);
-  const { connectedEnvironments } = selectScopedSettingsEnvironments(scope, environments, null);
   const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
   const unscopableKeys = isProjectScope
     ? serverKeys.filter((key) => !isProjectScopedSettingKey(key))
@@ -300,7 +310,9 @@ export function planScopedSettingsPatch(
                             },
                           },
                         }
-                      : serverPatch,
+                      : typeof update === "function"
+                        ? update(previous)
+                        : serverPatch,
                 },
               ];
             })
@@ -433,7 +445,18 @@ function writeWasDropped(value: unknown, before: unknown, saved: unknown): boole
  */
 function droppedSettingKeys(write: ScopedServerWrite, saved: ServerSettings | undefined) {
   if (saved === undefined) return [];
-  return Object.entries(write.patch).flatMap(([key, value]) =>
+  // The server leaves out what equals the profile's own values, which is not a lost change.
+  const patch =
+    write.patch.backgroundActivity === undefined
+      ? write.patch
+      : {
+          ...write.patch,
+          backgroundActivity: normalizeBackgroundActivitySettings({
+            ...write.previous.backgroundActivity,
+            ...write.patch.backgroundActivity,
+          }),
+        };
+  return Object.entries(patch).flatMap(([key, value]) =>
     writeWasDropped(
       value,
       write.previous[key as keyof ServerSettings],

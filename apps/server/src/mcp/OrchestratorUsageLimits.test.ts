@@ -204,9 +204,9 @@ describe("usage limits report", () => {
     expect(
       collectUsageLimits([provider], [], Date.parse("2030-01-01"), {}).providers[0]
         ?.accountUnavailable?.reason,
-    ).toBe(formatOutOfCredit(failure));
+    ).toBe(formatOutOfCredit(failure, Date.parse("2030-01-01")));
     expect(accountUnavailable(provider, Date.parse("2030-01-01"))).toEqual({
-      reason: formatOutOfCredit(failure),
+      reason: formatOutOfCredit(failure, Date.parse("2030-01-01")),
     });
   });
   it("reports a confirmed sign-out with its sign-in command for as long as it stands", () => {
@@ -730,5 +730,19 @@ describe("usage limits report", () => {
       {},
     ).providers[0]?.pace;
     expect(later).toEqual({ note: "No measured pace history." });
+  });
+
+  it("offers no banked reset whose expiry has passed", () => {
+    const offered = (nextExpiresAt: string) => {
+      const usageLimits = {
+        checkedAt,
+        windows: [window],
+        resetCredits: { availableCount: 1, nextExpiresAt },
+      };
+      return collectUsageLimits([{ ...provider, usageLimits }], [], now, {}).providers[0]
+        ?.resetCredits;
+    };
+    expect(offered("2026-11-10T12:01:00.000Z")?.availableCount).toBe(1);
+    expect(offered(checkedAt)).toBeUndefined();
   });
 });

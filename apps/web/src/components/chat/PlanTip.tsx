@@ -22,10 +22,9 @@ import {
   type AccountTipThread,
   type PlanTipDisplay,
 } from "@t3tools/client-runtime/plan-tip";
-import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 
 import { Button, InlineButton } from "../ui/button";
-import { toastManager } from "../ui/toast";
+import { toastCommandFailure } from "~/state/commandFailureToast";
 import { useComposerMenuProps } from "./composerEventScope";
 import { useKeptViewHidden } from "../../lib/keptViewHidden";
 import { observeResize } from "../../lib/observeResize";
@@ -149,9 +148,7 @@ export const PlanTip = memo(function PlanTip(props: {
               environmentId: thread.environmentId,
               input: { patch: { dismissAccountTipForThread: thread.id } },
             });
-      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-        toastManager.add({ type: "error", title: "Couldn't dismiss the tip" });
-      }
+      toastCommandFailure(result, "Could not dismiss the tip");
     });
   };
   return (

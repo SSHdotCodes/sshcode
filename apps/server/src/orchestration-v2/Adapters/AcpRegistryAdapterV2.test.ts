@@ -5,6 +5,7 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   type ModelSelection,
   EnvironmentId,
+  type ProviderInstanceEnvironment,
   ProviderInstanceId,
   ProviderSessionId,
   ThreadId,
@@ -21,6 +22,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -58,6 +60,7 @@ import {
   acpRegistryPromptFailure,
   acpRegistryProbeResult,
 } from "@t3tools/provider-acp-registry/testing";
+import { acpMockAgentPath } from "../../testUtils/acpMockAgent.ts";
 
 const registryUrl = "https://registry.test/registry.json";
 const isTurnStartError = Schema.is(ProviderAdapter.ProviderAdapterTurnStartError);
@@ -235,6 +238,8 @@ const startHermesReplay = Effect.fnUntraced(function* (
   );
   return { runtime, providerThread, providerTurnId: turn.providerTurn.id };
 });
+
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 describe("AcpRegistryAdapterV2", () => {
   it.effect.each([
@@ -557,7 +562,8 @@ describe("AcpRegistryAdapterV2", () => {
           requestRuntimeRestart: true,
         });
         for (const pid of [-foreground[0]!, ...foreground]) {
-          assert.throws(() => process.kill(pid, 0), /ESRCH/);
+          // A busy Mac still lists an ended group for a moment, and answers EPERM for it.
+          assert.throws(() => process.kill(pid, 0), /ESRCH|EPERM/);
         }
         for (const pid of [-background[0]!, ...background]) process.kill(pid, 0);
       }).pipe(Effect.provide(layerTest), Effect.scoped),
@@ -596,9 +602,7 @@ describe("AcpRegistryAdapterV2", () => {
   it.effect("the agent process env names the thread it serves", () =>
     Effect.gen(function* () {
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* (yield* Path.Path).fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const endpoint = "http://127.0.0.1:43123/mcp";
       const instanceId = ProviderInstanceId.make("acp-registry-thread-env");
       const threadId = ThreadId.make("thread-acp-registry-thread-env");
@@ -683,12 +687,12 @@ describe("AcpRegistryAdapterV2", () => {
       code: "-31001",
       retryable: false,
       usageLimitScope: "model",
-      summary: "The provider’s rate limit was reached, so wait before retrying.",
+      summary: "The provider’s rate limit was reached, so wait before you try again.",
     });
     assert.equal(acpRegistryPromptFailure("other-agent", limit).class, "usage_limit");
     assert.equal(
       acpRegistryPromptFailure("mistral-vibe", new Error("private defect")).message,
-      "Provider turn failed.",
+      "The agent could not finish this turn. Try again.",
     );
     const rejected = acpRegistryPromptFailure(
       "any-agent",
@@ -717,7 +721,13 @@ describe("AcpRegistryAdapterV2", () => {
     });
   });
 
-  it.effect("asks for a new turn when Copilot replies after its background agent ends", () =>
+  it.effect.each([
+    { does: "replies", args: [], expected: "The background agent is done." },
+    // The question waits for the run the wake opens, instead of being refused unseen.
+    { does: "asks", args: ["asks"], expected: "The answer was allow_once." },
+    { does: "only asks", args: ["asks-first"], expected: "The answer was allow_once." },
+    { does: "asks a question", args: ["form"], expected: "The answer was main." },
+  ])("asks for a new turn when Copilot $does after its background agent ends", (wake) =>
     Effect.gen(function* () {
       const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
       const script = yield* (yield* Path.Path).fromFileUrl(
@@ -736,7 +746,7 @@ describe("AcpRegistryAdapterV2", () => {
             resolve: () =>
               Effect.succeed({
                 distribution: "local" as const,
-                spawn: { command: process.execPath, args: [script] },
+                spawn: { command: process.execPath, args: [script, ...wake.args] },
               }),
           }),
         ),
@@ -744,7 +754,7 @@ describe("AcpRegistryAdapterV2", () => {
       const threadId = ThreadId.make("copilot-background");
       const modelSelection = { instanceId, model: "default" };
       const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-        runtimeMode: "full-access",
+        runtimeMode: "approval-required",
         interactionMode: "default",
         cwd: process.cwd(),
       });
@@ -762,6 +772,16 @@ describe("AcpRegistryAdapterV2", () => {
       const turn = { threadId, providerThread, instanceId, runtimePolicy };
       yield* runtime.startTurn(makeTurnInput({ ...turn, now: yield* DateTime.now }));
       const finishTurn = runtime.events.pipe(
+        Stream.tap((event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending"
+            ? runtime.respondToRuntimeRequest({
+                requestId: event.runtimeRequest.id,
+                ...(event.runtimeRequest.kind === "user_input"
+                  ? { answers: { answer: "main" } }
+                  : { decision: "accept" as const }),
+              })
+            : Effect.void,
+        ),
         Stream.takeUntil((event) => event.type === "turn.terminal"),
         Stream.runCollect,
       );
@@ -785,7 +805,7 @@ describe("AcpRegistryAdapterV2", () => {
         reply?.type === "turn_item.updated" &&
           reply.turnItem.type === "assistant_message" &&
           reply.turnItem.text,
-        "The background agent is done.",
+        wake.expected,
       );
     }).pipe(
       Effect.provide(
@@ -800,6 +820,283 @@ describe("AcpRegistryAdapterV2", () => {
       ),
       Effect.scoped,
     ),
+  );
+
+  /** A registry agent played by a fixture script, with its first turn started. */
+  const startScriptedAgent = Effect.fn("startScriptedAgent")(function* (
+    agentId: string,
+    fixture: string,
+    options: {
+      readonly args?: ReadonlyArray<string>;
+      readonly interactionMode?: "plan";
+      readonly environment?: ProviderInstanceEnvironment;
+    } = {},
+  ) {
+    const script = yield* (yield* Path.Path).fromFileUrl(
+      new URL(`../testkit/fixtures/${fixture}/agent.mjs`, import.meta.url),
+    );
+    const instanceId = ProviderInstanceId.make(`acpRegistry_${agentId}`);
+    const adapter = yield* AcpRegistryAdapterV2Driver.create({
+      instanceId,
+      displayName: undefined,
+      environment: options.environment ?? [],
+      enabled: true,
+      config: yield* decodeAcpRegistryAdapterSettings({ agentId }),
+    }).pipe(
+      Effect.provide(
+        Layer.mock(AcpRegistrySupport.AcpRegistryCatalog)({
+          resolve: (_settings, _cwd, env) =>
+            Effect.succeed({
+              distribution: "local" as const,
+              spawn: {
+                command: process.execPath,
+                args: [script, ...(options.args ?? [])],
+                ...(env === undefined ? {} : { env }),
+              },
+            }),
+        }),
+      ),
+    );
+    const threadId = ThreadId.make(fixture);
+    const modelSelection = { instanceId, model: "default" };
+    const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      runtimeMode: "full-access",
+      interactionMode: options.interactionMode ?? "default",
+      cwd: process.cwd(),
+    });
+    const runtime = yield* adapter.openSession({
+      threadId,
+      providerSessionId: ProviderSessionId.make(fixture),
+      modelSelection,
+      runtimePolicy,
+    });
+    const providerThread = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
+    const turn = { threadId, providerThread, instanceId, runtimePolicy };
+    yield* runtime.startTurn(makeTurnInput({ ...turn, now: yield* DateTime.now }));
+    const story: Array<string> = [];
+    // One by one: a stream cut at the end of a turn drops what came in the same batch after it.
+    const events = yield* Stream.toQueue(runtime.events, { capacity: "unbounded" });
+    return {
+      threadId,
+      /** Runs until a turn ends and tells what the chat has shown so far. */
+      finishTurn: Effect.gen(function* () {
+        while (true) {
+          const event = yield* Queue.take(events);
+          if (event.type === "turn.terminal") return story;
+          if (event.type !== "turn_item.updated") continue;
+          const item = event.turnItem;
+          // A subagent's prompt, in its own thread.
+          if (item.type === "user_message") continue;
+          const line =
+            item.type === "assistant_message"
+              ? `says ${item.text}`
+              : item.type === "proposed_plan"
+                ? `plans ${item.markdown}`
+                : item.type === "compaction" && item.status === "completed"
+                  ? `compacted ${item.beforeTokenCount} to ${item.afterTokenCount}: ${item.summary}`
+                  : `${item.type} ${item.status}`;
+          if (!story.includes(line)) story.push(line);
+        }
+      }),
+      startNext: Effect.fnUntraced(function* (
+        from: Pick<
+          Parameters<typeof makeTurnInput>[0],
+          "messageCreatedBy" | "messageCreationSource" | "messageText"
+        > = {},
+      ) {
+        yield* runtime.startTurn(
+          makeTurnInput({ ...turn, now: yield* DateTime.now, ordinal: 2, ...from }),
+        );
+      }),
+    };
+  });
+  const continuation = { messageCreatedBy: "agent", messageCreationSource: "provider" } as const;
+  const scriptedAgentLayer = Layer.mergeAll(
+    layerTest,
+    ProviderContinuationRequests.layer,
+    Layer.succeed(
+      ProviderEventLoggers.ProviderEventLoggers,
+      ProviderEventLoggers.NoOpProviderEventLoggers,
+    ),
+  );
+
+  it.effect(
+    "keeps Qwen's background work open and asks for a new turn when Qwen answers its end",
+    () =>
+      Effect.gen(function* () {
+        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const answerFile = `${yield* fileSystem.makeTempDirectoryScoped()}/agent_1.jsonl`;
+        const line = (type: string, ...parts: ReadonlyArray<object>) =>
+          `${encodeJson({ type, message: { parts } })}\n`;
+        yield* fileSystem.writeFileString(
+          answerFile,
+          [
+            line("user", { text: "Look around." }),
+            line("assistant", { text: "First a look.", functionCall: { name: "glob" } }),
+            line("tool_result", { functionResponse: { name: "glob" } }),
+            line("assistant", { text: "Hm.", thought: true }, { text: "There are 42." }),
+          ].join(""),
+        );
+        const agent = yield* startScriptedAgent("qwen-code", "qwen_background_work", {
+          args: [answerFile],
+        });
+        yield* agent.finishTurn;
+        assert.equal((yield* requests.take).threadId, agent.threadId);
+        yield* agent.startNext(continuation);
+        assert.deepEqual(yield* agent.finishTurn, [
+          "command_execution pending",
+          "command_execution running",
+          "subagent running",
+          "says Both are running.",
+          "command_execution completed",
+          "says There are 42.",
+          "subagent completed",
+          "says The build passed.",
+        ]);
+      }).pipe(Effect.provide(scriptedAgentLayer), Effect.scoped),
+  );
+
+  it.effect.each(["kimi", "qwen-code"])(
+    "shows the plan %s hands in and leaves the decision to the person, also with full access",
+    (agentId) =>
+      Effect.gen(function* () {
+        const agent = yield* startScriptedAgent(agentId, "plan_review", {
+          args: [agentId],
+          interactionMode: "plan",
+        });
+        const shown = [
+          "dynamic_tool pending",
+          "plans # Plan\n\n1. Write a.txt",
+          "dynamic_tool completed",
+        ];
+        assert.deepEqual(yield* agent.finishTurn, shown);
+        yield* agent.startNext();
+        assert.deepEqual(yield* agent.finishTurn, [...shown, "says Mode plan."]);
+      }).pipe(Effect.provide(scriptedAgentLayer), Effect.scoped),
+  );
+
+  it.effect.each(["kimi", "minimax-code", "mistral-vibe"])(
+    "shows the subagents %s starts, with their answers",
+    (agentId) =>
+      Effect.gen(function* () {
+        const dataDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+        const agent = yield* startScriptedAgent(agentId, "subagent_calls", {
+          args: [agentId],
+          // MiniMax Code starts only with a folder of its own.
+          environment: [{ name: "MINIMAX_DATA_DIR", value: dataDir, sensitive: false }],
+        });
+        assert.deepEqual(yield* agent.finishTurn, [
+          "subagent running",
+          ...(agentId === "mistral-vibe"
+            ? []
+            : [
+                "says There are 42.",
+                "subagent completed",
+                "says The model is gone.",
+                "subagent failed",
+              ]),
+          // The one in the background, whose end no program reports.
+          "subagent idle",
+        ]);
+      }).pipe(Effect.provide(scriptedAgentLayer), Effect.scoped),
+  );
+
+  it.live.each([
+    ["kimi", "190020 to 25642: undefined", "1020 to 251: undefined"],
+    ["qwen-code", "190020 to 25642: undefined", "1020 to 251: undefined"],
+    [
+      "mistral-vibe",
+      "undefined to undefined: undefined",
+      "undefined to undefined: The user asked for a plan.",
+    ],
+  ] as const)(
+    "shows a compaction of %s as one, not as reply text or tools",
+    ([agentId, byItself, asked]) =>
+      Effect.gen(function* () {
+        const agent = yield* startScriptedAgent(agentId, "compaction_reports", { args: [agentId] });
+        const running = agentId === "qwen-code" ? [] : ["compaction running"];
+        const first = ["says Before.", ...running, `compacted ${byItself}`, "says After."];
+        assert.deepEqual(yield* agent.finishTurn, first);
+        yield* agent.startNext({ messageText: "/compact" });
+        assert.deepEqual(yield* agent.finishTurn, [
+          ...first,
+          ...(agentId === "qwen-code" ? ["compaction running"] : []),
+          `compacted ${asked}`,
+        ]);
+      }).pipe(Effect.provide(scriptedAgentLayer), Effect.scoped),
+  );
+
+  it.live("ends the row of a compaction Qwen Code began and then refused", () =>
+    Effect.gen(function* () {
+      const agent = yield* startScriptedAgent("qwen-code", "compaction_reports", {
+        args: ["qwen-code", "refuse"],
+      });
+      const first = yield* agent.finishTurn.pipe(Effect.map((story) => story.length));
+      yield* agent.startNext({ messageText: "/compact" });
+      assert.deepEqual((yield* agent.finishTurn).slice(first), [
+        "compaction running",
+        "compaction failed",
+      ]);
+    }).pipe(Effect.provide(scriptedAgentLayer), Effect.scoped),
+  );
+
+  it.live("shows the turn Kimi Code starts by itself when background work ends", () =>
+    Effect.gen(function* () {
+      const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const signal = `${yield* fileSystem.makeTempDirectoryScoped()}/build-ended`;
+      const agent = yield* startScriptedAgent("kimi", "kimi_own_turn", { args: [signal] });
+      yield* agent.finishTurn;
+      yield* fileSystem.writeFileString(signal, "");
+      assert.equal((yield* requests.take).threadId, agent.threadId);
+      yield* agent.startNext(continuation);
+      assert.deepEqual(yield* agent.finishTurn, [
+        "command_execution pending",
+        "command_execution running",
+        "says The build runs.",
+        "command_execution completed",
+        "says The build passed.",
+      ]);
+    }).pipe(Effect.provide(scriptedAgentLayer), Effect.scoped),
+  );
+
+  it.live("shows Hermes' subagents, and the turn it starts by itself with their answers", () =>
+    Effect.gen(function* () {
+      const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const signal = `${yield* fileSystem.makeTempDirectoryScoped()}/subagents-ended`;
+      const agent = yield* startScriptedAgent("hermes", "hermes_own_turn", { args: [signal] });
+      const first = [
+        "subagent running",
+        "says No model.",
+        "subagent failed",
+        "says They run.",
+        "subagent idle",
+      ];
+      assert.deepEqual(yield* agent.finishTurn, first);
+      yield* fileSystem.writeFileString(signal, "");
+      assert.equal((yield* requests.take).threadId, agent.threadId);
+      yield* agent.startNext(continuation);
+      assert.deepEqual(yield* agent.finishTurn, [...first, "says There are 42."]);
+    }).pipe(Effect.provide(scriptedAgentLayer), Effect.scoped),
+  );
+
+  it.effect("answers the next message after Hermes was killed in the middle of a turn", () =>
+    Effect.gen(function* () {
+      const agent = yield* startScriptedAgent("hermes", "hermes_lost_turn");
+      assert.deepEqual(yield* agent.finishTurn, ["says Here I am."]);
+    }).pipe(Effect.provide(scriptedAgentLayer), Effect.scoped),
+  );
+
+  it.live("waits until Kimi Code's own turn is over before it hands over the next message", () =>
+    Effect.gen(function* () {
+      const agent = yield* startScriptedAgent("kimi", "kimi_own_turn");
+      yield* agent.finishTurn;
+      yield* agent.startNext();
+      const story = yield* agent.finishTurn;
+      assert.deepEqual(story.slice(-2), ["says The build passed.", "says Here is the answer."]);
+    }).pipe(Effect.provide(scriptedAgentLayer), Effect.scoped),
   );
 
   it.effect("treats an unfinished ACP checklist update as a completed snapshot", () =>
@@ -952,6 +1249,8 @@ describe("AcpRegistryAdapterV2", () => {
       readonly rejectedMessage?: string;
       readonly runtimeMode?: "approval-required" | "auto" | "full-access";
       readonly liveRuntimeMode?: "approval-required" | "auto" | "full-access";
+      /** False when the agent never answers the live change. The first mode is then picked again. */
+      readonly answersLiveMode?: false;
     }) {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const fileSystem = yield* FileSystem.FileSystem;
@@ -1030,10 +1329,21 @@ describe("AcpRegistryAdapterV2", () => {
                 }),
               });
               assert.isDefined(runtime.setRuntimeMode);
-              yield* runtime.setRuntimeMode!({
-                providerThreadId: providerThread.id,
-                runtimeMode: input.liveRuntimeMode,
+              const pick = (runtimeMode: "approval-required" | "auto" | "full-access") =>
+                runtime.setRuntimeMode!({ providerThreadId: providerThread.id, runtimeMode });
+              if (input.answersLiveMode !== false) return yield* pick(input.liveRuntimeMode);
+              const change = yield* Effect.forkChild(pick(input.liveRuntimeMode), {
+                startImmediately: true,
               });
+              // The last two frames are the mode picked after it, and its answer.
+              const received = `"cursor":${transcript.entries.length - 2},`;
+              while (!(yield* fileSystem.readFileString(statusPath)).includes(received))
+                yield* Effect.promise(
+                  () => new Promise<void>((resolve) => void setImmediate(resolve)),
+                );
+              yield* TestClock.adjust("10 seconds");
+              assert.equal(yield* Fiber.join(change), "unanswered");
+              yield* pick(input.runtimeMode ?? "approval-required");
             }),
           ),
           Effect.match({
@@ -1257,6 +1567,53 @@ describe("AcpRegistryAdapterV2", () => {
             value: "smart",
           }),
           answer("session/set_config_option", { configOptions: [mode("smart")] }),
+        ],
+      }).pipe(Effect.provide(layerTest), Effect.scoped);
+    });
+
+    // The change holds back Stop and everything else the chat does next. The agent may have made
+    // it all the same, so going back to the mode before is said to it as well.
+    it.effect("stops waiting for an agent that never answers a mode change", () =>
+      openWithStoredModePick({
+        setup: {
+          modes: {
+            currentModeId: "default",
+            availableModes: ["default", "autoEdit"].map((id) => ({ id, name: id })),
+          },
+        },
+        storedModePick: "default",
+        runtimeMode: "approval-required",
+        liveRuntimeMode: "auto",
+        answersLiveMode: false,
+        modeFrames: [
+          outbound("session/set_mode", { sessionId: "agent-session", modeId: "autoEdit" }),
+          outbound("session/set_mode", { sessionId: "agent-session", modeId: "default" }),
+          answer("session/set_mode", {}),
+        ],
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+    );
+
+    it.effect("says a mode option again after a change to it was never answered", () => {
+      const mode = (currentValue: string) => ({
+        ...permissionModeOption(currentValue),
+        options: ["code", "smart", "bypassPermissions"].map((value) => ({ value, name: value })),
+      });
+      const change = (value: string) =>
+        outbound("session/set_config_option", {
+          sessionId: "agent-session",
+          configId: "permission-mode",
+          value,
+        });
+      return openWithStoredModePick({
+        setup: { configOptions: [mode("code")] },
+        storedModePick: "unused",
+        runtimeMode: "approval-required",
+        liveRuntimeMode: "auto",
+        answersLiveMode: false,
+        modeFrames: [
+          change("smart"),
+          change("code"),
+          answer("session/set_config_option", { configOptions: [mode("code")] }),
         ],
       }).pipe(Effect.provide(layerTest), Effect.scoped);
     });
@@ -1760,10 +2117,7 @@ describe("AcpRegistryAdapterV2", () => {
   it.effect("offers client terminals to Devin only and client fs to no registry agent", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const advertisedCapabilities = Effect.fn("advertisedCapabilities")(function* (
         agentId: string,
       ) {
@@ -1826,11 +2180,8 @@ describe("AcpRegistryAdapterV2", () => {
 
   it.effect("opens a real ACP child process resolved from registry configuration", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
       const host = yield* ProviderHost.ProviderHost;
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
         cacheDir: host.paths.providerStatusCacheDir,
         toolsDir: host.paths.baseDir + "/tools",

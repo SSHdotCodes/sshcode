@@ -55,6 +55,9 @@ import {
   UnresolvedChip,
 } from "./contextChipParts";
 
+/** A picture behind a chip; its bytes are only here when it was added in this draft. */
+type ComposerContextImage = Omit<ComposerImageAttachment, "file"> & { file: File | null };
+
 /**
  * Draft-side payload behind a context reference chip. Each kind keeps its existing draft
  * shape; the editor only needs a way to look one up by id.
@@ -66,9 +69,9 @@ export type ComposerDraftContextRecord =
       kind: "preview-annotation";
       record: PreviewAnnotationPayload;
       /** The crop, which the draft stores as an image sharing the annotation's id. */
-      screenshot?: ComposerImageAttachment | undefined;
+      screenshot?: ComposerContextImage | undefined;
     }
-  | { kind: "image"; record: ComposerImageAttachment; upload?: AttachmentUploadState | undefined }
+  | { kind: "image"; record: ComposerContextImage; upload?: AttachmentUploadState | undefined }
   | { kind: "file"; record: ComposerFileAttachment; upload?: AttachmentUploadState | undefined }
   | { kind: "thread"; record: ThreadContextRecord };
 
@@ -106,6 +109,8 @@ export const ComposerContextRecordsContext = createContext<ComposerDraftContextR
 );
 
 export function composerContextRecordsFromDraft(input: {
+  /** While a queued message is edited: what it already had, which its edit draft does not hold. */
+  queuedRecords?: ComposerDraftContextRecords;
   terminalContexts: ReadonlyArray<TerminalContextDraft>;
   reviewComments?: ReadonlyArray<ReviewCommentContext>;
   previewAnnotations?: ReadonlyArray<PreviewAnnotationPayload>;
@@ -114,7 +119,7 @@ export function composerContextRecordsFromDraft(input: {
   files?: ReadonlyArray<ComposerFileAttachment>;
   uploadsByImageId?: Readonly<Record<string, AttachmentUploadState>>;
 }): ComposerDraftContextRecords {
-  const records = new Map<string, ComposerDraftContextRecord>();
+  const records = new Map<string, ComposerDraftContextRecord>(input.queuedRecords);
   for (const record of input.images ?? []) {
     records.set(imageContextReference(record).contextId, {
       kind: "image",
@@ -189,7 +194,7 @@ function uploadStatusSuffix(upload: AttachmentUploadState | undefined): string |
 }
 
 function attachmentTooltip(
-  attachment: ComposerImageAttachment | ComposerFileAttachment,
+  attachment: ComposerContextImage | ComposerFileAttachment,
   upload: AttachmentUploadState | undefined,
 ): string {
   const lines = [attachment.name, formatAttachmentSize(attachment.sizeBytes)];
@@ -198,7 +203,7 @@ function attachmentTooltip(
 }
 
 function ImageContextChip(props: {
-  record: ComposerImageAttachment;
+  record: ComposerContextImage;
   upload: AttachmentUploadState | undefined;
 }) {
   const actions = use(ComposerContextActionsContext);
@@ -312,7 +317,7 @@ function ComposerPreviewAnnotationDetails({
   screenshot,
 }: {
   annotation: PreviewAnnotationPayload;
-  screenshot: ComposerImageAttachment | undefined;
+  screenshot: ComposerContextImage | undefined;
 }) {
   const summary = previewAnnotationTooltip(annotation);
   // The draft drops the annotation's own data URL and keeps the crop as an image.

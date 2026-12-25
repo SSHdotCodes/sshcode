@@ -366,7 +366,7 @@ it("copies the original sidecar instead of the sent copy", async () => {
   expect(state.clipboard).toHaveBeenCalledOnce();
 });
 
-it("saves a HEIC original but copies the sent copy the browser can decode", async () => {
+it("saves a HEIC original but copies and draws on the sent copy the browser can decode", async () => {
   state.mint.mockImplementation(
     async ({ input }: { input: { resource: { original?: boolean } } }) =>
       AsyncResult.success({
@@ -388,4 +388,7 @@ it("saves a HEIC original but copies the sent copy the browser can decode", asyn
     "IMG_0001.HEIC",
   );
   expect(state.png).toHaveBeenCalledWith("https://host.test/api/assets/sent.png");
+  expect(await useMediaActions(source).decodableUrl()).toBe(
+    "https://host.test/api/assets/sent.png",
+  );
 });

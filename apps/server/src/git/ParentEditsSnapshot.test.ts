@@ -7,7 +7,7 @@ import * as Layer from "effect/Layer";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerConfig from "../config.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import { make, removeSnapshotDirectory } from "./ParentEditsSnapshot.ts";
+import { make, removeSnapshotDirectory, snapshotNotice } from "./ParentEditsSnapshot.ts";
 
 const dependencies = Layer.mergeAll(
   ServerConfig.layerTest(process.cwd(), { prefix: "parent-edits-test-" }),
@@ -140,6 +140,106 @@ it.effect(
     }).pipe(Effect.provide(layer), Effect.scoped),
 );
 
+it.effect(
+  "captures a link as a link, however big what it leads to is, or if it leads nowhere",
+  () =>
+    Effect.gen(function* () {
+      const { fs, driver, root, git } = yield* fixture;
+      yield* fs.makeDirectory(`${root}/.git/elsewhere`);
+      const model = `${root}/.git/elsewhere/model.bin`;
+      yield* fs.writeFile(model, new Uint8Array(0));
+      yield* fs.truncate(model, 26 * 1024 * 1024);
+      const links = { "model.bin": model, loop: "loop" };
+      for (const [name, target] of Object.entries(links))
+        yield* fs.symlink(target, `${root}/${name}`);
+      const snapshot = yield* driver.captureParentEdits(root);
+      yield* Effect.addFinalizer(() =>
+        fs.remove(snapshot.directory, { recursive: true }).pipe(Effect.ignore),
+      );
+      const child = `${root}-child`;
+      yield* git(["worktree", "add", "--detach", child, snapshot.baseCommit]);
+      yield* Effect.addFinalizer(() =>
+        git(["worktree", "remove", "--force", child]).pipe(Effect.ignore),
+      );
+      yield* driver.applyParentEdits(snapshot.directory, child);
+      for (const [name, target] of Object.entries(links))
+        assert.equal(yield* fs.readLink(`${child}/${name}`), target);
+    }).pipe(Effect.provide(layer), Effect.scoped),
+);
+
+it.effect.each([
+  { kind: "a file", staged: false },
+  { kind: "a file", staged: true },
+  { kind: "a link", staged: false },
+  { kind: "a link", staged: true },
+  { kind: "a link to itself", staged: false },
+])("captures a folder that became $kind (staged: $staged)", ({ kind, staged }) =>
+  Effect.gen(function* () {
+    const { fs, driver, root, git } = yield* fixture;
+    yield* fs.makeDirectory(`${root}/docs/no[t]es*/old`, { recursive: true });
+    yield* fs.writeFileString(`${root}/docs/no[t]es*/old/today.md`, "today\n");
+    yield* fs.writeFileString(`${root}/docs/page.md`, "page\n");
+    yield* git(["add", "docs"]);
+    yield* git(["commit", "--quiet", "-m", "notes"]);
+    const notes = `${root}/docs/no[t]es*`;
+    yield* fs.remove(notes, { recursive: true });
+    if (kind === "a file") yield* fs.writeFileString(notes, "all of them\n");
+    else yield* fs.symlink(kind === "a link" ? ".." : "notes", notes);
+    if (staged) yield* git(["add", "--all"]);
+    const snapshot = yield* driver.captureParentEdits(root);
+    yield* Effect.addFinalizer(() =>
+      fs.remove(snapshot.directory, { recursive: true }).pipe(Effect.ignore),
+    );
+    assert.deepEqual(snapshot.skippedPaths, []);
+    const child = `${root}-child`;
+    yield* git(["worktree", "add", "--detach", child, snapshot.baseCommit]);
+    yield* Effect.addFinalizer(() =>
+      git(["worktree", "remove", "--force", child]).pipe(Effect.ignore),
+    );
+    yield* driver.applyParentEdits(snapshot.directory, child);
+    if (kind === "a file")
+      assert.equal(yield* fs.readFileString(`${child}/docs/no[t]es*`), "all of them\n");
+    else
+      assert.equal(
+        yield* fs.readLink(`${child}/docs/no[t]es*`),
+        yield* fs.readLink(`${root}/docs/no[t]es*`),
+      );
+    assert.equal(yield* fs.readFileString(`${child}/docs/page.md`), "page\n");
+  }).pipe(Effect.provide(layer), Effect.scoped),
+);
+
+it.effect("captures links to folders, and names the repositories it can't hold", () =>
+  Effect.gen(function* () {
+    const { fs, driver, root, git } = yield* fixture;
+    yield* fs.makeDirectory(`${root}/docs`);
+    yield* fs.writeFileString(`${root}/docs/page.md`, "page\n");
+    const links = { "to docs": "docs", "-here": ".", ":above": "..", gone: "nowhere" };
+    for (const [name, target] of Object.entries(links))
+      yield* fs.symlink(target, `${root}/${name}`);
+    yield* git(["clone", "--quiet", root, `${root}/vendor/kit`]);
+    const index = yield* fs.readFile(`${root}/.git/index`);
+    const snapshot = yield* driver.captureParentEdits(root);
+    yield* Effect.addFinalizer(() =>
+      fs.remove(snapshot.directory, { recursive: true }).pipe(Effect.ignore),
+    );
+    assert.deepEqual(snapshot.skippedPaths, ["vendor/kit/"]);
+    assert.equal(
+      snapshotNotice({ ...snapshot, skippedPaths: [".env", "vendor/kit/"] }),
+      `The subagent started from the parent's edits (snapshot ${snapshot.fingerprint}). Skipped secret or ignored paths: .env. Skipped repositories inside it: vendor/kit/.`,
+    );
+    assert.deepEqual(yield* fs.readFile(`${root}/.git/index`), index);
+    const child = `${root}-child`;
+    yield* git(["worktree", "add", "--detach", child, snapshot.baseCommit]);
+    yield* Effect.addFinalizer(() =>
+      git(["worktree", "remove", "--force", child]).pipe(Effect.ignore),
+    );
+    yield* driver.applyParentEdits(snapshot.directory, child);
+    for (const [name, target] of Object.entries(links))
+      assert.equal(yield* fs.readLink(`${child}/${name}`), target);
+    assert.equal(yield* fs.readFileString(`${child}/docs/page.md`), "page\n");
+  }).pipe(Effect.provide(layer), Effect.scoped),
+);
+
 it.effect("removes an incomplete snapshot when the manifest cannot be written", () =>
   Effect.gen(function* () {
     const { root, fs } = yield* fixture;
@@ -179,6 +279,25 @@ it.effect("refuses oversized contents and patches, and detects a damaged snapsho
     const failure = yield* driver.applyParentEdits(snapshot.directory, root).pipe(Effect.flip);
     assert.equal(failure.reason, "integrity");
     assert.equal(yield* git(["status", "--porcelain"]), "");
+  }).pipe(Effect.provide(layer), Effect.scoped),
+);
+
+it.effect("copies new links to folders and big files as links", () =>
+  Effect.gen(function* () {
+    const { fs, driver, root, git } = yield* fixture;
+    const outside = yield* fs.makeTempDirectoryScoped({ prefix: "parent-edits-outside-" });
+    yield* fs.writeFile(`${outside}/large.bin`, new Uint8Array(25 * 1024 * 1024 + 1));
+    yield* fs.symlink(outside, `${root}/data`);
+    yield* fs.symlink(outside, `${root}/my "data"`);
+    yield* fs.symlink(`${outside}/large.bin`, `${root}/model.bin`);
+    const snapshot = yield* driver.captureParentEdits(root);
+    const child = yield* fs.makeTempDirectoryScoped({ prefix: "parent-edits-child-" });
+    yield* git(["worktree", "add", "--detach", child, snapshot.baseCommit]);
+    yield* driver.applyParentEdits(snapshot.directory, child);
+    assert.equal(yield* fs.readLink(`${child}/data`), outside);
+    assert.equal(yield* fs.readLink(`${child}/my "data"`), outside);
+    assert.equal(yield* fs.readLink(`${child}/model.bin`), `${outside}/large.bin`);
+    assert.equal(yield* git(["status", "--porcelain"], child), "");
   }).pipe(Effect.provide(layer), Effect.scoped),
 );
 
@@ -239,4 +358,111 @@ it.effect.each(["diff.noprefix", "diff.mnemonicPrefix"])(
       assert.equal(yield* fs.readFileString(`${copy}/src/deep/new.ts`), "deep\n");
       assert.isFalse(yield* fs.exists(`${copy}/new.ts`));
     }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect(
+  "copies links to folders and large files, and names a nested repository it leaves out",
+  () =>
+    Effect.gen(function* () {
+      const { fs, driver, root, git } = yield* fixture;
+      const outside = yield* fs.makeTempDirectoryScoped({ prefix: "parent-edits-outside-" });
+      yield* fs.writeFile(`${outside}/model.bin`, new Uint8Array(25 * 1024 * 1024 + 1));
+      yield* fs.symlink(`${outside}/model.bin`, `${root}/model.bin`);
+      yield* fs.symlink(outside, `${root}/data "set\t1`);
+      yield* git(["init", `${root}/nested`]);
+      const copy = yield* fs.makeTempDirectoryScoped({ prefix: "parent-edits-copy-" });
+      yield* git(["worktree", "add", "--detach", copy, "HEAD"]);
+      const snapshot = yield* driver.captureParentEdits(root);
+      assert.deepEqual(snapshot.skippedPaths, ["nested/"]);
+      yield* driver.applyParentEdits(snapshot.directory, copy);
+      assert.equal(yield* fs.readLink(`${copy}/model.bin`), `${outside}/model.bin`);
+      assert.equal(yield* fs.readLink(`${copy}/data "set\t1`), outside);
+      assert.equal(yield* git(["status", "--porcelain"], copy), "");
+    }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect.each([
+  ["diff.context", "0"],
+  ["apply.whitespace", "fix"],
+  ["apply.whitespace", "error"],
+] as const)("a copy of the edits is exact with %s set to %s", ([setting, value]) =>
+  Effect.gen(function* () {
+    const { fs, driver, root, git } = yield* fixture;
+    yield* git(["config", setting, value]);
+    const copy = yield* fs.makeTempDirectoryScoped({ prefix: "parent-edits-copy-" });
+    yield* fs.writeFileString(`${root}/tracked.txt`, "one\ntwo\nthree\nfour\n");
+    yield* git(["-c", "commit.gpgSign=false", "commit", "-am", "Lines"]);
+    yield* git(["worktree", "add", "--detach", copy, "HEAD"]);
+    yield* fs.writeFileString(`${root}/tracked.txt`, "one\ntwo  \nthree\nfour\n");
+    const snapshot = yield* driver.captureParentEdits(root);
+    yield* driver.applyParentEdits(snapshot.directory, copy);
+    assert.equal(yield* fs.readFileString(`${copy}/tracked.txt`), "one\ntwo  \nthree\nfour\n");
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect("a moved submodule is copied with diff.submodule set to log", () =>
+  Effect.gen(function* () {
+    const { fs, driver, root, git } = yield* fixture;
+    const base = yield* git(["rev-parse", "HEAD"]);
+    const commit = ["-c", "commit.gpgSign=false", "commit", "--allow-empty", "-m"];
+    yield* git(["clone", "-q", root, `${root}/module`]);
+    yield* git(["update-index", "--add", "--cacheinfo", `160000,${base},module`]);
+    yield* git([...commit, "Module"]);
+    yield* git(["config", "diff.submodule", "log"]);
+    const copy = yield* fs.makeTempDirectoryScoped({ prefix: "parent-edits-copy-" });
+    yield* git(["worktree", "add", "--detach", copy, "HEAD"]);
+    const identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+    yield* git([...identity, ...commit, "Moved"], `${root}/module`);
+    const moved = yield* git(["rev-parse", "HEAD"], `${root}/module`);
+    const snapshot = yield* driver.captureParentEdits(root);
+    yield* driver.applyParentEdits(snapshot.directory, copy);
+    assert.equal(yield* git(["rev-parse", "HEAD:module"], copy), moved);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect("the parent's edits stay as they are whatever Git settings the person has", () =>
+  Effect.gen(function* () {
+    const { fs, driver, root, git } = yield* fixture;
+    // Each of these is a common personal setting. The first takes spaces off the ends of lines.
+    yield* git(["config", "apply.whitespace", "fix"]);
+    yield* git(["config", "diff.context", "0"]);
+    yield* git(["config", "diff.submodule", "log"]);
+    yield* git(["config", "diff.ignoreSubmodules", "all"]);
+    // A repository inside this one: its commit is what the parent's checkout names.
+    const inner = `${root}/inner`;
+    yield* fs.makeDirectory(inner);
+    const commitInner = (message: string) =>
+      git(
+        [
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.com",
+          "-c",
+          "commit.gpgSign=false",
+          "commit",
+          "--allow-empty",
+          "-m",
+          message,
+        ],
+        inner,
+      );
+    yield* git(["init"], inner);
+    yield* commitInner("One");
+    yield* fs.writeFileString(`${root}/tracked.txt`, "a\nb\nc\nd\n");
+    yield* git(["add", "inner", "tracked.txt"]);
+    yield* git(["-c", "commit.gpgSign=false", "commit", "-m", "Inner"]);
+    const copy = yield* fs.makeTempDirectoryScoped({ prefix: "parent-edits-copy-" });
+    yield* git(["worktree", "add", "--detach", copy, "HEAD"]);
+
+    yield* commitInner("Two");
+    yield* fs.writeFileString(`${root}/tracked.txt`, "a\nb  \nc\nd\t\nnew\n");
+    const snapshot = yield* driver.captureParentEdits(root);
+    yield* driver.applyParentEdits(snapshot.directory, copy);
+    assert.equal(yield* fs.readFileString(`${copy}/tracked.txt`), "a\nb  \nc\nd\t\nnew\n");
+    assert.include(
+      yield* git(["ls-files", "--stage", "inner"], copy),
+      yield* git(["rev-parse", "HEAD"], inner),
+    );
+  }).pipe(Effect.scoped, Effect.provide(layer)),
 );

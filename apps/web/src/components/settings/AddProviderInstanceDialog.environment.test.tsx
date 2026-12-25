@@ -355,6 +355,51 @@ describe("AddProviderInstanceDialog environment routing", () => {
     ).toBeNull();
   });
 
+  it("does not leave a local command's unsaved variable behind", () => {
+    let tree = render();
+    const search = visitElements(
+      tree,
+      (element) =>
+        typeof element.type === "function" && element.type.name === "AcpRegistrySearchStep",
+    );
+    (search!.props.onLocalConfiguration as () => void)();
+    tree = render();
+    const configuration = visitElements(
+      tree,
+      (element) => element.props.idPrefix === "add-provider-acpRegistry-manual",
+    );
+    (configuration!.props.onChange as (value: Record<string, unknown>) => void)({
+      source: "local",
+      commandPath: "dsh",
+    });
+    const reportUnsaved = (unsaved: boolean) =>
+      (
+        visitElements(
+          tree,
+          (element) =>
+            typeof element.type === "function" &&
+            element.type.name === "ProviderEnvironmentSection",
+        )!.props.onUnsavedChange as ((unsaved: boolean) => void) | undefined
+      )?.(unsaved);
+    const problem = "Finish or remove the variable that is not saved yet.";
+    const shows = (children: string) =>
+      visitElements(tree, (element) => element.props.children === children) !== null;
+
+    reportUnsaved(true);
+    tree = render();
+    (findByChildren(tree, "Next").props.onClick as () => void)();
+    tree = render();
+    expect(shows(problem)).toBe(true);
+    expect(shows("Next")).toBe(true);
+
+    reportUnsaved(false);
+    tree = render();
+    expect(shows(problem)).toBe(false);
+    (findByChildren(tree, "Next").props.onClick as () => void)();
+    tree = render();
+    expect(shows("Add instance")).toBe(true);
+  });
+
   it("keeps the dialog open when the atomic upsert fails", async () => {
     settingsHooks.mutate.mockResolvedValueOnce({ _tag: "Failure", cause: new Error("Conflict") });
     const onOpenChange = vi.fn();

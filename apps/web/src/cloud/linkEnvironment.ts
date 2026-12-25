@@ -52,12 +52,14 @@ const relayClientRpcError = (message: string) => (cause: unknown) =>
 function ensureRelayClientAvailable(
   environmentId: EnvironmentId,
   installConfirmed = false,
+  onInstalling?: (installing: boolean) => void,
+  ensureCurrent: () => Effect.Effect<void> = () => Effect.void,
 ): Effect.Effect<void, CloudEnvironmentLinkError, EnvironmentRegistry.EnvironmentRegistry> {
   return Effect.gen(function* () {
     const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
     const status = yield* registry
       .run(environmentId, request(WS_METHODS.cloudGetRelayClientStatus, {}))
-      .pipe(Effect.mapError(relayClientRpcError("Could not check relay client availability.")));
+      .pipe(Effect.mapError(relayClientRpcError("Could not check for the relay client.")));
     if (status.status === "available") return;
     if (status.status === "unsupported") {
       return yield* new CloudEnvironmentLinkError({
@@ -65,6 +67,8 @@ function ensureRelayClientAvailable(
       });
     }
 
+    yield* ensureCurrent();
+    onInstalling?.(true);
     const confirmed =
       installConfirmed ||
       (yield* Effect.tryPromise({
@@ -76,6 +80,7 @@ function ensureRelayClientAvailable(
         message: "Relay client installation was cancelled.",
       });
     }
+    yield* ensureCurrent();
 
     const installed = yield* registry
       .runStream(
@@ -91,7 +96,7 @@ function ensureRelayClientAvailable(
       );
     if (Option.isNone(installed) || installed.value.type !== "complete") {
       return yield* new CloudEnvironmentLinkError({
-        message: "The relay client install completed without a final status.",
+        message: "The relay client's installation ended without a result. Try again.",
       });
     }
     const installedStatus = installed.value.status;
@@ -100,7 +105,7 @@ function ensureRelayClientAvailable(
         message:
           installedStatus.status === "unsupported"
             ? `SSHCode cannot install the relay client automatically on ${installedStatus.platform}-${installedStatus.arch}.`
-            : "The relay client is still unavailable after installation.",
+            : "The relay client was installed but does not start. Try again.",
       });
     }
   });
@@ -168,12 +173,13 @@ function ensureLinkedEnvironmentMatches(input: {
 }): Effect.Effect<void, CloudEnvironmentLinkError> {
   if (input.link.environmentId !== input.expectedEnvironmentId) {
     return new CloudEnvironmentLinkError({
-      message: "Relay returned credentials for a different environment.",
+      message: "T3 Connect answered for another computer. Try again.",
     });
   }
   if (input.link.endpoint.providerKind !== input.expectedProviderKind) {
     return new CloudEnvironmentLinkError({
-      message: "Relay returned credentials for a different endpoint provider.",
+      message:
+        "T3 Connect offers another kind of tunnel than SSHCode knows. Update SSHCode, then try again.",
     });
   }
   return Effect.void;
@@ -214,7 +220,9 @@ export function readPrimaryCloudLinkState(input: {
     const client = yield* makeEnvironmentHttpApiClient(input.target.httpBaseUrl);
     return yield* client.connect
       .linkState({ headers: targetAuthHeaders(input.target) })
-      .pipe(Effect.mapError(environmentApiError("Could not read environment cloud link state.")));
+      .pipe(
+        Effect.mapError(environmentApiError("Could not read this computer's T3 Connect settings.")),
+      );
   }).pipe(Effect.provide(targetHttpLayer(input.target)));
 }
 
@@ -232,7 +240,7 @@ export function updatePrimaryCloudPreferences(input: {
         payload,
       })
       .pipe(
-        Effect.mapError(environmentApiError("Could not update environment cloud preferences.")),
+        Effect.mapError(environmentApiError("Could not save this computer's T3 Connect settings.")),
       );
   }).pipe(Effect.provide(targetHttpLayer(input.target)));
 }
@@ -249,7 +257,9 @@ export function unlinkPrimaryEnvironmentFromCloud(input: {
     const client = yield* makeEnvironmentHttpApiClient(input.target.httpBaseUrl);
     yield* client.connect
       .unlink({ headers: targetAuthHeaders(input.target) })
-      .pipe(Effect.mapError(environmentApiError("Could not unlink the environment from cloud.")));
+      .pipe(
+        Effect.mapError(environmentApiError("Could not unlink this computer from T3 Connect.")),
+      );
 
     const configuredRelayUrl = relayUrl();
     if (configuredRelayUrl && input.clerkToken) {
@@ -282,6 +292,11 @@ export function linkPrimaryEnvironmentToCloud(input: {
   readonly clerkToken: string;
   readonly mode?: CloudLinkMode;
   readonly installRelayClient?: boolean;
+  /**
+   * True while the owner is asked about the relay client and it downloads, false when that is
+   * over: minutes, where the rest of linking takes seconds.
+   */
+  readonly onInstalling?: (installing: boolean) => void;
   readonly isCurrent?: () => boolean;
 }): Effect.Effect<
   void,
@@ -294,7 +309,7 @@ export function linkPrimaryEnvironmentToCloud(input: {
     const configuredRelayUrl = relayUrl();
     if (!configuredRelayUrl) {
       return yield* new CloudEnvironmentLinkError({
-        message: "T3CODE_RELAY_URL is not configured.",
+        message: "T3 Connect is not set up in this build of SSHCode.",
       });
     }
     const managedTunnelsEnabled = (input.mode ?? "managed") === "managed";
@@ -308,7 +323,9 @@ export function linkPrimaryEnvironmentToCloud(input: {
       yield* ensureRelayClientAvailable(
         EnvironmentId.make(input.target.environmentId),
         input.installRelayClient,
-      );
+        input.onInstalling,
+        ensureCurrent,
+      ).pipe(Effect.ensuring(Effect.sync(() => input.onInstalling?.(false))));
     }
 
     yield* ensureCurrent();
@@ -343,7 +360,9 @@ export function linkPrimaryEnvironmentToCloud(input: {
           origin: endpointOrigin(input.target.httpBaseUrl),
         },
       })
-      .pipe(Effect.mapError(environmentApiError("Could not obtain environment link proof.")));
+      .pipe(
+        Effect.mapError(environmentApiError("Could not get this computer ready for T3 Connect.")),
+      );
     yield* ensureCurrent();
     const link = yield* relayClient
       .linkEnvironment({
@@ -380,6 +399,8 @@ export function linkPrimaryEnvironmentToCloud(input: {
           endpointHttpBaseUrl: link.endpoint.httpBaseUrl,
         },
       })
-      .pipe(Effect.mapError(environmentApiError("Could not configure environment relay access.")));
+      .pipe(
+        Effect.mapError(environmentApiError("Could not save this computer's T3 Connect link.")),
+      );
   }).pipe(Effect.provide(targetHttpLayer(input.target)));
 }

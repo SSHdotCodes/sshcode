@@ -1,3 +1,4 @@
+import { chatDeletionQuestion, unfinishedSubagentsLoss } from "../worktreeCleanup";
 import { subagentUsageLimitStatusLine } from "@t3tools/client-runtime/state/subagent-display";
 import {
   pendingQuestionLine,
@@ -24,8 +25,14 @@ import { useShallow } from "zustand/react/shallow";
 import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { TerminalSessionList } from "./sidebar/TerminalSessionList";
 import { terminalListEnvironmentId } from "@t3tools/client-runtime/terminal-sessions";
-import { pendingThreadSearchJumpAtom } from "@t3tools/client-runtime/state/thread-search";
-import { groupComparisonThreads } from "@t3tools/client-runtime/state/model-comparison";
+import {
+  pendingThreadSearchJumpAtom,
+  threadSearchNotice,
+} from "@t3tools/client-runtime/state/thread-search";
+import {
+  comparisonRowRef,
+  groupComparisonThreads,
+} from "@t3tools/client-runtime/state/model-comparison";
 import { connectionWorkLabel } from "@t3tools/client-runtime/connection";
 import { sessionBoxActivity } from "@t3tools/shared/sessionBoxes";
 import {
@@ -34,21 +41,25 @@ import {
   workStatusLines,
 } from "@t3tools/client-runtime/state/session-boxes";
 import { hasSubagentsToMessage, openBroadcast } from "../state/broadcast";
-import { environmentPresentations } from "../state/presentation";
+import { useEnvironmentPresentationValue } from "../state/presentation";
 import { serverEnvironment } from "../state/server";
 import { harnessMascotIdentity } from "@t3tools/shared/harnessThemes";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { WorkingStatusIndicator } from "./WorkingStatusIndicator";
 import { StatusCrossfade } from "./StatusCrossfade";
-import { type ChatTab, type ScopedProjectRef } from "@t3tools/contracts";
+import { type ScopedProjectRef } from "@t3tools/contracts";
 import {
   ThreadHoverCard,
   ThreadHoverCardLastMessage,
   ThreadHoverCardPopup,
 } from "./ThreadHoverCard";
 import { resolveRenameCommit } from "../lib/renameCommit";
+import { renameOrOfferAgain } from "../lib/renameFailedToast";
 import { Collapsible, CollapsiblePanel } from "./ui/collapsible";
-import { useSidebarChatTabSelection } from "./sidebar/useSidebarChatTabSelection";
+import {
+  useSidebarChatTabCatalog,
+  useSidebarChatTabSelection,
+} from "./sidebar/useSidebarChatTabSelection";
 import { CollapsibleSectionHeader } from "./ui/collapsible-section-header";
 import {
   setThreadChangeRequestSnapshot,
@@ -148,6 +159,7 @@ import {
   resolveSelectedChatTab,
   type ChatTabView,
 } from "@t3tools/client-runtime/state/chat-tabs";
+import { chatNeedsYou } from "@t3tools/client-runtime/state/chat-order";
 
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import {
@@ -311,13 +323,14 @@ import {
   useProjects,
   useAttentionThreadShells,
 } from "../state/entities";
+import { rowProviderEntriesAtom, type RowProviderEntry } from "../state/rowProviders";
 import { environmentServerConfigsAtom, primaryServerKeybindingsAtom } from "../state/server";
 import { vcsEnvironment } from "../state/vcs";
 import { environmentThreadDetails, threadEnvironment } from "../state/threads";
 import { useEnvironmentQuery } from "../state/query";
 import { useThreadSearch } from "../state/queries";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
-import { readEnvironmentScope, useEnvironmentScope } from "../state/session";
+import { readEnvironmentScope, readOperateRefusal, useEnvironmentScope } from "../state/session";
 import {
   buildThreadRouteParams,
   resolveActiveThreadRouteRef,
@@ -369,6 +382,7 @@ import {
   resolveThreadLastVisitedAt,
   rankSidebarSearchResults,
   shouldCreateNewThreadInCurrentProject,
+  nextThreadKeyAfterPark,
   shouldNavigateAfterThreadPark,
   msUntilQuiet,
   resolveLastActivityAt,
@@ -377,6 +391,8 @@ import {
   sidebarMessagePreview,
   sidebarPrefetchRevision,
   sidebarLastMessagePreview,
+  sidebarStoredPreview,
+  isSidebarSessionBusy,
   isSidebarSubagentThread,
   sidebarThreadIsUnread,
   sidebarMarkerId,
@@ -386,6 +402,7 @@ import {
   sidebarSessionActivityAt,
   sidebarSessionNeedsYou,
   holdSidebarOrder,
+  joinHeldOrder,
   sidebarOrderKeys,
   sortSidebarSessions,
   sortWorkingThreadsBySend,
@@ -439,11 +456,7 @@ import {
 import { makeWorkspaceFileDropHandlers } from "./chat/workspaceFileDrop";
 import { ProviderInstanceIcon } from "./chat/ProviderInstanceIcon";
 import { getTriggerDisplayModelLabel } from "./chat/providerIconUtils";
-import {
-  deriveProviderEntriesByEnvironment,
-  shouldShowInstanceBadge,
-  type ProviderInstanceEntry,
-} from "../providerInstances";
+import { shouldShowInstanceBadge } from "../providerInstances";
 import { useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { useCommittedRef } from "../hooks/useCommittedRef";
 import { useStableCallback } from "../hooks/useStableCallback";
@@ -484,7 +497,7 @@ import {
 
 // Settled-tail paging: recent history is the common lookup; the deep tail
 // stays behind an explicit Show more.
-const EMPTY_PROVIDER_ENTRIES: ReadonlyMap<string, ProviderInstanceEntry> = new Map();
+const EMPTY_PROVIDER_ENTRIES: ReadonlyMap<string, RowProviderEntry> = new Map();
 // Collapsed shelves share one empty list so a route change alone does not
 // give the sidebar list a new identity.
 const EMPTY_THREADS: readonly EnvironmentThreadShell[] = [];
@@ -547,6 +560,12 @@ function SidebarThreadTime({
 }
 
 const sidebarThreadPaintings = new WeakMap<EnvironmentThreadShell, SessionBoxPaint>();
+
+/**
+ * The row a series of clicks began on, none for one that began on a row's button: by the second
+ * click of a double click on Settle another chat can be under the pointer, which it must not rename.
+ */
+const clickSeries: { row: string | null } = { row: null };
 
 // List rows use only the painting. A box's changing age label or sort score can
 // replace its presentation object while the painting itself is still the same.
@@ -719,6 +738,7 @@ async function loadSidebarPreview(key: string, signal: AbortSignal): Promise<Sid
   const services = Option.getOrNull(AsyncResult.value(appAtomRegistry.get(connectionAtomRuntime)));
   if (!services) return null;
   const cache = Context.get(services, Persistence.EnvironmentCacheStore);
+  let stored: Parameters<typeof sidebarStoredPreview>[0]["stored"] = null;
   // The preview read skips decoding the whole cached thread, which blocked the
   // window for long chats while the pointer crossed the sidebar.
   if (cache.loadThreadPreview) {
@@ -727,7 +747,7 @@ async function loadSidebarPreview(key: string, signal: AbortSignal): Promise<Sid
       { signal },
     );
     if (signal.aborted) return null;
-    if (Option.isSome(cachedPreview)) return sidebarMessagePreview(cachedPreview.value);
+    stored = Option.getOrNull(cachedPreview);
   } else {
     const cached = await Effect.runPromise(cache.loadThread(ref.environmentId, ref.threadId), {
       signal,
@@ -736,6 +756,13 @@ async function loadSidebarPreview(key: string, signal: AbortSignal): Promise<Sid
     if (Option.isSome(cached))
       return sidebarLastMessagePreview(cached.value.projection.visibleTurnItems);
   }
+  const shell = readThreadShell(ref);
+  const known = sidebarStoredPreview({
+    stored,
+    replyPreview: shell?.source.replyPreview,
+    isWorking: shell?.runtime?.activeRunId != null,
+  });
+  if (known !== null) return known;
   return new Promise<SidebarPreview>((resolve) => {
     let finished = false;
     let release = () => {};
@@ -915,8 +942,8 @@ function SidebarThreadTooltip({
   projectDisplayName: string | null;
   environmentLabel: string | null;
   environmentMachine: EnvironmentMachineKind;
-  providerEntry: ProviderInstanceEntry | null;
-  providerEntryByInstanceId: ReadonlyMap<string, ProviderInstanceEntry>;
+  providerEntry: RowProviderEntry | null;
+  providerEntryByInstanceId: ReadonlyMap<string, RowProviderEntry>;
   showInstanceBadge: boolean;
   modelInstanceId: string;
   modelLabel: string;
@@ -1199,6 +1226,51 @@ const SortableThreadRow = memo(function SortableThreadRow(
   );
 });
 
+/**
+ * A filter's or search's row. Its option object holds callbacks and its place among the results,
+ * so it is made here and kept: made in the list, every result redrew with each update of any chat.
+ */
+const SearchResultRow = memo(function SearchResultRow(
+  props: {
+    thread: EnvironmentThreadShell;
+    section: SidebarSection | "archived";
+    index: number;
+    count: number;
+    highlighted: boolean;
+    query: string;
+    match: EnvironmentThreadSearchMatch | null;
+    onHighlight: (index: number) => void;
+    onSelect: (thread: EnvironmentThreadShell) => void;
+    render: RenderThreadRow;
+  } & SidebarRowFacts,
+) {
+  const { count, highlighted, index, match, query } = props;
+  const onHighlight = useStableCallback(() => props.onHighlight(props.index));
+  const onSelect = useStableCallback(() => props.onSelect(props.thread));
+  const searchOption = useMemo(
+    () => ({
+      id: `sidebar-thread-search-result-${index}`,
+      index,
+      count,
+      highlighted,
+      query,
+      match,
+      onHighlight,
+      onSelect,
+    }),
+    [count, highlighted, index, match, onHighlight, onSelect, query],
+  );
+  const { presentation, jumpLabel, wokeAt, snoozeWakeLabelText } = props;
+  return props.render(
+    props.thread,
+    props.section,
+    { presentation, jumpLabel, wokeAt, snoozeWakeLabelText },
+    undefined,
+    undefined,
+    searchOption,
+  );
+});
+
 // Unsent work shares one look: the new-thread draft rows and thread rows
 // with unsent composer text both use this tint and pen so they read alike.
 const draftSurfaceClassName = "bg-warning/4 hover:bg-warning/8";
@@ -1465,6 +1537,8 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
     (event: ReactMouseEvent) => {
       event.preventDefault();
       event.stopPropagation();
+      // The next draft has moved up by the second half of a double click.
+      if (isTrailingDoubleClick(event.detail)) return;
       onDiscard(draftId);
     },
     [draftId, onDiscard],
@@ -1472,7 +1546,7 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
   return (
     <li className="list-none py-0.5">
       <div
-        role="button"
+        role="link"
         tabIndex={0}
         aria-label={accessibility.label}
         aria-current={accessibility.current}
@@ -1738,7 +1812,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   scratchMachineLabel: string | null;
   project: EnvironmentProject | null;
   projectDisplayName: string | null;
-  providerEntryByInstanceId: ReadonlyMap<string, ProviderInstanceEntry>;
+  providerEntryByInstanceId: ReadonlyMap<string, RowProviderEntry>;
   timestampFormat: TimestampFormat;
   onThreadClick: (event: ReactMouseEvent, threadRef: ScopedThreadRef) => void;
   onThreadActivate: (threadRef: ScopedThreadRef) => void;
@@ -1877,8 +1951,11 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
       ? thread.source.limitRecovery.delegated
       : undefined;
   const rawStatus = pause ? "ready" : resolveSidebarThreadStatus(thread);
-  const connection = useAtomValue(environmentPresentations.presentationAtom(thread.environmentId));
-  const status = resolveSidebarDisplayStatus(rawStatus, connection?.connection.phase);
+  const connectionPhase = useEnvironmentPresentationValue(
+    thread.environmentId,
+    (presentation) => presentation?.connection.phase,
+  );
+  const status = resolveSidebarDisplayStatus(rawStatus, connectionPhase);
   const connectionStatus =
     status === "connecting" || status === "reconnecting" || status === "offline" ? status : null;
   // A turn that is still open but has shown nothing for a long while: possibly stuck, possibly a
@@ -1891,7 +1968,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   const box =
     props.box === undefined
       ? undefined
-      : sessionBoxConnectionPresentation(props.box, connection?.connection.phase);
+      : sessionBoxConnectionPresentation(props.box, connectionPhase);
   const paint = props.paint;
   // The chat's picked or found picture, color and background (never seen by agents).
   const appearance = useThreadAppearance(thread.environmentId, thread.id);
@@ -2080,6 +2157,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
 
   const handleClick = useCallback(
     (event: ReactMouseEvent) => {
+      if (!isTrailingDoubleClick(event.detail)) clickSeries.row = scopedThreadKey(threadRef);
       onThreadClick(event, threadRef);
     },
     [onThreadClick, threadRef],
@@ -2152,7 +2230,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
       }
       if ((event.target as HTMLElement).closest("button, a, input")) return;
       event.preventDefault();
-      onStartRename(threadRef, thread.title);
+      if (clickSeries.row === scopedThreadKey(threadRef)) onStartRename(threadRef, thread.title);
     },
     [isRenaming, onStartRename, thread.title, threadRef],
   );
@@ -2175,7 +2253,9 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
         onClick: searchOption.onSelect,
       }
     : {
-        role: "button",
+        // Opens a chat and holds buttons of its own. A button may not hold others: screen
+        // readers then skip Settle, Snooze and the pull request.
+        role: "link",
         tabIndex: 0,
         onClick: handleClick,
         onDoubleClick: handleDoubleClick,
@@ -2244,6 +2324,9 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     (event: ReactMouseEvent) => {
       event.preventDefault();
       event.stopPropagation();
+      // The next chat may be under the pointer by the second half of a double click.
+      if (isTrailingDoubleClick(event.detail)) return;
+      clickSeries.row = null;
       onSettle(threadRef);
     },
     [onSettle, threadRef],
@@ -2261,6 +2344,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     (event: ReactMouseEvent) => {
       event.preventDefault();
       event.stopPropagation();
+      if (isTrailingDoubleClick(event.detail)) return;
+      clickSeries.row = null;
       onUnsettle(threadRef);
     },
     [onUnsettle, threadRef],
@@ -2269,6 +2354,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     (event: ReactMouseEvent) => {
       event.preventDefault();
       event.stopPropagation();
+      if (isTrailingDoubleClick(event.detail)) return;
+      clickSeries.row = null;
       onUnsnooze(threadRef);
     },
     [onUnsnooze, threadRef],
@@ -2277,6 +2364,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     (event: ReactMouseEvent) => {
       event.preventDefault();
       event.stopPropagation();
+      if (isTrailingDoubleClick(event.detail)) return;
+      clickSeries.row = null;
       onUnpin(threadRef);
     },
     [onUnpin, threadRef],
@@ -2576,6 +2665,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
       autoFocus
       value={renamingTitle}
       aria-label="Chat title"
+      data-chat-title-input
       onChange={(event) => onRenameTitleChange(event.target.value)}
       onFocus={(event) => event.currentTarget.select()}
       onKeyDown={handleRenameKeyDown}
@@ -2594,7 +2684,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           ? "text-foreground/78 group-hover/sidebar-row:text-foreground group-focus-visible/sidebar-row:text-foreground"
           : "text-foreground",
         // A wrapping title is inline text in a clamped block (see the row below).
-        !wrapsTitle && "truncate",
+        // Clamped, a searched word past the cut leaves no empty highlight behind the "…".
+        !wrapsTitle && (searchOption?.query ? "line-clamp-1 break-all" : "truncate"),
         // The hover actions lie over the end of the title; it fades out under them, clear
         // for all but the leftmost 1rem of their reach. A lone Settle fits inside a status
         // label's slot, so the title stays whole there. A wrapping title keeps clear of the
@@ -2795,7 +2886,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                 {...prefetchIntent}
                 data-sidebar-thread-row
                 data-sidebar-pending={props.isPending || undefined}
-                role="button"
+                role="link"
                 tabIndex={0}
                 aria-label={accessibility.label}
                 aria-current={accessibility.current}
@@ -2892,7 +2983,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
             {rowMarks}
             {props.isPinned ? <PinIcon aria-label="Pinned" size={12} /> : null}
             {count > 0 ? (
-              <span className="dc-channel-badge" aria-label={`${count} need you`}>
+              <span className="dc-channel-badge" role="img" aria-label={`${count} need you`}>
                 {count}
               </span>
             ) : null}
@@ -3056,7 +3147,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                             className="inline-flex cursor-pointer items-center gap-1 rounded-sm text-xs font-medium text-foreground outline-none hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                           >
                             <AlarmClockIcon aria-hidden className="size-3" />
-                            <span role="status">Woke</span>
+                            <span>Woke</span>
                           </button>
                         }
                       />
@@ -3197,7 +3288,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   // A detail brings its own dot, so where neither fits no dot is left behind.
   const idleDot = timeUnderTitle !== null && idleDetailFollows ? lineDot : null;
   const detailDot = idleDot ?? (stateBelow && !progressAsStatus ? lineDot : null);
-  const detailClassName = "flex min-w-10 flex-1 items-center gap-1.5";
+  // Room for a word or two, or it is left out: three letters and an ellipsis say nothing.
+  const detailClassName = "flex min-w-18 flex-1 items-center gap-1.5";
   // A painted row's picture carries no badge; with chat backgrounds on, the states that want
   // the owner keep their mark (see showsStatusMark).
   const statusMark = (icon: NonNullable<typeof topStatus>["icon"]) =>
@@ -3237,9 +3329,9 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           className={cn("inline-flex items-center gap-1 font-medium", topStatus.className)}
         >
           {statusMark(topStatus.icon)}
-          {/* The label alone is the live region: a role="status" wrapper around the ticking
-              duration would make screen readers announce every second. */}
-          <span role="status">{topStatus.label}</span>
+          {/* Not a live region: with many chats at work a screen reader would hear "Working"
+              over and over without a name. `announce` says what matters, with the chat's title. */}
+          <span>{topStatus.label}</span>
           {!placement.stateClock ? null : runWait !== null ? (
             <span aria-hidden>
               <TurnWaitClock wait={runWait} />
@@ -3276,7 +3368,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
               )}
             >
               <AlarmClockIcon aria-hidden className="size-4 shrink-0" />
-              <span role="status">{topStatus.label}</span>
+              <span>{topStatus.label}</span>
             </button>
           }
         />
@@ -3503,9 +3595,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                       </span>
                     ) : null}
                     {progressAsStatus ? (
-                      <span className="sr-only" role="status">
-                        {topStatus.label}
-                      </span>
+                      <span className="sr-only">{topStatus.label}</span>
                     ) : stateBelow && !question && !sortable?.isDragging ? (
                       <span className="flex min-w-0 shrink-0 items-center tabular-nums">
                         {stateLabel}
@@ -3524,9 +3614,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                           )}
                         >
                           {statusMark(topStatus.icon)}
-                          <span role="status" className="min-w-0 truncate">
-                            {question}
-                          </span>
+                          <span className="min-w-0 truncate">{question}</span>
                         </TooltipTrigger>
                         <TooltipPopup side="right" className="max-w-72 break-words">
                           {question}
@@ -3641,18 +3729,6 @@ async function runWithThreadKeyGuard<T>(
   }
 }
 
-function deriveSidebarChatTabCatalogSignature(
-  serverConfigs: ReadonlyMap<EnvironmentId, { readonly chatTabs?: readonly ChatTab[] }>,
-): string {
-  const entries: Array<readonly [EnvironmentId, readonly ChatTab[]]> = [];
-  for (const [envId, config] of serverConfigs) {
-    if (config.chatTabs && config.chatTabs.length > 0) {
-      entries.push([envId, config.chatTabs]);
-    }
-  }
-  return entries.length === 0 ? "" : JSON.stringify(entries);
-}
-
 /**
  * Now, read on each snooze wake tick. It takes the tick so the React Compiler re-runs the
  * snooze split on a wake: it keeps only the dependencies a memo reads, and `void tick` is none.
@@ -3661,17 +3737,19 @@ function snoozeClockAt(_wakeTick: number): string {
   return new Date().toISOString();
 }
 
-function parseSidebarChatTabCatalog(
-  signature: string,
-): ReadonlyArray<{ readonly environmentId: EnvironmentId; readonly tab: ChatTab }> {
-  if (!signature) return [];
-  const entries = JSON.parse(signature) as ReadonlyArray<
-    readonly [EnvironmentId, readonly ChatTab[]]
-  >;
-  return entries.flatMap(([environmentId, tabs]) => tabs.map((tab) => ({ environmentId, tab })));
-}
-
 const DiscordCollapsedCategoriesSchema = Schema.Array(Schema.String);
+
+type SessionBoxGroup = "needsYou" | "working" | "recent";
+
+function isChatLoaded(threads: readonly EnvironmentThreadShell[], threadKey: string): boolean {
+  const ref = parseScopedThreadKey(threadKey);
+  return (
+    ref !== null &&
+    threads.some(
+      (thread) => thread.id === ref.threadId && thread.environmentId === ref.environmentId,
+    )
+  );
+}
 
 /** Memoized: the layout around it re-renders on every navigation. */
 export default memo(function Sidebar() {
@@ -3805,7 +3883,7 @@ export default memo(function Sidebar() {
       toastManager.add(
         stackedThreadToast({
           type: "error",
-          title: "Failed to copy path",
+          title: "Could not copy path",
           description: error instanceof Error ? error.message : "An error occurred.",
         }),
       );
@@ -3824,7 +3902,7 @@ export default memo(function Sidebar() {
       toastManager.add(
         stackedThreadToast({
           type: "error",
-          title: "Failed to copy branch",
+          title: "Could not copy branch",
           description: error instanceof Error ? error.message : "An error occurred.",
         }),
       );
@@ -3842,7 +3920,7 @@ export default memo(function Sidebar() {
       toastManager.add(
         stackedThreadToast({
           type: "error",
-          title: "Failed to copy chat ID",
+          title: "Could not copy chat ID",
           description: error instanceof Error ? error.message : "An error occurred.",
         }),
       );
@@ -3875,7 +3953,10 @@ export default memo(function Sidebar() {
     () => resolveActiveThreadRouteRef(routeTarget, routeDraftThread),
     [routeDraftThread, routeTarget],
   );
-  const routeThreadKey = routeThreadRef ? scopedThreadKey(routeThreadRef) : null;
+  // A compared chat highlights its comparison's row.
+  const routeThreadKey = routeThreadRef
+    ? scopedThreadKey(comparisonRowRef(threads, routeThreadRef))
+    : null;
   const splitChat = useSplitChatStore((state) => state.split);
   const splitSecondaryThreadKey = useMemo(() => {
     if (!splitChat || !routeThreadKey) return null;
@@ -3884,6 +3965,7 @@ export default memo(function Sidebar() {
     if (keys[1] === routeThreadKey) return keys[0] ?? null;
     return null;
   }, [splitChat, routeThreadKey]);
+  const splitSecondaryThreadKeyRef = useCommittedRef(splitSecondaryThreadKey);
   const routeTargetRef = useCommittedRef(routeTarget);
   // Post-settle navigation validates against the CURRENT route, not the one
   // captured when the settle started: if the user navigated elsewhere while
@@ -3945,15 +4027,7 @@ export default memo(function Sidebar() {
   // Threads on non-primary environments (T3 Connect, hosted) resolve their
   // provider entry from their own environment's config: default instance ids
   // are driver slugs, so a flat map would collide across environments.
-  const providerEntriesByEnvironment = useMemo(
-    () =>
-      deriveProviderEntriesByEnvironment(
-        [...serverConfigs].map(
-          ([environmentId, config]) => [environmentId, config.providers, config.settings] as const,
-        ),
-      ),
-    [serverConfigs],
-  );
+  const providerEntriesByEnvironment = useAtomValue(rowProviderEntriesAtom);
   // Rows read the project record for its icon and cwd. Group labels can include
   // a repository owner or a different title, so they travel separately.
   const projectByKey = useMemo(
@@ -3992,6 +4066,12 @@ export default memo(function Sidebar() {
   // below, after the partition knows the boundary); the partition reads a
   // fresh clock whenever it recomputes.
   const [snoozeWakeTick, bumpSnoozeWakeTick] = useState(0);
+  // What the counts read: the minute, or the wake itself when that is later, so a chat counts
+  // from the moment its row is back.
+  const attentionNow = useMemo(
+    () => Math.max(Date.parse(`${nowMinute}:00.000Z`), Date.parse(snoozeClockAt(snoozeWakeTick))),
+    [nowMinute, snoozeWakeTick],
+  );
 
   // Same-named projects on two machines are only told apart by where they
   // live, so rows on another machine carry its icon once the catalog spans
@@ -4106,14 +4186,7 @@ export default memo(function Sidebar() {
     () => keepList.visible(filterSidebarV2VisibleThreads(threads, null)),
     [keepList, threads],
   );
-  const chatTabCatalogSignature = useMemo(
-    () => deriveSidebarChatTabCatalogSignature(serverConfigs),
-    [serverConfigs],
-  );
-  const chatTabCatalog = useMemo(
-    () => parseSidebarChatTabCatalog(chatTabCatalogSignature),
-    [chatTabCatalogSignature],
-  );
+  const chatTabCatalog = useSidebarChatTabCatalog(serverConfigs);
   const threadCapabilitiesSignature = useMemo(
     () => deriveSidebarThreadCapabilitiesSignature(serverConfigs),
     [serverConfigs],
@@ -4151,6 +4224,8 @@ export default memo(function Sidebar() {
   });
   const terminalRouteActive = terminalPathname !== null;
   const [remoteSessionsClosedAt, setRemoteSessionsClosedAt] = useState<string | null>(null);
+  // Closed for this visit: coming back to the same page shows its list again.
+  if (!terminalRouteActive && remoteSessionsClosedAt !== null) setRemoteSessionsClosedAt(null);
   const terminalRoute = useParams({
     strict: false,
     select: (params) => ({ sessionId: params.sessionId, environmentId: params.environmentId }),
@@ -4169,10 +4244,18 @@ export default memo(function Sidebar() {
     setChatTabSelection,
     setMachineSelection,
   ]);
+  // The picked tab under its new name, which its computers don't have yet: until they do, the
+  // tab with the old name is still the picked one, not All.
+  const [renamedChatTab, setRenamedChatTab] = useState({ from: "", to: "" });
+  const pickedChatTab =
+    chatTabSelection === renamedChatTab.to &&
+    !chatTabViews.some((tab) => tab.key === renamedChatTab.to)
+      ? renamedChatTab.from
+      : chatTabSelection;
   const selectedChatTab =
     discordMode && chatTabSelection === CLAUDE_RC_TAB
       ? CLAUDE_RC_TAB
-      : resolveSelectedChatTab(chatTabSelection, chatTabViews);
+      : resolveSelectedChatTab(pickedChatTab, chatTabViews);
   const showingTerminalSessions = discordMode
     ? selectedChatTab === CLAUDE_RC_TAB
     : terminalPathname !== null && terminalPathname !== remoteSessionsClosedAt;
@@ -4291,15 +4374,26 @@ export default memo(function Sidebar() {
       }),
     ]),
   ];
-  const renameChatTab = useStableCallback((tab: ChatTabView, name: string) => {
-    void sendChatTabsCommand(chatTabEnvironments(tab), {
+  const renameChatTab = useStableCallback(async (tab: ChatTabView, name: string) => {
+    const to = chatTabKey(cleanChatTabName(name));
+    const isPicked = selectedChatTabRef.current === tab.key;
+    if (isPicked) {
+      setRenamedChatTab({ from: tab.key, to });
+      setChatTabSelection(to);
+    }
+    const renamed = await sendChatTabsCommand(chatTabEnvironments(tab), {
       action: "rename",
       tab: tab.name,
       to: name,
     });
-    if (selectedChatTabRef.current === tab.key) {
-      setChatTabSelection(chatTabKey(cleanChatTabName(name)));
-    }
+    // Refused everywhere, and still picked: the tab keeps its old name.
+    if (
+      isPicked &&
+      !renamed &&
+      selectedChatTabRef.current === tab.key &&
+      !chatTabViewsRef.current.some((view) => view.key === to)
+    )
+      setChatTabSelection(tab.key);
   });
   const handleChatTabContextMenu = useStableCallback(
     async (tab: ChatTabView, position: { x: number; y: number }) => {
@@ -4394,15 +4488,60 @@ export default memo(function Sidebar() {
   // tab, so the chat you are in is always in the list. Choosing a tab never moves you, and
   // neither does a new chat's draft turning into the chat: both keep the same key.
   const routeIsDraftRef = useCommittedRef(routeTarget?.kind === "draft");
+  // A chat of a subagent or a workflow and an archived one are in no tab and on no computer's
+  // list, so opening one leaves both choices as they are.
+  const hasNoRow = useStableCallback((threadKey: string) => {
+    if (hiddenWorkflowChats?.has(threadKey)) return true;
+    const threadRef = parseScopedThreadKey(threadKey);
+    const thread = threadRef === null ? null : readThreadShell(threadRef);
+    return thread !== null && (thread.archivedAt !== null || isSidebarSubagentThread(thread));
+  });
+  // The chat whose tab was looked up. One whose computer has not answered yet waits, or the pick
+  // would be gone for good before anyone knows the chat's tab.
+  const tabbedChatKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (routeThreadKey === null || routeIsDraftRef.current) return;
+    if (routeThreadKey === tabbedChatKeyRef.current) return;
+    const opened = routeIsDraftRef.current ? null : routeThreadKey;
+    if (opened !== null && !(chatListTabsEnabled && isChatLoaded(allThreads, opened))) return;
+    tabbedChatKeyRef.current = routeThreadKey;
+    if (opened === null) return;
     const selected = selectedChatTabRef.current;
     const views = chatTabViewsRef.current;
-    if (chatTabShowsThread(selected, views, routeThreadKey)) return;
-    setChatTabSelection(
-      views.find((tab) => tab.threadKeys.has(routeThreadKey))?.key ?? ALL_CHATS_TAB,
-    );
-  }, [chatTabViewsRef, routeIsDraftRef, routeThreadKey, selectedChatTabRef, setChatTabSelection]);
+    if (chatTabShowsThread(selected, views, opened) || hasNoRow(opened)) return;
+    setChatTabSelection(views.find((tab) => tab.threadKeys.has(opened))?.key ?? ALL_CHATS_TAB);
+  }, [
+    allThreads,
+    chatListTabsEnabled,
+    chatTabViewsRef,
+    hasNoRow,
+    routeIsDraftRef,
+    routeThreadKey,
+    selectedChatTabRef,
+    setChatTabSelection,
+  ]);
+  // The same for the computer filter, also when a draft becomes a chat on another computer.
+  // Picking a computer never moves you, and coming back to the same chat is not opening it.
+  const openedChatKey = routeTarget?.kind === "draft" ? null : routeThreadKey;
+  const lastOpenedChatKeyRef = useRef(openedChatKey);
+  const selectedMachineIdRef = useCommittedRef(selectedMachineId);
+  const machineForThreadRef = useCommittedRef(machineForThread);
+  useEffect(() => {
+    if (openedChatKey === null || openedChatKey === lastOpenedChatKeyRef.current) return;
+    if (!isChatLoaded(allThreads, openedChatKey)) return;
+    lastOpenedChatKeyRef.current = openedChatKey;
+    const threadRef = parseScopedThreadKey(openedChatKey);
+    const selected = selectedMachineIdRef.current;
+    if (threadRef === null || selected === "all" || hasNoRow(openedChatKey)) return;
+    const { environmentId, threadId: id } = threadRef;
+    if (machineForThreadRef.current({ environmentId, id }) !== selected) setMachineSelection("all");
+  }, [
+    allThreads,
+    hasNoRow,
+    machineForThreadRef,
+    openedChatKey,
+    selectedMachineIdRef,
+    setMachineSelection,
+  ]);
   // A chat started while a tab is open belongs to that tab, as a new browser tab opens in
   // the window you are in. Filing the draft's reserved id lets the chat arrive in its tab.
   const filedDraftKeysRef = useRef(new Set<string>());
@@ -4550,7 +4689,7 @@ export default memo(function Sidebar() {
     v2VisibleThreads,
     workingShelfEnabled,
   ]);
-  const { activeThreads, openChatHeldForRoute } = useMemo(() => {
+  const { activeThreads, nextHeldOrder, openChatHeldForRoute } = useMemo(() => {
     const activeKey = (thread: EnvironmentThreadShell) =>
       scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
     const localVisitFor = (thread: EnvironmentThreadShell) =>
@@ -4580,6 +4719,8 @@ export default memo(function Sidebar() {
           : sortedActive;
     return {
       activeThreads: shownActive,
+      // A chat that joins under the pointer, or a tab picked there, is held from then on too.
+      nextHeldOrder: heldActiveOrder && joinHeldOrder(heldActiveOrder, shownActive.map(activeKey)),
       openChatHeldForRoute: openChatHeld,
     };
   }, [
@@ -4591,6 +4732,7 @@ export default memo(function Sidebar() {
     routeThreadKey,
     threadLastVisitedAtById,
   ]);
+  if (nextHeldOrder !== heldActiveOrder) setHeldActiveOrder(nextHeldOrder);
   if (heldOpenChat.key !== routeThreadKey) {
     setHeldOpenChat({ key: routeThreadKey, held: openChatHeldForRoute });
   }
@@ -4604,14 +4746,31 @@ export default memo(function Sidebar() {
   const [threadSearchQuery, setThreadSearchQuery] = useState("");
   const [quickFilter, setQuickFilter] = useState<SidebarQuickFilter>("all");
   const [searchVisibleCount, setSearchVisibleCount] = useState(SESSION_LIST_INITIAL_COUNT);
-  const [activeSearchResultKey, setActiveSearchResultKey] = useState<string | null>(null);
+  // The highlighted result, where it stood, and whether the list scrolls to it. Only the keyboard
+  // and a new search scroll: a result under the pointer, or one that others push along, stays put.
+  const [activeSearchResult, setActiveSearchResult] = useState<{
+    readonly key: string | null;
+    readonly index: number;
+    readonly reveal: boolean;
+  }>({ key: null, index: 0, reveal: false });
+  const setActiveSearchResultKey = useCallback(
+    (key: string | null, index = 0) => setActiveSearchResult({ key, index, reveal: true }),
+    [],
+  );
+  const pointAtSearchResult = useCallback(
+    (key: string | null, index: number) =>
+      setActiveSearchResult((current) =>
+        current.key === key ? current : { key, index, reveal: false },
+      ),
+    [],
+  );
   const isSearchingThreads = threadSearchQuery.trim().length > 0;
   const isShowingThreadResults = isSearchingThreads || quickFilter !== "all";
   const toggleNeedsYouFilter = useCallback(() => {
     setQuickFilter((filter) => (filter === "needs-you" ? "all" : "needs-you"));
     setActiveSearchResultKey(null);
     setSearchVisibleCount(SESSION_LIST_INITIAL_COUNT);
-  }, []);
+  }, [setActiveSearchResultKey]);
   const archivedSearchThreads = useMemo(
     () =>
       keepList.archived(
@@ -4667,10 +4826,30 @@ export default memo(function Sidebar() {
         threadLastVisitedAtById,
         discordMode,
         // An old failure stops needing you as time passes, so this counts again every minute.
-        Date.parse(`${nowMinute}:00.000Z`),
+        attentionNow,
       ),
-    [searchableThreads, quickFilter, threadLastVisitedAtById, discordMode, nowMinute],
+    [searchableThreads, quickFilter, threadLastVisitedAtById, discordMode, attentionNow],
   );
+  // The bell must not say that nothing needs you when only the chosen tab or computer has nothing.
+  const listLeavesChatsOut = selectedChatTab !== ALL_CHATS_TAB || selectedMachineId !== "all";
+  const needsYouElsewhere = useMemo(() => {
+    if (!listLeavesChatsOut) return 0;
+    const all = filterSidebarThreads(
+      v2VisibleThreads,
+      "all",
+      threadLastVisitedAtById,
+      discordMode,
+      attentionNow,
+    ).needsYouCount;
+    return Math.max(0, all - quickFilterResult.needsYouCount);
+  }, [
+    listLeavesChatsOut,
+    v2VisibleThreads,
+    threadLastVisitedAtById,
+    discordMode,
+    attentionNow,
+    quickFilterResult.needsYouCount,
+  ]);
   const threadSearchResults = useMemo(() => {
     if (!isSearchingThreads)
       return quickFilter === "all" ? EMPTY_THREADS : quickFilterResult.threads;
@@ -4725,11 +4904,18 @@ export default memo(function Sidebar() {
       ),
     [threadSearchResults],
   );
-  const activeSearchResultIndex = Math.max(
-    0,
-    threadSearchResultKeys.indexOf(activeSearchResultKey ?? ""),
-  );
-  const selectedSearchResultKey = threadSearchResultKeys[activeSearchResultIndex];
+  const shownSearchResultIndex = threadSearchResultKeys.indexOf(activeSearchResult.key ?? "");
+  // A highlighted result that leaves hands over to the one that took its place, not to the first.
+  const activeSearchResultIndex =
+    shownSearchResultIndex !== -1
+      ? shownSearchResultIndex
+      : Math.max(0, Math.min(activeSearchResult.index, threadSearchResultKeys.length - 1));
+  if (
+    activeSearchResult.key !== null &&
+    shownSearchResultIndex === -1 &&
+    threadSearchResultKeys.length > 0
+  )
+    pointAtSearchResult(threadSearchResultKeys[activeSearchResultIndex]!, activeSearchResultIndex);
   // A quick filter's results keep the list's sections when it shows a pinned chat.
   const filterShowsSectionHeads =
     quickFilter !== "all" &&
@@ -4754,12 +4940,22 @@ export default memo(function Sidebar() {
     sidebarVisible,
     visibleThreadSearchResults,
   ]);
+  const highlightSearchResult = useStableCallback((index: number) =>
+    pointAtSearchResult(threadSearchResultKeys[index] ?? null, index),
+  );
+  const revealSearchResult = useCallback(
+    (index: number) =>
+      document
+        .getElementById(`sidebar-thread-search-result-${index}`)
+        ?.scrollIntoView({ block: "nearest" }),
+    [],
+  );
+  // One the keyboard chose stays in view when others push it along.
+  const followedSearchIndex = activeSearchResult.key === null ? 0 : activeSearchResultIndex;
   useEffect(() => {
-    if (!isShowingThreadResults || selectedSearchResultKey === undefined) return;
-    document
-      .getElementById(`sidebar-thread-search-result-${activeSearchResultIndex}`)
-      ?.scrollIntoView({ block: "nearest" });
-  }, [activeSearchResultIndex, isShowingThreadResults, selectedSearchResultKey]);
+    if (isShowingThreadResults && activeSearchResult.reveal)
+      revealSearchResult(followedSearchIndex);
+  }, [activeSearchResult, followedSearchIndex, isShowingThreadResults, revealSearchResult]);
 
   // Arm a timeout for the earliest upcoming wake so the shelf empties the
   // moment a snooze expires instead of on the next minute tick. Sorted
@@ -4774,28 +4970,29 @@ export default memo(function Sidebar() {
     // fires immediately, turning a far-future wake (event-condition snoozes
     // synced from elsewhere) into a tight re-arm loop. Clamped, the timer
     // just re-arms every ~24.8 days until the wake is in range.
-    const delayMs = Math.min(Math.max(0, nextWakeAtMs - Date.now()) + 50, 2_147_483_647);
+    // Each tick arms the next one, also when it found the same chats still asleep (a clamped
+    // wait, or a clock that was set back).
+    const nowMs = Date.parse(snoozeClockAt(snoozeWakeTick));
+    const delayMs = Math.min(Math.max(0, nextWakeAtMs - nowMs) + 50, 2_147_483_647);
     const id = window.setTimeout(() => bumpSnoozeWakeTick((tick) => tick + 1), delayMs);
     return () => window.clearTimeout(id);
-  }, [snoozedThreads]);
+  }, [snoozedThreads, snoozeWakeTick]);
 
   // The session list renders in pages: history shouldn't cost a row for
-  // every thread ever started. Threads with a turn in flight sort first, and
-  // the open thread is always kept, so neither can hide under "Show more".
+  // every thread ever started. Threads at work or asking, and the open one,
+  // are always kept, so none of them can hide under "Show more" (an old
+  // approval sorts below every newer unread reply).
   const [sessionVisibleCount, setSessionVisibleCount] = useState(SESSION_LIST_INITIAL_COUNT);
   const visibleActiveThreads = useMemo(() => {
     if (activeThreads.length <= sessionVisibleCount) return activeThreads;
-    const visible = activeThreads.slice(0, sessionVisibleCount);
-    if (routeThreadKey !== null) {
-      const routeThread = activeThreads
-        .slice(sessionVisibleCount)
-        .find(
-          (thread) =>
-            scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) === routeThreadKey,
-        );
-      if (routeThread !== undefined) visible.push(routeThread);
-    }
-    return visible;
+    const kept = activeThreads
+      .slice(sessionVisibleCount)
+      .filter(
+        (thread) =>
+          isSidebarSessionBusy(thread) ||
+          scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) === routeThreadKey,
+      );
+    return [...activeThreads.slice(0, sessionVisibleCount), ...kept];
   }, [activeThreads, routeThreadKey, sessionVisibleCount]);
   const hiddenSessionCount = activeThreads.length - visibleActiveThreads.length;
   const showMoreSessions = useCallback(
@@ -4953,22 +5150,62 @@ export default memo(function Sidebar() {
     threadLastVisitedAtById,
     presentationById,
   ]);
+  // While the list's order is held, a box also stays in the group it was shown in.
+  const [heldBoxGroups, setHeldBoxGroups] = useState<ReadonlyMap<string, SessionBoxGroup> | null>(
+    null,
+  );
   const sessionBoxes = useMemo(() => {
     if (sidebarLayout !== "boxes") return null;
     const byKey = boxPresentations;
-    const groups = { needsYou: [], working: [], recent: [] } as Record<
-      "needsYou" | "working" | "recent",
-      Array<{ thread: EnvironmentThreadShell; box: SessionBoxPresentation; updatedAt: string }>
-    >;
+    const groups: Record<
+      SessionBoxGroup,
+      Array<{
+        key: string;
+        thread: EnvironmentThreadShell;
+        box: SessionBoxPresentation;
+        updatedAt: string;
+      }>
+    > = { needsYou: [], working: [], recent: [] };
     for (const thread of [...visibleActiveThreads, ...workingThreads]) {
-      const box = byKey.get(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)))!;
+      const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+      const box = byKey.get(key)!;
       const group =
-        box.tone === "asking" ? "needsYou" : box.tone === "working" ? "working" : "recent";
-      groups[group].push({ thread, box, updatedAt: thread.updatedAt });
+        heldBoxGroups?.get(key) ??
+        (chatNeedsYou(thread, threadLastVisitedAtById[key], attentionNow)
+          ? "needsYou"
+          : box.tone === "working"
+            ? "working"
+            : "recent");
+      groups[group].push({ key, thread, box, updatedAt: thread.updatedAt });
     }
-    for (const group of Object.values(groups)) group.sort(compareSessionBoxes);
-    return { byKey, groups };
-  }, [sidebarLayout, boxPresentations, visibleActiveThreads, workingThreads]);
+    const shown = new Map<string, SessionBoxGroup>();
+    for (const group of ["needsYou", "working", "recent"] as const) {
+      groups[group].sort(compareSessionBoxes);
+      if (heldBoxGroups)
+        groups[group] = holdSidebarOrder(
+          groups[group],
+          [...heldBoxGroups.keys()],
+          ({ key }) => key,
+        );
+      for (const { key } of groups[group]) shown.set(key, group);
+    }
+    return { byKey, groups, shown };
+  }, [
+    sidebarLayout,
+    boxPresentations,
+    heldBoxGroups,
+    visibleActiveThreads,
+    workingThreads,
+    threadLastVisitedAtById,
+    attentionNow,
+  ]);
+  const shownBoxGroups = heldActiveOrder === null ? null : (sessionBoxes?.shown ?? null);
+  if (
+    shownBoxGroups === null
+      ? heldBoxGroups !== null
+      : [...shownBoxGroups.keys()].some((key) => !heldBoxGroups?.has(key))
+  )
+    setHeldBoxGroups(shownBoxGroups);
 
   const { groups: discordGroups, sections: discordSections } = useMemo(() => {
     const sections = new Map<string, SidebarSection>();
@@ -4983,7 +5220,7 @@ export default memo(function Sidebar() {
     append(visibleActiveThreads, "active");
     append(workingThreads, "working");
     append(snoozedThreads, "snoozed");
-    append(settledThreads.slice(0, settledVisibleCount), "settled");
+    append(visibleSettledThreads, "settled");
     return {
       sections,
       groups: groupDiscordChannels(
@@ -4997,18 +5234,28 @@ export default memo(function Sidebar() {
     visibleActiveThreads,
     workingThreads,
     snoozedThreads,
-    settledThreads,
-    settledVisibleCount,
+    visibleSettledThreads,
     machineEnvironments,
     machineForThread,
   ]);
-  const discordOrderedThreads = useMemo(
+  // A collapsed group keeps the row of the open chat, as the list's shelves do.
+  const discordRows = useMemo(
     () =>
-      [...discordGroups].flatMap(([machine, entries]) =>
-        collapsedDiscordCategories.includes(`${selectedChatTab}:${machine}`) ? [] : entries,
+      new Map(
+        [...discordGroups].map(([machine, entries]) => [
+          machine,
+          collapsedDiscordCategories.includes(`${selectedChatTab}:${machine}`)
+            ? entries.filter(
+                (thread) =>
+                  scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) ===
+                  routeThreadKey,
+              )
+            : entries,
+        ]),
       ),
-    [discordGroups, collapsedDiscordCategories, selectedChatTab],
+    [discordGroups, collapsedDiscordCategories, routeThreadKey, selectedChatTab],
   );
+  const discordOrderedThreads = useMemo(() => [...discordRows.values()].flat(), [discordRows]);
   const machineThreads = useMemo(
     () =>
       threads.filter(
@@ -5022,11 +5269,18 @@ export default memo(function Sidebar() {
       ),
     [threads, selectedChatTab, chatTabViews],
   );
-  const machineCounts = useMemo(
-    () =>
-      machineAttentionCounts(machineThreads, threadLastVisitedAtById, undefined, machineForThread),
-    [machineThreads, machineForThread, threadLastVisitedAtById],
-  );
+  // Chats, as "Needs you" beside this menu counts them; a subagent's request is its lead's.
+  const machineCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const thread of filterSidebarV2VisibleThreads(machineThreads, null)) {
+      const visitedAt =
+        threadLastVisitedAtById[scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))];
+      if (!chatNeedsYou(thread, visitedAt, attentionNow)) continue;
+      const machine = machineForThread(thread);
+      counts.set(machine, (counts.get(machine) ?? 0) + 1);
+    }
+    return counts;
+  }, [machineThreads, machineForThread, attentionNow, threadLastVisitedAtById]);
   const threadMachineIds = useMemo(
     () =>
       keepList.machineIds([
@@ -5049,7 +5303,7 @@ export default memo(function Sidebar() {
           unread: machineThreads.some(
             (thread) =>
               machineForThread(thread) === environment.environmentId &&
-              threadIsUnread(thread, threadLastVisitedAtById),
+              threadIsUnread(thread, threadLastVisitedAtById, attentionNow),
           ),
         })),
       ),
@@ -5062,6 +5316,7 @@ export default memo(function Sidebar() {
       machineThreads,
       machineForThread,
       threadLastVisitedAtById,
+      attentionNow,
     ],
   );
   const discordServerViews = useMemo(
@@ -5079,9 +5334,12 @@ export default memo(function Sidebar() {
   const terminalMachine = machines.find((machine) => machine.id === terminalEnvironmentId);
   const terminalConfig =
     terminalEnvironmentId === null ? undefined : serverConfigs.get(terminalEnvironmentId);
-  const machineFilterIds = new Set(
-    showingTerminalSessions ? machines.map((machine) => machine.id) : threadMachineIds,
-  );
+  // The picked computer stays in the menu when it has no chat here (another tab, its last chat
+  // archived), or the list would be empty with no way back.
+  const machineFilterIds = new Set<string>([
+    ...(showingTerminalSessions ? machines.map((machine) => machine.id) : threadMachineIds),
+    ...(selectedMachineId === "all" ? [] : [selectedMachineId]),
+  ]);
   const showMachineFilter = machineFilterVisible(
     [...machineFilterIds].map((environmentId) => ({ environmentId })),
   );
@@ -5164,6 +5422,15 @@ export default memo(function Sidebar() {
   // identities would give every row a fresh callback prop on each shell
   // event and defeat row memoization during streaming.
   const threadByKeyRef = useCommittedRef(threadByKey);
+  // A filter or a search also draws chats the list keeps folded away: a closed shelf, past its
+  // last page, the archive. A row's own actions look its chat up here.
+  const findRowThread = useStableCallback(
+    (threadKey: string) =>
+      threadByKey.get(threadKey) ??
+      searchableThreads.find(
+        (thread) => scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) === threadKey,
+      ),
+  );
   // handleNewThread is inherently unstable (depends on the projects list);
   // a ref keeps it out of attemptSettle's dependency array.
   const handleNewThreadRef = useCommittedRef(newThreadContext.handleNewThread);
@@ -5200,6 +5467,8 @@ export default memo(function Sidebar() {
   }, [keybindings, orderedThreadKeys]);
   const { showThreadJumpHints: showJumpHints, updateThreadJumpHintsVisibility } =
     useThreadJumpHintVisibility();
+  // Rows keep their places while their numbers show, so the one you read is the one you open.
+  useEffect(() => orderHoldRef.current?.setScrollGate(showJumpHints), [showJumpHints]);
 
   // Settled threads are live shells, so opening one is plain navigation:
   // history stays readable without un-settling, and sending a message or
@@ -5274,7 +5543,7 @@ export default memo(function Sidebar() {
     setQuickFilter("all");
     setActiveSearchResultKey(null);
     setSearchVisibleCount(SESSION_LIST_INITIAL_COUNT);
-  }, [rememberThreadSearch]);
+  }, [rememberThreadSearch, setActiveSearchResultKey]);
   const selectThreadSearchResult = useCallback(
     (thread: EnvironmentThreadShell | EnvironmentThreadSearchMatch) => {
       rememberThreadSearch();
@@ -5327,7 +5596,10 @@ export default memo(function Sidebar() {
       if (navigation !== null) {
         event.preventDefault();
         setSearchVisibleCount(navigation.visibleCount);
-        setActiveSearchResultKey(threadSearchResultKeys[navigation.index] ?? null);
+        setActiveSearchResultKey(
+          threadSearchResultKeys[navigation.index] ?? null,
+          navigation.index,
+        );
         return;
       }
       if (event.key === "Enter") {
@@ -5342,6 +5614,7 @@ export default memo(function Sidebar() {
       isShowingThreadResults,
       rememberThreadSearch,
       selectThreadSearchResult,
+      setActiveSearchResultKey,
       threadSearchResults,
       threadSearchResultKeys,
       visibleThreadSearchResults.length,
@@ -5378,20 +5651,12 @@ export default memo(function Sidebar() {
           return;
         }
         if (resolution.action === "noop") return;
-        const result = await updateThreadMetadata({
-          environmentId: threadRef.environmentId,
-          input: { threadId: threadRef.threadId, title: resolution.title },
-        });
-        if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-          const error = squashAtomCommandFailure(result);
-          toastManager.add(
-            stackedThreadToast({
-              type: "error",
-              title: "Failed to rename chat",
-              description: error instanceof Error ? error.message : "An error occurred.",
-            }),
-          );
-        }
+        await renameOrOfferAgain(() =>
+          updateThreadMetadata({
+            environmentId: threadRef.environmentId,
+            input: { threadId: threadRef.threadId, title: resolution.title },
+          }),
+        );
       })();
     },
     [updateThreadMetadata],
@@ -5440,31 +5705,44 @@ export default memo(function Sidebar() {
       if (routeThreadKeyRef.current !== threadKey) return null;
       const shell = threadByKeyRef.current.get(threadKey);
       const orderedKeys = orderedThreadKeysRef.current;
-      const settledKeys = settledThreadKeysRef.current;
-      const snoozedKeys = snoozedThreadKeysRef.current;
-      const currentIndex = orderedKeys.indexOf(threadKey);
-      const nextCardKey =
-        currentIndex === -1
-          ? null
-          : ([...orderedKeys.slice(currentIndex + 1), ...orderedKeys.slice(0, currentIndex)].find(
-              (key) => !settledKeys.has(key) && !snoozedKeys.has(key) && !coParkingKeys?.has(key),
-            ) ?? null);
-      const nextThread = nextCardKey ? threadByKeyRef.current.get(nextCardKey) : null;
-      return nextThread
-        ? () => navigateToThread(scopeThreadRef(nextThread.environmentId, nextThread.id))
-        : shell
-          ? () =>
-              void handleNewThreadRef.current(scopeProjectRef(shell.environmentId, shell.projectId))
-          : () => void router.navigate({ to: "/" });
+      const besideKey = splitSecondaryThreadKeyRef.current;
+      // Looked up when the park lands: on a slow line the next chat may be put away by then too.
+      return () => {
+        const pending = pendingActionsStore.snapshot();
+        const nextKey = nextThreadKeyAfterPark({
+          orderedKeys,
+          parkedKey: threadKey,
+          besideKey,
+          isPutAway: (key) => {
+            const ref = parseScopedThreadKey(key);
+            const action = pending.get(key)?.action;
+            return (
+              settledThreadKeysRef.current.has(key) ||
+              snoozedThreadKeysRef.current.has(key) ||
+              coParkingKeys?.has(key) === true ||
+              action === "settle" ||
+              action === "snooze" ||
+              (ref !== null && readThreadShell(ref)?.archivedAt !== null)
+            );
+          },
+        });
+        const nextRef = nextKey === null ? null : parseScopedThreadKey(nextKey);
+        if (nextRef) void navigateToThread(nextRef);
+        else if (shell)
+          void handleNewThreadRef.current(scopeProjectRef(shell.environmentId, shell.projectId));
+        else void router.navigate({ to: "/" });
+      };
     },
     [
       handleNewThreadRef,
       navigateToThread,
       orderedThreadKeysRef,
+      pendingActionsStore,
       routeThreadKeyRef,
       router,
       settledThreadKeysRef,
       snoozedThreadKeysRef,
+      splitSecondaryThreadKeyRef,
       threadByKeyRef,
     ],
   );
@@ -5491,7 +5769,7 @@ export default memo(function Sidebar() {
               toastManager.add(
                 stackedThreadToast({
                   type: "error",
-                  title: "Failed to settle chat",
+                  title: "Could not settle chat",
                   description: error instanceof Error ? error.message : "An error occurred.",
                 }),
               );
@@ -5533,12 +5811,12 @@ export default memo(function Sidebar() {
     (threadKeys: readonly string[]) => {
       const coSettlingKeys = new Set(threadKeys);
       for (const threadKey of threadKeys) {
-        const thread = threadByKeyRef.current.get(threadKey);
+        const thread = findRowThread(threadKey);
         if (!thread || thread.settledOverride === "settled") continue;
         attemptSettle(scopeThreadRef(thread.environmentId, thread.id), { coSettlingKeys });
       }
     },
-    [attemptSettle, threadByKeyRef],
+    [attemptSettle, findRowThread],
   );
   const attemptUnsettle = useCallback(
     (threadRef: ScopedThreadRef) => {
@@ -5551,7 +5829,7 @@ export default memo(function Sidebar() {
           toastManager.add(
             stackedThreadToast({
               type: "error",
-              title: "Failed to un-settle chat",
+              title: "Could not un-settle chat",
               description: error instanceof Error ? error.message : "An error occurred.",
             }),
           );
@@ -5571,7 +5849,7 @@ export default memo(function Sidebar() {
           toastManager.add(
             stackedThreadToast({
               type: "error",
-              title: "Failed to wake chat",
+              title: "Could not wake chat",
               description: error instanceof Error ? error.message : "An error occurred.",
             }),
           );
@@ -5632,12 +5910,15 @@ export default memo(function Sidebar() {
     const key = contextDragKeyRef.current;
     if (key === null) return [];
     const selected = useThreadSelectionStore.getState().selectedThreadKeys;
-    const keys = selected.has(key) ? [...selected] : [key];
+    // As in the right-click menu: a selection can outlive its rows, and only what is drawn goes.
+    const keys = selected.has(key)
+      ? [...selected].filter((candidate) => threadByKeyRef.current.has(candidate))
+      : [key];
     return keys.flatMap((candidate) => {
       const ref = parseScopedThreadKey(candidate);
       return ref ? [ref] : [];
     });
-  }, []);
+  }, [threadByKeyRef]);
   const pointerOutsideThreadList = useCallback((point: { x: number; y: number }) => {
     const bounds = threadListRef.current?.getBoundingClientRect();
     return bounds !== undefined && (point.x < bounds.left || point.x > bounds.right);
@@ -5658,12 +5939,12 @@ export default memo(function Sidebar() {
         return false;
       }
       const threads = contextDragThreads();
-      const title =
-        threadByKeyRef.current.get(contextDragKeyRef.current ?? "")?.title.trim() || "Chat";
-      moveThreadContextDragGhost(point, { title, count: threads.length });
+      const dragged = threadByKeyRef.current.get(contextDragKeyRef.current ?? "");
+      const title = dragged ? privateLabel("Chat", dragged.id, dragged.title.trim()) : "";
+      moveThreadContextDragGhost(point, { title: title || "Chat", count: threads.length });
       return true;
     },
-    [contextDragThreads, pointerOutsideThreadList, threadByKeyRef],
+    [contextDragThreads, pointerOutsideThreadList, privateLabel, threadByKeyRef],
   );
   const dropThreadContextDrag = useCallback(
     (point: { x: number; y: number }) => {
@@ -5728,7 +6009,7 @@ export default memo(function Sidebar() {
       const originKey = scopedThreadKey(threadRef);
       const originSection = sectionByThreadKeyRef.current.get(originKey);
       const canApply = (key: string) => {
-        const thread = threadByKeyRef.current.get(key);
+        const thread = findRowThread(key);
         const capabilities =
           thread && serverConfigs.get(thread.environmentId)?.environment.capabilities;
         return (
@@ -5744,7 +6025,10 @@ export default memo(function Sidebar() {
       const sweepTo = (key: string | null) => {
         if (key === null || key === targetKey) return;
         targetKey = key;
-        sweptKeys = resolveSidebarSweepKeys(orderedThreadKeysRef.current, originKey, key, canApply);
+        sweptKeys =
+          key === originKey
+            ? [key].filter(canApply)
+            : resolveSidebarSweepKeys(orderedThreadKeysRef.current, originKey, key, canApply);
         setActionSweep({ action, keys: new Set(sweptKeys) });
       };
       dragSensorRef.current = new SidebarPointerSensor({
@@ -5906,7 +6190,7 @@ export default memo(function Sidebar() {
           toastManager.add(
             stackedThreadToast({
               type: "error",
-              title: "Failed to pin chat",
+              title: "Could not pin chat",
               description: error instanceof Error ? error.message : "An error occurred.",
             }),
           );
@@ -5928,7 +6212,7 @@ export default memo(function Sidebar() {
           toastManager.add(
             stackedThreadToast({
               type: "error",
-              title: "Failed to unpin chat",
+              title: "Could not unpin chat",
               description: error instanceof Error ? error.message : "An error occurred.",
             }),
           );
@@ -6299,7 +6583,7 @@ export default memo(function Sidebar() {
           case "settle": {
             settlingThreadKeysRef.current.add(activeKey);
             const navigateAfterSettle = planForwardNavigation(activeKey);
-            const settled = await run(settleThread(threadRef), "Failed to settle chat").finally(
+            const settled = await run(settleThread(threadRef), "Could not settle chat").finally(
               () => settlingThreadKeysRef.current.delete(activeKey),
             );
             setOptimisticDrop((current) =>
@@ -6320,13 +6604,13 @@ export default memo(function Sidebar() {
           }
           case "move-active":
             // The drag expresses unpin intent; button/menu confirmation is unchanged.
-            if (plan.unpin && !(await run(unpinThread(threadRef), "Failed to unpin chat"))) return;
+            if (plan.unpin && !(await run(unpinThread(threadRef), "Could not unpin chat"))) return;
             if (
               plan.unsettle &&
-              !(await run(unsettleThread(threadRef), "Failed to un-settle chat"))
+              !(await run(unsettleThread(threadRef), "Could not un-settle chat"))
             )
               return;
-            if (plan.unsnooze && !(await run(unsnoozeThread(threadRef), "Failed to wake chat")))
+            if (plan.unsnooze && !(await run(unsnoozeThread(threadRef), "Could not wake chat")))
               return;
             break;
           case "pin":
@@ -6336,7 +6620,7 @@ export default memo(function Sidebar() {
                   threadRef,
                   plan.orderKey === undefined ? {} : { orderKey: plan.orderKey },
                 ),
-                "Failed to pin chat",
+                "Could not pin chat",
               ))
             )
               return;
@@ -6356,8 +6640,8 @@ export default memo(function Sidebar() {
                 assignment.orderKey,
               ),
               plan.kind === "move-active"
-                ? "Failed to reorder active chats"
-                : "Failed to reorder pinned chats",
+                ? "Could not reorder active chats"
+                : "Could not reorder pinned chats",
             ))
           )
             return;
@@ -6453,7 +6737,7 @@ export default memo(function Sidebar() {
           toastManager.add(
             stackedThreadToast({
               type: "error",
-              title: "Failed to snooze chat",
+              title: "Could not snooze chat",
               description:
                 outcome.error instanceof Error ? outcome.error.message : "An error occurred.",
             }),
@@ -6515,6 +6799,12 @@ export default memo(function Sidebar() {
       const unpinMenuItem = buildBulkUnpinContextMenuItem({
         pinnedCount: pinnedSelectedThreads.length,
       });
+      // The menu and the question name these chats, so the action takes every one that still
+      // exists, wherever the list has put it meanwhile.
+      const readSelected = (threadKey: string) => {
+        const threadRef = parseScopedThreadKey(threadKey);
+        return threadRef === null ? null : readThreadShell(threadRef);
+      };
       const snoozePresets = resolveSnoozePresets(new Date(), timestampFormat);
       const tabMenuItem = chatTabMenuFor(selectedThreads, count);
       const clicked = await settlePromise(() =>
@@ -6592,9 +6882,7 @@ export default memo(function Sidebar() {
             ? regeneratableTitleThreads
             : clicked.value === "settle"
               ? settlingThreads.flatMap((thread) => {
-                  const current = threadByKeyRef.current.get(
-                    scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
-                  );
+                  const current = readThreadShell(scopeThreadRef(thread.environmentId, thread.id));
                   return current && current.settledOverride !== "settled" ? [current] : [];
                 })
               : selectedThreads;
@@ -6631,8 +6919,8 @@ export default memo(function Sidebar() {
                 type: "error",
                 title:
                   snoozedThreadRefs.length > 0
-                    ? `Failed to snooze ${failures.length} chat${failures.length === 1 ? "" : "s"}`
-                    : "Failed to snooze chats",
+                    ? `Could not snooze ${failures.length} chat${failures.length === 1 ? "" : "s"}`
+                    : "Could not snooze chats",
                 description:
                   firstError instanceof Error ? firstError.message : "An error occurred.",
               }),
@@ -6661,7 +6949,7 @@ export default memo(function Sidebar() {
             toastManager.add(
               stackedThreadToast({
                 type: "error",
-                title: "Failed to regenerate chat titles",
+                title: "Could not regenerate chat titles",
                 description: error instanceof Error ? error.message : "An error occurred.",
               }),
             );
@@ -6682,7 +6970,7 @@ export default memo(function Sidebar() {
       }
       if (clicked.value === "mark-unread") {
         for (const threadKey of threadKeys) {
-          const thread = threadByKeyRef.current.get(threadKey);
+          const thread = readSelected(threadKey);
           if (thread) markThreadUnread(scopeThreadRef(thread.environmentId, thread.id));
         }
         clearSelection();
@@ -6695,6 +6983,9 @@ export default memo(function Sidebar() {
             [
               `Delete ${count} chat${count === 1 ? "" : "s"}?`,
               "Their conversations are deleted. This can’t be undone.",
+              ...unfinishedSubagentsLoss(
+                threadKeys.flatMap((threadKey) => threadByKeyRef.current.get(threadKey) ?? []),
+              ),
             ].join("\n"),
             { variant: "destructive" },
           ),
@@ -6704,7 +6995,7 @@ export default memo(function Sidebar() {
       if (
         !checkThreadOperations(
           threadKeys.flatMap((threadKey) => {
-            const thread = threadByKeyRef.current.get(threadKey);
+            const thread = readSelected(threadKey);
             return thread ? [thread] : [];
           }),
         )
@@ -6713,10 +7004,11 @@ export default memo(function Sidebar() {
       const { deletedThreadKeys, firstFailure } = await deleteSelectedThreadEntries({
         entries: threadKeys.map((threadKey) => ({ threadKey })),
         delete: async ({ threadKey }, deletedThreadKeys) => {
-          const thread = threadByKeyRef.current.get(threadKey);
+          const thread = readSelected(threadKey);
           if (!thread) return null;
           return deleteThread(scopeThreadRef(thread.environmentId, thread.id), {
             deletedThreadKeys,
+            leavingThreadKeys: new Set(threadKeys),
           });
         },
       });
@@ -6725,7 +7017,7 @@ export default memo(function Sidebar() {
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: "Failed to delete chats",
+            title: "Could not delete chats",
             description: firstError instanceof Error ? firstError.message : "An error occurred.",
           }),
         );
@@ -6802,8 +7094,10 @@ export default memo(function Sidebar() {
           await handleMultiSelectContextMenu(position);
           return;
         }
-        const thread = threadByKeyRef.current.get(threadKey);
+        const thread = findRowThread(threadKey);
         if (!thread) return;
+        // As in its row: an archived chat is neither settled, snoozed nor pinned.
+        const isArchived = thread.archivedAt !== null;
         const threadWorkspacePath =
           thread.worktreePath ??
           projectByKey.get(`${thread.environmentId}:${thread.projectId}`)?.workspaceRoot ??
@@ -6839,6 +7133,7 @@ export default memo(function Sidebar() {
           ) ?? null;
         const actionItems = buildThreadActionMenuItems({
           canOperate: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
+          operateRefusal: readOperateRefusal(threadRef.environmentId),
           branch: thread.branch ?? null,
           projectFilter: null,
           hasProject: projectDisplayNameByKeyRef.current.has(
@@ -6853,17 +7148,17 @@ export default memo(function Sidebar() {
           isRegeneratingTitle,
           isRunning: !threadRuntimeCanArchive(thread.runtime),
           supports: {
-            settlement: supportsSettlement,
-            autoSettleOptOut: supportsAutoSettleOptOut,
-            snooze: supportsSnooze,
+            settlement: supportsSettlement && !isArchived,
+            autoSettleOptOut: supportsAutoSettleOptOut && !isArchived,
+            snooze: supportsSnooze && !isArchived,
             muting:
               thread.lineage.relationshipToParent !== "subagent" &&
               readEnvironmentSupportsNotificationMute(thread.environmentId),
-            pinning: supportsPinning,
+            pinning: supportsPinning && !isArchived,
             titleRegeneration: supportsTitleRegeneration,
           },
           snoozePresets,
-        });
+        }).filter((item) => !isArchived || item.id !== "archive");
         // "Move to tab" closes the group of actions that change where the chat sits.
         const tabItem = chatTabMenuFor([thread]);
         const renameAt = actionItems.findIndex((item) => item.id === "rename");
@@ -6887,10 +7182,7 @@ export default memo(function Sidebar() {
               serverEnvironment.threadLinksCommand.permissionAtom(thread.environmentId),
             ),
           localPeerLabel: (peerThreadId) => {
-            const peer =
-              threadByKeyRef.current.get(
-                scopedThreadKey(scopeThreadRef(thread.environmentId, peerThreadId)),
-              ) ?? null;
+            const peer = readThreadShell(scopeThreadRef(thread.environmentId, peerThreadId));
             return peer === null ? null : privateLabel("Chat", peer.id, peer.title);
           },
         }) as unknown as ReadonlyArray<ContextMenuItem<LinkMenuItemId>>;
@@ -7053,7 +7345,7 @@ export default memo(function Sidebar() {
               toastManager.add(
                 stackedThreadToast({
                   type: "error",
-                  title: "Failed to update auto-settle",
+                  title: "Could not update auto-settle",
                   description: error instanceof Error ? error.message : "An error occurred.",
                 }),
               );
@@ -7072,7 +7364,7 @@ export default memo(function Sidebar() {
               toastManager.add(
                 stackedThreadToast({
                   type: "error",
-                  title: mute ? "Failed to mute notifications" : "Failed to unmute notifications",
+                  title: mute ? "Could not mute notifications" : "Could not unmute notifications",
                   description: error instanceof Error ? error.message : "An error occurred.",
                 }),
               );
@@ -7093,7 +7385,7 @@ export default memo(function Sidebar() {
               toastManager.add(
                 stackedThreadToast({
                   type: "error",
-                  title: "Failed to regenerate chat title",
+                  title: "Could not regenerate chat title",
                   description: error instanceof Error ? error.message : "An error occurred.",
                 }),
               );
@@ -7145,8 +7437,8 @@ export default memo(function Sidebar() {
                 stackedThreadToast({
                   type: "error",
                   title: didArchive
-                    ? "Chat archived, but navigation failed"
-                    : "Failed to archive chat",
+                    ? "The chat was archived, but the next one could not be opened"
+                    : "Could not archive chat",
                   description: error instanceof Error ? error.message : "An error occurred.",
                 }),
               );
@@ -7158,10 +7450,7 @@ export default memo(function Sidebar() {
             if (confirmThreadDelete) {
               const confirmed = await settlePromise(() =>
                 api.dialogs.confirm(
-                  [
-                    `Delete chat “${privateLabel("Chat", thread.id, thread.title)}”?`,
-                    "The whole conversation is deleted. This can’t be undone.",
-                  ].join("\n"),
+                  chatDeletionQuestion(privateLabel("Chat", thread.id, thread.title), thread),
                   { variant: "destructive" },
                 ),
               );
@@ -7173,7 +7462,7 @@ export default memo(function Sidebar() {
               toastManager.add(
                 stackedThreadToast({
                   type: "error",
-                  title: "Failed to delete chat",
+                  title: "Could not delete chat",
                   description: error instanceof Error ? error.message : "An error occurred.",
                 }),
               );
@@ -7842,12 +8131,9 @@ export default memo(function Sidebar() {
                                   "flex w-full cursor-pointer flex-col gap-1 rounded-lg px-2.5 py-2 text-left text-sm hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                                   activeSearchResultIndex === index && "bg-sidebar-row-hover",
                                 )}
-                                onFocus={() =>
-                                  setActiveSearchResultKey(threadSearchResultKeys[index] ?? null)
-                                }
-                                onMouseEnter={() =>
-                                  setActiveSearchResultKey(threadSearchResultKeys[index] ?? null)
-                                }
+                                onFocus={() => highlightSearchResult(index)}
+                                // Not on enter: the arrow keys scroll rows under a resting pointer.
+                                onMouseMove={() => highlightSearchResult(index)}
                                 onKeyDown={handleThreadSearchKeyDown}
                                 onClick={() => selectThreadSearchResult(thread)}
                               >
@@ -7879,29 +8165,28 @@ export default memo(function Sidebar() {
                           scopeThreadRef(thread.environmentId, thread.id),
                         );
                         const section = resultSectionByKey.get(threadKey) ?? "archived";
-                        return renderThreadRowInner(
-                          thread,
-                          section,
-                          rowFacts(thread, section),
-                          undefined,
-                          undefined,
-                          {
-                            id: `sidebar-thread-search-result-${index}`,
-                            index,
-                            count: threadSearchResults.length,
-                            highlighted: activeSearchResultIndex === index,
-                            query: threadSearchQuery,
-                            match:
+                        return (
+                          <SearchResultRow
+                            key={threadKey}
+                            thread={thread}
+                            section={section}
+                            index={index}
+                            count={threadSearchResults.length}
+                            highlighted={activeSearchResultIndex === index}
+                            query={threadSearchQuery}
+                            match={
                               threadSearchMatchByKey.get(
                                 threadSearchMatchKey({
                                   environmentId: thread.environmentId,
                                   threadId: thread.id,
                                 }),
-                              ) ?? null,
-                            onHighlight: () =>
-                              setActiveSearchResultKey(threadSearchResultKeys[index] ?? null),
-                            onSelect: () => selectThreadSearchResult(thread),
-                          },
+                              ) ?? null
+                            }
+                            onHighlight={highlightSearchResult}
+                            onSelect={selectThreadSearchResult}
+                            render={renderThreadRowInner}
+                            {...rowFacts(thread, section)}
+                          />
                         );
                       })();
                       return head === null
@@ -7946,19 +8231,20 @@ export default memo(function Sidebar() {
               ) : (
                 <div className="flex flex-col items-center gap-2 px-2 py-6">
                   <p role="status" className="text-center text-xs text-sidebar-muted-foreground">
-                    {threadSearch.isPending
-                      ? "Searching chat messages…"
-                      : threadSearch.failed
-                        ? "Couldn't search messages"
-                        : threadSearch.pagination
-                          ? "No matching chats yet"
-                          : isSearchingThreads
-                            ? "No matching chats"
-                            : quickFilter === "unread" && !isSearchingThreads
-                              ? "You're all caught up"
-                              : quickFilter === "needs-you" && !isSearchingThreads
-                                ? "No chats need you right now"
-                                : "No chats found"}
+                    {isSearchingThreads
+                      ? (threadSearchNotice(
+                          threadSearch,
+                          machineEnvironments.map(({ label, connection }) => ({
+                            label,
+                            phase: connection.phase,
+                          })),
+                        ) ??
+                        (threadSearch.pagination ? "No matching chats yet" : "No matching chats"))
+                      : quickFilter === "unread"
+                        ? "You're all caught up"
+                        : quickFilter === "needs-you"
+                          ? "No chats need you right now"
+                          : "No chats found"}
                   </p>
                   {/* An empty filter is a dead end for the mouse; offer the way back. */}
                   {quickFilter !== "all" && !isSearchingThreads ? (
@@ -8126,8 +8412,7 @@ export default memo(function Sidebar() {
                                 </button>
                               </li>,
                             );
-                            if (collapsed) continue;
-                            for (const thread of entries)
+                            for (const thread of discordRows.get(category) ?? [])
                               items.push(
                                 renderThreadRow(
                                   thread,
@@ -8139,7 +8424,7 @@ export default memo(function Sidebar() {
                                 ),
                               );
                           }
-                          if (settledThreads.length > settledVisibleCount)
+                          if (hiddenSettledCount > 0)
                             items.push(
                               <li key="dc-more-settled" className="dc-more">
                                 <button type="button" onClick={showMoreSettled}>
@@ -8479,7 +8764,9 @@ export default memo(function Sidebar() {
               settledThreads.length ===
               0 ? (
               <div className="px-2 py-6 text-center text-xs text-muted-foreground">
-                No chats yet
+                {v2VisibleThreads.length === 0 || !listLeavesChatsOut
+                  ? "No chats yet"
+                  : `No chats${selectedChatTab === ALL_CHATS_TAB ? "" : discordMode ? " in this server" : " in this tab"}${selectedMachineId === "all" ? "" : " on this computer"}`}
               </div>
             ) : null}
           </SidebarGroup>
@@ -8494,6 +8781,7 @@ export default memo(function Sidebar() {
                 {sessionBoxes === null ? <SidebarDayStrip /> : null}
                 <SidebarStatusDock
                   needsYouCount={quickFilterResult.needsYouCount}
+                  needsYouElsewhere={needsYouElsewhere}
                   needsYouActive={quickFilter === "needs-you"}
                   onToggleNeedsYou={toggleNeedsYouFilter}
                   trailing={<SidebarUtilityMenu inline />}

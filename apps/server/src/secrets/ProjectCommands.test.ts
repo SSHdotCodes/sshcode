@@ -146,6 +146,7 @@ function fixture(
       return yield* commands.approve(caller.thread, access, repo ? access.repo : undefined);
     });
   const read = async (id: string) => credentials.get(id);
+  const errors: string[] = [];
   const run = async (ticket: string, command: string[]) => {
     let out = "",
       err = "";
@@ -166,10 +167,37 @@ function fixture(
       (s) => !out.includes(s) && !err.includes(s),
     );
     expect(clean).toBe(true);
+    errors.push(err);
     return { code, out };
   };
-  return { commands, rows: () => rows, persist, credentials, gate, usage, request, approve, run };
+  return {
+    errors,
+    commands,
+    rows: () => rows,
+    persist,
+    credentials,
+    gate,
+    usage,
+    request,
+    approve,
+    run,
+  };
 }
+
+it.live("a key whose value the vault does not give gets no ticket that can only fail", () =>
+  Effect.gen(function* () {
+    const f = fixture();
+    const names = [openai, MODAL_ID, MODAL_SECRET];
+    yield* f.approve(names);
+    for (const { id } of defaults) {
+      const value = f.credentials.get(id)!;
+      f.credentials.delete(id);
+      expect((yield* f.request(names).pipe(Effect.flip)).reason).toBe("storage");
+      f.credentials.set(id, value);
+    }
+    expect((yield* f.request(names)).ticket).toBeTruthy();
+  }),
+);
 
 it.live(
   "approves a chat once, keeps child access local to its tree and resolves a paired Modal selection once",
@@ -554,6 +582,43 @@ it.live("closes an active launch and its open responses on revoke", () =>
     yield* f.commands.revoke(grant);
     yield* Effect.promise(() => closed.promise);
     expect((yield* Effect.promise(() => result)).code).not.toBe(0);
+    // Killed from outside, the program itself has no words for it.
+    expect(f.errors.at(-1)).toContain("its key was changed or revoked");
+  }),
+);
+
+it.live("tells a program that is not there from a used ticket", () =>
+  Effect.gen(function* () {
+    const f = fixture();
+    yield* f.approve(single);
+    const { ticket } = yield* f.request(single);
+    yield* Effect.promise(() =>
+      expect(f.run(ticket!, [NodePath.join(home, "missing")])).rejects.toThrow(
+        "The program could not be started.",
+      ),
+    );
+  }),
+);
+
+it.live("tells a provider out of reach from a refused key", () =>
+  Effect.gen(function* () {
+    const f = fixture(defaults, async () => {
+      throw Object.assign(new TypeError("fetch failed"), {
+        cause: Object.assign(new Error("private detail"), { code: "ENOTFOUND" }),
+      });
+    });
+    yield* f.approve(single);
+    const { ticket } = yield* f.request(single);
+    const { code, out } = yield* Effect.promise(() =>
+      f.run(ticket!, [
+        process.execPath,
+        "-e",
+        "fetch(process.env.OPENAI_BASE_URL+'/models',{headers:{authorization:'Bearer '+process.env.OPENAI_API_KEY}}).then(async r=>console.log(r.status,await r.text()))",
+      ]),
+    );
+    expect(code).toBe(0);
+    expect(out).toMatch(/^502 .*could not reach api\.openai\.com/u);
+    expect(out).not.toContain("private detail");
   }),
 );
 

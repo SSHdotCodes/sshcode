@@ -132,6 +132,7 @@ function ChatRouteGlobalShortcuts() {
       if (command === "chat.newLocal") {
         event.preventDefault();
         event.stopPropagation();
+        if (event.repeat) return;
         void startNewThreadFromContext({
           activeDraftThread,
           activeThread: activeThread ?? undefined,
@@ -149,6 +150,7 @@ function ChatRouteGlobalShortcuts() {
         if (scratchTargetEnvironmentId === null) return;
         event.preventDefault();
         event.stopPropagation();
+        if (event.repeat) return;
         void startScratchThread(scratchTargetEnvironmentId);
         return;
       }
@@ -156,6 +158,7 @@ function ChatRouteGlobalShortcuts() {
       if (command === "chat.new") {
         event.preventDefault();
         event.stopPropagation();
+        if (event.repeat) return;
         // A new chat has no project, like Claude Code and Codex. Environments
         // without a scratch folder fall back to the project picker.
         if (scratchTargetEnvironmentId !== null) {
@@ -187,6 +190,7 @@ function ChatRouteGlobalShortcuts() {
       if (command === "preview.toggle") {
         event.preventDefault();
         event.stopPropagation();
+        if (event.repeat) return;
         if (!routeThreadRef || (!canOperatePreview && !previewOpen)) return;
         if (!isPreviewAvailableFor(routeThreadRef.environmentId)) {
           toastManager.add(

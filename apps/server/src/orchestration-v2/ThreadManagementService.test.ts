@@ -2,6 +2,8 @@ import * as LocalSubagentResources from "../execution/LocalSubagentResources.ts"
 import * as ExecutionResources from "../execution/ExecutionResources.ts";
 import * as TerminalHandoffState from "./TerminalHandoffState.ts";
 import * as ChatTabs from "../sessionBoxes/chatTabs.ts";
+import * as ServerConfig from "../config.ts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   CommandId,
@@ -33,6 +35,7 @@ import * as Option from "effect/Option";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -329,7 +332,7 @@ it.effect("refuses a new turn when the project effectively disables the instance
     );
     expect(error).toMatchObject({ projectId, instanceId });
     expect(error.message).toBe(
-      `Provider instance "${instanceId}" is disabled for project ${projectId}.`,
+      'The provider "codex_work" is turned off for this project. Turn it on in Settings, or pick another model.',
     );
   }).pipe(Effect.provide(layerTest));
 });
@@ -1016,6 +1019,154 @@ it.effect("waitForThread follows a restart continuation instead of the cut run",
   }),
 );
 
+it.effect("waitForThread waits for a provider retry, unless the chat was settled", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project:thread-management:wait-retry");
+    const threadId = ThreadId.make("thread:thread-management:wait-retry");
+    const runId = RunId.make("run:thread-management:wait-retry");
+    const retryId = RunId.make("run:thread-management:wait-retry:2");
+    const subscribed = yield* Deferred.make<void>();
+    const events = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
+    let settledOverride: string | null = "settled";
+    const failed = { id: runId, status: "failed" };
+    const retried = { id: retryId, status: "completed", providerRetryContinuationOfRunId: runId };
+    let runs: ReadonlyArray<object> = [
+      { ...failed, automaticProviderRetry: { attempt: 1, status: "scheduled", scheduledAt: null } },
+    ];
+    const layerTest = ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          getThreadEventSequence: () => Effect.succeed(0),
+          restartContinuationPending: () => Effect.succeed(false),
+          streamStoredEventsFrom: (input) =>
+            input?.eventType === "run.updated"
+              ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
+                  Stream.drain,
+                  Stream.concat(Stream.fromQueue(events)),
+                )
+              : Stream.never,
+          getThreadRecords: () =>
+            Effect.sync(
+              () =>
+                ({
+                  thread: {
+                    id: threadId,
+                    projectId,
+                    deletedAt: null,
+                    archivedAt: null,
+                    settledOverride,
+                  },
+                  runs,
+                }) as unknown as OrchestrationV2ThreadProjection,
+            ),
+        }),
+      ),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(layerReceiptsTest),
+    );
+    const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+      Effect.provide(layerTest),
+    );
+    const wait = service.waitForThread({ projectId, threadId, runId, timeoutMs: 60 * 60 * 1_000 });
+    expect(yield* wait).toMatchObject({ timedOut: false, run: { id: runId, status: "failed" } });
+
+    settledOverride = null;
+    const fiber = yield* wait.pipe(Effect.forkChild);
+    yield* Deferred.await(subscribed);
+    runs = [
+      { ...failed, automaticProviderRetry: { attempt: 1, status: "started", scheduledAt: null } },
+      retried,
+    ];
+    yield* Queue.offer(events, {
+      sequence: 1,
+      event: { threadId, type: "run.updated", payload: retried },
+    } as unknown as OrchestrationV2StoredEvent);
+    expect(yield* Fiber.join(fiber)).toMatchObject({
+      timedOut: false,
+      run: { id: retryId, status: "completed" },
+    });
+  }),
+);
+
+it.effect.each([
+  ["a usage limit", (source: string) => ({ userMessageId: `limit-resume:${source}:request:1` })],
+  ["a sign-out", (source: string) => ({ userMessageId: `signin-resume:${source}` })],
+  [
+    "a subagent's usage limit",
+    (source: string) => ({
+      userMessageId: "message:next",
+      delegatedLimitContinuationOfRunId: source.slice(source.indexOf(":") + 1),
+    }),
+  ],
+] as const)("a stopped run's wait and Stop follow the run that went on after %s", ([, resumed]) =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project-wait-resumed");
+    const threadId = ThreadId.make("thread-wait-resumed");
+    const runId = RunId.make("run-wait-resumed");
+    const nextId = RunId.make("run-wait-resumed-2");
+    const subscribed = yield* Deferred.make<void>();
+    const events = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
+    const run = { threadId, ordinal: 1, providerInstanceId: "codex", completedAt: null };
+    const stopped = { ...run, id: runId, status: "failed", userMessageId: "message:first" };
+    const next = { ...run, ...resumed(`${threadId}:${runId}`), id: nextId, ordinal: 2 };
+    let runs = [stopped, { ...next, status: "running" }];
+    const layerTest = ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          getThreadEventSequence: () => Effect.succeed(0),
+          restartContinuationPending: () => Effect.succeed(false),
+          streamStoredEventsFrom: (input) =>
+            input?.eventType === "run.updated"
+              ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
+                  Stream.drain,
+                  Stream.concat(Stream.fromQueue(events)),
+                )
+              : Stream.never,
+          getThreadRecords: () =>
+            Effect.sync(
+              () =>
+                ({
+                  thread: { id: threadId, projectId, deletedAt: null, archivedAt: null },
+                  runs,
+                  providerTurns: [],
+                }) as unknown as OrchestrationV2ThreadProjection,
+            ),
+        }),
+      ),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(layerReceiptsTest),
+    );
+    const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+      Effect.provide(layerTest),
+    );
+    expect(
+      yield* service.interruptThread({
+        commandId: CommandId.make("command:wait-resumed:stop"),
+        projectId,
+        threadId,
+        runId,
+      }),
+    ).toMatchObject({ type: "already_terminal", continuationRunId: nextId });
+
+    const waiting = yield* service
+      .waitForThread({ projectId, threadId, runId, timeoutMs: 60 * 60 * 1_000 })
+      .pipe(Effect.forkChild);
+    yield* Effect.raceFirst(Deferred.await(subscribed), Fiber.await(waiting));
+    const done = { ...next, status: "completed" };
+    runs = [stopped, done];
+    yield* Queue.offer(events, {
+      sequence: 1,
+      event: { threadId, type: "run.updated", payload: done },
+    } as unknown as OrchestrationV2StoredEvent);
+    expect(yield* Fiber.join(waiting)).toMatchObject({
+      timedOut: false,
+      run: { id: nextId, status: "completed" },
+    });
+  }),
+);
+
 it.effect("waitForThread returns the cut run once its continuation is declined", () =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("project:thread-management:wait-declined");
@@ -1203,6 +1354,9 @@ it.effect("backgrounds parallel tools by ID and skips native completions", () =>
     const attempted: string[] = [];
     const foreground = new Set(["native-tests"]);
     const failing = new Set<string>();
+    /** How often Claude still says no: it can't move a command in its first 3 seconds. */
+    const refusals = new Map<string, number>();
+    const asking = yield* Queue.unbounded<string>();
     const runtime = {
       backgroundToolCall: ({ toolUseId }: { readonly toolUseId: string }) =>
         Effect.gen(function* () {
@@ -1213,10 +1367,19 @@ it.effect("backgrounds parallel tools by ID and skips native completions", () =>
               detail: "Cannot move this foreground task",
             });
           }
+          Queue.offerUnsafe(asking, toolUseId);
+          const left = refusals.get(toolUseId) ?? 0;
+          if (left > 0) {
+            refusals.set(toolUseId, left - 1);
+            return false;
+          }
           return foreground.delete(toolUseId);
         }),
     } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
-    const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+    const [service, executor] = yield* Effect.all([
+      ThreadManagementService.ThreadManagementService,
+      ThreadCommandExecutor.ThreadCommandExecutor,
+    ]).pipe(
       Effect.provide(
         ThreadManagementService.layer.pipe(
           Layer.provide(
@@ -1249,6 +1412,7 @@ it.effect("backgrounds parallel tools by ID and skips native completions", () =>
           ),
           Layer.provide(ServerSettings.layerTest()),
           Layer.provide(layerReceiptsTest),
+          Layer.merge(ThreadCommandExecutor.layer),
         ),
       ),
     );
@@ -1298,24 +1462,46 @@ it.effect("backgrounds parallel tools by ID and skips native completions", () =>
       },
     });
     const batch = { threadId, turnItemId: catId, additionalTurnItemIds: [itemId, catId] };
+    /** Claude is asked again while it says no, so the clock moves on meanwhile. */
+    const asTimePasses = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.raceFirst(effect, TestClock.adjust("500 millis").pipe(Effect.forever));
 
     // Claude has already finished cat, but both commands are still projected as running.
     foreground.add("native-tests");
-    expect(yield* service.backgroundToolCall(batch)).toEqual({ handledBatch: true });
-    expect(attempted.splice(1).sort()).toEqual(["native-cat", "native-tests"]);
+    expect(yield* asTimePasses(service.backgroundToolCall(batch))).toEqual({ handledBatch: true });
+    const asked = attempted.splice(1);
+    expect(new Set(asked)).toEqual(new Set(["native-cat", "native-tests"]));
+    expect(asked.filter((id) => id === "native-tests")).toHaveLength(1);
     expect(foreground.size).toBe(0);
 
-    // Retrying before the provider results arrive is safe, and the legacy response is unchanged.
-    expect(yield* service.backgroundToolCall(batch)).toEqual({ handledBatch: true });
+    // A click that moved nothing is no success, and the legacy response is unchanged.
+    expect(yield* asTimePasses(service.backgroundToolCall(batch).pipe(Effect.flip))).toMatchObject({
+      reason: "failed",
+      handledBatch: true,
+    });
     expect(
-      yield* service.backgroundToolCall({ threadId, turnItemId: catId }).pipe(Effect.flip),
+      yield* asTimePasses(
+        service.backgroundToolCall({ threadId, turnItemId: catId }).pipe(Effect.flip),
+      ),
     ).toMatchObject({ reason: "not-running" });
+
+    // "Send now" in a command's first seconds takes effect once Claude can move it.
+    const testsOnly = { threadId, turnItemId: itemId, additionalTurnItemIds: [] };
+    foreground.add("native-tests");
+    refusals.set("native-tests", 6);
+    yield* Queue.clear(asking);
+    const early = yield* service.backgroundToolCall(testsOnly).pipe(Effect.forkChild);
+    yield* Queue.take(asking);
+    // Stop and other commands for the thread do not wait for it.
+    expect(yield* executor.withLock(threadId, Effect.succeed("free"))).toBe("free");
+    expect(yield* asTimePasses(Fiber.join(early))).toEqual({ handledBatch: true });
+    expect(foreground.size).toBe(0);
 
     foreground.add("native-tests");
     failing.add("native-tests");
-    const failure = yield* service.backgroundToolCall(batch).pipe(Effect.flip);
+    const failure = yield* asTimePasses(service.backgroundToolCall(batch).pipe(Effect.flip));
     expect(failure).toMatchObject({ turnItemId: itemId, reason: "failed", handledBatch: true });
-    expect(failure.message).toBe("Couldn't move the command to the background.");
+    expect(failure.message).toBe("The command did not move to the background. Try again.");
 
     // A real failure cannot prevent another call from being moved.
     foreground.add("native-cat");
@@ -1619,6 +1805,77 @@ it.effect.each([
   }),
 );
 
+it.effect.each(["settle", "archive"] as const)(
+  "a chat that asked to %s itself after its turn does so when the server restarts in between",
+  (action) =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project:close-after-restart");
+      const threadId = ThreadId.make("thread:close-after-restart");
+      const runId = RunId.make("run:close-after-restart");
+      let status = "running";
+      const dispatched = yield* Queue.unbounded<string>();
+      const server = ThreadManagementService.layer.pipe(
+        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+        Layer.provide(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadEventSequence: () => Effect.succeed(0),
+            restartContinuationPending: () => Effect.succeed(false),
+            streamStoredEventsFrom: () => Stream.never,
+            getThreadShell: () =>
+              Effect.succeed({ id: threadId, projectId, activeRunId: runId } as never),
+            getThreadRecords: () =>
+              Effect.succeed({
+                thread: { id: threadId, projectId, deletedAt: null },
+                runs: [{ id: runId, status }],
+              } as unknown as OrchestrationV2ThreadProjection),
+            dispatch: (command) =>
+              Queue.offer(dispatched, command.type).pipe(
+                Effect.as({ sequence: 1, storedEvents: [] } as never),
+              ),
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(layerReceiptsTest),
+      );
+      const request = { threadId, commandId: CommandId.make("close"), byOwnAgent: true };
+      yield* Effect.gen(function* () {
+        const service = yield* ThreadManagementService.ThreadManagementService;
+        yield* action === "settle" ? service.settleThread(request) : service.archiveThread(request);
+        yield* TestClock.adjust(0);
+      }).pipe(Effect.provide(server));
+      expect(yield* Queue.size(dispatched)).toBe(0);
+      status = "completed";
+      const started = <A, E, R>(body: Effect.Effect<A, E, R>) =>
+        ThreadManagementService.ThreadManagementService.pipe(
+          Effect.andThen(body),
+          Effect.provide(server),
+        );
+      yield* started(
+        Effect.gen(function* () {
+          expect(yield* Queue.take(dispatched)).toBe(`thread.${action}`);
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          const fs = yield* FileSystem.FileSystem;
+          const file = `${stateDir}/close-after-run.json`;
+          // Done is done: the next start asks for nothing.
+          yield* fs.watch(stateDir).pipe(
+            Stream.merge(Stream.make(undefined)),
+            Stream.mapEffect(() => fs.readFileString(file)),
+            Stream.takeUntil((text) => text === "[]"),
+            Stream.runDrain,
+          );
+        }),
+      );
+      yield* started(TestClock.adjust(0));
+      expect(yield* Queue.size(dispatched)).toBe(0);
+    }).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "close-after-run-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);
+
 it.effect(
   "accepts message dispatch while provider startup for the same thread is suspended",
   () => {
@@ -1815,6 +2072,75 @@ it.effect(
       for (const record of records.values())
         expect(record.messages).toEqual([{ text: "Keep this history" }]);
       expect(chatTabs.comparison(ids[0]!)).toBeNull();
+    }),
+);
+
+it.effect(
+  "groups compared chats before they exist, and continues without one that never came",
+  () =>
+    Effect.gen(function* () {
+      const chatTabs = ChatTabs.make().store;
+      const [chosen, never, other] = ["early-a", "early-b", "early-c"].map((id) =>
+        ThreadId.make(id),
+      );
+      const now = DateTime.makeUnsafe("2026-10-26T12:00:00.000Z");
+      const exists = new Set<string>();
+      const commands: string[] = [];
+      const layerTest = ThreadManagementService.layer.pipe(
+        Layer.provide(Layer.succeed(ChatTabs.ChatTabs, chatTabs)),
+        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+        Layer.provide(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadShell: (id) =>
+              Effect.succeed(
+                exists.has(id)
+                  ? ({ id, deletedAt: null, archivedAt: null, settledAt: null } as never)
+                  : null,
+              ),
+            getThreadRecords: (id) =>
+              exists.has(id)
+                ? Effect.succeed({
+                    thread: { id, deletedAt: null, archivedAt: null, updatedAt: now },
+                    runs: [],
+                    runtimeRequests: [],
+                  } as never)
+                : Effect.fail(
+                    new Orchestrator.OrchestratorProjectionError({
+                      threadId: id,
+                      cause: "missing",
+                    }),
+                  ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(`${command.type}:${"threadId" in command ? command.threadId : ""}`);
+                return { sequence: 1, storedEvents: [] } as never;
+              }),
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(layerReceiptsTest),
+      );
+      const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+        Effect.provide(layerTest),
+      );
+      const group = { id: "early", title: "Tool", threadIds: [chosen!, never!, other!] };
+      yield* service.updateChatTabs({ action: "compare", comparison: group });
+      expect(chatTabs.comparison(chosen!)).toEqual(group);
+
+      exists.add(chosen!).add(other!);
+      // Some of a comparison's chats missing is still refused.
+      const partly = { ...group, id: "partly" };
+      expect(
+        yield* Effect.flip(service.updateChatTabs({ action: "compare", comparison: partly })),
+      ).toMatchObject({ message: "A comparison chat is unavailable. Try again in a moment." });
+
+      yield* service.updateChatTabs({
+        action: "continue-comparison",
+        comparisonId: group.id,
+        threadId: chosen!,
+      });
+      expect(commands).toEqual([`thread.settle:${other}`]);
+      expect(chatTabs.comparison(chosen!)).toBeNull();
     }),
 );
 
@@ -2041,6 +2367,102 @@ it.effect(
         ),
       ).toBe(true);
       expect(records.size).toBe(3);
+    }),
+);
+
+it.effect.each(["before", "after"] as const)(
+  "waitForThreadStartup calls a chat whose first try failed %s the wait still starting while a retry is due",
+  (when) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:startup-retry");
+      const runId = RunId.make("run:startup-retry");
+      let shellReads = 0;
+      const layer = ThreadManagementService.layer.pipe(
+        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+        Layer.provide(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadShell: () =>
+              Effect.sync(
+                () =>
+                  (when === "after" && ++shellReads === 1
+                    ? { id: threadId, latestRunId: runId, status: "starting" }
+                    : {
+                        id: threadId,
+                        latestRunId: runId,
+                        status: "failed",
+                        lastError: "Overloaded",
+                        providerRetryAt: "2026-12-24T12:00:00.000Z",
+                      }) as OrchestrationV2ThreadShell,
+              ),
+            streamStoredEventsFrom: (
+              input: Parameters<
+                Orchestrator.OrchestratorV2["Service"]["streamStoredEventsFrom"]
+              >[0],
+            ) =>
+              input?.eventType === "run.updated"
+                ? Stream.make({
+                    event: {
+                      type: "run.updated",
+                      threadId,
+                      payload: { id: runId, status: "failed" },
+                    },
+                  } as OrchestrationV2StoredEvent)
+                : Stream.never,
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(layerReceiptsTest),
+      );
+      const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+        Effect.provide(layer),
+      );
+      expect(yield* service.waitForThreadStartup({ threadId, runId, afterSequence: 0 })).toEqual({
+        startup: "still starting",
+      });
+    }),
+);
+
+it.effect.each([
+  ["cancelled", null, { startup: "failed", error: "Stopped before it began." }],
+  ["interrupted", null, { startup: "failed", error: "Stopped before it began." }],
+  ["interrupted", "2026-12-24T12:00:00.000Z", { startup: "started" }],
+] as const)(
+  "waitForThreadStartup tells a chat stopped before it began (%s, started %s) from one that ran",
+  ([status, startedAt, expected]) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:startup-stopped");
+      const runId = RunId.make("run:startup-stopped");
+      const layer = ThreadManagementService.layer.pipe(
+        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+        Layer.provide(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadShell: () =>
+              Effect.succeed({
+                id: threadId,
+                latestRunId: runId,
+                status: "idle",
+              } as OrchestrationV2ThreadShell),
+            streamStoredEventsFrom: (input) =>
+              input?.eventType === "run.updated"
+                ? Stream.make({
+                    event: {
+                      type: "run.updated",
+                      threadId,
+                      payload: { id: runId, status, startedAt },
+                    },
+                  } as unknown as OrchestrationV2StoredEvent)
+                : Stream.never,
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(layerReceiptsTest),
+      );
+      const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+        Effect.provide(layer),
+      );
+      expect(yield* service.waitForThreadStartup({ threadId, runId, afterSequence: 0 })).toEqual(
+        expected,
+      );
     }),
 );
 

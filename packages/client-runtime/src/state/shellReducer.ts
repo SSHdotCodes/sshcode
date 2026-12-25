@@ -220,9 +220,9 @@ export function reuseUnchangedThreadShells(
       thread.pullRequests === undefined && prior.pullRequests !== undefined
         ? { ...thread, pullRequests: prior.pullRequests }
         : thread;
-    if (!sameThreadShell(prior, candidate)) return thread;
-    reused += 1;
-    return prior;
+    const same = sameThreadShell(prior, candidate);
+    if (same || candidate !== thread) reused += 1;
+    return same ? prior : candidate;
   });
   return reused === 0 ? next : { ...next, threads };
 }
@@ -240,14 +240,22 @@ function retainRepositoryIdentity(
   previous: OrchestrationProjectShell | undefined,
   next: OrchestrationProjectShell,
 ): OrchestrationProjectShell {
-  if (
+  return keepUnchangedProject(
+    previous,
     next.repositoryIdentity == null &&
-    previous?.repositoryIdentity != null &&
-    previous.workspaceRoot === next.workspaceRoot
-  ) {
-    return { ...next, repositoryIdentity: previous.repositoryIdentity };
-  }
-  return next;
+      previous?.repositoryIdentity != null &&
+      previous.workspaceRoot === next.workspaceRoot
+      ? { ...next, repositoryIdentity: previous.repositoryIdentity }
+      : next,
+  );
+}
+
+/** Every chat row holds its project, so an equal copy of one must not take its place. */
+function keepUnchangedProject(
+  previous: OrchestrationProjectShell | undefined,
+  next: OrchestrationProjectShell,
+): OrchestrationProjectShell {
+  return previous !== undefined && sameValue(previous, next) ? previous : next;
 }
 
 export interface OmittedShellDecorationEntry {
@@ -457,7 +465,10 @@ export function mergeShellSnapshotProjects(
           return project;
         }
         if (resolvedRootSet?.has(project.workspaceRoot) === true) {
-          return { ...project, repositoryIdentity: candidate.repositoryIdentity };
+          return keepUnchangedProject(project, {
+            ...project,
+            repositoryIdentity: candidate.repositoryIdentity,
+          });
         }
         if (project.repositoryIdentity == null && candidate.repositoryIdentity != null) {
           return { ...project, repositoryIdentity: candidate.repositoryIdentity };

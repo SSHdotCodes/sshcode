@@ -90,9 +90,7 @@ describe("notificationAccountId", () => {
   });
 
   it("returns null for response with null request", () => {
-    expect(
-      notificationAccountId({ notification: { request: null } }),
-    ).toBeNull();
+    expect(notificationAccountId({ notification: { request: null } })).toBeNull();
   });
 
   it("returns null for response without content", () => {
@@ -100,15 +98,11 @@ describe("notificationAccountId", () => {
   });
 
   it("returns null for response with null content", () => {
-    expect(
-      notificationAccountId({ notification: { request: { content: null } } }),
-    ).toBeNull();
+    expect(notificationAccountId({ notification: { request: { content: null } } })).toBeNull();
   });
 
   it("returns null for response without data", () => {
-    expect(
-      notificationAccountId({ notification: { request: { content: {} } } }),
-    ).toBeNull();
+    expect(notificationAccountId({ notification: { request: { content: {} } } })).toBeNull();
   });
 
   it("returns null for response with null data", () => {
@@ -268,9 +262,9 @@ describe("extractAgentNotificationDeepLink", () => {
       environmentId: "env-123",
       threadId: "thread-456",
     });
-    expect(
-      extractAgentNotificationDeepLink(response, { activeAccountId: "user-123" }),
-    ).toBe("/threads/env-123/thread-456");
+    expect(extractAgentNotificationDeepLink(response, { activeAccountId: "user-123" })).toBe(
+      "/threads/env-123/thread-456",
+    );
   });
 
   it("respects activeAccountId option - mismatch", () => {
@@ -279,9 +273,7 @@ describe("extractAgentNotificationDeepLink", () => {
       environmentId: "env-123",
       threadId: "thread-456",
     });
-    expect(
-      extractAgentNotificationDeepLink(response, { activeAccountId: "user-123" }),
-    ).toBeNull();
+    expect(extractAgentNotificationDeepLink(response, { activeAccountId: "user-123" })).toBeNull();
   });
 
   it("respects activeAccountId option - signed out with targeted notification", () => {
@@ -295,9 +287,9 @@ describe("extractAgentNotificationDeepLink", () => {
 
   it("respects activeAccountId option - signed out with untargeted notification", () => {
     const response = makeNotificationResponse({ environmentId: "env-123", threadId: "thread-456" });
-    expect(
-      extractAgentNotificationDeepLink(response, { activeAccountId: null }),
-    ).toBe("/threads/env-123/thread-456");
+    expect(extractAgentNotificationDeepLink(response, { activeAccountId: null })).toBe(
+      "/threads/env-123/thread-456",
+    );
   });
 
   it("ignores activeAccountId when option not provided", () => {

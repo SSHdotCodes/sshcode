@@ -30,12 +30,14 @@ import {
 } from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import { gotNoAnswer } from "../errors/transport.ts";
 import { EnvironmentRpcUnavailableError } from "../rpc/client.ts";
 import type * as RpcSession from "../rpc/session.ts";
 import type { QueryPersistence } from "./queryPersistence.ts";
 import {
   environmentRpcKey,
   createAtomCommandScheduler,
+  createEnvironmentCommand,
   createEnvironmentQueryAtomFamily,
   createEnvironmentSubscriptionAtomFamily,
   createEnvironmentRpcSubscriptionAtomFamily,
@@ -99,6 +101,7 @@ const makeEnvironmentQueryHarness = Effect.fn("TestEnvironmentQuery.makeHarness"
     initialState,
     isFinal,
     staleTimeMs,
+    refreshIntervalMs,
     revalidateOnReconnect,
   }: {
     readonly refreshTrigger?: Atom.Atom<unknown>;
@@ -107,6 +110,7 @@ const makeEnvironmentQueryHarness = Effect.fn("TestEnvironmentQuery.makeHarness"
     readonly persistence?: QueryPersistence<A>;
     readonly initialState?: SupervisorConnectionState;
     readonly staleTimeMs?: number;
+    readonly refreshIntervalMs?: number;
     readonly revalidateOnReconnect?: "always" | "stale" | "never";
   } = {},
 ) {
@@ -147,10 +151,13 @@ const makeEnvironmentQueryHarness = Effect.fn("TestEnvironmentQuery.makeHarness"
     ...(refreshTrigger === undefined ? {} : { refreshTrigger: () => refreshTrigger }),
     ...(idleTtlMs === undefined ? {} : { idleTtlMs }),
     ...(isFinal === undefined ? {} : { isFinal }),
+    ...(refreshIntervalMs === undefined ? {} : { refreshIntervalMs }),
   });
 
   return {
     atom: family({ environmentId: QUERY_ENVIRONMENT.environmentId, input: undefined }),
+    atomOf: (input: string) => family({ environmentId: QUERY_ENVIRONMENT.environmentId, input }),
+    runtime,
     supervisorSession,
     supervisorState,
   };
@@ -396,6 +403,48 @@ describe("subscriptions after a network change", () => {
         expect(yield* Queue.take(subscribed)).toBe(3);
       }),
     ),
+  );
+});
+
+describe("a subscription the computer refuses", () => {
+  const failure = new TestQueryError({ message: "The schedules could not be read." });
+  // An older computer answers a feed it does not know yet like this, until it is updated.
+  const unknown = `Unknown request tag: ${WS_METHODS.scheduledTasksSubscribe}`;
+  it.effect.each([
+    ["refused", Stream.fail(failure), failure, false],
+    ["unknown to it", Stream.die(unknown), unknown, false],
+    ["unknown to it, and asked again after a wake", Stream.die(unknown), unknown, true],
+  ] as const)(
+    "shows why, and works again on the next connection: %s",
+    ([, refusal, reason, resubscribeOnWakeup]) =>
+      Effect.gen(function* () {
+        const harness = yield* makeEnvironmentQueryHarness(Effect.void);
+        const answering = (answer: Stream.Stream<unknown, unknown>) =>
+          Option.some({
+            client: { [WS_METHODS.scheduledTasksSubscribe]: () => answer },
+          } as unknown as RpcSession.RpcSession);
+        yield* SubscriptionRef.set(harness.supervisorSession, answering(refusal));
+        const atom = createEnvironmentRpcSubscriptionAtomFamily(harness.runtime, {
+          label: "test.refused-subscription",
+          tag: WS_METHODS.scheduledTasksSubscribe,
+          resubscribeOnWakeup,
+        })({ environmentId: QUERY_ENVIRONMENT.environmentId, input: {} });
+        const registry = AtomRegistry.make();
+        yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+        yield* AtomRegistry.mount(registry, atom);
+        yield* TestClock.adjust("1 second");
+        const refused = registry.get(atom);
+        expect(refused._tag === "Failure" && Cause.squash(refused.cause)).toBe(reason);
+
+        const tasks = { tasks: [] };
+        yield* SubscriptionRef.set(
+          harness.supervisorSession,
+          answering(Stream.concat(Stream.make(tasks), Stream.never)),
+        );
+        yield* TestClock.adjust("1 second");
+        const later = registry.get(atom);
+        expect(later._tag === "Success" && later.value).toBe(tasks);
+      }).pipe(Effect.scoped),
   );
 });
 
@@ -943,6 +992,154 @@ describe("environment query lifecycle", () => {
       }),
     ),
   );
+
+  it.effect("shows an answer although its trigger moves faster than the answers come", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let version = 0;
+        const trigger = Atom.make(0).pipe(Atom.keepAlive);
+        const harness = yield* makeEnvironmentQueryHarness(
+          Effect.suspend(() => {
+            const read = version;
+            return Effect.sleep("5 seconds").pipe(Effect.as(read));
+          }),
+          { refreshTrigger: trigger },
+        );
+        const registry = yield* mountEnvironmentQuery(harness.atom);
+        const shown: number[] = [];
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            registry.subscribe(harness.atom, (result) => {
+              if (result._tag === "Success" && !result.waiting) shown.push(result.value);
+            }),
+          ),
+          (unsubscribe) => Effect.sync(unsubscribe),
+        );
+        for (version = 1; version <= 30; version += 1) {
+          registry.set(trigger, version);
+          yield* TestClock.adjust("1 second");
+        }
+        expect(shown.length).toBeGreaterThan(2);
+        // The last move is never lost.
+        yield* TestClock.adjust("20 seconds");
+        expect(shown.at(-1)).toBeGreaterThanOrEqual(30);
+        expect(registry.get(harness.atom).waiting).toBe(false);
+      }),
+    ).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("ends quietly when the answer closes the app while a change still waits", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const trigger = Atom.make(0).pipe(Atom.keepAlive);
+        const harness = yield* makeEnvironmentQueryHarness(
+          Effect.sleep("5 seconds").pipe(Effect.as("answer")),
+          { refreshTrigger: trigger },
+        );
+        const registry = AtomRegistry.make();
+        let shown: string | undefined;
+        registry.subscribe(
+          harness.atom,
+          (result) => {
+            if (result._tag !== "Success" || result.waiting) return;
+            shown = result.value;
+            registry.dispose();
+          },
+          { immediate: true },
+        );
+        // The first change starts the read over, the second waits for its answer.
+        for (const change of [1, 2]) {
+          registry.set(trigger, change);
+          yield* TestClock.adjust("1 second");
+        }
+        yield* TestClock.adjust("5 seconds");
+        expect(shown).toBe("answer");
+      }),
+    ).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("waits for an answer that takes longer than its refresh interval", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        yield* Effect.addFinalizer(() => Effect.sync(() => vi.useRealTimers()));
+        const answers = yield* Queue.unbounded<string>();
+        let asked = 0;
+        const harness = yield* makeEnvironmentQueryHarness(
+          Effect.suspend(() => {
+            asked += 1;
+            return Queue.take(answers);
+          }),
+          { refreshIntervalMs: 15_000 },
+        );
+        const registry = yield* mountEnvironmentQuery(harness.atom);
+        yield* Effect.yieldNow;
+        for (const answer of ["first", "second"]) {
+          const before = asked;
+          vi.advanceTimersByTime(60_000);
+          yield* Effect.yieldNow;
+          expect(asked).toBe(before);
+          yield* Queue.offer(answers, answer);
+          expect(yield* readEnvironmentQuery(registry, harness.atom)).toBe(answer);
+          vi.advanceTimersByTime(15_000);
+          yield* Effect.yieldNow;
+          expect(asked).toBe(before + 1);
+        }
+      }),
+    ),
+  );
+
+  it.effect("asks nothing while the window is hidden, and at once when it is shown again", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const listeners = new Set<() => void>();
+        const page = {
+          visibilityState: "visible",
+          addEventListener: (_: string, listener: () => void) => listeners.add(listener),
+          removeEventListener: (_: string, listener: () => void) => listeners.delete(listener),
+        };
+        const show = (visibilityState: string) => {
+          page.visibilityState = visibilityState;
+          for (const listener of listeners) listener();
+        };
+        vi.stubGlobal("document", page);
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            vi.useRealTimers();
+            vi.unstubAllGlobals();
+          }),
+        );
+        let executions = 0;
+        const harness = yield* makeEnvironmentQueryHarness(
+          Effect.sync(() => (executions += 1)),
+          { refreshIntervalMs: 15_000 },
+        );
+        const registry = yield* mountEnvironmentQuery(harness.atom);
+        const read = readEnvironmentQuery(registry, harness.atom);
+        const minutes = Effect.fnUntraced(function* (count: number) {
+          for (let step = 0; step < count * 4; step += 1) {
+            vi.advanceTimersByTime(15_000);
+            yield* read;
+          }
+        });
+        yield* read;
+        yield* minutes(1);
+        expect(executions).toBe(5);
+
+        show("hidden");
+        yield* minutes(10);
+        expect(executions).toBe(5);
+
+        show("visible");
+        yield* read;
+        expect(executions).toBe(6);
+        yield* minutes(1);
+        expect(executions).toBe(10);
+        expect(listeners.size).toBe(0);
+      }),
+    ),
+  );
 });
 
 describe("Atom.fn mutation semantics", () => {
@@ -1348,6 +1545,45 @@ describe("runtime command runner", () => {
   });
 });
 
+describe("a command whose connection drops", () => {
+  const runCommand = (dropped: boolean) =>
+    Effect.gen(function* () {
+      const harness = yield* makeEnvironmentQueryHarness(Effect.void);
+      const started = yield* Deferred.make<void>();
+      const ended = yield* Deferred.make<never>();
+      const command = createEnvironmentCommand(harness.runtime, {
+        label: "test.drops",
+        execute: () =>
+          Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(ended))),
+      });
+      const registry = AtomRegistry.make();
+      yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+      const running = yield* Effect.promise(() =>
+        command.run(registry, { environmentId: QUERY_ENVIRONMENT.environmentId, input: undefined }),
+      ).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(started);
+      // RPC ends every request of a closed socket as interrupted, before its session is replaced.
+      yield* Deferred.interrupt(ended);
+      if (dropped) yield* SubscriptionRef.set(harness.supervisorSession, Option.none());
+      else yield* TestClock.adjust("2 seconds");
+      return yield* Fiber.join(running);
+    }).pipe(Effect.scoped);
+
+  it.effect("fails, so the click is not lost without a word", () =>
+    Effect.gen(function* () {
+      const result = yield* runCommand(true);
+      expect(isAtomCommandInterrupted(result)).toBe(false);
+      expect(result._tag === "Failure" && gotNoAnswer(squashAtomCommandFailure(result))).toBe(true);
+    }),
+  );
+
+  it.effect("stays silent about a command its caller gave up on", () =>
+    Effect.gen(function* () {
+      expect(isAtomCommandInterrupted(yield* runCommand(false))).toBe(true);
+    }),
+  );
+});
+
 describe("persisted environment queries", () => {
   it.effect(
     "restores cached data in a new registry while offline, then refreshes on reconnect",
@@ -1395,6 +1631,30 @@ describe("persisted environment queries", () => {
         const registry = yield* mountEnvironmentQuery(harness.atom);
         yield* Effect.result(readEnvironmentQuery(registry, harness.atom));
         expect(Option.getOrNull(AsyncResult.value(registry.get(harness.atom)))).toBe("cached");
+      }),
+    ),
+  );
+
+  it.effect("keeps cached content of a second page when revalidation fails", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeEnvironmentQueryHarness(
+          Effect.fail(new TestQueryError({ message: "failed" })),
+          {
+            persistence: { load: () => Effect.succeedSome("cached"), save: () => Effect.void },
+          },
+        );
+        // The page before it already follows the connection, so this one asks right away.
+        const registry = yield* mountEnvironmentQuery(harness.atom);
+        yield* Effect.result(readEnvironmentQuery(registry, harness.atom));
+        const second = harness.atomOf("second page");
+        yield* Effect.acquireRelease(
+          Effect.sync(() => registry.mount(second)),
+          (unmount) => Effect.sync(unmount),
+        );
+        const answer = yield* Effect.result(readEnvironmentQuery(registry, second));
+        expect(answer._tag).toBe("Failure");
+        expect(Option.getOrNull(AsyncResult.value(registry.get(second)))).toBe("cached");
       }),
     ),
   );

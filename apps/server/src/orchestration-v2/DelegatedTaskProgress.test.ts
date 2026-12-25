@@ -122,6 +122,46 @@ it("keeps an earlier task waiting on its own work when a follow-up uses the same
   assert.equal(delegatedTaskProgressForTask(legacy, later).state, "waiting_for_children");
 });
 
+it("counts a wake that took in an earlier follow-up's results as a turn of both", () => {
+  const first = { id: NodeId.make("first"), prompt: "Check A", startedAt: null };
+  const second = { id: NodeId.make("second"), prompt: "Check B", startedAt: null };
+  const run = (ordinal: number, delegatedTaskId?: NodeId) => ({
+    id: RunId.make(`run:${ordinal}`),
+    ordinal,
+    delegatedTaskId,
+    userMessageId: MessageId.make(`message:${ordinal}`),
+    status: "completed",
+    startedAt: DateTime.makeUnsafe(ordinal),
+  });
+  const runs = [run(1), run(2, first.id), run(3, second.id), run(4)];
+  const helpers = [1, 2].map((index) => ({
+    id: NodeId.make(`helper:${index}`),
+    status: "completed",
+    runId: runs[index]!.id,
+    completionDelivery: { state: "delivered", observedByRunId: null },
+  }));
+  const child = {
+    thread: { forkedFrom: { type: "node", nodeId: NodeId.make("original") } },
+    runs,
+    // Merged wakes keep the turn the first one was for.
+    messages: [
+      {
+        id: runs[3]!.userMessageId,
+        runId: runs[3]!.id,
+        delegatedCompletion: {
+          parentRunId: runs[2]!.id,
+          generation: 1,
+          taskIds: helpers.map(({ id }) => id),
+        },
+      },
+    ],
+    subagents: helpers,
+    providerThreads: [],
+  } as unknown as OrchestrationV2ThreadProjection;
+  for (const task of [first, second])
+    assert.equal(delegatedTaskProgressForTask(child, task).resultRun?.id, runs[3]!.id);
+});
+
 it("settles a follow-up whose initial run failed before starting", () => {
   const task = { id: NodeId.make("failed-followup"), prompt: "Check", startedAt: null };
   const run = {

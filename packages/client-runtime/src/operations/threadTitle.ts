@@ -1,12 +1,13 @@
 import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
 import { plainContextText } from "@t3tools/shared/composerContextReferences";
+import { sanitizeDiagnosticText } from "@t3tools/shared/secretText";
 import { truncate } from "@t3tools/shared/String";
 
 import { collectComposerModelMentions } from "../composerModelMentions.ts";
 
 export interface ThreadTitleSeedInput {
   readonly text: string;
-  readonly attachments: ReadonlyArray<{ readonly name: string }>;
+  readonly attachments: ReadonlyArray<{ readonly name: string; readonly type?: string }>;
   readonly fallbackLabels?: ReadonlyArray<string | null | undefined>;
 }
 
@@ -18,7 +19,11 @@ function normalizeTitleSeed(value: string): string {
     text += value.slice(cursor, mention.start) + mention.model;
     cursor = mention.end;
   }
-  return plainContextText(assistantCitationsToPlainText(text + value.slice(cursor)));
+  // A title shows in lists, alerts and window titles, long after the key in the message was meant
+  // for one agent. Before the text is cut short: half a key no longer looks like one.
+  return sanitizeDiagnosticText(
+    plainContextText(assistantCitationsToPlainText(text + value.slice(cursor))),
+  );
 }
 
 export function deriveThreadTitleSeed(input: ThreadTitleSeedInput): string {
@@ -27,9 +32,10 @@ export function deriveThreadTitleSeed(input: ThreadTitleSeedInput): string {
     return truncate(text);
   }
 
-  const attachmentName = normalizeTitleSeed(input.attachments[0]?.name ?? "");
+  const attachment = input.attachments[0];
+  const attachmentName = normalizeTitleSeed(attachment?.name ?? "");
   if (attachmentName.length > 0) {
-    return truncate(`Image: ${attachmentName}`);
+    return truncate(`${attachment?.type === "file" ? "File" : "Image"}: ${attachmentName}`);
   }
 
   for (const label of input.fallbackLabels ?? []) {

@@ -34,6 +34,7 @@ import * as MonitorService from "../monitors/MonitorService.ts";
 import * as ProjectStoreV2 from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -117,6 +118,7 @@ const capturedOnly = Layer.mergeAll(
   Layer.mock(TextGeneration.TextGeneration)({}),
   Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
   Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+  Layer.mock(ThreadSearch.ThreadSearch)({}),
   Layer.mock(UsageLimitSources.UsageLimitSources)({}),
   Layer.mock(UsageService.UsageService)({}),
   Layer.mock(VcsProcess.VcsProcess)({}),

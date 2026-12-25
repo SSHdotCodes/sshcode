@@ -6,7 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
-import { overviewSummaryDigest } from "./OverviewSummary.ts";
+import { readOverviewDigest } from "./OverviewSummary.ts";
 import * as NeedsYou from "./NeedsYou.ts";
 
 export { OVERVIEW_STATUS_CONTEXT_KEY } from "./statusText.ts";
@@ -30,15 +30,8 @@ export const layer = Layer.effect(
       forThread: (threadId, runId) =>
         isOverviewThreadId(threadId)
           ? Effect.gen(function* () {
-              const { threads } = yield* projections.getShellSnapshot({ location: "active" });
               const now = DateTime.toEpochMillis(yield* DateTime.now);
-              const { items } = yield* needsYou.list({
-                planThreadIds: threads
-                  .filter((shell) => shell.hasActionableProposedPlan)
-                  .slice(0, 100)
-                  .map((shell) => shell.id),
-              });
-              const digest = overviewSummaryDigest(threads, items, now).text;
+              const digest = (yield* readOverviewDigest(projections, needsYou, now)).text;
               const { runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
               const recent = runs
                 .filter((run) => run.status === "completed" && run.id !== runId)
@@ -58,7 +51,9 @@ export const layer = Layer.effect(
                 ...(answer === undefined
                   ? []
                   : [`Previous answer: ${answer.text.slice(0, 1_200)}`]),
-              ].join("\n");
+              ]
+                .join("\n")
+                .toWellFormed();
             }).pipe(
               // Without the status Overview still answers, from its tools.
               Effect.catch((cause) =>

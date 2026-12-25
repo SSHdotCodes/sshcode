@@ -32,7 +32,13 @@ import {
 import * as DateTime from "effect/DateTime";
 
 import { knownPlan, planAllowance } from "./subscriptionPlans.ts";
-import { type LimitPresentations, isUsageWindowLimited, olderReadingAt } from "./usageLimits.ts";
+import {
+  type LimitPresentations,
+  everyModel,
+  isUsageWindowLimited,
+  limitPool,
+  olderReadingAt,
+} from "./usageLimits.ts";
 
 const HOUR = 3_600_000;
 const WEEK_MINUTES = 7 * 24 * 60;
@@ -89,7 +95,7 @@ export interface AccountStanding {
    * Why it turns work away right now, when it does: a limit it ran into that its reading
    * does not show yet, or trouble with the account itself.
    */
-  readonly refusal: "limit" | "sign-in" | "billing" | "plan" | null;
+  readonly refusal: "limit" | "sign-in" | "key" | "billing" | "plan" | null;
   /** What is left of its session limit; null when the account has none. */
   readonly sessionRemainingPercent: number | null;
   /**
@@ -206,6 +212,8 @@ export function usageWindowsForModel(
     if (window.providerIds !== undefined && window.providerIds.length > 0) {
       return window.providerIds.some((id) => model.startsWith(`${id}/`));
     }
+    const pool = limitPool(window.id);
+    if (pool !== undefined) return pool(model);
     if (scopeIndex === -1) return true;
     // "Weekly · Fable" names the models last, Google's "Gemini · Weekly" first.
     const last = window.label.slice(scopeIndex + 3);
@@ -244,10 +252,11 @@ export function usageLimitModelIds(
 ): ReadonlyArray<string> | undefined {
   if (!provider.usageLimits || provider.usageLimits.unavailable) return undefined;
   const windows = provider.usageLimits.windows.filter((window) => !window.informational);
-  const isScoped = (window: ServerProviderUsageWindow) =>
-    (window.modelIds?.length ?? 0) > 0 ||
-    (window.providerIds?.length ?? 0) > 0 ||
-    window.label.includes(" · ");
+  const isScoped = (window: ServerProviderUsageWindow) => {
+    if ((window.modelIds?.length ?? 0) > 0 || (window.providerIds?.length ?? 0) > 0) return true;
+    const pool = limitPool(window.id);
+    return pool === undefined ? window.label.includes(" · ") : pool !== everyModel;
+  };
   const limited = (window: ServerProviderUsageWindow) =>
     isUsageWindowLimited(afterReset(window, now));
   let rejected: ReadonlyArray<ServerProviderUsageWindow>;
@@ -337,7 +346,7 @@ function refusalOf(
         ? "limit"
         : null;
     }
-    if (failure.kind === "authentication_error") return "sign-in";
+    if (failure.kind === "authentication_error") return failure.keyRefused ? "key" : "sign-in";
     if (failure.kind === "billing_error") return "billing";
     if (failure.kind === "subscription_error") return "plan";
   }
@@ -822,6 +831,8 @@ export function pickAccountForNewSession(
     readonly preferAsked?: boolean | undefined;
     /** Only consider accounts that can continue a running chat (same continuation group). */
     readonly requireContinuation?: boolean | undefined;
+    /** The asked-for account refuses work although its reading shows room, so its backup may step in. */
+    readonly askedRefuses?: boolean | undefined;
   },
 ): AccountPick | null {
   const eligiblePool = accountPool(providers, selection, options.accepts, {
@@ -833,32 +844,22 @@ export function pickAccountForNewSession(
     provider.backupFor !== undefined &&
     eligiblePool.some((other) => other.instanceId === provider.backupFor);
   const nonBackups = eligiblePool.filter((provider) => !isBackupInPool(provider));
-  const hasBackupInPool = nonBackups.length < eligiblePool.length;
-  // A backup waits for the account it backs up to run out. With a single primary, compare by
-  // resting readings alone; with multiple primaries, keep load balancing across those primaries
-  // and hold back any backup whose primary is still open at rest.
-  let pool: ReadonlyArray<ServerProvider>;
-  if (!hasBackupInPool) {
-    pool = eligiblePool;
-  } else if (nonBackups.length <= 1) {
-    pool = eligiblePool.map(withoutLoad);
-  } else {
-    const heldBackups = new Set<string>();
-    for (const provider of eligiblePool) {
-      if (!isBackupInPool(provider)) continue;
-      const primary = eligiblePool.find((other) => other.instanceId === provider.backupFor);
-      if (
-        primary &&
-        standingDetailsOf(withoutLoad(primary), selection.model, 1, now).standing.state === "open"
-      ) {
-        heldBackups.add(provider.instanceId);
-      }
-    }
-    pool = eligiblePool.filter(
-      (provider) =>
-        !heldBackups.has(provider.instanceId) || provider.instanceId === selection.instanceId,
+  // A backup waits for the account it backs up to run out. Two primaries still share the load; one
+  // alone has nobody to share it with, so its resting reading decides.
+  const waits = (provider: ServerProvider) => {
+    if (provider.backupFor === undefined) return false;
+    if (options.preferAsked !== false && provider.instanceId === selection.instanceId) return false;
+    if (options.askedRefuses && provider.backupFor === selection.instanceId) return false;
+    const primary = nonBackups.find((other) => other.instanceId === provider.backupFor);
+    return (
+      primary !== undefined &&
+      standingDetailsOf(withoutLoad(primary), selection.model, 1, now).standing.state === "open"
     );
-  }
+  };
+  const rested = nonBackups.length < eligiblePool.length && nonBackups.length <= 1;
+  const pool = eligiblePool
+    .filter((provider) => !waits(provider))
+    .map((provider) => (rested ? withoutLoad(provider) : provider));
   const poolHasSession = pool.some((provider) =>
     usageWindowsForModel(provider, selection.model).some(isSessionWindow),
   );
@@ -979,11 +980,13 @@ function describePick(
       // Trouble with the account is not a limit, and waiting for a reset does not end it.
       return other.refusal === "sign-in"
         ? `${name} is signed out`
-        : other.refusal === "billing"
-          ? `${name} has a billing problem`
-          : other.refusal === "plan"
-            ? `${name}'s plan was turned down by the provider`
-            : `${name} reached its usage limit`;
+        : other.refusal === "key"
+          ? `${name}'s API key was refused`
+          : other.refusal === "billing"
+            ? `${name} has a billing problem`
+            : other.refusal === "plan"
+              ? `${name}'s plan was turned down by the provider`
+              : `${name} reached its usage limit`;
     }
     if (other.state === "tight" && other.blockedBy === null && other.load)
       return describeLoad(other.load, name);

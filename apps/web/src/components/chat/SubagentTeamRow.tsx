@@ -5,7 +5,7 @@ import type {
   ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
-import { type ReactNode, useState } from "react";
+import type { ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
 import { ThreadHoverCardPopup } from "../ThreadHoverCard";
@@ -14,6 +14,7 @@ import {
   hasSubagentInlineDetails,
   type SubagentInlineDetails,
   SubagentInlinePanel,
+  useSubagentInlineOpen,
 } from "./SubagentCard";
 import { ThreadRelationshipIcon } from "./ThreadRelationshipIcon";
 
@@ -42,7 +43,7 @@ export function SubagentTeamRow(props: {
   readonly children: ReactNode;
 }) {
   const { line, threadId } = props;
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useSubagentInlineOpen(props.inline);
   const opensInPlace = threadId === null && hasSubagentInlineDetails(props.inline);
   const content = (
     <>
@@ -102,6 +103,7 @@ export function SubagentTeamRow(props: {
             opensInPlace ? (
               <button
                 type="button"
+                data-scroll-anchor-ignore
                 aria-expanded={open}
                 aria-label={`${open ? "Hide" : "Show"} ${props.title}'s task and output`}
                 aria-description={props.statusLabel}

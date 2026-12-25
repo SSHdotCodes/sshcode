@@ -174,6 +174,7 @@ export function CaptureShortcutConfig({
           {diff ? (
             <div
               className="max-h-80 overflow-auto rounded-lg border text-xs"
+              role="group"
               aria-label="Shortcut changes"
             >
               <FileDiff

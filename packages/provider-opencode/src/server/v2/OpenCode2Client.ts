@@ -184,6 +184,10 @@ const undecodable = (data: string) =>
     return Result.failVoid;
   });
 
+/** Long tool output and pictures come in one event. Past the reader's own 10 MB every chat of the
+ * server would lose the stream, and with it what the event said. */
+const MAX_EVENT_SIZE = 128 * 1024 * 1024;
+
 /** Subscribes to `/api/event`, then streams every frame this build can route. */
 // A disconnected session can be closed while history is loading, before anyone
 // consumes the new stream. Tie the subscription to its borrowed connection.
@@ -201,7 +205,7 @@ const readEvents = HttpClient.HttpClient.pipe(
         orElse: () => Stream.fail(new OpenCode2SilentStreamError()),
       }),
       Stream.decodeText,
-      Stream.pipeThroughChannel(Sse.decode()),
+      Stream.pipeThroughChannel(Sse.decode({ maxEventSize: MAX_EVENT_SIZE })),
       Stream.filterMapEffect((frame) => {
         const decoded = Result.flatMap(decodeJson(frame.data), (event) =>
           decodeEvent(readableEvent(event)),

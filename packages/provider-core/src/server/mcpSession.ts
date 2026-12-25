@@ -6,6 +6,12 @@ import type {
 } from "@t3tools/contracts";
 import type * as Effect from "effect/Effect";
 
+/** A server that is on but stays out of the session, and why, as the end of a sentence. */
+export interface LeftOutMcpServer {
+  readonly name: string;
+  readonly reason: string;
+}
+
 /**
  * The user's tools for one thread, resolved from settings and the thread's overrides when the
  * session is prepared. Adapters add the servers next to `t3-code` and hide
@@ -14,6 +20,8 @@ import type * as Effect from "effect/Effect";
 export interface McpProviderSessionTools {
   /** Enabled servers with secrets materialized, sorted by name. */
   readonly servers: ReadonlyArray<ResolvedMcpServer>;
+  /** Servers whose key or variable is missing here. The chat says so. */
+  readonly leftOut?: ReadonlyArray<LeftOutMcpServer>;
   /** Skill names hidden from the agent, sorted. */
   readonly disabledSkills: ReadonlyArray<string>;
   /**

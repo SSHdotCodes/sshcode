@@ -19,6 +19,8 @@ export interface VcsCaptureCheckpointInput {
   readonly checkpointRef: CheckpointRef;
   /** More refs for the same snapshot. They are written together with the first: all or none. */
   readonly additionalRefs?: ReadonlyArray<CheckpointRef>;
+  /** Leaves out files it cannot read instead of failing. A restore would delete those files. */
+  readonly skipUnreadable?: boolean;
 }
 
 export interface VcsMissingCheckpointRefsInput {
@@ -63,6 +65,10 @@ export interface VcsCheckpointOps {
   readonly missingCheckpointRefs: (
     input: VcsMissingCheckpointRefsInput,
   ) => Effect.Effect<ReadonlyArray<CheckpointRef>, VcsError>;
+  /** True when the checkpoint says that it was taken in another folder than `cwd`. */
+  readonly fromAnotherFolder: (
+    input: Omit<VcsRestoreCheckpointInput, "fallbackToHead">,
+  ) => Effect.Effect<boolean, VcsError>;
   readonly restoreCheckpoint: (
     input: VcsRestoreCheckpointInput,
   ) => Effect.Effect<boolean, VcsError>;

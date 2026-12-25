@@ -30,27 +30,29 @@ export function isComputerAwayBehindRelay(error: ConnectionAttemptError): boolea
   );
 }
 
-export function profileMissingError(connectionId: string): ConnectionBlockedError {
+// The ids below name what is missing where these are raised; a person reads only the words.
+export function profileMissingError(_connectionId: string): ConnectionBlockedError {
   return new ConnectionBlockedError({
     reason: "configuration",
-    detail: `Connection profile ${connectionId} is unavailable.`,
+    detail: "The saved connection to this computer is gone. Add the computer again.",
   });
 }
 
-export function credentialMissingError(connectionId: string): ConnectionBlockedError {
+export function credentialMissingError(_connectionId: string): ConnectionBlockedError {
   return new ConnectionBlockedError({
     reason: "authentication",
-    detail: `Connection credential ${connectionId} is unavailable.`,
+    detail: "The saved sign-in to this computer is gone. Pair with it again.",
   });
 }
 
-export function environmentMismatchError(input: {
+export function environmentMismatchError(_ids: {
   readonly expected: EnvironmentId;
   readonly actual: EnvironmentId;
 }): ConnectionBlockedError {
   return new ConnectionBlockedError({
     reason: "configuration",
-    detail: `Connected computer ${input.actual} does not match ${input.expected}.`,
+    detail:
+      "Another computer answers at this address. If you set SSHCode up anew on it, pair with it again.",
   });
 }
 

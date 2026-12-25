@@ -7,10 +7,11 @@ import {
   type UncontrolledCodeViewProps,
 } from "@pierre/diffs/react";
 /* oxlint-enable eslint/no-restricted-imports */
-import type { Ref } from "react";
+import { useCallback, type Ref } from "react";
 
 import { DIFF_SURFACE_THEME_UNSAFE_CSS } from "~/lib/diffRendering";
 import { DiffWorkerPoolProvider } from "../DiffWorkerPoolProvider";
+import { keepDiffSelection } from "./diffTextSelection";
 
 /** The app's diff stylesheet, shared by single-file renderers so their separators match. */
 export const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
@@ -239,6 +240,22 @@ type StyledDiffCodeViewProps<LAnnotation> = (
   readonly unsafeCSSExtra?: string;
 };
 
+function attachViewer<LAnnotation>(
+  handle: CodeViewHandle<LAnnotation, undefined>,
+  viewerRef: Ref<CodeViewHandle<LAnnotation, undefined>> | undefined,
+) {
+  const viewer = handle.getInstance();
+  const release = viewer && keepDiffSelection(viewer);
+  const detach = typeof viewerRef === "function" ? viewerRef(handle) : undefined;
+  if (viewerRef && typeof viewerRef === "object") viewerRef.current = handle;
+  return () => {
+    release?.();
+    if (detach) detach();
+    else if (typeof viewerRef === "function") viewerRef(null);
+    else if (viewerRef) viewerRef.current = null;
+  };
+}
+
 /** The shared web CodeView surface: app styling and virtualized geometry stay paired here. */
 export function StyledDiffCodeView<LAnnotation = undefined>({
   options,
@@ -247,11 +264,15 @@ export function StyledDiffCodeView<LAnnotation = undefined>({
   unsafeCSSExtra,
   ...props
 }: StyledDiffCodeViewProps<LAnnotation>) {
+  const ref = useCallback(
+    (handle: CodeViewHandle<LAnnotation, undefined>) => attachViewer(handle, viewerRef),
+    [viewerRef],
+  );
   return (
     <DiffWorkerPoolProvider>
       <CodeView<LAnnotation>
         {...props}
-        {...(viewerRef ? { ref: viewerRef } : {})}
+        ref={ref}
         // The custom element itself is focusable for keyboard scrolling. Its native outline sits
         // outside the panel clipping boundary; actual controls inside retain their own indicators.
         className={

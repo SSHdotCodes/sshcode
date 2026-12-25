@@ -117,7 +117,7 @@ export const make = Effect.fn("desktopUpdate.desktopAppUpdate.make")(function* (
         Stream.runHead,
       );
       if (Option.isNone(terminal)) {
-        return yield* failWith("The desktop app stopped reporting its update.");
+        return yield* failWith("The desktop app stopped answering during the update. Try again.");
       }
 
       const report = terminal.value;
@@ -135,11 +135,11 @@ export const make = Effect.fn("desktopUpdate.desktopAppUpdate.make")(function* (
       }
       if (report.outcome === "up-to-date") {
         return yield* failWith(
-          `The SSHCode desktop app on this machine is already up to date on ${report.state.currentVersion}.`,
+          `SSHCode on this computer is already up to date (${report.state.currentVersion}).`,
         );
       }
       return yield* failWith(
-        report.reason ?? report.state.message ?? "The desktop app update failed.",
+        report.reason ?? report.state.message ?? "The update did not finish. Try again.",
       );
     });
 
@@ -147,11 +147,11 @@ export const make = Effect.fn("desktopUpdate.desktopAppUpdate.make")(function* (
     function* (reportProgress) {
       if (!available) {
         return yield* failWith(
-          "This server was not started by the SSHCode desktop app, so it cannot drive a desktop update.",
+          "SSHCode was not started by the desktop app here, so it cannot update it.",
         );
       }
       if (yield* Ref.getAndSet(inFlight, true)) {
-        return yield* failWith("A desktop app update is already in progress.");
+        return yield* failWith("This computer is already being updated.");
       }
 
       return yield* Effect.scoped(
@@ -160,7 +160,7 @@ export const make = Effect.fn("desktopUpdate.desktopAppUpdate.make")(function* (
             .randomUUIDv4()
             .pipe(
               Effect.mapError((error) =>
-                failWith("Could not generate a desktop update request id.", error),
+                failWith("The update could not be started. Try again.", error),
               ),
             );
           // Subscribe before sending the request so a fast first report
@@ -170,7 +170,10 @@ export const make = Effect.fn("desktopUpdate.desktopAppUpdate.make")(function* (
             .requestDesktopUpdate(requestId)
             .pipe(
               Effect.mapError((error) =>
-                failWith("Could not reach the SSHCode desktop app on this machine.", error),
+                failWith(
+                  "The SSHCode desktop app on this computer did not answer. Check that it is open, then try again.",
+                  error,
+                ),
               ),
             );
           return yield* consumeReports(requestId, changes, reportProgress).pipe(
@@ -180,7 +183,7 @@ export const make = Effect.fn("desktopUpdate.desktopAppUpdate.make")(function* (
       ).pipe(
         Effect.timeout(DESKTOP_UPDATE_TIMEOUT),
         Effect.catchTags({
-          TimeoutError: () => failWith("The desktop app did not finish the update in time."),
+          TimeoutError: () => failWith("The update took too long. Try again."),
         }),
         Effect.onError(() => Ref.set(inFlight, false)),
       );
@@ -191,7 +194,9 @@ export const make = Effect.fn("desktopUpdate.desktopAppUpdate.make")(function* (
     "desktopUpdate.desktopAppUpdate.commit",
   )(function* (requestId, onHandoffAccepted = () => Effect.void) {
     if (!available) {
-      return yield* failWith("This server cannot commit a desktop app update.");
+      return yield* failWith(
+        "SSHCode was not started by the desktop app here, so it cannot update it.",
+      );
     }
     const terminal = yield* Effect.scoped(
       Effect.gen(function* () {
@@ -202,7 +207,12 @@ export const make = Effect.fn("desktopUpdate.desktopAppUpdate.make")(function* (
         });
         yield* Effect.uninterruptible(
           receiver.commitDesktopUpdate(requestId).pipe(
-            Effect.mapError((error) => failWith("Could not reach the SSHCode desktop app.", error)),
+            Effect.mapError((error) =>
+              failWith(
+                "The SSHCode desktop app did not answer. Check that it is open, then try again.",
+                error,
+              ),
+            ),
             Effect.tap(() => onHandoffAccepted()),
           ),
         );
@@ -212,18 +222,22 @@ export const make = Effect.fn("desktopUpdate.desktopAppUpdate.make")(function* (
           Effect.timeout(DESKTOP_INSTALL_TIMEOUT),
           Effect.catchTags({
             TimeoutError: () =>
-              failWith("The desktop app did not report an install result in time."),
+              failWith(
+                "The desktop app did not say whether the update was installed. Check its version there.",
+              ),
           }),
         );
       }),
     );
     if (Option.isNone(terminal)) {
-      return yield* failWith("The desktop app stopped reporting the install.");
+      return yield* failWith(
+        "The desktop app did not say whether the update was installed. Check its version there.",
+      );
     }
     return yield* failWith(
       terminal.value.reason ??
         terminal.value.state.message ??
-        "The desktop app failed to install the update.",
+        "The update could not be installed. Try again.",
     );
   });
 

@@ -14,11 +14,13 @@ import * as Schema from "effect/Schema";
 import * as Terminal from "effect/Terminal";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ExternalLauncher from "../process/externalLauncher.ts";
 import * as CliTokenManager from "./CliTokenManager.ts";
+import { isCloudLinkUnanswered } from "./CloudLink.ts";
 
 // pk_test_<base64 of "clerk.example.test$">
 const TEST_ENV = {
@@ -216,6 +218,151 @@ it.effect("a stalled token refresh fails and releases the credential lock", () =
     ),
     provideTestEnv,
   ),
+);
+
+it.effect.each([
+  { answer: "no internet", unanswered: true },
+  { answer: "a revoked sign-in", unanswered: false },
+] as const)("a link step that met $answer is asked for ever: $unanswered", ({ unanswered }) =>
+  Effect.gen(function* () {
+    const manager = yield* CliTokenManager.CloudCliTokenManager;
+    const error = yield* Effect.flip(manager.getExisting);
+    assert.instanceOf(error, CliTokenManager.CloudCliCredentialRefreshError);
+    assert.equal(isCloudLinkUnanswered(error), unanswered);
+  }).pipe(
+    Effect.provide(
+      CliTokenManager.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            unanswered
+              ? Layer.succeed(
+                  HttpClient.HttpClient,
+                  HttpClient.make((request) =>
+                    Effect.fail(
+                      new HttpClientError.HttpClientError({
+                        reason: new HttpClientError.TransportError({ request }),
+                      }),
+                    ),
+                  ),
+                )
+              : layerDeviceFlow({ requests: [], tokenReplies: [oauthError("invalid_grant")] }),
+            Layer.mock(ServerSecretStore.ServerSecretStore)({
+              get: () => Effect.succeedSome(expiredStoredToken),
+            }),
+            Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+            NodeServices.layer,
+          ),
+        ),
+      ),
+    ),
+    provideTestEnv,
+  ),
+);
+
+it.effect("a refresh whose caller stops halfway still saves the replaced sign-in", () =>
+  Effect.gen(function* () {
+    const asked = yield* Deferred.make<void>();
+    const answer = yield* Deferred.make<void>();
+    let stored = expiredStoredToken;
+    let used = false;
+    // Like Clerk: a refresh token works once, and is used up as soon as the request arrives.
+    const layerSlowRefresh = Layer.succeed(
+      HttpClient.HttpClient,
+      HttpClient.make((request) =>
+        Effect.gen(function* () {
+          const reply = used ? oauthError("invalid_grant") : tokenGranted;
+          used = true;
+          yield* Deferred.succeed(asked, undefined);
+          yield* Deferred.await(answer);
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response(reply.body, { status: reply.status }),
+          );
+        }),
+      ),
+    );
+
+    yield* Effect.gen(function* () {
+      const manager = yield* CliTokenManager.CloudCliTokenManager;
+      const caller = yield* manager.getExisting.pipe(Effect.forkChild);
+      yield* Deferred.await(asked);
+      const stopped = yield* Fiber.interrupt(caller).pipe(Effect.forkChild);
+      yield* Effect.yieldNow;
+      yield* Deferred.succeed(answer, undefined);
+      yield* Fiber.join(stopped);
+
+      const kept = yield* manager.getExisting;
+      assert.equal(Option.getOrUndefined(kept)?.accessToken, "access-token-1");
+    }).pipe(
+      Effect.provide(
+        CliTokenManager.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              layerSlowRefresh,
+              Layer.mock(ServerSecretStore.ServerSecretStore)({
+                get: () => Effect.sync(() => Option.some(stored)),
+                set: (_name, value) => Effect.sync(() => void (stored = Uint8Array.from(value))),
+              }),
+              Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+              NodeServices.layer,
+            ),
+          ),
+        ),
+      ),
+    );
+  }).pipe(provideTestEnv),
+);
+
+it.effect("signing out mid-refresh does not let the finishing refresh restore the sign-in", () =>
+  Effect.gen(function* () {
+    const asked = yield* Deferred.make<void>();
+    const answer = yield* Deferred.make<void>();
+    let stored: Uint8Array | undefined = expiredStoredToken;
+    const layerSlowRefresh = Layer.succeed(
+      HttpClient.HttpClient,
+      HttpClient.make((request) =>
+        Effect.gen(function* () {
+          yield* Deferred.succeed(asked, undefined);
+          yield* Deferred.await(answer);
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response(tokenGranted.body, { status: tokenGranted.status }),
+          );
+        }),
+      ),
+    );
+
+    yield* Effect.gen(function* () {
+      const manager = yield* CliTokenManager.CloudCliTokenManager;
+      const refreshing = yield* manager.getExisting.pipe(Effect.forkChild);
+      yield* Deferred.await(asked);
+      const cleared = yield* manager.clear.pipe(Effect.forkChild);
+      yield* Effect.yieldNow;
+      yield* Deferred.succeed(answer, undefined);
+      yield* Fiber.join(refreshing);
+      yield* Fiber.join(cleared);
+
+      assert.equal(yield* manager.hasCredential, false);
+      assert.equal(Option.isNone(yield* manager.getExisting), true);
+    }).pipe(
+      Effect.provide(
+        CliTokenManager.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              layerSlowRefresh,
+              Layer.mock(ServerSecretStore.ServerSecretStore)({
+                get: () => Effect.sync(() => Option.fromUndefinedOr(stored)),
+                set: (_name, value) => Effect.sync(() => void (stored = Uint8Array.from(value))),
+                remove: () => Effect.sync(() => void (stored = undefined)),
+              }),
+              Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+              NodeServices.layer,
+            ),
+          ),
+        ),
+      ),
+    );
+  }).pipe(provideTestEnv),
 );
 
 it.layer(NodeServices.layer)("CliTokenManager.deviceAuthorizationLogin", (it) => {

@@ -12,6 +12,11 @@ function stubStorage(entries: Record<string, string> = {}) {
     localStorage: {
       getItem: (key: string) => store.get(key) ?? null,
       setItem: (key: string, value: string) => void store.set(key, value),
+      removeItem: (key: string) => void store.delete(key),
+      key: (index: number) => [...store.keys()][index] ?? null,
+      get length() {
+        return store.size;
+      },
     },
   });
   return store;
@@ -41,6 +46,21 @@ describe("relayed subagent messages on this device", () => {
       ]),
     });
     expect(readRelayedSubagentMessages("thread-stored").map((m) => m.text)).toEqual(["recent"]);
+  });
+
+  it("removes what other subagents were sent more than a week ago when a new one is sent", () => {
+    const key = relayedSubagentMessagesStorageKey;
+    const [old, recent] = [8, 1].map((days) =>
+      JSON.stringify([{ text: "message", sentAt: Date.now() - days * 24 * 60 * 60 * 1000 }]),
+    );
+    const store = stubStorage({
+      other: "x",
+      [key("a")]: old!,
+      [key("b")]: recent!,
+      [key("c")]: old!,
+    });
+    rememberRelayedSubagentMessage("d", "hello");
+    expect([...store.keys()]).toEqual(["other", key("b"), key("d")]);
   });
 
   it("still shows a message when storage is unavailable", () => {

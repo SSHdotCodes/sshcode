@@ -54,6 +54,14 @@ export function parseSafeExternalUrl(rawUrl: unknown): Option.Option<string> {
   }
 }
 
+/**
+ * What a page may open outside the app with a link or `window.open`. Editor links are not for
+ * pages: they make the editor connect to a host of the link's choosing, and an HTML preview can
+ * open windows without a click. The app's own "Open in" goes through `openExternal`.
+ */
+export const isSafePageLink = (rawUrl: string) =>
+  URL.canParse(rawUrl) && SAFE_WEB_PROTOCOLS.has(new URL(rawUrl).protocol);
+
 export class ElectronShell extends Context.Service<
   ElectronShell,
   {

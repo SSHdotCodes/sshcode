@@ -27,6 +27,7 @@ import {
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import { grokMcpDiscoveryInstructions } from "@t3tools/provider-grok/server";
+import { openCodeMcpDiscoveryInstructions } from "@t3tools/provider-opencode/server/v2/adapter";
 import { agentTokenHarness, type AgentTokenHarness } from "@t3tools/shared/agentTokenEstimates";
 import { harnessMascotAgentId } from "@t3tools/shared/harnessMascots";
 import { parseSemver } from "@t3tools/shared/semver";
@@ -174,6 +175,16 @@ const piDiscoveryCatalog = (tools: ReadonlyArray<Record<string, unknown>>) =>
       return `${String(tool.name)} — ${purpose && purpose.length <= 120 ? purpose : (title ?? String(tool.name))}`;
     })
     .join("\n");
+
+/** Hermes names a session's server with a tag and cuts each tool's first sentence at 79 characters. */
+const hermesToolListing = (tools: ReadonlyArray<Record<string, unknown>>) =>
+  tools
+    .map((tool) => {
+      const sentence = String(tool.description ?? "").split(/(?<=[.!?])\s|\n/u, 1)[0] ?? "";
+      const purpose = sentence.length > 80 ? `${sentence.slice(0, 79)}…` : sentence;
+      return `- mcp__editor_t3_code_00000000__${String(tool.name)}: ${purpose}\n`;
+    })
+    .join("");
 
 const runtimeLine = (harness: string) => buildRuntimeInstructions({ harness });
 
@@ -334,8 +345,8 @@ function fixedTextNow(input: Parameters<typeof agentFixedText>[0]): FixedText | 
       const instructions = [
         runtimeLine("OpenCode"),
         t3OrchestrationSystemPrompt(true, undefined, () => subagentsAllowed, false),
-        discovery &&
-          `Available t3-code MCP tools. Find a deferred tool's definition with Code Mode search({query: name, limit: 1}).\n${discovery}`,
+        // The adapter names the thread's own server, whose id is this long.
+        discovery && openCodeMcpDiscoveryInstructions(`t3-code-${"0".repeat(36)}`, discovery),
       ]
         .filter((part) => part !== undefined && part.length > 0)
         .join("\n\n");
@@ -409,19 +420,22 @@ function fixedTextNow(input: Parameters<typeof agentFixedText>[0]): FixedText | 
         detail: "tools looked up when needed",
       };
     case "hermes":
-      // Hermes registers SSHCode's compact MCP catalog directly under `mcp__t3_code__`.
+      // Hermes 1.1+ defers MCP tools itself: `tool_search` lists each by name and purpose.
       return {
         rulesBytes: acpAddedBytes(undefined, undefined),
-        toolBytes: toolJsonBytes(withToolNamePrefix(listed, "mcp__t3_code__")),
-        toolsLoadOnLookup: sshcodeDefers,
+        toolBytes: utf8Bytes(hermesToolListing(listed)),
+        toolsLoadOnLookup: true,
+        detail: "tools looked up when needed",
       };
     case "qwenCode":
-      // Qwen Code has no MCP tool search and forwards listed declarations directly to the model.
+      // Qwen Code 0.31+ defers every MCP tool behind its own `tool_search` and lists the names.
       return {
         rulesBytes: acpAddedBytes(undefined, undefined),
-        toolBytes: toolJsonBytes(listed),
-        toolsLoadOnLookup: sshcodeDefers,
-        detail: "what SSHCode sends; Qwen Code adds its own",
+        toolBytes: utf8Bytes(
+          listed.map((tool) => `- "${T3_MCP_PREFIX}${String(tool.name)}"\n`).join(""),
+        ),
+        toolsLoadOnLookup: true,
+        detail: "tools looked up when needed",
       };
   }
 }

@@ -264,7 +264,9 @@ export function createEnvironmentThreadDetailAtoms<E>(
         !arrayElementsEqual(previous.turnItems, turnItems)
       ) {
         previous = { runtimeRequests, turnItems };
-        value = derivePendingThreadRequests(previous);
+        // A card kept open changes only its time, which must not redraw it under the user's hands.
+        const requests = derivePendingThreadRequests(previous);
+        if (value === null || !sameData(value, requests)) value = requests;
       }
       return value;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-pending-requests:${key}`));

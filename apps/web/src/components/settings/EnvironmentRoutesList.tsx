@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import {
   DndContext,
   type DragEndEvent,
@@ -29,6 +30,7 @@ import { useState } from "react";
 
 import { requestConfirmDialog } from "~/confirmDialog";
 import { environmentCatalog } from "~/connection/catalog";
+import { reorderAccessibility } from "~/lib/reorderAccessibility";
 import { cn } from "~/lib/utils";
 import { toastCommandFailure } from "~/state/commandFailureToast";
 import type { EnvironmentPresentation } from "~/state/environments";
@@ -49,6 +51,7 @@ export function EnvironmentRoutesList({
   readonly environment: EnvironmentPresentation;
   readonly onAddRoute: () => void;
 }) {
+  const name = usePrivacyLabel()("Computer", environment.environmentId, environment.label);
   const saved = connectionRoutes(environment.entry);
   const savedIds = saved.map((route) => connectionRouteId(route.target));
   // A dropped order shows until the catalog matches it, so the row does not
@@ -111,10 +114,14 @@ export function EnvironmentRoutesList({
         sensors={sensors}
         collisionDetection={closestCenter}
         modifiers={[restrictToVerticalAxis, restrictToParentElement]}
+        accessibility={reorderAccessibility(order, (id) => {
+          const route = byId.get(id);
+          return route && connectionRouteLabel(route);
+        })}
         onDragEnd={handleDragEnd}
       >
         <SortableContext items={order} strategy={verticalListSortingStrategy}>
-          <ol aria-label={`Routes to ${environment.label}, preferred first`}>
+          <ol aria-label={`Routes to ${name}, preferred first`}>
             {routes.map((route, index) => (
               <SortableRouteRow
                 key={connectionRouteId(route.target)}

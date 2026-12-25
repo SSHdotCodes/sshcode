@@ -58,7 +58,7 @@ const INVESTIGATION_TIMEOUT_MS = 15 * 60_000;
 export const investigationUnsupported = (operation: Operation, provider: string) =>
   new TextGenerationError({
     operation,
-    detail: `${provider} cannot investigate a checkout read-only. Choose another review guide model, or source control writer model when none is set.`,
+    detail: `${provider} cannot look through a project without changing it. Choose another review guide model, or source control writer model when none is set.`,
   });
 
 /** Runs one request and decodes the reply as its `outputSchema`. */
@@ -112,7 +112,7 @@ export const decodeJsonReply = <S extends Schema.Top>(
       (cause) =>
         new TextGenerationError({
           operation: request.operation,
-          detail: `${provider} returned invalid structured output.`,
+          detail: `${provider}'s answer could not be used. Try again.`,
           cause,
         }),
     ),

@@ -48,6 +48,7 @@ import { AntigravityDriver } from "./AntigravityDriver.ts";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
 import * as ProviderHostLive from "../ProviderHostLive.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
+import { acpMockAgentPath } from "../../testUtils/acpMockAgent.ts";
 
 const hostPlatform = HostProcess.Platform.defaultValue();
 const windowsHost = hostPlatform === "win32";
@@ -88,9 +89,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   const cliInstance = options.cliInstance;
   const home = cliInstance?.home ?? path.join(root, "home");
   const instanceId = ProviderInstanceId.make(cliInstance?.id ?? path.basename(root));
-  const mockAgentPath = yield* path.fromFileUrl(
-    new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-  );
+  const mockAgentPath = acpMockAgentPath;
   const requestLog = path.join(root, "requests.jsonl");
   const directories = yield* resolveAntigravityInstanceDirectories(config.stateDir, instanceId);
   const profileDirectory = directories.profile;

@@ -1,3 +1,7 @@
+import {
+  allowedPullRequestMergeMethods,
+  type PullRequestActionSubject,
+} from "@t3tools/client-runtime/pull-request-actions";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import type {
   PullRequestAction,
@@ -6,21 +10,6 @@ import type {
   SourceControlProviderKind,
 } from "@t3tools/contracts";
 import type { AppSymbolName } from "../../components/AppSymbol";
-
-type ActionDetail = Pick<
-  PullRequestDetail,
-  "state" | "isDraft" | "mergeability" | "autoMergeEnabled" | "workflowApprovalsRequired"
-> & {
-  readonly capabilities: Pick<
-    PullRequestDetail["capabilities"],
-    "actions" | "mergeMethods" | "updateMethods" | "deleteBranch"
-  >;
-  readonly viewerPermissions: Pick<
-    PullRequestDetail["viewerPermissions"],
-    "actions" | "updateMethods"
-  >;
-  readonly mergeCapabilities: PullRequestDetail["mergeCapabilities"];
-};
 
 export const MERGE_METHODS = {
   squash: { title: "Squash and merge", description: "Combine the commits into one commit." },
@@ -73,48 +62,12 @@ export const ALL_PR_ACTIONS: readonly PullRequestAction[] = [
   "delete-branch",
 ];
 
-export function allowedMergeMethods(pr: ActionDetail) {
-  return pr.capabilities.mergeMethods.filter((method) => pr.mergeCapabilities[method]);
-}
-
-export function allowedUpdateMethods(pr: ActionDetail) {
-  return (pr.capabilities.updateMethods ?? []).filter((method) =>
-    pr.viewerPermissions.updateMethods?.includes(method),
-  );
-}
-
-/** Provider support, account permissions, and the PR's state all narrow the offered actions. */
-export function canPerformPullRequestAction(pr: ActionDetail, action: PullRequestAction) {
-  if (!pr.capabilities.actions.includes(action) || !pr.viewerPermissions.actions.includes(action))
-    return false;
-  if (action === "reopen") return pr.state === "closed";
-  if (action === "revert") return pr.state === "merged";
-  if (action === "delete-branch")
-    return pr.state !== "open" && pr.capabilities.deleteBranch === true;
-  if (pr.state !== "open") return false;
-  switch (action) {
-    case "update-branch":
-      return allowedUpdateMethods(pr).length > 0;
-    case "approve-workflows":
-      return (pr.workflowApprovalsRequired ?? 0) > 0;
-    case "ready":
-      return pr.isDraft;
-    case "draft":
-      return !pr.isDraft;
-    case "merge":
-      return !pr.isDraft && pr.mergeability !== "conflicting" && allowedMergeMethods(pr).length > 0;
-    case "enable-auto-merge":
-      return !pr.isDraft && pr.autoMergeEnabled === false && allowedMergeMethods(pr).length > 0;
-    case "disable-auto-merge":
-      return pr.autoMergeEnabled === true;
-    default:
-      return true;
-  }
-}
-
 export const MERGE_CONFLICT_REASON = "Resolve the branch conflicts before merging.";
 
-export function mergeUnavailableReason(pr: ActionDetail, connectionAllowsWrites: boolean) {
+export function mergeUnavailableReason(
+  pr: PullRequestActionSubject,
+  connectionAllowsWrites: boolean,
+) {
   if (pr.state === "merged") return "This pull request has been merged.";
   if (pr.state === "closed") return "Reopen this pull request before merging.";
   if (!connectionAllowsWrites) return "This environment connection is read-only.";
@@ -124,12 +77,13 @@ export function mergeUnavailableReason(pr: ActionDetail, connectionAllowsWrites:
     return "Your account cannot merge this pull request.";
   if (pr.isDraft) return "Mark this draft ready for review before merging.";
   if (pr.mergeability === "conflicting") return MERGE_CONFLICT_REASON;
-  if (!allowedMergeMethods(pr).length) return "This repository has no available merge methods.";
+  if (!allowedPullRequestMergeMethods(pr).length)
+    return "This repository has no available merge methods.";
   return null;
 }
 
 export function mergeSummary(
-  pr: ActionDetail & Pick<PullRequestDetail, "autoMergeMethod">,
+  pr: PullRequestActionSubject & Pick<PullRequestDetail, "autoMergeMethod">,
   connectionAllowsWrites: boolean,
 ) {
   if (pr.state === "merged") return "Merged";
@@ -137,7 +91,7 @@ export function mergeSummary(
   if (pr.isDraft) return "Draft";
   if (pr.mergeability === "conflicting") return "Has conflicts";
   if (!connectionAllowsWrites) return "Read-only connection";
-  const allowed = allowedMergeMethods(pr);
+  const allowed = allowedPullRequestMergeMethods(pr);
   const method = pr.autoMergeMethod ?? (allowed.includes("squash") ? "squash" : allowed[0]);
   const methodLabel = method ? `${method[0]?.toUpperCase()}${method.slice(1)}` : "Merge";
   if (pr.autoMergeEnabled) return `${methodLabel} · auto-merge on`;

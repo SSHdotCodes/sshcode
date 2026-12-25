@@ -1,0 +1,133 @@
+// @vitest-environment jsdom
+import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
+import { act, useSyncExternalStore, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+
+const h = vi.hoisted(() => ({
+  location: { hash: "", pathname: "/settings", state: {} },
+  listeners: new Set<() => void>(),
+  computer: {} as unknown,
+  go: (hash: string) => {
+    h.location = { ...h.location, hash };
+    for (const listener of h.listeners) listener();
+  },
+}));
+
+vi.mock("@tanstack/react-router", () => ({
+  Link: () => null,
+  useNavigate: () => navigate,
+  useLocation: ({ select }: { select: (location: unknown) => unknown }) =>
+    select(
+      useSyncExternalStore(
+        (listener) => {
+          h.listeners.add(listener);
+          return () => h.listeners.delete(listener);
+        },
+        () => h.location,
+      ),
+    ),
+}));
+const navigate = ({ hash }: { hash: string }) => h.go(hash);
+vi.mock("./useScopedSettings", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./useScopedSettings")>()),
+  useScopedSettings: (select?: (settings: unknown) => unknown) =>
+    select ? select(DEFAULT_UNIFIED_SETTINGS) : DEFAULT_UNIFIED_SETTINGS,
+  useUpdateScopedSettings: () => vi.fn(),
+  useScopedSettingsWriteAllowed: () => true,
+}));
+vi.mock("./SettingsScopeContext", () => {
+  const environment = {
+    environmentId: "mac",
+    label: "Mac",
+    connection: { phase: "connected" },
+    serverConfig: {
+      settings: DEFAULT_UNIFIED_SETTINGS,
+      environment: {
+        capabilities: { threadAutoSettlement: true, serverKeepAwake: true },
+        platform: { os: "darwin" },
+      },
+      providers: [],
+    },
+  };
+  h.computer = environment;
+  return {
+    useOptionalSettingsScope: () => null,
+    useSettingsScope: () => ({
+      scope: { kind: "all", environmentIds: ["mac"] },
+      environment,
+      environments: [environment],
+      connectedEnvironments: [environment],
+      targets: [{ environmentId: "mac", projectId: null, settings: DEFAULT_UNIFIED_SETTINGS }],
+      target: { environmentId: "mac", projectId: null, settings: DEFAULT_UNIFIED_SETTINGS },
+    }),
+  };
+});
+
+vi.mock("../../state/environments", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../state/environments")>()),
+  useEnvironments: () => ({ isReady: true, environments: [h.computer] }),
+}));
+vi.mock("./SettingsFontPreviews", () => ({
+  CodeFontPreview: () => null,
+  PromptFontPreview: () => null,
+  TerminalFontPreview: () => null,
+}));
+
+import {
+  AppearanceSettingsPanel,
+  ChatsSettingsPanel,
+  GeneralSettingsPanel,
+} from "./SettingsPanels";
+import { searchSettings, SETTINGS_SEARCH_ITEMS, type SettingsSearchItem } from "./settingsSearch";
+
+let root: Root;
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("matchMedia", () => ({
+    matches: false,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }));
+  Element.prototype.scrollIntoView = () => {};
+  Element.prototype.getAnimations = () => [];
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+});
+afterEach(async () => {
+  await act(async () => root.unmount());
+  document.body.replaceChildren();
+  h.go("");
+  vi.unstubAllGlobals();
+});
+
+const jump = (id: string) => act(async () => h.go(`#${id}`));
+
+it.each<[string, () => ReactNode]>([
+  ["/settings/general", GeneralSettingsPanel],
+  ["/settings/chats", ChatsSettingsPanel],
+  ["/settings/appearance", AppearanceSettingsPanel],
+])("a search result on %s lands on its row", async (path, Panel) => {
+  const items: ReadonlyArray<SettingsSearchItem> = SETTINGS_SEARCH_ITEMS;
+  const missed: string[] = [];
+  for (const item of items.filter((entry) => entry.to === path)) {
+    // Leaves out what this browser does not offer.
+    if (!searchSettings(item.title).includes(item)) continue;
+    await act(async () => root.render(<Panel key={item.id} />));
+    await jump(item.targetId ?? item.id);
+    // The row clears the target when it is reached.
+    if (h.location.hash !== "") missed.push(item.id);
+    await act(async () => h.go(""));
+  }
+  expect(missed).toEqual([]);
+});
+
+it("opens the advanced fonts again for a second search", async () => {
+  await act(async () => root.render(<AppearanceSettingsPanel />));
+  const advanced = document.querySelector<HTMLElement>("#typography [role=switch]")!;
+  for (const _ of [1, 2]) {
+    await jump("prompt-font");
+    expect(document.getElementById("prompt-font")).not.toBeNull();
+    await act(async () => advanced.click());
+    expect(document.getElementById("prompt-font")).toBeNull();
+  }
+});

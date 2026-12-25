@@ -5,6 +5,7 @@ import type { Project, Thread } from "../types";
 import { makeThreadFixture } from "../test-fixtures";
 import {
   buildBrowseGroups,
+  buildRootGroups,
   buildCommandPaletteProjectMetadata,
   buildCommandPaletteRows,
   buildProjectActionItems,
@@ -208,8 +209,22 @@ it("ranks archived message hits above workspace and meaning matches in chat resu
           snippet: "Mask details",
           query,
           matchStrength: 0,
+          closeness: 36,
         },
       },
+      {
+        ...base,
+        value: "closest",
+        title: "Hiding faces",
+        threadContentMatch: {
+          source: "assistant",
+          snippet: "Soften that part",
+          query,
+          matchStrength: 0,
+          closeness: 40,
+        },
+      },
+      { ...base, value: "id", title: "By its ID", searchTerms: ["By its ID", "chat-blur-1"] },
       {
         ...base,
         value: "message",
@@ -225,7 +240,13 @@ it("ranks archived message hits above workspace and meaning matches in chat resu
       },
     ],
   });
-  expect(groups[0]?.items.map((item) => item.value)).toEqual(["message", "workspace", "meaning"]);
+  expect(groups[0]?.items.map((item) => item.value)).toEqual([
+    "message",
+    "workspace",
+    "id",
+    "closest",
+    "meaning",
+  ]);
 });
 
 describe("linked pull request thread navigation", () => {
@@ -1161,6 +1182,72 @@ it.each([
 });
 
 describe("filterCommandPaletteGroups", () => {
+  it.each([
+    ["open settings", "action:settings"],
+    ["Open Settings", "action:settings"],
+    ["new chat on tower", "action:tower"],
+    ["preferences", "action:settings"],
+  ])("finds an action by the words on its row: %s", (query, found) => {
+    const action = (value: string, title: string, searchTerms: string[]) =>
+      ({
+        kind: "action",
+        value,
+        title,
+        searchTerms,
+        icon: null,
+        run: async () => undefined,
+      }) satisfies CommandPaletteActionItem;
+    const [group] = filterCommandPaletteGroups({
+      activeGroups: buildRootGroups({
+        actionItems: [
+          action("action:settings", "Open settings", ["settings", "preferences"]),
+          action("action:tower", "New chat on Tower", ["new chat", "Tower", "machine"]),
+        ],
+        recentThreadItems: [],
+      }),
+      query,
+      isInSubmenu: false,
+      projectSearchItems: [],
+      threadSearchItems: [],
+    });
+    expect(group?.items.map((entry) => entry.value)).toEqual([found]);
+  });
+
+  it("puts the action whose row has the typed words above one that has them here and there", () => {
+    const action = (value: string, title: string, searchTerms: string[]) =>
+      ({
+        kind: "action",
+        value,
+        title,
+        searchTerms,
+        icon: null,
+        run: async () => undefined,
+      }) satisfies CommandPaletteActionItem;
+    const [group] = filterCommandPaletteGroups({
+      activeGroups: buildRootGroups({
+        actionItems: [
+          action("action:notes", "Open notes", ["notes", "settings", "project"]),
+          action(
+            "action:project-settings",
+            "Project settings",
+            "project settings name icon scripts model workspace grouping checkout remove".split(
+              " ",
+            ),
+          ),
+        ],
+        recentThreadItems: [],
+      }),
+      query: "project setting",
+      isInSubmenu: false,
+      projectSearchItems: [],
+      threadSearchItems: [],
+    });
+    expect(group?.items.map((entry) => entry.value)).toEqual([
+      "action:project-settings",
+      "action:notes",
+    ]);
+  });
+
   it("sorts secondary settings results after other matches", () => {
     const item = (value: string, title: string, secondary?: boolean) =>
       ({

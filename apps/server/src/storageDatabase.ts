@@ -8,6 +8,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Schema from "effect/Schema";
 
 const isStorageMaintenanceError = Schema.is(StorageMaintenanceError);
+const notReclaimed = (cause: unknown) =>
+  `Space was not reclaimed: ${cause instanceof Error ? cause.message : String(cause)}`;
 const margin = (bytes: number) => Math.max(256 * 1024 ** 2, Math.ceil(bytes * 0.1));
 
 export const databaseStoragePreview = Effect.gen(function* () {
@@ -16,7 +18,7 @@ export const databaseStoragePreview = Effect.gen(function* () {
   const filename = databases.find((row) => row.name === "main")?.file;
   if (!filename)
     return yield* new StorageMaintenanceError({
-      message: "Space reclamation requires a file-backed database.",
+      message: "This computer keeps its chats in memory only, so there is no file to make smaller.",
     });
   const pages = yield* sql<{ freelist_count: number }>`PRAGMA freelist_count`;
   const sizes = yield* sql<{ page_size: number }>`PRAGMA page_size`;
@@ -68,16 +70,21 @@ const db = new DatabaseSync(workerData.filename);
 try {
   db.exec('PRAGMA busy_timeout = 5000');
   const before = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
-  if (before.busy) throw new Error('Database readers are keeping the WAL open. Retry reclamation after their reads finish.');
+  if (before.busy) throw new Error('The database is in use right now. Try again in a moment.');
   const mode = db.prepare('PRAGMA auto_vacuum').get().auto_vacuum;
   const bytes = fs.statSync(workerData.filename).size;
   const logicalBytes = db.prepare('PRAGMA page_count').get().page_count * db.prepare('PRAGMA page_size').get().page_size;
   const workingBytes = Math.max(bytes, logicalBytes);
   const disk = fs.statfsSync(path.dirname(workerData.filename));
   const required = mode === 2 ? 256 * 1024 ** 2 : 2 * workingBytes + Math.max(256 * 1024 ** 2, Math.ceil(workingBytes * 0.1));
-  if (disk.bavail * disk.bsize < required) throw new Error('Not enough free disk space to reclaim safely. Free at least the database size plus its safety margin first.');
+  if (disk.bavail * disk.bsize < required) throw new Error('Not enough free disk space to reclaim safely. Free up the amount shown as required, then try again.');
+  // VACUUM writes a full copy as a temporary file. Keep it on the disk checked above: the system's
+  // temp folder can be a smaller disk, or memory. SQLite has one such folder for the whole process.
+  const folder = path.dirname(workerData.filename).replaceAll("'", "''");
+  db.exec("PRAGMA temp_store_directory = '" + folder + "'");
   // VACUUM owns SQLite's write lock for its transaction. Other processes wait or get SQLITE_BUSY.
-  db.exec(mode === 2 ? 'PRAGMA incremental_vacuum' : 'VACUUM');
+  try { db.exec(mode === 2 ? 'PRAGMA incremental_vacuum' : 'VACUUM'); }
+  finally { db.exec("PRAGMA temp_store_directory = ''"); }
   const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
   parentPort.postMessage({ busy: checkpoint.busy });
 } finally { db.close(); }
@@ -90,8 +97,7 @@ export const reclaimDatabaseSpace = Effect.gen(function* () {
   const before = yield* databaseStoragePreview;
   if (!before.report.canReclaim)
     return yield* new StorageMaintenanceError({
-      message:
-        "Not enough free disk space. Free the database size plus its safety margin before reclaiming space.",
+      message: "Not enough free disk space. Free up the amount shown as required, then try again.",
     });
   const checkpointBusy = yield* Effect.scoped(
     Effect.gen(function* () {
@@ -120,7 +126,7 @@ export const reclaimDatabaseSpace = Effect.gen(function* () {
         Effect.mapError(
           (error) =>
             new StorageMaintenanceError({
-              message: `Could not reclaim database space: ${String(error.cause)}`,
+              message: notReclaimed(error.cause),
             }),
         ),
         Effect.uninterruptible,
@@ -144,7 +150,7 @@ export const reclaimDatabaseSpace = Effect.gen(function* () {
     isStorageMaintenanceError(cause)
       ? cause
       : new StorageMaintenanceError({
-          message: `Could not reclaim database space: ${String(cause)}`,
+          message: notReclaimed(cause),
         }),
   ),
 );

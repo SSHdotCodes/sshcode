@@ -6,6 +6,8 @@ import {
   type ProjectPermission,
 } from "@t3tools/contracts";
 
+import { displayThreadTitle } from "./privacy.ts";
+
 export type AccessScope = "chat" | "repo";
 export function accessDetails(access: ProjectKeyAccess, scope: AccessScope) {
   const env = access.keys.some((k) => k.endpoint === null);
@@ -84,7 +86,7 @@ export function activeKeyApprovals(keys: readonly ApiKeyMetadata[], now: number)
       }).format(grant.at);
       return {
         id: grant.id,
-        title: grant.repo?.name ?? grant.chat.title,
+        title: grant.repo?.name ?? displayThreadTitle(grant.chat.title),
         scope: grant.repo ? "All chats in repo" : "Chat",
         date,
         onMac,

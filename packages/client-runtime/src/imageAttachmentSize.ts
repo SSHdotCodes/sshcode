@@ -61,9 +61,13 @@ export function imageAttachmentOriginalCaption(image: {
   readonly original?: { readonly width: number; readonly height: number };
   readonly sentSize?: { readonly width: number; readonly height: number };
 }): string | null {
-  if (!image.original) return null;
-  const sent = image.sentSize
-    ? `at ${Math.max(image.sentSize.width, image.sentSize.height)} px`
+  const { original, sentSize } = image;
+  // The same size only changed format or was turned upright, which needs no explaining.
+  if (!original || (sentSize?.width === original.width && sentSize.height === original.height)) {
+    return null;
+  }
+  const sent = sentSize
+    ? `at ${Math.max(sentSize.width, sentSize.height)} px`
     : "as a smaller copy";
-  return `Sent to the model ${sent} · saving full size (${image.original.width} × ${image.original.height})`;
+  return `Sent to the model ${sent} · saving full size (${original.width} × ${original.height})`;
 }

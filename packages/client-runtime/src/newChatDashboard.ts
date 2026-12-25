@@ -1,10 +1,12 @@
 import { harnessIdentityTint } from "@t3tools/shared/harnessMascots";
 import type { EnvironmentId, ScheduledTask, ServerConfig } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
-import { collectLimitAccounts } from "@t3tools/shared/usageLimits";
+import { collectLimitAccounts, isUsageWindowLimited } from "@t3tools/shared/usageLimits";
 import type { AccountSelection } from "@t3tools/shared/accountBalance";
 import { accountsByRoom, accountStandings } from "./accountRoutes.ts";
 import type { EnvironmentConnectionPhase } from "./connection/presentation.ts";
+import { namedReset } from "./providerHealth.ts";
+import { chatNeedsYou } from "./state/chatOrder.ts";
 import { threadRuntimeIsActive, type EnvironmentThreadShell } from "./state/models.ts";
 import {
   compareSessionBoxes,
@@ -14,7 +16,6 @@ import {
   sessionBoxFaceThreads,
   type SessionBoxPresentation,
 } from "./state/sessionBoxes.ts";
-import { effectiveSnoozed } from "./state/threadSettled.ts";
 
 const DAY = 86_400_000;
 // Made on first use, so the dashboard follows the viewer's time zone at that moment.
@@ -251,7 +252,7 @@ function activityLevels(activeCounts: ReadonlyArray<number>): (count: number) =>
 /** Absolute reset times remain truthful without a timer or background polling. */
 export function formatQuotaReset(resetsAt: string | undefined): string {
   const instant = resetsAt ? Date.parse(resetsAt) : Number.NaN;
-  return Number.isFinite(instant) ? resetDate().format(instant) : "Not reported";
+  return Number.isFinite(instant) ? resetDate().format(namedReset(instant)) : "Not reported";
 }
 
 /** Reuses the account deduplication used by Usage, including pooled sources. */
@@ -292,10 +293,12 @@ export function newChatUsageWindows(
           checkedAt: account.limits.checkedAt,
         })),
       )
-      // The window closest to its limit leads; ties go to the one resetting first.
+      // A used-up window leads, whatever its percentage, then the one closest to its limit; ties
+      // go to the one resetting first.
       // `flatMap` returned a new array, so sorting it in place is safe on Hermes.
       .sort(
         (left, right) =>
+          Number(isUsageWindowLimited(right)) - Number(isUsageWindowLimited(left)) ||
           right.usedPercent - left.usedPercent ||
           resetOrder(left.resetsAt) - resetOrder(right.resetsAt),
       )
@@ -465,11 +468,13 @@ export interface HappeningNowEntry {
   readonly thread: EnvironmentThreadShell;
   readonly box: SessionBoxPresentation;
   readonly updatedAt: string;
+  /** `chatNeedsYou`; the others are working. */
+  readonly needsYou: boolean;
 }
 
 /**
- * The chats working or waiting on the user right now, most-needed first: the same status
- * text and ranking as the Board. Subagents ride on their parent chat, snoozed chats stay
+ * The chats that need the user right now, then the ones working: the same status text and
+ * ranking as the Board. Subagents ride on their parent chat, snoozed chats stay
  * away, and work cached from a machine that is not connected does not count as running.
  */
 export function selectHappeningNow(
@@ -481,46 +486,50 @@ export function selectHappeningNow(
     ) => EnvironmentConnectionPhase | undefined;
     /** Machines whose server tracks snoozing; elsewhere `snoozedUntil` is not trusted. */
     readonly snoozes?: (environmentId: EnvironmentId) => boolean;
+    /** When this device last opened each chat, by `environment:chat`, for older servers. */
+    readonly visits?: Readonly<Record<string, string | undefined>>;
     /** Chats the caller's lists leave out; asked only about the few that are active. */
     readonly isHidden?: (thread: EnvironmentThreadShell) => boolean;
   },
 ) {
   const entries: HappeningNowEntry[] = [];
-  let preciseNow: string | null = null;
   let faces: ReturnType<typeof sessionBoxFacesFor> | null = null;
   for (const thread of threads) {
     if (
       thread.deletedAt !== null ||
       thread.archivedAt !== null ||
-      thread.lineage.relationshipToParent === "subagent" ||
-      !(
-        thread.hasPendingApprovals ||
-        thread.hasPendingUserInput ||
-        thread.pendingSubagentRequest != null ||
-        thread.hasActionableProposedPlan ||
-        threadRuntimeIsActive(thread.runtime)
-      )
+      thread.lineage.relationshipToParent === "subagent"
     )
       continue;
+    if (
+      thread.snoozedUntil != null &&
+      Date.parse(thread.snoozedUntil) > options.now &&
+      options.snoozes?.(thread.environmentId) !== false
+    )
+      continue;
+    const needsYou = chatNeedsYou(
+      { ...thread, snoozedUntil: null },
+      options.visits?.[`${thread.environmentId}:${thread.id}`],
+      options.now,
+    );
+    // A failed turn that is tried again by itself is still at work.
+    const works = threadRuntimeIsActive(thread.runtime) || thread.runtime?.retryAt !== undefined;
+    if (!needsYou && !works) continue;
     if (options.isHidden?.(thread) === true) continue;
-    if (thread.snoozedUntil != null && options.snoozes?.(thread.environmentId) !== false) {
-      preciseNow ??= DateTime.formatIso(DateTime.makeUnsafe(options.now));
-      if (effectiveSnoozed(thread, { now: preciseNow })) continue;
-    }
     faces ??= sessionBoxFacesFor(sessionBoxFaceThreads(threads));
     const box = sessionBoxConnectionPresentation(
       presentSessionBoxCached(thread, {
         now: options.now,
-        unseen: false,
+        // A failure says "Failed" until the chat is opened.
+        unseen: needsYou,
         face: faces.get(thread.id),
       }),
       options.connectionPhase(thread.environmentId),
     );
-    if (box.tone !== "asking" && box.tone !== "working") continue;
-    entries.push({ thread, box, updatedAt: thread.updatedAt });
+    if (!needsYou && box.tone !== "working") continue;
+    entries.push({ thread, box, updatedAt: thread.updatedAt, needsYou });
   }
   entries.sort(compareSessionBoxes);
-  let needsYou = 0;
-  for (const entry of entries) if (entry.box.tone === "asking") needsYou++;
+  const needsYou = entries.filter((entry) => entry.needsYou).length;
   return { entries, needsYou, working: entries.length - needsYou };
 }

@@ -1,9 +1,15 @@
-import type {
-  OrchestratorMcpCapabilitiesResult,
-  OrchestratorMcpThreadReadInput,
-  OrchestratorMcpThreadReadResult,
-  OrchestratorMcpThreadSendResult,
+import {
+  type OrchestratorMcpCapabilitiesResult,
+  OrchestratorMcpThreadInterruptResult,
+  OrchestratorMcpThreadListItem,
+  OrchestratorMcpThreadListResult,
+  type OrchestratorMcpThreadReadInput,
+  type OrchestratorMcpThreadReadResult,
+  type OrchestratorMcpThreadSendResult,
+  OrchestratorMcpThreadWaitResult,
+  type ThreadId,
 } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import type { UsageLimitsResult } from "./OrchestratorUsageLimits.ts";
 
 /**
@@ -13,6 +19,9 @@ import type { UsageLimitsResult } from "./OrchestratorUsageLimits.ts";
  */
 type ThreadRead = OrchestratorMcpThreadReadResult;
 type ThreadReadItem = ThreadRead["items"][number];
+
+/** `2026-12-26T22:07:57.000Z` to the minute, which is as close as an agent needs. */
+export const minute = (iso: string) => iso.replace(/^(\d{4}-\d\d-\d\dT\d\d:\d\d):[\d.]+Z$/u, "$1Z");
 
 function agentThread(thread: ThreadRead["thread"]): ThreadRead["thread"] {
   const {
@@ -74,63 +83,171 @@ function agentItem(item: ThreadReadItem): ThreadReadItem {
   };
 }
 
+/** A lead knows its own subagent's parent and project: they are its own. */
+function ownSubagent({
+  projectId: _projectId,
+  parentThreadId: _parentThreadId,
+  relationshipToParent: _relationship,
+  createdBy: _createdBy,
+  ...thread
+}: ThreadRead["thread"]): ThreadRead["thread"] {
+  return thread;
+}
+
 /** One page of a chat. Pages after the first name the chat instead of describing it again. */
 export function agentThreadRead(
   result: ThreadRead,
   input: OrchestratorMcpThreadReadInput,
+  reader: ThreadId,
 ): ThreadRead {
   const { thread, recentRuns, items, ...paging } = result;
   const continues =
     input.itemId !== undefined ||
     input.afterPosition !== undefined ||
     input.beforePosition !== undefined;
+  const own = thread.parentThreadId === reader && thread.relationshipToParent === "subagent";
+  const described = agentThread(thread);
   return {
     thread: continues
       ? { threadId: thread.threadId, title: thread.title, status: thread.status }
-      : agentThread(thread),
+      : own
+        ? ownSubagent(described)
+        : described,
     ...(recentRuns?.length ? { recentRuns } : {}),
     items: items.map(agentItem),
     ...paging,
   };
 }
 
-/** A send to one's own subagent names it by `taskId`, which every tool takes as a thread. */
-export function agentThreadSend(
-  result: OrchestratorMcpThreadSendResult,
-): OrchestratorMcpThreadSendResult {
-  const { messageId: _messageId, ...answer } = result;
-  if (answer.taskId === undefined) return answer;
-  const { threadId: _threadId, ...rest } = answer;
-  return rest;
+/** The chat is the one the agent named; a follow-up to its own subagent has a new `taskId`. */
+export function agentThreadSend({
+  messageId: _messageId,
+  threadId: _threadId,
+  ...answer
+}: OrchestratorMcpThreadSendResult): OrchestratorMcpThreadSendResult {
+  return answer;
+}
+
+/** The answers below as tool results: a chat's agent is not sent back what it sent, or defaults. */
+const { fields: wait } = OrchestratorMcpThreadWaitResult;
+export const ThreadWaitAnswer = Schema.Struct({
+  ...wait,
+  threadId: Schema.optionalKey(wait.threadId),
+  runId: Schema.optionalKey(wait.runId),
+  timedOut: Schema.optionalKey(wait.timedOut),
+});
+const { fields: interrupt } = OrchestratorMcpThreadInterruptResult;
+export const ThreadInterruptAnswer = Schema.Struct({
+  ...interrupt,
+  threadId: Schema.optionalKey(interrupt.threadId),
+  runId: Schema.optionalKey(interrupt.runId),
+});
+const { fields: row } = OrchestratorMcpThreadListItem;
+const { fields: list } = OrchestratorMcpThreadListResult;
+export const ThreadListAnswer = Schema.Struct({
+  ...list,
+  threads: Schema.Array(
+    Schema.Struct({
+      ...row,
+      threadId: Schema.optionalKey(row.threadId),
+      createdBy: Schema.optionalKey(row.createdBy),
+      settled: Schema.optionalKey(row.settled),
+      snoozed: Schema.optionalKey(row.snoozed),
+    }),
+  ),
+  nextCursor: Schema.optionalKey(list.nextCursor),
+});
+
+/** Only a wait that timed out has a run left to wait for. */
+export function agentThreadWait({
+  threadId: _threadId,
+  runId,
+  timedOut,
+  ...result
+}: typeof OrchestratorMcpThreadWaitResult.Type): typeof ThreadWaitAnswer.Type {
+  return { ...result, ...(timedOut ? { timedOut, runId } : {}) };
+}
+
+export function agentThreadInterrupt({
+  threadId: _threadId,
+  runId: _runId,
+  ...result
+}: typeof OrchestratorMcpThreadInterruptResult.Type): typeof ThreadInterruptAnswer.Type {
+  return result;
+}
+
+/** One's own subagent goes by `taskId` alone; the handle says who its parent is. */
+function agentThreadRow({
+  createdBy,
+  settled,
+  snoozed,
+  updatedAt,
+  ...row
+}: OrchestratorMcpThreadListResult["threads"][number]): (typeof ThreadListAnswer.Type)["threads"][number] {
+  const { threadId: _id, parentThreadId: _parent, relationshipToParent: _child, ...own } = row;
+  return {
+    ...(row.taskId === undefined
+      ? { ...row, ...(createdBy === "user" ? {} : { createdBy }) }
+      : own),
+    ...(settled ? { settled } : {}),
+    ...(snoozed ? { snoozed } : {}),
+    updatedAt: minute(updatedAt),
+  };
+}
+
+export function agentThreadList({
+  threads,
+  nextCursor,
+  ...result
+}: OrchestratorMcpThreadListResult): typeof ThreadListAnswer.Type {
+  return {
+    threads: threads.map(agentThreadRow),
+    ...(nextCursor === null ? {} : { nextCursor }),
+    ...result,
+  };
 }
 
 const letters = (text: string) => text.toLowerCase().replaceAll(/[^a-z0-9]/gu, "");
 
-/** Leaves out names an agent can read off the ids beside them. */
+/** The only constraint of a provider the user switched off. */
+export const PROVIDER_DISABLED = "Provider instance is disabled.";
+
+/** Leaves out names an agent can read off the ids beside them; providers switched off share one list. */
 export function agentCapabilities(
   result: OrchestratorMcpCapabilitiesResult,
 ): OrchestratorMcpCapabilitiesResult {
   const { interactionMode, providers, ...rest } = result;
+  const switchedOff = (provider: OrchestratorMcpCapabilitiesResult["providers"][number]) =>
+    provider.models.length === 0 &&
+    provider.incident === undefined &&
+    provider.constraints?.length === 1 &&
+    provider.constraints[0] === PROVIDER_DISABLED;
+  const disabled = providers.filter(switchedOff);
   return {
     ...rest,
     ...(interactionMode === "default" ? {} : { interactionMode }),
-    providers: providers.map(({ driverKind, runtimeModes, models, ...provider }) => ({
-      ...provider,
-      ...(driverKind !== undefined && !provider.providerInstanceId.startsWith(driverKind)
-        ? { driverKind }
-        : {}),
-      models: models.map(({ label, family, ...model }) => ({
-        ...model,
-        ...(label != null && letters(label) !== letters(model.id) ? { label } : {}),
-        ...(family !== undefined && !family.split(":").every((part) => model.id.includes(part))
-          ? { family }
+    ...(disabled.length === 0
+      ? {}
+      : { disabled: disabled.map((provider) => provider.providerInstanceId) }),
+    providers: providers
+      .filter((provider) => !switchedOff(provider))
+      .map(({ driverKind, runtimeModes, models, ...provider }) => ({
+        ...provider,
+        ...(driverKind !== undefined && !provider.providerInstanceId.startsWith(driverKind)
+          ? { driverKind }
           : {}),
+        models: models.map(({ label, family, ...model }) => ({
+          ...model,
+          ...(label != null && letters(label) !== letters(model.id) ? { label } : {}),
+          ...(family !== undefined && !family.split(":").every((part) => model.id.includes(part))
+            ? { family }
+            : {}),
+        })),
+        // A subagent runs in the caller's own mode unless the user asks otherwise.
+        ...(runtimeModes === undefined || runtimeModes.includes(result.runtimeMode)
+          ? {}
+          : { runtimeModes }),
       })),
-      // A subagent runs in the caller's own mode unless the user asks otherwise.
-      ...(runtimeModes === undefined || runtimeModes.includes(result.runtimeMode)
-        ? {}
-        : { runtimeModes }),
-    })),
   };
 }
 
@@ -139,9 +256,6 @@ type Account = Omit<
   "accountId" | "driver" | "displayName"
 >;
 type Window = Account["windows"][number];
-
-/** `2026-12-26T22:07:57.000Z` to the minute, which is as close as a reset needs. */
-const minute = (iso: string) => iso.replace(/^(\d{4}-\d\d-\d\dT\d\d:\d\d):[\d.]+Z$/u, "$1Z");
 
 /** One decimal, and never a full 100 that the provider did not report. */
 const percent = (used: number) => (used < 100 ? Math.min(99.9, Math.round(used * 10) / 10) : used);

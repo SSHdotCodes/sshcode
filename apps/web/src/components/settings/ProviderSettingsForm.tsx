@@ -181,6 +181,22 @@ export function deriveProviderSettingsFields(
     });
 }
 
+/**
+ * What to save for a typed text: 300,000 becomes 300000 where the setting takes a plain number.
+ * Null when the server would refuse it, since one refused setting turns the whole account off.
+ */
+export function savedFieldText(
+  definition: SettingsFormDefinition,
+  key: string,
+  text: string,
+): string | null {
+  const decode = Schema.decodeUnknownOption(
+    definition.settingsSchema.fields[key]! as Schema.Decoder<unknown>,
+  );
+  const plain = text.replace(/[\s,]/g, "");
+  return [text, plain].find((candidate) => Option.isSome(decode(candidate))) ?? null;
+}
+
 let commandArgumentDraftId = 0;
 const makeCommandArgumentDraftRow = (value: string) => ({
   id: `provider-argument-${commandArgumentDraftId++}`,
@@ -392,6 +408,7 @@ function FieldFrame(props: {
 
 interface ProviderSettingsFieldRowProps {
   readonly field: ProviderSettingsFieldModel;
+  readonly definition: SettingsFormDefinition;
   readonly value: unknown;
   readonly idPrefix: string;
   readonly variant: ProviderSettingsFormProps["variant"];
@@ -400,12 +417,14 @@ interface ProviderSettingsFieldRowProps {
 
 function ProviderSettingsFieldRow({
   field,
+  definition,
   value,
   idPrefix,
   variant,
   onChange,
 }: ProviderSettingsFieldRowProps) {
   const inputId = `${idPrefix}-${field.key}`;
+  const [refusedText, setRefusedText] = useState<string | null>(null);
   const descriptionClassName =
     variant === "dialog"
       ? "text-2xs text-muted-foreground"
@@ -468,8 +487,12 @@ function ProviderSettingsFieldRow({
           autoComplete={field.control === "password" ? "off" : undefined}
           value={readProviderConfigString(value, field.key)}
           placeholder={field.placeholder}
+          aria-invalid={refusedText !== null || undefined}
+          onFocus={() => setRefusedText(null)}
           onCommit={(next) => {
-            onChange(nextProviderConfigWithFieldValue(value, field, next));
+            const saved = savedFieldText(definition, field.key, next);
+            setRefusedText(saved === null ? next : null);
+            if (saved !== null) onChange(nextProviderConfigWithFieldValue(value, field, saved));
           }}
           spellCheck={false}
         />
@@ -482,6 +505,14 @@ function ProviderSettingsFieldRow({
         }
         description={
           field.description ? <span id={descriptionId}>{field.description}</span> : undefined
+        }
+        status={
+          refusedText !== null ? (
+            <span role="alert" className="text-destructive">
+              {field.control === "password" ? "This" : `“${refusedText}”`} does not fit here and was
+              not saved.
+            </span>
+          ) : undefined
         }
         control={control}
       />
@@ -611,6 +642,7 @@ export function ProviderSettingsForm({
         <ProviderSettingsFieldRow
           key={field.key}
           field={field}
+          definition={definition}
           value={value}
           idPrefix={idPrefix}
           variant={variant}

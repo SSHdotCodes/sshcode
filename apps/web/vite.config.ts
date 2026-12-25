@@ -21,6 +21,7 @@ import { moduleCacheKeyPlugin, persistentTestCaches } from "../../scripts/lib/vi
 import { thirdPartyLicensesPlugin } from "../../scripts/lib/third-party-licenses";
 import { stripClerkZxcvbnDictionaryPlugin } from "./vite/stripClerkZxcvbn";
 import { autocorrectOrtAssetsPlugin } from "./vite/autocorrectOrtAssets";
+import { iconChunk } from "./vite/iconChunk";
 import { keepCompilerOutput, sandboxCacheDir } from "./vite/qaSandbox";
 import { tailwindPlugins } from "./vite/tailwind";
 
@@ -90,7 +91,10 @@ const unitTestProject = {
     // run, those async tests can exceed Vitest's default 5s budget.
     hookTimeout: 15_000,
     testTimeout: 15_000,
-    setupFiles: ["../../packages/shared/src/testing/longTempDir.ts"],
+    setupFiles: [
+      "../../packages/shared/src/testing/longTempDir.ts",
+      "./src/test/accessibilitySetup.ts",
+    ],
   },
 } satisfies TestProjectInlineConfiguration;
 
@@ -317,6 +321,7 @@ export default defineConfig(() => {
             new URL("./autocorrect-host.html", import.meta.url),
           ),
         },
+        output: { codeSplitting: { groups: [iconChunk] } },
       },
     },
     test: {

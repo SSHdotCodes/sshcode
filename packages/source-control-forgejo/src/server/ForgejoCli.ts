@@ -16,6 +16,13 @@ import * as SourceControlHost from "@t3tools/source-control-core/server/SourceCo
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import type { SourceControlProviderContext } from "@t3tools/source-control-core/server/SourceControlProvider";
 
+/**
+ * One answer, through either CLI. A page of pull requests carries every description and both
+ * repositories of each, and the comments of an issue all come in one answer, which passes the
+ * megabyte a run gets by default.
+ */
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+
 const encodeApiBody = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 export class ForgejoCliError extends Schema.TaggedError<ForgejoCliError>()("ForgejoCliError", {
@@ -62,6 +69,23 @@ export const ForgejoKeysSchema = Schema.Struct({
 });
 
 const parseForgejoKeys = decodeJsonResult(ForgejoKeysSchema);
+
+const CurrentRepositorySchema = Schema.Struct({
+  full_name: Schema.String.check(Schema.isPattern(/^[^/\s]+\/[^/\s]+$/)),
+});
+
+const decodeProblem = decodeJsonResult(Schema.Struct({ message: Schema.String }));
+
+/** Forgejo's own explanation where it gives one. A proxy in front of it answers with a web page. */
+function failedRequestDetail(status: number, body: string, otherwise = ""): string {
+  const problem = decodeProblem(body);
+  const line = Result.isSuccess(problem)
+    ? problem.success.message.replace(/\s+/g, " ").trim().slice(0, 300)
+    : "";
+  const failed = `Forgejo API request failed (HTTP ${status})`;
+  if (line.length > 0) return `${failed}: ${line}`;
+  return `${failed}.${status >= 500 ? " Try again." : otherwise}`;
+}
 
 /** Matches fj's directories::ProjectDirs, including its pre-0.6 organization name. */
 function forgejoKeysPaths(input: {
@@ -223,6 +247,7 @@ export const make = Effect.gen(function* () {
         operation: "ForgejoCli.execute",
         command: input.command ?? "tea",
         timeoutMs: input.timeoutMs ?? 30_000,
+        maxOutputBytes: input.maxOutputBytes ?? MAX_RESPONSE_BYTES,
       })
       .pipe(
         Effect.mapError(
@@ -238,10 +263,10 @@ export const make = Effect.gen(function* () {
                   : {}),
               detail:
                 cause._tag === "VcsProcessSpawnError"
-                  ? "Install Forgejo CLI (`fj` 0.6 or later) or Gitea CLI (`tea` 0.16 or later) and retry."
+                  ? "Install Forgejo CLI (`fj` 0.6 or later) or Gitea CLI (`tea` 0.16 or later), then try again."
                   : cause._tag === "VcsProcessExitError" && cause.failureKind === "authentication"
                     ? "Authenticate this server with `fj auth login`, `fj auth add-token`, or `tea login add`."
-                    : "Forgejo CLI command failed.",
+                    : "Forgejo's program stopped with an error. Try again.",
             }),
         ),
       );
@@ -284,7 +309,7 @@ export const make = Effect.gen(function* () {
           command: "fj",
           cwd,
           reason: "authentication",
-          detail: "fj authentication storage is invalid. Authenticate again with fj.",
+          detail: "The saved sign-in of fj could not be read. Sign in again with fj.",
         });
       return decoded.success;
     }
@@ -344,48 +369,65 @@ export const make = Effect.gen(function* () {
       readonly body?: string;
     }) {
       const base = new URL(`${input.baseUrl}/api/v1/`);
-      const url = new URL(input.path, base);
-      if (
-        url.origin !== base.origin ||
-        !url.pathname.startsWith(base.pathname) ||
-        url.username ||
-        url.password
-      )
-        return yield* new ForgejoCliError({
-          command: "fj",
-          cwd: input.cwd,
-          detail: "Invalid Forgejo API path.",
-        });
-      let request = HttpClientRequest.make(input.method ?? "GET")(url.toString()).pipe(
-        HttpClientRequest.setHeader("Authorization", `token ${input.token}`),
-      );
-      if (input.body !== undefined)
-        request = request.pipe(HttpClientRequest.bodyText(input.body, "application/json"));
-      const response = yield* httpClient
-        .execute(request)
-        .pipe(Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }));
+      const send = Effect.fn("ForgejoCli.requestFj.send")(function* (url: URL) {
+        if (
+          url.origin !== base.origin ||
+          !url.pathname.startsWith(base.pathname) ||
+          url.username ||
+          url.password
+        )
+          return yield* new ForgejoCliError({
+            command: "fj",
+            cwd: input.cwd,
+            detail: "Invalid Forgejo API path.",
+          });
+        let request = HttpClientRequest.make(input.method ?? "GET")(url.toString()).pipe(
+          HttpClientRequest.setHeader("Authorization", `token ${input.token}`),
+        );
+        if (input.body !== undefined)
+          request = request.pipe(HttpClientRequest.bodyText(input.body, "application/json"));
+        return yield* httpClient
+          .execute(request)
+          .pipe(Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }));
+      });
+      const requested = new URL(input.path, base);
+      let response = yield* send(requested);
+      // A renamed repository answers with its new address before anything is done, so the same
+      // request goes there once. Only within this server's own API: the token travels with it.
+      // Forgejo 11 and Gitea 1.22 still answer 307 where later versions answer 301.
+      const location = response.headers.location;
+      if ([301, 307, 308].includes(response.status) && location !== undefined) {
+        const target = URL.canParse(location, requested.href) ? new URL(location, requested) : null;
+        if (target?.origin === base.origin && target.pathname.startsWith(`${base.pathname}repos/`))
+          response = yield* send(target);
+      }
       const status = response.status;
       const body =
         status === 204 || status === 205
           ? { text: "", truncated: false, invalidUtf8: false }
           : yield* collectUint8StreamText({
               stream: response.stream,
-              maxBytes: 8 * 1024 * 1024,
+              maxBytes: MAX_RESPONSE_BYTES,
             });
-      if (body.truncated || body.invalidUtf8)
+      // A diff carries the files in whatever encoding they have, and one that is not UTF-8 must not
+      // hide the others. It may also be cut short, which its readers say themselves.
+      const isDiff = requested.pathname.endsWith(".diff") && status < 300;
+      if (!isDiff && (body.truncated || body.invalidUtf8))
         return yield* new ForgejoCliError({
           command: "fj",
           cwd: input.cwd,
           reason: "invalid-response",
-          detail: "Forgejo returned an oversized or invalid response.",
+          detail: "Forgejo's answer could not be read. Try again.",
         });
       if (status < 200 || status >= 300) {
         const detail =
           status === 404
             ? "Forgejo repository or pull request was not found."
-            : body.text
-              ? `Forgejo API request failed (HTTP ${status}): ${body.text}`
-              : `Forgejo API request failed (HTTP ${status}). Check this server's fj credentials and permissions.`;
+            : failedRequestDetail(
+                status,
+                body.text,
+                " Check this server's fj credentials and permissions.",
+              );
         return yield* new ForgejoCliError({
           command: "fj",
           cwd: input.cwd,
@@ -406,7 +448,7 @@ export const make = Effect.gen(function* () {
         exitCode: ChildProcessSpawner.ExitCode(0),
         stdout: body.text,
         stderr: `HTTP/1.1 ${status}\n${response.headers.link ? `link: ${response.headers.link}\n` : ""}`,
-        stdoutTruncated: false,
+        stdoutTruncated: body.truncated,
         stderrTruncated: false,
       };
     },
@@ -419,7 +461,7 @@ export const make = Effect.gen(function* () {
             : new ForgejoCliError({
                 command: "fj",
                 cwd: input.cwd,
-                detail: "Forgejo API request failed or timed out.",
+                detail: "Forgejo did not answer. Try again.",
               }),
         ),
       ),
@@ -475,7 +517,7 @@ export const make = Effect.gen(function* () {
         command: "fj",
         cwd: input.cwd,
         reason: "invalid-response",
-        detail: "Forgejo returned an invalid account response.",
+        detail: "Forgejo's answer could not be read. Try again.",
       });
     return user.success.login;
   });
@@ -507,7 +549,7 @@ export const make = Effect.gen(function* () {
               new ForgejoCliError({
                 command: "tea",
                 cwd: input.cwd,
-                detail: "Could not resolve the Forgejo repository remote.",
+                detail: "No Forgejo address was found among this project's Git remotes.",
                 cause,
               }),
           ),
@@ -516,7 +558,10 @@ export const make = Effect.gen(function* () {
         const matchingUrls = [
           ...new Set(
             result.stdout.split("\n").flatMap((line) => {
-              const url = /^\S+\s+(https?:\/\/\S+)\s+\(fetch\)$/.exec(line.trim())?.[1];
+              // A partial clone names its filter behind the address: `(fetch) [blob:none]`.
+              const url = /^\S+\s+(https?:\/\/\S+)\s+\(fetch\)(?: \[[^\]]*\])?$/.exec(
+                line.trim(),
+              )?.[1];
               return url && parseForgejoRemote(url)?.host === input.host?.toLowerCase()
                 ? [url]
                 : [];
@@ -630,6 +675,58 @@ export const make = Effect.gen(function* () {
     return { command, login: login.name, repository, baseUrl: login.url.replace(/\/+$/, "") };
   });
   const resolveRepository = (input: ForgejoRepositoryInput) => resolveTarget(input);
+  const requestTea = Effect.fn("ForgejoCli.requestTea")(function* (input: {
+    readonly cwd: string;
+    readonly repository: ForgejoRepository;
+    readonly path: string;
+    readonly method: NonNullable<ForgejoApiInput["method"]>;
+    readonly stdin?: string;
+  }) {
+    const { repository } = input;
+    const result = yield* execute({
+      cwd: input.cwd,
+      args: [
+        "api",
+        "--include",
+        "--login",
+        repository.login,
+        ...(repository.repository ? ["--repo", repository.repository] : []),
+        "--method",
+        input.method,
+        ...(input.stdin === undefined ? [] : ["--data", "@-"]),
+        `${repository.baseUrl}/api/v1/${input.path}`,
+      ],
+      ...(input.stdin === undefined ? {} : { stdin: input.stdin }),
+    });
+    // tea reports HTTP failures with exit code zero; use its response status.
+    const status = Number(/^HTTP\/\S+ (\d{3})/m.exec(result.stderr)?.[1]);
+    if (!status || status >= 400)
+      return yield* new ForgejoCliError({
+        command: "tea",
+        cwd: input.cwd,
+        ...(status ? { httpStatus: status } : {}),
+        ...(status === 401
+          ? { reason: "authentication" as const }
+          : status === 403
+            ? { reason: "forbidden" as const }
+            : status === 404
+              ? { reason: "not-found" as const }
+              : status === 429
+                ? { reason: "rate-limit" as const }
+                : {}),
+        detail:
+          status === 401 || status === 403
+            ? "Forgejo denied access. Check this server's `tea login` credentials and permissions."
+            : status === 404
+              ? "Forgejo repository or pull request was not found."
+              : status === 429
+                ? "Forgejo API rate limit exceeded."
+                : status
+                  ? failedRequestDetail(status, result.stdout)
+                  : "Forgejo API request failed without an HTTP status.",
+      });
+    return result;
+  });
   const api = Effect.fn("ForgejoCli.api")(function* (input: ForgejoApiInput) {
     const repository = yield* resolveTarget(
       input,
@@ -644,7 +741,7 @@ export const make = Effect.gen(function* () {
                 new ForgejoCliError({
                   command: "tea",
                   cwd: input.cwd,
-                  detail: "Could not encode the Forgejo request body.",
+                  detail: "This could not be sent to Forgejo. Try again.",
                   cause,
                 }),
             ),
@@ -675,47 +772,30 @@ export const make = Effect.gen(function* () {
         ...(stdin === undefined ? {} : { body: stdin }),
       });
     }
-    const result = yield* execute({
+    const isWrite = input.method !== undefined && input.method !== "GET";
+    const named = isWrite ? /^repos\/[^/?]+\/[^/?]+(?=[/?]|$)/.exec(path)?.[0] : undefined;
+    if (named !== undefined) {
+      // Forgejo answers a renamed repository with a redirect. tea follows it as a GET and drops the
+      // body, which reads as success while nothing was written, so a write asks for the name first.
+      const current = decodeJsonResult(CurrentRepositorySchema)(
+        (yield* requestTea({ cwd: input.cwd, repository, path: named, method: "GET" })).stdout,
+      );
+      if (Result.isFailure(current))
+        return yield* new ForgejoCliError({
+          command: "tea",
+          cwd: input.cwd,
+          reason: "invalid-response",
+          detail: "Forgejo returned an invalid response.",
+        });
+      path = `repos/${current.success.full_name.split("/").map(encodeURIComponent).join("/")}${path.slice(named.length)}`;
+    }
+    return yield* requestTea({
       cwd: input.cwd,
-      args: [
-        "api",
-        "--include",
-        "--login",
-        repository.login,
-        ...(repository.repository ? ["--repo", repository.repository] : []),
-        "--method",
-        input.method ?? "GET",
-        ...(input.body === undefined ? [] : ["--data", "@-"]),
-        `${repository.baseUrl}/api/v1/${path}`,
-      ],
+      repository,
+      path,
+      method: input.method ?? "GET",
       ...(stdin === undefined ? {} : { stdin }),
     });
-    // tea reports HTTP failures with exit code zero; use its response status.
-    const status = Number(/^HTTP\/\S+ (\d{3})/m.exec(result.stderr)?.[1]);
-    if (!status || status >= 400)
-      return yield* new ForgejoCliError({
-        command: "tea",
-        cwd: input.cwd,
-        ...(status ? { httpStatus: status } : {}),
-        ...(status === 401
-          ? { reason: "authentication" as const }
-          : status === 403
-            ? { reason: "forbidden" as const }
-            : status === 404
-              ? { reason: "not-found" as const }
-              : status === 429
-                ? { reason: "rate-limit" as const }
-                : {}),
-        detail:
-          status === 401 || status === 403
-            ? "Forgejo denied access. Check this server's `tea login` credentials and permissions."
-            : status === 404
-              ? "Forgejo repository or pull request was not found."
-              : status === 429
-                ? "Forgejo API rate limit exceeded."
-                : `Forgejo API request failed${status ? ` (HTTP ${status})` : " without an HTTP status"}.`,
-      });
-    return result;
   });
   return ForgejoCli.of({ execute, listLogins, getAccount, resolveRepository, api });
 });

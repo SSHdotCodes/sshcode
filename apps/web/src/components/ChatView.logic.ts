@@ -2,7 +2,7 @@ import { environmentFetch } from "../lib/environmentFetch";
 import * as Option from "effect/Option";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { ThreadRunSummary } from "@t3tools/client-runtime/state/models";
-import { createKeeper } from "../lib/keepValue";
+import { createKeeper, sameFlatEntries } from "../lib/keepValue";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
   type AssetCreateUrlInput,
@@ -14,7 +14,9 @@ import {
   ProjectId,
   type MessageId,
   type ModelSelection,
+  type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2ProjectedTurnItem,
+  type OrchestrationV2ProviderGoal,
   type OrchestrationV2Run,
   type PreviewAnnotationPayload,
   type ProviderInteractionMode,
@@ -35,12 +37,15 @@ import {
   visibleTurnItemsRevision,
 } from "@t3tools/client-runtime/state/orchestration-v2-projection";
 import * as DateTime from "effect/DateTime";
-import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { ActivePlanState } from "../session-logic";
+import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import {
+  isAtomCommandInterrupted,
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
+import { isUnanswered } from "@t3tools/client-runtime/state/send-once";
 import { videoMimeType } from "@t3tools/shared/video";
 import {
   appendCodexArtifactTemplateUsePrompt,
@@ -337,7 +342,9 @@ export function reconcileHeldWorktreeSetup(input: {
 export function resolveWorktreeSetupProgress(input: {
   threadId: ThreadId;
   localPreparing: boolean;
+  /** Every new chat's first run is preparing for a moment, with a worktree or without. */
   runStatus: NonNullable<Thread["latestRun"]>["status"] | undefined;
+  hasWorktree: boolean;
   latest: WorktreeSetupSnapshot | null | undefined;
   held: WorktreeSetupSnapshot | null;
 }) {
@@ -349,7 +356,7 @@ export function resolveWorktreeSetupProgress(input: {
     snapshot,
     isPreparingWorktree:
       input.localPreparing ||
-      input.runStatus === "preparing" ||
+      (input.hasWorktree && input.runStatus === "preparing") ||
       (snapshot?.phase === "running" && !worktreeSetupAgentStarted(snapshot)),
   };
 }
@@ -946,6 +953,35 @@ export async function resolveFileAttachmentUrl(input: {
   return url;
 }
 
+/** How long an attachment may send nothing. A big one on a slow line may take far longer in all. */
+const ATTACHMENT_QUIET_MS = 30_000;
+
+async function fetchWhileItComes(url: string, lost: Error): Promise<Blob> {
+  const quiet = new AbortController();
+  const giveUp = () => quiet.abort(lost);
+  let timer = setTimeout(giveUp, ATTACHMENT_QUIET_MS);
+  const waitOn = () => {
+    clearTimeout(timer);
+    timer = setTimeout(giveUp, ATTACHMENT_QUIET_MS);
+  };
+  try {
+    const response = await environmentFetch(url, { signal: quiet.signal });
+    if (!response.ok) throw lost;
+    waitOn();
+    const body = response.body?.pipeThrough(
+      new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+        transform(chunk, controller) {
+          waitOn();
+          controller.enqueue(chunk);
+        },
+      }),
+    );
+    return await new Response(body).blob();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function prepareRevertedMessageAttachments(input: {
   message: Pick<ChatMessage, "attachments">;
   environmentId: EnvironmentId;
@@ -971,9 +1007,9 @@ export async function prepareRevertedMessageAttachments(input: {
       if (result._tag === "Failure") throw squashAtomCommandFailure(result);
       const url = resolveAssetUrl(input.httpBaseUrl, result.value.relativeUrl);
       if (url === null) throw new Error("The computer returned an invalid attachment URL.");
-      const response = await environmentFetch(url, { signal: AbortSignal.timeout(30_000) });
-      if (!response.ok) throw new Error(`Could not restore attachment: ${attachment.name}`);
-      return new File([await response.blob()], attachment.name, { type: attachment.mimeType });
+      const lost = new Error(`Could not restore attachment: ${attachment.name}`);
+      const blob = await fetchWhileItComes(url, lost);
+      return new File([blob], attachment.name, { type: attachment.mimeType });
     }),
   );
 }
@@ -1167,22 +1203,6 @@ export function shouldShowBranchMismatchBanner(input: {
   return input.composerHasContent || input.wasShownForCurrentMismatch;
 }
 
-export function shouldShowPlanFollowUpPrompt(input: {
-  pendingUserInputCount: number;
-  interactionMode: ProviderInteractionMode;
-  latestTurnSettled: boolean;
-  hasActionableProposedPlan: boolean;
-  hasComposerAttachments: boolean;
-}): boolean {
-  return (
-    input.pendingUserInputCount === 0 &&
-    input.interactionMode === "plan" &&
-    input.latestTurnSettled &&
-    input.hasActionableProposedPlan &&
-    !input.hasComposerAttachments
-  );
-}
-
 // Session-scoped (module-level so it survives ChatView remounts, e.g. route
 // changes). Durable cross-device dismissal is planned as a server-side ack.
 const sessionDismissedBranchMismatchKeys = new Set<string>();
@@ -1336,17 +1356,25 @@ export async function waitForStartedServerThread(
   });
 }
 
+/** By chat, the message whose rewind this window has not heard the end of. */
+const unheardRewinds = new Map<string, { messageId: MessageId; forget: () => void }>();
+export const isRewindUnheard = (threadRef: ScopedThreadRef): boolean =>
+  unheardRewinds.has(scopedThreadKey(threadRef));
+
 /**
  * Runs `revert` (the rollback command `requestId`) and resolves once the
  * message's run is rolled back. Rejects with the server's reason as soon as
- * the thread records that this rollback failed.
+ * the thread records that this rollback failed. When nobody knows yet, it
+ * rejects as well and calls `onLate` should the message go after all: by then
+ * nothing else holds its words.
  */
 export async function waitForRevertedMessage(
   threadRef: ScopedThreadRef,
   messageId: MessageId,
   turnCount: number,
   requestId: CommandId,
-  revert: () => Promise<void>,
+  revert: () => Promise<AtomCommandResult<unknown, unknown>>,
+  onLate: () => void,
   timeoutMs = 120_000,
 ): Promise<void> {
   const threadAtom = environmentThreadDetails.stateAtom(threadRef);
@@ -1356,16 +1384,28 @@ export async function waitForRevertedMessage(
     throw new Error("The message to rewind is no longer available.");
   }
   const messageRunId = initial.messages.find((message) => message.id === messageId)?.runId;
+  const threadKey = scopedThreadKey(threadRef);
+  const earlier = unheardRewinds.get(threadKey);
+  earlier?.forget();
   return new Promise<void>((resolve, reject) => {
+    // An earlier try for this message can still go through while this one is refused.
+    let unheard = earlier?.messageId === messageId;
     let settled = false;
     let accepted = false;
     let unsubscribe = () => {};
     let timeout: ReturnType<typeof globalThis.setTimeout> | undefined;
+    const forget = () => {
+      unsubscribe();
+      if (unheardRewinds.get(threadKey)?.forget === forget) unheardRewinds.delete(threadKey);
+    };
     const finish = (error?: unknown) => {
       if (settled) return;
       settled = true;
       if (timeout !== undefined) globalThis.clearTimeout(timeout);
-      unsubscribe();
+      if (error !== undefined && unheard) {
+        accepted = true;
+        unheardRewinds.set(threadKey, { messageId, forget });
+      } else unsubscribe();
       if (error !== undefined) reject(error);
       else resolve();
     };
@@ -1374,7 +1414,9 @@ export async function waitForRevertedMessage(
       if (!thread) return;
       const failure = thread.thread.rollbackFailure;
       if (failure?.requestId === requestId) {
-        finish(new Error(failure.message));
+        unheard = false;
+        if (settled) forget();
+        else finish(new Error(failure.message));
         return;
       }
       if (
@@ -1383,24 +1425,42 @@ export async function waitForRevertedMessage(
           (run) =>
             run.id === messageRunId && run.ordinal > turnCount && run.status === "rolled_back",
         )
-      )
-        finish();
+      ) {
+        if (settled) {
+          forget();
+          onLate();
+        } else finish();
+      }
     };
     unsubscribe = appAtomRegistry.subscribe(threadAtom, inspect);
     timeout = globalThis.setTimeout(() => {
+      unheard = true;
       finish(new Error("Timed out waiting for the chat to rewind."));
     }, timeoutMs);
     Promise.resolve()
       .then(revert)
-      .then(() => {
-        accepted = true;
-        inspect();
+      .then((result) => {
+        const unanswered = isUnanswered(result);
+        if (result._tag === "Success" || unanswered) {
+          // Only the answer can have been lost, so the chat tells whether the message is gone.
+          accepted = true;
+          unheard ||= unanswered;
+          inspect();
+        }
+        if (result._tag === "Failure")
+          finish(
+            isAtomCommandInterrupted(result)
+              ? new Error("The connection dropped. Try again.")
+              : squashAtomCommandFailure(result),
+          );
       }, finish);
   });
 }
 
 export interface LocalDispatchSnapshot {
   messageId?: MessageId;
+  /** The server took the message; only the chat has yet to show it. */
+  accepted?: true;
   startedAt: string;
   preparingWorktree: boolean;
   submissionIntent: ComposerSubmissionIntent;
@@ -1438,6 +1498,12 @@ export function createLocalDispatchSnapshot(
     runtimeUpdatedAt: runtime?.updatedAt ?? null,
   };
 }
+
+/**
+ * How long a message the server took may hold the composer until the chat shows it. The two
+ * arrive apart: letting go at the first one made the chat look idle for a moment after every send.
+ */
+export const ACCEPTED_SEND_SHOWN_WITHIN_MS = 2_000;
 
 /**
  * The timeline renders committed user rows from `visibleTurnItems`, but
@@ -1582,7 +1648,8 @@ export function deriveServerAcknowledgedUserMessageIds(input: {
       entry.item.runId === null ? [] : [entry.item.runId],
     ),
   );
-  let firstLoadedOrdinal = Number.POSITIVE_INFINITY;
+  // Without a loaded run nothing tells what is above the window, as in a chat that just began.
+  let firstLoadedOrdinal = loadedRunIds.size === 0 ? 0 : Number.POSITIVE_INFINITY;
   for (const run of input.runs) {
     if (run.id !== undefined && run.ordinal !== undefined && loadedRunIds.has(run.id)) {
       firstLoadedOrdinal = Math.min(firstLoadedOrdinal, run.ordinal);
@@ -1618,6 +1685,22 @@ export function deriveTimelineWorking(input: {
   );
 }
 
+/** How long a send may take before the chat says "Sending" instead of "Working". */
+export const SENDING_SHOW_DELAY_MS = 3_000;
+
+/** Whether an unconfirmed send is all that goes on: with a turn running, an agent does work. */
+export const isOnlySending = (input: {
+  readonly phase: SessionPhase;
+  readonly isSendBusy: boolean;
+  readonly isCompacting: boolean;
+  readonly runlessWorkStartedAt: string | null;
+}): boolean =>
+  input.isSendBusy &&
+  !input.isCompacting &&
+  input.phase !== "running" &&
+  input.phase !== "connecting" &&
+  input.runlessWorkStartedAt === null;
+
 export function hasServerAcknowledgedLocalDispatch(input: {
   localDispatch: LocalDispatchSnapshot | null;
   phase: SessionPhase;
@@ -1636,7 +1719,11 @@ export function hasServerAcknowledgedLocalDispatch(input: {
   if (messageId !== undefined) {
     return (
       messageId === input.latestUserMessageId ||
-      input.serverUserItems?.some((item) => item.messageId === messageId) === true
+      input.serverUserItems?.some((item) => item.messageId === messageId) === true ||
+      // A new chat has only its chat-list copy at first, which names the run but no messages.
+      (input.localDispatch.accepted === true &&
+        input.latestRun != null &&
+        input.latestRun.runId !== input.localDispatch.latestRunId)
     );
   }
   if (input.hasPendingApproval || input.hasPendingUserInput || Boolean(input.threadError)) {
@@ -1798,10 +1885,42 @@ export function completeQueuedEditSave(input: {
   input.focusComposer();
 }
 
-/** Keepers for the open chat's runs, worked out again with every piece of streamed text. */
-export function createChatRunKeepers() {
+/**
+ * Keepers for what the open chat's banners and message box show. All of it is worked out again with
+ * every piece of streamed text, and an equal but new value would redraw the whole message box.
+ */
+export function createChatKeepers() {
   return {
     latestRun: createKeeper<ThreadRunSummary | null>(),
     activityRun: createKeeper<ThreadRunSummary | null>(),
+    /** By the run and the steps, which are all the message box shows of a task list. */
+    plan: createKeeper<ActivePlanState | null>(
+      (kept, next) =>
+        kept === next ||
+        (kept !== null &&
+          next !== null &&
+          kept.runId === next.runId &&
+          sameFlatEntries(kept.steps, next.steps)),
+    ),
+    tasksProgress: createKeeper<{
+      readonly step: string;
+      readonly completedSteps: number;
+      readonly totalSteps: number;
+    } | null>(),
+    backgroundTasks: createKeeper<readonly OrchestrationV2PendingBackgroundTask[]>(sameFlatEntries),
+    goal: createKeeper<OrchestrationV2ProviderGoal | null>(),
   };
+}
+
+/** Which state its quiet line after the last message names: the one that hides the chat most. */
+export function threadStatusLineKind(thread: {
+  readonly archivedAt: string | null;
+  readonly snoozed: boolean;
+  readonly settled: boolean;
+  readonly wokeVisible: boolean;
+}): "archived" | "snoozed" | "settled" | "woke" | null {
+  if (thread.archivedAt !== null) return "archived";
+  if (thread.snoozed) return "snoozed";
+  if (thread.settled) return "settled";
+  return thread.wokeVisible ? "woke" : null;
 }

@@ -1,5 +1,6 @@
 // @effect-diagnostics globalDate:off -- Fixed instants for quota sampling.
 import { ProviderInstanceId, type ServerProviderUsageWindow } from "@t3tools/contracts";
+import { usageWindowForecast } from "@t3tools/shared/usageLimitForecast";
 import { describe, expect, it } from "vite-plus/test";
 
 import { makeUsageLimitHistory, recordUsageSample } from "./usageLimitHistory.ts";
@@ -51,6 +52,49 @@ describe("usage limit history", () => {
     expect(early(later.record(instanceId, reading(90, 12), restarted))).toBe(reading(30).checkedAt);
     const next = reading(24 * 60 + 5, 2, { resetsAt: "2026-11-18T12:00:00.000Z" });
     expect(early(later.record(instanceId, next))).toBeUndefined();
+  });
+
+  it("does not take a bigger plan for a counter that started over", () => {
+    // Day three of the week, four times the plan: 60% used reads 15% five minutes later.
+    const opened = Date.parse(window.resetsAt!) - 7 * 24 * 60 * MINUTE;
+    const at = (minute: number, usedPercent: number) => ({
+      checkedAt: new Date(opened + 3 * 24 * 60 * MINUTE + minute * MINUTE).toISOString(),
+      windows: [{ ...window, usedPercent }],
+    });
+    const history = makeUsageLimitHistory();
+    history.record(instanceId, at(0, 60));
+    const bigger = history.record(instanceId, at(5, 15)).windows[0];
+    expect(bigger?.restartedAt).toBeUndefined();
+    expect(bigger?.dailyRise).toEqual([]);
+    // Ten hours on, at the same calm pace as before the change.
+    const later = history.record(instanceId, at(600, 17));
+    expect(usageWindowForecast(later.windows[0]!, Date.parse(later.checkedAt))?.kind).toBe("lasts");
+  });
+
+  it("keeps counting a monthly limit into a month of another length", () => {
+    const history = makeUsageLimitHistory();
+    const month = (minute: number, usedPercent: number, days: number, resetsAt: string) =>
+      reading(minute, usedPercent, {
+        kind: "monthly",
+        windowDurationMins: days * 24 * 60,
+        resetsAt,
+      });
+    history.record(instanceId, month(0, 40, 31, "2026-11-10T14:00:00.000Z"));
+    history.record(instanceId, month(60, 46, 31, "2026-11-10T14:00:00.000Z"));
+    const next = history.record(instanceId, month(180, 2, 30, "2026-12-10T14:00:00.000Z"));
+    expect(next.windows[0]?.dailyRise?.reduce((sum, { percent }) => sum + percent, 0)).toBe(8);
+  });
+
+  it("starts a window fresh when another limit takes its name, as after a plan change", () => {
+    const history = makeUsageLimitHistory();
+    const session = { kind: "session" as const, windowDurationMins: 300 };
+    const weekly = { windowDurationMins: 10_080, resetsAt: "2026-11-14T12:00:00.000Z" };
+    const saved = history.record(instanceId, reading(0, 60, session));
+    for (const after of [history, makeUsageLimitHistory()]) {
+      const swapped = after.record(instanceId, reading(5, 3, weekly), saved).windows[0];
+      expect(swapped?.restartedAt).toBeUndefined();
+      expect(swapped?.dailyRise).toEqual([]);
+    }
   });
 
   it("measures the recent rise using the span nearest an hour", () => {
@@ -208,6 +252,53 @@ describe("usage limit history", () => {
           ),
         ),
       ).toEqual([]);
+    });
+
+    it("does not double-count a stale pre-reset reading that arrives just after a reset", () => {
+      const history = makeUsageLimitHistory(utcDay);
+      history.record(instanceId, at("2026-11-10T07:37:36.000Z", 98));
+      // Counter resets mid-week (e.g. from a live rate-limit event).
+      history.record(instanceId, at("2026-11-10T07:37:55.000Z", 0));
+      // Ten seconds later, an in-flight probe answers with the pre-reset 98%.
+      const bounced = history.record(instanceId, at("2026-11-10T07:38:05.000Z", 98));
+      expect(riseOf(bounced)).toEqual([]);
+      expect(bounced.windows[0]?.recentPercentPerHour).toBeUndefined();
+      // Subsequent post-reset probes continue normally from 1% to 13%.
+      const settled = history.record(instanceId, at("2026-11-10T07:48:32.000Z", 1));
+      expect(settled.windows[0]?.restartedAt).toBe("2026-11-10T07:48:32.000Z");
+      const final = history.record(instanceId, at("2026-11-10T09:58:07.000Z", 13));
+      expect(riseOf(final)).toEqual([{ day: "2026-11-10", percent: 13 }]);
+    });
+
+    it("does not double-count post-reset usage accrued before a stale bounce", () => {
+      const history = makeUsageLimitHistory(utcDay);
+      history.record(instanceId, at("2026-11-10T07:37:36.000Z", 98));
+      history.record(instanceId, at("2026-11-10T07:38:00.000Z", 2));
+      history.record(instanceId, at("2026-11-10T07:38:10.000Z", 98));
+      history.record(instanceId, at("2026-11-10T07:48:32.000Z", 3));
+      const final = history.record(instanceId, at("2026-11-10T09:58:07.000Z", 13));
+      expect(riseOf(final)).toEqual([{ day: "2026-11-10", percent: 13 }]);
+    });
+
+    it("ignores a transient zero glitch that immediately returns to the prior reading", () => {
+      const history = makeUsageLimitHistory(utcDay);
+      history.record(instanceId, at("2026-11-10T07:37:36.000Z", 98));
+      history.record(instanceId, at("2026-11-10T07:37:55.000Z", 0));
+      const recovered = history.record(instanceId, at("2026-11-10T07:38:05.000Z", 98));
+      expect(recovered.windows[0]?.restartedAt).toBeUndefined();
+      const next = history.record(instanceId, at("2026-11-10T07:48:32.000Z", 99));
+      expect(riseOf(next)).toEqual([{ day: "2026-11-10", percent: 1 }]);
+      expect(next.windows[0]?.restartedAt).toBeUndefined();
+    });
+
+    it("ignores a stale pre-rollover reading that arrives just after a window rolls over", () => {
+      const history = makeUsageLimitHistory(utcDay);
+      history.record(instanceId, at("2026-11-11T11:59:00.000Z", 95, thisWeek));
+      history.record(instanceId, at("2026-11-11T12:00:10.000Z", 0, nextWeek));
+      // Stale probe still carrying the old week's 95%.
+      history.record(instanceId, at("2026-11-11T12:00:20.000Z", 95, thisWeek));
+      const next = history.record(instanceId, at("2026-11-11T12:10:00.000Z", 1, nextWeek));
+      expect(riseOf(next)).toEqual([{ day: "2026-11-11", percent: 1 }]);
     });
 
     it("keeps four weeks", () => {

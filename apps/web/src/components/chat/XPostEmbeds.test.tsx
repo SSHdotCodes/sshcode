@@ -4,7 +4,10 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
-const state = vi.hoisted(() => ({ read: vi.fn() }));
+const state = vi.hoisted(() => ({ read: vi.fn(), connected: ["env"] }));
+vi.mock("../../state/environments", () => ({
+  useConnectedEnvironmentIds: () => state.connected,
+}));
 vi.mock("../../state/server", () => ({ serverEnvironment: { getXPostPreview: "read" } }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => state.read }));
 vi.mock("../../env", () => ({ isElectron: false }));
@@ -29,6 +32,7 @@ let root: Root;
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   state.read.mockReset();
+  state.connected = ["env"];
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -87,6 +91,29 @@ it("draws nothing for a post X will not show, and tries again after a failed cal
   act(() => root.unmount());
   root = createRoot(host);
   await draw("https://x.com/someone/status/9004");
+  expect(host.querySelector("[data-x-post-card]")).not.toBeNull();
+});
+
+it("draws the card of a chat that was opened offline once the network or the computer is back", async () => {
+  const text = "https://x.com/someone/status/9005";
+  state.read.mockResolvedValue({ _tag: "Failure" });
+  await draw(text);
+  expect(host.querySelector("[data-x-post-card]")).toBeNull();
+  state.read.mockResolvedValue(success(card("9005")));
+  await act(async () => window.dispatchEvent(new Event("online")));
+  expect(host.querySelector("[data-x-post-card]")).not.toBeNull();
+  const calls = state.read.mock.calls.length;
+  await act(async () => window.dispatchEvent(new Event("online")));
+  expect(state.read).toHaveBeenCalledTimes(calls);
+
+  state.connected = [];
+  state.read.mockImplementation(async () =>
+    state.connected.length === 0 ? { _tag: "Failure" } : success(card("9006")),
+  );
+  await draw("https://x.com/someone/status/9006");
+  expect(host.querySelector("[data-x-post-card]")).toBeNull();
+  state.connected = ["env"];
+  await draw("https://x.com/someone/status/9006 ");
   expect(host.querySelector("[data-x-post-card]")).not.toBeNull();
 });
 

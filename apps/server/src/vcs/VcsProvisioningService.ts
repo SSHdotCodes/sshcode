@@ -28,7 +28,7 @@ function resolveRequestedKind(
       new VcsUnsupportedOperationError({
         operation: "VcsProvisioningService.resolveRequestedKind",
         kind,
-        detail: "A concrete VCS driver kind is required for repository provisioning.",
+        detail: "Pick which kind of repository to create.",
       }),
     );
   }

@@ -59,7 +59,7 @@ const resolveInstance = (
         : Effect.fail(
             new TextGenerationError({
               operation,
-              detail: `No provider instance registered for id '${instanceId}'.`,
+              detail: `The provider for this model is gone (${instanceId}). Pick another model in Settings.`,
             }),
           ),
     ),
@@ -134,7 +134,8 @@ export const make = Effect.gen(function* () {
           : Effect.fail(
               new TextGenerationError({
                 operation: "rewriteProse",
-                detail: "This provider does not support casual voice.",
+                detail:
+                  "This provider cannot rewrite messages in a casual voice. Pick another one.",
               }),
             ),
       ),

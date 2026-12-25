@@ -93,17 +93,31 @@ export function nativeContextState(input: {
       )
       .map((source) => source.id),
   );
-  const missedRuns = projection.runs.filter(
-    (source) =>
-      source.ordinal < run.ordinal &&
-      source.providerThreadId === providerThread.id &&
-      source.id !== input.recoveringPromptOfRunId &&
-      (source.promptRecoveryOfRunId === undefined ||
-        (source.activeAttemptId !== null && steeringAttemptIds.has(source.activeAttemptId))) &&
-      (source.status === "failed" || source.status === "interrupted") &&
-      !deliveredAttemptIds.has(source.activeAttemptId) &&
-      !recoveredPromptRunIds.has(source.id),
-  );
+  // A restart cancels a turn it cut off and starts it again in a later run. When
+  // that run got nothing through either, or was taken back, the message is only in the first.
+  const startedAgainRunIds = new Set<OrchestrationV2Run["id"]>();
+  const missedRuns = projection.runs
+    .toReversed()
+    .filter((source) => {
+      const missed =
+        source.ordinal < run.ordinal &&
+        source.providerThreadId === providerThread.id &&
+        source.id !== input.recoveringPromptOfRunId &&
+        (source.promptRecoveryOfRunId === undefined ||
+          (source.activeAttemptId !== null && steeringAttemptIds.has(source.activeAttemptId))) &&
+        (source.status === "failed" ||
+          source.status === "interrupted" ||
+          (source.status === "cancelled" && startedAgainRunIds.has(source.id))) &&
+        !deliveredAttemptIds.has(source.activeAttemptId) &&
+        !recoveredPromptRunIds.has(source.id);
+      if (
+        (missed || source.status === "rolled_back") &&
+        source.restartContinuationOfRunId !== undefined
+      )
+        startedAgainRunIds.add(source.restartContinuationOfRunId);
+      return missed;
+    })
+    .toReversed();
   const missedRunIds = new Set(missedRuns.map((source) => source.id));
   // Imported history has no native attachments. Legacy attempts without a native
   // identity must not revive attachments explicitly recovered into a replacement.

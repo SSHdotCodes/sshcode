@@ -287,6 +287,73 @@ describe("useCloudLinkController", () => {
     });
   });
 
+  it("does not count the time the relay client takes to be allowed and downloaded", async () => {
+    vi.useFakeTimers();
+    testState.snapshot = { ...linkedState, linked: false, managedTunnelActive: false };
+    testState.renderedSnapshot = testState.snapshot;
+    await mountController();
+    const installed = deferred<void>();
+    const linked = deferred<void>();
+    testState.link.mockImplementationOnce(
+      async (input: { readonly onInstalling?: (installing: boolean) => void }) => {
+        input.onInstalling?.(true);
+        await installed.promise;
+        input.onInstalling?.(false);
+        await linked.promise;
+        return AsyncResult.success({});
+      },
+    );
+    const turnedOn = controller!.reconcileCloudState({ managedTunnel: true, publish: false });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(testState.toast).not.toHaveBeenCalled();
+    installed.resolve();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    linked.resolve();
+    expect(await turnedOn).toBe(true);
+    expect(testState.preferences).toHaveBeenCalledOnce();
+  });
+
+  it("still gives up when the link hangs after the relay client was installed", async () => {
+    vi.useFakeTimers();
+    testState.snapshot = { ...linkedState, linked: false, managedTunnelActive: false };
+    testState.renderedSnapshot = testState.snapshot;
+    await mountController();
+    testState.link.mockImplementationOnce(
+      (input: { readonly onInstalling?: (installing: boolean) => void }) => {
+        input.onInstalling?.(true);
+        input.onInstalling?.(false);
+        return deferred<never>().promise;
+      },
+    );
+    const turnedOn = controller!.reconcileCloudState({ managedTunnel: true, publish: false });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(await turnedOn).toBe(false);
+    expect(controller?.operationError).toContain("timed out");
+  });
+
+  it("is done when the change is made, not when every computer in the list has answered", async () => {
+    vi.useFakeTimers();
+    await mountController();
+    testState.refreshDiscovery.mockImplementationOnce(() => deferred<never>().promise);
+    const changed = controller!.reconcileCloudState({ managedTunnel: true, publish: true });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(await changed).toBe(true);
+    expect(testState.preferences).toHaveBeenCalledOnce();
+    expect(testState.refreshDiscovery).toHaveBeenCalledOnce();
+    expect(testState.toast).not.toHaveBeenCalled();
+  });
+
   it("serializes reconciliation so the latest account choice writes last", async () => {
     await mountController();
     const firstToken = deferred<string | null>();
@@ -316,6 +383,7 @@ describe("useCloudLinkController", () => {
       target,
       clerkToken: "clerk-token",
       mode: "managed",
+      onInstalling: expect.any(Function),
       isCurrent: expect.any(Function),
     });
   });
@@ -336,6 +404,7 @@ describe("useCloudLinkController", () => {
       target,
       clerkToken: "clerk-token",
       mode: "managed",
+      onInstalling: expect.any(Function),
       isCurrent: expect.any(Function),
     });
   });
@@ -398,7 +467,86 @@ describe("useCloudLinkController", () => {
       clerkToken: "clerk-token",
       mode: "managed",
       installRelayClient: true,
+      onInstalling: expect.any(Function),
       isCurrent: expect.any(Function),
     });
+  });
+
+  it("does not time out while the relay client is asked about and downloaded", async () => {
+    vi.useFakeTimers();
+    testState.snapshot = { ...linkedState, linked: false, managedTunnelActive: false };
+    testState.renderedSnapshot = testState.snapshot;
+    await mountController();
+    const installed = deferred<void>();
+    const linked = deferred<unknown>();
+    testState.link.mockImplementation(
+      async ({ onInstalling }: { onInstalling?: (installing: boolean) => void }) => {
+        onInstalling?.(true);
+        await installed.promise;
+        onInstalling?.(false);
+        return linked.promise;
+      },
+    );
+    const turnedOn = controller!.reconcileCloudState({ managedTunnel: true, publish: false });
+    await act(() => vi.advanceTimersByTimeAsync(4 * 60_000));
+    expect(controller?.operationError).toBeNull();
+
+    // Linking itself still has to be quick.
+    installed.resolve();
+    await act(() => vi.advanceTimersByTimeAsync(14_000));
+    expect(controller?.operationError).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(controller?.operationError).toContain("timed out");
+    expect(await turnedOn).toBe(false);
+  });
+
+  it("unlinks if a timed-out turn-on finishes opening the link afterward", async () => {
+    vi.useFakeTimers();
+    testState.snapshot = { ...linkedState, linked: false, managedTunnelActive: false };
+    testState.renderedSnapshot = testState.snapshot;
+    await mountController();
+    const lateLink = deferred<ReturnType<typeof AsyncResult.success<Record<string, never>>>>();
+    testState.link.mockImplementationOnce(() => lateLink.promise);
+    const turnedOn = controller!.reconcileCloudState({ managedTunnel: true, publish: false });
+
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(await turnedOn).toBe(false);
+    expect(controller?.operationError).toContain("timed out");
+
+    // The in-flight relay-config finishes after the timeout.
+    await act(async () => {
+      lateLink.resolve(AsyncResult.success({}));
+      await Promise.resolve();
+    });
+    expect(testState.unlink).toHaveBeenCalledExactlyOnceWith({ target, clerkToken: null });
+    expect(testState.refreshLink).toHaveBeenCalled();
+  });
+
+  it("unlinks again if a cancelled turn-on finishes after the user already turned T3 Connect off", async () => {
+    testState.snapshot = { ...linkedState, linked: false, managedTunnelActive: false };
+    testState.renderedSnapshot = testState.snapshot;
+    await mountController();
+    const lateLink = deferred<ReturnType<typeof AsyncResult.success<Record<string, never>>>>();
+    testState.link.mockImplementationOnce(() => lateLink.promise);
+
+    let turnOn!: Promise<boolean>;
+    await act(async () => {
+      turnOn = controller!.reconcileCloudState({ managedTunnel: true, publish: false });
+      await Promise.resolve();
+    });
+    expect(testState.link).toHaveBeenCalledOnce();
+
+    // User turns T3 Connect off while the old link request is still in flight.
+    expect(await reconcile({ managedTunnel: false, publish: false })).toBe(true);
+    expect(await turnOn).toBe(false);
+    expect(testState.unlink).toHaveBeenCalledTimes(1);
+
+    // The stale turn-on now completes on the server after the first unlink.
+    await act(async () => {
+      lateLink.resolve(AsyncResult.success({}));
+      await Promise.resolve();
+    });
+    expect(testState.unlink).toHaveBeenCalledTimes(2);
+    expect(testState.unlink).toHaveBeenLastCalledWith({ target, clerkToken: null });
   });
 });

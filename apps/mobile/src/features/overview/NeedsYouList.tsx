@@ -13,6 +13,7 @@ import {
   needsYouPictures,
   needsYouPlanThreadIds,
   needsYouRefreshKey,
+  needsYouResetLabel,
   needsYouContinuation,
   waitedLabel,
   withoutResolved,
@@ -30,7 +31,6 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   CommandId,
-  MessageId,
   ThreadId,
   type EnvironmentId,
   type NeedsYouItem,
@@ -48,10 +48,12 @@ import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import { cn } from "../../lib/cn";
+import { isSecondTap } from "../../lib/secondTap";
 import { uuidv4 } from "../../lib/uuid";
 import { useServerConfigs, useThreadShells } from "../../state/entities";
 import { useEnvironmentDisplayLabel } from "../../state/environment-labels";
 import { useEnvironmentQuery } from "../../state/query";
+import { runScheduleOnce, sendOnce, sentMessageIds } from "../../state/sendOnce";
 import { serverEnvironment } from "../../state/server";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -94,7 +96,9 @@ function NeedsYouSource(props: {
   );
   const query = useEnvironmentQuery(atom);
   const refreshKey = needsYouRefreshKey(shells);
-  const lastRefreshKey = useRef(refreshKey);
+  // The chat list may still hold an answer from before Overview opened; that one is asked again.
+  const answeredBefore = query.isSuccess || query.error !== null;
+  const lastRefreshKey = useRef(answeredBefore ? null : refreshKey);
   const { refresh } = query;
   useEffect(() => {
     if (lastRefreshKey.current === refreshKey) return;
@@ -137,11 +141,6 @@ function actionFailure(result: AtomCommandResult<unknown, unknown>): string | nu
   if (isAtomCommandInterrupted(result)) return fallback;
   const cause = squashAtomCommandFailure(result);
   return cause instanceof Error && cause.message.trim() ? cause.message : fallback;
-}
-
-function resetLabel(resetsAt: number, now: number): string {
-  if (resetsAt <= now) return "Limit has reset";
-  return `Resets ${new Date(resetsAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
 }
 
 /**
@@ -261,6 +260,7 @@ export function NeedsYouList(props: {
 
   // Row keys carry the request, run or task they are about, so a key never comes back.
   const act = async (row: NeedsYouRow, action: NeedsYouAction) => {
+    if (isSecondTap()) return;
     void Haptics.selectionAsync();
     if (action.type === "open") return open(row);
     if (action.type === "sign-in") return openSettings("SettingsProviderAccounts");
@@ -320,29 +320,41 @@ export function NeedsYouList(props: {
       } else if (action.type === "answer" && threadId && row.item?.requestId) {
         result = await respondToUserInput({
           environmentId,
-          input: { threadId, requestId: row.item.requestId, answers: needsYouAnswers(action) },
+          input: {
+            threadId,
+            requestId: row.item.requestId,
+            answers: needsYouAnswers(action),
+            resendAfterSocketLoss: true,
+          },
         });
       } else if ((action.type === "retry" || action.type === "continue") && row.shell) {
         const continuation = needsYouContinuation(row);
         if (continuation === null && action.type === "retry") return open(row);
-        result = await startTurn({
-          environmentId,
-          input: {
-            threadId: row.shell.id,
-            ...continuation,
-            message: {
-              messageId: MessageId.make(uuidv4()),
-              role: "user",
-              text: NEEDS_YOU_CONTINUE_TEXT,
-              attachments: [],
+        const { shell } = row;
+        result = await sendOnce(["continue", row.key], (id) => {
+          const { commandId, messageId } = sentMessageIds(id);
+          return startTurn({
+            environmentId,
+            input: {
+              commandId,
+              threadId: shell.id,
+              ...continuation,
+              message: {
+                messageId,
+                role: "user",
+                text: NEEDS_YOU_CONTINUE_TEXT,
+                attachments: [],
+              },
+              runtimeMode: shell.runtimeMode,
+              interactionMode: shell.interactionMode,
+              dispatchMode: "start",
             },
-            runtimeMode: row.shell.runtimeMode,
-            interactionMode: row.shell.interactionMode,
-            dispatchMode: "start",
-          },
+          });
         });
       } else if (action.type === "run-now" && row.scheduledTask) {
-        result = await runNow({ environmentId, input: { id: row.scheduledTask.id } });
+        result = await runScheduleOnce(environmentId, row.scheduledTask.id, (input) =>
+          runNow({ environmentId, input }),
+        );
       }
     } finally {
       setBusy((current) => {
@@ -552,7 +564,7 @@ function NeedsYouRowView(props: {
             className="pl-5.5 text-sm leading-normal text-foreground-secondary"
           >
             {needsYouDetailText(row)}
-            {row.resetsAt !== null ? ` · ${resetLabel(row.resetsAt, now)}` : ""}
+            {row.resetsAt !== null ? ` · ${needsYouResetLabel(row.resetsAt, now)}` : ""}
           </Text>
           {error ? (
             <Text

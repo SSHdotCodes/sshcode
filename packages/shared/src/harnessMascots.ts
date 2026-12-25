@@ -302,7 +302,13 @@ export function resolveHarnessMascotFrame(
     rows: animation.rows,
     column: index % animation.columns,
     row: Math.floor(index / animation.columns),
-    nextMs: Math.max(1, animation.durations[index]! - remaining),
+    durations: animation.durations,
+    repeats: animation.repeats,
+    /** How long the animation has played, all its rounds together. */
+    playedMs: elapsed,
+    // Whole ms, rounded up: timers drop fractions, and one that ends a hair before the frame
+    // does draws the same frame twice.
+    nextMs: Math.max(1, Math.ceil(animation.durations[index]! - remaining)),
   };
 }
 
@@ -364,7 +370,14 @@ export function createHarnessMascotPlayer(
       if (clock >= end) select("idle", end);
       if (clock >= driftAt) select("idle", clock);
       const frame = resolveHarnessMascotFrame(id, playing, clock - started, variant);
-      return { ...frame, nextMs: Math.min(frame.nextMs, Math.max(1, driftAt - clock)) };
+      const over =
+        started + harnessMascotDuration(id, playing, variant) * (frame.repeats ?? Infinity);
+      return {
+        ...frame,
+        nextMs: Math.min(frame.nextMs, Math.max(1, Math.ceil(driftAt - clock))),
+        /** Until another animation takes over; Infinity while this one goes on. */
+        playingMs: Math.max(1, Math.ceil(Math.min(over, driftAt) - clock)),
+      };
     },
   };
 }
@@ -415,13 +428,6 @@ export function defaultHarnessMascotProvider<
     available[0] ??
     null
   );
-}
-
-export function defaultHarnessMascotDriver(
-  providers: Parameters<typeof defaultHarnessMascotProvider>[0],
-  selectedInstanceId: string | null | undefined,
-) {
-  return defaultHarnessMascotProvider(providers, selectedInstanceId)?.driver ?? null;
 }
 
 /** Reduced motion keeps a readable pose, including the laptop and idea bulb. */

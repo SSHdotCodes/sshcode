@@ -7,10 +7,9 @@ import type { ReviewCommentContext } from "~/reviewCommentContext";
 import { Alert, AlertAction, AlertDescription } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Spinner } from "../ui/spinner";
-import type { ExcerptCommenting } from "./guide/GuideExcerpt";
 import { guideRunKey, useGuideRunStore } from "./guide/guideRunStore";
 import { GuideProseContext } from "./guide/GuideProse";
-import { GuideTour } from "./guide/GuideTour";
+import { GuideTour, type GuideCommenting } from "./guide/GuideTour";
 import { useReviewGuideWriter } from "./guide/useReviewGuideWriter";
 import {
   nextPendingReviewCommentId,
@@ -77,20 +76,21 @@ export function PullRequestGuideTab({
   const pending = usePendingReviewComments(reference);
   const addComment = usePullRequestReviewStore((store) => store.addComment);
   const removeComment = usePullRequestReviewStore((store) => store.removeComment);
-  const commenting = useMemo<ExcerptCommenting | null>(
+  const commenting = useMemo<GuideCommenting | null>(
     () =>
       !canComment && onAskAboutLines === null
         ? null
         : {
             canComment,
             pending,
-            onComment: ({ path, oldPath, position, body }) =>
+            onComment: ({ path, oldPath, position, body, headSha }) =>
               addComment(reviewKey, {
                 id: nextPendingReviewCommentId(),
                 path,
                 ...(oldPath === null ? {} : { oldPath }),
                 position,
                 body,
+                headSha,
               }),
             onRemove: (commentId) => removeComment(reviewKey, commentId),
             onAskAgent: onAskAboutLines,
@@ -171,6 +171,7 @@ export function PullRequestGuideTab({
         environmentId={environmentId}
         reference={reference}
         guide={guide}
+        currentHeadSha={currentHeadSha}
         banner={banner}
         active={active}
         commenting={commenting}

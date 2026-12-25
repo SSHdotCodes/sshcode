@@ -67,11 +67,11 @@ const failedExecutionDetail = (error: {
   if (error.type === "provider.no-route") {
     return "The selected model is not available. Choose another model.";
   }
-  if (error.type === "aborted") return "OpenCode stopped the generation.";
+  if (error.type === "aborted") return "OpenCode stopped before it was done. Try again.";
   if (error.status !== undefined) {
     return `The model provider failed the request (HTTP ${error.status}).`;
   }
-  return "OpenCode could not generate the text.";
+  return "OpenCode could not write this text. Try again.";
 };
 
 /** How a generation ended. A failure's cause is the provider's own error, kept out of `detail`. */
@@ -96,7 +96,7 @@ const attempt = (
     if (parsed === null) {
       return yield* new TextGenerationError({
         operation: input.operation,
-        detail: "OpenCode model selection must use the 'provider/model' format.",
+        detail: "This OpenCode model has no provider in its name. Pick another one in Settings.",
       });
     }
     const variant = getModelSelectionStringOptionValue(input.modelSelection, "variant");
@@ -126,7 +126,7 @@ const attempt = (
               ? { _tag: "text", text: [...texts.values()].join("\n").trim() }
               : {
                   _tag: "failed",
-                  detail: "OpenCode ended the generation in a way this version cannot read.",
+                  detail: "OpenCode's answer could not be read. Update SSHCode, then try again.",
                   cause: event,
                 },
           );
@@ -169,7 +169,7 @@ const attempt = (
             return Deferred.succeed(outcome, {
               _tag: "failed",
               detail: missingModel
-                ? "OpenCode model unavailable. Retry or choose another."
+                ? "This OpenCode model is not available. Try again, or pick another one."
                 : failedExecutionDetail(error),
               cause: error,
               retry: waitForDiscovery && missingModel && !stepStarted && texts.size === 0,
@@ -178,7 +178,7 @@ const attempt = (
           case "session.execution.interrupted":
             return Deferred.succeed(outcome, {
               _tag: "failed",
-              detail: "OpenCode stopped the generation.",
+              detail: "OpenCode stopped before it was done. Try again.",
             });
           default:
             return Effect.void;
@@ -189,7 +189,7 @@ const attempt = (
       Effect.flatMap((exit) =>
         Deferred.succeed(outcome, {
           _tag: "failed",
-          detail: "The OpenCode event stream was lost.",
+          detail: "The connection to OpenCode was lost. Try again.",
           cause: exit,
         }),
       ),
@@ -261,7 +261,7 @@ const runOnServer = (
     if (result.text.length === 0) {
       return yield* new TextGenerationError({
         operation: input.operation,
-        detail: "OpenCode returned empty output.",
+        detail: "OpenCode gave an empty answer. Try again.",
       });
     }
     return result.text;
@@ -272,7 +272,7 @@ const runOnServer = (
         Effect.fail(
           new TextGenerationError({
             operation: input.operation,
-            detail: "OpenCode did not finish generating in time.",
+            detail: "OpenCode did not finish in time. Try again.",
           }),
         ),
     }),
@@ -292,7 +292,7 @@ export const make = Effect.fn("OpenCode2TextGeneration.make")(function* () {
             ? cause
             : new TextGenerationError({
                 operation: input.operation,
-                detail: "OpenCode text generation failed.",
+                detail: "OpenCode could not write this text. Try again.",
                 cause,
               }),
         ),

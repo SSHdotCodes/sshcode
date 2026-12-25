@@ -85,7 +85,9 @@ export const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
   const clock = yield* Clock.Clock;
   let enabled = true;
-  const lock = yield* Semaphore.make(CONCURRENT_READS);
+  const reading = yield* Semaphore.make(CONCURRENT_READS);
+  // Takes turns only with other clears: an edit must not wait for GitHub's answers about other PRs.
+  const clearing = yield* Semaphore.make(1);
   const digest = (key: string) =>
     crypto.digest("SHA-256", new TextEncoder().encode(key)).pipe(Effect.map(Hex.encode));
   const revisions = yield* Cache.makeWith(
@@ -104,13 +106,13 @@ export const make = Effect.gen(function* () {
       : Duration.zero;
   const cache = yield* PersistedCache.make(
     (request: Read) =>
-      request.lookup.pipe(
-        Effect.map((payload) => ({
-          payload,
-          expiresAt: clock.currentTimeMillisUnsafe() + 60_000,
-          revision: request.revision,
-        })),
-      ),
+      Effect.suspend(() => {
+        // From the start of the read: one that began before a clear expires before the clear does.
+        const expiresAt = clock.currentTimeMillisUnsafe() + 60_000;
+        return request.lookup.pipe(
+          Effect.map((payload) => ({ payload, expiresAt, revision: request.revision })),
+        );
+      }),
     {
       storeId: STORE_ID,
       timeToLive,
@@ -152,7 +154,7 @@ export const make = Effect.gen(function* () {
           PersistenceError: () => read,
           SchemaError: () => read,
         }),
-        lock.withPermits(1),
+        reading.withPermits(1),
       );
     }),
     invalidate: (scope) =>
@@ -172,7 +174,7 @@ export const make = Effect.gen(function* () {
           return Effect.logWarning("PR cache disabled after clearing failed");
         }),
         Effect.uninterruptible,
-        lock.withPermits(CONCURRENT_READS),
+        clearing.withPermits(1),
       ),
   });
 });

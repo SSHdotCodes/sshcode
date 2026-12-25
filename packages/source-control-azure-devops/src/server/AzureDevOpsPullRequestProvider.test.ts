@@ -1,8 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
 
+import * as AzureDevOpsCli from "./AzureDevOpsCli.ts";
 import * as AzureDevOpsPullRequestCli from "./AzureDevOpsPullRequestCli.ts";
+import { decodePullRequestJson } from "./azureDevOpsPullRequestJson.ts";
 import {
   LOCATION_CACHE_CAPACITY,
   make,
@@ -25,6 +28,7 @@ const PULL_REQUEST = {
   url: "https://dev.azure.com/acme/web/_git/web/pullrequest/7",
   author: null,
   headBranch: "feat/page",
+  headSha: null,
   baseBranch: "main",
   state: "open" as const,
   isDraft: false,
@@ -415,6 +419,117 @@ describe("what one diff slice spends", () => {
       }
 
       expect(readsOf.get(HOT)).toBe(1);
+    }),
+  );
+});
+
+describe("getChangeRequestActivity", () => {
+  it.effect("leaves a gap for unread comments, and passes on that Azure limits the account", () =>
+    Effect.gen(function* () {
+      const failure = {
+        operation: "execute",
+        command: "az",
+        cwd: "/w",
+        argumentCount: 1,
+        cause: new Error("az"),
+      } as const;
+      const activity = (error: AzureDevOpsCli.AzureDevOpsCliError) =>
+        make.pipe(
+          Effect.provide(
+            Layer.mock(AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli)({
+              getPullRequest: () => Effect.succeed(PULL_REQUEST),
+              listThreads: () => Effect.fail(error),
+            }),
+          ),
+          Effect.flatMap((provider) =>
+            provider.getChangeRequestActivity({
+              cwd: "/w",
+              repository: "acme/web",
+              host: "dev.azure.com",
+              number: 7,
+            }),
+          ),
+          Effect.result,
+        );
+
+      expect(
+        yield* activity(new AzureDevOpsCli.AzureDevOpsCommandFailedError(failure)),
+      ).toMatchObject({ _tag: "Success", success: { comments: [], commentsTruncated: true } });
+      expect(
+        yield* activity(new AzureDevOpsCli.AzureDevOpsCliRateLimitError(failure)),
+      ).toMatchObject({ _tag: "Failure", failure: { reason: "rate-limited" } });
+    }),
+  );
+});
+
+describe("merging", () => {
+  it.effect("merges only the commit on screen, not one that was pushed since", () =>
+    Effect.gen(function* () {
+      const pullRequest = Result.getOrThrow(
+        decodePullRequestJson(
+          JSON.stringify({
+            pullRequestId: 7,
+            title: "Pushed again",
+            status: "active",
+            sourceRefName: "refs/heads/feat/page",
+            targetRefName: "refs/heads/main",
+            creationDate: "2026-07-01T00:00:00Z",
+            lastMergeSourceCommit: { commitId: "newnewnewnew" },
+            url: "https://dev.azure.com/acme/_apis/git/repositories/web/pullRequests/7",
+            repository: {
+              name: "web",
+              project: { name: "web" },
+              webUrl: "https://dev.azure.com/acme/web/_git/web",
+            },
+          }),
+        ),
+      );
+      if (pullRequest === null) throw new Error("The pull request did not decode.");
+      const actions: Array<string> = [];
+      const provider = yield* make.pipe(
+        Effect.provide(
+          Layer.mock(AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli)({
+            getPullRequest: () => Effect.succeed(pullRequest),
+            listIterations: () =>
+              Effect.succeed([{ id: 1, headCommit: "newnewnewnew", mergeBaseCommit: "base" }]),
+            listIterationChanges: () =>
+              Effect.succeed({
+                changes: [
+                  {
+                    changeKind: "change",
+                    path: "a.ts",
+                    oldPath: "a.ts",
+                    objectId: "blob-a",
+                    originalObjectId: null,
+                  },
+                ],
+                truncated: false,
+              }),
+            runPullRequestAction: ({ action }) => Effect.sync(() => void actions.push(action)),
+          }),
+        ),
+      );
+      const ref = { cwd: "/w", repository: "acme/web", host: "dev.azure.com", number: 7 };
+
+      expect((yield* provider.getChangeRequest(ref)).headSha).toBe("newnewnewnew");
+      const read = provider.getFileRevisions;
+      if (read === undefined) return yield* Effect.die("file revisions missing");
+      // A tick is held against the same commit as a merge.
+      expect(yield* read({ ...ref, paths: ["a.ts"], withHeadSha: true })).toEqual({
+        revisions: new Map([["a.ts", "blob-a"]]),
+        headSha: "newnewnewnew",
+      });
+      const refused = yield* Effect.flip(
+        provider.runAction({ ...ref, action: "merge", expectedHeadSha: "oldoldoldold" }),
+      );
+      expect(refused.detail).toBe(
+        "New commits were pushed after the ones you saw. Look at them, then try again.",
+      );
+      expect(actions).toEqual([]);
+
+      yield* provider.runAction({ ...ref, action: "merge", expectedHeadSha: "newnewnewnew" });
+      yield* provider.runAction({ ...ref, action: "close" });
+      expect(actions).toEqual(["merge", "close"]);
     }),
   );
 });

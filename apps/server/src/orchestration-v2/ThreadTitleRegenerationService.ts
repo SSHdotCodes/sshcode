@@ -8,6 +8,7 @@ import {
   isHelperThreadId,
   type ChatAttachment,
   type MessageId,
+  type OrchestrationV2Run,
   type ServerSettingsError,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -21,6 +22,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
+import * as Stream from "effect/Stream";
 
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
@@ -62,6 +64,10 @@ export function titleContextMessages<
  * with retries left a chat dimmed as "Regenerating title" for nine when a provider hung.
  */
 export const TITLE_GENERATION_LIMIT = Duration.minutes(2);
+
+/** After this many more turns, a chat whose title still can't be written keeps the one it has. */
+const TITLE_TRIES_AFTER_TURNS = 3;
+const TITLE_AGAIN_PREFIX = "title-again:";
 
 export class ThreadTitleRegenerationService extends Context.Service<
   ThreadTitleRegenerationService,
@@ -106,7 +112,54 @@ const make = Effect.gen(function* () {
         readonly type: "complete";
         readonly title?: string;
         readonly pick?: ReturnType<typeof titleAppearance>;
+        /** The model failed, or could not tell what the chat is about. */
+        readonly unclear?: boolean;
       };
+
+  /** Chats still without a real title: the one they have, and the turns it was tried after. */
+  const unclearTitles = new Map<
+    ThreadId,
+    {
+      readonly title: string;
+      readonly tries: number;
+      readonly triedAfter?: OrchestrationV2Run["id"] | undefined;
+    }
+  >();
+  // The agent's answer says what a chat is about when its first message didn't, and by then a
+  // model that was down or at its limit may be back.
+  const titleAgain = (run: Pick<OrchestrationV2Run, "id" | "threadId">) =>
+    Effect.gen(function* () {
+      const unclear = unclearTitles.get(run.threadId);
+      if (unclear === undefined || unclear.triedAfter === run.id) return;
+      const { thread } = yield* threads.getThreadRecords(run.threadId, []);
+      if (thread.titleRegeneration) return;
+      if (
+        thread.title !== unclear.title ||
+        thread.archivedAt !== null ||
+        thread.deletedAt !== null ||
+        boxTitles.isByHand(thread.id)
+      ) {
+        unclearTitles.delete(run.threadId);
+        return;
+      }
+      unclearTitles.set(run.threadId, {
+        ...unclear,
+        tries: unclear.tries + 1,
+        triedAfter: run.id,
+      });
+      yield* threads.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make(`${TITLE_AGAIN_PREFIX}${run.id}`),
+        threadId: run.threadId,
+        regenerateTitle: true,
+      });
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.logWarning("Could not title a chat again.", { threadId: run.threadId, cause }),
+      ),
+    );
 
   const execute: ThreadTitleRegenerationService["Service"]["execute"] = Effect.fn(
     "ThreadTitleRegenerationService.execute",
@@ -184,12 +237,13 @@ const make = Effect.gen(function* () {
         generatedTitle === "New thread" ||
         generatedTitle === projection.thread.title.trim()
       ) {
-        return { type: "complete" as const };
+        return { type: "complete" as const, unclear: result.needsRefinement === true };
       }
       return {
         type: "complete" as const,
         title: generatedTitle,
         pick: titleAppearance(result.icon),
+        unclear: result.needsRefinement === true,
       };
     }).pipe(
       Effect.retry({
@@ -203,7 +257,7 @@ const make = Effect.gen(function* () {
           Effect.logWarning("Thread title generation took too long", {
             threadId: input.threadId,
             requestId: input.requestId,
-          }).pipe(Effect.as({ type: "complete" as const })),
+          }).pipe(Effect.as({ type: "complete" as const, unclear: true })),
       }),
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)
@@ -212,10 +266,12 @@ const make = Effect.gen(function* () {
               threadId: input.threadId,
               requestId: input.requestId,
               cause,
-            }).pipe(Effect.as({ type: "complete" as const })),
+            }).pipe(Effect.as({ type: "complete" as const, unclear: true })),
       ),
     );
 
+    const { tries, triedAfter } = unclearTitles.get(input.threadId) ?? { tries: 0 };
+    unclearTitles.delete(input.threadId);
     if (outcome.type === "stale") {
       return;
     }
@@ -238,7 +294,32 @@ const make = Effect.gen(function* () {
       )
     )
       boxFaces.set(input.threadId, outcome.pick.face);
+    if (
+      outcome.unclear &&
+      tries < TITLE_TRIES_AFTER_TURNS &&
+      (input.kind.type === "initial" || input.requestId.startsWith(TITLE_AGAIN_PREFIX))
+    ) {
+      const { thread, runs } = yield* threads.getThreadRecords(input.threadId, ["runs"]);
+      unclearTitles.set(input.threadId, { title: thread.title, tries, triedAfter });
+      // The turn may have ended while the title was being written.
+      const ended = runs.findLast((run) => run.status === "completed");
+      if (ended !== undefined && input.kind.type === "initial") yield* titleAgain(ended);
+    }
   });
+
+  yield* ThreadManagementService.streamDomainEventsFiltered(threads, {
+    eventTypes: ["run.updated"],
+    filter: (event) =>
+      event.type === "run.updated" &&
+      event.payload.status === "completed" &&
+      unclearTitles.has(event.payload.threadId),
+  }).pipe(
+    Stream.runForEach((event) =>
+      event.type === "run.updated" ? titleAgain(event.payload) : Effect.void,
+    ),
+    Effect.catchCause((cause) => Effect.logWarning("Titles are no longer tried again", { cause })),
+    Effect.forkScoped,
+  );
 
   // Titles follow the work: when the local box namer reads that a chat has moved on from
   // its title and stayed there, the chat takes what it is on now as its title.

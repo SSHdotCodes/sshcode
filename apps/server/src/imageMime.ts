@@ -138,6 +138,9 @@ export function inferImageExtension(input: { mimeType: string; fileName?: string
   return ".bin";
 }
 
+/** How many leading bytes `sniffImageMimeType` needs. */
+export const IMAGE_TYPE_HEADER_BYTES = 12;
+
 /** Identify the supported raster image formats from their leading bytes. */
 export function sniffImageMimeType(bytes: Uint8Array): string | null {
   if (bytes[0] === 0x89 && Buffer.from(bytes.subarray(1, 8)).equals(Buffer.from("PNG\r\n\x1a\n")))

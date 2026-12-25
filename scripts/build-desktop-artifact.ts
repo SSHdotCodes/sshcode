@@ -1068,6 +1068,9 @@ export const DESKTOP_FILE_EXCLUSIONS = [
   "!**/node_modules/@cursor/sdk-*/**/*",
   "!apps/desktop/prod-resources/cursor-sdk",
   "!apps/desktop/prod-resources/cursor-sdk/**/*",
+  // The server loads Cursor's SDK with `require`; these are two more copies of it for other loaders.
+  "!**/node_modules/@cursor/sdk/dist/esm/**/*",
+  "!**/node_modules/@cursor/sdk/dist/bundled/**/*",
   // SSHCode always passes the user's installed Claude executable to the SDK,
   // so the SDK's optional platform packages (each a ~200MB bundled executable)
   // are dead weight. The trailing dash keeps the SDK's own JS package.
@@ -1090,16 +1093,27 @@ export const DESKTOP_FILE_EXCLUSIONS = [
   "!apps/desktop/gnome-extension",
   "!apps/desktop/gnome-extension/**/*",
 ] as const;
-// Windows terminal helpers cannot run on macOS and slow signing and notarization.
-export const MAC_FILE_EXCLUSIONS = [
+const WINDOWS_NATIVE_EXCLUSIONS = [
   "!**/node_modules/node-pty/prebuilds/win32-*/**/*",
   "!**/node_modules/node-pty/third_party/conpty/**/*",
+  "!**/node_modules/onnxruntime-node/bin/*/win32/**/*",
+] as const;
+// Windows terminal helpers cannot run on macOS and slow signing and notarization.
+// onnxruntime-node carries its Linux builds (71 MB) and its macOS library twice: the addon links
+// the one named after the major version, never the one with the full version (45 MB).
+export const MAC_FILE_EXCLUSIONS = [
+  ...WINDOWS_NATIVE_EXCLUSIONS,
+  "!**/node_modules/onnxruntime-node/bin/*/linux/**/*",
+  "!**/node_modules/onnxruntime-node/bin/*/darwin/*/libonnxruntime.*.*.*.dylib",
 ] as const;
 // Linux builds node-pty from source, so every prebuild in the package is for
-// another platform (58 MB of it Windows debug symbols).
+// another platform (58 MB of it Windows debug symbols). onnxruntime-node downloads NVIDIA add-ons
+// (273 MB) on install; the app only runs it on the CPU.
 export const LINUX_FILE_EXCLUSIONS = [
-  ...MAC_FILE_EXCLUSIONS,
+  ...WINDOWS_NATIVE_EXCLUSIONS,
   "!**/node_modules/node-pty/prebuilds/darwin-*/**/*",
+  "!**/node_modules/onnxruntime-node/bin/*/darwin/**/*",
+  "!**/node_modules/onnxruntime-node/bin/*/linux/*/libonnxruntime_providers_*",
 ] as const;
 
 // node-pty publishes both Darwin prebuilds in one package. Single-architecture

@@ -1868,6 +1868,40 @@ describe("/usage-limits", () => {
     });
   });
 
+  it("says a signed-out account needs a sign-in, and lets the hub show its live numbers", () => {
+    const signedOut = provider({
+      usageLimits: { ...limits, resetCredits: { availableCount: 1 } },
+      auth: { status: "unauthenticated", email: "same@example.com" },
+    });
+    const report = collectProviderUsageLimits(selected.instanceId, [signedOut], sources, now);
+    const [own, hub] = report?.accounts ?? [];
+    expect(limitsNotice(own!.limits)).toBe("Sign in again to read limits.");
+    expect(own?.limits.resetCredits).toBeUndefined();
+    expect(hub?.id).toBe("hub:duplicate");
+    expect(limitsNotice(hub!.limits)).toBeNull();
+  });
+
+  it("offers no banked reset whose expiry has passed, on this computer or a hub", () => {
+    const credits = (nextExpiresAt: string) => ({
+      ...limits,
+      resetCredits: { availableCount: 1, nextCreditId: "c", nextExpiresAt },
+    });
+    const offered = (nextExpiresAt: string) =>
+      collectProviderUsageLimits(
+        selected.instanceId,
+        [provider({ usageLimits: credits(nextExpiresAt) })],
+        [
+          {
+            ...sources[0]!,
+            accounts: [{ id: "oss", driver: selected.driver, usageLimits: credits(nextExpiresAt) }],
+          },
+        ],
+        now,
+      )?.accounts.map((account) => account.limits.resetCredits?.availableCount);
+    expect(offered("2026-09-03T12:01:00.000Z")).toEqual([1, 1]);
+    expect(offered("2026-09-03T12:00:00.000Z")).toEqual([undefined, undefined]);
+  });
+
   it("gives a hub credit to no native row when its email is signed in to two workspaces", () => {
     const workspaces = ["ws-a", "ws-b"].map((workspaceId) =>
       provider({
@@ -2739,6 +2773,35 @@ describe("limits last heard from a computer that is away", () => {
       expect(account!.limits.windows[0]!.usedPercent).toBe(10);
       expect(account!.asOf).toBe(at - 25 * 60_000);
     }
+  });
+
+  it("lets a connected computer say that an outage is over, in either order", () => {
+    const incident = {
+      title: "Errors on all models",
+      since: minutesAgo(200),
+      url: "https://status.example.com/incident",
+      impact: "major" as const,
+    };
+    const seenBy = (label: string, phase: string, outage: boolean) => {
+      const seen = computer(label, phase, reading(phase === "connected" ? 1 : 180, 40));
+      if (!outage) return seen;
+      const providers = seen.serverConfig.providers.map((entry) => ({ ...entry, incident }));
+      return { ...seen, serverConfig: { providers } };
+    };
+    const shown = (mac: [string, boolean], tower: [string, boolean]) => {
+      const pair = [
+        [EnvironmentId.make("mac"), seenBy("Mac", ...mac)],
+        [EnvironmentId.make("tower"), seenBy("Tower", ...tower)],
+      ] as const;
+      return [pair, pair.toReversed()].map(
+        (order) => collectLimitAccounts(new Map(order), { now: at })[0]!.incident?.title,
+      );
+    };
+    const title = incident.title;
+    expect(shown(["offline", true], ["connected", false])).toEqual([undefined, undefined]);
+    expect(shown(["offline", false], ["connected", true])).toEqual([title, title]);
+    expect(shown(["connected", true], ["connected", false])).toEqual([title, title]);
+    expect(shown(["offline", true], ["offline", false])).toEqual([title, title]);
   });
 
   it("treats unauthenticated providers without recentFailure as signed out, not live bars", () => {

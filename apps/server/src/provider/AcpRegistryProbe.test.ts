@@ -739,7 +739,7 @@ describe("ACP Registry probe", () => {
 
       expect(failure).toMatchObject({
         reason: "session_list_unsupported",
-        message: "The ACP agent does not advertise session listing.",
+        message: "This agent has no list of its sessions.",
         cause: { _tag: "AcpRequestError", code: -32601 },
       });
     }).pipe(
@@ -759,7 +759,9 @@ describe("ACP Registry probe", () => {
     });
     const authFailure = acpRegistryProbeFailure(cause, advertised);
     expect(authFailure.reason).toBe("authentication_failed");
-    expect(authFailure.message).toBe("The ACP agent could not complete authentication.");
+    expect(authFailure.message).toBe(
+      "This agent is not signed in, or its sign-in did not work. Sign in again.",
+    );
     expect(authFailure.cause).toBe(cause);
     expect(authFailure.authMethods).toEqual([
       {
@@ -783,7 +785,9 @@ describe("ACP Registry probe", () => {
     });
     const genericFailure = acpRegistryProbeFailure(genericCause);
     expect(genericFailure.reason).toBe("probe_failed");
-    expect(genericFailure.message).toBe("The ACP agent could not create a test session.");
+    expect(genericFailure.message).toBe(
+      "This agent did not start a test chat. Check that its program works in a terminal, then try again.",
+    );
     expect(genericFailure.cause).toBe(genericCause);
     expect(
       acpRegistryProbeFailure(

@@ -287,7 +287,7 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
         Number(contentLength) !== release.bytes
       ) {
         return yield* new PreviewBrowserInstallError({
-          detail: "The download size did not match the pinned release.",
+          detail: "The browser download is not complete. Try again.",
         });
       }
       const hash = NodeCrypto.createHash("sha256");
@@ -298,7 +298,8 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
             if (progress.downloadedBytes > release.bytes) {
               return Effect.fail(
                 new PreviewBrowserInstallError({
-                  detail: "The download was larger than the pinned release.",
+                  detail:
+                    "The browser download is not the expected file, so nothing was installed.",
                 }),
               );
             }
@@ -310,7 +311,8 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
       );
       if (progress.downloadedBytes !== release.bytes || hash.digest("hex") !== release.sha256) {
         return yield* new PreviewBrowserInstallError({
-          detail: "The download failed its size or SHA-256 check. Nothing was installed.",
+          detail:
+            "The browser download is damaged or not the expected file, so nothing was installed. Try again.",
         });
       }
     },
@@ -329,7 +331,8 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
         (detail, cause) => new PreviewBrowserInstallError({ detail, cause }),
       );
       const unsafe = new PreviewBrowserInstallError({
-        detail: "The archive contains an unexpected or unsafe entry.",
+        detail:
+          "The browser download holds files that do not belong there, so nothing was installed.",
       });
       const root = `chrome-headless-shell-${release.platform}/`;
       yield* fs.makeDirectory(destination);

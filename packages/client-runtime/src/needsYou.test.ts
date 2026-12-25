@@ -4,6 +4,7 @@ import {
   ProviderInstanceId,
   RunId,
   RuntimeRequestId,
+  SCHEDULE_PAUSED_CHAT_DELETED,
   ScheduledTaskId,
   ThreadId,
   type NeedsYouItem,
@@ -18,6 +19,7 @@ import {
   buildNeedsYouRows,
   needsYouButtons,
   needsYouDetailText,
+  failureWords,
   needsYouEnvironmentRows,
   needsYouKindLabel,
   needsYouLinkCommand,
@@ -25,10 +27,14 @@ import {
   needsYouPictures,
   needsYouPlanThreadIds,
   needsYouRefreshKey,
+  needsYouResetLabel,
   needsYouContinuation,
   withoutResolved,
   type NeedsYouEnvironment,
 } from "./needsYou.ts";
+import { selectHappeningNow } from "./newChatDashboard.ts";
+import { overviewAttention } from "./overviewWork.ts";
+import { chatNeedsYou } from "./state/chatOrder.ts";
 import { presentThreadShell, type EnvironmentThreadShell } from "./state/models.ts";
 import { v2ThreadShell } from "./state/orchestrationV2TestFixtures.ts";
 
@@ -145,6 +151,26 @@ describe("needs you rows", () => {
     expect(buildNeedsYouRows([env({ shells })], now)).toEqual([]);
   });
 
+  it("names a chat without a title as the chat list does", () => {
+    const threadLink = {
+      id: CommandId.make("pair"),
+      anchorThreadId: ThreadId.make("a"),
+      memberIds: [ThreadId.make("a"), ThreadId.make("b")],
+      pausedAt: iso(1),
+    };
+    const untitled = { title: "New thread" };
+    const shells = [shell("a", { ...untitled, threadLink }), shell("b", { threadLink })];
+    const items = [item({ kind: "approval", id: "ask", threadId: ThreadId.make("c") })];
+    shells.push(subagent("c", "a", untitled));
+    const rows = buildNeedsYouRows([env({ shells, items, includePausedLinks: true })], now);
+    expect(rows.map(({ title, leadTitle }) => ({ title, leadTitle }))).toEqual(
+      expect.arrayContaining([
+        { title: "“New chat” and “Chat b” are only talking", leadTitle: null },
+        { title: "New chat", leadTitle: "New chat" },
+      ]),
+    );
+  });
+
   it("shows a paused second link of a chat with two links", () => {
     const first = {
       id: CommandId.make("first"),
@@ -235,6 +261,15 @@ describe("needs you rows", () => {
       now,
     );
     expect(rows.map((row) => row.key)).toEqual(["mac:request:ok", "mac:plan-shell:woke"]);
+  });
+
+  it("never cuts an emoji in a long question in half", () => {
+    const text = `${"a".repeat(238)}🚀 which one?`;
+    const [row] = needsYouEnvironmentRows(
+      env({ shells: [shell("a")], items: [item({ kind: "question", id: "q", text })] }),
+      now,
+    );
+    expect(row!.text).toBe(`${"a".repeat(238)}…`);
   });
 
   it("offers Approve and Deny only for a live approval, as the provider allows", () => {
@@ -380,9 +415,137 @@ describe("needs you rows", () => {
     expect(rows.map((row) => [row.title, row.text, row.actions.map((a) => a.label)])).toEqual([
       ["Chat broken", "The provider returned an error", ["Open"]],
       ["Chat limited", "Hit its usage limit", ["Open"]],
-      ["Chat reset", "Hit its usage limit", ["Retry", "Open"]],
+      ["Chat reset", "Hit its usage limit", ["Try again", "Open"]],
     ]);
     expect(rows[1]?.resetsAt).toBe(now + 30 * 60_000);
+  });
+
+  it("asks once for a sign-in that stopped several chats", () => {
+    const instanceId = ProviderInstanceId.make("codex");
+    const provider = {
+      instanceId,
+      displayName: "Max 2",
+      enabled: true,
+      installed: true,
+      // The program's own check has not noticed yet.
+      auth: { status: "authenticated" },
+      checkedAt: iso(1),
+      recentFailure: {
+        kind: "authentication_error",
+        message: "Signed out. Sign in again.",
+        occurredAt: iso(12),
+      },
+    } as unknown as ServerProvider;
+    const stopped = failed(10, "authentication_error");
+    const rows = (providers: ReadonlyArray<ServerProvider>) =>
+      needsYouEnvironmentRows(
+        env({
+          shells: [
+            shell("a", { ...stopped, providerInstanceId: instanceId }),
+            shell("b", { ...stopped, providerInstanceId: instanceId }),
+            shell("c", { ...failed(10), providerInstanceId: instanceId }),
+          ],
+          providers,
+        }),
+        now,
+      ).map((row) => [row.title, row.text, row.actions.map((action) => action.label)]);
+    expect(rows([provider])).toEqual([
+      ["Chat c", "The provider returned an error", ["Open"]],
+      ["Max 2", "Needs you to sign in. 2 chats stopped.", ["Sign in"]],
+    ]);
+    // Signed in again: a chat that has not gone on is listed by itself.
+    const { recentFailure: _signedOut, ...signedIn } = provider;
+    expect(rows([signedIn]).map(([title]) => title)).toEqual(["Chat a", "Chat b", "Chat c"]);
+  });
+
+  it("leads Overview with a sign-in that stopped chats, as their failures would", () => {
+    const instanceId = ProviderInstanceId.make("codex");
+    const provider = {
+      instanceId,
+      displayName: "Max 2",
+      enabled: true,
+      installed: true,
+      auth: { status: "unauthenticated" },
+      checkedAt: iso(1),
+    } as unknown as ServerProvider;
+    const lead = (over: Parameters<typeof shell>[1]) =>
+      overviewAttention(
+        buildNeedsYouRows(
+          [
+            env({
+              shells: [shell("a", { ...over, providerInstanceId: instanceId })],
+              providers: [provider],
+            }),
+          ],
+          now,
+        ),
+        now,
+      ).current.map((row) => row.kind);
+    expect(lead(failed(10, "authentication_error"))).toEqual(["sign-in"]);
+    // Nothing stopped: a chat that finished on it long ago is no decision for now.
+    expect(lead({})).toEqual([]);
+  });
+
+  it("keeps that sign-in in front when a chat stops days after the account was signed out", () => {
+    const instanceId = ProviderInstanceId.make("codex");
+    const provider = {
+      instanceId,
+      displayName: "Max 2",
+      enabled: true,
+      installed: true,
+      auth: { status: "authenticated" },
+      checkedAt: iso(1),
+      // The first run that found it signed out. Later ones leave it as it is.
+      recentFailure: {
+        kind: "authentication_error",
+        message: "Sign in again.",
+        occurredAt: iso(3 * 24 * 60),
+      },
+    } as unknown as ServerProvider;
+    const stopped = (id: string, minutesAgo: number) =>
+      shell(id, { ...failed(minutesAgo, "authentication_error"), providerInstanceId: instanceId });
+    const rows = buildNeedsYouRows(
+      [env({ shells: [stopped("a", 90), stopped("b", 10)], providers: [provider] })],
+      now,
+    );
+    expect(rows.map((row) => [row.kind, row.stoppedChats, row.since])).toEqual([
+      ["sign-in", 2, now - 10 * 60_000],
+    ]);
+    expect(overviewAttention(rows, now).current).toHaveLength(1);
+  });
+
+  it("names a full disk, which is no error of the provider", () => {
+    expect(failureWords("provider_error", "ENOSPC: no space left on device, write")).toBe(
+      "Stopped: the disk is full",
+    );
+  });
+
+  it("tells a refused API key from a sign-in that ended", () => {
+    expect(failureWords("authentication_error", "Invalid API key")).toBe(
+      "Stopped: the API key was refused",
+    );
+    expect(failureWords("authentication_error", "Unauthorized")).toBe(
+      "Stopped: the account is signed out",
+    );
+  });
+
+  it.each([
+    ["transport_error", "Claude was killed by signal SIGKILL."],
+    ["transport_error", "Pi process exited unexpectedly with code 1."],
+    ["transport_error", "Muse stopped sending responses."],
+    [
+      "transport_error",
+      "OpenCode’s server stopped before it finished this turn. Send a message to continue.",
+    ],
+    [
+      "provider_error",
+      "The agent's program stopped unexpectedly with code 0. Retry the turn to go on.",
+    ],
+  ] as const)("says that an agent's program ended, not %s: %s", (errorClass, message) => {
+    expect(failureWords(errorClass, message)).toBe(message);
+    expect(failureWords("transport_error", "fetch failed")).toBe(
+      "Lost the connection to the provider",
+    );
   });
 
   it("lists a failed subagent only while its lead is not working on it", () => {
@@ -466,6 +629,30 @@ describe("needs you rows", () => {
     ]);
   });
 
+  it("tells once of a schedule that turned itself off, not of one the person paused", () => {
+    const task = {
+      id: ScheduledTaskId.make("gone"),
+      title: "Nightly report",
+      enabled: false,
+      threadId: ThreadId.make("deleted"),
+      lastRunAt: iso(60),
+      lastRunStatus: "failed",
+      lastRunError: SCHEDULE_PAUSED_CHAT_DELETED,
+    } as unknown as ScheduledTask;
+    const rows = needsYouEnvironmentRows(
+      env({
+        scheduledTasks: [
+          task,
+          { ...task, id: ScheduledTaskId.make("paused"), lastRunError: "Could not load its chat." },
+        ],
+      }),
+      now,
+    );
+    expect(rows.map((row) => [row.title, row.text, row.openThreadId, row.actions])).toEqual([
+      ["Nightly report", "Paused: its chat was deleted.", null, [{ type: "open", label: "Open" }]],
+    ]);
+  });
+
   it("names each kind in plain words and keeps Open off the button row", () => {
     const rows = needsYouEnvironmentRows(
       env({
@@ -534,6 +721,50 @@ describe("needs you rows", () => {
     // A success adds the key; a failure leaves the set as it was.
     expect(withoutResolved(rows, new Set(["mac:r1"])).map((row) => row.key)).toEqual(["mac:r2"]);
     expect(withoutResolved(rows, new Set())).toBe(rows);
+  });
+
+  it("leads Overview with the chats every other place counts as needing you", () => {
+    const running = { ...failed(0).runtime, status: "running" as const, lastError: null };
+    const chats = [
+      shell("question", { hasPendingUserInput: true, runtime: running }),
+      shell("plan", { hasActionableProposedPlan: true }),
+      shell("failed", failed(30)),
+      // None of these: opened since, at work again on its plan, put away, only finished.
+      shell("failed-opened", { ...failed(30), lastVisitedAt: iso(5) }),
+      shell("plan-replanning", { hasActionableProposedPlan: true, runtime: running }),
+      shell("snoozed", { hasPendingApprovals: true, snoozedUntil: iso(-60) }),
+      shell("finished"),
+      subagent("failed-subagent", "finished", failed(30)),
+    ];
+    const items = [
+      { ...question(2), threadId: ThreadId.make("question") },
+      item({ kind: "plan", id: "plan:1", threadId: ThreadId.make("plan") }),
+      item({ kind: "plan", id: "plan:2", threadId: ThreadId.make("plan-replanning") }),
+      item({ kind: "approval", id: "approval:1", threadId: ThreadId.make("snoozed") }),
+    ];
+    const { current } = overviewAttention(
+      buildNeedsYouRows([env({ shells: chats, items })], now),
+      now,
+    );
+    const expected = ["failed", "plan", "question"];
+    expect(current.map((row) => row.threadId).sort()).toEqual(expected);
+    expect(
+      chats
+        .filter((chat) => chatNeedsYou(chat, undefined, now))
+        .map((chat) => chat.id)
+        .sort(),
+    ).toEqual(expected);
+    const rightNow = selectHappeningNow(chats, { now, connectionPhase: () => "connected" });
+    expect(
+      rightNow.entries
+        .filter((entry) => entry.needsYou)
+        .map((entry) => entry.thread.id)
+        .sort(),
+    ).toEqual(expected);
+    expect(rightNow).toMatchObject({ needsYou: 3, working: 1 });
+    expect(rightNow.entries.find((entry) => entry.thread.id === "failed")?.box.status).toBe(
+      "Failed",
+    );
   });
 
   it("asks the server again only when waiting state changes", () => {
@@ -682,4 +913,35 @@ describe("remote link rows", () => {
     expect(held.text).toBe("2 messages from “Workstation” to review");
     expect(held.actions.map((action) => action.label)).toEqual(["Deliver", "Discard", "Open"]);
   });
+
+  it("shows the next held message after one was delivered or discarded", () => {
+    const waiting = (heldCount: number) => {
+      const link = { ...remoteLink, remote: { ...remoteLink.remote, heldCount } };
+      return needsYouEnvironmentRows(
+        env({
+          shells: [shell("a", { threadLink: link, threadLinks: [link] })],
+          includeRemoteLinks: true,
+        }),
+        now,
+      ).filter((row) => row.kind === "remote-held");
+    };
+    // One was delivered, none waited for a while, then another came: again one that waits.
+    const acted = new Set(waiting(1).map((row) => row.key));
+    expect(withoutResolved(waiting(1), acted)).toHaveLength(1);
+    expect(withoutResolved(waiting(0), acted)).toEqual([]);
+  });
+});
+
+it("names the day of a reset that is not today", () => {
+  const now = DateTime.toEpochMillis(
+    DateTime.makeZonedUnsafe("2026-12-24T14:00:00", {
+      timeZone: DateTime.zoneMakeLocal(),
+      adjustForTimeZone: true,
+    }),
+  );
+  const hour = 60 * 60_000;
+  expect(needsYouResetLabel(now - 1, now)).toBe("Limit has reset");
+  expect(needsYouResetLabel(now + 2 * hour, now)).toMatch(/^Resets \d{1,2}:\d{2}/);
+  // 10 AM on Sunday must not read as 10 AM today.
+  expect(needsYouResetLabel(now + 68 * hour, now)).toMatch(/^Resets Sun/);
 });

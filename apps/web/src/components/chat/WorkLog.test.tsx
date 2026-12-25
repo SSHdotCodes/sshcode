@@ -103,6 +103,31 @@ describe("WorkLogDetails followLive", () => {
 });
 
 describe("WorkLogRow disclosure", () => {
+  it("keeps open detail out of its button, where a screen reader would skip it", () => {
+    act(() => {
+      root.render(
+        <WorkLogRow
+          data-row
+          role="button"
+          tabIndex={0}
+          aria-expanded
+          aria-label="Ran pnpm test"
+          label="pnpm test"
+          onClick={() => {}}
+        >
+          <WorkLogDetails kind="panel">
+            <pre>12 passed</pre>
+          </WorkLogDetails>
+        </WorkLogRow>,
+      );
+    });
+    const button = host.querySelector('[role="button"]')!;
+    expect(button.getAttribute("aria-label")).toBe("Ran pnpm test");
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    expect(button.textContent).toBe("pnpm test");
+    expect(host.querySelector("[data-row]")!.textContent).toContain("12 passed");
+  });
+
   it("folds from its line, not while the reader works in its open detail", () => {
     const onToggle = vi.fn();
     act(() => {

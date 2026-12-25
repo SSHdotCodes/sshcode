@@ -20,6 +20,7 @@ import * as Option from "effect/Option";
 import * as Statement from "effect/sql/Statement";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -31,7 +32,7 @@ import * as TeamBoardTestkit from "./TeamBoard.testkit.ts";
 import * as TeamBoardGitTestkit from "./TeamBoardGit.testkit.ts";
 import { readRosterChildren } from "./TeamBoardRoster.ts";
 import * as TeamBoardRuntime from "./TeamBoardRuntime.ts";
-import type { BoardTeam } from "./model.ts";
+import type { BoardPair, BoardTeam } from "./model.ts";
 
 const lead = ThreadId.make("lead");
 const projectId = ProjectId.make("project");
@@ -285,7 +286,22 @@ it.effect("reads for each child what one read per chat found", () =>
     });
     yield* createChat(id("own-folder"));
     yield* createRun(id("own-folder"), { workspacePreparation: { type: "root" } });
-    const ids = ["no-run", "not-ready", "queued-behind", "worktree", "own-folder"].map(id);
+    yield* createChat(id("tried-again"));
+    yield* createRun(id("tried-again"), { id: RunId.make("failed-run"), status: "failed" });
+    yield* createRun(id("tried-again"), {
+      id: RunId.make("retry-run"),
+      ordinal: 2,
+      status: "running",
+      providerRetryContinuationOfRunId: RunId.make("failed-run"),
+    });
+    const ids = [
+      "no-run",
+      "not-ready",
+      "queued-behind",
+      "worktree",
+      "own-folder",
+      "tried-again",
+    ].map(id);
 
     const children = yield* readRosterChildren([...ids, id("gone")]);
     assert.strictEqual(children.size, ids.length);
@@ -304,10 +320,258 @@ it.effect("reads for each child what one read per chat found", () =>
         runId: run?.id ?? null,
         worktreeBaseRef:
           run?.workspacePreparation?.type === "worktree" ? run.workspacePreparation.baseRef : null,
-        restartContinuationOfRunId: run?.restartContinuationOfRunId ?? null,
+        continuesRunId:
+          run?.restartContinuationOfRunId ?? run?.providerRetryContinuationOfRunId ?? null,
       });
     }
     assert.strictEqual(children.get(id("worktree"))?.worktreeBaseRef, baseRef);
+    assert.strictEqual(children.get(id("worktree"))?.continuesRunId, "cut-run");
+    assert.strictEqual(children.get(id("tried-again"))?.continuesRunId, "failed-run");
     assert.strictEqual((yield* readRosterChildren([])).size, 0);
   }).pipe(Effect.provide(TeamBoardTestkit.layerProjections)),
+);
+
+const head = "a".repeat(40);
+/** What the board calls the repository at `/lab/.git`: the start of the path's SHA-256. */
+const labRepo = "d1e176f2d8845d855051";
+/** The runtime beside a board that only keeps what it is told, over checkouts with one new file. */
+const startRuntime = (options: {
+  readonly projections: ProjectionStore.ProjectionStoreV2["Service"];
+  readonly openRepos?: ReadonlySet<string>;
+  readonly events?: Partial<EventSink.EventSinkV2["Service"]>;
+  /** What `git status` lists in a checkout, instead of the one new file. */
+  readonly status?: (cwd: string) => string;
+}) =>
+  Effect.gen(function* () {
+    const updates: Array<BoardTeam> = [];
+    const compared: Array<ReadonlyArray<BoardPair>> = [];
+    const told: Array<string> = [];
+    const openRepos = options.openRepos ?? new Set<string>();
+    yield* Layer.build(
+      TeamBoardRuntime.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(TeamBoard.TeamBoard)({
+              registerMergeCheck: () => {},
+              registerFinalScan: () => {},
+              registerSubagent: () => {},
+              registerChildPreparation: () => {},
+              memberAvailable: () => false,
+              tracksRepo: () => true,
+              updateTeam: (input) => Effect.sync(() => void updates.push(input)),
+              restorableRepos: new Map(openRepos.size === 0 ? [] : [[lead, openRepos]]),
+              recoverRepos: () => Effect.succeed(openRepos),
+              activeTeams: () =>
+                updates.slice(-1).map((team) => ({
+                  ...team,
+                  pushId: "push",
+                  participants: team.members,
+                  previousEdits: new Map(),
+                })),
+              updateEdits: ({ pairs }) => Effect.sync(() => compared.push(pairs)),
+              queueNotice: ({ threadId }, text) =>
+                Effect.sync(() => void told.push(`${threadId}: ${text}`)),
+              tick: Effect.void,
+              editRefreshes: Stream.empty,
+              notices: Stream.empty,
+              availabilityChanges: Stream.empty,
+            } satisfies Partial<TeamBoard.TeamBoard["Service"]> as never),
+            TeamBoardGitTestkit.layerLabCheckouts,
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              execute: ({ args, cwd }) =>
+                Effect.succeed({
+                  stdout: args.includes("--git-common-dir")
+                    ? "/lab/.git\n"
+                    : args.includes("--show-toplevel")
+                      ? `${cwd}\n`
+                      : args.includes("status")
+                        ? `# branch.oid ${head}\0${options.status?.(cwd) ?? "? new.ts\0"}`
+                        : args.includes("diff")
+                          ? ""
+                          : `${head}\n`,
+                  stderr: "",
+                  exitCode: ChildProcessSpawner.ExitCode(0),
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                }),
+            }),
+            Layer.mock(EventSink.EventSinkV2)({
+              latestSequence: () => Effect.succeed(0),
+              stream: () => Stream.empty,
+              ...options.events,
+            }),
+            Layer.mock(ProjectStore.ProjectStoreV2)({
+              get: () => Effect.succeed(Option.some({ workspaceRoot: "/lab/root" } as never)),
+            }),
+            Layer.mock(ThreadManagement.ThreadManagementService)({}),
+            Layer.succeed(ProjectionStore.ProjectionStoreV2, options.projections),
+          ),
+        ),
+      ),
+    );
+    return { updates, compared, told };
+  });
+
+it.effect("subagents that work in their lead's worktree are not told of each other's edits", () =>
+  Effect.gen(function* () {
+    const { projections, createChat, createRun, assign } = yield* makeChats;
+    const shared = "/lab/lead";
+    yield* createChat(lead, { worktreePath: shared });
+    for (const child of ["child-1", "child-2"].map((id) => ThreadId.make(id))) {
+      yield* createChat(child, { worktreePath: shared, teamBoard: true });
+      yield* assign(child);
+      yield* createRun(child, { status: "running" });
+    }
+    const { updates, compared } = yield* startRuntime({ projections });
+    assert.strictEqual(updates.at(-1)?.members.length, 2);
+    yield* TestClock.adjust("60 seconds");
+    assert.isAbove(compared.length, 0);
+    assert.deepStrictEqual(compared.flat(), []);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(TeamBoardTestkit.layerProjections.pipe(Layer.provideMerge(NodeServices.layer))),
+  ),
+);
+
+it.effect("a failed read at the start neither ends an open board nor stops the roster", () =>
+  Effect.gen(function* () {
+    const { projections, createChat, createRun, assign } = yield* makeChats;
+    yield* createChat(lead);
+    for (const child of ["child-1", "child-2"].map((id) => ThreadId.make(id))) {
+      yield* createChat(child);
+      yield* assign(child);
+      yield* createRun(child, { status: "running" });
+    }
+    let failedReads = 0;
+    let subscriptions = 0;
+    const starting = yield* startRuntime({
+      openRepos: new Set([labRepo]),
+      projections: {
+        ...projections,
+        getThreadRecords: (threadId, fields, filter) =>
+          Effect.suspend(() =>
+            threadId === lead && failedReads++ === 0
+              ? Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId }))
+              : projections.getThreadRecords(threadId, fields, filter),
+          ),
+      },
+      events: {
+        stream: () =>
+          Stream.suspend(() =>
+            subscriptions++ === 0
+              ? Stream.fail(new EventSink.EventSinkStreamError({}))
+              : Stream.empty,
+          ),
+      },
+    }).pipe(Effect.forkChild({ startImmediately: true }));
+    const started = () => starting.pollUnsafe() !== undefined && subscriptions === 2;
+    for (let i = 0; i < 100 && !started(); i++) {
+      yield* TestClock.adjust("1 second");
+      yield* TestClock.withLive(Effect.sleep("1 millis"));
+    }
+    const { updates } = yield* Fiber.join(starting);
+    for (const { members } of updates) assert.strictEqual(members.length, 2);
+    assert.isAbove(updates.length, 0);
+    assert.strictEqual(subscriptions, 2);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(TeamBoardTestkit.layerProjections.pipe(Layer.provideMerge(NodeServices.layer))),
+  ),
+);
+
+it.effect("an open board whose lead chat is gone ends without holding the start up", () =>
+  Effect.gen(function* () {
+    const { projections } = yield* makeChats;
+    const starting = yield* startRuntime({
+      projections,
+      openRepos: new Set([labRepo]),
+    }).pipe(Effect.forkChild({ startImmediately: true }));
+    // The clock stands still, so a start that waits to read the chat again never ends.
+    for (let i = 0; i < 1_000 && starting.pollUnsafe() === undefined; i++)
+      yield* TestClock.withLive(Effect.sleep("5 millis"));
+    assert.isDefined(starting.pollUnsafe());
+    const { updates } = yield* Fiber.join(starting);
+    assert.deepStrictEqual(
+      updates.map(({ members }) => members),
+      [[]],
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(TeamBoardTestkit.layerProjections.pipe(Layer.provideMerge(NodeServices.layer))),
+  ),
+);
+
+it.effect("two subagents that change the same lines are told so also in a big team", () =>
+  Effect.gen(function* () {
+    const { projections, createChat, createRun, assign } = yield* makeChats;
+    yield* createChat(lead);
+    for (const child of ["child-1", "child-2", "child-3"].map((id) => ThreadId.make(id))) {
+      yield* createChat(child, { worktreePath: `/lab/${child}`, teamBoard: true });
+      yield* assign(child);
+      yield* createRun(child, { status: "running" });
+    }
+    // All three touch the same files in different places. Two of them also add the same file.
+    const touched = Array.from(
+      { length: 127 },
+      (_, index) => `1 .M N... 100644 100644 100644 ${head} ${head} file-${index}.ts\0`,
+    ).join("");
+    const { compared } = yield* startRuntime({
+      projections,
+      status: (cwd) => (cwd === "/lab/child-1" ? touched : `${touched}? new.ts\0`),
+    });
+    // The clock only moves once no scan is under way: it would run into its time limit.
+    for (let i = 0; i < 2_000 && !compared.at(-1)?.length; i++) {
+      yield* TestClock.withLive(Effect.sleep("5 millis"));
+      if (i % 400 === 399) yield* TestClock.adjust("60 seconds");
+    }
+    assert.strictEqual(compared.at(-1)?.length, 256);
+    assert.deepStrictEqual(
+      compared.at(-1)?.filter(({ severity }) => severity > 0),
+      [
+        {
+          a: NodeId.make("task-child-2"),
+          b: NodeId.make("task-child-3"),
+          path: "new.ts",
+          severity: 1,
+        },
+      ],
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(TeamBoardTestkit.layerProjections.pipe(Layer.provideMerge(NodeServices.layer))),
+  ),
+);
+
+it.effect("a helper that works in a subagent's own worktree is not another chat to it", () =>
+  Effect.gen(function* () {
+    const { projections, createChat, createRun, assign } = yield* makeChats;
+    const folders = {
+      "child-1": "/lab/child-1",
+      "child-2": "/lab/child-2",
+      helper: "/lab/child-1",
+      elsewhere: "/lab/elsewhere",
+    };
+    yield* createChat(lead);
+    for (const [name, worktreePath] of Object.entries(folders)) {
+      const chat = ThreadId.make(name);
+      yield* createChat(chat, { worktreePath, teamBoard: true });
+      if (name.startsWith("child")) yield* assign(chat);
+      yield* createRun(chat, { status: "running" });
+    }
+    const { told, compared } = yield* startRuntime({
+      projections,
+      status: (cwd) => (cwd === "/lab/child-1" ? "? parser.ts\0" : "? settings.ts\0"),
+    });
+    // The third look at the team begins when the first two looks at all chats are over.
+    for (let i = 0; i < 2_000 && compared.length < 3; i++) {
+      yield* TestClock.withLive(Effect.sleep("5 millis"));
+      if (i % 40 === 39) yield* TestClock.adjust("60 seconds");
+    }
+    assert.deepStrictEqual(told, [
+      "child-2: Another chat in this repo is also changing settings.ts.",
+    ]);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(TeamBoardTestkit.layerProjections.pipe(Layer.provideMerge(NodeServices.layer))),
+  ),
 );

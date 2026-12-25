@@ -161,6 +161,13 @@ describe("Models assistant box", () => {
     ).toEqual({ q: ["one-id", "two-id"] });
     expect(
       modelManagerQuestionAnswers(
+        { ...request, questions: [{ ...request.questions[0]!, allowCustomAnswer: true }] },
+        { q: ["one-id"] },
+        { q: "and a third" },
+      ),
+    ).toEqual({ q: ["one-id", "and a third"] });
+    expect(
+      modelManagerQuestionAnswers(
         {
           ...request,
           questions: [

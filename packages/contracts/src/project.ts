@@ -3,6 +3,7 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import { RepositoryIdentity, ThreadEnvMode } from "./environment.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import {
+  ClientRequestId,
   CommandId,
   ForwardCompatibleUnion,
   isUnknownUnionMember,
@@ -186,16 +187,6 @@ export const ProjectSnapshot = Schema.Struct({
 });
 export type ProjectSnapshot = typeof ProjectSnapshot.Type;
 
-export const ProjectChange = Schema.Union([
-  Schema.Struct({ type: Schema.Literal("project.upserted"), project: Project }),
-  Schema.Struct({
-    type: Schema.Literal("project.deleted"),
-    projectId: ProjectId,
-    deletedAt: IsoDateTime,
-  }),
-]);
-export type ProjectChange = typeof ProjectChange.Type;
-
 export const ProjectCreatePayload = Schema.Struct({
   title: TrimmedNonEmptyString,
   workspaceRoot: TrimmedNonEmptyString,
@@ -342,6 +333,29 @@ type ProjectEntriesFailureContext = {
   readonly cause?: unknown;
 };
 
+/** What a person reads when a project's folder cannot be opened, listed or searched. */
+export function projectFolderFailureMessage(
+  failure: ProjectEntriesFailure,
+  folder: string,
+): string {
+  switch (failure) {
+    case "workspace_root_not_found":
+      return `The folder ${folder} does not exist. Check the path, or whether the folder was moved.`;
+    case "workspace_root_create_failed":
+      return `The folder ${folder} could not be created. Check that SSHCode is allowed to write there.`;
+    case "workspace_root_stat_failed":
+    case "directory_list_failed":
+      return `The folder ${folder} could not be opened. Check that it is there and that SSHCode is allowed to read it.`;
+    case "workspace_root_not_directory":
+      return `${folder} is not a folder.`;
+    case "search_index_scan_timed_out":
+      return `Reading the files in ${folder} took too long. Try again in a moment.`;
+    case "search_index_create_failed":
+    case "search_index_search_failed":
+      return `The files in ${folder} could not be searched. Try again.`;
+  }
+}
+
 function decodedProjectErrorMessage(props: object): string | undefined {
   if (!("message" in props)) return undefined;
   return typeof props.message === "string" ? props.message : undefined;
@@ -374,8 +388,7 @@ export class ProjectSearchEntriesError extends Schema.TaggedError<ProjectSearchE
     super({
       ...props,
       message:
-        decodedProjectErrorMessage(props) ??
-        `Failed to search workspace entries in '${props.cwd}'.`,
+        decodedProjectErrorMessage(props) ?? projectFolderFailureMessage(props.failure, props.cwd),
     } as any);
   }
 }
@@ -405,8 +418,7 @@ export class ProjectSearchContentsError extends Schema.TaggedError<ProjectSearch
     super({
       ...props,
       message:
-        decodedProjectErrorMessage(props) ??
-        `Failed to search workspace contents in '${props.cwd}'.`,
+        decodedProjectErrorMessage(props) ?? projectFolderFailureMessage(props.failure, props.cwd),
     } as any);
   }
 }
@@ -428,7 +440,7 @@ export class ProjectListEntriesError extends Schema.TaggedError<ProjectListEntri
     super({
       ...props,
       message:
-        decodedProjectErrorMessage(props) ?? `Failed to list workspace entries in '${props.cwd}'.`,
+        decodedProjectErrorMessage(props) ?? projectFolderFailureMessage(props.failure, props.cwd),
     } as any);
   }
 }
@@ -441,11 +453,15 @@ export const ProjectReadFileInput = Schema.Struct({
 });
 export type ProjectReadFileInput = typeof ProjectReadFileInput.Type;
 
+/** Names a file's exact contents. Older servers do not send it. */
+export const ProjectFileRevision = TrimmedNonEmptyString.check(Schema.isMaxLength(128));
+
 export const ProjectReadFileResult = Schema.Struct({
   relativePath: TrimmedNonEmptyString,
   contents: Schema.String,
   byteLength: NonNegativeInt,
   truncated: Schema.Boolean,
+  revision: Schema.optionalKey(ProjectFileRevision),
 });
 export type ProjectReadFileResult = typeof ProjectReadFileResult.Type;
 
@@ -454,6 +470,8 @@ export const ProjectFileFailure = Schema.Literals([
   "resolved_path_outside_root",
   "path_not_file",
   "binary_file",
+  /** A write named the revision it builds on, and the file no longer has it. */
+  "file_changed",
   "operation_failed",
 ]);
 export type ProjectFileFailure = typeof ProjectFileFailure.Type;
@@ -481,6 +499,52 @@ type ProjectFileFailureContext = {
   readonly cause?: unknown;
 };
 
+/** What a person reads instead of a file that cannot be opened. */
+export function projectFileReadFailureMessage(
+  failure: ProjectFileFailure,
+  operation: ProjectFileOperation | undefined,
+): string {
+  switch (failure) {
+    case "path_not_file":
+      return "This is a folder or a special file, so it cannot be opened here.";
+    case "binary_file":
+      return "This is not a text file, so it cannot be shown as text.";
+    case "workspace_path_outside_root":
+      return "This file is outside the project's folder.";
+    case "resolved_path_outside_root":
+      return "This is a link to a file outside the project's folder.";
+    case "file_changed":
+      return "This file changed while it was read. Try again.";
+    case "operation_failed":
+      return operation === "realpath-workspace-root"
+        ? "The project's folder could not be opened. It may have been moved or deleted."
+        : "This file could not be read. It may be gone, or SSHCode is not allowed to read it.";
+  }
+}
+
+/** What a person reads when a file was not saved. */
+function projectFileWriteFailureMessage(
+  failure: ProjectFileFailure,
+  operation: ProjectFileOperation | undefined,
+): string {
+  switch (failure) {
+    case "path_not_file":
+      return "There is a folder or a special file with this name. Choose another name.";
+    case "binary_file":
+      return "This is not a text file, so it cannot be saved as text.";
+    case "workspace_path_outside_root":
+      return "This place is outside the project's folder. Choose one inside it.";
+    case "resolved_path_outside_root":
+      return "This is a link to a place outside the project's folder. Choose one inside it.";
+    case "file_changed":
+      return "This file was changed since you opened it, so it was not saved over.";
+    case "operation_failed":
+      return operation === "realpath-workspace-root"
+        ? "The project's folder could not be opened. It may have been moved or deleted."
+        : "The file could not be saved. Check that the disk is not full and that SSHCode is allowed to write there.";
+  }
+}
+
 export class ProjectReadFileError extends Schema.TaggedError<ProjectReadFileError>()(
   "ProjectReadFileError",
   {
@@ -501,7 +565,7 @@ export class ProjectReadFileError extends Schema.TaggedError<ProjectReadFileErro
       ...props,
       message:
         decodedProjectErrorMessage(props) ??
-        `Failed to read workspace file '${props.relativePath}' in '${props.cwd}'.`,
+        projectFileReadFailureMessage(props.failure, props.operation),
     } as any);
   }
 }
@@ -510,11 +574,14 @@ export const ProjectWriteFileInput = Schema.Struct({
   cwd: TrimmedNonEmptyString,
   relativePath: TrimmedNonEmptyString.check(Schema.isMaxLength(PROJECT_WRITE_FILE_PATH_MAX_LENGTH)),
   contents: Schema.String,
+  /** Write only while the file still has this revision, so nobody else's change is lost. */
+  ifRevision: Schema.optionalKey(ProjectFileRevision),
 });
 export type ProjectWriteFileInput = typeof ProjectWriteFileInput.Type;
 
 export const ProjectWriteFileResult = Schema.Struct({
   relativePath: TrimmedNonEmptyString,
+  revision: Schema.optionalKey(ProjectFileRevision),
 });
 export type ProjectWriteFileResult = typeof ProjectWriteFileResult.Type;
 
@@ -527,6 +594,7 @@ export type ProjectEnsureScratchResult = typeof ProjectEnsureScratchResult.Type;
 /** A project started from just a name, in a new folder the server makes. */
 export const ProjectCreateNewInput = Schema.Struct({
   name: TrimmedNonEmptyString.check(Schema.isMaxLength(200)),
+  clientRequestId: ClientRequestId,
 });
 export type ProjectCreateNewInput = typeof ProjectCreateNewInput.Type;
 
@@ -558,7 +626,7 @@ export class ProjectWriteFileError extends Schema.TaggedError<ProjectWriteFileEr
       ...props,
       message:
         decodedProjectErrorMessage(props) ??
-        `Failed to write workspace file '${props.relativePath}' in '${props.cwd}'.`,
+        projectFileWriteFailureMessage(props.failure, props.operation),
     } as any);
   }
 }

@@ -23,6 +23,7 @@ export type ThreadActionMenuId =
   | "unsnooze"
   | "mute-notifications"
   | "unmute-notifications"
+  | "all-subagents"
   | "message-subagents"
   | "move-chat"
   | "rename"
@@ -76,6 +77,8 @@ export function buildDraftActionMenuItems(options: {
 
 export interface ThreadActionMenuState {
   readonly canOperate: boolean;
+  /** Why the actions that change the chat are off when `canOperate` is false. */
+  readonly operateRefusal: string;
   readonly branch: string | null;
   /**
    * Project scoping for the thread list. Null on surfaces with no scoped
@@ -94,6 +97,8 @@ export interface ThreadActionMenuState {
   readonly autoSettleEnabled: boolean;
   readonly isSnoozed: boolean;
   readonly isMuted: boolean;
+  /** How many subagents the open chat has started; from two on, one page shows them all. */
+  readonly subagentCount?: number;
   /** The chat has working or waiting subagents this client can write to. */
   readonly canMessageSubagents?: boolean;
   readonly move?: { readonly label: string; readonly reason: string | null };
@@ -117,6 +122,7 @@ export interface ThreadActionMenuState {
 export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean {
   return ![
     "new-thread-on-branch",
+    "all-subagents",
     "project-settings",
     "mark-unread",
     "copy",
@@ -184,6 +190,15 @@ export function buildThreadActionMenuItems(
           state.isMuted
             ? { id: "unmute-notifications" as const, label: "Unmute notifications", icon: "bell" }
             : { id: "mute-notifications" as const, label: "Mute notifications", icon: "bell-off" },
+        ]
+      : []),
+    ...((state.subagentCount ?? 0) >= 2
+      ? [
+          {
+            id: "all-subagents" as const,
+            label: `All ${state.subagentCount!.toLocaleString("en-US")} subagents on one page`,
+            icon: "rows-3",
+          },
         ]
       : []),
     ...(state.canMessageSubagents
@@ -299,7 +314,7 @@ export function buildThreadActionMenuItems(
           ? {
               ...item,
               disabled: true,
-              sublabel: "This connection cannot change chats.",
+              sublabel: state.operateRefusal,
               ...(item.children
                 ? { children: item.children.map((child) => ({ ...child, disabled: true })) }
                 : {}),

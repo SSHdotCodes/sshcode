@@ -6,6 +6,7 @@ import {
   parseKeybindingShortcut,
 } from "@t3tools/shared/keybindings";
 
+import { resolveShortcutCommand } from "../../keybindings";
 import {
   buildKeybindingRows,
   buildKeybindingCommandOptions,
@@ -14,6 +15,7 @@ import {
   groupKeybindingRows,
   keybindingConflictLabels,
   keybindingFromKeyboardEvent,
+  newWhenCondition,
   parseWhenExpressionDraft,
   shortcutKeycaps,
   shortcutToKeybindingInput,
@@ -66,6 +68,32 @@ describe("KeybindingsSettings.logic", () => {
       );
     },
   );
+  it.each([
+    ["MacIntel", "⌘K"],
+    ["MacIntel", "cmd+k"],
+    ["MacIntel", "command k"],
+    ["Linux x86_64", "ctrl+k"],
+    ["Linux x86_64", "Control K"],
+  ])("finds the command palette on %s by its keys, written %s", (platform, query) => {
+    const commands = (platformName: string) =>
+      buildKeybindingRows(DEFAULT_RESOLVED_KEYBINDINGS, query, platformName).map(
+        (row) => row.command,
+      );
+    expect(commands(platform)).toContain("commandPalette.toggle");
+    // The same keys on the other kind of computer are another shortcut.
+    expect(commands(platform === "MacIntel" ? "Linux x86_64" : "MacIntel")).not.toContain(
+      "commandPalette.toggle",
+    );
+  });
+  it("takes the keys of a shortcut in any order and shows nothing for unused ones", () => {
+    const find = (query: string) =>
+      buildKeybindingRows(DEFAULT_RESOLVED_KEYBINDINGS, query, "MacIntel").map(
+        (row) => row.command,
+      );
+    expect(find("shift+cmd+c")).toContain("thread.copyReference");
+    expect(find("⇧⌘C")).toEqual(find("shift+cmd+c"));
+    expect(find("cmd+f19")).toEqual([]);
+  });
   it("groups rows by command area in page order and drops empty groups", () => {
     const groups = groupKeybindingRows(buildKeybindingRows(DEFAULT_RESOLVED_KEYBINDINGS, ""));
     expect(groups.map((group) => group.title)).toEqual([
@@ -412,6 +440,22 @@ describe("KeybindingsSettings.logic", () => {
     expect(rows.map((row) => row.source)).toEqual(["Default", "Default"]);
   });
 
+  it("resets a changed shortcut to the default that is missing, not to one still in the list", () => {
+    const [first, second] = DEFAULT_RESOLVED_KEYBINDINGS.filter(
+      (binding) => binding.command === "chat.new",
+    );
+    if (!first || !second) throw new Error("chat.new has two default shortcuts");
+    const changed = (binding: typeof first) => ({
+      ...binding,
+      shortcut: { ...binding.shortcut, key: "j", altKey: true },
+    });
+    const resetKeyOfChanged = (keybindings: ResolvedKeybindingsConfig) =>
+      buildKeybindingRows(keybindings, "").find((row) => row.source === "Custom")?.defaultKey;
+
+    expect(resetKeyOfChanged([first, changed(second)])).toBe("mod+shift+o");
+    expect(resetKeyOfChanged([changed(first), second])).toBe("mod+n");
+  });
+
   it("reports conflicting shortcuts that share an active when context", () => {
     const rows = buildKeybindingRows(
       [
@@ -475,6 +519,30 @@ describe("KeybindingsSettings.logic", () => {
     expect(caps("c", "MacIntel")).toEqual(["C"]);
     expect(caps("mod+shift+b", "Win32")).toEqual(["Ctrl", "Shift", "B"]);
     expect(caps("meta+alt+escape", "Linux x86_64")).toEqual(["Alt", "Meta", "Esc"]);
+  });
+  it("adds a condition that changes nothing until a variable is picked", () => {
+    const applies = (when: string) =>
+      [true, false].map((terminalFocus) =>
+        resolveShortcutCommand(
+          { key: "k", metaKey: true, ctrlKey: false, shiftKey: false, altKey: false },
+          compileResolvedKeybindingsConfig([{ command: "chat.new", key: "mod+k", when }]),
+          { platform: "MacIntel", context: { terminalFocus } },
+        ),
+      );
+    const added = (when: string, operator: "and" | "or") => {
+      const parsed = parseWhenExpressionDraft(when);
+      if (!parsed.ok || parsed.value === undefined) throw new Error(when);
+      return whenAstToExpression({
+        type: operator,
+        left: parsed.value,
+        right: newWhenCondition(operator),
+      });
+    };
+    for (const when of ["!terminalFocus", "terminalFocus"]) {
+      expect(applies(added(when, "and"))).toEqual(applies(when));
+      expect(applies(added(when, "or"))).toEqual(applies(when));
+    }
+    expect(applies(whenAstToExpression(newWhenCondition()))).toEqual(["chat.new", "chat.new"]);
   });
   it("treats a true condition like no condition when reporting conflicts", () => {
     const rows = buildKeybindingRows(

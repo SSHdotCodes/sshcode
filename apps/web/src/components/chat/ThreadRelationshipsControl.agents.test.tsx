@@ -15,6 +15,7 @@ import { afterEach, expect, it, vi } from "vite-plus/test";
 const state = vi.hoisted(() => ({
   projection: null as unknown,
   navigate: vi.fn(),
+  pathname: "/",
   shells: [] as unknown[],
   asking: [] as unknown[],
   removed: new Set<string>(),
@@ -27,15 +28,39 @@ const state = vi.hoisted(() => ({
   toast: vi.fn(),
   readFamily: vi.fn(),
   olderFinishedIds: [] as ThreadId[],
+  remoteFinishedIds: [] as ThreadId[],
+  finishedRecords: [] as unknown[],
+  olderRead: { _tag: "Initial", waiting: true } as unknown,
+  mayChangeChat: false,
 }));
 
-vi.mock("@tanstack/react-router", () => ({ useNavigate: () => state.navigate }));
+vi.mock("~/hooks/usePrivacyMode", () => import("~/test/namesShown"));
+vi.mock("@tanstack/react-router", () => ({
+  useNavigate: () => state.navigate,
+  useRouter: () => ({
+    get state() {
+      return { location: { pathname: state.pathname } };
+    },
+    navigate: state.navigate,
+  }),
+}));
 vi.mock("../../state/threads", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../state/threads")>()),
   useThreadFamily: (environmentId: EnvironmentId, threadId: ThreadId | null, part = "all") => {
     if (threadId !== null) state.readFamily(environmentId, threadId, part);
   },
   useOlderFinishedIds: () => state.olderFinishedIds,
+  useRemoteFinishedIds: () => state.remoteFinishedIds,
+  useFinishedSubagents: (ref: unknown) => ({
+    subagents: ref === null ? [] : state.finishedRecords,
+    read: ref === null ? "pending" : "settled",
+    readAgain: () => {},
+  }),
+  useThreadFamilyResult: () => state.olderRead,
+}));
+vi.mock("../../state/session", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../state/session")>()),
+  useEnvironmentScope: () => state.mayChangeChat,
 }));
 vi.mock("../../state/entities", () => ({
   useThreadProjectionPart: (_ref: unknown, select: (projection: unknown) => unknown) =>
@@ -73,7 +98,10 @@ vi.mock("../../state/use-atom-command", () => ({
       ? state.workflowCommand
       : state.command,
 }));
-vi.mock("../ui/toast", () => ({ toastManager: { add: state.toast } }));
+vi.mock("../ui/toast", () => ({
+  toastManager: { add: state.toast },
+  stackedThreadToast: (toast: unknown) => toast,
+}));
 vi.mock("../../state/orchestration", async () => {
   const { Atom } = await import("effect/reactivity");
   const granted = Atom.make(true);
@@ -101,6 +129,8 @@ vi.mock("../ui/tooltip", () => ({
   TooltipPopup: ({ children }: { children: ReactNode }) => (state.showTooltips ? children : null),
 }));
 
+import { Menu } from "../ui/menu";
+import { NewSubagentControl } from "./NewSubagentControl";
 import { ThreadRelationshipsPanel } from "./ThreadRelationshipsControl";
 import { useThreadDetailsFolds } from "./threadDetailsFolds";
 import {
@@ -125,12 +155,15 @@ afterEach(async () => {
   state.configs.clear();
   state.showTooltips = false;
   state.navigate.mockClear();
+  state.pathname = "/";
   state.command.mockClear();
   state.workflowCommand.mockReset().mockResolvedValue({ _tag: "Success" });
   state.toast.mockClear();
   state.projection = null;
   state.readFamily.mockReset();
   state.olderFinishedIds = [];
+  state.remoteFinishedIds = [];
+  state.finishedRecords = [];
 });
 
 it("stops the entire native workflow through its parent without changing state before acknowledgement", async () => {
@@ -704,6 +737,50 @@ it("counts pending, running, and waiting subagents in the active header", async 
   });
 
   expect(renderer.root.findByType("h3").children).toEqual(["Subagents · 3 running"]);
+});
+
+it("counts a subagent waiting for its plan's limit as paused, not running", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const usageLimitPause = { resetAt: "2026-09-16T17:00:00.000Z", planName: "Claude" };
+  const agent = (id: string, more: object = {}) => ({
+    id: `agent-${id}`,
+    childThreadId: `child-${id}`,
+    driver: "claudeAgent",
+    providerInstanceId: "claudeAgent",
+    title: `Worker ${id}`,
+    prompt: "Check the change",
+    model: "claude-opus-5",
+    status: "running",
+    progress: null,
+    result: null,
+    startedAt: DateTime.makeUnsafe("2026-09-16T12:00:00Z"),
+    completedAt: null,
+    updatedAt: DateTime.makeUnsafe("2026-09-16T12:00:00Z"),
+    ...more,
+  });
+  state.projection = {
+    thread: {
+      id: "parent",
+      lineage: { relationshipToParent: null },
+      activeProviderThreadId: null,
+    },
+    runs: [],
+    providerThreads: [],
+    providerSessions: [],
+    contextTransfers: [],
+    subagents: [agent("a"), agent("b", { usageLimitPause }), agent("c", { usageLimitPause })],
+  };
+
+  await act(async () => {
+    renderer = create(
+      <ThreadRelationshipsPanel
+        environmentId={EnvironmentId.make("test")}
+        threadId={ThreadId.make("parent")}
+      />,
+    );
+  });
+
+  expect(renderer.root.findByType("h3").children).toEqual(["Subagents · 1 running · 2 paused"]);
 });
 
 it("shows the matching child agent details and refreshes them when the agent settles", async () => {
@@ -1383,6 +1460,71 @@ it("shows the parent's own visible status as parent and child activity change", 
   expect(visibleText()).not.toContain("Running");
 });
 
+it("merges back without pulling a reader who went to another chat away from it", async () => {
+  // Bug covered: the merge opened the parent whenever it was done, also from another chat.
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const environmentId = EnvironmentId.make("test");
+  const parent = {
+    id: "parent",
+    title: "Parent conversation",
+    status: "completed",
+    lineage: { parentThreadId: null, relationshipToParent: null },
+  };
+  const fork = {
+    id: "fork",
+    title: "Fork",
+    status: "completed",
+    lineage: { parentThreadId: "parent", relationshipToParent: "fork" },
+  };
+  state.projection = {
+    thread: { ...fork, activeProviderThreadId: null },
+    runs: [{ id: "run", ordinal: 1, status: "completed" }],
+    providerThreads: [],
+    providerSessions: [],
+    contextTransfers: [],
+    subagents: [],
+  };
+  state.shells = [parent, fork].map((source) => ({ environmentId, source }));
+  await act(async () => {
+    renderer = create(
+      <ThreadRelationshipsPanel environmentId={environmentId} threadId={ThreadId.make("fork")} />,
+    );
+  });
+  const mergeWhile = async (meanwhile: () => void) => {
+    let finish!: (result: unknown) => void;
+    state.command.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
+    await act(async () =>
+      renderer.root
+        .findByProps({ "aria-label": "Merge back to Parent conversation", type: "button" })
+        .props.onClick(),
+    );
+    meanwhile();
+    await act(async () => finish({ _tag: "Success" }));
+  };
+
+  state.pathname = "/test/fork";
+  await mergeWhile(() => {
+    state.pathname = "/test/elsewhere";
+  });
+  expect(state.navigate).not.toHaveBeenCalled();
+  const notice = state.toast.mock.calls[0]?.[0] as {
+    title: string;
+    actionProps: { onClick: () => void };
+  };
+  expect(notice.title).toBe("Merged back into “Parent conversation”");
+  notice.actionProps.onClick();
+  expect(state.navigate).toHaveBeenCalledOnce();
+
+  state.navigate.mockClear();
+  state.toast.mockClear();
+  state.pathname = "/test/fork";
+  await mergeWhile(() => {});
+  expect(state.toast).not.toHaveBeenCalled();
+  expect(state.navigate.mock.calls[0]?.[0]).toMatchObject({
+    params: { environmentId, threadId: "parent" },
+  });
+});
+
 it.each(["source", "target"])(
   "shows transfer lifecycle states when viewing the %s thread",
   async (currentThreadId) => {
@@ -1737,6 +1879,108 @@ it("counts older finished subagents it has no rows for, and reads them once the 
   expect(text()).toContain("500");
   expect(text()).not.toContain("No subagent by that name.");
   expect(button("Show less")).toBeDefined();
+
+  // A name typed before the older rows are there: the search says that it is not done yet.
+  expect(text()).not.toContain("Looking in older ones");
+  const field = renderer.root.findByProps({ "aria-label": "Find a finished subagent" });
+  await act(async () => field.props.onChange({ currentTarget: { value: "Finished 77" } }));
+  expect(text()).toContain("Looking in older ones…");
+  state.olderRead = { _tag: "Failure", waiting: false, cause: null };
+  await act(async () => renderer.update(cloneElement(panel)));
+  await act(async () => field.props.onChange({ currentTarget: { value: "Finished 78" } }));
+  expect(text()).toContain("Could not load the older ones.");
+  expect(text()).not.toContain("Looking in older ones");
+  state.olderRead = { _tag: "Initial", waiting: true };
+});
+
+it("counts and lists the subagents that finished on the other computer in turns not loaded", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const environmentId = EnvironmentId.make("mac");
+  const parent = ThreadId.make("parent");
+  const lineage = { parentThreadId: null, relationshipToParent: null, rootThreadId: parent };
+  const record = (index: number) => ({
+    id: `task-${index}`,
+    threadId: parent,
+    runId: null,
+    childThreadId: `tower-${index}`,
+    title: `Finished ${index}`,
+    prompt: "",
+    status: "completed",
+    result: null,
+    origin: "app_owned",
+    driver: "codex",
+    providerInstanceId: "codex",
+    remote: { environmentId: "tower" },
+    startedAt: DateTime.makeUnsafe(index),
+    completedAt: DateTime.makeUnsafe(index * 60_000),
+    updatedAt: DateTime.makeUnsafe(index * 60_000),
+  });
+  state.projection = {
+    thread: { id: parent, lineage },
+    runs: [],
+    providerThreads: [],
+    providerSessions: [],
+    // What an opened chat brings of its older turns.
+    subagents: [record(999)],
+    contextTransfers: [],
+  };
+  state.shells = [{ environmentId, id: parent, source: { id: parent, lineage } }];
+  state.finishedRecords = Array.from({ length: 1_000 }, (_, index) => record(index));
+  state.remoteFinishedIds = Array.from({ length: 1_000 }, (_, index) =>
+    ThreadId.make(`tower-${index}`),
+  );
+  await act(async () => {
+    renderer = create(<ThreadRelationshipsPanel environmentId={environmentId} threadId={parent} />);
+  });
+  const button = (label: string) =>
+    renderer.root
+      .findAllByType("button")
+      .find(
+        (node) => node.children.filter((child) => typeof child === "string").join("") === label,
+      );
+  expect(button("All 1,000 on one page")).toBeDefined();
+  await act(async () => button("All 1,000 finished")?.props.onClick());
+  const field = renderer.root.findByProps({ "aria-label": "Find a finished subagent" });
+  await act(async () => field.props.onChange({ currentTarget: { value: "Finished 77" } }));
+  const text = JSON.stringify(renderer.toJSON());
+  expect(text).toContain("Finished 779");
+  expect(text).not.toContain("Looking in older ones");
+  expect(button("All 1,000 on one page")).toBeDefined();
+});
+
+it("opens its menu without a connection and without an error message about chats", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const environmentId = EnvironmentId.make("remote");
+  const parent = ThreadId.make("parent");
+  const lineage = { parentThreadId: null, relationshipToParent: null, rootThreadId: parent };
+  state.projection = {
+    thread: { id: parent, lineage },
+    runs: [{ id: "run" }],
+    providerThreads: [],
+    providerSessions: [],
+    subagents: [],
+    contextTransfers: [],
+  };
+  state.shells = [{ environmentId, id: parent, source: { id: parent, lineage } }];
+  state.mayChangeChat = true;
+  state.command.mockResolvedValue({
+    _tag: "Failure",
+    cause: Cause.fail(new Error("This computer is not connected.")),
+  });
+  try {
+    await act(async () => {
+      renderer = create(
+        <ThreadRelationshipsPanel environmentId={environmentId} threadId={parent} />,
+      );
+    });
+    const [menu] = renderer.root.findAllByType(Menu);
+    await act(async () => menu!.props.onOpenChange(true));
+    expect(state.command).toHaveBeenCalled();
+    expect(state.toast).not.toHaveBeenCalled();
+  } finally {
+    state.mayChangeChat = false;
+    state.command.mockResolvedValue({ _tag: "Success" });
+  }
 });
 
 it("keeps the finished list open in the next chat without reading all of it", async () => {
@@ -1782,4 +2026,34 @@ it("keeps the finished list open in the next chat without reading all of it", as
   );
   await act(async () => section.props.onPointerEnter());
   expect(state.readFamily).toHaveBeenCalledWith(environmentId, parent, "all");
+});
+
+it("offers a new subagent before the chat has loaded, once the chat list knows it ran", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const environmentId = EnvironmentId.make("remote");
+  const threadId = ThreadId.make("parent");
+  const lineage = { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId };
+  state.configs.set("remote", { providers: [] });
+  const offers = async (shell: { latestRun: object | null; movedTo?: object }) => {
+    const { latestRun, ...source } = shell;
+    state.shells = [
+      {
+        environmentId,
+        id: threadId,
+        latestRun,
+        source: { id: threadId, lineage, projectId: "p1", ...source },
+      },
+    ];
+    await act(async () => {
+      renderer = create(
+        <ThreadRelationshipsPanel environmentId={environmentId} threadId={threadId} />,
+      );
+    });
+    return renderer.root.findAllByType(NewSubagentControl).length === 1;
+  };
+  expect(await offers({ latestRun: { status: "completed" } })).toBe(true);
+  expect(await offers({ latestRun: null })).toBe(false);
+  expect(await offers({ latestRun: { status: "completed" }, movedTo: { label: "Mac" } })).toBe(
+    false,
+  );
 });

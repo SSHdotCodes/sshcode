@@ -707,7 +707,19 @@ it.live("a conditional turn sees the prior queued run and publishes between its 
         runId,
         activeAttemptId,
         expectedStatus: "running",
+        expectedRuntimeMode: "full-access",
         events: [chunk("guarded")],
+      }),
+    );
+    // The chat was given another permission mode after this one was prepared.
+    const otherMode = yield* fork(
+      sink.writeIfRunCurrent({
+        threadId: id,
+        runId,
+        activeAttemptId,
+        expectedStatus: "running",
+        expectedRuntimeMode: "approval-required",
+        events: [chunk("other mode")],
       }),
     );
     const tail = yield* fork(sink.write({ events: [chunk("tail")] }));
@@ -716,6 +728,7 @@ it.live("a conditional turn sees the prior queued run and publishes between its 
     yield* Fiber.join(group);
     yield* Fiber.join(create);
     assert.isTrue((yield* Fiber.join(guard)).committed);
+    assert.isFalse((yield* Fiber.join(otherMode)).committed);
     yield* Fiber.join(tail);
     const expected = ["first", "group", "run", "guarded", "tail"];
     assert.deepEqual(yield* Effect.forEach(expected, () => Queue.take(seen)), expected);

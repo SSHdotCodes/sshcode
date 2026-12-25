@@ -14,6 +14,7 @@ import {
   isAwaitedWork,
   isRestartNoteContinuation,
   mergeRestartCancelledBackgroundWork,
+  messageIdsWithoutNotes,
   pendingRestartCancelledBackgroundWork,
   restartCancelledBackgroundWorkNote,
   restartContinuationNote,
@@ -56,7 +57,7 @@ it("keeps the note for the provider thread that lost the work across a provider 
     pendingRestartCancelledBackgroundWork({
       runs,
       providerTurns: runs.filter((source) => source.id !== target.id).map(turnFor),
-      compactionMessageIds: new Set(),
+      messageIdsWithoutNotes: new Set(),
       run: target,
       attempts: [{ id: target.activeAttemptId!, runId: target.id }],
     });
@@ -85,7 +86,7 @@ it("delivers a resumed queued run's note even after a higher-ordinal run", () =>
     pendingRestartCancelledBackgroundWork({
       runs,
       providerTurns: [resumed, ranFirst].map(turnFor),
-      compactionMessageIds: new Set(),
+      messageIdsWithoutNotes: new Set(),
       run: next,
       attempts: [{ id: next.activeAttemptId!, runId: next.id }],
     }),
@@ -214,6 +215,44 @@ it("keeps separate cancelled tasks that share a kind and label", () => {
   assert.lengthOf(mergeRestartCancelledBackgroundWork([legacy], [legacy]), 1);
 });
 
+it("a command goes without the note, and the next message still brings it", () => {
+  const root = run(1, claudeThread, { restartCancelledBackgroundWork: lost });
+  const command = run(2, claudeThread);
+  const next = run(3, claudeThread);
+  const pending = (current: typeof root, commands: ReadonlyArray<typeof root>) =>
+    pendingRestartCancelledBackgroundWork({
+      runs: [root, command, next],
+      providerTurns: [turnFor(root), ...(current === next ? [turnFor(command)] : [])],
+      messageIdsWithoutNotes: new Set(commands.map((row) => row.userMessageId)),
+      run: current,
+      attempts: [],
+    });
+  assert.deepEqual(pending(command, [command]), []);
+  assert.deepEqual(pending(next, [command]), lost);
+  assert.deepEqual(pending(next, []), []);
+});
+
+it("knows which messages no note goes along with", () => {
+  const message = (id: string, text: string, fields: object = {}) =>
+    ({ id, text, createdBy: "user", creationSource: "web", ...fields }) as never;
+  assert.deepEqual(
+    [
+      ...messageIdsWithoutNotes([
+        message("review", " /review the last commit"),
+        message("scoped", "/apps/web:deploy"),
+        message("path", "/home/me/app.log:12 is empty"),
+        message("words", "please /review"),
+        message("other-chat", "/review", { senderLabel: "Release notes" }),
+        message("own-turn", "Background task completed.", {
+          createdBy: "agent",
+          creationSource: "provider",
+        }),
+      ]),
+    ],
+    ["review", "scoped", "own-turn"] as never,
+  );
+});
+
 it("does not repeat the note when a steer restarts the run on a new attempt", () => {
   const root = run(1, claudeThread, { restartCancelledBackgroundWork: lost });
   const steered = run(2, claudeThread, {
@@ -235,7 +274,7 @@ it("does not repeat the note when a steer restarts the run on a new attempt", ()
             ]
           : []),
       ],
-      compactionMessageIds: new Set(),
+      messageIdsWithoutNotes: new Set(),
       run: steered,
       attempts: runAttemptIds.map((id) => ({ id, runId: steered.id })),
     });
@@ -258,7 +297,7 @@ it("delivers lost work alongside an original message replayed before provider st
     pendingRestartCancelledBackgroundWork({
       runs: [cut, retry, after],
       providerTurns: current.id === retry.id ? [] : [turnFor(retry)],
-      compactionMessageIds: new Set(),
+      messageIdsWithoutNotes: new Set(),
       run: current,
       attempts: [],
     });
@@ -285,7 +324,7 @@ it("counts a prompted mid-turn or chained continuation as delivering the note", 
     pendingRestartCancelledBackgroundWork({
       runs: [cut, continuation, later],
       providerTurns: [cutTurn, ...(delivered ? [turnFor(continuation)] : [])],
-      compactionMessageIds: new Set(),
+      messageIdsWithoutNotes: new Set(),
       run: later,
       attempts: [{ id: later.activeAttemptId!, runId: later.id }],
     });
@@ -313,7 +352,7 @@ it("counts a prompted mid-turn or chained continuation as delivering the note", 
       pendingRestartCancelledBackgroundWork({
         runs: [cut, unstarted, later],
         providerTurns: turns,
-        compactionMessageIds: new Set(),
+        messageIdsWithoutNotes: new Set(),
         run: later,
         attempts: [{ id: later.activeAttemptId!, runId: later.id }],
       }),
@@ -335,7 +374,7 @@ it("counts a prompted mid-turn or chained continuation as delivering the note", 
     pendingRestartCancelledBackgroundWork({
       runs: [cut, steered, later],
       providerTurns: turns,
-      compactionMessageIds: new Set(),
+      messageIdsWithoutNotes: new Set(),
       run: later,
       attempts,
     }),

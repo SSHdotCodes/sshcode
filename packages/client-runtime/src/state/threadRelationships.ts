@@ -7,6 +7,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { shownRunStatus } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
 
 export type ThreadRelationshipKind = "parent" | "fork" | "subagent" | "transfer";
@@ -183,7 +184,7 @@ export function deriveThreadRelationshipGraph(input: {
       sourceThreadId: parentThreadId,
       targetThreadId: thread.id,
       kind: thread.lineage.relationshipToParent === "subagent" ? "subagent" : "fork",
-      status: thread.activityRunStatus ?? thread.status,
+      status: shownRunStatus(thread),
     });
   }
 
@@ -210,7 +211,7 @@ export function deriveThreadRelationshipGraph(input: {
           (isOrchestrationV2WorkActive(taskStatus)
             ? taskStatus
             : child?.latestRunId != null
-              ? child.status
+              ? shownRunStatus(child)
               : subagent.status),
       });
     }
@@ -335,7 +336,7 @@ export function threadRelationshipRowStatus(
   ) {
     return "waiting";
   }
-  return thread?.activityRunStatus ?? thread?.status ?? null;
+  return thread == null ? null : shownRunStatus(thread);
 }
 
 function threadCreatedAtMillis(node: ThreadRelationshipNode | undefined): number | null {

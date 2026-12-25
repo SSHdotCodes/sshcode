@@ -44,7 +44,12 @@ export interface DesktopChatWindows<E> {
   readonly restore: Effect.Effect<void>;
   /** The main window got the focus, so it stands in front of every chat window. */
   readonly mainFocused: () => void;
-  /** Brings the chat window the user was in last forward; false when that was the main window. */
+  /** The user closed the main window, which stays hidden, or it is shown again. */
+  readonly mainPutAway: (away: boolean) => void;
+  /**
+   * Brings the chat window the user was in last forward; false when that was the main window, or
+   * when that one is closed and nothing else would open it again.
+   */
   readonly revealLastUsed: Effect.Effect<boolean>;
   /** The open windows, asked by the main window's page, which hears of every change from then on. */
   readonly listFor: (
@@ -99,6 +104,8 @@ export const makeDesktopChatWindows = <E, R>(input: {
   readonly main: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
   readonly revealOrCreateMain: Effect.Effect<Electron.BrowserWindow, E, R>;
   readonly settings: DesktopAppSettings.DesktopAppSettings["Service"];
+  /** Whether the app is on its way out. An update that fails to install calls that off again. */
+  readonly quitting: () => boolean;
   /** The usable area of every screen, the main one first. */
   readonly screens: () => ReadonlyArray<ScreenArea>;
   /** The usable area of the screen this window is on. */
@@ -115,12 +122,13 @@ export const makeDesktopChatWindows = <E, R>(input: {
     /** Windows of the last run that are not back yet. */
     let toRestore: DesktopAppSettings.SavedChatWindow[] | undefined;
     let restored = false;
-    /** After a flush, closing a window says nothing about what the user wants. */
+    /** Saved for a quit: from then on, closing a window says nothing about what the user wants. */
     let flushed = false;
     let persistFiber: Fiber.Fiber<void> | undefined;
     /** The main window's page once it asked for the list: it hears changes and paths to show. */
     let mainPage: Electron.WebContents | null = null;
     let waitingPath: string | null = null;
+    let mainIsAway = false;
 
     /**
      * Reads where a window stands. While it still moves, macOS calls the size it is growing to its
@@ -158,7 +166,8 @@ export const makeDesktopChatWindows = <E, R>(input: {
       ),
     );
     const saveSoon = () => {
-      if (flushed) return;
+      if (flushed && input.quitting()) return;
+      flushed = false;
       const pending = persistFiber;
       persistFiber = runFork(
         (pending === undefined ? Effect.void : Fiber.interrupt(pending)).pipe(
@@ -367,7 +376,11 @@ export const makeDesktopChatWindows = <E, R>(input: {
       mainFocused: () => {
         for (const entry of windows) entry.inFront = false;
       },
+      mainPutAway: (away) => {
+        mainIsAway = away;
+      },
       revealLastUsed: Effect.gen(function* () {
+        if (mainIsAway) return false;
         const last = windows.at(-1);
         if (last === undefined || !last.inFront || last.window.isMinimized()) return false;
         yield* input.reveal(last.window);

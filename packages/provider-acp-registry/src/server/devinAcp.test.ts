@@ -85,6 +85,7 @@ const setup = (reply: "pending" | "refused" = "pending") =>
         messageId: MessageId.make("message"),
         providerTurnId: ProviderTurnId.make("turn"),
         providerThreadId: ProviderThreadId.make("thread"),
+        toolRunning: false,
         turnOver: { await: Deferred.await(ended), isDone: Deferred.isDone(ended) },
       });
     return { steer, answer, ended, sent, cancels: () => cancels };

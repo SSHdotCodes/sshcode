@@ -1,15 +1,27 @@
-import type { EnvironmentId, ThreadId, WorkflowDefinition, WorkflowId } from "@t3tools/contracts";
-import { useNavigate } from "@tanstack/react-router";
+import type {
+  EnvironmentId,
+  ThreadId,
+  WorkflowDefinition,
+  WorkflowId,
+  WorkflowStartRequest,
+  WorkflowStartResult,
+} from "@t3tools/contracts";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import { WorkflowIcon, XIcon } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { create } from "zustand";
 
+import {
+  composerDraftHasUserContent,
+  useComposerDraftStore,
+  type ComposerThreadTarget,
+} from "../../composerDraftStore";
 import { cn } from "../../lib/utils";
 import { ComposerBanner } from "../chat/ComposerBanner";
 import type { ComposerCommandItem } from "../chat/ComposerCommandMenu";
 import { ListState } from "../ui/list-state";
 import { toastManager } from "../ui/toast";
-import { useWorkflowCommands, useWorkflowsState } from "./useWorkflows";
+import { useWorkflowCommands, useWorkflowsState, type WorkflowResult } from "./useWorkflows";
 import { isAgent } from "./workflowGraph";
 import { useWorkflowModelCatalog } from "./workflowModels";
 
@@ -82,15 +94,19 @@ export function useComposerWorkflow(key: string) {
 export function ComposerWorkflowPicker({
   environmentId,
   targetKey,
+  anchor,
   onPicked,
 }: {
   readonly environmentId: EnvironmentId;
   readonly targetKey: string;
+  /** Any part of the message box the list belongs to; keys typed elsewhere are not for the list. */
+  readonly anchor: HTMLElement | null;
   readonly onPicked: () => void;
 }) {
   const { state, loading } = useWorkflowsState(environmentId);
   const { describe } = useWorkflowModelCatalog(environmentId);
   const navigate = useNavigate();
+  const listRef = useRef<HTMLDivElement>(null);
   const [active, setActive] = useState(0);
   const workflows = useMemo(
     () => state.workflows.toSorted((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
@@ -110,14 +126,22 @@ export function ComposerWorkflowPicker({
   );
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (event.isComposing || !(event.target instanceof Node)) return;
+      const inList = listRef.current?.contains(event.target) === true;
+      const inComposer =
+        event.target === document.body ||
+        anchor?.closest('[data-chat-composer-form="true"]')?.contains(event.target) === true;
+      if (!inList && !inComposer) return;
       if (event.key === "Escape") {
         event.preventDefault();
         close();
       } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         const step = event.key === "ArrowDown" ? 1 : -1;
-        setActive((index) => (index + step + workflows.length) % Math.max(1, workflows.length));
-      } else if (event.key === "Enter") {
+        const next = (active + step + workflows.length) % Math.max(1, workflows.length);
+        setActive(next);
+        listRef.current?.children[next]?.scrollIntoView({ block: "nearest" });
+      } else if (event.key === "Enter" && !inList) {
         event.preventDefault();
         event.stopPropagation();
         pick(active);
@@ -125,11 +149,12 @@ export function ComposerWorkflowPicker({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [active, close, pick, workflows.length]);
+  }, [active, anchor, close, pick, workflows.length]);
 
   return (
     <ComposerBanner.Surface className="flex min-h-0 w-full flex-col overflow-hidden pb-(--chat-composer-attachment-overlap)">
       <div
+        ref={listRef}
         role="listbox"
         aria-label="Workflows"
         className="flex max-h-72 flex-col overflow-y-auto p-1.5"
@@ -166,7 +191,8 @@ export function ComposerWorkflowPicker({
                   "flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-sm",
                   index === active && "bg-accent",
                 )}
-                onMouseEnter={() => setActive(index)}
+                // Not on enter: the arrow keys scroll rows under a resting pointer.
+                onMouseMove={() => setActive(index)}
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => pick(index)}
               >
@@ -209,42 +235,85 @@ export function ComposerWorkflowChip({
   );
 }
 
+/** Composers whose workflow is starting; a second Send joins that start. */
+const starting = new Set<string>();
+
+/** What keeps a draft from being a workflow's task, in the user's words. */
+export function composerWorkflowProblem(target: ComposerThreadTarget, name: string): string | null {
+  const store = useComposerDraftStore.getState();
+  const draft = store.getComposerDraft(target);
+  if (!draft?.prompt.trim()) return `Describe the task for ${name}.`;
+  if (composerDraftHasUserContent({ ...draft, prompt: "" }))
+    return "A workflow takes text only. Remove attachments and context first.";
+  const session = typeof target === "string" ? store.getDraftThread(target) : null;
+  if (session?.envMode === "worktree" || session?.worktreePath)
+    return 'A workflow can\'t run in a worktree. Choose "Current checkout" for this chat first.';
+  return null;
+}
+
 /**
- * Starts the picked workflow with the prompt as its task. In a chat that
- * exists on the server, that chat leads; from a new draft the run opens its
- * own lead chat. Resolves true when the run started.
+ * Starts the picked workflow with the prompt as its task. A chat on the server leads the run; a
+ * new draft's run gets its own lead chat in the draft's project. Null when nothing was started.
  */
+export async function startPendingWorkflow(
+  input: {
+    readonly targetKey: string;
+    readonly target: ComposerThreadTarget;
+    readonly chatThreadId: ThreadId | null;
+  },
+  start: (request: WorkflowStartRequest) => Promise<WorkflowResult<WorkflowStartResult>>,
+) {
+  const pending = useComposerWorkflowStore.getState().pending[input.targetKey];
+  const drafts = useComposerDraftStore.getState();
+  const prompt = drafts.getComposerDraft(input.target)?.prompt ?? "";
+  if (!pending || !prompt.trim() || starting.has(input.targetKey)) return null;
+  const projectId = input.chatThreadId ? undefined : drafts.getDraftThread(input.target)?.projectId;
+  starting.add(input.targetKey);
+  try {
+    const result = await start({
+      workflowId: pending.workflowId,
+      task: prompt.trim(),
+      ...(input.chatThreadId ? { chatThreadId: input.chatThreadId } : {}),
+      ...(projectId ? { projectId } : {}),
+    });
+    if (result.ok) {
+      useComposerWorkflowStore.getState().setPending(input.targetKey, null);
+      // Text written while the run started stays.
+      const latest = useComposerDraftStore.getState();
+      if (latest.getComposerDraft(input.target)?.prompt === prompt)
+        latest.setPrompt(input.target, "");
+    }
+    return { name: pending.name, result };
+  } finally {
+    starting.delete(input.targetKey);
+  }
+}
+
 export function useStartComposerWorkflow(environmentId: EnvironmentId) {
   const commands = useWorkflowCommands(environmentId);
-  const navigate = useNavigate();
+  const router = useRouter();
   return useCallback(
-    async (input: { targetKey: string; task: string; chatThreadId: ThreadId | null }) => {
-      const pending = useComposerWorkflowStore.getState().pending[input.targetKey];
-      if (!pending) return false;
-      const result = await commands.start({
-        workflowId: pending.workflowId,
-        task: input.task,
-        ...(input.chatThreadId ? { chatThreadId: input.chatThreadId } : {}),
-      });
+    async (input: Parameters<typeof startPendingWorkflow>[0]) => {
+      const requestedFrom = router.state.location.href;
+      const started = await startPendingWorkflow(input, commands.start);
+      if (!started) return;
+      const { name, result } = started;
       if (!result.ok) {
         if (!result.interrupted) {
           toastManager.add({
             type: "error",
-            title: `Couldn't start ${pending.name}`,
+            title: `Couldn't start ${name}`,
             description: result.issues[0]?.message ?? result.message,
           });
         }
-        return false;
-      }
-      useComposerWorkflowStore.getState().setPending(input.targetKey, null);
-      if (!input.chatThreadId) {
-        void navigate({
+      } else if (!input.chatThreadId && router.state.location.href === requestedFrom) {
+        // Whoever opened another chat meanwhile stays there; the run is in the lists.
+        void router.navigate({
           to: "/workflows/$environmentId/runs/$runId",
           params: { environmentId, runId: result.value.runId },
         });
       }
-      return true;
     },
-    [commands, environmentId, navigate],
+    [commands, environmentId, router],
   );
 }

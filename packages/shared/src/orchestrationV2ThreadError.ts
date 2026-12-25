@@ -2,6 +2,7 @@ import { MAX_AUTOMATIC_PROVIDER_RETRIES } from "@t3tools/contracts";
 import type {
   OrchestrationV2ProviderFailure,
   OrchestrationV2Run,
+  OrchestrationV2ThreadShell,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -39,6 +40,36 @@ export function latestRootProviderFailureItem(
     }
   }
   return latest;
+}
+
+/** When the failed turn is tried again by itself: until then its failure is not the user's to handle. */
+export function providerRetryShellField(item: OrchestrationV2TurnItem | null): {
+  readonly providerRetryAt?: string;
+} {
+  const retry = item?.type === "error" ? item.automaticProviderRetry : undefined;
+  return retry?.status === "scheduled" && retry.scheduledAt !== null
+    ? { providerRetryAt: retry.scheduledAt }
+    : {};
+}
+
+/**
+ * What a chat's turn is doing, for a list or card. A failed try that is followed by another one by
+ * itself is still work in progress.
+ */
+export function shownRunStatus(
+  thread: Pick<OrchestrationV2ThreadShell, "activityRunStatus" | "status" | "providerRetryAt">,
+): OrchestrationV2ThreadShell["status"] {
+  return (
+    thread.activityRunStatus ??
+    (thread.status === "failed" && thread.providerRetryAt !== undefined ? "running" : thread.status)
+  );
+}
+
+/** The run Stop ends: the one at work, or the failed one that is tried again by itself. */
+export function stoppableRunId(
+  thread: Pick<OrchestrationV2ThreadShell, "activeRunId" | "latestRunId" | "providerRetryAt">,
+) {
+  return thread.activeRunId ?? (thread.providerRetryAt === undefined ? null : thread.latestRunId);
 }
 
 /** A distinct session failure supersedes the turn's classification. */
@@ -124,9 +155,19 @@ export function usageLimitRunPresentedAsLatest(
 export function latestUnheldRun(
   runs: ReadonlyArray<OrchestrationV2Run>,
 ): OrchestrationV2Run | null {
+  const neverStarted = (run: OrchestrationV2Run) =>
+    run.status === "cancelled" && run.startedAt === null;
+  let lastEnd = Number.NEGATIVE_INFINITY;
+  for (const run of runs) {
+    if (run.status === "queued" || neverStarted(run) || !run.completedAt) continue;
+    lastEnd = Math.max(lastEnd, DateTime.toEpochMillis(run.completedAt));
+  }
   let latest: OrchestrationV2Run | null = null;
   for (const run of runs) {
     if (run.status === "queued" && run.queueHeld === true) continue;
+    // A queue entry removed while a turn ran cannot hide how that turn ended.
+    if (neverStarted(run) && run.completedAt && DateTime.toEpochMillis(run.completedAt) < lastEnd)
+      continue;
     if (latest === null || run.ordinal > latest.ordinal) latest = run;
   }
   // A queue entry cancelled before it started cannot clear the provider's failure.
@@ -165,11 +206,11 @@ export function automaticProviderRetryPresentation(
       if (retry.networkDeadline)
         return {
           label: `Network problem. Retrying when the connection is back (${progress})`,
-          detail: `${item.failure.message} Send a message to retry now, or Stop to cancel.`,
+          detail: `${item.failure.message} Send a message to try now, or Stop to cancel.`,
         };
       return {
         label: `Automatic provider retry (${progress})`,
-        detail: `${item.failure.message} Retrying the same model ${retryTime}. ${limit - retry.attempt} automatic retries remain after this attempt. Send a message to retry now, or Stop to cancel.`,
+        detail: `${item.failure.message} Retrying the same model ${retryTime}. ${limit - retry.attempt} automatic retries remain after this attempt. Send a message to try now, or Stop to cancel.`,
       };
     case "started":
       return { label: `Provider retry started (${progress})`, detail: item.failure.message };
@@ -178,7 +219,7 @@ export function automaticProviderRetryPresentation(
     case "exhausted":
       return {
         label: `Automatic provider retries exhausted (${progress})`,
-        detail: `${item.failure.message} Automatic retries have stopped. Send a message to retry manually with this model.`,
+        detail: `${item.failure.message} Automatic retries have stopped. Send a message to try this model again.`,
       };
   }
 }

@@ -1,3 +1,4 @@
+import { usePrivateComputers } from "../../hooks/usePrivacyMode";
 import { HarnessComparison } from "./HarnessComparison";
 import { HarnessMascot } from "../HarnessMascot";
 import { harnessMascotAgentId } from "@t3tools/shared/harnessMascots";
@@ -30,7 +31,7 @@ import { SettingResetButton, SettingsRow, SettingsSection } from "./settingsLayo
 const CONFIG = "__harness_config__";
 
 export function HarnessDefaultsSettings() {
-  const { connectedEnvironments } = useSettingsScope();
+  const connectedEnvironments = usePrivateComputers(useSettingsScope().connectedEnvironments);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   // This computer first, then the other machines in their usual order.
   const environments = [
@@ -127,7 +128,7 @@ function EnvironmentHarnessDefaults({
       <SettingsRow
         id="default-harness"
         title="Default harness"
-        description="Defaults for new chats on this server, shared with your other devices. Unset choices use the last choice on this device, then the harness config when there is no history."
+        description="What new chats start with, here and on your phone. Anything not set here uses what you picked last."
         resetAction={
           state?.defaultHarness ? (
             <SettingResetButton

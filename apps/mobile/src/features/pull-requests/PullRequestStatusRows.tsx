@@ -1,3 +1,4 @@
+import { allowedPullRequestUpdateMethods } from "@t3tools/client-runtime/pull-request-actions";
 import { usePullRequestConnected } from "./usePullRequestConnected";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation } from "@react-navigation/native";
@@ -14,7 +15,7 @@ import { PullRequestCardRow } from "./PullRequestControls";
 import { PullRequestAgentRow } from "./PullRequestAgentRow";
 import { composerPullRequests } from "../../state/pull-requests";
 import { useEnvironmentQuery } from "../../state/query";
-import { allowedUpdateMethods, PR_ACTION_ICONS, PR_ACTION_LABELS } from "./pullRequestActions";
+import { PR_ACTION_ICONS, PR_ACTION_LABELS } from "./pullRequestActions";
 import {
   checkStatus,
   pullRequestBranchSummary,
@@ -174,7 +175,9 @@ export function PullRequestChecksRow(props: RowProps) {
 export function PullRequestBranchRow(props: RowProps) {
   const action = usePullRequestAction(props.params, props.pr);
   const agent = usePullRequestAgentActions(props.params, props.pr);
-  const methods = action.available("update-branch") ? allowedUpdateMethods(props.pr) : [];
+  const methods = action.available("update-branch")
+    ? allowedPullRequestUpdateMethods(props.pr)
+    : [];
   const canResolve =
     agent.canAsk && props.pr.state === "open" && props.pr.mergeability === "conflicting";
   const summary = action.busy ? "Updating…" : pullRequestBranchSummary(props.pr);

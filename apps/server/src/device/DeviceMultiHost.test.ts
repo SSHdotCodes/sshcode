@@ -199,6 +199,7 @@ it.effect("an unreachable device computer does not hold up the devices of this o
       () => Effect.succeed("/host-config.json"),
     ).pipe(Effect.provide(NodeCrypto.layer), Effect.provideService(HttpClient.HttpClient, http));
     const listing = yield* service.listSoon.pipe(Effect.forkChild);
+    const listingOne = yield* service.listHostSoon("asleep").pipe(Effect.forkChild);
     yield* Deferred.await(connecting);
     const threadId = ThreadId.make("thread");
     const target = { threadId, hostId: "local", deviceId: "emulator-5554" };
@@ -219,6 +220,7 @@ it.effect("an unreachable device computer does not hold up the devices of this o
       status: "starting",
       detail: "Still connecting. List again in a moment.",
     });
+    expect((yield* Fiber.join(listingOne)).hostStatuses.asleep).toEqual(listed.hostStatuses.asleep);
   }).pipe(
     Effect.provide(
       ServerSettings.layerTest({ enableDeviceSupport: true, enableAgentDeviceAccess: true }),

@@ -219,11 +219,11 @@ describe("overviewAskModel", () => {
     ({
       instanceId,
       driver: "claudeAgent",
-      models: [],
       enabled: true,
       installed: true,
       status: "ready",
       auth: { status: "authenticated" },
+      models: [],
       ...overrides,
     }) as unknown as ServerProvider;
 
@@ -324,6 +324,98 @@ describe("overviewAskModel", () => {
     });
   });
 
+  it("asks an account that refused the model only when nothing else can answer", () => {
+    const { model } = OVERVIEW_MODEL_SELECTION;
+    const refuses = claude("claudeAgent", {
+      models: [{ slug: model, name: "Claude Opus 5.5", unavailableReason: "Not in your plan" }],
+    });
+    const neon = claude("antigravity", { driver: "antigravity" });
+    expect(overviewAskModel([refuses, claude("claude_work")], NOW)).toEqual({
+      selection: { ...OVERVIEW_MODEL_SELECTION, instanceId: "claude_work" },
+    });
+    expect(overviewAskModel([refuses, neon], NOW)).toMatchObject({
+      selection: { instanceId: "antigravity", model: "gemini-4-neon" },
+    });
+    // The refusal can be over, so the only account is still asked.
+    expect(overviewAskModel([refuses], NOW)).toEqual({ selection: OVERVIEW_MODEL_SELECTION });
+  });
+
+  it("passes over an account a run found signed out, or one with nothing left of its week", () => {
+    // Its program's own check still reads "signed in".
+    const signedOut = claude("claudeAgent", {
+      recentFailure: {
+        kind: "authentication_error",
+        message: "Not logged in",
+        occurredAt: "2026-11-28T11:00:00.000Z",
+      },
+    });
+    const usedUp = claude("claudeAgent", {
+      usageLimits: {
+        checkedAt: "2026-11-28T11:50:00.000Z",
+        windows: [
+          {
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 100,
+            resetsAt: "2026-12-01T12:00:00.000Z",
+            windowDurationMins: 7 * 24 * 60,
+          },
+        ],
+      },
+    });
+    const neon = claude("antigravity", { driver: "antigravity" });
+    for (const out of [signedOut, usedUp]) {
+      expect(overviewAskModel([out, claude("claude_work")], NOW)).toEqual({
+        selection: { ...OVERVIEW_MODEL_SELECTION, instanceId: "claude_work" },
+      });
+      expect(overviewAskModel([out, neon], NOW)).toMatchObject({
+        selection: { instanceId: "antigravity" },
+      });
+      expect(overviewAskModel([out], NOW)).toEqual({ selection: OVERVIEW_MODEL_SELECTION });
+    }
+  });
+
+  it("leaves a backup account alone until the account it backs up is out", () => {
+    const account = (instanceId: string, model: string, usedPercent: number, extra = {}) =>
+      claude(instanceId, {
+        continuation: { groupKey: "claude:home:/made-up/.claude" },
+        models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+        usageLimits: {
+          checkedAt: DateTime.formatIso(DateTime.makeUnsafe(NOW)),
+          windows: [
+            {
+              id: "seven_day",
+              kind: "weekly",
+              label: "Weekly",
+              usedPercent,
+              resetsAt: DateTime.formatIso(DateTime.makeUnsafe(NOW + 3 * 86_400_000)),
+              windowDurationMins: 10_080,
+            },
+          ],
+        },
+        ...extra,
+      });
+    const google = (instanceId: string) => ({
+      driver: "antigravity",
+      continuation: { groupKey: `antigravity:instance:${instanceId}` },
+    });
+    const accountsAt = (usedPercent: number) => [
+      account("claudeAgent", OVERVIEW_MODEL_SELECTION.model, usedPercent),
+      account("claude_small", OVERVIEW_MODEL_SELECTION.model, 10, { backupFor: "claudeAgent" }),
+      account("antigravity", "gemini-4-neon", usedPercent, google("antigravity")),
+      account("antigravity_pro", "gemini-4-neon", 10, {
+        ...google("antigravity_pro"),
+        backupFor: "antigravity",
+      }),
+    ];
+    const pickedAt = (usedPercent: number) =>
+      overviewModelCandidates(accountsAt(usedPercent), NOW, "question", true).map(
+        ({ instanceId }) => instanceId,
+      );
+    expect(pickedAt(50)).toEqual(["claudeAgent", "antigravity"]);
+    expect(pickedAt(100)).toEqual(["claude_small", "antigravity_pro"]);
+  });
+
   it("continues only a conversation on the instance it runs on", () => {
     const older = {
       ...v2ThreadShell,
@@ -373,5 +465,20 @@ describe("overviewFailure", () => {
         NOW,
       ),
     ).toBe("Couldn't answer. boom.");
+  });
+
+  it("does not say the question failed while it is about to be tried again by itself", () => {
+    expect(
+      overviewFailure(
+        {
+          status: "failed",
+          lastError: "529 Overloaded.",
+          lastErrorClass: null,
+          usageLimitResetAt: null,
+          providerRetryAt: "2026-11-28T17:40:00.000Z",
+        },
+        NOW,
+      ),
+    ).toBe("No answer yet. 529 Overloaded. Trying again on its own.");
   });
 });

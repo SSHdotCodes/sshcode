@@ -40,9 +40,11 @@ import {
   ServerSettings,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 
 import * as Settings from "../serverSettings.ts";
@@ -125,10 +127,11 @@ function resolveBuiltInEnvironment(
 export const deriveProviderInstanceConfigMap = (
   settings: ServerSettings,
   builtInInstances: Readonly<Record<string, ProviderInstanceConfig>> = {},
+  includeDefaults = true,
 ): ProviderInstanceConfigMap => {
   const merged: Record<string, ProviderInstanceConfig> = { ...settings.providerInstances };
 
-  for (const driver of BUILT_IN_DRIVERS) {
+  for (const driver of includeDefaults ? BUILT_IN_DRIVERS : []) {
     if (driver.metadata.hasDefaultInstance === false) continue;
     const instanceId = defaultInstanceIdForDriver(driver.driverKind);
     if (instanceId in merged) continue;
@@ -179,6 +182,12 @@ export const deriveProviderInstanceConfigMap = (
   return merged as ProviderInstanceConfigMap;
 };
 
+const SETTINGS_REREAD_FIRST = "1 second";
+const SETTINGS_REREAD = Schedule.min([
+  Schedule.exponential("1 second"),
+  Schedule.spaced("30 seconds"),
+]);
+
 /**
  * Layer that consumes `ProviderInstanceRegistryMutator` and forks a
  * settings-watcher fiber. The fiber's lifetime is tied to the enclosing
@@ -190,25 +199,55 @@ export const deriveProviderInstanceConfigMap = (
  * configs, so the only way the watcher could fail is a settings stream
  * tear-down, which logs and exits cleanly.
  */
-const layerSettingsWatcher = (builtInInstances: Readonly<Record<string, ProviderInstanceConfig>>) =>
+export const layerSettingsWatcher = (
+  builtInInstances: Readonly<Record<string, ProviderInstanceConfig>>,
+  /** False when the registry started empty because the settings could not be read. */
+  settingsWereRead = true,
+) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       const mutator = yield* ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator;
       const serverSettings = yield* Settings.ServerSettingsService;
       // A synchronous credential refresh can run ahead of queued settings notifications.
       // Read under the write lock so an older notification cannot restore an old key.
-      const reconcile = (_notification: ServerSettings) =>
-        serverSettings
-          .withSettingsSnapshot((current) =>
-            mutator.reconcile(deriveProviderInstanceConfigMap(current, builtInInstances)),
-          )
-          .pipe(
-            Effect.catchCause((cause) =>
-              Effect.logError("ProviderInstanceRegistry reconcile failed", cause),
-            ),
-          );
+      const readAndReconcile = serverSettings.withSettingsSnapshot((current) =>
+        mutator.reconcile(deriveProviderInstanceConfigMap(current, builtInInstances)),
+      );
+      const failed = Effect.catchCause((cause: Cause.Cause<never>) =>
+        Effect.logError("ProviderInstanceRegistry reconcile failed", cause),
+      );
+      const scope = yield* Effect.scope;
+      let tryingAgain = false;
+      // The settings or a saved key could not be read just now: without another try, what the
+      // user changed would wait for the next change.
+      const tryAgain = Effect.suspend(() => {
+        if (tryingAgain) return Effect.void;
+        tryingAgain = true;
+        return readAndReconcile.pipe(
+          Effect.delay(SETTINGS_REREAD_FIRST),
+          Effect.retry(SETTINGS_REREAD),
+          Effect.ensuring(Effect.sync(() => (tryingAgain = false))),
+          Effect.orDie,
+          failed,
+          Effect.forkIn(scope),
+          Effect.asVoid,
+        );
+      });
+      const reconcile = readAndReconcile.pipe(
+        // Only which step failed: the cause belongs to a saved key.
+        Effect.catch((error) =>
+          Effect.logWarning("Could not read the provider settings. Trying again.", {
+            operation: error.operation,
+          }).pipe(Effect.andThen(tryAgain)),
+        ),
+        failed,
+      );
       const settingsChanges = yield* serverSettings.subscribeChanges;
-      yield* settingsChanges.pipe(Stream.runForEach(reconcile), Effect.forkScoped);
+      yield* settingsChanges.pipe(
+        Stream.runForEach(() => reconcile),
+        Effect.forkScoped,
+      );
+      if (!settingsWereRead) yield* tryAgain;
     }),
   );
 
@@ -272,7 +311,9 @@ export const layer: Layer.Layer<
       Layer.provide(ProviderHostLive.layer),
     );
 
-    return layerSettingsWatcher(builtInInstances).pipe(Layer.provideMerge(layerMutable));
+    return layerSettingsWatcher(builtInInstances, initialSettings !== undefined).pipe(
+      Layer.provideMerge(layerMutable),
+    );
   }),
 ) as Layer.Layer<
   | ProviderInstanceRegistry.ProviderInstanceRegistry

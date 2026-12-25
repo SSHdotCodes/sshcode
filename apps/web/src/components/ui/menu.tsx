@@ -7,6 +7,7 @@ import * as React from "react";
 import { useKeptViewHidden } from "~/lib/keptViewHidden";
 import { cn } from "~/lib/utils";
 import { buttonVariants } from "./button";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "./tooltip";
 
 const mountedMenuActions = new Set<MenuPrimitive.Root.Actions>();
 
@@ -111,6 +112,32 @@ function MenuPopup({
 
 function MenuGroup(props: MenuPrimitive.Group.Props) {
   return <MenuPrimitive.Group data-slot="menu-group" {...props} />;
+}
+
+/** An item that cannot be used now. Pointing at it, or reading it, says why. */
+function MenuDisabledItem({
+  reason,
+  children,
+}: {
+  readonly reason: string;
+  readonly children: React.ReactNode;
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <MenuItem
+            aria-description={reason}
+            className="data-disabled:pointer-events-auto"
+            disabled
+          />
+        }
+      >
+        {children}
+      </TooltipTrigger>
+      <TooltipPopup side="left">{reason}</TooltipPopup>
+    </Tooltip>
+  );
 }
 
 function MenuItem({
@@ -375,6 +402,7 @@ export {
   MenuPopup as DropdownMenuContent,
   MenuGroup,
   MenuGroup as DropdownMenuGroup,
+  MenuDisabledItem,
   MenuItem,
   MenuItemLabel,
   MenuItem as DropdownMenuItem,

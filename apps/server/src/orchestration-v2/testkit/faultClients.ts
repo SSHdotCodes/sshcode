@@ -6,6 +6,7 @@
 import { applyOrchestrationV2ProjectionEvent } from "@t3tools/client-runtime/state/orchestration-v2-projection";
 import { type OrchestrationV2ThreadProjection, ThreadId } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -28,7 +29,7 @@ import {
 } from "./FaultHarness.ts";
 import { type FaultScenario, gatesOf, type SweepProblem } from "./FaultSweep.ts";
 
-interface Client {
+export interface Client {
   readonly threadId: ThreadId;
   view: OrchestrationV2ThreadProjection | null;
   cursor: number | undefined;
@@ -108,6 +109,60 @@ const differences = (seen: OrchestrationV2ThreadProjection, now: OrchestrationV2
   });
 
 /**
+ * Opens every chat as it appears, and keeps dropping after this many updates and returning.
+ * `commits` gets an item whenever the server has saved something.
+ */
+export const watchChats = (
+  server: FaultServer,
+  clients: Map<string, Client>,
+  commits: Queue.Queue<void>,
+  updates: number,
+  away: () => Duration.Input = () => "1 second",
+) =>
+  Effect.gen(function* () {
+    const following = new Set<string>();
+    while (true) {
+      const threads = yield* server.sql<{ readonly thread_id: string }>`
+        SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL
+      `;
+      for (const { thread_id: id } of threads) {
+        if (following.has(id)) continue;
+        following.add(id);
+        const client = clients.get(id) ?? {
+          threadId: ThreadId.make(id),
+          view: null,
+          cursor: undefined,
+        };
+        clients.set(id, client);
+        yield* connect(server, client, updates).pipe(
+          Effect.ignore,
+          // Away for a moment, so it misses what happens meanwhile.
+          Effect.andThen(Effect.suspend(() => Effect.sleep(away()))),
+          Effect.forever,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+      }
+      yield* Queue.takeAll(commits);
+    }
+  }).pipe(Effect.scoped, Effect.provide(layerStream(server)), Effect.ignoreCause);
+
+/** What the clients show once they caught up that one opening the chat afresh does not. */
+export const compareClients = Effect.fnUntraced(
+  function* (server: FaultServer, clients: Map<string, Client>) {
+    const found: Array<string> = [];
+    for (const client of clients.values()) {
+      const fresh: Client = { threadId: client.threadId, view: null, cursor: undefined };
+      yield* connect(server, client, "until caught up");
+      yield* connect(server, fresh, "until caught up");
+      if (client.view === null || fresh.view === null) found.push(`${client.threadId}: no view`);
+      else found.push(...differences(client.view, fresh.view));
+    }
+    return found;
+  },
+  (effect, server) => Effect.provide(effect, layerStream(server)),
+);
+
+/**
  * Kills the server at the picked commits while clients that drop after a few updates watch
  * every chat. They come back to the restarted server with what they last saw.
  */
@@ -130,42 +185,9 @@ export const sweepClients = Effect.fn("sweepClients")(function* (
       if (count++ === index) Deferred.doneUnsafe(reached, Exit.void);
       Queue.offerUnsafe(commits, undefined);
     };
-    /** Opens every chat as it appears, and keeps dropping and returning. */
-    const watch = (server: FaultServer) =>
-      Effect.gen(function* () {
-        const following = new Set<string>();
-        while (true) {
-          const threads = yield* server.sql<{ readonly thread_id: string }>`
-            SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL
-          `;
-          for (const { thread_id: id } of threads) {
-            if (following.has(id)) continue;
-            following.add(id);
-            const client = clients.get(id) ?? {
-              threadId: ThreadId.make(id),
-              view: null,
-              cursor: undefined,
-            };
-            clients.set(id, client);
-            yield* connect(server, client, updates).pipe(
-              // Away for a moment, so it misses what happens meanwhile.
-              Effect.andThen(Effect.sleep("1 second")),
-              Effect.forever,
-              Effect.forkScoped({ startImmediately: true }),
-            );
-          }
-          yield* Queue.takeAll(commits);
-        }
-      }).pipe(Effect.scoped, Effect.provide(layerStream(server)), Effect.ignoreCause);
+    const watch = (server: FaultServer) => watchChats(server, clients, commits, updates);
     const check = Effect.fnUntraced(function* (server: FaultServer) {
-      const found: Array<string> = [];
-      for (const client of clients.values()) {
-        const fresh: Client = { threadId: client.threadId, view: null, cursor: undefined };
-        yield* connect(server, client, "until caught up");
-        yield* connect(server, fresh, "until caught up");
-        if (client.view === null || fresh.view === null) found.push(`${client.threadId}: no view`);
-        else found.push(...differences(client.view, fresh.view));
-      }
+      const found = yield* compareClients(server, clients);
       if (found.length > 0)
         problems.push({
           scenario: scenario.name,
@@ -190,7 +212,7 @@ export const sweepClients = Effect.fn("sweepClients")(function* (
       yield* Scope.close(watching, Exit.void);
       if (!ended) return yield* server.kill;
       if (index === Infinity) total = count;
-      yield* check(server).pipe(Effect.provide(layerStream(server)));
+      yield* check(server);
       return undefined;
     }).pipe(Effect.scoped, Effect.orDie);
     if (crash === undefined) return;
@@ -206,7 +228,7 @@ export const sweepClients = Effect.fn("sweepClients")(function* (
       while ((yield* answerRequests(server)) > 0);
       yield* server.settle();
       yield* Scope.close(watching, Exit.void);
-      yield* check(server).pipe(Effect.provide(layerStream(server)));
+      yield* check(server);
     }).pipe(Effect.scoped, Effect.orDie);
   });
   yield* run(Infinity);

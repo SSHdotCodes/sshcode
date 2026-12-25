@@ -156,6 +156,21 @@ export const formatSchemaError = (cause: Cause.Cause<Schema.SchemaError>) => {
 };
 
 /**
+ * The fields a schema refused, written for a person: `transport.url, name`. Never a value.
+ * Empty when the whole input was refused.
+ */
+export const schemaErrorFields = (cause: Cause.Cause<Schema.SchemaError>): string => {
+  const issues: Array<SchemaDiagnosticIssue> = [];
+  for (const reason of cause.reasons)
+    if (reason._tag === "Fail") collectSchemaDiagnosticIssues(reason.error.issue, [], issues);
+  const fields = issues.map(({ path }) => path.map(String).join(".")).filter(Boolean);
+  return truncateDiagnostic(
+    [...new Set(fields)].slice(0, 4).join(", "),
+    MAX_SCHEMA_DIAGNOSTIC_PATH_SEGMENT_LENGTH,
+  );
+};
+
+/**
  * A `Getter` that parses a lenient JSON string (tolerating trailing commas
  * and JS-style comments) into an unknown value.
  *

@@ -307,7 +307,7 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
               return yield* new ProviderSetupError({
                 instanceId: options.instanceId,
                 operation: "start",
-                detail: "The provider did not advertise this sign-in method.",
+                detail: "This provider no longer offers this way to sign in. Pick another one.",
               });
             yield* stopSessions.pipe(Effect.ensuring(stopOwnedSessions));
             yield* options.authenticate(methodId, {

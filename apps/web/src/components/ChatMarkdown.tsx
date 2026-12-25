@@ -3,7 +3,12 @@ import * as Schema from "effect/Schema";
 import { isEmojiOnlyMessage } from "@t3tools/shared/emoji";
 import { useEmojiSupport } from "~/hooks/useEmojiSupport";
 import { parseLinkChip } from "@t3tools/shared/githubLinks";
-import { MarkdownFindContext, useFindRevealRef } from "./chat/markdownFindContext";
+import {
+  MarkdownFindContext,
+  MarkdownToggledSectionsContext,
+  useFindRevealRef,
+} from "./chat/markdownFindContext";
+import { usePersistentDisclosure } from "./chat/usePersistentDisclosure";
 import {
   buildFileLinkParentSuffixByPath,
   fileLinkLabel,
@@ -15,8 +20,10 @@ import {
   normalizeMarkdownLinkDestination,
   extractInlineCodeSpans,
   extractMarkdownLinkHrefs,
+  githubHeadingSlug,
   inlineCodeFilePathCandidate,
 } from "@t3tools/shared/markdownLinks";
+import { settleStreamingMarkdown } from "@t3tools/shared/streamingMarkdown";
 import { isMarkdownPlainValue } from "@t3tools/shared/markdownPlainValues";
 import { isNonFormulaShellDollarSpan } from "@t3tools/shared/shellDollarSpan";
 import { isAbsolutePath } from "@t3tools/shared/path";
@@ -82,7 +89,14 @@ import {
 import { mediaFileReference, mediaUrlReference } from "@t3tools/client-runtime/media-reference";
 import { MISSING_FILE_ACCESS_MESSAGE } from "@t3tools/client-runtime/state/assets";
 import {
+  claimWorkspaceBasenameLookup,
+  needsWorkspaceBasenameLookup,
+  pickWorkspaceBasenameMatch,
+  WORKSPACE_BASENAME_LOOKUP_LIMIT,
+} from "@t3tools/client-runtime/workspace-basename-lookup";
+import {
   isAuthoredAudio,
+  linkedMediaKind,
   mediaKindFromPath,
   mediaMimeTypeFromExtension,
 } from "@t3tools/shared/filePreview";
@@ -125,7 +139,6 @@ import { ModelMentionChip } from "./chat/ModelMentionChip";
 import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";
 import { AssistantCitationChip } from "./chat/AssistantCitationChip";
 import { MarkdownThreadLink } from "./chat/MarkdownThreadLink";
-import { isWindowsAbsolutePath } from "@t3tools/shared/path";
 import {
   artifactTemplateFromHastProperties,
   renderCodexInlineDirectivesAsMarkdown,
@@ -215,12 +228,6 @@ import { useAtomCommand } from "../state/use-atom-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
 import { projectEnvironment } from "../state/projects";
 import {
-  claimWorkspaceBasenameLookup,
-  needsWorkspaceBasenameLookup,
-  pickWorkspaceBasenameMatch,
-  WORKSPACE_BASENAME_LOOKUP_LIMIT,
-} from "../workspaceBasenameLookup";
-import {
   parseChangeRequestUrl,
   pullRequestCandidateUrlFromReferenceAutolink,
   resolvePullRequestPreviewTarget,
@@ -245,7 +252,7 @@ import { resolveLinkTarget } from "../browser/browserLinkTarget";
 import { PullRequestLinkPreview } from "./pullRequest/PullRequestLinkPreview";
 
 import { createMarkdownRenderer } from "./chat/markdownRenderer";
-import { githubHeadingSlug, splitMarkdownBlocks } from "./chat/markdownStreamBlocks";
+import { numberFragments, splitMarkdownBlocks } from "./chat/markdownStreamBlocks";
 
 interface ChatMarkdownProps {
   text: string;
@@ -454,7 +461,7 @@ function reportMarkdownCopyFailure(context: MarkdownActionFailureContext, cause:
   toastManager.add(
     stackedThreadToast({
       type: "error",
-      title: "Failed to copy",
+      title: "Could not copy",
       description: cause instanceof Error ? cause.message : "An error occurred.",
     }),
   );
@@ -508,7 +515,7 @@ const GITHUB_ALERT_PRESENTATIONS: Record<
     label: "Tip",
     Icon: LightbulbIcon,
     borderClassName: "border-emerald-500/70",
-    titleClassName: "text-emerald-600 dark:text-emerald-400",
+    titleClassName: "text-emerald-700 dark:text-emerald-400",
   },
   important: {
     label: "Important",
@@ -520,7 +527,7 @@ const GITHUB_ALERT_PRESENTATIONS: Record<
     label: "Warning",
     Icon: TriangleAlertIcon,
     borderClassName: "border-amber-500/70",
-    titleClassName: "text-amber-600 dark:text-amber-500",
+    titleClassName: "text-amber-700 dark:text-amber-500",
   },
   caution: {
     label: "Caution",
@@ -538,7 +545,7 @@ function extractFenceLanguage(className: string | undefined): string {
 }
 
 const FENCE_TITLE_ATTR_REGEX = /(?:^|\s)(?:title|file(?:name)?)=(?:"([^"]+)"|'([^']+)'|(\S+))/i;
-const FENCE_FILENAME_TOKEN_REGEX = /^[\w@][\w@./-]*\.[A-Za-z0-9]+$/;
+const FENCE_FILENAME_TOKEN_REGEX = /^(?![-([])[\w@./~$+()[\]\p{sc=Latin}\p{M}-]+\.[A-Za-z0-9]+$/u;
 
 /** Pulls a filename out of fence meta: ```ts title="x.ts" / ```ts src/main.ts */
 function extractFenceTitle(meta: string | undefined): string | null {
@@ -583,16 +590,6 @@ function isClosedCodeFence(node: ReactMarkdownExtraProps["node"], text: string):
     closing.length >= opening.length
   );
 }
-
-type MarkdownAstNode = {
-  type?: string;
-  meta?: unknown;
-  url?: string;
-  data?: {
-    hProperties?: Record<string, unknown>;
-  };
-  children?: MarkdownAstNode[];
-};
 
 function nodeToPlainText(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") {
@@ -659,7 +656,11 @@ type TableCopyFormat = "markdown" | "csv" | "html" | "chat" | "png";
 // Lazy chunks load through module-level functions: the React Compiler cannot compile a
 // component that contains `import()`.
 const loadTablePng = () => import("./chat/tablePng");
-const loadRemarkMath = () => import("remark-math");
+type RemarkMath = typeof import("remark-math").default;
+/** Set once loaded, so an answer that comes back into view draws its formulas at once. */
+let loadedRemarkMath: RemarkMath | null = null;
+const loadRemarkMath = () =>
+  import("remark-math").then((module) => (loadedRemarkMath = module.default));
 
 // The clipboard writes below live outside components because the React Compiler cannot
 // compile a `try` that holds a `throw` or a conditional expression.
@@ -684,14 +685,6 @@ function copyTableToClipboard(table: HTMLTableElement, format: TableCopyFormat):
             format === "html" ? `<meta charset="utf-8">${serializeTableElementToHtml(table)}` : "",
         };
   return writeTextToClipboard(text, "table", html ? { "text/html": html } : undefined);
-}
-
-/** Copies a code block's text; rejects when the Clipboard API is unavailable. */
-async function writeCodeToClipboard(code: string): Promise<void> {
-  if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
-    throw new Error("Clipboard API unavailable.");
-  }
-  await navigator.clipboard.writeText(code);
 }
 
 function MarkdownTable({ children, ...props }: React.ComponentProps<"table">) {
@@ -833,11 +826,17 @@ function MarkdownTable({ children, ...props }: React.ComponentProps<"table">) {
 function MarkdownDetails({
   children,
   open = false,
-}: Pick<React.ComponentProps<"details">, "children" | "open">) {
-  const [isOpen, setIsOpen] = useState(open);
+  sectionKey,
+}: Pick<React.ComponentProps<"details">, "children" | "open"> & { sectionKey: string }) {
+  // Remembers what differs from the answer's own `open`.
+  const [toggled, setToggled] = usePersistentDisclosure(
+    use(MarkdownToggledSectionsContext) ?? undefined,
+    sectionKey,
+  );
   const searching = use(MarkdownFindContext);
-  const expanded = isOpen;
-  const revealForFind = useCallback(() => setIsOpen(true), []);
+  const expanded = toggled ? !open : open;
+  const changeOpen = useCallback((next: boolean) => setToggled(next !== open), [open, setToggled]);
+  const revealForFind = useCallback(() => changeOpen(true), [changeOpen]);
   // Base UI only listens for `beforematch` on a panel mounted at its first
   // render; a closed panel mounts later, when find starts, so listen here.
   const findRevealRef = useFindRevealRef(revealForFind);
@@ -856,13 +855,14 @@ function MarkdownDetails({
     <div className="my-2 border-y border-border/60">
       <Collapsible
         open={expanded}
-        onOpenChange={setIsOpen}
+        onOpenChange={changeOpen}
         data-markdown-details=""
         data-markdown-details-open={expanded ? "true" : "false"}
       >
         <CollapsibleTrigger
           className="flex w-full items-center gap-2 py-2 text-left text-sm font-medium text-foreground data-panel-open:[&_svg]:rotate-90"
           data-markdown-details-summary=""
+          data-scroll-anchor-ignore
         >
           <ChevronRightIcon
             className="size-4 shrink-0 text-muted-foreground transition-transform"
@@ -919,6 +919,7 @@ export function MarkdownCodeBlockFrame({
     <Wrapper
       className="group/codeblock chat-markdown-codeblock my-[0.65rem] overflow-hidden rounded-lg border border-border/70 bg-secondary leading-snug dark:border-transparent dark:bg-input/32"
       data-language={language}
+      data-fence-title={fenceTitle ?? undefined}
       data-wrap={wrapped ? "true" : "false"}
     >
       <div
@@ -1012,7 +1013,7 @@ function MarkdownCodeBlock({
   const canRun =
     onRunShellCommand !== undefined &&
     !isStreaming &&
-    /^(?:sh|bash|zsh|fish|shell|powershell|pwsh)$/.test(language) &&
+    /^(?:sh|bash|zsh|fish|shell|powershell|pwsh)$/i.test(language) &&
     code.endsWith("\n") &&
     command.length > 0 &&
     !command.endsWith("\\") &&
@@ -1024,7 +1025,7 @@ function MarkdownCodeBlock({
     // The fence's own closing newline is not part of the code.
     const copiedCode = code.endsWith("\n") ? code.slice(0, -1) : code;
     try {
-      await writeCodeToClipboard(copiedCode);
+      await writeTextToClipboard(copiedCode, "code");
       if (copiedTimerRef.current != null) {
         clearTimeout(copiedTimerRef.current);
       }
@@ -1040,7 +1041,7 @@ function MarkdownCodeBlock({
           language,
           ...(fenceTitle ? { fenceTitle } : {}),
         },
-        cause,
+        isClipboardWriteError(cause) ? cause.cause : cause,
       );
     }
   }, [code, fenceTitle, language]);
@@ -1078,7 +1079,11 @@ function MarkdownCodeBlock({
     return (
       // The transparent border and header padding match the code frame, so the
       // actions stay in place when switching views.
-      <div className="my-[0.65rem] border border-transparent" data-language={language}>
+      <div
+        className="my-[0.65rem] border border-transparent"
+        data-language={language}
+        data-markdown-copy={`\`\`\`${language}\n${code.replace(/\n$/, "")}\n\`\`\`\n\n`}
+      >
         <div className="flex items-center justify-end gap-0.5 pt-1.5 pr-1.5 select-none">
           {viewToggle}
           {copyButton}
@@ -1115,6 +1120,7 @@ function MarkdownCodeBlock({
                     variant={wrapped ? "secondary" : "ghost-muted"}
                     size="icon-xs"
                     aria-pressed={wrapped}
+                    data-scroll-anchor-ignore
                     onClick={() => setWrapped((value) => !value)}
                     aria-label={wrapLabel}
                   />
@@ -1198,6 +1204,7 @@ function MarkdownMermaidCodeBlock({
                   size="icon-xs"
                   onClick={() => setShowCode((value) => !value)}
                   aria-label={toggleLabel}
+                  data-scroll-anchor-ignore
                 />
               }
             >
@@ -1374,8 +1381,17 @@ function normalizeMarkdownLinkHrefKey(href: string): string {
 
 const MARKDOWN_LINK_FAVICON_CLASS_NAME = "block size-full shrink-0 select-none";
 
-/** Hosts whose favicon request already failed this session — skip straight to the globe. */
+/** Hosts whose favicon request already failed while online — skip straight to the globe. */
 const failedFaviconHosts = new Set<string>();
+
+/** Calls `retry` when the network returns: what failed without it can load now. */
+function useRetryOnline(failed: boolean, retry: () => void) {
+  useEffect(() => {
+    if (!failed) return;
+    window.addEventListener("online", retry);
+    return () => window.removeEventListener("online", retry);
+  }, [failed, retry]);
+}
 
 /** Sites whose brand mark (drawn in `currentColor`) replaces the fetched favicon so it follows the theme. */
 function brandLinkIcon(host: string): typeof GitHubIcon | null {
@@ -1387,7 +1403,12 @@ function brandLinkIcon(host: string): typeof GitHubIcon | null {
 }
 
 const MarkdownLinkFavicon = memo(function MarkdownLinkFavicon({ host }: { host: string }) {
-  const [failedHost, setFailedHost] = useState<string | null>(null);
+  const [failedHost, setFailedHost] = useState(() => (failedFaviconHosts.has(host) ? host : null));
+  const retry = useCallback(() => {
+    failedFaviconHosts.clear();
+    setFailedHost(null);
+  }, []);
+  useRetryOnline(failedHost === host, retry);
   const websiteIconsEnabled = useClientSettings((settings) => settings.websiteIconsEnabled);
   const BrandIcon = brandLinkIcon(host);
   const faviconUrl = BrandIcon ? null : faviconUrlForOrigin(`https://${host}`);
@@ -1405,7 +1426,7 @@ const MarkdownLinkFavicon = memo(function MarkdownLinkFavicon({ host }: { host: 
           className="rounded-sm"
           fallback={<GlobeIcon className={MARKDOWN_LINK_FAVICON_CLASS_NAME} />}
         />
-      ) : faviconUrl === null || failedHost === host || failedFaviconHosts.has(host) ? (
+      ) : faviconUrl === null || failedHost === host ? (
         <GlobeIcon className={MARKDOWN_LINK_FAVICON_CLASS_NAME} />
       ) : (
         <img
@@ -1584,9 +1605,14 @@ function ChatMarkdownImage(props: {
   const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const display = useEnvironmentObjectUrl(props.src);
-  const src = display.encrypted ? display.url : (props.src ?? loadedSrc);
+  const src = display.url ?? loadedSrc;
+  // A renewed link that could not be downloaded leaves the picture that is on screen.
   const failed =
-    display.error !== null || props.sourceFailed === true || (src !== null && failedSrc === src);
+    (display.error !== null && src === null) ||
+    props.sourceFailed === true ||
+    (src !== null && failedSrc === src);
+  const retry = useCallback(() => setFailedSrc(null), []);
+  useRetryOnline(src !== null && failedSrc === src, retry);
   // A failure forgets the decoded image so the next URL loads behind the slot.
   const settled = src !== null && !failed && (!props.standalone || loadedSrc !== null);
   // Cached images are complete before `onLoad` can fire.
@@ -1697,6 +1723,7 @@ function ChatMarkdownVideo(props: {
   readonly copyMarkdown: string | undefined;
   readonly originalUrl?: string | undefined;
   readonly sourceFailed?: boolean | undefined;
+  readonly revision?: string | undefined;
   readonly style?: CSSProperties | undefined;
   readonly mediaIdentity?: string | undefined;
   readonly actionsSource?: MediaActionSource | undefined;
@@ -1707,6 +1734,7 @@ function ChatMarkdownVideo(props: {
       key={props.mediaIdentity ?? props.copyMarkdown ?? props.src}
       src={props.src}
       sourceFailed={props.sourceFailed}
+      revision={props.revision}
       label={props.alt}
       originalUrl={props.originalUrl}
       style={props.style}
@@ -1820,11 +1848,20 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
       : {}),
   };
 
+  // An attachment never changes. Older servers do not name the version of other files.
+  const revision =
+    resource._tag === "attachment"
+      ? resource.attachmentId
+      : assetUrl._tag === "Success"
+        ? assetUrl.fileRevision
+        : undefined;
+
   if (props.kind === "audio") {
     return (
       <MediaAudioPlayer
         key={JSON.stringify([props.environmentId, props.resource])}
         src={src}
+        revision={revision}
         sourceFailed={assetUrl._tag === "Failure" && fallbackSrc === undefined}
         label={props.alt}
         copyMarkdown={props.copyMarkdown}
@@ -1837,6 +1874,7 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
     return (
       <ChatMarkdownVideo
         src={src}
+        revision={revision}
         sourceFailed={assetUrl._tag === "Failure" && fallbackSrc === undefined}
         alt={props.alt}
         copyMarkdown={props.copyMarkdown}
@@ -1971,8 +2009,14 @@ function findMarkdownFragmentTarget(anchor: HTMLAnchorElement, href: string): HT
     element.id === decodedId || normalizeSanitizedFragmentId(element.id) === normalizedId;
   const markdownRoot = anchor.closest<HTMLElement>(".chat-markdown");
   if (markdownRoot) {
-    const localTargets = Array.from(markdownRoot.querySelectorAll<HTMLElement>("[id]"));
-    const localTarget = localTargets.find(matchesFragment);
+    const targets = [...markdownRoot.querySelectorAll<HTMLElement>("[id]")];
+    const fragments = numberFragments(
+      targets.map((target) => ({
+        id: normalizeSanitizedFragmentId(target.id),
+        name: target.dataset.headingName,
+      })),
+    );
+    const localTarget = targets[fragments.indexOf(normalizedId)];
     if (localTarget) return localTarget;
   }
 
@@ -2040,7 +2084,11 @@ export function rehypeHeadingIds() {
           }
           nextSuffix.set(slug, count);
           taken.add(id);
-          node.properties = { ...node.properties, id };
+          node.properties = {
+            ...node.properties,
+            id,
+            ...(count > 0 ? { dataHeadingName: slug } : {}),
+          };
         }
         return;
       }
@@ -2080,15 +2128,49 @@ export function rehypeKeepTrailingPunctuation() {
   return (tree: HeadingHastNode) => visit(tree);
 }
 
+const RTL_LETTER = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/;
+const DIRECTED_BLOCK = /^(?:p|h[1-6]|ul|ol|blockquote|table)$/;
+
+/**
+ * Blocks that start with Arabic, Hebrew or another right-to-left script read from the right, with
+ * their bullets, quote bar and columns. The first letter outside code decides. List items and
+ * cells follow their list or table.
+ */
+export function rehypeTextDirection() {
+  const firstLetterDirection = (node: InlineHastNode): "rtl" | "ltr" | undefined => {
+    if (node.tagName === "pre" || node.tagName === "code") return undefined;
+    const letter = node.type === "text" ? /\p{L}/u.exec(node.value ?? "")?.[0] : undefined;
+    if (letter) return RTL_LETTER.test(letter) ? "rtl" : "ltr";
+    for (const child of node.children ?? []) {
+      const direction = firstLetterDirection(child);
+      if (direction) return direction;
+    }
+    return undefined;
+  };
+  const visit = (node: InlineHastNode, inherited: unknown) => {
+    let direction = node.properties?.dir ?? inherited;
+    if (node.properties?.dir === undefined && DIRECTED_BLOCK.test(node.tagName ?? "")) {
+      const own = firstLetterDirection(node) ?? inherited;
+      if (own !== inherited) node.properties = { ...node.properties, dir: (direction = own) };
+    }
+    node.children?.forEach((child) => visit(child, direction));
+  };
+  return (tree: HeadingHastNode, file: { readonly value?: unknown }) => {
+    if (RTL_LETTER.test(String(file.value))) visit(tree, "ltr");
+  };
+}
+
 // Heading ids are added after sanitizing, which would prefix them a second time.
 const CHAT_MARKDOWN_RENDER_REHYPE_PLUGINS = [
   ...CHAT_MARKDOWN_REHYPE_PLUGINS,
   rehypeHeadingIds,
+  rehypeTextDirection,
   rehypeKeepTrailingPunctuation,
 ] satisfies NonNullable<ReactMarkdownOptions["rehypePlugins"]>;
 
 const CHAT_MARKDOWN_LITERAL_HTML_REHYPE_PLUGINS = [
   rehypeHeadingIds,
+  rehypeTextDirection,
   rehypeKeepTrailingPunctuation,
 ] satisfies NonNullable<ReactMarkdownOptions["rehypePlugins"]>;
 
@@ -2169,7 +2251,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
     void runMarkdownFileAction(() => onOpen(targetPath), {
       operation: "open-file-in-editor",
       target: targetPath,
-      title: "Unable to open file",
+      title: "Could not open file",
     });
   }, [onOpen, targetPath]);
 
@@ -2192,7 +2274,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
     void runMarkdownFileAction(onOpenInBrowser, {
       operation: "open-file-in-browser",
       target: targetPath,
-      title: "Unable to open file in browser",
+      title: "Could not open file in browser",
     });
   }, [onOpenInBrowser, targetPath]);
 
@@ -2203,24 +2285,13 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
     void runMarkdownFileAction(onReveal, {
       operation: "reveal-file-in-file-manager",
       target: targetPath,
-      title: "Unable to reveal file",
+      title: "Could not reveal file",
     });
   }, [onReveal, targetPath]);
 
   const handleCopy = useCallback(
     (value: string, title: string) => {
-      if (typeof window === "undefined" || !navigator.clipboard?.writeText) {
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: `Failed to copy ${title.toLowerCase()}`,
-            description: "Clipboard API unavailable.",
-          }),
-        );
-        return;
-      }
-
-      void navigator.clipboard.writeText(value).then(
+      void writeTextToClipboard(value, "path").then(
         () => {
           toastManager.add({
             type: "success",
@@ -2228,7 +2299,8 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
             description: value,
           });
         },
-        (error) => {
+        (failure) => {
+          const error = isClipboardWriteError(failure) ? failure.cause : failure;
           reportMarkdownActionFailure(
             { operation: "copy-file-path", target: targetPath, copyTarget: title },
             error,
@@ -2236,7 +2308,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
           toastManager.add(
             stackedThreadToast({
               type: "error",
-              title: `Failed to copy ${title.toLowerCase()}`,
+              title: `Could not copy ${title.toLowerCase()}`,
               description: error instanceof Error ? error.message : "An error occurred.",
             }),
           );
@@ -2684,7 +2756,7 @@ function useChatMarkdownState({
           AsyncResult.failure<void, BrowserPreviewUnavailableError>(
             Cause.fail(
               new BrowserPreviewUnavailableError({
-                message: "Preview access is unavailable for this client.",
+                message: "This device may not open the browser panel of that computer.",
               }),
             ),
           ),
@@ -2698,7 +2770,7 @@ function useChatMarkdownState({
             toastManager.add(
               stackedThreadToast({
                 type: "error",
-                title: "Unable to open link in browser",
+                title: "Could not open link in browser",
                 description: error.message,
               }),
             );
@@ -3071,15 +3143,19 @@ const CHAT_MARKDOWN_COMPONENTS = {
     return <p {...props}>{renderSkillInlineMarkdownChildren(children, skills, environmentId)}</p>;
   },
   blockquote: function MarkdownBlockquote({ node: _node, children, ...props }) {
-    const alert =
-      GITHUB_ALERT_PRESENTATIONS[String((props as Record<string, unknown>)["data-alert"] ?? "")];
+    const alertKind = String((props as Record<string, unknown>)["data-alert"] ?? "");
+    const alert = GITHUB_ALERT_PRESENTATIONS[alertKind];
     if (!alert) {
       return <blockquote {...props}>{children}</blockquote>;
     }
     // Not a <blockquote>: the stylesheet mutes those, and an alert's body is ordinary
     // text under a colored title — which is how the host renders it.
     return (
-      <div role="note" className={cn("my-1 border-l-2 pl-3", alert.borderClassName)}>
+      <div
+        role="note"
+        data-markdown-alert={alertKind}
+        className={cn("my-1 border-l-2 pl-3", alert.borderClassName)}
+      >
         <p
           data-thread-find-ignore="true"
           className={cn("flex items-center gap-1.5 font-medium", alert.titleClassName)}
@@ -3244,7 +3320,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
             if (
               href &&
               faviconHost !== null &&
-              mediaKindFromPath(href) !== null &&
+              linkedMediaKind(href) !== null &&
               !event.defaultPrevented &&
               !event.metaKey &&
               !event.ctrlKey &&
@@ -3356,8 +3432,8 @@ const CHAT_MARKDOWN_COMPONENTS = {
                       type: "error",
                       title:
                         operation === "link-pull-request-to-thread"
-                          ? "Unable to link pull request"
-                          : "Unable to unlink pull request",
+                          ? "Could not link pull request"
+                          : "Could not unlink pull request",
                       description: cause instanceof Error ? cause.message : "The request failed.",
                     }),
                   );
@@ -3425,9 +3501,14 @@ const CHAT_MARKDOWN_COMPONENTS = {
   },
   code: function MarkdownCode({ node, children, className, ...props }) {
     const text = use(ChatMarkdownTextContext);
-    const { cwd, imageBaseDir, inlineCodeFileLinkMetaByText, fileLinkChip, plainValues } = use(
-      ChatMarkdownRendererContext,
-    );
+    const {
+      cwd,
+      imageBaseDir,
+      inlineCodeFileLinkMetaByText,
+      isStreaming,
+      fileLinkChip,
+      plainValues,
+    } = use(ChatMarkdownRendererContext);
     if (
       className?.includes("language-math") &&
       (className.includes("math-inline") || className.includes("math-display"))
@@ -3451,7 +3532,9 @@ const CHAT_MARKDOWN_COMPONENTS = {
     // The source starts with a backtick for inline Markdown, including inside links.
     const valueSource =
       plainValues && start !== undefined && end !== undefined && text[start] === "`";
-    const fileLinkEligible = node?.properties?.dataInlineCode != null;
+    // A path at the end of streaming text may still grow; it becomes a link once text follows.
+    const fileLinkEligible =
+      node?.properties?.dataInlineCode != null && !(isStreaming && end === text.length);
     if (valueSource || fileLinkEligible) {
       const codeText = nodeToPlainText(children);
       if (valueSource && isMarkdownPlainValue(codeText)) {
@@ -3637,8 +3720,18 @@ const CHAT_MARKDOWN_COMPONENTS = {
     const { skills, environmentId } = use(ChatMarkdownRendererContext);
     return <td {...props}>{renderSkillInlineMarkdownChildren(children, skills, environmentId)}</td>;
   },
-  details: function MarkdownDetailsRenderer({ node: _node, children, open: detailsOpen }) {
-    return <MarkdownDetails open={detailsOpen}>{children}</MarkdownDetails>;
+  details: function MarkdownDetailsRenderer({ node, children, open: detailsOpen }) {
+    const text = use(ChatMarkdownTextContext);
+    const { assetScope } = use(ChatMarkdownRendererContext);
+    // Its first words name a section: its place moves when the finished text
+    // is no longer rendered in the blocks it streamed in.
+    const start = node?.position?.start.offset ?? 0;
+    const sectionKey = `section:${assetScope ?? ""}:${text.slice(start, start + 300)}`;
+    return (
+      <MarkdownDetails open={detailsOpen} sectionKey={sectionKey}>
+        {children}
+      </MarkdownDetails>
+    );
   },
   pre: function MarkdownPre({ node, children, ...props }) {
     const text = use(ChatMarkdownTextContext);
@@ -3688,7 +3781,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
         </Suspense>
       </RenderErrorBoundary>
     );
-    if (language === "mermaid") {
+    if (language.toLowerCase() === "mermaid") {
       return (
         <MarkdownMermaidCodeBlock
           code={codeBlock.code}
@@ -3786,6 +3879,7 @@ function PreviewableMarkdownFence({
                   onClick={() => setShowPreview((value) => !value)}
                   aria-label={label}
                   aria-pressed={rendered}
+                  data-scroll-anchor-ignore
                 />
               }
             >
@@ -3936,19 +4030,26 @@ function ChatMarkdown({
   // Defer streaming text so typing or clicking in the composer preempts
   // incremental Markdown re-parses; once settled, commit the final text immediately.
   const deferredText = useDeferredValue(text);
-  const renderedText = isStreaming ? deferredText : text;
+  const settledText = useMemo(
+    () => (isStreaming ? settleStreamingMarkdown(deferredText) : null),
+    [deferredText, isStreaming],
+  );
+  const renderedText = settledText ?? text;
   const [hasStreamed, setHasStreamed] = useState(isStreaming);
   if (isStreaming && !hasStreamed) setHasStreamed(true);
   const emojiSupport = useEmojiSupport(renderedText);
-  const [mathPlugin, setMathPlugin] = useState<typeof import("remark-math").default | null>(null);
+  const [mathPlugin, setMathPlugin] = useState<RemarkMath | null>(null);
   const mayContainMath =
     renderedText.includes("$") || renderedText.includes("\\(") || renderedText.includes("\\[");
+  if (mayContainMath && mathPlugin === null && loadedRemarkMath !== null) {
+    setMathPlugin(() => loadedRemarkMath);
+  }
   useEffect(() => {
     if (!mayContainMath || mathPlugin) return;
     let active = true;
     void loadRemarkMath()
-      .then((module) => {
-        if (active) setMathPlugin(() => module.default);
+      .then((plugin) => {
+        if (active) setMathPlugin(() => plugin);
       })
       .catch(() => {});
     return () => {
@@ -4013,8 +4114,9 @@ function ChatMarkdown({
         emojiOnly && "[&_p]:text-3xl [&_p]:leading-relaxed",
         className,
       )}
-      // Gates the fade-in for blocks that arrive while the response streams.
-      data-streaming={componentState.isStreaming ? "" : undefined}
+      // Gates the fade-in for blocks that arrive while the response streams. Text that has to
+      // render whole rebuilds what is already on screen, which must not fade in again.
+      data-streaming={isStreaming && streamingBlocks ? "" : undefined}
       onCopy={handleCopy}
       onDoubleClick={selectInlineCode}
     >

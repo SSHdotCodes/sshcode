@@ -476,7 +476,8 @@ describe("resolveInitialServerAuthGateState", () => {
           submitServerAuthCredential("invalid-replacement"),
         ).rejects.toMatchObject({
           _tag: "PrimaryEnvironmentPairingCredentialRejectedError",
-          message: "Invalid pairing token. Check the token and try again.",
+          message:
+            "This link does not work any more. Each one works once and for a short time: run `t3 pair` on the computer for a new one.",
         });
         await exchangeStarted.promise;
         await expect(resolveInitialServerAuthGateState()).resolves.toEqual(requiresAuth);
@@ -616,7 +617,8 @@ describe("resolveInitialServerAuthGateState", () => {
     expect(error).toMatchObject({
       _tag: "PrimaryEnvironmentPairingCredentialRejectedError",
       providedLength: 9,
-      message: "Invalid pairing token. Check the token and try again.",
+      message:
+        "This link does not work any more. Each one works once and for a short time: run `t3 pair` on the computer for a new one.",
     });
     expect(isPrimaryEnvironmentPairingCredentialRejectedError(error)).toBe(true);
     if (!isPrimaryEnvironmentPairingCredentialRejectedError(error)) {
@@ -642,7 +644,7 @@ describe("resolveInitialServerAuthGateState", () => {
     expect(error.status).toBe(500);
     expect(error.cause).toBe(cause);
     expect(error.message).toBe(
-      "Primary environment request failed during list-pairing-links (HTTP 500).",
+      "This computer did not answer. Check that SSHCode runs there, then try again.",
     );
     expect(error.message).not.toContain(cause.message);
   });
@@ -698,7 +700,8 @@ describe("resolveInitialServerAuthGateState", () => {
     await expect(gateStatePromise).resolves.toEqual({
       status: "requires-auth",
       auth: DESKTOP_AUTH,
-      errorMessage: "Timed out waiting for authenticated session after bootstrap.",
+      errorMessage:
+        "This computer did not confirm the sign-in in time. Reload the page to try again.",
     });
     expect(testApi.calls.browserSession).toEqual([{ credential: "desktop-bootstrap-token" }]);
   });
@@ -789,6 +792,76 @@ describe("resolveInitialServerAuthGateState", () => {
       status: "authenticated",
     });
     expect(testApi.calls.session).toBe(1);
+  });
+
+  it("asks to pair again once the sign-in ended while the window was open", async () => {
+    let signedIn = true;
+    const testApi = await installAuthApi({
+      session: () =>
+        signedIn ? authenticatedSession(LOOPBACK_AUTH) : unauthenticatedSession(LOOPBACK_AUTH),
+    });
+    const { primarySignInEnded, resolveInitialServerAuthGateState } =
+      await import("./environments/primary");
+    await resolveInitialServerAuthGateState();
+    // A server that is only away keeps the window.
+    await expect(primarySignInEnded()).resolves.toBe(false);
+    await expect(resolveInitialServerAuthGateState()).resolves.toEqual({ status: "authenticated" });
+
+    signedIn = false;
+    const asked = testApi.calls.session;
+    await expect(Promise.all([primarySignInEnded(), primarySignInEnded()])).resolves.toEqual([
+      true,
+      true,
+    ]);
+    expect(testApi.calls.session).toBe(asked + 1);
+    await expect(resolveInitialServerAuthGateState()).resolves.toMatchObject({
+      status: "requires-auth",
+      errorMessage: expect.any(String),
+    });
+  });
+
+  it("keeps the ended-sign-in notice across a reload onto /pair and clears it after pairing", async () => {
+    const store = new Map<string, string>();
+    const sessionStorage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, value);
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+    };
+    const testWindow = installTestBrowser("http://localhost/");
+    Object.assign(testWindow, { sessionStorage });
+
+    let signedIn = true;
+    await installAuthApi({
+      session: () =>
+        signedIn ? authenticatedSession(LOOPBACK_AUTH) : unauthenticatedSession(LOOPBACK_AUTH),
+      browserSession: () => {
+        signedIn = true;
+        return Effect.succeed(browserSession(["orchestration:read"]));
+      },
+    });
+    const {
+      __resetServerAuthBootstrapForTests,
+      primarySignInEnded,
+      resolveInitialServerAuthGateState,
+      submitServerAuthCredential,
+    } = await import("./environments/primary");
+    await resolveInitialServerAuthGateState();
+    signedIn = false;
+    await expect(primarySignInEnded()).resolves.toBe(true);
+
+    // Reloading onto /pair clears in-memory auth state; the notice must still come from storage.
+    __resetServerAuthBootstrapForTests({ preserveSessionStorage: true });
+    await expect(resolveInitialServerAuthGateState()).resolves.toMatchObject({
+      status: "requires-auth",
+      errorMessage: expect.stringContaining("no longer signed in"),
+    });
+
+    await submitServerAuthCredential("fresh-code");
+    expect(store.size).toBe(0);
   });
 
   it("does not exchange a URL token when the browser already has a session", async () => {

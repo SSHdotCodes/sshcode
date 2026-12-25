@@ -1,3 +1,4 @@
+import { lazyChunk } from "~/lib/lazyWithPreload";
 import { filePreviewDelimiter } from "@t3tools/shared/delimitedPreview";
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
@@ -5,7 +6,7 @@ import { readFilePreviewResponse } from "@t3tools/client-runtime/file-preview";
 import { filePreviewKind, FILE_TEXT_PREVIEW_MAX_BYTES } from "@t3tools/shared/filePreview";
 import { ChevronRightIcon, DownloadIcon, Trash2Icon, WrapTextIcon, XIcon } from "lucide-react";
 import { Check, Code2, Copy, Eye, Table2 } from "lucide";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 
 import { useAssetUrlRefresh } from "~/assets/assetUrls";
 import { useEnvironmentObjectUrl } from "~/assets/useEnvironmentObjectUrl";
@@ -16,6 +17,7 @@ import { MorphIcon } from "~/components/MorphIcon";
 import { ScrollArea } from "~/components/ui/scroll-area";
 import { toastManager } from "~/components/ui/toast";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
+import { useKeptScrollTop } from "~/hooks/useKeptScrollTop";
 import { useClientSettings, useUpdateClientSettings } from "~/hooks/useSettings";
 import { cn } from "~/lib/utils";
 import { downloadBlob } from "~/lib/environmentDownload";
@@ -29,16 +31,21 @@ import {
   FileSurfaceAction,
   FileSurfaceFailure,
   FileSurfaceLoading,
+  FileSurfaceNoPreview,
   FileSurfaceNotice,
 } from "./fileSurfaceChrome";
 
-const SourcePreview = lazy(() => import("./ReadOnlySourcePreview"));
+const SourcePreview = lazyChunk(() => import("./ReadOnlySourcePreview"));
 
 /** Signed asset URLs live for an hour; treat anything older than this as worth re-minting. */
 const STALE_URL_MS = 5 * 60_000;
 
 /** Highlighted read-only source, loaded on demand so message rendering never waits on the highlighter. */
-export function ReadOnlySourcePreview(props: { name: string; text: string }) {
+export function ReadOnlySourcePreview(props: {
+  name: string;
+  text: string;
+  placeKey?: string | null;
+}) {
   return (
     <Suspense fallback={<FileSurfaceLoading className="p-4" />}>
       <SourcePreview {...props} />
@@ -51,6 +58,10 @@ function renderedToggleLabel(mode: "markdown" | "html" | "table", rendered: bool
   if (mode === "table") return rendered ? "Show source" : "Show table";
   return rendered ? "Show HTML source" : "Show rendered page";
 }
+
+/** Every browser draws these. Others, such as TIFF and HEIC, only some do. */
+const UNIVERSAL_IMAGE_MIME_TYPE =
+  /^image\/(?:png|jpe?g|gif|webp|avif|bmp|svg\+xml|x-icon|vnd\.microsoft\.icon)$/i;
 
 /**
  * A captured attachment shown with the same chrome as a workspace file: one
@@ -73,11 +84,14 @@ export function AttachmentFilePreview(props: {
   onRemove?: () => void;
   onClose?: () => void;
 }) {
-  const kind = filePreviewKind(props);
+  const [undrawable, setUndrawable] = useState(false);
+  const kind = undrawable ? "unsupported" : filePreviewKind(props);
   const delimiter = filePreviewDelimiter(props);
   const renderedMode =
     kind === "markdown" ? "markdown" : kind === "html" ? "html" : delimiter ? "table" : null;
   const attachmentId = props.asset?.attachmentId;
+  const placeKey = props.asset ? JSON.stringify(props.asset) : null;
+  const keptScrollTop = useKeptScrollTop(placeKey);
   const { copyToClipboard, isCopied } = useCopyToClipboard({ target: props.name });
   const resource = useMemo(
     () =>
@@ -220,9 +234,6 @@ export function AttachmentFilePreview(props: {
     })();
   };
 
-  const basename = props.name.split(/[\\/]/).at(-1) ?? "";
-  const dot = basename.lastIndexOf(".");
-  const extension = dot > 0 && dot < basename.length - 1 ? basename.slice(dot + 1) : null;
   const body = failure ? (
     <FileSurfaceFailure
       message={failure}
@@ -237,13 +248,18 @@ export function AttachmentFilePreview(props: {
     <FileSurfaceLoading />
   ) : needsText && content ? (
     delimiter && rendered ? (
-      <DelimitedTablePreview name={props.name} text={content.text} delimiter={delimiter} />
+      <DelimitedTablePreview
+        name={props.name}
+        text={content.text}
+        delimiter={delimiter}
+        placeKey={placeKey}
+      />
     ) : kind === "markdown" && rendered ? (
-      <ScrollArea className="min-h-0 flex-1">
+      <ScrollArea ref={keptScrollTop} className="min-h-0 flex-1">
         <ChatMarkdown text={content.text} cwd={undefined} className="mx-auto max-w-4xl px-6 py-5" />
       </ScrollArea>
     ) : (
-      <ReadOnlySourcePreview name={props.name} text={content.text} />
+      <ReadOnlySourcePreview name={props.name} text={content.text} placeKey={placeKey} />
     )
   ) : kind === "pdf" || kind === "html" ? (
     <BrowserDocumentFrame
@@ -262,7 +278,7 @@ export function AttachmentFilePreview(props: {
           ? `${props.asset.environmentId}:${props.asset.attachmentId}:${revision}`
           : `local:${localUrl}:${revision}`
       }
-      onError={() => setError("Unable to load audio.")}
+      onError={() => setError("Could not load audio.")}
     />
   ) : kind === "video" ? (
     <div className="flex min-h-0 flex-1 items-center justify-center bg-black">
@@ -273,7 +289,7 @@ export function AttachmentFilePreview(props: {
         src={media.url ?? undefined}
         aria-label={props.name}
         className="max-h-full max-w-full"
-        onError={() => setError("Unable to load video.")}
+        onError={() => setError("Could not load video.")}
       />
     </div>
   ) : kind === "image" ? (
@@ -284,18 +300,16 @@ export function AttachmentFilePreview(props: {
         src={media.url ?? undefined}
         alt={props.name}
         className="max-h-full max-w-full object-contain"
-        onError={() => setError("Unable to load image.")}
+        onError={() => {
+          const foreignFormat =
+            /^image\//i.test(props.mimeType) && !UNIVERSAL_IMAGE_MIME_TYPE.test(props.mimeType);
+          if (foreignFormat) setUndrawable(true);
+          else setError("Could not load image.");
+        }}
       />
     </div>
   ) : (
-    <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1 px-6 text-center">
-      <p className="text-sm font-medium">No preview for this file</p>
-      <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
-        {extension
-          ? `Save it to open in an app that supports ${extension} files.`
-          : "Save it to open in an app that supports this format."}
-      </p>
-    </div>
+    <FileSurfaceNoPreview name={props.name} />
   );
 
   return (

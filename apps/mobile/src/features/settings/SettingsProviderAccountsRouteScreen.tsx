@@ -1,4 +1,5 @@
 import { ApiKeysSettings } from "./ApiKeysSettings";
+import { signedOutByRun } from "@t3tools/client-runtime/providerHealth";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -124,8 +125,9 @@ function ProviderAccount({
   const signedIn =
     provider.auth.status === "authenticated" ||
     (provider.auth.status === "unknown" && state?.phase === "succeeded");
+  const signedOut = signedOutByRun(provider) !== null;
   const canSignIn = muse
-    ? provider.setup?.canAuthenticate === true && !signedIn
+    ? provider.setup?.canAuthenticate === true && (!signedIn || signedOut)
     : provider.setup?.canAuthenticate !== false;
   const isDiscovering =
     provider.driver === "acpRegistry" &&
@@ -204,6 +206,18 @@ function ProviderAccount({
       />
     );
   }
+  function startSignIn() {
+    // It works now, so chats can be running on it. Starting a sign-in stops them.
+    if (!signedIn || signedOut) return chooseMethod();
+    Alert.alert(
+      "Start a new sign-in?",
+      `Running chats sharing this sign-in on ${environment.label} will stop. Chat history is kept.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        { text: "Continue", style: "destructive", onPress: chooseMethod },
+      ],
+    );
+  }
   function chooseMethod() {
     const methods = state?.methods ?? [];
     if (methods.length <= 1) {
@@ -225,22 +239,24 @@ function ProviderAccount({
               ? "Complete sign-in in the terminal below."
               : active || state?.phase === "failed" || state?.phase === "cancelled"
                 ? state.message
-                : signedIn
-                  ? "Signed in."
-                  : readyWithoutAccount
-                    ? "Ready."
-                    : isDiscovering
-                      ? "Discovering sign-in methods…"
-                      : needsExternalSetup
-                        ? "No in-app sign-in advertised. Follow the provider's docs to finish setup."
-                        : usesCredentials
-                          ? "Connect to load models"
-                          : signInUnchecked
-                            ? "Installed · Sign-in not checked. Checks on first chat, or sign in below."
-                            : muse
-                              ? (provider.message ??
-                                (canSignIn ? "Sign in on this computer." : "Muse is installed."))
-                              : "Connect this provider."}
+                : signedOut
+                  ? "Signed out. Sign in again."
+                  : signedIn
+                    ? "Signed in."
+                    : readyWithoutAccount
+                      ? "Ready."
+                      : isDiscovering
+                        ? "Looking up how to sign in…"
+                        : needsExternalSetup
+                          ? "You can't sign in from here. Follow the provider's docs to finish setup."
+                          : usesCredentials
+                            ? "Connect to load models"
+                            : signInUnchecked
+                              ? "Installed · Sign-in not checked. Checks on first chat, or sign in below."
+                              : muse
+                                ? (provider.message ??
+                                  (canSignIn ? "Sign in on this computer." : "Muse is installed."))
+                                : "Connect this provider."}
         </Text>
         {signedIn && !active && provider.auth.email?.trim() ? (
           <ProviderAccountEmail key={provider.auth.email} email={provider.auth.email} />
@@ -386,10 +402,12 @@ function ProviderAccount({
       ) : !active && !needsExternalSetup && canSignIn ? (
         <SettingsActionRow
           icon="person.crop.circle"
-          label={signedIn ? "Change account" : usesCredentials ? "Connect" : "Sign in"}
+          label={
+            signedIn && !signedOut ? "Change account" : usesCredentials ? "Connect" : "Sign in"
+          }
           disabled={disabled || !provider.enabled || !provider.installed || state === null}
           loading={pending}
-          onPress={chooseMethod}
+          onPress={startSignIn}
         />
       ) : null}
       {!muse &&

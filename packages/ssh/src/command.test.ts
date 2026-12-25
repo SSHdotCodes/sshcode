@@ -14,14 +14,20 @@ import {
   baseSshArgs,
   getLastNonEmptyOutputLine,
   parseSshResolveOutput,
+  redactSshErrorOutput,
   remoteStateKey,
+  sshPromptHosts,
   runSshCommand,
 } from "./command.ts";
 import { SshCommandError } from "./errors.ts";
 
 const encoder = new TextEncoder();
 
-const makeFailedProcess = (input: { readonly stdout: string; readonly stderr?: string }) => {
+const makeFailedProcess = (input: {
+  readonly stdout: string;
+  readonly stderr?: string;
+  readonly exitCode?: number;
+}) => {
   const stdoutStream = Stream.make(encoder.encode(input.stdout));
   const stderrStream = input.stderr ? Stream.make(encoder.encode(input.stderr)) : Stream.empty;
   return ChildProcessSpawner.makeHandle({
@@ -29,7 +35,7 @@ const makeFailedProcess = (input: { readonly stdout: string; readonly stderr?: s
     stdout: stdoutStream,
     stderr: stderrStream,
     all: Stream.empty,
-    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
+    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(input.exitCode ?? 1)),
     isRunning: Effect.succeed(false),
     kill: () => Effect.void,
     stdin: Sink.drain,
@@ -82,6 +88,18 @@ describe("ssh command", () => {
     }),
   );
 
+  it("expects a password question under every name ssh may use for the target", () => {
+    const target = parseSshResolveOutput(
+      "devbox",
+      "hostname 10.0.0.5\nuser me\nport 22\nhostkeyalias devbox.internal\n",
+    );
+    assert.deepEqual(sshPromptHosts(target), ["devbox", "10.0.0.5", "devbox.internal"]);
+    assert.deepEqual(sshPromptHosts({ ...target, hostKeyAlias: "" }).slice(0, 2), [
+      "devbox",
+      "10.0.0.5",
+    ]);
+  });
+
   it.effect("builds interactive ssh args without forcing batch mode", () =>
     Effect.sync(() => {
       assert.deepEqual(
@@ -94,7 +112,17 @@ describe("ssh command", () => {
           },
           { batchMode: "no" },
         ),
-        ["-o", "BatchMode=no", "-o", "ConnectTimeout=10", "-p", "2222"],
+        // The helper has one answer: a wrong password must count as one failed sign-in, not three.
+        [
+          "-o",
+          "BatchMode=no",
+          "-o",
+          "NumberOfPasswordPrompts=1",
+          "-o",
+          "ConnectTimeout=10",
+          "-p",
+          "2222",
+        ],
       );
     }),
   );
@@ -242,6 +270,102 @@ describe("ssh command", () => {
     }).pipe(Effect.provide(layerProcess));
   });
 
+  it("hides the pairing code a server printed before it failed", () => {
+    const printed = [
+      "Connection string: http://127.0.0.1:3773",
+      "Token: PAIRCODE1234",
+      "Pairing URL: http://127.0.0.1:3773/pair#token=PAIRCODE1234&key=abc",
+      "",
+      "  \u2588\u2580\u2584\u2588 \u2588  ",
+      "Error: listen EADDRINUSE",
+    ].join("\n");
+    assert.equal(
+      redactSshErrorOutput(printed),
+      [
+        "Connection string: http://127.0.0.1:3773",
+        "Token: [redacted]",
+        "Pairing URL: http://127.0.0.1:3773/pair#token=[redacted]&key=[REDACTED]",
+        "",
+        "Error: listen EADDRINUSE",
+      ].join("\n"),
+    );
+  });
+
+  it.effect("shows no password that the far computer's log quotes", () => {
+    const secret = "madeUp0123456789abcdefABCDEF";
+    const spawner = ChildProcessSpawner.make(() =>
+      Effect.succeed(
+        makeFailedProcess({
+          stdout: "",
+          stderr: `The server did not start.\ncould not connect to postgres://me:${secret}@db/app\n`,
+        }),
+      ),
+    );
+    return Effect.gen(function* () {
+      const error = yield* Effect.flip(
+        runSshCommand(
+          { alias: "devbox", hostname: "devbox", username: null, port: null },
+          { remoteCommandArgs: ["sh", "-s"] },
+        ),
+      );
+      assert.instanceOf(error, SshCommandError);
+      assert.notInclude(`${error.message}${error.stderr}`, secret);
+      assert.equal(
+        error.message,
+        "The server did not start.\ncould not connect to postgres://me:[REDACTED]@db/app",
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        ),
+      ),
+    );
+  });
+
+  it.effect(
+    "says what to do about a computer whose key ssh does not know, or knows otherwise",
+    () => {
+      const messageFor = (stderr: string, exitCode: number) =>
+        Effect.flip(
+          runSshCommand(
+            { alias: "devbox", hostname: "devbox", username: "me", port: null },
+            { remoteCommandArgs: ["sh", "-s"] },
+          ),
+        ).pipe(
+          Effect.map((error) => error.message),
+          Effect.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              Layer.succeed(
+                ChildProcessSpawner.ChildProcessSpawner,
+                ChildProcessSpawner.make(() =>
+                  Effect.succeed(makeFailedProcess({ stdout: "", stderr, exitCode })),
+                ),
+              ),
+            ),
+          ),
+        );
+      return Effect.gen(function* () {
+        const failed = "Host key verification failed.\n";
+        assert.equal(
+          yield* messageFor(failed, 255),
+          "This computer doesn't know me@devbox yet. Connect to it once with ssh in a terminal and confirm its key, then try again.",
+        );
+        assert.equal(
+          yield* messageFor(
+            `@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nOffending key in known_hosts:3\n${failed}`,
+            255,
+          ),
+          "me@devbox answered with another key than before. If it was not set up anew, something else may be answering in its place. Check it with ssh in a terminal, then try again.",
+        );
+        // What the far computer says about a third one stays as it is.
+        assert.equal(yield* messageFor(failed, 1), failed.trim());
+      });
+    },
+  );
+
   it.effect("redacts hubToken from stdout in non-zero command failures", () => {
     const spawner = ChildProcessSpawner.make(() =>
       Effect.succeed(makeFailedProcess({ stdout: '{"hubToken":"hub-session-secret"}\n' })),
@@ -297,7 +421,7 @@ describe("ssh command", () => {
 
       assert.isTrue(Result.isFailure(result));
       if (Result.isFailure(result)) {
-        assert.include(result.failure.message, "SSH command timed out after 1ms.");
+        assert.include(result.failure.message, "That computer did not answer over SSH in time.");
       }
     }).pipe(Effect.provide(layerProcess));
   });

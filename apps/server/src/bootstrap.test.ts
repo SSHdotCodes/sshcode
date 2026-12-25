@@ -213,6 +213,28 @@ it.layer(NodeServices.layer)("readBootstrapEnvelope", (it) => {
     }),
   );
 
+  // The app that starts the server can be busy for seconds right after, as on a Mac that just woke.
+  it.effect.skipIf(windowsHost)("waits for an envelope that arrives seconds later", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-bootstrap-" });
+      const fifoPath = NodePath.join(tempDir, "bootstrap.pipe");
+      yield* Effect.sync(() => NodeChildProcess.execFileSync("mkfifo", [fifoPath]));
+      const fd = yield* Effect.acquireRelease(
+        Effect.sync(() => NodeFS.openSync(fifoPath, "r+")),
+        (fd) => Effect.sync(() => closeIfOpen(fd)),
+      );
+
+      const fiber = yield* readBootstrapEnvelope(TestEnvelopeSchema, fd).pipe(
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("10 seconds");
+      NodeFS.writeSync(fd, `${yield* encodeTestEnvelopeSchema({ mode: "desktop" })}\n`);
+
+      assertSome(yield* Fiber.join(fiber), { mode: "desktop" });
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
   // Needs a FIFO, which mkfifo creates; Windows has neither.
   it.effect.skipIf(windowsHost)(
     "returns none when the bootstrap read times out before any value arrives",

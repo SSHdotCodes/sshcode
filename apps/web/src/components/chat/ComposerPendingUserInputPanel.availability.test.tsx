@@ -46,6 +46,10 @@ function render(responseCapability = prompt.responseCapability, responding = fal
     ),
   );
 }
+/** Long enough on screen that a number key is an answer, not the rest of a message. */
+const readQuestion = () => act(() => vi.advanceTimersByTime(1_000));
+const press = (key: string) =>
+  act(() => document.body.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })));
 function option() {
   return Array.from(container.querySelectorAll("button")).find((button) =>
     button.textContent?.includes("Incremental"),
@@ -100,6 +104,7 @@ it.each(["dialog", "alertdialog", "menu", "listbox", "floating"])(
   "leaves number keys inside a %s to that surface",
   (role) => {
     render();
+    readQuestion();
     const surface = document.createElement("div");
     if (role === "floating") surface.dataset.chatComposerFloatingLayer = "true";
     else surface.setAttribute("role", role);
@@ -120,6 +125,7 @@ it.each(["dialog", "alertdialog", "menu", "listbox", "floating"])(
 
 it.each(["repeat", "isComposing", "defaultPrevented"])("ignores a %s number-key event", (kind) => {
   render();
+  readQuestion();
   const event = new KeyboardEvent("keydown", {
     key: "1",
     bubbles: true,
@@ -135,10 +141,24 @@ it.each(["repeat", "isComposing", "defaultPrevented"])("ignores a %s number-key 
 
 it("still selects a question by number from the transcript", () => {
   render();
-  act(() => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "1", bubbles: true })));
+  readQuestion();
+  press("1");
   act(() => vi.advanceTimersByTime(200));
   expect(onToggleOption).toHaveBeenCalledWith("approach", "Incremental");
   expect(onAdvance).toHaveBeenCalledOnce();
+});
+
+it("does not take a digit of the message that was being typed for the answer", () => {
+  render();
+  for (const key of "xt I want 1 thing and 1 more") {
+    press(key);
+    act(() => vi.advanceTimersByTime(400));
+  }
+  expect(onToggleOption).not.toHaveBeenCalled();
+  expect(onAdvance).not.toHaveBeenCalled();
+  readQuestion();
+  press("1");
+  expect(onToggleOption).toHaveBeenCalledWith("approach", "Incremental");
 });
 
 it.each(["click", "Enter", " "])("cannot dismiss a submitting question with %s", (key) => {

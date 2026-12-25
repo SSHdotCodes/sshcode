@@ -1,5 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off -- The rollout takes a plain promise that switches the release.
+import * as NodeFSP from "node:fs/promises";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import { ProviderInstanceId, ProviderSetupError } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
@@ -7,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FiberSet from "effect/FiberSet";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -23,8 +27,10 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { vi } from "vite-plus/test";
 
 import * as AntigravityInstallation from "./AntigravityInstallation.ts";
+import { isMissingInstallation } from "./AntigravityProvider.ts";
 import { ANTIGRAVITY_AUTH_BROWSER_MARKER } from "./antigravityAuthSupport.ts";
-import { installRelease, lastUpdate } from "./HarnessRollout.ts";
+import { NoSignatureVerdictError } from "./MacHarnessIdentity.ts";
+import { installRelease, lastUpdate, skipRelease, undoUpdate } from "./HarnessRollout.ts";
 import {
   resolveAntigravityReleaseAsset,
   type AntigravityReleaseAsset,
@@ -44,6 +50,16 @@ const harnessContents = "local harness\n";
 const previousReleaseId = "1".repeat(64);
 const previousVersion = "fixture-old";
 const encodeJsonString = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
+/** Whether the provider's status takes this failure for "not installed", as the driver passes it. */
+const readsAsMissing = ({ detail }: { readonly detail: string }) =>
+  isMissingInstallation(
+    new ProviderSetupError({
+      instanceId: ProviderInstanceId.make("antigravity"),
+      operation: "resolve",
+      detail,
+    }),
+  );
 
 // Small ZIPs made with Python's zipfile module. The unsafe entries are intentional.
 const zipFixtures = {
@@ -768,12 +784,12 @@ it.layer(NodeServices.layer)("Antigravity installation", (it) => {
       stderr:
         "enforce_kernel_ipv6_support.cc:70] Check failed: AddressFamilySupported(AF_INET6, &loopback6_ok)",
       message:
-        "Antigravity requires IPv6 socket support. Enable IPv6 in this environment. On WSL, remove ipv6.disable=1 from .wslconfig and run wsl --shutdown.",
+        "Antigravity needs IPv6. Turn it on for this computer. On WSL, remove ipv6.disable=1 from .wslconfig and run wsl --shutdown.",
     },
     {
       name: "other startup failure",
       stderr: "Private startup diagnostics: internal runtime failure",
-      message: "The downloaded Antigravity runtime could not start in this environment.",
+      message: "The downloaded Antigravity does not start on this computer.",
     },
   ])(
     "reports a fixed diagnostic for $name and preserves the previous release after SIGABRT",
@@ -1260,6 +1276,23 @@ it.layer(NodeServices.layer)("Antigravity installation", (it) => {
     }),
   );
 
+  it.effect.skipIf(hostPlatform === "win32")(
+    "startup finds the installed release also on a read-only disk",
+    () =>
+      Effect.gen(function* () {
+        const first = yield* makeHarness({ previous: true });
+        const folder = first.path.dirname(first.installation.managedDirectory);
+        yield* first.fs.chmod(folder, 0o500);
+        yield* Effect.addFinalizer(() => first.fs.chmod(folder, 0o700).pipe(Effect.ignore));
+        const second = yield* makeHarness({ baseDir: first.baseDir });
+        expect(yield* second.installation.state).toMatchObject({
+          phase: "idle",
+          installedVersion: previousVersion,
+          message: null,
+        });
+      }),
+  );
+
   it.effect("startup keeps the active release, rollback and another server's leased release", () =>
     Effect.gen(function* () {
       const first = yield* makeHarness({ previous: true });
@@ -1320,9 +1353,9 @@ it.layer(NodeServices.layer)("Antigravity installation", (it) => {
           installedVersion: null,
           canRemove: true,
         });
-        expect(yield* restarted.installation.resolve().pipe(Effect.flip)).toMatchObject({
-          operation: "resolve",
-        });
+        const incomplete = yield* restarted.installation.resolve().pipe(Effect.flip);
+        expect(incomplete).toMatchObject({ operation: "resolve" });
+        expect(readsAsMissing(incomplete)).toBe(true);
         yield* restarted.installation.remove();
         expect(yield* restarted.installation.state).toMatchObject({
           phase: "idle",
@@ -1429,9 +1462,9 @@ it.layer(NodeServices.layer)("Antigravity installation", (it) => {
     Effect.gen(function* () {
       const { installation, requests } = yield* makeHarness({ asset: null, platform: "darwin" });
       expect(yield* installation.start.pipe(Effect.flip)).toMatchObject({ operation: "start" });
-      expect(yield* installation.resolve().pipe(Effect.flip)).toMatchObject({
-        operation: "resolve",
-      });
+      const unsupported = yield* installation.resolve().pipe(Effect.flip);
+      expect(unsupported).toMatchObject({ operation: "resolve" });
+      expect(readsAsMissing(unsupported)).toBe(true);
       expect(yield* installation.state).toMatchObject({ phase: "idle", operationId: null });
       expect(requests).toEqual([]);
     }),
@@ -1538,6 +1571,65 @@ if (hostPlatform !== "win32")
   );
 
 if (hostPlatform !== "win32")
+  it.effect("new chats start while an update downloads, and a cut update can be tried again", () =>
+    Effect.gen(function* () {
+      const release = yield* unifiedRelease("linux");
+      const downloading = yield* Deferred.make<void>();
+      const harness = yield* makeHarness({
+        platform: "linux",
+        previous: true,
+        archive: cliArchive,
+        registry: release.registry,
+        vendor: release.vendor,
+        body: Stream.fromEffect(Deferred.succeed(downloading, undefined)).pipe(
+          Stream.flatMap(() => Stream.never),
+        ),
+      });
+      const capabilities = yield* harness.installation.maintenance();
+      const update = yield* Effect.forkChild(capabilities.update!.run!);
+      yield* Deferred.await(downloading);
+
+      const used = yield* harness.installation.acquire().pipe(Effect.scoped);
+      expect(used.version).toBe(previousVersion);
+      expect((yield* Effect.flip(capabilities.update!.run!)).message).toContain("already running");
+
+      yield* Fiber.interrupt(update);
+      expect((yield* harness.installation.state).phase).toBe("cancelled");
+      yield* harness.installation.remove();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+if (hostPlatform !== "win32")
+  it.effect("the check of a finished update leaves an installation that runs beside it alone", () =>
+    Effect.gen(function* () {
+      const release = yield* unifiedRelease("linux");
+      const downloading = yield* Deferred.make<void>();
+      const { installation } = yield* makeHarness({
+        platform: "linux",
+        previous: true,
+        registry: release.registry,
+        vendor: release.vendor,
+        body: Stream.fromEffect(Deferred.succeed(downloading, undefined)).pipe(
+          Stream.flatMap(() => Stream.never),
+        ),
+      });
+      const { check } = (yield* installation.maintenance()).update!.installation!;
+      const started = yield* installation.start;
+      yield* Deferred.await(downloading);
+      yield* Effect.promise((signal) => check("", previousVersion, signal));
+      expect(yield* installation.state).toMatchObject({
+        phase: "downloading",
+        operationId: started.operationId,
+        version: "fixture-new",
+        installedVersion: previousVersion,
+      });
+      // A second press finds the running one, it does not start another beside it.
+      expect((yield* installation.start).operationId).toBe(started.operationId);
+      yield* installation.cancel(started.operationId!);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+if (hostPlatform !== "win32")
   it.effect.each([
     { case: "registry SHA-256", tamper: { registry: true } },
     { case: "Google's SHA-512", tamper: { vendor: true } },
@@ -1599,11 +1691,65 @@ if (hostPlatform !== "win32")
             connectTimeout: vendor === undefined,
           });
           const capabilities = yield* harness.installation.maintenance();
-          expect(capabilities.update).toBeNull();
           expect(capabilities.latestVersion).toBeNull();
+          // What is left of the update is Undo; running it installs nothing.
+          yield* capabilities.update!.run!;
           expect((yield* harness.installation.resolve()).version).toBe(previousVersion);
         }
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+if (hostPlatform !== "win32")
+  it.effect("an update can be undone while Google's release list cannot be read", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs
+        .makeTempDirectoryScoped({ prefix: "t3-agy-undo-" })
+        .pipe(Effect.flatMap((directory) => fs.realPath(directory)));
+      const release = yield* unifiedRelease("linux");
+      const online = yield* makeHarness({
+        baseDir,
+        platform: "linux",
+        archive: cliArchive,
+        registry: release.registry,
+        vendor: release.vendor,
+      });
+      const root = online.installation.managedDirectory;
+      const asset = yield* releaseAsset(cliArchive, "linux");
+      yield* writeRelease(root, { ...asset, sha256: previousReleaseId, version: "1.9.0" });
+      yield* writeRelease(root, { ...asset, sha256: "2".repeat(64), version: "2.0.0" }, false);
+      const { sourceChecks: _, ...installation } = (yield* online.installation.maintenance())
+        .update!.installation!;
+      const updated = yield* Effect.promise(() =>
+        installRelease(
+          installation,
+          "1.9.0",
+          "2.0.0",
+          // Switched by a rename, as install does.
+          async () => {
+            const pointer = path.join(root, "active.json");
+            await NodeFSP.writeFile(
+              `${pointer}.tmp`,
+              encodeJsonString({ releaseId: "2".repeat(64) }),
+            );
+            await NodeFSP.rename(`${pointer}.tmp`, pointer);
+          },
+          AbortSignal.timeout(60_000),
+        ),
+      );
+      expect(updated.phase).toBe("updated");
+
+      // After a restart without internet.
+      const offline = yield* makeHarness({ baseDir, platform: "linux", connectTimeout: true });
+      const capabilities = yield* offline.installation.maintenance();
+      expect(capabilities.latestVersion).toBeNull();
+      const undone = yield* Effect.promise(() =>
+        undoUpdate(capabilities.update!.installation!, updated.id, AbortSignal.timeout(60_000)),
+      );
+      expect(undone.phase).toBe("undone");
+      expect((yield* offline.installation.resolve()).version).toBe("1.9.0");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
 if (hostPlatform !== "win32")
@@ -1809,4 +1955,102 @@ if (hostPlatform !== "win32")
             );
         }
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+if (hostPlatform !== "win32")
+  it.effect.each([
+    // The connection dropped, or Google's two lists named different builds for a while.
+    { case: "a download that broke off", offline: true, again: true, reason: "Could not download" },
+    { case: "lists that disagree", build: "-124/", again: true, reason: "does not confirm" },
+    // A busy computer.
+    {
+      case: "a first start without an answer",
+      validate: Effect.never,
+      again: true,
+      reason: "too long",
+    },
+    // The release itself.
+    {
+      case: "a program that does not start",
+      validate: Effect.fail(
+        new AntigravityInstallation.AntigravityInstallationError({
+          operation: "verify",
+          detail: "The downloaded Antigravity does not start on this computer.",
+        }),
+      ),
+      again: false,
+      reason: "does not start",
+    },
+    // A Mac whose codesign has no answer says nothing about the release; one that refuses does.
+    {
+      case: "a signature that could not be checked",
+      mac: () => Promise.reject(new NoSignatureVerdictError(new Error("spawn EAGAIN"))),
+      again: true,
+      reason: "could not check who signed",
+    },
+    {
+      case: "a build signed by someone else",
+      mac: () => Promise.reject(new Error("Team ID changed")),
+      again: false,
+      reason: "signed by someone else",
+    },
+    { case: "a missing Node", noNode: true, again: true, reason: "Install Node.js" },
+  ])("after $case, automatic updates try the release again: $again", (row) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs
+        .makeTempDirectoryScoped({ prefix: "t3-agy-again-" })
+        .pipe(Effect.flatMap((directory) => fs.realPath(directory)));
+      const platform = row.mac ? "darwin" : "linux";
+      const release = yield* unifiedRelease(platform);
+      const starting = yield* Deferred.make<void>();
+      const { validate } = row;
+      const harness = yield* makeHarness({
+        baseDir,
+        platform,
+        ...(row.mac ? { arch: "arm64" as const, verifyMacIdentity: row.mac } : {}),
+        archive: cliArchive,
+        registry: release.registry,
+        vendor: row.build
+          ? { ...release.vendor, url: release.vendor.url.replace("-123/", row.build) }
+          : release.vendor,
+        connectTimeout: row.offline === true,
+        ...(validate
+          ? {
+              validate: () => Deferred.succeed(starting, undefined).pipe(Effect.andThen(validate)),
+            }
+          : {}),
+      });
+      yield* writeRelease(harness.installation.managedDirectory, {
+        ...(yield* releaseAsset(cliArchive, platform)),
+        sha256: previousReleaseId,
+        version: "1.9.0",
+      });
+      const update = (yield* harness.installation.maintenance()).update!;
+      const runPromise = yield* FiberSet.makeRuntimePromise();
+      const rollout = yield* Effect.promise(() =>
+        installRelease(
+          // Going back to the old version checks that one, which is fine.
+          { ...update.installation!, check: async () => {} },
+          "1.9.0",
+          "2.0.0",
+          () =>
+            runPromise(
+              row.noNode
+                ? update.run!.pipe(Effect.provideService(HostProcess.IsExecutable, true))
+                : update.run!,
+            ),
+          AbortSignal.timeout(60_000),
+        ),
+      ).pipe(Effect.forkChild({ startImmediately: true }));
+      if (validate === Effect.never) {
+        yield* Deferred.await(starting);
+        yield* TestClock.adjust("90 seconds");
+      }
+      const record = yield* Fiber.join(rollout);
+      expect(record).toMatchObject({ phase: "failed", from: "1.9.0", to: "2.0.0" });
+      expect(record.reason).toContain(row.reason);
+      const later = Date.parse(record.at) + 31 * 60_000;
+      expect(skipRelease(record, "2.0.0", later)).toBe(!row.again);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );

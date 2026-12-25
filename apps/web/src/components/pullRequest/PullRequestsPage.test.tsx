@@ -1,0 +1,336 @@
+// @vitest-environment jsdom
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { EnvironmentId, ProjectId, SourceControlProviderKind } from "@t3tools/contracts";
+import type { PullRequestAction, PullRequestListInput } from "@t3tools/contracts";
+import { act, type ReactNode, useSyncExternalStore } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+import { Route } from "../../routes/_chat.pull-requests";
+import { useRightPanelStore } from "../../rightPanelStore";
+import type { EnvironmentPullRequestEntry, MergedPullRequestList } from "./pullRequestList.logic";
+
+interface Target {
+  readonly environmentId: string;
+  readonly input: PullRequestListInput;
+}
+const workspace = vi.hoisted(() => ({
+  projectsKnown: true,
+  projects: [] as ReadonlyArray<unknown>,
+}));
+const hosts = vi.hoisted(() => ({
+  version: 0,
+  listeners: new Set<() => void>(),
+  answer: (_targets: ReadonlyArray<unknown>): unknown => null,
+  act: undefined as undefined | ((action: string, phase: "sent" | "done" | "failed") => void),
+}));
+
+vi.mock("../../state/pullRequests", async (importOriginal) => {
+  const empty = { data: null, error: null, isPending: false, refresh: () => {} };
+  const cache = new Map<string, unknown>();
+  return {
+    ...(await importOriginal<typeof import("../../state/pullRequests")>()),
+    usePullRequestList: (targets: ReadonlyArray<unknown>) => {
+      const version = useSyncExternalStore(
+        (listener) => {
+          hosts.listeners.add(listener);
+          return () => hosts.listeners.delete(listener);
+        },
+        () => hosts.version,
+      );
+      if (targets.length === 0) return empty;
+      const key = `${version}:${JSON.stringify(targets)}`;
+      if (!cache.has(key))
+        cache.set(key, {
+          data: hosts.answer(targets),
+          error: null,
+          isPending: false,
+          refresh: () => {},
+        });
+      return cache.get(key);
+    },
+    usePullRequestListStats: () => ({ stats: null, isPending: false, refresh: () => {} }),
+    usePullRequestTurnRefreshes: () => [],
+  };
+});
+vi.mock("../../state/environments", async (importOriginal) => {
+  const environments = ["mac", "tower"].map((id) => ({
+    environmentId: id,
+    label: id,
+    connection: { phase: "connected" },
+    serverConfig: { environment: { capabilities: { pullRequests: true }, platform: {} } },
+  }));
+  return {
+    ...(await importOriginal<typeof import("../../state/environments")>()),
+    useEnvironments: () => ({ environments }),
+  };
+});
+vi.mock("../../state/entities", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../state/entities")>()),
+  useProjects: () => workspace.projects,
+  useAllEnvironmentShellsBootstrapped: () => workspace.projectsKnown,
+}));
+const NOTHING = vi.hoisted((): ReadonlyArray<never> => []);
+vi.mock("../../hooks/useSidebarProjectGroups", () => ({ useSidebarProjectGroups: () => NOTHING }));
+vi.mock("../../hooks/useOpenPanelPullRequestUrl", () => ({
+  useOpenPanelPullRequestUrl: () => null,
+}));
+vi.mock("../../hooks/useLiveRefresh", () => ({ useLiveRefresh: () => {} }));
+vi.mock("../ui/sidebar", () => ({
+  SidebarInset: (props: { children: ReactNode }) => <main>{props.children}</main>,
+}));
+vi.mock("../WorkspacePageHeader", () => ({
+  WorkspacePageHeader: (props: { children: ReactNode }) => <header>{props.children}</header>,
+}));
+vi.mock("../RightPanelTabs", () => ({
+  RightPanelTabs: (props: { children: ReactNode }) => <aside>{props.children}</aside>,
+}));
+vi.mock("./PullRequestDetailPanel", () => ({
+  PullRequestDetailPanel: (props: {
+    onActed: (action: PullRequestAction, phase: "sent" | "done" | "failed") => void;
+  }) => {
+    hosts.act = props.onActed as typeof hosts.act;
+    return null;
+  },
+}));
+vi.mock("./PullRequestRow", () => ({
+  PullRequestRow: (props: {
+    entry: EnvironmentPullRequestEntry;
+    hostActions: ReadonlySet<string>;
+    onSelect: (entry: EnvironmentPullRequestEntry) => void;
+    selected: boolean;
+  }) => (
+    <button
+      type="button"
+      data-row
+      aria-current={props.selected}
+      onClick={() => props.onSelect(props.entry)}
+    >
+      {`${props.entry.environmentId} ${props.entry.title}: ${[...props.hostActions].join(",")}`}
+    </button>
+  ),
+}));
+
+const pullRequest = (
+  environmentId: string,
+  number: number,
+  fields: Partial<EnvironmentPullRequestEntry> = {},
+): EnvironmentPullRequestEntry => ({
+  environmentId: EnvironmentId.make(environmentId),
+  provider: SourceControlProviderKind.make("github"),
+  host: "github.com",
+  projectId: ProjectId.make(`${environmentId}-project`),
+  projectTitle: "Widget",
+  repository: "acme/widget",
+  number,
+  title: `Change ${number}`,
+  url: `https://github.com/acme/widget/pull/${number}`,
+  state: "open",
+  isDraft: false,
+  headBranch: "topic",
+  baseBranch: "main",
+  author: null,
+  additions: 1,
+  deletions: 1,
+  createdAt: "2026-12-20T10:00:00Z",
+  updatedAt: "2026-12-20T10:00:00Z",
+  viewerReviewRequested: false,
+  labels: [],
+  mergeability: "mergeable",
+  ...fields,
+});
+const listed = (
+  entries: ReadonlyArray<EnvironmentPullRequestEntry>,
+  fields: Partial<MergedPullRequestList> = {},
+): MergedPullRequestList => ({
+  viewers: {},
+  providers: ["github.com"].map((host) => summary(host)),
+  entries,
+  errors: [],
+  truncated: false,
+  nextCursors: {},
+  truncatedEnvironments: [],
+  ...fields,
+});
+const summary = (host: string) => ({
+  host,
+  kind: SourceControlProviderKind.make(host === "github.com" ? "github" : "gitlab"),
+  searchesOnHost: true,
+  projectCount: 1,
+  configured: true,
+  detail: null,
+  actions: ["close" as const],
+});
+
+let root: Root;
+let container: HTMLDivElement;
+const rows = () => [...container.querySelectorAll("[data-row]")].map((row) => row.textContent);
+const answerWith = (answer: (targets: ReadonlyArray<Target>) => MergedPullRequestList) =>
+  act(async () => {
+    hosts.answer = answer as typeof hosts.answer;
+    refresh();
+  });
+const refresh = () => {
+  hosts.version += 1;
+  for (const listener of hosts.listeners) listener();
+};
+const project = (environmentId: string) => ({
+  environmentId,
+  id: `${environmentId}-project`,
+  title: "Widget",
+  repositoryIdentity: {
+    canonicalKey: "github.com/acme/widget",
+    provider: "github",
+    owner: "acme",
+    name: "widget",
+    locator: { remoteUrl: "https://github.com/acme/widget.git" },
+  },
+});
+const tabs = () =>
+  Object.values(useRightPanelStore.getState().byThreadKey).flatMap(({ surfaces }) =>
+    surfaces.map(({ id }) => id),
+  );
+const open = async (url = "/pull-requests") => {
+  const rootRoute = createRootRoute();
+  const chat = createRoute({ getParentRoute: () => rootRoute, id: "_chat" });
+  Route.update({
+    id: "/pull-requests",
+    path: "/pull-requests",
+    getParentRoute: () => chat,
+  } as never);
+  const router = createRouter({
+    routeTree: rootRoute.addChildren([chat.addChildren([Route as never])]),
+    history: createMemoryHistory({ initialEntries: [url] }),
+  });
+  await router.load();
+  await act(async () => root.render(<RouterProvider router={router as never} />));
+};
+
+// The route splits its page into a chunk of its own, which is slow to build the first time.
+beforeAll(async () => {
+  await (Route.options.component as { preload?: () => Promise<unknown> }).preload?.();
+}, 120_000);
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  vi.stubGlobal("matchMedia", () => ({
+    matches: false,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }));
+  localStorage.clear();
+  hosts.version += 1;
+  Object.assign(workspace, {
+    projectsKnown: true,
+    projects: [project("mac"), project("tower")],
+  });
+  useRightPanelStore.setState({ byThreadKey: {} });
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+});
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.unstubAllGlobals();
+});
+
+describe("the pull requests page", () => {
+  it("does not bring a closed pull request back from the other computer's list", async () => {
+    hosts.answer = () =>
+      listed([pullRequest("mac", 1), pullRequest("tower", 1), pullRequest("mac", 2)]);
+    await open();
+    expect(rows()).toEqual(["mac Change 1: close", "mac Change 2: close"]);
+
+    await act(async () => container.querySelector<HTMLElement>("[data-row]")!.click());
+    await act(async () => hosts.act!("close", "sent"));
+    expect(rows()).toEqual(["mac Change 2: close"]);
+
+    // Only the computer that closed it is read again at once.
+    await answerWith(() => listed([pullRequest("tower", 1), pullRequest("mac", 2)]));
+    expect(rows()).toEqual(["mac Change 2: close"]);
+  });
+
+  it("shows a pull request again that is reopened after the list has let it go", async () => {
+    hosts.answer = () => listed([pullRequest("mac", 1), pullRequest("mac", 2)]);
+    await open();
+    await act(async () => container.querySelector<HTMLElement>("[data-row]")!.click());
+    await act(async () => hosts.act!("close", "sent"));
+    await answerWith(() => listed([pullRequest("mac", 2)]));
+    await act(async () => hosts.act!("close", "done"));
+
+    await act(async () => hosts.act!("reopen", "sent"));
+    await act(async () => hosts.act!("reopen", "done"));
+    await answerWith(() => listed([pullRequest("mac", 1), pullRequest("mac", 2)]));
+    expect(rows()).toEqual(["mac Change 1: close", "mac Change 2: close"]);
+  });
+
+  it.each(["labels=5", "author=5", "repository=5&number=1"])(
+    "ignores a number where an address wants text: %s",
+    async (search) => {
+      hosts.answer = () => listed([pullRequest("mac", 1)]);
+      await open(`/pull-requests?${search}`);
+      expect(rows()).toEqual(["mac Change 1: close"]);
+    },
+  );
+
+  it("opens one tab for a linked pull request, before its project is known and after", async () => {
+    hosts.answer = () => listed([pullRequest("mac", 1)]);
+    Object.assign(workspace, { projectsKnown: false, projects: [] });
+    await open(
+      "/pull-requests?repository=acme%2Fwidget&number=1&selectedHost=github.com" +
+        "&selectedEnvironmentId=mac&selectedProjectId=mac-project",
+    );
+    expect(tabs()).toHaveLength(1);
+
+    Object.assign(workspace, { projectsKnown: true, projects: [project("mac")] });
+    await act(async () => refresh());
+    expect(tabs()).toHaveLength(1);
+  });
+
+  it("marks the row of an open pull request, whichever computer the link names", async () => {
+    hosts.answer = () => listed([pullRequest("mac", 1), pullRequest("mac", 2)]);
+    await open(
+      "/pull-requests?repository=Acme%2FWidget&number=2&selectedHost=github.com" +
+        "&selectedEnvironmentId=tower&selectedProjectId=tower-project",
+    );
+    const marked = [...container.querySelectorAll("[data-row][aria-current=true]")];
+    expect(marked.map((row) => row.textContent)).toEqual(["mac Change 2: close"]);
+  });
+
+  it("keeps every host, and what it can do, when more rows come from one computer", async () => {
+    const gitlab = {
+      host: "gitlab.com",
+      provider: SourceControlProviderKind.make("gitlab"),
+    } as const;
+    hosts.answer = (targets) =>
+      targets.length === 2
+        ? listed([pullRequest("mac", 1), pullRequest("tower", 2, gitlab)], {
+            providers: [summary("github.com"), summary("gitlab.com")],
+            truncated: true,
+            truncatedEnvironments: ["mac"],
+            nextCursors: { mac: { "github.com acme/widget": "next" } },
+          })
+        : listed([pullRequest("mac", 3)]);
+    await open();
+    const more = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent === "Load more pull requests",
+    )!;
+    await act(async () => more.click());
+    expect(rows()).toHaveLength(3);
+    expect(rows()).toContain("tower Change 2: close");
+  });
+});

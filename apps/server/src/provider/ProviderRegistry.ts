@@ -29,7 +29,8 @@
  */
 import {
   activeProviderFailure,
-  rememberedAccountFailure,
+  failureModels,
+  lastingFailure,
   defaultInstanceIdForDriver,
   isProviderWorkspaceSnapshotCurrent,
   ProviderDriverKind,
@@ -51,8 +52,8 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
-import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -64,6 +65,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as HarnessDefaultsService from "../harnessDefaults/HarnessDefaultsService.ts";
 import * as ProjectionStoreV2 from "../orchestration-v2/ProjectionStore.ts";
 import { applyHarnessDefaults, resolveTurnModelSelection } from "./harnessDefaults.ts";
+import { usageWindowsForModel } from "@t3tools/shared/accountBalance";
 import { parseSemver } from "@t3tools/shared/semver";
 import { markSupersededModelsLegacy } from "@t3tools/shared/modelRankings";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
@@ -154,6 +156,15 @@ export class ProviderRegistry extends Context.Service<
     readonly getProvidersForUsageLimits: (
       instances?: ProviderInstanceId | ReadonlyArray<ProviderInstanceId>,
     ) => Effect.Effect<ReadonlyArray<ServerProvider>>;
+
+    /**
+     * Starts checks of the readings past their fresh time and does not wait for them, for a
+     * decision that goes ahead with what is known. Periodic checks can stand still for hours
+     * while agents work and nobody is there.
+     */
+    readonly refreshStaleUsageLimits: (
+      instances?: ReadonlyArray<ProviderInstanceId>,
+    ) => Effect.Effect<void>;
 
     /**
      * Refresh all providers, or the default instance of the specified
@@ -302,6 +313,10 @@ const CACHED_READINESS_GRACE_MS = 2 * 60_000;
 const PRESENTED_FOR_MS = 5_000;
 const USAGE_LIMIT_RETRY_BASE_MS = 60_000;
 const USAGE_LIMIT_RETRY_MAX_MS = 15 * 60_000;
+const USAGE_PROBE_WAIT_MS = 3_000;
+
+/** Longer than any provider's own check may take, waits and retries included. */
+const SOURCE_REFRESH_MAX_WAIT = "3 minutes";
 
 function usageLimitRetryDelayMs(consecutiveStale: number): number {
   return Math.min(
@@ -660,6 +675,50 @@ const canReuseCachedReadiness = (reading: UsageReadingAccount, current: UsageRea
     current.usageLimits?.credentialFingerprint,
   );
 
+/** The failure while it counts: one of the account until something works, others to their reset. */
+const standingFailure = (recentFailure: ServerProviderRecentFailure, now: number) =>
+  lastingFailure({ recentFailure }) ??
+  activeProviderFailure({ recentFailure }, now, failureModels(recentFailure)?.[0]);
+
+/** Which account a recent failure is about, as far as snapshots named it since. */
+interface FailureAccount extends UsageReadingAccount {
+  /** A check since then said nobody is signed in. */
+  readonly signedOut: boolean;
+}
+
+/**
+ * Follows the account a standing failure is about through each new snapshot, and tells when the
+ * failure no longer counts: another account signed in, or a sign-in failure is over because a
+ * check that found nobody signed in finds somebody again. Programs without a limits reading
+ * have no other proof before their next run, which a refused account never gets.
+ */
+export const failureAccountAfter = (
+  seen: FailureAccount | undefined,
+  current: ServerProvider,
+  failure: Pick<ServerProviderRecentFailure, "kind">,
+): readonly [account: FailureAccount, failurePassed: boolean] => {
+  const signedOut = current.auth.status === "unauthenticated";
+  if (seen === undefined)
+    return [{ auth: current.auth, usageLimits: current.usageLimits, signedOut }, false];
+  if (signedOut) return [{ ...seen, signedOut }, false];
+  if (!canReuseCachedReadiness(seen, current)) return [seen, true];
+  const account = {
+    auth: { ...seen.auth, ...current.auth },
+    usageLimits:
+      current.usageLimits?.credentialFingerprint === undefined
+        ? seen.usageLimits
+        : current.usageLimits,
+    signedOut: seen.signedOut,
+  };
+  return [
+    account,
+    failure.kind === "authentication_error" &&
+      seen.signedOut &&
+      !current.refreshing &&
+      current.status === "ready",
+  ];
+};
+
 const matchesUsageReadingAccount = (
   reading: UsageReadingAccount,
   current: UsageReadingAccount,
@@ -878,8 +937,10 @@ export const layer = Layer.effect(
       readonly instance: ProviderInstance;
       readonly consecutiveStale: number;
       readonly nextRetryAt: number;
-      readonly inFlight: boolean;
+      /** The check that runs now. */
+      readonly inFlight?: StaleUsageProbe;
     };
+    type StaleUsageProbe = { readonly startedAt: number; readonly done: Deferred.Deferred<void> };
     const usageLimitRetryByInstance = new Map<ProviderInstanceId, UsageLimitRetryState>();
     const getUsageLimitRecorder = yield* Effect.cached(
       makeUsageLimitRecorder({
@@ -903,10 +964,26 @@ export const layer = Layer.effect(
     >(
       new Map(
         cachedProviders.flatMap((provider) =>
-          rememberedAccountFailure(provider)
-            ? [[provider.instanceId, provider.recentFailure!] as const]
-            : [],
+          lastingFailure(provider) ? [[provider.instanceId, provider.recentFailure!] as const] : [],
         ),
+      ),
+    );
+
+    // After a restart, the account that was last checked is the one a kept failure is about.
+    const failureAccounts = new Map<ProviderInstanceId, FailureAccount>(
+      cachedProviders.flatMap((provider) =>
+        lastingFailure(provider)
+          ? [
+              [
+                provider.instanceId,
+                {
+                  auth: provider.auth,
+                  usageLimits: provider.usageLimits,
+                  signedOut: provider.auth.status === "unauthenticated",
+                },
+              ] as const,
+            ]
+          : [],
       ),
     );
 
@@ -1050,7 +1127,7 @@ export const layer = Layer.effect(
               )
                 ? { usageLimits: saved.usageLimits }
                 : {}),
-              ...(rememberedAccountFailure(latest) ? { recentFailure: latest.recentFailure } : {}),
+              ...(lastingFailure(latest) ? { recentFailure: latest.recentFailure } : {}),
             },
           }).pipe(
             Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -1068,15 +1145,42 @@ export const layer = Layer.effect(
       const maintenanceActionStates = yield* Ref.get(maintenanceActionStatesRef);
       const updateState = maintenanceActionStates.get(provider.instanceId)?.update;
       let storedFailure = (yield* Ref.get(recentFailuresRef)).get(provider.instanceId);
+      if (storedFailure === undefined) failureAccounts.delete(provider.instanceId);
+      else {
+        const [account, passed] = failureAccountAfter(
+          failureAccounts.get(provider.instanceId),
+          provider,
+          storedFailure,
+        );
+        failureAccounts.set(provider.instanceId, account);
+        if (passed) {
+          const stored = storedFailure;
+          yield* Ref.update(recentFailuresRef, (previous) => {
+            if (previous.get(provider.instanceId) !== stored) return previous;
+            const next = new Map(previous);
+            next.delete(provider.instanceId);
+            return next;
+          });
+          failureAccounts.delete(provider.instanceId);
+          storedFailure = undefined;
+        }
+      }
       const limits = provider.usageLimits;
+      // One maker's key or credit is settled by limits on that maker's models only: OpenCode
+      // reads its Go plan, which says nothing about the user's own OpenAI key.
+      const onlyModel = storedFailure && failureModels(storedFailure)?.[0];
+      const windows =
+        onlyModel === undefined
+          ? (limits?.windows ?? [])
+          : usageWindowsForModel(provider, onlyModel);
       if (
         storedFailure?.outOfCredit &&
         limits &&
         !limits.refreshing &&
         !limits.unavailable &&
         Date.parse(limits.checkedAt) > Date.parse(storedFailure.occurredAt) &&
-        limits.windows.length > 0 &&
-        limits.windows.every(
+        windows.length > 0 &&
+        windows.every(
           (window) =>
             window.limited !== true &&
             window.usedPercent < 100 &&
@@ -1102,9 +1206,9 @@ export const layer = Layer.effect(
       ) {
         const { resetAt: _retry, ...confirmed } = storedFailure;
         const settled: ServerProviderRecentFailure | undefined =
-          !limits.unavailable && limits.windows.length > 0
+          !limits.unavailable && windows.length > 0
             ? undefined
-            : limits.unavailable?.reason === "probeFailed"
+            : limits.unavailable?.reason === "probeFailed" && onlyModel === undefined
               ? confirmed
               : storedFailure;
         if (settled === undefined || settled.resetAt !== storedFailure.resetAt) {
@@ -1122,12 +1226,7 @@ export const layer = Layer.effect(
       // An account failure stays past its retry time: nothing has worked since.
       // Retain scoped failures too; their consumers choose the model to check.
       const recentFailure = storedFailure
-        ? (rememberedAccountFailure({ recentFailure: storedFailure }) ??
-          activeProviderFailure(
-            { recentFailure: storedFailure },
-            yield* Clock.currentTimeMillis,
-            storedFailure.modelIds?.[0],
-          ))
+        ? standingFailure(storedFailure, yield* Clock.currentTimeMillis)
         : null;
       const recentUse = (yield* Ref.get(recentUseRef)).get(provider.instanceId);
       const accountLoad = (yield* Ref.get(accountLoadsRef)).get(provider.instanceId);
@@ -1410,30 +1509,46 @@ export const layer = Layer.effect(
     }) {
       const signingIn = input.failure?.kind === "authentication_error";
       // A sign-in failure names the command that signs this instance in again.
-      const signInCommand = signingIn
-        ? (yield* instanceRegistry.getInstance(input.instanceId))?.signInCommand
-        : undefined;
+      const signInCommand =
+        signingIn && !input.failure?.keyRefused
+          ? (yield* instanceRegistry.getInstance(input.instanceId))?.signInCommand
+          : undefined;
       const failure =
         input.failure !== null && signInCommand !== undefined
           ? { ...input.failure, message: signedOutReason(signInCommand) }
           : input.failure;
+      const now = yield* Clock.currentTimeMillis;
       type Recorded = readonly [changed: boolean, checkSignIn: boolean];
       const [changed, check] = yield* Ref.modify(recentFailuresRef, (previous) => {
         if (failure === null && !previous.has(input.instanceId)) {
           return [[false, false] as Recorded, previous] as const;
         }
         const current = previous.get(input.instanceId);
+        // One maker without credit must not hide what happens to the others' keys.
+        const outOfCredit = current?.outOfCredit === true && failureModels(current) === undefined;
         if (
-          current?.outOfCredit &&
+          outOfCredit &&
           (input.preserveOutOfCredit || (failure !== null && !failure.outOfCredit))
         )
+          return [[false, false] as Recorded, previous] as const;
+        // A busy provider does not end a limit or a sign-out that still stands, and a failure
+        // about some models only does not end a limit of the whole account.
+        const saysLess =
+          failure !== null &&
+          current !== undefined &&
+          (failure.kind === "provider_error"
+            ? current.kind !== "provider_error"
+            : current.kind === "usage_limit" &&
+              failureModels(current) === undefined &&
+              failureModels(failure) !== undefined);
+        if (saysLess && standingFailure(current, now) !== null)
           return [[false, false] as Recorded, previous] as const;
         // A confirmed sign-out stands as it is: more failed runs say nothing new.
         if (signingIn && current?.kind === "authentication_error" && current.resetAt === undefined)
           return [[false, false] as Recorded, previous] as const;
         const next = new Map(previous);
         if (failure === null) next.delete(input.instanceId);
-        else next.set(input.instanceId, current?.outOfCredit ? current : failure);
+        else next.set(input.instanceId, outOfCredit ? current : failure);
         // Each new sign-in failure is checked until one is confirmed; a repeat of it is not.
         const fresh =
           current?.kind !== "authentication_error" || current.occurredAt !== failure?.occurredAt;
@@ -1714,7 +1829,7 @@ export const layer = Layer.effect(
           next.delete(providerSource.instanceId);
           return next;
         });
-        yield* usageRefresh.pipe(
+        const probe = yield* usageRefresh.pipe(
           Effect.ensuring(clearUsageInFlight),
           Effect.flatMap((nextProvider) =>
             correlateSnapshotWithSource(providerSource, nextProvider).pipe(
@@ -1725,6 +1840,20 @@ export const layer = Layer.effect(
             clearUsageInFlight.pipe(Effect.andThen(Deferred.done(claimed.completion, exit))),
           ),
           Effect.forkIn(serviceScope, { startImmediately: true }),
+        );
+        // A check stuck in a driver leaves its slot, so the next refresh starts a new one
+        // instead of waiting with it. Its answer still counts if it comes after all.
+        yield* Fiber.await(probe).pipe(
+          Effect.timeoutOption(SOURCE_REFRESH_MAX_WAIT),
+          Effect.flatMap((exit) =>
+            Option.isSome(exit)
+              ? Effect.void
+              : clearUsageInFlight.pipe(
+                  Effect.andThen(Ref.get(providersRef)),
+                  Effect.flatMap((providers) => Deferred.succeed(claimed.completion, providers)),
+                ),
+          ),
+          Effect.forkIn(serviceScope),
         );
       }
       return yield* Deferred.await(claimed.completion);
@@ -1764,7 +1893,7 @@ export const layer = Layer.effect(
             const activeSources = sources.filter((source) => source.instance.enabled);
             return Effect.forEach(
               activeSources,
-              (source) => {
+              (source): Effect.Effect<unknown> => {
                 if (source.instance.snapshot.refreshUsageLimits !== undefined) {
                   return refreshOneSourceUsageLimits(source);
                 }
@@ -1784,9 +1913,10 @@ export const layer = Layer.effect(
                 ) {
                   return Effect.void;
                 }
+                // Every later limits refresh waits on this pass, so none of its checks may hold it.
                 return refreshOneSource(source, {
                   kind: freshUsage ? "explicit" : "background",
-                });
+                }).pipe(Effect.timeoutOption(SOURCE_REFRESH_MAX_WAIT));
               },
               {
                 concurrency: "unbounded",
@@ -1842,7 +1972,11 @@ export const layer = Layer.effect(
             });
             return Effect.forEach(
               activeSources,
-              (source) => refreshOneSource(source, { kind: "explicit" }),
+              // Every later refresh joins this pass, so one stuck program must not hold it.
+              (source) =>
+                refreshOneSource(source, { kind: "explicit" }).pipe(
+                  Effect.timeoutOption(SOURCE_REFRESH_MAX_WAIT),
+                ),
               {
                 concurrency: "unbounded",
                 discard: true,
@@ -1872,7 +2006,13 @@ export const layer = Layer.effect(
         if (options?.freshUsage) {
           yield* Effect.forEach(
             yield* getLiveSources,
-            (source) => source.instance.snapshot.refreshUsage ?? Effect.void,
+            (source) =>
+              (source.instance.snapshot.refreshUsage ?? Effect.void).pipe(
+                // On its own fiber: a read that cannot be stopped must not hold the caller.
+                Effect.forkIn(serviceScope, { startImmediately: true }),
+                Effect.flatMap(Fiber.join),
+                Effect.timeoutOption(SOURCE_REFRESH_MAX_WAIT),
+              ),
             { concurrency: "unbounded", discard: true },
           );
         }
@@ -1900,11 +2040,7 @@ export const layer = Layer.effect(
     ) {
       usageLimitRetryByInstance.delete(instanceId);
       const stored = (yield* Ref.get(recentFailuresRef)).get(instanceId);
-      if (
-        options?.clearOutOfCredit &&
-        stored &&
-        rememberedAccountFailure({ recentFailure: stored })
-      )
+      if (options?.clearOutOfCredit && stored && lastingFailure({ recentFailure: stored }))
         yield* setProviderRecentFailure({ instanceId, failure: null });
       const sources = yield* getLiveSources;
       const providerSource = sources.find((candidate) => candidate.instanceId === instanceId);
@@ -2053,10 +2189,15 @@ export const layer = Layer.effect(
             })
             .map((instance) => instance.instanceId),
         );
-        if (changedCredentials.size > 0) {
+        // A removed account's failure is not that of one added later under the same name.
+        const failuresOver = [
+          ...changedCredentials.keys(),
+          ...[...previousSubs.keys()].filter((instanceId) => !knownInstanceIds.has(instanceId)),
+        ];
+        if (failuresOver.length > 0) {
           yield* Ref.update(recentFailuresRef, (previous) => {
             const next = new Map(previous);
-            for (const instanceId of changedCredentials.keys()) next.delete(instanceId);
+            for (const instanceId of failuresOver) next.delete(instanceId);
             return next;
           });
         }
@@ -2356,6 +2497,97 @@ export const layer = Layer.effect(
     const projectDefaults = (providers: ReadonlyArray<ServerProvider>) =>
       harnessDefaults.get.pipe(Effect.flatMap((defaults) => present(providers, defaults)));
     const getPresentedProviders = Ref.get(providersRef).pipe(Effect.flatMap(projectDefaults));
+
+    /**
+     * Checks the enabled instances whose reading is past its fresh time, each in its own fiber.
+     * Returns those checks and the ones that already run for such an instance.
+     */
+    const startStaleUsageProbes = (
+      instances?: ProviderInstanceId | ReadonlyArray<ProviderInstanceId>,
+    ) =>
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        const providers = yield* Ref.get(providersRef);
+        const liveSourcesById = new Map(
+          (yield* getLiveSources).map((source) => [source.instanceId, source] as const),
+        );
+        const running: Array<StaleUsageProbe> = [];
+        const stale = providers.flatMap((provider) => {
+          if (
+            !provider.enabled ||
+            (instances !== undefined &&
+              (typeof instances === "string"
+                ? instances !== provider.instanceId
+                : !instances.includes(provider.instanceId))) ||
+            provider.usageLimits === undefined ||
+            provider.refreshing ||
+            !isUsageLimitReadingStale(provider.driver, provider.usageLimits, now)
+          ) {
+            return [];
+          }
+          const source = liveSourcesById.get(provider.instanceId);
+          if (!source) return [];
+          const retry = usageLimitRetryByInstance.get(provider.instanceId);
+          const activeRetry = retry?.instance === source.instance ? retry : undefined;
+          if (activeRetry?.inFlight) {
+            running.push(activeRetry.inFlight);
+            return [];
+          }
+          // Back off repeat stale/failed quota probes (1m -> 2m -> 4m -> 8m -> 15m cap)
+          // so background callers do not re-probe failing sources every minute.
+          if (activeRetry !== undefined && now < activeRetry.nextRetryAt) return [];
+          return [{ provider, source, previousConsecutive: activeRetry?.consecutiveStale ?? 0 }];
+        });
+        // Probes belong to the registry's scope. Timing out the caller's wait must not
+        // wait for an uninterruptible driver or discard a result that arrives just after it.
+        const started = yield* Effect.forEach(
+          stale,
+          ({ provider, source, previousConsecutive }) => {
+            const nextConsecutive = previousConsecutive + 1;
+            const inFlight = { startedAt: now, done: Deferred.makeUnsafe<void>() };
+            const entry: UsageLimitRetryState = {
+              instance: source.instance,
+              consecutiveStale: nextConsecutive,
+              nextRetryAt: now + usageLimitRetryDelayMs(nextConsecutive),
+              inFlight,
+            };
+            usageLimitRetryByInstance.set(provider.instanceId, entry);
+            const finalizeRetry = Effect.gen(function* () {
+              if (usageLimitRetryByInstance.get(provider.instanceId) !== entry) {
+                return;
+              }
+              const completedAt = yield* Clock.currentTimeMillis;
+              const latest = (yield* Ref.get(providersRef)).find(
+                (candidate) => candidate.instanceId === provider.instanceId,
+              );
+              const latestLimits = latest?.usageLimits;
+              if (
+                latest &&
+                latestLimits &&
+                !latestLimits.refreshing &&
+                latestLimits.unavailable === undefined &&
+                !isUsageLimitReadingStale(latest.driver, latestLimits, completedAt)
+              ) {
+                usageLimitRetryByInstance.delete(provider.instanceId);
+                return;
+              }
+              usageLimitRetryByInstance.set(provider.instanceId, {
+                instance: source.instance,
+                consecutiveStale: nextConsecutive,
+                nextRetryAt: completedAt + usageLimitRetryDelayMs(nextConsecutive),
+              });
+            }).pipe(Effect.ensuring(Deferred.succeed(inFlight.done, undefined)));
+            return refreshOneSourceUsageLimits(source).pipe(
+              Effect.catchCause(recoverRefreshFailure),
+              Effect.ensuring(finalizeRetry),
+              Effect.forkIn(serviceScope),
+              Effect.as(inFlight),
+            );
+          },
+          { concurrency: "unbounded" },
+        );
+        return [...running, ...started];
+      });
     yield* startProviderIncidentPolling({
       getProviders: Ref.get(providersRef),
       setProviderIncidents,
@@ -2402,88 +2634,20 @@ export const layer = Layer.effect(
         }),
       getProvidersForUsageLimits: (instances) =>
         Effect.gen(function* () {
+          const probes = yield* startStaleUsageProbes(instances);
           const now = yield* Clock.currentTimeMillis;
-          const providers = yield* Ref.get(providersRef);
-          const liveSourcesById = new Map(
-            (yield* getLiveSources).map((source) => [source.instanceId, source] as const),
+          // From its start on, so a check that hangs holds up nobody after its three seconds.
+          yield* Effect.forEach(
+            probes.filter(({ startedAt }) => now - startedAt < USAGE_PROBE_WAIT_MS),
+            ({ startedAt, done }) =>
+              Deferred.await(done).pipe(
+                Effect.timeoutOption(startedAt + USAGE_PROBE_WAIT_MS - now),
+              ),
+            { concurrency: "unbounded", discard: true },
           );
-          const stale = providers.flatMap((provider) => {
-            if (
-              !provider.enabled ||
-              (instances !== undefined &&
-                (typeof instances === "string"
-                  ? instances !== provider.instanceId
-                  : !instances.includes(provider.instanceId))) ||
-              provider.usageLimits === undefined ||
-              provider.refreshing ||
-              !isUsageLimitReadingStale(provider.driver, provider.usageLimits, now)
-            ) {
-              return [];
-            }
-            const source = liveSourcesById.get(provider.instanceId);
-            if (!source) return [];
-            const retry = usageLimitRetryByInstance.get(provider.instanceId);
-            const activeRetry = retry?.instance === source.instance ? retry : undefined;
-            if (activeRetry?.inFlight) return [];
-            // Back off repeat stale/failed quota probes (1m -> 2m -> 4m -> 8m -> 15m cap)
-            // so background callers do not re-probe failing sources every minute.
-            if (activeRetry !== undefined && now < activeRetry.nextRetryAt) return [];
-            return [{ provider, source, previousConsecutive: activeRetry?.consecutiveStale ?? 0 }];
-          });
-          // Probes belong to the registry's scope. Timing out the caller's wait must not
-          // wait for an uninterruptible driver or discard a result that arrives just after it.
-          const probes = yield* Effect.forEach(
-            stale,
-            ({ provider, source, previousConsecutive }) => {
-              const nextConsecutive = previousConsecutive + 1;
-              const entry: UsageLimitRetryState = {
-                instance: source.instance,
-                consecutiveStale: nextConsecutive,
-                nextRetryAt: now + usageLimitRetryDelayMs(nextConsecutive),
-                inFlight: true,
-              };
-              usageLimitRetryByInstance.set(provider.instanceId, entry);
-              const finalizeRetry = Effect.gen(function* () {
-                if (usageLimitRetryByInstance.get(provider.instanceId) !== entry) {
-                  return;
-                }
-                const completedAt = yield* Clock.currentTimeMillis;
-                const latest = (yield* Ref.get(providersRef)).find(
-                  (candidate) => candidate.instanceId === provider.instanceId,
-                );
-                const latestLimits = latest?.usageLimits;
-                if (
-                  latest &&
-                  latestLimits &&
-                  !latestLimits.refreshing &&
-                  latestLimits.unavailable === undefined &&
-                  !isUsageLimitReadingStale(latest.driver, latestLimits, completedAt)
-                ) {
-                  usageLimitRetryByInstance.delete(provider.instanceId);
-                  return;
-                }
-                usageLimitRetryByInstance.set(provider.instanceId, {
-                  instance: source.instance,
-                  consecutiveStale: nextConsecutive,
-                  nextRetryAt: completedAt + usageLimitRetryDelayMs(nextConsecutive),
-                  inFlight: false,
-                });
-              });
-              return refreshOneSourceUsageLimits(source).pipe(
-                Effect.catchCause(recoverRefreshFailure),
-                Effect.ensuring(finalizeRetry),
-                Effect.forkIn(serviceScope),
-              );
-            },
-            { concurrency: "unbounded" },
-          );
-          if (probes.length > 0)
-            yield* Effect.forEach(probes, Fiber.await, {
-              concurrency: "unbounded",
-              discard: true,
-            }).pipe(Effect.timeoutOption("3 seconds"));
-          return yield* Ref.get(providersRef).pipe(Effect.flatMap(projectDefaults));
+          return yield* getPresentedProviders;
         }),
+      refreshStaleUsageLimits: (instances) => Effect.asVoid(startStaleUsageProbes(instances)),
       refresh: (provider, options) =>
         refresh(provider, options).pipe(
           Effect.catchCause(recoverRefreshFailure),

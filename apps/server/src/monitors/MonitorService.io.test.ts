@@ -51,6 +51,7 @@ const fixture = Effect.gen(function* () {
   let failWrites = false;
   let failReads = false;
   let startGate: Deferred.Deferred<void> | undefined;
+  const journals = yield* Queue.unbounded<unknown>();
   const jobs = DurableJobProcess.DurableJobProcess.of({
     start: ({ directory }) =>
       Effect.gen(function* () {
@@ -109,6 +110,12 @@ const fixture = Effect.gen(function* () {
             )
           : fs.readFileString(...args),
       ),
+    rename: (from: string, to: string) =>
+      Effect.gen(function* () {
+        const journal = to.endsWith("monitors.json") ? yield* fs.readFileString(from) : undefined;
+        yield* fs.rename(from, to);
+        if (journal !== undefined) yield* Queue.offer(journals, JSON.parse(journal));
+      }),
     writeFileString: (...args: Parameters<typeof fs.writeFileString>) =>
       Effect.gen(function* () {
         if (failWrites && args[0].endsWith("monitors.json.partial")) {
@@ -148,6 +155,8 @@ const fixture = Effect.gen(function* () {
       startGate = gate;
     },
     clearAttempts: Queue.clear(attempts),
+    /** Every journal that reaches the disk from now on. */
+    savedJournals: Queue.clear(journals).pipe(Effect.as(journals)),
     failReads: (fail: boolean) => {
       failReads = fail;
     },
@@ -255,6 +264,44 @@ it.effect("wakes for a matching durable log line larger than the notification bu
       );
     }),
   ),
+);
+
+it.effect.each(["timed out", "stopped"] as const)(
+  "tells a match that was still held back when the job %s",
+  (end) =>
+    provide(
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        yield* f.run((service) =>
+          Effect.gen(function* () {
+            const { monitorId } = yield* service.start({
+              ...input,
+              wakeOn: "^READY",
+              timeoutMs: 10_000,
+            });
+            yield* f.nextAttempt("read");
+            const record = [...f.records.values()][0]!;
+            const waiting = record.read;
+            record.read = yield* Deferred.make<Read, MonitorError>();
+            // Sooner than the five seconds between two wakes, and the log goes on after it.
+            yield* TestClock.adjust("2 seconds");
+            const output = "READY at port 80\nnoise\n";
+            yield* Deferred.succeed(waiting, {
+              output,
+              offset: output.length,
+              end: false,
+              exitCode: undefined,
+            });
+            yield* f.nextAttempt("read");
+            if (end === "stopped") yield* service.stop(threadId, monitorId);
+            else yield* TestClock.adjust("14 seconds");
+            const [last] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+            expect(last?.notification.summary).toBe(`Build: ${end}`);
+            expect(last?.notification.detail).toMatch(/last line\nREADY at port 80$/);
+          }),
+        );
+      }),
+    ),
 );
 
 it.effect.each([false, true])(
@@ -394,6 +441,44 @@ it.effect("stop returns a bounded storage failure and retains the completion for
   ),
 );
 
+it.effect.each(["the disk has room again", "the server stops"] as const)(
+  "a told result whose save failed is saved once %s, so a restart does not tell it again",
+  (when) =>
+    provide(
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        yield* f.run((service) =>
+          Effect.gen(function* () {
+            yield* service.start(input);
+            yield* f.nextAttempt("read");
+            const [record] = f.records.values();
+            yield* Deferred.succeed(record!.read, {
+              output: "",
+              offset: 0,
+              end: true,
+              exitCode: 0,
+            });
+            const event = yield* service.events.pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+            expect(event.notification.outcome).toBe("completed");
+            f.failWrites(true);
+            yield* service.acknowledge(event);
+            f.failWrites(false);
+            if (when === "the server stops") return;
+            const writes = yield* f.savedJournals;
+            yield* TestClock.adjust("1 minute");
+            expect(yield* Queue.take(writes)).toMatchObject({ monitors: [] });
+          }),
+        );
+        yield* f.run((service) =>
+          Effect.gen(function* () {
+            yield* service.recover(() => Effect.succeed("ok"));
+            expect(service.hasOpenWork(threadId)).toBe(false);
+          }),
+        );
+      }),
+    ),
+);
+
 it.effect.each(["adopt", "stop"] as const)(
   "recovery isolates an entry's %s failure and retries it",
   (operation) =>
@@ -456,6 +541,58 @@ it.live("a pathological wakeOn is disabled without stopping the durable job", ()
           expect(record.stopped).toBe(false);
           expect(yield* service.stop(threadId, started.monitorId)).toBe(true);
           expect(record.stopped).toBe(true);
+        }),
+      );
+    }),
+  ),
+);
+
+it.effect("says that wakeOn is off when its matcher cannot start", () =>
+  provide(
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.run((service) =>
+        Effect.gen(function* () {
+          yield* service.start({ ...input, wakeOn: "^READY" });
+          // The matcher runs outside the server, which takes longer than this clock does.
+          yield* TestClock.adjust("5 seconds");
+          yield* f.nextAttempt("read");
+          const events = yield* collect(service);
+          expect((yield* Queue.take(events)).notification.summary).toBe("Build: wakeOn disabled");
+          yield* service.stopThread(threadId);
+        }),
+      );
+    }),
+  ),
+);
+
+it.effect("says how many matching lines a wake left out", () =>
+  provide(
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.run((service) =>
+        Effect.gen(function* () {
+          yield* service.start({ ...input, wakeOn: "^(epoch|READY)" });
+          yield* f.nextAttempt("read");
+          const events = yield* collect(service);
+          const feed = makeFeed(f);
+          const epochs = Array.from({ length: 12 }, (_, index) => `epoch ${index}\n`);
+          yield* feed(epochs.join(""));
+          yield* TestClock.adjust("1 second");
+          yield* feed("READY\n");
+          yield* TestClock.adjust("5 seconds");
+          yield* feed("noise\n");
+          const wake = yield* Queue.take(events);
+          expect(wake.notification.detail).toBe(
+            `${epochs.slice(0, 10).join("")}[3 more in the log]`,
+          );
+          // The next batch counts from zero again.
+          yield* TestClock.adjust("1 second");
+          yield* feed("READY\n");
+          yield* TestClock.adjust("5 seconds");
+          yield* feed("noise\n");
+          expect((yield* Queue.take(events)).notification.detail).toBe("READY");
+          yield* service.stopThread(threadId);
         }),
       );
     }),
@@ -657,6 +794,7 @@ it.effect(
         const { run, records, nextAttempt, failReads } = yield* fixture;
         yield* run((service) => service.start(input).pipe(Effect.andThen(nextAttempt("read"))));
         failReads(true);
+        // A read that fails is tried again for a second.
         yield* run((service) =>
           Effect.gen(function* () {
             const ownership = yield* ExecutionResources.ExecutionResources;
@@ -669,7 +807,7 @@ it.effect(
             expect((yield* Effect.result(ownership.query({ threadId })))._tag).toBe("Success");
             expect(records.size).toBe(1);
           }),
-        );
+        ).pipe(TestClock.withLive);
         failReads(false);
         yield* run(() =>
           Effect.gen(function* () {

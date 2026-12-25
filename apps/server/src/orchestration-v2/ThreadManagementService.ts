@@ -19,6 +19,7 @@ import type {
   ProjectionRecords,
   ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
+import * as CloseAfterRunJournal from "./closeAfterRunJournal.ts";
 import { deniesLinkedThreadMutation, LINK_PEER_WRITE_DENIED } from "./ThreadLinks.ts";
 import {
   type ChatAttachment,
@@ -38,6 +39,7 @@ import {
   type OrchestrationV2GetTurnItemResult,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2ConversationMessage,
+  type OrchestrationV2ProviderThread,
   type OrchestrationV2CreationSource,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadShellSnapshot,
@@ -54,6 +56,7 @@ import {
   ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts";
+import { latestExecutedRun, runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -83,6 +86,10 @@ import * as ChatTabs from "../sessionBoxes/chatTabs.ts";
 import { AUTO_TITLE_COMMAND_PREFIX, boxTitles } from "../sessionBoxes/boxNamerCache.ts";
 
 const isChatTabsError = Schema.is(ChatTabsError);
+
+/** Claude can't move a command to the background in its first 3 seconds, and says so with a bare no. */
+const BACKGROUND_TOOL_CALL_RETRY_INTERVAL = "500 millis";
+const BACKGROUND_TOOL_CALL_RETRIES = 12;
 
 export type ThreadManagementSendMode = "auto" | "queue" | "steer" | "restart";
 
@@ -617,14 +624,38 @@ export function latestRun(
   return projection.runs.toSorted((left, right) => right.ordinal - left.ordinal)[0];
 }
 
-/** The newest run in `run`'s restart continuation chain, or `run` itself. */
-function latestRestartContinuation(
+const continuedRunId = (run: OrchestrationV2Run) =>
+  run.restartContinuationOfRunId ??
+  run.providerRetryContinuationOfRunId ??
+  run.delegatedLimitContinuationOfRunId;
+
+/** Whether `run` goes on by itself with the work of an earlier run. */
+const continuesAnyRun = (run: OrchestrationV2Run): boolean =>
+  continuedRunId(run) !== undefined || /^(?:limit|signin)-resume:/.test(run.userMessageId);
+
+/**
+ * Whether `run` goes on by itself with the work of `source`: after a restart, a retry, a usage
+ * limit's reset or a new sign-in.
+ */
+export function continuesRun(run: OrchestrationV2Run, source: OrchestrationV2Run): boolean {
+  if (!continuesAnyRun(run)) return false;
+  const id = continuedRunId(run);
+  if (id !== undefined) return id === source.id;
+  const stopped = `${source.threadId}:${source.id}`;
+  return (
+    run.userMessageId === `signin-resume:${stopped}` ||
+    run.userMessageId.startsWith(`limit-resume:${stopped}:`)
+  );
+}
+
+/** The newest run that carries `run` on by itself, or `run`. */
+export function latestContinuation(
   runs: ReadonlyArray<OrchestrationV2Run>,
   run: OrchestrationV2Run,
 ): OrchestrationV2Run {
   let current = run;
   for (let hops = 0; hops < runs.length; hops++) {
-    const next = runs.find((candidate) => candidate.restartContinuationOfRunId === current.id);
+    const next = runs.find((candidate) => continuesRun(candidate, current));
     if (next === undefined) break;
     current = next;
   }
@@ -712,6 +743,7 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const comparisonLock = yield* Semaphore.make(1);
+  const closeJournal = yield* CloseAfterRunJournal.make;
 
   const assertProviderInstanceEnabled: ThreadManagementServiceShape["assertProviderInstanceEnabled"] =
     (input) =>
@@ -1226,13 +1258,17 @@ const make = Effect.gen(function* () {
   const waitForThreadStartup: ThreadManagementServiceShape["waitForThreadStartup"] = (input) =>
     Effect.gen(function* () {
       if (input.runId === null) return { startup: "still starting" as const };
+      const failed = (shell: Pick<OrchestrationV2ThreadShell, "lastError" | "providerRetryAt">) =>
+        // The app tries again by itself, and the creator is told if that fails too.
+        shell.providerRetryAt === undefined
+          ? {
+              startup: "failed" as const,
+              error: (shell.lastError ?? "Unknown error").slice(0, 200),
+            }
+          : { startup: "still starting" as const };
       const initial = yield* orchestrator.getThreadShell(input.threadId);
       if (initial?.latestRunId === input.runId) {
-        if (initial.status === "failed")
-          return {
-            startup: "failed" as const,
-            error: (initial.lastError ?? "Unknown error").slice(0, 200),
-          };
+        if (initial.status === "failed") return failed(initial);
         if (
           initial.status === "completed" ||
           initial.status === "waiting" ||
@@ -1285,16 +1321,16 @@ const make = Effect.gen(function* () {
       );
       // A failure can race the first output or the timeout. The shell read wins that race.
       const shell = yield* orchestrator.getThreadShell(input.threadId);
-      if (shell?.latestRunId === input.runId && shell.status === "failed")
-        return {
-          startup: "failed" as const,
-          error: (shell.lastError ?? "Unknown error").slice(0, 200),
-        };
-      return {
-        startup: Option.isSome(Option.flatten(signal))
-          ? ("started" as const)
-          : ("still starting" as const),
-      };
+      if (shell?.latestRunId === input.runId && shell.status === "failed") return failed(shell);
+      const seen = Option.getOrUndefined(Option.flatten(signal))?.event;
+      if (seen === undefined) return { startup: "still starting" as const };
+      if (
+        seen.type === "run.updated" &&
+        (seen.payload.status === "cancelled" || seen.payload.status === "interrupted") &&
+        seen.payload.startedAt === null
+      )
+        return { startup: "failed" as const, error: "Stopped before it began." };
+      return { startup: "started" as const };
     });
 
   const waitForThread: ThreadManagementServiceShape["waitForThread"] = (input) =>
@@ -1324,9 +1360,12 @@ const make = Effect.gen(function* () {
       if (selectedRun === undefined) {
         return { threadId: input.threadId, run: null, timedOut: false };
       }
-      // A restart cuts a run and continues it as a new run. Follow that chain,
-      // so a cut run is not the answer while its continuation is pending.
-      const outcome = (runs: ReadonlyArray<OrchestrationV2Run>) =>
+      // A restart or a provider retry continues a cut run as a new run. Follow that
+      // chain, so a cut run is not the answer while its continuation is pending.
+      const outcome = ({
+        runs,
+        thread,
+      }: Pick<OrchestrationV2ThreadProjection, "runs" | "thread">) =>
         Effect.gen(function* () {
           const current = runs.find((candidate) => candidate.id === selectedRun.id);
           if (current === undefined) {
@@ -1335,13 +1374,22 @@ const make = Effect.gen(function* () {
               runId: selectedRun.id,
             });
           }
-          const run = latestRestartContinuation(runs, current);
+          const run = latestContinuation(runs, current);
           const pending =
             isTerminalRunStatus(run.status) &&
             (yield* orchestrator.restartContinuationPending(run));
-          return { run, pending, settled: isTerminalRunStatus(run.status) && !pending };
+          // Settled and archived chats are not retried.
+          const retrying =
+            run.automaticProviderRetry?.status === "scheduled" &&
+            thread.settledOverride !== "settled" &&
+            thread.archivedAt === null;
+          return {
+            run,
+            pending,
+            settled: isTerminalRunStatus(run.status) && !pending && !retrying,
+          };
         });
-      const initial = yield* outcome(target.runs);
+      const initial = yield* outcome(target);
       if (initial.settled) {
         return { threadId: input.threadId, run: initial.run, timedOut: false };
       }
@@ -1351,9 +1399,7 @@ const make = Effect.gen(function* () {
       // projection for up to an hour. Each stream keeps one event type, so
       // transcript events never fill its buffer. A declined continuation
       // records no event, so its effect settling wakes the wait too.
-      const readOutcome = getProjectThreadRecords(input, ["runs"]).pipe(
-        Effect.flatMap((current) => outcome(current.runs)),
-      );
+      const readOutcome = getProjectThreadRecords(input, ["runs"]).pipe(Effect.flatMap(outcome));
       const updates = Stream.merge(
         orchestrator.streamStoredEventsFrom({
           threadId: input.threadId,
@@ -1371,7 +1417,7 @@ const make = Effect.gen(function* () {
           (stored) =>
             stored.event.type !== "run.updated" ||
             stored.event.payload.id === selectedRun.id ||
-            stored.event.payload.restartContinuationOfRunId !== undefined,
+            continuesAnyRun(stored.event.payload),
         ),
         Stream.mapEffect(() => readOutcome),
       );
@@ -1396,7 +1442,7 @@ const make = Effect.gen(function* () {
       // The run may have reached a terminal status while the timeout was
       // winning the race; the final projection read decides what actually
       // happened, so only a still-active run counts as timed out.
-      const final = yield* outcome((yield* getProjectThreadRecords(input, ["runs"])).runs);
+      const final = yield* outcome(yield* getProjectThreadRecords(input, ["runs"]));
       return { threadId: input.threadId, run: final.run, timedOut: !final.settled };
     });
 
@@ -1412,26 +1458,41 @@ const make = Effect.gen(function* () {
     const { run } = yield* waitForThread({ ...input, timeoutMs: SETTLE_AFTER_RUN_WAIT_MS });
     if (run?.status !== "completed") return;
     const commandId = CommandId.make(`server:${action}-after-run:${input.runId}`);
-    yield* dispatch(
-      action === "settle"
-        ? { type: "thread.settle", commandId, threadId: input.threadId }
-        : { type: "thread.archive", commandId, threadId: input.threadId, afterRunId: input.runId },
-    );
+    // Settling or archiving cancels queued automatic follow-ups, so a waiting one keeps the thread.
+    yield* dispatch({
+      type: action === "settle" ? "thread.settle" : "thread.archive",
+      commandId,
+      threadId: input.threadId,
+      // The turn may have ended in a run that carried it on, such as a retry.
+      afterRunId: run.id,
+    });
   });
 
   const settleAfterRun: ThreadManagementServiceShape["settleAfterRun"] = (input) =>
     closeAfterRun(input, "settle");
+
+  /** Runs in the background, and again after a restart that comes before the turn's end. */
+  const closeWhenRunEnds = (entry: CloseAfterRunJournal.CloseAfterRun) =>
+    closeAfterRun(entry, entry.action).pipe(
+      Effect.ignoreCause({ log: true }),
+      Effect.andThen(closeJournal.forget(entry)),
+      Effect.forkIn(layerScope),
+    );
+  yield* Effect.forEach(closeJournal.saved, closeWhenRunEnds, { discard: true });
 
   const settleThread: ThreadManagementServiceShape["settleThread"] = Effect.fn(
     "orchestrationV2.threadManagement.settleThread",
   )(function* (input) {
     const shell = input.byOwnAgent ? yield* orchestrator.getThreadShell(input.threadId) : null;
     if (shell != null && shell.activeRunId !== null) {
-      yield* settleAfterRun({
+      const entry = {
         projectId: shell.projectId,
         threadId: shell.id,
         runId: shell.activeRunId,
-      }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(layerScope));
+        action: "settle",
+      } as const;
+      yield* closeJournal.remember(entry);
+      yield* closeWhenRunEnds(entry);
       return { settlesWhenTurnEnds: true } as const;
     }
     const result = yield* dispatch({
@@ -1454,10 +1515,14 @@ const make = Effect.gen(function* () {
           commandType: "thread.archive",
           cause: LINK_PEER_WRITE_DENIED,
         });
-      yield* closeAfterRun(
-        { projectId: shell.projectId, threadId: shell.id, runId: shell.activeRunId },
-        "archive",
-      ).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(layerScope));
+      const entry = {
+        projectId: shell.projectId,
+        threadId: shell.id,
+        runId: shell.activeRunId,
+        action: "archive",
+      } as const;
+      yield* closeJournal.remember(entry);
+      yield* closeWhenRunEnds(entry);
       return { archivesWhenTurnEnds: true } as const;
     }
     const result = yield* dispatch({
@@ -1486,6 +1551,8 @@ const make = Effect.gen(function* () {
         // Keep membership until every other chat has settled, so failures remain reachable
         // and continuation can be retried from any client. No chat or worktree is deleted.
         for (const threadId of group.threadIds.filter((id) => id !== input.threadId)) {
+          // A chat that could not start was never there.
+          if ((yield* orchestrator.getThreadShell(threadId)) === null) continue;
           const records = yield* orchestrator.getThreadRecords(threadId, [
             "runs",
             "runtimeRequests",
@@ -1570,11 +1637,13 @@ const make = Effect.gen(function* () {
       const shells = (yield* Effect.forEach(ids, (id) => orchestrator.getThreadShell(id), {
         concurrency: 4,
       })).filter((shell) => shell !== null);
-      if (input.action === "compare" && shells.length !== ids.length)
+      // A window groups chats before it starts them, so losing it meanwhile leaves none loose.
+      const starting = shells.length === 0;
+      if (input.action === "compare" && !starting && shells.length !== ids.length)
         return yield* new ChatTabsError({
           message: "A comparison chat is unavailable. Try again in a moment.",
         });
-      if (input.action === "compare" && new Set(shells.map((shell) => shell.projectId)).size !== 1)
+      if (input.action === "compare" && new Set(shells.map((shell) => shell.projectId)).size > 1)
         return yield* new ChatTabsError({ message: "Comparison chats must use the same folder." });
       const titles = new Map(shells.map((shell) => [shell.id, shell.title]));
       yield* chatTabs.command(input, {
@@ -1610,7 +1679,7 @@ const make = Effect.gen(function* () {
         run: OrchestrationV2Run,
         status: ThreadManagementTerminalRunStatus,
       ) => {
-        const continuation = latestRestartContinuation(target.runs, run);
+        const continuation = latestContinuation(target.runs, run);
         return {
           type: "already_terminal" as const,
           run: { ...run, status },
@@ -1619,11 +1688,68 @@ const make = Effect.gen(function* () {
             : {}),
         };
       };
+      const interrupt = (run: OrchestrationV2Run) =>
+        orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: input.commandId,
+          threadId: input.threadId,
+          runId: run.id,
+          ...(input.reason === undefined ? {} : { reason: input.reason }),
+        });
+      const activeRun = latestActiveRun(target);
+      if (activeRun === undefined) {
+        // Nothing runs, but the chat goes on by itself unless this ends its automatic retry, its
+        // restart's continuation or its wait for the usage limit.
+        const { thread } = target;
+        const asked = target.runs.filter(
+          (run) => input.runId === undefined || input.runId === run.id,
+        );
+        const last = latestExecutedRun(target.runs);
+        const recovery = thread.limitRecovery;
+        const limited =
+          recovery?.autoResume &&
+          recovery.runId === last?.id &&
+          last.status === "failed" &&
+          last.providerInstanceId === thread.providerInstanceId &&
+          thread.archivedAt === null &&
+          thread.settledOverride !== "settled" &&
+          asked.includes(last)
+            ? last
+            : undefined;
+        const waiting =
+          asked.findLast((run) => run.automaticProviderRetry?.status === "scheduled") ??
+          limited ??
+          // A restart can cut a turn that never started, and queued messages can be cancelled after it.
+          Option.getOrUndefined(
+            yield* Effect.findFirst(
+              asked.filter(
+                (run) =>
+                  isTerminalRunStatus(run.status) && (last === null || !runRanAfter(last, run)),
+              ),
+              orchestrator.restartContinuationPending,
+            ),
+          );
+        if (waiting !== undefined) {
+          const dispatch = yield* waiting === limited && recovery && !recovery.delegated
+            ? orchestrator.dispatch({
+                type: "thread.metadata.update",
+                commandId: input.commandId,
+                threadId: input.threadId,
+                // Kept as the choice for this limit, or auto-resume would take the chat up again.
+                limitRecovery: {
+                  runId: recovery.runId,
+                  resetAt: recovery.resetAt,
+                  autoResume: false,
+                },
+              })
+            : interrupt(waiting);
+          return { type: "interrupt_requested", run: waiting, dispatch } as const;
+        }
+      }
       if (explicitRun !== undefined && isTerminalRunStatus(explicitRun.status)) {
         return terminalResult(explicitRun, explicitRun.status);
       }
-      const interruptibleRun = latestActiveRun(target);
-      if (interruptibleRun === undefined) {
+      if (activeRun === undefined) {
         if (input.runId === undefined) {
           return { type: "no_active_run" } as const;
         }
@@ -1632,19 +1758,13 @@ const make = Effect.gen(function* () {
           runId: input.runId,
         });
       }
-      if (input.runId !== undefined && interruptibleRun.id !== input.runId) {
+      if (input.runId !== undefined && activeRun.id !== input.runId) {
         return yield* new ThreadManagementThreadNotInterruptibleError({
           threadId: input.threadId,
           runId: input.runId,
         });
       }
-      const dispatch = yield* orchestrator.dispatch({
-        type: "run.interrupt",
-        commandId: input.commandId,
-        threadId: input.threadId,
-        runId: interruptibleRun.id,
-        ...(input.reason === undefined ? {} : { reason: input.reason }),
-      });
+      const dispatch = yield* interrupt(activeRun);
       const signal = dispatch.storedEvents.find(
         ({ event }) =>
           event.threadId === input.threadId &&
@@ -1653,10 +1773,9 @@ const make = Effect.gen(function* () {
       );
       // A retried interrupt can replay the receipt of an earlier turn.
       const run =
-        signal === undefined || signal.event.runId === interruptibleRun.id
-          ? interruptibleRun
-          : (target.runs.find((candidate) => candidate.id === signal.event.runId) ??
-            interruptibleRun);
+        signal === undefined || signal.event.runId === activeRun.id
+          ? activeRun
+          : (target.runs.find((candidate) => candidate.id === signal.event.runId) ?? activeRun);
       if (isTerminalRunStatus(run.status)) {
         return terminalResult(run, run.status);
       }
@@ -1768,12 +1887,10 @@ const make = Effect.gen(function* () {
           ...batch,
           ...(cause === undefined ? {} : { cause }),
         });
-      const records = yield* orchestrator
-        .getThreadRecords(threadId, ["providerThreads"])
-        .pipe(Effect.mapError((cause) => fail(turnItemId, "unavailable", cause)));
-      if (records.thread.deletedAt !== null) return yield* fail(turnItemId, "unavailable");
-
-      const move = Effect.fnUntraced(function* (itemId: TurnItemId) {
+      const move = Effect.fnUntraced(function* (
+        itemId: TurnItemId,
+        providerThreads: ReadonlyArray<OrchestrationV2ProviderThread>,
+      ) {
         const item = yield* orchestrator
           .getTurnItem({ threadId, itemId })
           .pipe(Effect.mapError((cause) => fail(itemId, "unavailable", cause)));
@@ -1782,10 +1899,10 @@ const make = Effect.gen(function* () {
           (item.type !== "command_execution" && item.type !== "subagent") ||
           item.status !== "running"
         ) {
-          return false;
+          return { itemId, state: "ended" as const };
         }
         const toolUseId = item.nativeItemRef?.nativeId;
-        const providerThread = records.providerThreads.find(
+        const providerThread = providerThreads.find(
           (candidate) =>
             candidate.id === item.providerThreadId && candidate.appThreadId === threadId,
         );
@@ -1803,25 +1920,44 @@ const make = Effect.gen(function* () {
         if (runtime.value.backgroundToolCall === undefined)
           return yield* fail(itemId, "unsupported");
         // Claude can finish one call before it publishes the results of the whole batch.
-        return yield* runtime.value.backgroundToolCall({ providerThread, toolUseId }).pipe(
+        const moved = yield* runtime.value.backgroundToolCall({ providerThread, toolUseId }).pipe(
           Effect.timeout("15 seconds"),
           Effect.mapError((cause) => fail(itemId, "failed", cause)),
         );
+        return { itemId, state: moved ? ("moved" as const) : ("refused" as const) };
       });
 
-      if (additionalTurnItemIds === undefined) {
-        if (!(yield* move(turnItemId))) return yield* fail(turnItemId, "not-running");
-        return;
+      const attempt = (itemIds: Iterable<TurnItemId>) =>
+        orchestrator.getThreadRecords(threadId, ["providerThreads"]).pipe(
+          Effect.mapError((cause) => fail(turnItemId, "unavailable", cause)),
+          Effect.flatMap(({ thread, providerThreads }) =>
+            thread.deletedAt === null
+              ? Effect.partition(itemIds, (itemId) => move(itemId, providerThreads), {
+                  concurrency: "unbounded",
+                })
+              : Effect.fail(fail(turnItemId, "unavailable")),
+          ),
+          (effect) => threadDispatch.withLock(threadId, effect),
+        );
+
+      let moved = false;
+      let failure: OrchestrationV2BackgroundToolCallError | undefined;
+      let refused: ReadonlyArray<TurnItemId> = [turnItemId, ...(additionalTurnItemIds ?? [])];
+      for (let retriesLeft = BACKGROUND_TOOL_CALL_RETRIES; ; retriesLeft--) {
+        const [outcomes, failures] = yield* attempt(new Set(refused));
+        failure ??= failures[0];
+        moved ||= outcomes.some(({ state }) => state === "moved");
+        refused = outcomes.flatMap(({ itemId, state }) => (state === "refused" ? [itemId] : []));
+        if (refused.length === 0 || retriesLeft === 0) break;
+        // Outside the thread's lock, so Stop never waits for this.
+        yield* Effect.sleep(BACKGROUND_TOOL_CALL_RETRY_INTERVAL);
       }
-      const [moved, failures] = yield* Effect.partition(
-        new Set([turnItemId, ...additionalTurnItemIds]),
-        move,
-        { concurrency: "unbounded" },
-      );
-      const failure = failures[0];
-      if (!moved.includes(true) && failure !== undefined) return yield* failure;
+      if (moved) return batch;
+      if (failure !== undefined) return yield* failure;
+      if (batch === undefined) return yield* fail(turnItemId, "not-running");
+      if (refused[0] !== undefined) return yield* fail(refused[0], "failed");
       return batch;
-    }).pipe((effect) => threadDispatch.withLock(input.threadId, effect));
+    });
 
   const ownership = yield* ExecutionResources.ExecutionResources;
   const stopDelegatedTasks: ThreadManagementServiceShape["stopDelegatedTasks"] = (input) =>

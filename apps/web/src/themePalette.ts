@@ -1141,14 +1141,21 @@ export function getThemePreferenceMode(theme: ThemePreference): ThemeAppearance 
   return getThemeDefinition(theme)?.appearance ?? null;
 }
 
+/**
+ * Ids carry only a-z, 0-9 and hyphens. A name in another script would lose what tells it from
+ * the next one ("夜空" and "桜"), so a short hash of the whole name stands in for it.
+ */
 export function themeIdFromName(name: string): string {
-  const normalized = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 48);
-  return normalized || "custom-theme";
+  const trimmed = name.trim().toLowerCase().normalize("NFC");
+  const normalized = trimmed.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  const isLatin = /^[\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}]*$/u.test(trimmed);
+  if (normalized && isLatin) return normalized.slice(0, 48);
+  if (!trimmed) return "custom-theme";
+  let hash = 0x811c9dc5;
+  for (const character of trimmed) {
+    hash = Math.imul(hash ^ character.codePointAt(0)!, 0x01000193);
+  }
+  return `${normalized.slice(0, 40) || "theme"}-${(hash >>> 0).toString(36)}`;
 }
 
 export class ThemeLibraryStorageError extends Schema.TaggedError<ThemeLibraryStorageError>()(
@@ -1161,8 +1168,9 @@ export class ThemeLibraryStorageError extends Schema.TaggedError<ThemeLibrarySto
   },
 ) {
   override get message(): string {
-    const direction = this.operation === "read" ? "from" : "to";
-    return `Failed to ${this.operation} the theme library ${direction} ${this.storageKey}.`;
+    return this.operation === "read"
+      ? "Your themes could not be read in this browser. Reload the page, then try again."
+      : "Your themes could not be saved in this browser. Its storage may be full or turned off.";
   }
 }
 
@@ -1220,6 +1228,21 @@ function storedThemeHasCollectionId(storedTheme: unknown, collectionId: string):
     isRecord(storedTheme.collection) &&
     storedTheme.collection.id === collectionId
   );
+}
+
+/** An id for a new theme of this name: the plain one can be a renamed theme's, or reserved. */
+export function freeThemeId(name: string): string {
+  const { storedThemes } = getWritableCustomThemeLibrary();
+  const base = themeIdFromName(name);
+  let id = base;
+  for (
+    let count = 2;
+    RESERVED_THEME_IDS.has(id) || storedThemes.some((theme) => storedThemeHasId(theme, id));
+    count += 1
+  ) {
+    id = `${base.slice(0, 44)}-${count}`;
+  }
+  return id;
 }
 
 export function installCustomTheme(theme: ThemeDefinition): ThemeDefinition {

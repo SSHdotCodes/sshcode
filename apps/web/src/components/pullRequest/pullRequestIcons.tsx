@@ -33,7 +33,7 @@ export interface PullRequestStatePresentation {
 export const PULL_REQUEST_STATE_PRESENTATION = {
   open: {
     label: "Open",
-    toneClassName: "text-emerald-600 dark:text-emerald-300/90",
+    toneClassName: "text-emerald-700 dark:text-emerald-300/90",
     Icon: PullRequestGlyph.pullRequest,
   },
   draft: {

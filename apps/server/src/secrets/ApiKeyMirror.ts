@@ -15,7 +15,14 @@ import * as Schema from "effect/Schema";
 import { CompactEncrypt, compactDecrypt } from "jose";
 import type { ServerSecretStore } from "../auth/ServerSecretStore.ts";
 import type { ApiKeyVault } from "./ApiKeyVault.ts";
-import { WireKey, storageError, type Peer, type Change, type Writer } from "./ApiKeyLedger.ts";
+import {
+  WireKey,
+  storageError,
+  wrapId,
+  type Peer,
+  type Change,
+  type Writer,
+} from "./ApiKeyLedger.ts";
 
 const packet = Schema.Struct({
   from: Schema.Literals(["Mac", "Remote"]),
@@ -28,7 +35,6 @@ const decodePacket = Schema.decodeUnknownSync(Schema.fromJsonString(packet));
 const encodePacket = Schema.encodeSync(Schema.fromJsonString(packet));
 const aad = "sshcode-key-sync-v1";
 const MAX_BYTES = 960 * 1024;
-const wrapId = "sshcode.peer.key.v1";
 const text = new TextDecoder("utf-8", { fatal: true });
 const bytes = new TextEncoder();
 const validKey = /^[A-Za-z0-9_-]{43}$/;
@@ -59,10 +65,9 @@ export const seal = (key: Redacted.Redacted<string>, from: Writer, rows: readonl
       const plaintext = encodePacket({
         from,
         version: 1,
-        rows: rows.map(({ item, value }) => ({
-          item,
-          ...(value === undefined ? {} : { value: Redacted.value(value) }),
-        })),
+        rows: rows.flatMap(({ item, value, lost }) =>
+          lost ? [] : [{ item, ...(value === undefined ? {} : { value: Redacted.value(value) }) }],
+        ),
       });
       const token = await new CompactEncrypt(bytes.encode(plaintext))
         .setProtectedHeader({ alg: "dir", enc: "A256GCM", typ: aad, kid: keyId(key) })
@@ -221,7 +226,10 @@ export function makeMirror(
           ...(stamp.startsWith("previous:")
             ? {
                 previous: Redacted.make(
-                  rows.filter(({ item }) => item.macManaged || item.name === "GEMINI_API_KEY_AUTO"),
+                  rows.filter(
+                    ({ item, lost }) =>
+                      !lost && (item.macManaged || item.name === "GEMINI_API_KEY_AUTO"),
+                  ),
                 ),
               }
             : {}),

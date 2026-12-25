@@ -5,6 +5,7 @@ import {
   ConnectionBlockedError,
   ConnectionTransientError,
   RelayConnectionTarget,
+  connectionRouteId,
   mapManagedRelayError,
   type ConnectionAttemptError,
   type ConnectionCatalogEntry,
@@ -23,6 +24,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   connectionDetailsPresentation,
   connectionDoctorPresentation,
+  type DiagnosedComputer,
   diagnoseConnectionRoute,
 } from "./connection-doctor";
 
@@ -54,8 +56,12 @@ const entry: ConnectionCatalogEntry = {
 };
 const unavailable = (reason: ConnectionTransientError["reason"]) =>
   new ConnectionTransientError({ reason, detail: "Request failed." });
-const diagnose = (route: ConnectionRoute, failure: ConnectionAttemptError | null) =>
-  diagnoseConnectionRoute({ route, failure, trying: false, relayStatus: null });
+const computer: DiagnosedComputer = { name: "Mac Studio" };
+const diagnose = (
+  route: ConnectionRoute,
+  failure: ConnectionAttemptError | null,
+  about: DiagnosedComputer = computer,
+) => diagnoseConnectionRoute({ computer: about, route, failure, trying: false, relayStatus: null });
 
 const offline: RelayEnvironmentStatusResponse = {
   environmentId,
@@ -77,12 +83,12 @@ describe("connection doctor", () => {
       expect(diagnose(lan, unavailable(reason))).toMatchObject({
         label: "LAN",
         reason: "lan-unreachable",
-        summary: "Your Mac didn’t answer on the LAN route",
+        summary: "Mac Studio didn’t answer on the LAN route",
       });
       expect(diagnose(tailscale, unavailable(reason))).toMatchObject({
         label: "Tailscale",
         reason: "tailscale-unreachable",
-        summary: "Your Mac didn’t answer on the Tailscale route",
+        summary: "Mac Studio didn’t answer on the Tailscale route",
         nextStep: expect.stringContaining("Tailscale may be off on either device"),
       });
     },
@@ -101,7 +107,7 @@ describe("connection doctor", () => {
     expect(diagnose(directRoute("vpn", "100.64.12.1"), unavailable("network"))).toMatchObject({
       label: "VPN",
       reason: "vpn-unreachable",
-      summary: "Your Mac’s VPN address is unreachable",
+      summary: "Mac Studio’s VPN address is unreachable",
     });
   });
 
@@ -119,7 +125,7 @@ describe("connection doctor", () => {
     expect(diagnose(marked, unavailable("network"))).toMatchObject({
       label: "Tailscale",
       reason: "vpn-unreachable",
-      summary: "Your Mac’s Tailscale address is unreachable",
+      summary: "Mac Studio’s Tailscale address is unreachable",
     });
   });
 
@@ -190,7 +196,7 @@ describe("connection doctor", () => {
     );
     expect(diagnose(relay, failure)).toMatchObject({
       reason: "unavailable",
-      detail: "Relay could not reach the computer (endpoint_request_failed).",
+      detail: "T3 Connect could not reach the computer. Check that it is on and online.",
       traceId: "trace-endpoint",
     });
     const http = mapManagedRelayError(
@@ -213,8 +219,13 @@ describe("connection doctor", () => {
       detail: "No response.",
     });
     expect(
-      diagnoseConnectionRoute({ route: relay, failure, trying: false, relayStatus: offline })
-        .reason,
+      diagnoseConnectionRoute({
+        computer,
+        route: relay,
+        failure,
+        trying: false,
+        relayStatus: offline,
+      }).reason,
     ).toBe("relay-unreachable");
     expect(
       diagnose(
@@ -231,6 +242,7 @@ describe("connection doctor", () => {
   it("uses explicit relay offline reports and preserves the relay's actual error", () => {
     expect(
       diagnoseConnectionRoute({
+        computer,
         route: relay,
         failure: unavailable("timeout"),
         trying: false,
@@ -243,6 +255,7 @@ describe("connection doctor", () => {
     });
     expect(
       diagnoseConnectionRoute({
+        computer,
         route: relay,
         failure: null,
         trying: false,
@@ -251,6 +264,7 @@ describe("connection doctor", () => {
     ).toContain("tunnel was removed");
     expect(
       diagnoseConnectionRoute({
+        computer,
         route: lan,
         failure: unavailable("network"),
         trying: false,
@@ -276,6 +290,7 @@ describe("connection doctor", () => {
       ]),
     };
     const doctor = connectionDoctorPresentation({
+      computer,
       entry,
       state,
       network: "online",
@@ -289,8 +304,98 @@ describe("connection doctor", () => {
     expect(doctor?.routes.map((route) => route.label)).toEqual(["LAN", "Tailscale", "T3 Connect"]);
   });
 
+  describe("a computer that only allows encrypted connections", () => {
+    // What a phone the computer doesn't know gets: a plain refusal, on purpose without a reason.
+    const refused = new ConnectionBlockedError({
+      reason: "authentication",
+      detail: "The sign-in to this computer is no longer valid.",
+    });
+    const learned: ConnectionRoute = {
+      target: lan.target,
+      profile: Option.some(
+        new BearerConnectionProfile({
+          ...(Option.getOrThrow(lan.profile) as BearerConnectionProfile),
+          authorization: "t3-connect",
+        }),
+      ),
+    };
+    const present = (about: DiagnosedComputer, routes: ReadonlyArray<ConnectionRoute>) =>
+      connectionDoctorPresentation({
+        computer: about,
+        entry: { ...routes[0]!, alternateRoutes: routes.slice(1), enabled: true },
+        state: {
+          ...AVAILABLE_CONNECTION_STATE,
+          phase: "blocked",
+          lastFailure: refused,
+          routeFailures: new Map(
+            routes.map((route) => [connectionRouteId(route.target), refused] as const),
+          ),
+        },
+        network: "online",
+        relayStatus: null,
+      });
+
+    it("says so once, and which switch to change on the Mac", () => {
+      const doctor = present({ name: "Mac Studio", encryptedOnly: true }, [learned, relay])!;
+      expect(doctor.summary).toBe("Mac Studio only allows encrypted connections");
+      expect(doctor.nextStep).toBe(
+        "It doesn’t know this phone. On your Mac open Settings › Connections › Your phones and turn off “Only allow encrypted connections from away”. Try again here, then add this phone with Show code. After that you can turn it back on.",
+      );
+      expect(
+        doctor.routes.map(({ reason, summary, nextStep }) => [reason, summary, nextStep]),
+      ).toEqual([
+        ["encrypted-only", "Mac Studio doesn’t know this phone", null],
+        ["encrypted-only", "Mac Studio doesn’t know this phone", null],
+      ]);
+    });
+
+    it("only guesses where this phone was never connected, and not where the switch was off", () => {
+      expect(diagnose(relay, refused).nextStep).toContain(
+        "“Only allow encrypted connections from away” may be on for Mac Studio",
+      );
+      expect(diagnose(relay, refused, { ...computer, encryptedOnly: false }).nextStep).toBe(
+        "Check the error below, then reconnect.",
+      );
+    });
+
+    it("does not blame the switch for a pairing link's own sign-in, T3 Connect's, or a bad network", () => {
+      const strict = { ...computer, encryptedOnly: true };
+      expect(diagnose(lan, refused, strict).reason).toBe("authentication");
+      const signedOut = new ConnectionBlockedError({
+        reason: "authentication",
+        detail: "Sign in to T3 Connect.",
+        source: "cloud-session",
+      });
+      expect(diagnose(relay, signedOut, strict).reason).toBe("sign-in");
+      expect(diagnose(learned, unavailable("network"), strict).reason).toBe("lan-unreachable");
+    });
+  });
+
+  it("names the computer that is away, which need not be a Mac", () => {
+    const doctor = connectionDoctorPresentation({
+      computer: { name: "Tower" },
+      entry,
+      state: {
+        ...AVAILABLE_CONNECTION_STATE,
+        phase: "backoff",
+        routeFailures: new Map([
+          ["lan", unavailable("network")],
+          ["tailnet", unavailable("remote-unavailable")],
+        ]),
+      },
+      network: "online",
+      relayStatus: offline,
+    })!;
+    expect(doctor.summary).toBe("Can’t reach Tower");
+    const words = doctor.routes.flatMap((route) => [route.summary, route.nextStep]).join(" ");
+    expect(words).toContain("Tower didn’t answer on the LAN route");
+    expect(words).toContain("T3 Connect last reported Tower offline");
+    expect(words).not.toMatch(/Mac/u);
+  });
+
   it("shows no internet and does not claim untried routes failed", () => {
     const doctor = connectionDoctorPresentation({
+      computer,
       entry,
       state: AVAILABLE_CONNECTION_STATE,
       network: "offline",
@@ -307,11 +412,12 @@ describe("connection doctor", () => {
       activeRouteId: "relay",
     };
     expect(
-      connectionDoctorPresentation({ entry, state, network: "online", relayStatus: null })
+      connectionDoctorPresentation({ computer, entry, state, network: "online", relayStatus: null })
         ?.routes[2]?.reason,
     ).toBe("trying");
     expect(
       connectionDoctorPresentation({
+        computer,
         entry,
         state: { ...state, phase: "connected" },
         network: "online",
@@ -320,6 +426,7 @@ describe("connection doctor", () => {
     ).toBeNull();
     expect(
       connectionDoctorPresentation({
+        computer,
         entry: { ...entry, enabled: false },
         state,
         network: "online",

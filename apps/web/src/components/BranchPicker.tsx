@@ -36,6 +36,7 @@ export function BranchPicker({
   value,
   query,
   resultsQuery,
+  isLoading,
   onQueryChange,
   open,
   onOpenChange,
@@ -55,6 +56,8 @@ export function BranchPicker({
   value: string | null;
   query: string;
   resultsQuery: string;
+  /** Whether the branches for what is typed are still on their way. */
+  isLoading: boolean;
   onQueryChange: (value: string) => void;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -64,12 +67,14 @@ export function BranchPicker({
   onLoadNext: () => void;
   statusText: string | null;
   originControl?: { checked: boolean; onCheckedChange: (checked: boolean) => void } | undefined;
-  popupProps: Omit<ComponentProps<typeof ComboboxPopup>, "children">;
+  popupProps: Omit<ComponentProps<typeof ComboboxPopup>, "children" | "aria-label">;
   renderItem: (value: string, index: number) => ReactNode;
   getItemType?: ((value: string) => string) | undefined;
   children: ReactNode;
 }) {
   const highlightedValueRef = useRef<string | null>(null);
+  // Enter pressed before the branches for the typed text were there.
+  const enterWaitsRef = useRef(false);
   const startFromOriginSwitchId = useId();
   const branchListScrollElementRef = useRef<HTMLElement | null>(null);
   const previousBranchListScrollTopRef = useRef<number | null>(null);
@@ -77,6 +82,7 @@ export function BranchPicker({
     (nextOpen: boolean) => {
       previousBranchListScrollTopRef.current = null;
       if (!nextOpen) highlightedValueRef.current = null;
+      enterWaitsRef.current = false;
       onOpenChange(nextOpen);
     },
     [onOpenChange],
@@ -143,6 +149,13 @@ export function BranchPicker({
     };
   }, [open, updateBranchListScrollFades]);
 
+  useEffect(() => {
+    if (isLoading || !enterWaitsRef.current) return;
+    enterWaitsRef.current = false;
+    const first = filteredItems[0];
+    if (open && first !== undefined) onSelectItem(first);
+  }, [filteredItems, isLoading, onSelectItem, open]);
+
   const previousResultsQuery = useRef<string | null>(null);
   useEffect(() => {
     if (!open) {
@@ -175,27 +188,34 @@ export function BranchPicker({
       value={value}
     >
       {children}
-      <ComboboxPopup {...popupProps}>
+      <ComboboxPopup aria-label="Branches" {...popupProps}>
         <ComboboxSearchInput
           placeholder="Search branches…"
           value={query}
-          onChange={(event) => onQueryChange(event.target.value)}
+          onChange={(event) => {
+            enterWaitsRef.current = false;
+            onQueryChange(event.target.value);
+          }}
           onKeyDown={(event) => {
             if (event.key !== "Enter" || event.nativeEvent.isComposing || event.keyCode === 229)
               return;
+            const waits = isLoading && query.trim().length > 0;
             const highlightedValue = highlightedValueRef.current;
-            if (highlightedValue === null || !filteredItems.includes(highlightedValue)) return;
+            if (!waits && (highlightedValue === null || !filteredItems.includes(highlightedValue)))
+              return;
             (
               event as typeof event & { preventBaseUIHandler?: () => void }
             ).preventBaseUIHandler?.();
             event.preventDefault();
             event.stopPropagation();
+            enterWaitsRef.current = waits;
+            if (waits || highlightedValue === null) return;
             highlightedValueRef.current = null;
             onSelectItem(highlightedValue);
           }}
         />
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <ComboboxEmpty>No branches found.</ComboboxEmpty>
+          {isLoading ? null : <ComboboxEmpty>No branches found.</ComboboxEmpty>}
           <div className="relative min-h-0 w-full max-h-56 flex-1 overflow-hidden">
             <ComboboxListVirtualized className="size-full min-w-0">
               <LegendList<string>

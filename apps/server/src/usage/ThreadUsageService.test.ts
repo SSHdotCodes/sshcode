@@ -64,7 +64,7 @@ function claudeRecordLine(input: {
   })}\n`;
 }
 
-const makeTestLayer = (home: string, weeklyResetsAt: string) => {
+const makeTestLayer = (home: string, weeklyResetsAt: string, restartedAt?: string) => {
   const database = Sqlite.layerMemory;
   const config = ServerConfig.layerTest(process.cwd(), NodePath.join(home, "state"));
   const settings = ServerSettings.layerTest({
@@ -148,10 +148,21 @@ const makeTestLayer = (home: string, weeklyResetsAt: string) => {
           fetchedAt: "2026-12-22T00:00:00.000Z",
           windows: [
             {
+              // One model family's week is not the account's.
+              kind: "weekly",
+              usedPercent: 60,
+              resetsAt: DateTime.formatIso(
+                DateTime.add(DateTime.makeUnsafe(weeklyResetsAt), { days: 2 }),
+              ),
+              windowDurationMins: 7 * 24 * 60,
+              modelIds: ["claude-family-1"],
+            },
+            {
               kind: "weekly",
               usedPercent: 10,
               resetsAt: weeklyResetsAt,
               windowDurationMins: 7 * 24 * 60,
+              ...(restartedAt === undefined ? {} : { restartedAt }),
             },
           ],
         },
@@ -186,10 +197,20 @@ it.effect(
       const nowMs = yield* Clock.currentTimeMillis;
       const nowIso = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
       const weeklyResetsAt = DateTime.formatIso(DateTime.makeUnsafe(nowMs + 3 * 86_400_000));
+      // A banked reset started the week's counter over yesterday.
+      const restartedAt = DateTime.formatIso(DateTime.makeUnsafe(nowMs - 86_400_000));
       yield* Effect.promise(() =>
         NodeFSP.writeFile(
           transcriptPath,
           [
+            claudeRecordLine({
+              id: 9,
+              sessionId: "sess-other",
+              timestamp: DateTime.formatIso(DateTime.makeUnsafe(nowMs - 2 * 86_400_000)),
+              model: "claude-known-1",
+              inputTokens: 90_000,
+              outputTokens: 500,
+            }),
             claudeRecordLine({
               id: 1,
               sessionId: "sess-main",
@@ -345,6 +366,10 @@ it.effect(
         ]);
         assert.isNotNull(fresh.weeklyShare);
         assert.isTrue(fresh.weeklyShare!.chats.some((entry) => entry.title === "Other Chat"));
+        assert.equal(fresh.weeklyShare!.startsAt, restartedAt);
+        assert.equal(fresh.weeklyShare!.endsAt, weeklyResetsAt);
+        // Both chats did the same since then; the other's older work was before the restart.
+        assert.closeTo(fresh.weeklyShare!.percent, 50, 1e-6);
 
         // 3. When chat usage changes on disk and the freshness window elapses,
         // a read returns the previous cached numbers immediately with refreshing: true,
@@ -384,7 +409,7 @@ it.effect(
         const cachedUpdated = yield* threadUsage.read({ threadId: mainId, timeZone: "UTC" });
         assert.equal(cachedUpdated.allTime.tokens.uncachedInputTokens, 3_400);
         assert.isUndefined(cachedUpdated.refreshing);
-      }).pipe(Effect.provide(makeTestLayer(home, weeklyResetsAt)));
+      }).pipe(Effect.provide(makeTestLayer(home, weeklyResetsAt, restartedAt)));
     }).pipe(Effect.scoped),
 );
 

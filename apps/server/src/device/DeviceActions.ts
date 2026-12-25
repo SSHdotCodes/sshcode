@@ -27,6 +27,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import type { DeviceHostReady } from "./DeviceHost.ts";
+import { quoteRemoteArg } from "./sshDeviceScript.ts";
 
 type Runner = DeviceHostReady["run"];
 
@@ -117,10 +118,8 @@ const textSizeFromIos = (category: string): DeviceTextSize | undefined => {
   );
   if (entry) return entry[0];
   if (category.startsWith("accessibility")) return "extra-large";
-  if (category.includes("extra")) return "large";
-  return category === "extra-small" || category === "small" || category === "medium"
-    ? "small"
-    : "default";
+  if (category === "extra-small" || category === "medium") return "small";
+  return category.includes("extra") ? "large" : "default";
 };
 
 const textSizeFromAndroid = (scale: number): DeviceTextSize => {
@@ -347,8 +346,15 @@ const runAndroid = Effect.fn("DeviceActions.runAndroid")(function* (
   input: DeviceActionInput,
 ) {
   const serial = input.deviceId;
+  // `adb shell` joins its arguments with spaces and the phone's own shell reads the line, so an
+  // unquoted link would end at its first `&`.
   const shell = (args: ReadonlyArray<string>, operation: string) =>
-    adb(run, serial, ["shell", ...args], operation);
+    adb(
+      run,
+      serial,
+      ["shell", ...args.map((arg) => (/^[\w./:-]+$/.test(arg) ? arg : quoteRemoteArg(arg)))],
+      operation,
+    );
   switch (input.type) {
     case "setAppearance":
       yield* shell(["cmd", "uimode", "night", input.value === "dark" ? "yes" : "no"], "appearance");
@@ -426,10 +432,11 @@ const runAndroid = Effect.fn("DeviceActions.runAndroid")(function* (
         });
       }
       const verb = input.decision === "grant" ? "grant" : "revoke";
-      for (const permission of permissions) {
-        // Not every app declares every permission in a group; ignore those.
-        yield* shell(["pm", verb, input.appId, permission], "permission").pipe(Effect.ignore);
-      }
+      // Not every app declares every permission in a group, so one that could be changed is enough.
+      const [changed, failures] = yield* Effect.partition(permissions, (permission) =>
+        shell(["pm", verb, input.appId, permission], "permission"),
+      );
+      if (changed.length === 0) return yield* failures[0]!;
       return;
     }
     case "openUrl":

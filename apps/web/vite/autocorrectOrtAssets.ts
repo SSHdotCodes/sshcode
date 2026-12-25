@@ -4,7 +4,7 @@ import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
-import type { Plugin } from "vite-plus";
+import { defaultClientConditions, type Plugin } from "vite-plus";
 
 const ORT_ROUTE_PREFIX = "/autocorrect/ort/";
 const ORT_EMIT_PREFIX = "autocorrect/ort/";
@@ -52,6 +52,17 @@ export function autocorrectOrtAssetsPlugin(): Plugin {
 
   return {
     name: "t3code:autocorrect-ort-assets",
+    // The runtime's default build names its .wasm itself, so Vite would ship a second copy of the
+    // 27 MB file that nothing loads: the worker always points at the route above.
+    config: () => ({
+      environments: {
+        client: {
+          resolve: {
+            conditions: ["onnxruntime-web-use-extern-wasm", ...defaultClientConditions],
+          },
+        },
+      },
+    }),
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
         const rawUrl = req.url ?? "";

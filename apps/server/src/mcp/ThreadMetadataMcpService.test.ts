@@ -43,6 +43,8 @@ function layerService(
                 : "projection must not load after shell failure",
             ),
           dispatch: () => Effect.die("dispatch must not run when caller cannot be loaded"),
+          getOwnSubagentIds: () => Effect.succeed([]),
+          mayHaveThreadLink: () => Effect.succeed(false),
         } satisfies Partial<ThreadManagement.ThreadManagementService["Service"]>),
         NodeCrypto.layer,
       ),
@@ -129,3 +131,34 @@ it.effect("refuses updating another thread when the calling thread cannot be loa
     expect(erroredCaller.code).toBe("orchestration_error");
   }),
 );
+
+it.effect("finds a chat of this computer by its address, and none of another", () => {
+  const asked: Array<string> = [];
+  return Effect.gen(function* () {
+    const service = yield* ThreadMetadataMcp.ThreadMetadataMcpService;
+    /** The chat it settles on, which it reads right before the calling one. */
+    const chatAt = (environmentId: string) => {
+      const address = `http://127.0.0.1:3773/${encodeURIComponent(environmentId)}/${encodeURIComponent(otherThreadId)}`;
+      return service
+        .update(scope, {
+          threadId: ThreadId.make(address),
+          action: "rename",
+          title: "Renamed thread",
+          clientRequestId: `metadata-address-${environmentId}`,
+        })
+        .pipe(
+          Effect.flip,
+          Effect.map(() => asked.at(-2) === otherThreadId),
+        );
+    };
+    expect(yield* chatAt(scope.environmentId)).toBe(true);
+    expect(yield* chatAt("environment:elsewhere")).toBe(false);
+  }).pipe(
+    Effect.provide(
+      layerService((id) => {
+        asked.push(id);
+        return Effect.succeed(id === otherThreadId ? liveThreadShell(otherThreadId) : null);
+      }),
+    ),
+  );
+});

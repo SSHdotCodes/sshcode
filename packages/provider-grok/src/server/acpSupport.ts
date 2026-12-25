@@ -186,7 +186,11 @@ export const makeGrokAcpRuntime = (
     const runtime = yield* Effect.service(AcpSessionRuntime.AcpSessionRuntime).pipe(
       Effect.provide(acpContext),
     );
-    return yield* makeXAiPromptCompletionRuntime(runtime);
+    return yield* makeXAiPromptCompletionRuntime(runtime, {
+      waitForServer: input.mcpServers?.some(({ name }) => name === "t3-code")
+        ? "t3-code"
+        : undefined,
+    });
   });
 
 /**

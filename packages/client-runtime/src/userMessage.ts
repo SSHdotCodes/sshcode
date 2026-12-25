@@ -20,6 +20,13 @@ export function senderLabelField(item: {
 const LEGACY_AUTOMATION_PREFIX = /^\[Triggered by schedule task: [^\r\n]+\]\r?\n\r?\n/;
 const LEGACY_AUTOMATION_MESSAGE_ID = /^scheduled-task-message:(.+):\d+:(?:scheduled|manual)$/;
 
+/** The words of a message as the user typed them: none when only files were sent. */
+export const typedMessageText = (
+  text: string,
+  attachments: ReadonlyArray<unknown> | undefined,
+): string =>
+  (attachments?.length ?? 0) > 0 && text.trim() === ATTACHMENT_ONLY_BOOTSTRAP_PROMPT ? "" : text;
+
 /**
  * Text and sender label for a user-role message. Older scheduled messages
  * stored their attribution in the prompt itself. Attachment-only bootstrap
@@ -49,11 +56,7 @@ export function resolveUserMessagePresentation(message: {
   if (message.linkedPeer !== undefined || message.senderLabel !== undefined) {
     return { text: message.text, attribution: "agent", scheduledTaskId: undefined };
   }
-  const text =
-    (message.attachments?.length ?? 0) > 0 &&
-    message.text.trim() === ATTACHMENT_ONLY_BOOTSTRAP_PROMPT
-      ? ""
-      : message.text;
+  const text = typedMessageText(message.text, message.attachments);
   if (message.scheduledTaskId !== undefined) {
     return {
       text,

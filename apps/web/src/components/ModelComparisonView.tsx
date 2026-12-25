@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { usePrivacyLabel } from "../hooks/usePrivacyMode";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import {
   AuthOrchestrationOperateScope,
@@ -12,7 +13,7 @@ import {
 } from "@t3tools/contracts";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
-import { sendComparisonFollowUp } from "@t3tools/client-runtime/state/model-comparison";
+import { comparisonMemberStatus } from "@t3tools/client-runtime/state/model-comparison";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { useThreadShells, useServerConfigs, useThreadProjection } from "../state/entities";
 import { serverEnvironment } from "../state/server";
@@ -22,7 +23,7 @@ import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useEnvironmentScope } from "../state/session";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { buildThreadRouteParams } from "../threadRoutes";
-import { newMessageId } from "../lib/utils";
+import { everySecond } from "../lib/everySecond";
 import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import {
   deriveLatestContextWindowSnapshot,
@@ -32,7 +33,11 @@ import { formatContextWindowCost } from "./chat/ContextWindowMeter.logic";
 import { isElectron } from "../env";
 import { WorkspacePageHeader } from "./WorkspacePageHeader";
 import ChatView from "./ChatView";
-import { comparisonModelPresentation } from "./ModelComparisonView.logic";
+import {
+  comparisonModelPresentation,
+  sendFollowUpToCompared,
+  useComparisonFollowUps,
+} from "./ModelComparisonView.logic";
 import { useEnvironmentSettings } from "../hooks/useSettings";
 import { Badge } from "./ui/badge";
 import { TraitsSpeedIcon } from "./chat/TraitsSpeed";
@@ -57,7 +62,7 @@ function ComparisonModelLabel({
     <div className="flex min-w-0 flex-wrap items-center gap-1.5">
       <span className="truncate font-medium">{display.name}</span>
       {display.traits?.label && provider ? (
-        <Badge variant="outline" size="sm" aria-label={display.traits.label}>
+        <Badge role="img" variant="outline" size="sm" aria-label={display.traits.label}>
           {display.traits.beforeSpeed}
           {display.traits.speedIcon ? (
             <TraitsSpeedIcon
@@ -93,8 +98,7 @@ function MemberStatus({ thread }: { thread: EnvironmentThreadShell }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!working) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
+    return everySecond(() => setNow(Date.now()));
   }, [working]);
   const start = run?.startedAt ?? run?.requestedAt;
   const elapsed = start
@@ -105,15 +109,9 @@ function MemberStatus({ thread }: { thread: EnvironmentThreadShell }) {
         ),
       )
     : null;
-  const status =
-    thread.hasPendingApprovals || thread.hasPendingUserInput || thread.pendingSubagentRequest
-      ? "Needs you"
-      : thread.runtime?.status && thread.runtime.status !== "idle"
-        ? thread.runtime.status
-        : (run?.status ?? "Ready");
   return (
     <span>
-      {status}
+      {comparisonMemberStatus(thread)}
       {usage ? ` · ${usage.usedTokens.toLocaleString()} tokens` : ""}
       {usage?.cost ? ` · ${formatContextWindowCost(usage.cost)}` : ""}
       {elapsed === null ? "" : ` · ${Math.floor(elapsed / 60)}m ${elapsed % 60}s`}
@@ -129,6 +127,7 @@ export function ModelComparisonView({
   environmentId: EnvironmentId;
   comparison: ModelComparison;
 }) {
+  const title = usePrivacyLabel()("Chat", comparison.id, comparison.title);
   const threads = useThreadShells();
   const configs = useServerConfigs();
   const members = comparison.threadIds.flatMap((id) => {
@@ -147,63 +146,47 @@ export function ModelComparisonView({
   );
   const writePrompt = useComposerDraftStore((store) => store.setPrompt);
   const setPrompt = (text: string) => writePrompt(draftTarget, text);
-  const [busy, setBusy] = useState(false);
+  const [continuing, setContinuing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [retryIds, setRetryIds] = useState<ReadonlyArray<ThreadId> | null>(null);
-  const followUpBatch = useRef(
-    new Map<ThreadId, { messageId: ReturnType<typeof newMessageId>; createdAt: string }>(),
-  );
+  const followUp = useComparisonFollowUps((followUps) => followUps[draftTarget]);
+  const retry = followUp?.text === prompt.trim() ? followUp : undefined;
+  const busy = continuing || followUp?.sending === true;
   const submit = async () => {
-    if (busy || !canOperate || !prompt.trim()) return;
-    setBusy(true);
+    const text = prompt.trim();
+    if (busy || !canOperate || !text) return;
     setError(null);
-    const targets = retryIds ? members.filter((member) => retryIds.includes(member.id)) : members;
-    if (retryIds === null) {
-      const createdAt = new Date().toISOString();
-      followUpBatch.current = new Map(
-        targets.map((member) => [member.id, { messageId: newMessageId(), createdAt }]),
-      );
-    }
-    const results = await sendComparisonFollowUp(targets, async (member) => {
-      const submission = followUpBatch.current.get(member.id)!;
-      const result = await send({
-        environmentId,
-        input: {
-          threadId: member.id,
-          commandId: CommandId.make(`compare-follow-up:${submission.messageId}`),
-          message: {
-            messageId: submission.messageId,
-            role: "user",
-            text: prompt.trim(),
-            attachments: [],
+    const sent = await sendFollowUpToCompared({
+      key: draftTarget,
+      text,
+      members,
+      send: async (member, { messageId, createdAt }) => {
+        const result = await send({
+          environmentId,
+          input: {
+            threadId: member.id,
+            commandId: CommandId.make(`compare-follow-up:${messageId}`),
+            message: { messageId, role: "user", text, attachments: [] },
+            modelSelection: member.modelSelection,
+            runtimeMode: member.runtimeMode,
+            interactionMode: member.interactionMode,
+            dispatchMode: "queue",
+            createdAt,
           },
-          modelSelection: member.modelSelection,
-          runtimeMode: member.runtimeMode,
-          interactionMode: member.interactionMode,
-          dispatchMode: "queue",
-          createdAt: submission.createdAt,
-        },
-      });
-      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+        });
+        if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+      },
     });
-    const failed = results.filter((result) => result.error !== null);
-    setRetryIds(failed.length ? failed.map((result) => result.member.id) : null);
-    if (failed.length)
-      setError(
-        failed.map((result) => `${result.member.modelSelection.model}: ${result.error}`).join("\n"),
-      );
-    else setPrompt("");
-    setBusy(false);
+    if (sent) setPrompt("");
   };
   const continueWith = async (threadId: ThreadId) => {
     if (busy || !canOperate) return;
-    setBusy(true);
+    setContinuing(true);
     setError(null);
     const result = await update({
       environmentId,
       input: { action: "continue-comparison", comparisonId: comparison.id, threadId },
     });
-    setBusy(false);
+    setContinuing(false);
     if (result._tag === "Failure") {
       const failure = squashAtomCommandFailure(result);
       setError(failure instanceof Error ? failure.message : "Could not continue with this chat.");
@@ -227,7 +210,7 @@ export function ModelComparisonView({
       data-model-comparison={comparison.id}
     >
       <WorkspacePageHeader electron={isElectron} className="border-b text-sm font-medium">
-        <span className="truncate">Compare: {comparison.title}</span>
+        <span className="truncate">Compare: {title}</span>
       </WorkspacePageHeader>
       <div className="flex min-h-0 flex-1 snap-x overflow-x-auto">
         {members.map((member) => {
@@ -290,10 +273,7 @@ export function ModelComparisonView({
           placeholder="Follow up with all models…"
           value={prompt}
           disabled={busy || !canOperate}
-          onChange={(event) => {
-            setPrompt(event.target.value);
-            setRetryIds(null);
-          }}
+          onChange={(event) => setPrompt(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
               event.preventDefault();
@@ -301,9 +281,9 @@ export function ModelComparisonView({
             }
           }}
         />
-        {error ? (
+        {(error ?? retry?.error) ? (
           <p role="alert" className="whitespace-pre-wrap text-xs text-destructive">
-            {error}
+            {error ?? retry?.error}
           </p>
         ) : null}
         <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
@@ -313,7 +293,7 @@ export function ModelComparisonView({
             size="sm"
             disabled={busy || !canOperate || !prompt.trim() || members.length === 0}
           >
-            {busy ? "Working…" : retryIds ? `Retry ${retryIds.length}` : "Send to all"}
+            {busy ? "Working…" : retry ? `Try ${retry.missing.size} again` : "Send to all"}
           </Button>
         </div>
       </form>

@@ -218,6 +218,7 @@ it("restores the helper and answers its question inside the phone card", async (
       threadId: modelManagerTestThreadId,
       requestId: "models-question",
       answers: { next: "enable-id" },
+      resendAfterSocketLoss: true,
     },
   });
 });

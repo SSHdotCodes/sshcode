@@ -137,7 +137,8 @@ export const CursorDriver: ProviderDriver<
             new ProviderDriverError({
               driver: DRIVER_KIND,
               instanceId,
-              detail: "Could not open the Cursor credential store.",
+              detail:
+                "The saved Cursor sign-in could not be opened. Sign in again in Settings › Providers.",
               cause,
             }),
         ),
@@ -150,7 +151,9 @@ export const CursorDriver: ProviderDriver<
         store: credentials.store,
         credentialBinding: credentials.binding,
         onChanged: (signedIn): Effect.Effect<void, ProviderSetupError> =>
-          snapshot.refresh.pipe(
+          // A check still running used the earlier sign-in, so its answer must not be shared.
+          (snapshot.invalidate ?? Effect.void).pipe(
+            Effect.andThen(snapshot.refresh),
             Effect.flatMap((provider) =>
               !signedIn || provider.auth.status === "authenticated"
                 ? Effect.void
@@ -213,7 +216,7 @@ export const CursorDriver: ProviderDriver<
             new ProviderDriverError({
               driver: DRIVER_KIND,
               instanceId,
-              detail: "Failed to build Cursor orchestration adapter.",
+              detail: "SSHCode could not set up Cursor. It tries again by itself.",
               cause,
             }),
         ),
@@ -295,7 +298,7 @@ export const CursorDriver: ProviderDriver<
             new ProviderDriverError({
               driver: DRIVER_KIND,
               instanceId,
-              detail: "Failed to build Cursor snapshot.",
+              detail: "SSHCode could not set up Cursor. It tries again by itself.",
               cause,
             }),
         ),
@@ -323,7 +326,7 @@ export const CursorDriver: ProviderDriver<
                       new ProviderDriverError({
                         driver: DRIVER_KIND,
                         instanceId,
-                        detail: `Failed to discover Cursor skills for '${cwd}'`,
+                        detail: "The Cursor skills of this project could not be read. Try again.",
                         cause,
                       }),
                   ),

@@ -12,6 +12,7 @@ import * as PlatformError from "effect/PlatformError";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { commandInFolder } from "./signInCommand.ts";
 
 export interface CodexHomeLayout {
   readonly mode: "direct" | "authOverlay";
@@ -31,12 +32,16 @@ export const CODEX_KNOWN_SHARED_DIRECTORIES = [
   "cache",
   "logs",
   "mcp-oauth-locks",
+  "thread-writer-locks",
 ] as const;
 
 const KNOWN_SHARED_DIRECTORIES = CODEX_KNOWN_SHARED_DIRECTORIES;
 /** Entries a shadow home keeps as its own; every other entry links to the shared home. */
 export const CODEX_PRIVATE_ENTRY_NAMES: ReadonlySet<string> = new Set([
   "auth.json",
+  // Codex makes these locks beside each home's own auth.json.
+  "auth.lock",
+  "auth.json.lock",
   "models_cache.json",
 ]);
 const PRIVATE_ENTRY_NAMES = CODEX_PRIVATE_ENTRY_NAMES;
@@ -95,7 +100,14 @@ export function withCodexSqliteHome(
 }
 // Codex creates these runtime locks itself when it starts in a shadow home before the shared
 // home has one. They guard shared state, so a local copy is replaced with the shared link.
-const REPLACEABLE_SHARED_RUNTIME_ENTRIES = new Set(["mcp-oauth-locks", ".sqlite-maintenance.lock"]);
+const REPLACEABLE_SHARED_RUNTIME_ENTRIES = new Set([
+  "mcp-oauth-locks",
+  ".sqlite-maintenance.lock",
+  "thread-writer-locks",
+]);
+// A second copy of these would split the two accounts' chats or settings, so it is refused. Any
+// other file may differ: new releases of Codex keep adding their own to both homes.
+const MUST_BE_SHARED = new Set<string>([...KNOWN_SHARED_DIRECTORIES, "config.toml", "AGENTS.md"]);
 
 function resolveHomePath(path: Path.Path, home: string, value: string | undefined): string {
   const expanded =
@@ -128,6 +140,18 @@ export const resolveCodexHomeLayout = Effect.fn("resolveCodexHomeLayout")(functi
   };
 });
 
+/** Signs the account whose login is in `folder` in again; a terminal's own Codex uses `~/.codex`. */
+export const codexSignInCommand = Effect.fn("codexSignInCommand")(function* (folder: string) {
+  const path = yield* Path.Path;
+  const usual = path.join(yield* HostProcess.HomeDirectory, ".codex");
+  return commandInFolder(
+    "CODEX_HOME",
+    path.resolve(folder) === usual ? undefined : folder,
+    "codex login",
+    yield* HostProcess.Platform,
+  );
+});
+
 const CodexShadowHomeContext = {
   sharedHomePath: Schema.String,
   effectiveHomePath: Schema.String,
@@ -145,8 +169,7 @@ export class CodexShadowHomeFileSystemError extends Schema.TaggedError<CodexShad
   },
 ) {
   override get message(): string {
-    const target = this.targetPath === undefined ? "" : ` to '${this.targetPath}'`;
-    return `Codex shadow home filesystem operation '${this.operation}' failed for '${this.path}'${target}.`;
+    return `The shadow home of this Codex account could not be set up at '${this.path}'. Check that this folder can be written to.`;
   }
 }
 
@@ -155,7 +178,7 @@ export class CodexShadowHomePathConflictError extends Schema.TaggedError<CodexSh
   CodexShadowHomeContext,
 ) {
   override get message(): string {
-    return `Codex shadow home path '${this.effectiveHomePath}' must be different from the shared home path '${this.sharedHomePath}'.`;
+    return `The shadow home path and the CODEX_HOME path are the same folder ('${this.sharedHomePath}'). Change one of them.`;
   }
 }
 
@@ -169,7 +192,7 @@ export class CodexShadowHomeEntryConflictError extends Schema.TaggedError<CodexS
   },
 ) {
   override get message(): string {
-    return `Cannot create Codex shadow home entry '${this.entryName}' because '${this.linkPath}' already exists and is not a symlink.`;
+    return `'${this.linkPath}' is in the way: SSHCode needs a link to '${this.targetPath}' there. Move it somewhere else, then try again.`;
   }
 }
 
@@ -194,7 +217,7 @@ export class CodexShadowHomePrivateEntrySymlinkError extends Schema.TaggedError<
   },
 ) {
   override get message(): string {
-    return `Codex shadow home private entry '${this.entryName}' at '${this.path}' must be a real file, not a symlink.`;
+    return `'${this.path}' is a link, but this account needs its own file there. Remove the link, then sign in again.`;
   }
 }
 
@@ -320,6 +343,7 @@ const ensureSymlink = Effect.fn("CodexHomeLayout.ensureSymlink")(function* (inpu
 
   if (state._tag === "NotSymlink") {
     if (!REPLACEABLE_SHARED_RUNTIME_ENTRIES.has(input.entryName)) {
+      if (!MUST_BE_SHARED.has(input.entryName)) return;
       return yield* new CodexShadowHomeEntryConflictError({
         sharedHomePath: input.sharedHomePath,
         effectiveHomePath: input.effectiveHomePath,

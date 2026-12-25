@@ -26,14 +26,12 @@ const make = Effect.gen(function* () {
       SELECT thread_id, MIN(next_run_at) AS next_run_at
       FROM scheduled_tasks
       WHERE enabled = 1 AND thread_id IS NOT NULL AND next_run_at IS NOT NULL
-        AND CASE WHEN json_valid(schedule_json) THEN json_extract(schedule_json, '$.type') END
-          IN ('interval', 'fixed_time')
       GROUP BY thread_id
     `.pipe(
       Effect.mapError(
         (cause) =>
           new ScheduledTaskError({
-            message: "Could not read chat schedules.",
+            message: "The schedules could not be read. Try again.",
             cause,
           }),
       ),

@@ -404,6 +404,58 @@ describe("GitHubApi", () => {
     }).pipe(Effect.provide(layer));
   });
 
+  it.effect("reads GitHub's burst limit in a GraphQL answer as a rate limit", () => {
+    const { layer, requests } = harness(() =>
+      json(
+        {
+          errors: [
+            {
+              message:
+                "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
+            },
+          ],
+        },
+        { headers: { "x-ratelimit-remaining": "4200" } },
+      ),
+    );
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const api = yield* GitHubApi.GitHubApi;
+      const read = { host: "github.com", operation: "summary", query: "query { viewer { id } }" };
+      expect((yield* Effect.flip(api.graphql(read)))._tag).toBe("GitHubApiRateLimitError");
+      expect((yield* Effect.flip(api.graphql(read)))._tag).toBe(
+        "SourceControlRateLimitPausedError",
+      );
+      expect(requests).toHaveLength(1);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("does not wait for the hourly reset when only the burst limit was hit", () => {
+    const { layer } = harness(() =>
+      json(
+        { message: "You have exceeded a secondary rate limit." },
+        {
+          status: 403,
+          headers: {
+            "x-ratelimit-remaining": "4200",
+            "x-ratelimit-reset": String(Math.floor(NOW / 1000) + 3_000),
+          },
+        },
+      ),
+    );
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const api = yield* GitHubApi.GitHubApi;
+      const read = { host: "github.com", operation: "checks", path: "repos/acme/web/pulls/7" };
+      yield* Effect.flip(api.rest(read));
+      const paused = yield* Effect.flip(api.rest(read));
+      expect(paused).toMatchObject({
+        _tag: "SourceControlRateLimitPausedError",
+        retryAt: NOW + 60_000,
+      });
+    }).pipe(Effect.provide(layer));
+  });
+
   it.effect("maps REST 403 with an exhausted quota to a rate limit, and 304 to an answer", () => {
     let call = 0;
     const { layer } = harness(() =>

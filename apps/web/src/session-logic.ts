@@ -1,3 +1,4 @@
+import { planItemTime } from "@t3tools/client-runtime/state/proposed-plan";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
 import {
   ASSISTANT_TURN_FRAMING_NOTICE_PREFIX,
@@ -8,7 +9,7 @@ import {
   type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
-  type PlanId,
+  PROVIDER_WAIT_CODE,
   type RunId,
   type ToolActivitySurface,
   type ToolActivityIcon,
@@ -126,15 +127,6 @@ export interface ActivePlanState {
     readonly status: "pending" | "inProgress" | "completed";
     readonly durationMs?: number;
   }>;
-}
-
-export interface LatestProposedPlanState {
-  readonly id: PlanId;
-  readonly createdAt: string;
-  readonly updatedAt: string;
-  readonly runId: RunId | null;
-  readonly planMarkdown: string;
-  readonly status: OrchestrationV2PlanArtifact["status"];
 }
 
 export type TimelineAttempt = Pick<
@@ -311,51 +303,6 @@ export function deriveActivePlanState(
   };
 }
 
-function planItemTime(projection: OrchestrationV2ThreadProjection, planId: PlanId): string {
-  const item = projection.turnItems.findLast(
-    (candidate) =>
-      (candidate.type === "proposed_plan" || candidate.type === "todo_list") &&
-      candidate.planId === planId,
-  );
-  return DateTime.formatIso(item?.updatedAt ?? projection.updatedAt);
-}
-
-function toLatestProposedPlanState(
-  projection: OrchestrationV2ThreadProjection,
-  plan: Extract<OrchestrationV2PlanArtifact, { readonly kind: "proposed_plan" }>,
-): LatestProposedPlanState {
-  const updatedAt = planItemTime(projection, plan.id);
-  return {
-    id: plan.id,
-    createdAt: updatedAt,
-    updatedAt,
-    runId: plan.runId,
-    planMarkdown: plan.markdown,
-    status: plan.status,
-  };
-}
-
-export function findLatestProposedPlan(
-  projection: OrchestrationV2ThreadProjection | null,
-  latestRunId: RunId | string | null | undefined,
-): LatestProposedPlanState | null {
-  if (projection === null) return null;
-  const plans = projection.plans.filter((plan) => plan.kind === "proposed_plan");
-  const candidates = latestRunId ? plans.filter((plan) => plan.runId === latestRunId) : plans;
-  const plan = [...(candidates.length > 0 ? candidates : plans)]
-    .toSorted(
-      (left, right) =>
-        planItemTime(projection, left.id).localeCompare(planItemTime(projection, right.id)) ||
-        left.id.localeCompare(right.id),
-    )
-    .at(-1);
-  return plan === undefined ? null : toLatestProposedPlanState(projection, plan);
-}
-
-export function hasActionableProposedPlan(plan: LatestProposedPlanState | null): boolean {
-  return plan?.status === "active";
-}
-
 const STANDALONE_V2_ITEM_TYPES = new Set<OrchestrationV2ProjectedTurnItem["item"]["type"]>([
   "fork",
   "handoff",
@@ -517,7 +464,7 @@ function projectedWorkEntry(
         ...presentation,
         ...(item.failure.class === "usage_limit" && item.status !== "completed"
           ? { sourceActivityKind: "runtime.warning" }
-          : item.retry === undefined
+          : item.retry === undefined && item.failure.code !== PROVIDER_WAIT_CODE
             ? { sourceActivityKind: "runtime.error" }
             : {}),
         toolData: item,
@@ -1098,6 +1045,11 @@ function reuseTimelineEntries(
       )
   )
     return null;
+  // The row that resumes a cut turn takes the restart notice above it away.
+  if (appended) {
+    const resumed = resumedRestartNoticeIds(input.visibleTurnItems);
+    if (resumed.size > 0 && previous.entries.some((entry) => resumed.has(entry.id))) return null;
+  }
   const replacements = new Map<
     OrchestrationV2ProjectedTurnItem,
     OrchestrationV2ProjectedTurnItem

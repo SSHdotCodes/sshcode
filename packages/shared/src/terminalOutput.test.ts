@@ -12,6 +12,7 @@ import {
   terminalOutputTail,
   type TerminalOutputState,
 } from "./terminalOutput.ts";
+import { startCpuTimer } from "./testing/cpuTime.ts";
 
 function feed(chunks: ReadonlyArray<string>, maxChars?: number): TerminalOutputState {
   return chunks.reduce(
@@ -56,6 +57,20 @@ describe("appendTerminalOutput", () => {
     expect(plain("progress 100%\rdone\u001b[K")).toBe("done");
     expect(plain("abc\b\bX")).toBe("aXc");
     expect(plain("12345\u001b[3GX")).toBe("12X45");
+  });
+
+  it("leaves a blank where half of an emoji was overwritten or erased", () => {
+    expect(normalizeTerminalOutput("🚀 building\rx").text).toBe("x  building");
+    expect(normalizeTerminalOutput("ab🚀\r\u001b[3C\u001b[K").text).toBe("ab ");
+    // An emoji whose halves arrive in two chunks is whole again.
+    expect(feed(["12345\r\ud83d", "\ude80"]).text).toBe("🚀345");
+    // Also for a viewer that joins between the two.
+    const half = appendTerminalOutput(EMPTY_TERMINAL_OUTPUT, "\n\u001b7\u001b[A\u001b[J\ud83d");
+    expect(feed([terminalOutputResumeText(half), "\ude80"]).text).toBe("🚀");
+  });
+
+  it("does not take a program's keyboard mode ending for a cursor restore", () => {
+    expect(normalizeTerminalOutput("\u001b7one\ntwo\u001b[<u three").text).toBe("one\ntwo three");
   });
 
   it("treats CRLF as one newline even when the pair is split across chunks", () => {
@@ -154,6 +169,15 @@ describe("appendTerminalOutput edge cases from review", () => {
     expect(normalizeTerminalOutput("\u001b[38:2:0:255:0:0mR").text).toBe(red);
   });
 
+  it("reads curly underlines and underline colours without touching the text's own style", () => {
+    const shown = (codes: string) => normalizeTerminalOutput(`\u001b[31m\u001b[${codes}mR`).text;
+    expect(shown("4:3")).toBe("\u001b[0;4;31mR\u001b[0m");
+    expect(shown("4;4:0")).toBe("\u001b[0;31mR\u001b[0m");
+    for (const color of ["58;2;255;0;0", "58;5;1", "58:2::255:0:0", "58:5:1"]) {
+      expect(shown(color)).toBe("\u001b[0;31mR\u001b[0m");
+    }
+  });
+
   it("clears only scrollback on ESC[3J", () => {
     const lines = Array.from({ length: 70 }, (_, index) => `line ${index}`).join("\n");
     const state = feed([lines, "\u001b[3J"]);
@@ -184,6 +208,44 @@ describe("appendTerminalOutput edge cases from review", () => {
   });
 });
 
+describe("appendTerminalOutput with a program that draws a screen", () => {
+  // `watch -n1 'date +%s; echo hi'` as it writes to a pipe.
+  const watch = [
+    "\u001b[?1049h\u001b[22;0;0t\u001b[1;24r\u001b(B\u001b[m\u001b[H\u001b[2J",
+    "Every 1.0s: date\u001b[1;30Hhost: 14:57:37",
+    "\u001b[3;1H1798228657\r\u001b[4dhi\u001b[24;80H\u001b(B\u001b[m",
+    "\u001b[1;43H8\u001b[3;10H8\u001b[24;80H\u001b(B\u001b[m",
+  ].join("");
+  const frame = "Every 1.0s: date             host: 14:57:38\n\n1798228658\nhi";
+
+  it("keeps the header and every row where the program put it", () => {
+    expect(normalizeTerminalOutput(watch).text).toBe(frame);
+  });
+
+  it("goes on below the last picture once the program has ended", () => {
+    const ended = `${watch}\u001b[24;1H\u001b[?1049l\u001b[23;0;0t\r\u001b[?1l\u001b>done\n`;
+    expect(normalizeTerminalOutput(ended).text).toBe(`${frame}\ndone\n`);
+  });
+
+  it("keeps a cursor on a row without text through a split and a resync", () => {
+    const rest = "status\u001b[A\u001b[1Gup\u001b[Kx\n";
+    const whole = appendTerminalOutput(EMPTY_TERMINAL_OUTPUT, watch + rest);
+    const held = appendTerminalOutput(EMPTY_TERMINAL_OUTPUT, watch);
+    expect(appendTerminalOutput(held, rest).text).toBe(whole.text);
+    const resumed = appendTerminalOutput(EMPTY_TERMINAL_OUTPUT, terminalOutputResumeText(held));
+    expect(appendTerminalOutput(resumed, rest)).toEqual(whole);
+  });
+
+  it("erases on a row without text without changing the rows above", () => {
+    expect(normalizeTerminalOutput("a\nb\u001b[9;1H\u001b[K\u001b[J").text).toBe("a\nb");
+    expect(normalizeTerminalOutput("a\nb\u001b[9;1H\u001b[1J").text).toBe("\n");
+  });
+
+  it("takes a jump far down as the last line", () => {
+    expect(normalizeTerminalOutput("a\nb\u001b[999;999H\u001b[1GB").text).toBe("a\nB");
+  });
+});
+
 describe("appendTerminalOutput under adversarial output", () => {
   it("gives the same result however the output is split into chunks", () => {
     const input =
@@ -203,9 +265,9 @@ describe("appendTerminalOutput under adversarial output", () => {
     const chunk = Array.from({ length: 200_000 }, (_, index) =>
       index % 2 === 0 ? "\u001b[31mx" : "\u001b[32my",
     ).join("");
-    const started = performance.now();
+    const spent = startCpuTimer();
     const state = appendTerminalOutput(EMPTY_TERMINAL_OUTPUT, chunk);
-    expect(performance.now() - started).toBeLessThan(2_000);
+    expect(spent()).toBeLessThan(2_000);
     expect(terminalOutputPlainText(state.text).length).toBeLessThanOrEqual(64 * 1024);
   });
 

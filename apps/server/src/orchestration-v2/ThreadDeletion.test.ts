@@ -243,6 +243,26 @@ it.effect("queues provider and resource cleanup and preserves an earlier deletio
         },
         detectedPicture: { assetId: "detected-logo", mimeType: "image/svg+xml", color: null },
       },
+      // Detached before the delete, so only its provider thread still names it.
+      providerThreads: [
+        {
+          id: providerThreadId,
+          driver,
+          providerInstanceId,
+          providerSessionId: ProviderSessionId.make("session:delete-plan:detached"),
+          appThreadId: threadId,
+          ownerNodeId: null,
+          nativeThreadRef: null,
+          nativeConversationHeadRef: null,
+          status: "idle",
+          firstRunOrdinal: 1,
+          lastRunOrdinal: 1,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt,
+          updatedAt: createdAt,
+        },
+      ],
       providerSessions: ["running", "stopped", "error"].map((status) => ({
         id: ProviderSessionId.make(`session:delete-plan:${status}`),
         driver,
@@ -301,6 +321,12 @@ it.effect("queues provider and resource cleanup and preserves an earlier deletio
           type: "delegated-tasks.stop",
           reason: "Parent thread deleted.",
           deleteSubagentThreads: true,
+        },
+        {
+          type: "provider-session.detach",
+          providerSessionId: ProviderSessionId.make("session:delete-plan:detached"),
+          detail: "Thread deleted.",
+          revokeMcpCredential: true,
         },
         {
           type: "provider-session.detach",

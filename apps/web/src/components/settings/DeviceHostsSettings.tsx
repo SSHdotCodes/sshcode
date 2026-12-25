@@ -1,3 +1,4 @@
+import { usePrivateComputers } from "../../hooks/usePrivacyMode";
 import { DeviceToolVersions } from "../device/DeviceToolVersions";
 import { AuthSettingsWriteScope } from "@t3tools/contracts";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
@@ -17,13 +18,17 @@ import { SettingsRow } from "./settingsLayout";
 
 import { useSettingsScope } from "./SettingsScopeContext";
 import { toastManager } from "../ui/toast";
-import { updateDeviceHosts } from "./deviceHostsSettings.logic";
+import { requestConfirmDialog } from "../../confirmDialog";
+import { failedComputers, updateDeviceHosts } from "./deviceHostsSettings.logic";
 import { DeviceHostEditor } from "./DeviceHostEditor";
 import { useHostConnectionChecks } from "./useHostConnectionChecks";
 import { deviceHostConnectionKey } from "./deviceHostConnectionChecks";
 
 export function DeviceHostsSettings(props: { environmentId: EnvironmentId | null }) {
-  const { scope, environments, connectedEnvironments } = useSettingsScope();
+  const settingsScope = useSettingsScope();
+  const { scope } = settingsScope;
+  const environments = usePrivateComputers(settingsScope.environments);
+  const connectedEnvironments = usePrivateComputers(settingsScope.connectedEnvironments);
   const canConfigure = useEnvironmentScope(props.environmentId, AuthSettingsWriteScope);
   const projectScope = scope.kind === "project" || scope.kind === "checkout";
   const update = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
@@ -63,22 +68,27 @@ export function DeviceHostsSettings(props: { environmentId: EnvironmentId | null
           });
         }),
       );
-      const failed = environments.filter((_, index) => {
-        const result = results[index];
-        return result?.status !== "fulfilled" || result.value._tag === "Failure";
-      });
+      const failed = failedComputers(environments, results);
       if (failed.length === 0) {
         setEditing(null);
       } else {
         toastManager.add({
           type: "error",
           title: "Device hosts not saved on all computers",
-          description: `Could not update ${failed.map((environment) => environment.label).join(", ")}.`,
+          description: failed.join("\n"),
         });
       }
     } finally {
       setBusy(false);
     }
+  };
+  // One Remove reaches every selected computer, whichever name it stands under.
+  const removeHost = async (host: SshDeviceHostConfig) => {
+    const from = environments.map((environment) => environment.label).join(", ");
+    const message = `Remove ${host.label}?\nIts simulators and emulators are no longer available on ${from}.`;
+    const confirmed =
+      (await requestConfirmDialog(message, { variant: "destructive" })) ?? window.confirm(message);
+    if (confirmed) await save(host, true);
   };
   return (
     <SettingsRow
@@ -144,7 +154,7 @@ export function DeviceHostsSettings(props: { environmentId: EnvironmentId | null
                     setOriginalHost(host);
                     setEditing(host);
                   }}
-                  onRemove={(host) => void save(host, true)}
+                  onRemove={(host) => void removeHost(host)}
                 />
               </div>
             ))}
@@ -325,7 +335,7 @@ function DeviceHostList({
                   );
                 }}
               >
-                {retrying === host.id ? "Retrying…" : "Retry"}
+                {retrying === host.id ? "Trying again…" : "Try again"}
               </Button>
             ) : (
               <Button

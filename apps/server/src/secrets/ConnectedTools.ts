@@ -17,6 +17,7 @@ import { privateToolChat } from "../bots/botsRuntime.ts";
 import type { ApiKeyStore } from "./ApiKeyStore.ts";
 import { planTool, validateConnection, type Writer } from "./ApiKeyLedger.ts";
 import { argumentDigest, destinationMatches } from "./ToolDestination.ts";
+import { environmentReferenceNames } from "../mcp/mcpEnvironmentReferences.ts";
 
 type Access = Pick<ApiKeyStore["Service"], "peer" | "list" | "resolveTool" | "gate">;
 const encode = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
@@ -111,6 +112,82 @@ export const harnessEnvironment = (
     return result;
   }).pipe(Effect.orElseSucceed(() => environment));
 
+/** The keys the owner connected to a server, or "changed" when it is no longer what they approved. */
+const approvedConnections = Effect.fn("ConnectedTools.approvedConnections")(function* (
+  server: ResolvedMcpServer,
+  bindings: ReturnType<typeof connectionsFor>,
+) {
+  const hooks = bindings.filter(({ connection: c }) => c.tool === server.name);
+  const t = server.transport;
+  if (!hooks.length || (t.type !== "stdio" && t.oauth)) return undefined;
+  const command =
+    t.type === "stdio"
+      ? [
+          yield* Effect.tryPromise(() => NodeFSP.realpath(t.command)).pipe(
+            Effect.orElseSucceed(() => ""),
+          ),
+          ...t.args,
+        ]
+      : ["@sshcode-streamable-http", t.url];
+  const variables = new Set(hooks.map(({ connection }) => connection.variable));
+  const extra = (t.type === "stdio" ? t.env : t.headers).filter(
+    (e) => !variables.has(e.name.toUpperCase().replaceAll("-", "_")),
+  );
+  if (
+    variables.size !== hooks.length ||
+    extra.some((e) => "sensitive" in e && e.sensitive) ||
+    !hooks.every(({ connection, name }) => destinationMatches(connection, command, extra, name))
+  )
+    return "changed" as const;
+  return { hooks, command, extra };
+});
+
+/**
+ * Why saved keys keep these servers out of a chat, by server name. Ends a sentence that says the
+ * server is left out. Reads metadata only.
+ */
+export const missingKeyReasons = Effect.fn("ConnectedTools.missingKeyReasons")(function* (
+  servers: readonly ResolvedMcpServer[],
+  keys: Pick<Access, "peer" | "list"> | undefined,
+) {
+  const reasons = new Map<string, string>();
+  const named = servers.map((server) => ({
+    server,
+    wanted: environmentReferenceNames([server]).flatMap((name) =>
+      name.startsWith("key:") ? [name.slice("key:".length)] : [],
+    ),
+  }));
+  if (!keys?.peer) {
+    for (const { server, wanted } of named)
+      if (wanted.length)
+        reasons.set(
+          server.name,
+          "saved keys do not reach MCP servers here, so name an environment variable with ${NAME} instead",
+        );
+    return reasons;
+  }
+  const now = (yield* Clock.Clock).currentTimeMillisUnsafe();
+  const rows = yield* keys.list();
+  const bindings = connectionsFor(rows, keys.peer.machine, "mcp", now);
+  for (const { server, wanted } of named) {
+    const approved = yield* approvedConnections(server, bindings);
+    if (approved === "changed")
+      reasons.set(server.name, "its key is connected to another command, address or option");
+    else if (approved === undefined && wanted.length) {
+      const absent = wanted.find(
+        (name) => !rows.some((row) => row.name === name && isActiveRow(row, now)),
+      );
+      reasons.set(
+        server.name,
+        absent === undefined
+          ? `the key ${wanted[0]} is not connected to it. Ask an agent to connect it`
+          : `there is no key ${absent} for all chats`,
+      );
+    }
+  }
+  return reasons;
+});
+
 /** A provider receives a one-use stream handle. Only the owner-approved executable
  * and arguments (or HTTPS endpoint) may receive the corresponding credential. */
 export const connectedMcpServers = (
@@ -132,35 +209,14 @@ export const connectedMcpServers = (
     const { gate, resolveTool } = keys;
     const result: ResolvedMcpServer[] = [];
     for (const server of servers) {
-      const hooks = bindings.filter(({ connection: c }) => c.tool === server.name);
-      if (!hooks.length) {
+      const approved = yield* approvedConnections(server, bindings);
+      if (approved === undefined) {
         result.push(server);
         continue;
       }
+      if (approved === "changed") continue;
+      const { hooks, command, extra } = approved;
       const t = server.transport;
-      if (t.type !== "stdio" && t.oauth) {
-        result.push(server);
-        continue;
-      }
-      const command =
-        t.type === "stdio"
-          ? [
-              yield* Effect.tryPromise(() => NodeFSP.realpath(t.command)).pipe(
-                Effect.orElseSucceed(() => ""),
-              ),
-              ...t.args,
-            ]
-          : ["@sshcode-streamable-http", t.url];
-      const variables = new Set(hooks.map(({ connection }) => connection.variable));
-      if (variables.size !== hooks.length) continue;
-      const extra = (t.type === "stdio" ? t.env : t.headers).filter(
-        (e) => !variables.has(e.name.toUpperCase().replaceAll("-", "_")),
-      );
-      if (
-        extra.some((e) => "sensitive" in e && e.sensitive) ||
-        !hooks.every(({ connection, name }) => destinationMatches(connection, command, extra, name))
-      )
-        continue;
       const valid = (rows: readonly ApiKeyMetadata[]) => {
         const now = clock.currentTimeMillisUnsafe();
         return hooks.every(({ id, name, connection }) =>

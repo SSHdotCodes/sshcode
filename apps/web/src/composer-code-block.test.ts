@@ -213,7 +213,7 @@ describe("exitCodeBlockOnTrailingBlankLines", () => {
       plugins: [history({ newGroupDelay: COMPOSER_UNDO_GROUP_DELAY })],
     });
     const dispatch = (tr: Transaction) => {
-      previous = groupUndoByChangeKind(tr, previous);
+      previous = groupUndoByChangeKind(tr, previous, state.selection);
       state = state.apply(tr);
     };
     dispatch(state.tr.setSelection(TextSelection.atEnd(state.doc)));

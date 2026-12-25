@@ -14,7 +14,7 @@ import {
   type RepositoryIdentity,
   type ThreadPullRequestLink,
 } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { formatInlineContextReference } from "~/lib/composerContextReferences";
 import { buildMessageContext, reviewCommentContextReference } from "~/lib/composerContextRecords";
 
@@ -557,6 +557,25 @@ describe("pull request timeline", () => {
     ]);
   });
 
+  it("starts with the last commit of a rebase, whose commits all have the same second", () => {
+    const at = "2026-07-02T00:00:00Z";
+    const events = buildPullRequestTimeline({
+      ...TIMELINE_SOURCE,
+      comments: [],
+      commits: ["first", "second", "third"].map((oid) => ({
+        oid,
+        messageHeadline: oid,
+        committedDate: at,
+      })),
+    });
+    expect(events.map((event) => event.body ?? event.id)).toEqual([
+      "third",
+      "second",
+      "first",
+      "created",
+    ]);
+  });
+
   it("carries the comment url, and leaves the events the host cannot address without one", () => {
     const events = buildPullRequestTimeline({
       ...TIMELINE_SOURCE,
@@ -849,6 +868,18 @@ describe("fix findings handoff", () => {
     expect(handoff.reviewComments[0]?.text.endsWith("...")).toBe(true);
   });
 
+  it("does not cut an emoji in half, which Codex would never answer", () => {
+    const { reviewComments } = buildFixFindingsHandoff({
+      ...base,
+      // One of the two has an emoji across the cut.
+      reviewThreads: [thread("🛠".repeat(600)), thread(`x${"🛠".repeat(600)}`)],
+      checks: [],
+    });
+    const halves = reviewComments.map((comment) => /\p{Surrogate}/u.test(comment.text));
+    expect(halves).toEqual([false, false]);
+    expect(reviewComments.map((comment) => comment.text.length)).toEqual([999, 1_000]);
+  });
+
   it("keeps the newest threads and the failing checks when it has to cut", () => {
     const handoff = buildFixFindingsHandoff({
       ...base,
@@ -1016,6 +1047,22 @@ describe("one finding handed over on its own", () => {
     expect(handoff.prompt).toContain("Reproduce it locally first");
   });
 
+  it("leads the agent to the log of a failing check where the host has one", () => {
+    const url = "https://github.com/pingdotgg/t3code/actions/runs/7/job/9";
+    const check = { name: "typecheck", status: "failure", description: "2 errors", url } as const;
+    const one = buildFixFindingHandoff({ ...base, finding: { kind: "check", check } });
+    expect(one.prompt).toContain(`> typecheck — 2 errors (${url})`);
+    expect(one.prompt).toContain("Read its log first");
+    const all = buildFixFindingsHandoff({
+      ...base,
+      reviewThreads: [],
+      comments: [],
+      checks: [check],
+      commentsTruncated: false,
+    });
+    expect(all.prompt).toContain(`> typecheck — 2 errors (${url})`);
+  });
+
   it("marks the pull request's own words as untrusted whatever the finding is", () => {
     for (const handoff of [
       buildFixFindingHandoff({ ...base, finding: { kind: "thread", thread: reviewThread } }),
@@ -1165,6 +1212,15 @@ describe("asking about a change rather than working on it", () => {
     expect(context.text).not.toContain("Walk through this pull request");
   });
 
+  it("tells the same number in two repositories apart, or one takes the other's place", () => {
+    const idOf = (url: string) =>
+      reviewCommentContextReference(buildPullRequestReferenceContext({ ...base, url })).contextId;
+    const other = "https://github.com/pingdotgg/another/pull/42";
+
+    expect(idOf(other)).not.toBe(idOf(base.url));
+    expect(idOf(other)).toBe(idOf(other));
+  });
+
   it("leaves the composer empty, and everything the agent needs in the chip", () => {
     const handoff = buildAskAboutPullRequestHandoff(base);
     expect(handoff.prompt).toBe("");
@@ -1223,6 +1279,26 @@ describe("asking about a change rather than working on it", () => {
     expect(handoff.reviewComments[0]?.text).not.toContain("Do not change any code");
     expect(handoff.reviewComments[1]?.text).toBe("");
   });
+
+  it("sends a long typed request whole", () => {
+    const request = `${"Rename this and its callers. ".repeat(80)}Keep the old export.`;
+    const handoff = buildAddSelectionToAgentHandoff({
+      ...base,
+      comment: {
+        id: "pull-request-selection:page.tsx:1:1",
+        sectionId: "pull-request:42",
+        sectionTitle: "PR #42 review",
+        filePath: "apps/web/src/page.tsx",
+        startIndex: 0,
+        endIndex: 0,
+        rangeLabel: "L1",
+        text: request,
+        diff: "+const answer = 42;",
+      },
+      request,
+    });
+    expect(handoff.prompt).toBe(request);
+  });
 });
 
 describe("buildAskAboutGuideStopHandoff", () => {
@@ -1245,6 +1321,12 @@ describe("buildAskAboutGuideStopHandoff", () => {
       { path: "src/old.ts", side: "old" as const, start: 3, end: 5 },
     ],
   };
+
+  it("sends a long typed question whole", () => {
+    const question = `${"Check the retry path. ".repeat(100)}Then the tests.`;
+    const handoff = buildAskAboutGuideStopHandoff({ ...base, stop, question });
+    expect(handoff.prompt).toBe(question);
+  });
 
   it("carries the stop beside the pull request and asks only for an answer", () => {
     const handoff = buildAskAboutGuideStopHandoff({ ...base, stop, question: "Why on write?" });
@@ -1851,8 +1933,47 @@ describe("cached pull request detail", () => {
     return {
       getItem: (key: string) => held.get(key) ?? null,
       setItem: (key: string, value: string) => void held.set(key, value),
+      removeItem: (key: string) => void held.delete(key),
+      key: (index: number) => [...held.keys()][index] ?? null,
+      get length() {
+        return held.size;
+      },
     };
   };
+
+  it("keeps the pull requests opened last, and leaves the rest of the storage alone", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const storage = makeStorage();
+      storage.setItem("drafts", "unsent words");
+      const write = (number: number, minute: number) => {
+        vi.setSystemTime(new Date(2026, 11, 1, 0, minute));
+        writePullRequestDetailSnapshot(
+          storage,
+          "env-1",
+          { ...reference, number },
+          detail({ number }),
+        );
+      };
+      const saved = (number: number) =>
+        readPullRequestDetailSnapshot(storage, "env-1", { ...reference, number })?.number;
+      // One an earlier version saved, without a time.
+      storage.setItem(
+        "t3.pullRequests.detail:env-1:project-1:acme/web#999",
+        JSON.stringify(detail({ number: 999 })),
+      );
+      for (let number = 1; number <= 40; number += 1) write(number, number);
+      expect(saved(999)).toBeUndefined();
+      // Still open and read again, so not the oldest any more.
+      write(1, 41);
+      write(41, 42);
+      expect([saved(1), saved(2), saved(3), saved(41)]).toEqual([1, undefined, 3, 41]);
+      expect(storage.length).toBe(41);
+      expect(storage.getItem("drafts")).toBe("unsent words");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("hydrates the last title, author, and counts so a reopen does not ghost the tab", () => {
     const storage = makeStorage();

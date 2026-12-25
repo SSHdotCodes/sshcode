@@ -559,6 +559,7 @@ const makeStatusCheck = Effect.fnUntraced(function* (
     environment?: NodeJS.ProcessEnv;
     fallbackToken?: string;
     ownToken?: string;
+    version?: string;
     process?: Parameters<typeof fakeProbeQuery>[2];
   } = {},
 ) {
@@ -590,10 +591,30 @@ const makeStatusCheck = Effect.fnUntraced(function* (
     undefined,
     scopedLimitNames,
     undefined,
-    () => Effect.succeed(Result.succeed(Option.some({ code: 0, stdout: "2.1.330", stderr: "" }))),
+    () =>
+      Effect.succeed(
+        Result.succeed(Option.some({ code: 0, stdout: options.version ?? "2.1.330", stderr: "" })),
+      ),
   );
   return { check, query, homePath, scopedLimitNames };
 });
+
+it.effect("a Claude too old to answer says so instead of checking forever", () =>
+  Effect.gen(function* () {
+    const calls = {
+      initializationResult: () =>
+        Promise.reject(new Error("Claude Code process exited with code 1")),
+    };
+    const old = yield* (yield* makeStatusCheck(calls, { version: "1.0.100" })).check;
+    assert.equal(old.status, "error");
+    assert.isTrue(old.installed);
+    assert.match(old.message ?? "", /^Claude Code 1\.0\.100 is too old for SSHCode\. Update it/);
+    // A current version that gives no answer once is only checked again.
+    const current = yield* (yield* makeStatusCheck(calls)).check;
+    assert.equal(current.status, "warning");
+    assert.isTrue(current.refreshing);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
 it.effect.each([true, false])(
   "a missing login is superseded only by an endpoint response, fresh=%s",

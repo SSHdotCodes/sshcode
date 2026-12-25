@@ -1,4 +1,10 @@
-import { AuthFilesystemWriteScope, type EnvironmentId } from "@t3tools/contracts";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import {
+  AuthFilesystemWriteScope,
+  type EnvironmentId,
+  ProjectWriteFileError,
+} from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import { createRef, useEffect, useMemo } from "react";
 
 import { useConnectedEnvironmentIds } from "~/state/environments";
@@ -6,13 +12,21 @@ import { projectEnvironment } from "~/state/projects";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
 
+import { askWhichFileToKeep, withdrawFileQuestion } from "./askWhichFileToKeep";
 import { FileSaveCoordinator } from "./fileSaveCoordinator";
 import {
   confirmProjectFileQueryData,
+  getProjectFileBaseRevision,
   getUnsavedProjectFileQueryData,
+  rebaseProjectFileQueryData,
+  setProjectFileBase,
 } from "./projectFilesQueryState";
 
 const FILE_SAVE_DEBOUNCE_MS = 500;
+
+const isWriteFileError = Schema.is(ProjectWriteFileError);
+const isFileChanged = (error: unknown) =>
+  isWriteFileError(error) && error.failure === "file_changed";
 
 interface FileSaveOptions {
   environmentId: EnvironmentId;
@@ -35,20 +49,57 @@ export function useFileSaveCoordinator({
     return {
       change: (contents: string) => coordinatorRef.current?.change(contents),
       setup: () => {
+        const file = [environmentId, cwd, relativePath] as const;
+        let saved = "";
         const coordinator = new FileSaveCoordinator({
           debounceMs: FILE_SAVE_DEBOUNCE_MS,
           canPersist: () => readEnvironmentScope(environmentId, AuthFilesystemWriteScope),
           onPendingChange: (pending) => onPendingChange(relativePath, pending),
-          persist: (nextContents) =>
-            writeFile({
-              environmentId,
-              input: { cwd, relativePath, contents: nextContents, resendAfterSocketLoss: true },
-            }),
-          onConfirmed: (confirmedContents) =>
-            confirmProjectFileQueryData(environmentId, cwd, relativePath, confirmedContents),
+          persist: async (nextContents) => {
+            // The draft holds what a merge added, also after a save that failed with both changes.
+            let contents = getUnsavedProjectFileQueryData(...file)?.contents ?? nextContents;
+            for (;;) {
+              const ifRevision = getProjectFileBaseRevision(...file);
+              const result = await writeFile({
+                environmentId,
+                input: {
+                  cwd,
+                  relativePath,
+                  contents,
+                  ...(ifRevision === undefined ? {} : { ifRevision }),
+                  resendAfterSocketLoss: true,
+                },
+              });
+              if (result._tag === "Success") {
+                saved = contents;
+                withdrawFileQuestion(file);
+                setProjectFileBase(...file, contents, result.value?.revision);
+                return result;
+              }
+              if (!isFileChanged(squashAtomCommandFailure(result))) return result;
+              // An agent changed the file since it was read. Its change stays, and so does the edit.
+              const both = await rebaseProjectFileQueryData(...file);
+              if (both === null) return result;
+              if ("conflict" in both) {
+                askWhichFileToKeep(file, coordinator, both.conflict);
+                return result;
+              }
+              contents = both.contents;
+            }
+          },
+          onConfirmed: () => confirmProjectFileQueryData(...file, saved),
         });
         coordinatorRef.current = coordinator;
+        // The window is about to go, and the app waits a moment for what is still being saved.
+        const flush = (event: Event) => {
+          const saved = coordinator.flush();
+          if (event instanceof CustomEvent) event.detail?.waitUntil?.(saved);
+        };
+        window.addEventListener("t3code:flush-pending-storage", flush);
+        window.addEventListener("beforeunload", flush);
         return () => {
+          window.removeEventListener("t3code:flush-pending-storage", flush);
+          window.removeEventListener("beforeunload", flush);
           coordinatorRef.current = null;
           coordinator.dispose();
         };

@@ -1,3 +1,4 @@
+import { usePrivateComputers } from "../hooks/usePrivacyMode";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { useShortcutModifierState } from "~/shortcutModifierState";
 import type { PullRequestSpeedActionResult } from "~/components/pullRequest/PullRequestSpeedActions";
@@ -66,6 +67,7 @@ import {
   pullRequestDiffStatKey,
   pullRequestEntryKey,
   pullRequestEntryViewer,
+  pullRequestIdentityKey,
   rankPullRequestMatches,
   sortPullRequestGroups,
   pullRequestEnvironmentSetKey,
@@ -141,6 +143,7 @@ import { Button } from "../components/ui/button";
 import { Menu, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "../components/ui/menu";
 import { SidebarInset } from "../components/ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../components/ui/tooltip";
+import { useIsMobile } from "../hooks/useMediaQuery";
 import { useLiveRefresh } from "../hooks/useLiveRefresh";
 import { useOpenPanelPullRequestUrl } from "../hooks/useOpenPanelPullRequestUrl";
 import { writeTextToClipboard } from "../hooks/useCopyToClipboard";
@@ -307,8 +310,32 @@ function pullRequestSearchLabels(raw: unknown): Partial<Pick<PullRequestsSearch,
   return labels.length === 0 ? {} : { labels };
 }
 
+/**
+ * Every part the address may leave out. The router lays the validated search over the raw one, so
+ * a part missing from it would let through what the address says: a number, say, where the page
+ * wants text.
+ */
+const UNSET_SEARCH: object = {
+  sort: undefined,
+  repository: undefined,
+  number: undefined,
+  projectId: undefined,
+  environmentId: undefined,
+  host: undefined,
+  selectedProjectId: undefined,
+  selectedHost: undefined,
+  selectedEnvironmentId: undefined,
+  q: undefined,
+  draft: undefined,
+  review: undefined,
+  checks: undefined,
+  author: undefined,
+  labels: undefined,
+} satisfies Record<Exclude<keyof PullRequestsSearch, "involvement" | "state">, undefined>;
+
 export const Route = createFileRoute("/_chat/pull-requests")({
   validateSearch: (raw: Record<string, unknown>): PullRequestsSearch => ({
+    ...UNSET_SEARCH,
     involvement:
       raw.involvement === "reviewing" ||
       raw.involvement === "authored" ||
@@ -342,13 +369,10 @@ export const Route = createFileRoute("/_chat/pull-requests")({
     ...(typeof raw.selectedEnvironmentId === "string" && raw.selectedEnvironmentId
       ? { selectedEnvironmentId: raw.selectedEnvironmentId as EnvironmentId }
       : {}),
-    // Always an own key: the router lays this result over the parent route's unvalidated
-    // search, so leaving out a `q` the URL parser made a number would let the number through.
     // Truncating a URL query can leave the leading half of a surrogate pair at the cap.
-    q:
-      typeof raw.q === "string" && raw.q
-        ? raw.q.slice(0, 200).replace(/[\uD800-\uDBFF]$/u, "")
-        : undefined,
+    ...(typeof raw.q === "string" && raw.q
+      ? { q: raw.q.slice(0, 200).replace(/[\uD800-\uDBFF]$/u, "") }
+      : {}),
     ...(raw.draft === "only" || raw.draft === "hide" ? { draft: raw.draft } : {}),
     ...(raw.review === "approved" ||
     raw.review === "changes-requested" ||
@@ -376,7 +400,7 @@ function PullRequestsRouteView() {
     sort === "ready" || sort === "largest" || sort === "smallest" ? "eager" : "visible";
   const navigate = useNavigate({ from: Route.fullPath });
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
-  const { environments } = useEnvironments();
+  const environments = usePrivateComputers(useEnvironments().environments);
   // Every connected environment that has said it can list pull requests. Sorted, so the query
   // keys, the scope key and the stored snapshot all read the same whichever order the
   // connections happened to come up in.
@@ -964,6 +988,8 @@ function PullRequestsRouteView() {
   // What the reader just did to a row, shown before any host confirms it. A closed pull request
   // leaves an "open" list on the click; the reads that follow are slow, and until one lands the
   // row says what was asked of it. Cleared when a whole-page answer arrives after the action.
+  // Kept by pull request, not by row: every computer signed in to a host lists the same ones, and
+  // the copy from another computer must not step in for the one just closed.
   const [overrides, setOverrides] = useState<ReadonlyMap<string, PullRequestListOverride>>(
     () => new Map(),
   );
@@ -976,7 +1002,7 @@ function PullRequestsRouteView() {
     const token = ++overrideToken.current;
     const override = pullRequestOverrideAfterAction(entry, action, new Date(), token);
     if (override === null) return null;
-    setOverrides((current) => new Map(current).set(pullRequestEntryKey(entry), override));
+    setOverrides((current) => new Map(current).set(pullRequestIdentityKey(entry), override));
     return token;
   };
   /** A rollback for one write only: a later action's note over the same row is left alone. */
@@ -989,6 +1015,12 @@ function PullRequestsRouteView() {
       return next;
     });
   };
+  const forgetOverride = ({ host, repository, number }: PullRequestSurface) =>
+    setOverrides((current) => {
+      if (host === undefined) return current;
+      const next = new Map(current);
+      return next.delete(pullRequestIdentityKey({ host, repository, number })) ? next : current;
+    });
   /** The detail panel's own writes, by row, so its failure takes back its own note. */
   const detailOverrideTokens = useRef(new Map<string, number | null>());
   const speedActionRef = useRef<(result: PullRequestSpeedActionResult) => void>(() => {});
@@ -1181,7 +1213,7 @@ function PullRequestsRouteView() {
     // The host's word outranks the reader's, once it has actually said it: an override is
     // cleared by an answer that agrees with it, not by any answer that happens to land.
     setOverrides((current) =>
-      settlePullRequestOverrides(current, answered.entries, pullRequestEntryKey, Date.now()),
+      settlePullRequestOverrides(current, answered.entries, pullRequestIdentityKey, Date.now()),
     );
   }, [
     answered,
@@ -1573,7 +1605,7 @@ function PullRequestsRouteView() {
       const answered = applyPullRequestOverrides(
         group.entries.map((entry) => withDiffStat(entry, statsByRow)),
         overrides,
-        pullRequestEntryKey,
+        pullRequestIdentityKey,
         search.state,
       );
       // A row whose draft flag just changed has to pass the local filters again: a draft
@@ -1584,7 +1616,7 @@ function PullRequestsRouteView() {
           hasLocalFilters && overrides.size > 0
             ? answered.filter(
                 (entry) =>
-                  !overrides.has(pullRequestEntryKey(entry)) ||
+                  !overrides.has(pullRequestIdentityKey(entry)) ||
                   matchesPullRequestFilters(
                     entry,
                     localFilters,
@@ -1626,13 +1658,14 @@ function PullRequestsRouteView() {
     // Only from an answer to these filters. Rows carried over from the previous ones bring the
     // host summaries of the question they answered, and coming back from one host to all of them
     // would take the switcher's other hosts out of it on the strength of the narrowed answer.
-    if (answered === null) return;
+    // A continuation only asks the computers with more rows, so it knows only their hosts.
+    if (answered === null || sentCursors !== null) return;
     // An unfiltered response is the full set of hosts. A filtered one only seeds the switcher
     // when there is nothing to seed it with, which is a link that arrived already scoped.
     setHosts((previous) =>
       search.host === undefined || previous.length === 0 ? answered.providers : previous,
     );
-  }, [answered, search.host]);
+  }, [answered, search.host, sentCursors]);
   const showProvider = hosts.length > 1;
   const hostActionsOf = useMemo(() => pullRequestHostActions(hosts), [hosts]);
   const [closeSweepKeys, setCloseSweepKeys] = useState<ReadonlySet<string>>(() => new Set());
@@ -1764,16 +1797,27 @@ function PullRequestsRouteView() {
       environmentId,
       repository: search.repository,
       number: search.number,
-      projectId: selectedProject?.id,
+      // A tab is known by its project too. Named already while the projects are still arriving,
+      // so the same pull request does not open a second tab once they have.
+      projectId: selectedProject?.id ?? linkedProjectId,
       ...(selectedHost ? { host: selectedHost } : {}),
     };
-  }, [search.number, search.repository, selectedProject, selectedHost, selectedEnvironmentId]);
+  }, [
+    linkedProjectId,
+    search.number,
+    search.repository,
+    selectedProject,
+    selectedHost,
+    selectedEnvironmentId,
+  ]);
   const rightPanelAvailable = selectedPullRequestSurface !== null;
   // Maximized like the thread view's panel, with the list collapsing out of the way. Opening a
   // guide maximizes the panel for its wider layout; only the reader's own toggle restores it, so
   // switching tabs never resizes the page under them.
   const [maximized, setMaximized] = useState(false);
-  const rightPanelMaximized = rightPanelState.isOpen && maximized;
+  // On a narrow window the list beside the panel would be a strip too thin to read.
+  const isNarrow = useIsMobile();
+  const rightPanelMaximized = rightPanelState.isOpen && (maximized || isNarrow);
   // A closed panel reopens at its own size, as the thread view's does.
   if (!rightPanelState.isOpen && maximized) setMaximized(false);
   const toggleRightPanelMaximized = () => {
@@ -1917,7 +1961,7 @@ function PullRequestsRouteView() {
         className="absolute top-[var(--workspace-controls-top)] right-[var(--workspace-controls-right)] z-50 mr-px flex h-[var(--workspace-topbar-height)] items-center gap-1 [-webkit-app-region:no-drag]"
         data-workspace-titlebar-controls
       >
-        {rightPanelState.isOpen ? (
+        {rightPanelState.isOpen && !isNarrow ? (
           <RightPanelMaximizeControl
             maximized={rightPanelMaximized}
             onToggle={toggleRightPanelMaximized}
@@ -1933,6 +1977,11 @@ function PullRequestsRouteView() {
   // in its own words and is left to.
   const carriedToNothing =
     showingCarried && listQuery.isPending && shownCount === 0 && typedQuery.length === 0;
+  // A link can name the other computer that lists the same pull request, or spell it otherwise.
+  const selectedKey =
+    selected?.host === undefined
+      ? null
+      : pullRequestIdentityKey({ ...selected, host: selected.host });
   const listBody = (
     <>
       {!capabilityKnown ? (
@@ -1995,12 +2044,7 @@ function PullRequestsRouteView() {
                       typedParsed.text.length > 0 &&
                       scorePullRequestMatch(entry, typedParsed.text) <= MATCHED_ELSEWHERE_SCORE
                     }
-                    selected={
-                      selected?.environmentId === entry.environmentId &&
-                      selected.repository === entry.repository &&
-                      selected.host?.toLowerCase() === entry.host.toLowerCase() &&
-                      selected.number === entry.number
-                    }
+                    selected={selectedKey === pullRequestIdentityKey(entry)}
                     onSelect={selectEntry}
                     speedMode={speedMode}
                     hostActions={hostActionsOf(entry)}
@@ -2020,7 +2064,7 @@ function PullRequestsRouteView() {
         <div className="flex items-center justify-between gap-3 rounded-lg border border-warning/30 bg-warning-surface px-3 py-2 text-xs">
           <span>{listQuery.error} Showing the last pull requests loaded.</span>
           <Button size="xs" variant="outline" onClick={() => listQuery.refresh()}>
-            Retry
+            Try again
           </Button>
         </div>
       ) : null}
@@ -2245,7 +2289,7 @@ function PullRequestsRouteView() {
       (error) => {
         toastManager.add({
           type: "error",
-          title: "Failed to copy PR link",
+          title: "Could not copy PR link",
           description: error instanceof Error ? error.message : "An error occurred.",
         });
       },
@@ -2399,7 +2443,7 @@ function PullRequestsRouteView() {
                   acted !== undefined &&
                   pullRequestOverrideAfterAction(acted, action, new Date(), 0) !== null;
                 if (stateOnly) {
-                  const key = pullRequestEntryKey(acted);
+                  const key = pullRequestIdentityKey(acted);
                   // A merge is written on once the host has done it, since a host that only
                   // queues one leaves the pull request open; the rest go on as they are sent.
                   if (phase === "sent" && action !== "merge") {
@@ -2417,7 +2461,12 @@ function PullRequestsRouteView() {
                   }
                   return;
                 }
-                if (phase === "done") refreshListAndStats(undefined, panelEnvironmentId);
+                if (phase === "done") {
+                  // Closed a moment ago, the row has left every list by now. What was noted of
+                  // it then must not hide it when it is reopened.
+                  if (acted === undefined) forgetOverride(renderedPullRequestSurface);
+                  refreshListAndStats(undefined, panelEnvironmentId);
+                }
               }}
             />
           </RightPanelTabs>

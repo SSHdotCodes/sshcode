@@ -10,6 +10,10 @@ it("round-trips a registered OAuth client with a saved key reference", () => {
   expect(JSON.parse(mcpFormText(config.transport))).toEqual(source);
   expect(config.enabled).toBe(false);
 });
+it("says how long a name may be", () => {
+  expect(() => readMcpForm("n".repeat(49), '{"command":"fake"}', true)).toThrow(/48 characters/);
+  expect(readMcpForm("n".repeat(48), '{"command":"fake"}', true).enabled).toBe(true);
+});
 it("rejects reserved names and reports invalid credential fields without echoing them", () => {
   expect(() => readMcpForm("t3-code", '{"command":"fake"}', true)).toThrow(/reserves/);
   try {

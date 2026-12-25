@@ -206,7 +206,7 @@ export function computerUseChatStatus(
     return {
       kind: "controlling",
       label: "Controlling computer",
-      detail: `This thread is controlling ${status.owner.appId}.`,
+      detail: `This chat is controlling ${status.owner.appId}.`,
     };
   }
   if (status.queued.includes(threadId)) {
@@ -214,15 +214,15 @@ export function computerUseChatStatus(
       kind: "queued",
       label: "Computer queued",
       detail: status.owner
-        ? `This thread is waiting for control from another thread using ${status.owner.appId}.`
-        : "This thread is waiting for computer control.",
+        ? `This chat is waiting for another chat that is using ${status.owner.appId}.`
+        : "This chat is waiting for computer control.",
     };
   }
   if (status.owner) {
     return {
       kind: "busy",
       label: "Computer in use",
-      detail: `Another thread is controlling ${status.owner.appId}.`,
+      detail: `Another chat is controlling ${status.owner.appId}.`,
     };
   }
   const readiness = computerUseReadiness(status);
@@ -248,18 +248,16 @@ export function computerUseChatStatus(
 
 export function computerUseControllerSummary(status: ComputerUseStatus): string {
   if (status.paused) {
-    return status.owner
-      ? `Agent access paused · Thread ${status.owner.threadId} · ${status.owner.appId}`
-      : "Agent access paused";
+    return status.owner ? `Agent access paused · ${status.owner.appId}` : "Agent access paused";
   }
   if (status.owner) {
     const queued =
       status.queued.length > 0
-        ? ` · ${status.queued.length} ${status.queued.length === 1 ? "thread" : "threads"} queued`
+        ? ` · ${status.queued.length} ${status.queued.length === 1 ? "chat" : "chats"} queued`
         : "";
-    return `Thread ${status.owner.threadId} · ${status.owner.appId}${queued}`;
+    return `A chat is using ${status.owner.appId}${queued}`;
   }
   return status.queued.length > 0
-    ? `${status.queued.length} ${status.queued.length === 1 ? "thread" : "threads"} queued`
+    ? `${status.queued.length} ${status.queued.length === 1 ? "chat" : "chats"} queued`
     : "No active controller";
 }

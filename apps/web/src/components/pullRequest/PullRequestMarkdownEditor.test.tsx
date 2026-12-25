@@ -3,6 +3,8 @@ import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
+const confirm = vi.hoisted(() => vi.fn<() => Promise<boolean>>());
+vi.mock("~/confirmDialog", () => ({ requestConfirmDialog: confirm }));
 const permissions = vi.hoisted(() => ({
   allowed: new Set<string>(),
   listeners: new Set<() => void>(),
@@ -30,6 +32,7 @@ vi.mock("../ui/textarea", () => ({ Textarea: "textarea" }));
 vi.mock("../ui/toggle-group", () => ({ Toggle: "button", ToggleGroup: "div" }));
 vi.mock("./PullRequestMarkdown", () => ({ PullRequestMarkdown: "article" }));
 
+import { dropPullRequestEdit } from "./pullRequestEdits";
 import { PullRequestMarkdownEditor } from "./PullRequestMarkdownEditor";
 
 const primary = EnvironmentId.make("primary");
@@ -49,6 +52,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   await act(() => renderer?.unmount());
+  dropPullRequestEdit("description");
   vi.unstubAllGlobals();
 });
 
@@ -56,6 +60,7 @@ async function openEditor(options?: { value?: string; allowEmpty?: boolean }) {
   await act(() => {
     renderer = create(
       <PullRequestMarkdownEditor
+        editKey="description"
         value={options?.value ?? "Original description"}
         cwd="/repo"
         environmentId={secondary}
@@ -145,4 +150,29 @@ it("keeps cancelling a local edit available without a write grant", async () => 
 
   expect(onCancel).toHaveBeenCalledOnce();
   expect(onSave).not.toHaveBeenCalled();
+});
+
+it("asks before Escape throws away what was typed", async () => {
+  await openEditor();
+  const box = () => renderer!.root.findByType("textarea");
+  const escape = () => {
+    const event = { key: "Escape", nativeEvent: {}, preventDefault() {}, stopPropagation() {} };
+    return act(async () => renderer!.root.findByType("div").props.onKeyDown(event));
+  };
+  await act(() => box().props.onChange({ target: { value: "Rewritten" } }));
+
+  confirm.mockResolvedValue(false);
+  await escape();
+  expect(onCancel).not.toHaveBeenCalled();
+  expect(box().props.value).toBe("Rewritten");
+
+  confirm.mockResolvedValue(true);
+  await escape();
+  expect(onCancel).toHaveBeenCalledOnce();
+
+  // Nothing typed, nothing to ask.
+  confirm.mockClear();
+  await escape();
+  expect(confirm).not.toHaveBeenCalled();
+  expect(onCancel).toHaveBeenCalledTimes(2);
 });

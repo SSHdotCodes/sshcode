@@ -97,6 +97,7 @@ function ReplaceCredentialDialog(props: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const inFlight = useRef(false);
+  // False once closed, replaced by newer work, or while its chat is hidden: nothing is sent then.
   const active = useRef(true);
   const inputId = useId();
   useEffect(() => {
@@ -123,7 +124,7 @@ function ReplaceCredentialDialog(props: {
           input: { credentialRef: props.recovery.credentialRef, value: value.trim() },
         });
         if (result._tag !== "Success") {
-          if (active.current) setError("Could not save the API key. Try again.");
+          setError("Could not save the API key. Try again.");
           return;
         }
         keySaved = true;
@@ -148,19 +149,19 @@ function ReplaceCredentialDialog(props: {
           },
         });
       });
-      if (!active.current) return;
-      if (result._tag === "Success") close();
-      else setError("Key saved. Could not retry. Try again.");
+      if (result._tag !== "Success")
+        setError("The key is saved, but the message was not sent again. Try again.");
+      // Closed by hand, it may have been opened again since.
+      else if (active.current) close();
     } catch {
-      if (active.current)
-        setError(
-          keySaved
-            ? "Key saved. Could not retry. Try again."
-            : "Could not save the API key. Try again.",
-        );
+      setError(
+        keySaved
+          ? "The key is saved, but the message was not sent again. Try again."
+          : "Could not save the API key. Try again.",
+      );
     } finally {
       inFlight.current = false;
-      if (active.current) setBusy(false);
+      setBusy(false);
     }
   };
 
@@ -235,7 +236,13 @@ function ReplaceCredentialDialog(props: {
               Cancel
             </Button>
             <Button type="submit" disabled={busy || (!saved && !value.trim())}>
-              {busy ? (saved ? "Retrying…" : "Saving…") : saved ? "Retry" : "Save and retry"}
+              {busy
+                ? saved
+                  ? "Sending again…"
+                  : "Saving…"
+                : saved
+                  ? "Try again"
+                  : "Save and try again"}
             </Button>
           </DialogFooter>
         </form>

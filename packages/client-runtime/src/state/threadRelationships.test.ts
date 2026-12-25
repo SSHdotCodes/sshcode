@@ -472,6 +472,31 @@ describe("thread relationships", () => {
     },
   );
 
+  it("shows a subagent whose failed try is followed by another one by itself as running", () => {
+    const parent = ThreadId.make("thread-parent");
+    const child = ThreadId.make("thread-child");
+    for (const subagents of [[], [{ childThreadId: child, status: "failed" }]]) {
+      const graph = deriveThreadRelationshipGraph({
+        threads: [
+          { id: parent, status: "completed", forkedFrom: null, lineage: { parentThreadId: null } },
+          {
+            id: child,
+            status: "failed",
+            providerRetryAt: "2026-08-01T11:03:00.000Z",
+            activityRunStatus: null,
+            latestRunId: "run-child",
+            forkedFrom: null,
+            lineage: { parentThreadId: parent, relationshipToParent: "subagent" },
+          },
+        ] as never,
+        projection: { thread: { id: parent }, subagents, contextTransfers: [] } as never,
+      });
+      const row = immediateThreadRelationships(graph, parent)[0]!;
+      expect(row.edge.status).toBe("running");
+      expect(threadRelationshipRowStatus(graph, row)).toBe("running");
+    }
+  });
+
   it("keeps the live shell when an archived snapshot contains the same thread id", () => {
     const parent = ThreadId.make("thread-parent");
     const staleParent = ThreadId.make("thread-stale-parent");

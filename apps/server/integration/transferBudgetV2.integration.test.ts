@@ -98,6 +98,10 @@ const layerPersistence = EventSink.layer.pipe(
   Layer.provideMerge(OrchestrationEventStore.layer),
   Layer.provideMerge(SqlitePersistence.layerMemory),
 );
+
+// Needs a process of its own: a server names chats whose rows changed since it started, and with
+// those of other test files among them a reconnect here gets a snapshot.
+
 // The facade's import/command paths are outside this measurement. Its reads and
 // stream delegate to the real SQL projection and event sink, as the runtime does.
 const layerManagement = Layer.unwrap(

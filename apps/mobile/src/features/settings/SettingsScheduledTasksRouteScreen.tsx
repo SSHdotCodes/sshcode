@@ -11,6 +11,7 @@ import {
 import { useAtomValue } from "@effect/atom-react";
 import {
   AuthOrchestrationOperateScope,
+  CommandId,
   resolveProjectProviderInstanceEnabled,
 } from "@t3tools/contracts";
 import { readEnvironmentScope } from "../../state/session";
@@ -57,6 +58,7 @@ import { NativeStackScreenOptions } from "../../native/StackHeader";
 import { useProjects, useEnvironmentServerConfig } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
+import { runScheduleOnce, sendOnce } from "../../state/sendOnce";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
 import { resolveNewTaskBranchLabel } from "../threads/new-task-context-presentation";
@@ -72,6 +74,7 @@ import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-en
 import {
   editDraft,
   scheduledTaskDefaultModel,
+  scheduledTaskDraftEnabled,
   scheduledTaskInput,
   type ScheduledTaskDraft as Draft,
 } from "./scheduledTaskDraft";
@@ -621,7 +624,12 @@ function TaskForm({
     // Lock before React renders, and keep successful creates locked until the form closes.
     submissionPending.current = true;
     setSaving(true);
-    const result = await upsert({ environmentId, input });
+    // An edit saves the same task however often it arrives; each new one would be another task.
+    const result = await (draft.task
+      ? upsert({ environmentId, input })
+      : sendOnce(["new scheduled task", environmentId, input], (id) =>
+          upsert({ environmentId, input: { ...input, commandId: CommandId.make(id) } }),
+        ));
     setSaving(false);
     if (result._tag === "Failure") {
       submissionPending.current = false;
@@ -1014,8 +1022,13 @@ function TaskForm({
           <Text className="min-w-0 flex-1 text-base text-foreground">Enabled</Text>
           <ThemedSwitch
             accessibilityLabel="Task enabled"
-            value={draft.enabled}
-            onValueChange={(enabled) => setDraft((current) => ({ ...current, enabled }))}
+            value={scheduledTaskDraftEnabled(
+              draft,
+              tasks.data?.tasks.find((task) => task.id === draft.task?.id),
+            )}
+            onValueChange={(enabled) =>
+              setDraft((current) => ({ ...current, enabled, enabledChosen: true }))
+            }
           />
         </View>
       </SettingsSection>
@@ -1187,7 +1200,7 @@ function EnvironmentTasks({
     if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
     const result =
       action === "run"
-        ? await runNow({ environmentId, input: { id: task.id } })
+        ? await runScheduleOnce(environmentId, task.id, (input) => runNow({ environmentId, input }))
         : action === "toggle"
           ? await setEnabled({ environmentId, input: { id: task.id, enabled: !task.enabled } })
           : await remove({ environmentId, input: { id: task.id } });

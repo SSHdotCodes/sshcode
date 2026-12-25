@@ -74,4 +74,39 @@ describe("useThreadSearch", () => {
       searchResults.failed = false;
     }
   });
+
+  it("keeps what was found on screen while the next letter is searched", () => {
+    const results: ThreadSearch[] = [];
+    const render = (query: string) => {
+      const element = <Probe query={query} onResult={(result) => results.push(result)} />;
+      act(() => {
+        if (renderer) renderer.update(element);
+        else renderer = create(element);
+      });
+      return results.at(-1)!;
+    };
+    const found = searchResults.matches;
+    render("link");
+    act(() => vi.advanceTimersByTime(75));
+    expect(results.at(-1)).toMatchObject({ matches: found, query: "link", isPending: false });
+    try {
+      expect(render("links")).toMatchObject({ matches: found, query: "link", isPending: true });
+      // The next search has begun and has nothing to show yet.
+      searchResults.matches = [];
+      searchResults.isLoading = true;
+      act(() => vi.advanceTimersByTime(75));
+      expect(results.at(-1)).toMatchObject({ matches: found, query: "link", isPending: true });
+      searchResults.isLoading = false;
+      expect(render("links")).toMatchObject({ matches: [], query: "links", isPending: false });
+      // A cleared field forgets the answer.
+      searchResults.matches = found;
+      render("links");
+      expect(render("")).toMatchObject({ matches: [], query: "" });
+      expect(render("lamp")).toMatchObject({ matches: [], query: "" });
+      expect(results.length).toBeLessThan(25);
+    } finally {
+      searchResults.matches = found;
+      searchResults.isLoading = false;
+    }
+  });
 });

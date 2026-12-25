@@ -17,6 +17,8 @@ import { projectEnvironment } from "~/state/projects";
 import { useProjectPathSearch } from "~/state/queries";
 import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
 
+import { mergeFileEdits } from "./mergeFileEdits";
+
 const EMPTY_PROJECT_FILE_PATH = "";
 const EMPTY_PROJECT_ENTRIES_QUERY_ATOM = Atom.make(
   AsyncResult.initial<ProjectListEntriesResult, never>(false),
@@ -24,6 +26,7 @@ const EMPTY_PROJECT_ENTRIES_QUERY_ATOM = Atom.make(
 const EMPTY_PROJECT_FILE_QUERY_ATOM = Atom.make(
   AsyncResult.initial<ProjectReadFileResult, never>(false),
 ).pipe(Atom.withLabel("project-file-query:empty"));
+const isProjectReadFileError = Schema.is(ProjectReadFileError);
 /** A pending in-app write to the file, overlaying the query until confirmed. */
 export function optimisticFileAtom(
   environmentId: EnvironmentId,
@@ -87,15 +90,115 @@ export function setProjectFileQueryData(
   if (!unsavedFileMounts.has(atom)) {
     unsavedFileMounts.set(atom, appAtomRegistry.mount(atom));
   }
+  const base =
+    appAtomRegistry.get(atom)?.base ??
+    Option.getOrUndefined(
+      AsyncResult.value(
+        appAtomRegistry.get(getProjectFileQueryAtom(environmentId, cwd, relativePath)),
+      ),
+    );
   appAtomRegistry.set(atom, {
     confirmedAgainst: undefined,
-    data: {
-      relativePath,
-      contents,
-      byteLength: new TextEncoder().encode(contents).byteLength,
-      truncated: false,
-    },
+    data: wholeFile(relativePath, contents),
+    base,
   });
+}
+
+function wholeFile(relativePath: string, contents: string): ProjectReadFileResult {
+  return {
+    relativePath,
+    contents,
+    byteLength: new TextEncoder().encode(contents).byteLength,
+    truncated: false,
+  };
+}
+
+/** The revision an unsaved edit was made on. Older servers do not name one. */
+export function getProjectFileBaseRevision(
+  environmentId: EnvironmentId,
+  cwd: string,
+  relativePath: string,
+): string | undefined {
+  return appAtomRegistry.get(optimisticFileAtom(environmentId, cwd, relativePath))?.base?.revision;
+}
+
+/** `contents` are on disk now, so later edits build on them, also ones made while they were saved. */
+export function setProjectFileBase(
+  environmentId: EnvironmentId,
+  cwd: string,
+  relativePath: string,
+  contents: string,
+  revision: string | undefined,
+): void {
+  const atom = optimisticFileAtom(environmentId, cwd, relativePath);
+  const current = appAtomRegistry.get(atom);
+  if (!current) return;
+  const base = wholeFile(relativePath, contents);
+  appAtomRegistry.set(atom, {
+    ...current,
+    base: revision === undefined ? base : { ...base, revision },
+  });
+}
+
+async function readProjectFileAgain(
+  environmentId: EnvironmentId,
+  cwd: string,
+  relativePath: string,
+): Promise<ProjectReadFileResult | "gone" | null> {
+  const queryAtom = getProjectFileQueryAtom(environmentId, cwd, relativePath);
+  appAtomRegistry.refresh(queryAtom);
+  const result = await executeAtomQuery(appAtomRegistry, queryAtom, {
+    reportDefect: false,
+    reportFailure: false,
+  });
+  if (result._tag === "Success") return result.value;
+  return isProjectReadFileError(Cause.squash(result.cause)) ? "gone" : null;
+}
+
+/** Why only the person can say what becomes of an unsaved edit. */
+export type FileConflict = "sameLines" | "gone" | "tooLong";
+
+/**
+ * Moves an unsaved edit onto what the file holds now, and returns the contents to save, or what
+ * keeps the two apart. Null when that could not be read, so a later save has to find out.
+ */
+export async function rebaseProjectFileQueryData(
+  environmentId: EnvironmentId,
+  cwd: string,
+  relativePath: string,
+): Promise<{ readonly contents: string } | { readonly conflict: FileConflict } | null> {
+  const disk = await readProjectFileAgain(environmentId, cwd, relativePath);
+  const atom = optimisticFileAtom(environmentId, cwd, relativePath);
+  const current = appAtomRegistry.get(atom);
+  if (!current?.base || disk === null) return null;
+  if (disk === "gone") return { conflict: "gone" };
+  if (disk.truncated) return { conflict: "tooLong" };
+  const merged = mergeFileEdits(current.base.contents, current.data.contents, disk.contents);
+  if (merged === null) return { conflict: "sameLines" };
+  appAtomRegistry.set(atom, {
+    confirmedAgainst: undefined,
+    data: wholeFile(relativePath, merged),
+    base: disk,
+  });
+  return { contents: merged };
+}
+
+/** The person chose their edit over the change on disk; returns the contents to save over it. */
+export async function keepProjectFileQueryData(
+  environmentId: EnvironmentId,
+  cwd: string,
+  relativePath: string,
+): Promise<string | null> {
+  const disk = await readProjectFileAgain(environmentId, cwd, relativePath);
+  const atom = optimisticFileAtom(environmentId, cwd, relativePath);
+  const current = appAtomRegistry.get(atom);
+  if (!current) return null;
+  appAtomRegistry.set(atom, {
+    ...current,
+    confirmedAgainst: undefined,
+    base: disk === null || disk === "gone" ? undefined : disk,
+  });
+  return current.data.contents;
 }
 
 export function getOptimisticProjectFileQueryData(
@@ -184,8 +287,6 @@ function errorMessage(cause: unknown): string | null {
   if (cause === null) return null;
   return cause instanceof Error ? cause.message : "Workspace query failed.";
 }
-
-const isProjectReadFileError = Schema.is(ProjectReadFileError);
 
 export function useProjectEntriesQuery(
   environmentId: EnvironmentId,

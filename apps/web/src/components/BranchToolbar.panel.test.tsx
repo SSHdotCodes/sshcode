@@ -9,11 +9,15 @@ const state = vi.hoisted(() => ({
   worktreePath: "/tmp/worktree" as string | null,
   showContextMenu: vi.fn().mockResolvedValue("copy-path"),
   writeTextToClipboard: vi.fn().mockResolvedValue(true),
+  privacy: false,
+  draft: null as object | null,
+  threads: [] as object[],
 }));
 
 vi.mock("../hooks/usePrivacyMode", () => ({
-  usePrivacyMode: () => false,
-  usePrivacyLabel: () => (_kind: unknown, _identity: string, label: string) => label,
+  usePrivacyMode: () => state.privacy,
+  usePrivacyLabel: () => (kind: string, _identity: string, label: string) =>
+    state.privacy ? `${kind} hidden` : label,
 }));
 vi.mock("../localApi", () => ({
   readLocalApi: () => ({ contextMenu: { show: state.showContextMenu } }),
@@ -24,13 +28,15 @@ vi.mock("../hooks/useCopyToClipboard", () => ({
 vi.mock("./BranchToolbarBranchSelector", () => ({ BranchToolbarBranchSelector: () => null }));
 vi.mock("../composerDraftStore", () => ({
   useComposerDraftStore: (select: (store: unknown) => unknown) =>
-    select({ getDraftThreadByRef: () => null, setDraftThreadContext: vi.fn() }),
+    select({ getDraftThreadByRef: () => state.draft, setDraftThreadContext: vi.fn() }),
 }));
 vi.mock("../state/entities", () => ({
   useThreadShellPart: (_ref: unknown, select: (shell: unknown) => unknown) =>
-    select({ environmentId: "local", projectId: "project", worktreePath: state.worktreePath }),
+    state.draft
+      ? null
+      : select({ environmentId: "local", projectId: "project", worktreePath: state.worktreePath }),
   useProject: () => ({ workspaceRoot: "/tmp/project" }),
-  useThreadShellsForProjectRefs: () => [],
+  useThreadShellsForProjectRefs: () => state.threads,
 }));
 
 import { BranchToolbar } from "./BranchToolbar";
@@ -68,6 +74,7 @@ it("keeps machine choices usable when the combined row's workspace is locked", a
     });
     const trigger = container.querySelector("button")!;
     expect(trigger.textContent).toBe("local");
+    expect(trigger.getAttribute("aria-label")).toBe("Run context: local, Worktree");
     expect(container.querySelectorAll("button")).toHaveLength(1);
     await act(async () => {
       trigger.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, ctrlKey: true }));
@@ -120,7 +127,7 @@ it.each([
       });
       const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
       await act(async () => {
-        container.querySelector('[aria-label="Run context"]')!.dispatchEvent(event);
+        container.querySelector('[aria-label^="Run context: "]')!.dispatchEvent(event);
       });
       expect(event.defaultPrevented).toBe(copiedPath !== null);
       if (copiedPath === null) {
@@ -137,3 +144,74 @@ it.each([
     }
   },
 );
+
+const computers = ["local", "remote"].map((id) => ({
+  environmentId: EnvironmentId.make(id),
+  projectId: ProjectId.make("project"),
+  label: id,
+  isPrimary: id === "local",
+  machine: "server" as const,
+}));
+
+async function openPanelMenu(
+  props: { envMode: "local" | "worktree"; showGitControls: boolean },
+  check: (row: HTMLElement, items: HTMLElement[]) => void,
+) {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  state.draft = { environmentId: "local", projectId: "project", worktreePath: null };
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <BranchToolbar
+          layout="panel"
+          panelSection="workspace"
+          environmentId={EnvironmentId.make("local")}
+          threadId={ThreadId.make("thread")}
+          envLocked={false}
+          startFromOrigin={false}
+          onStartFromOriginChange={vi.fn()}
+          onEnvModeChange={vi.fn()}
+          onEnvironmentChange={vi.fn()}
+          availableEnvironments={computers}
+          {...props}
+        />,
+      ),
+    );
+    const row = container.querySelector<HTMLElement>('[aria-label^="Run context: "]')!;
+    await act(async () => row.click());
+    check(row, [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')]);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    state.draft = null;
+    state.threads = [];
+    state.privacy = false;
+    vi.unstubAllGlobals();
+  }
+}
+
+it("promises no worktree in a folder without Git, where the chat starts in the folder itself", () =>
+  openPanelMenu({ envMode: "worktree", showGitControls: false }, (row, items) => {
+    expect(row.getAttribute("aria-label")).not.toContain("New worktree");
+    const worktree = items.find((item) => item.textContent === "New worktree")!;
+    expect(worktree.getAttribute("aria-checked")).toBe("false");
+    expect(worktree.getAttribute("aria-disabled")).toBe("true");
+    expect(
+      items.find((item) => item.textContent === "remote")!.getAttribute("aria-disabled"),
+    ).not.toBe("true");
+  }));
+
+it("names no branch of the previous worktree while names are hidden", () => {
+  state.threads = [
+    { branch: "secret-client", worktreePath: "/w/one", updatedAt: "2026-12-25T10:00:00.000Z" },
+  ];
+  state.privacy = true;
+  return openPanelMenu({ envMode: "local", showGitControls: true }, (_row, items) => {
+    expect(items.some((item) => item.textContent?.includes("Previous worktree"))).toBe(true);
+    expect(document.body.textContent).not.toContain("secret-client");
+    // MiddleTruncate splits a long name in two.
+    expect(document.body.innerHTML).not.toContain("secret-client");
+  });
+});

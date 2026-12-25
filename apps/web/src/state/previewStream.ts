@@ -14,16 +14,19 @@ import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentSession } from "./session";
 
 // Re-pairing changes the prepared connection, invalidating its cached ticket.
+const makePreviewStreamAccessAtom = (environmentId: EnvironmentId) =>
+  connectionAtomRuntime.atom((get) => {
+    const prepared = Option.getOrNull(
+      get(environmentSession.preparedConnectionValueAtom(environmentId)),
+    );
+    if (prepared === null) return Effect.never;
+    return resolveDeviceHubAccess({ prepared, hubBasePath: PREVIEW_STREAM_BASE_PATH });
+  });
 const previewStreamAccessAtom = Atom.family((environmentId: EnvironmentId) =>
-  connectionAtomRuntime
-    .atom((get) => {
-      const prepared = Option.getOrNull(
-        get(environmentSession.preparedConnectionValueAtom(environmentId)),
-      );
-      if (prepared === null) return Effect.never;
-      return resolveDeviceHubAccess({ prepared, hubBasePath: PREVIEW_STREAM_BASE_PATH });
-    })
-    .pipe(Atom.setIdleTTL(60_000), Atom.withLabel(`preview-stream-access:${environmentId}`)),
+  makePreviewStreamAccessAtom(environmentId).pipe(
+    Atom.setIdleTTL(60_000),
+    Atom.withLabel(`preview-stream-access:${environmentId}`),
+  ),
 );
 
 export function usePreviewStreamAccess(environmentId: EnvironmentId): DeviceHubAccess | null {
@@ -47,5 +50,17 @@ export function readPreviewStreamAccess(
       Effect.timeout("10 seconds"),
       Effect.orElseSucceed(() => null),
     ),
+  );
+}
+
+/**
+ * Access for one file sent to or saved from a page. The stream's own may have run out by then,
+ * and refreshing that would connect the stream again and close the page's file picker.
+ */
+export function mintPreviewStreamAccess(environmentId: EnvironmentId): Promise<DeviceHubAccess> {
+  return Effect.runPromise(
+    AtomRegistry.getResult(appAtomRegistry, makePreviewStreamAccessAtom(environmentId), {
+      suspendOnWaiting: true,
+    }).pipe(Effect.timeout("10 seconds")),
   );
 }

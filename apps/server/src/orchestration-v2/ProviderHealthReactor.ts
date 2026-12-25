@@ -6,12 +6,13 @@
  *
  * @module ProviderHealthReactor
  */
-import type {
-  OrchestrationV2DomainEvent,
-  OrchestrationV2Run,
-  ProviderInstanceId,
-  ServerProviderRecentFailure,
-  ServerProvider,
+import {
+  failureModels,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2Run,
+  type ProviderInstanceId,
+  type ServerProviderRecentFailure,
+  type ServerProvider,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -25,8 +26,10 @@ import {
 } from "@t3tools/provider-core/server/failure";
 
 import { usageLimitModelIds } from "@t3tools/shared/accountBalance";
+import { isRefusedKey } from "@t3tools/shared/refusedKey";
 
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import { hasKeyPerMaker, makerOf } from "../provider/keyPerMaker.ts";
 import { modelFailureMessage } from "../provider/modelFailures.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -60,6 +63,22 @@ function yearlessQuotaReset(message: string, occurredAt: number): number | undef
     }
   }
   return nearest;
+}
+
+/**
+ * The models that share the failed model's key, or undefined when every model does: one maker's
+ * refused key or empty balance leaves the program's other makers working.
+ */
+function modelsOfMaker(
+  provider: ServerProvider | undefined,
+  model: string | undefined,
+): ReadonlyArray<string> | undefined {
+  if (provider === undefined || model === undefined) return undefined;
+  const maker = makerOf(provider.driver, model);
+  if (maker === undefined) return undefined;
+  const slugs = provider.models.map(({ slug }) => slug);
+  const same = slugs.filter((slug) => makerOf(provider.driver, slug) === maker);
+  return same.length === slugs.length ? undefined : [...new Set([model, ...same])];
 }
 
 /**
@@ -106,6 +125,15 @@ export function providerHealthUpdate(
     (isModelGoneFailure(item.failure) || isModelUnusable(item.failure.message))
   )
     return null;
+  const ofMaker = modelsOfMaker(context?.provider, context?.model);
+  // The card is about the whole program, so it says whose key or balance this is.
+  const maker =
+    ofMaker === undefined || context?.model === undefined
+      ? undefined
+      : (context.provider?.models.find(({ slug }) => slug === context.model)?.subProvider ??
+        makerOf(context.provider?.driver, context.model));
+  const named = (words: string) =>
+    maker === undefined || words.length === 0 ? words : `${maker}: ${words}`;
   // A known reset keeps a quota error temporary. Bare 429/rate-limit failures
   // never imply exhausted credit. Reuse the adapters' account classifier.
   const outOfCredit =
@@ -119,14 +147,18 @@ export function providerHealthUpdate(
       failure: {
         kind: "billing_error",
         outOfCredit: true,
-        message:
+        message: named(
           message.length > 160 ? `${message.slice(0, 159)}…` : message || "Payment required.",
+        ),
         occurredAt: DateTime.formatIso(event.occurredAt),
+        ...(ofMaker === undefined ? {} : { onlyModels: ofMaker }),
       },
     };
   }
-  const accountReason = providerAccountFailureReason(kind);
-  const message = accountReason ?? shortMessage(item.failure.message);
+  const accountReason = providerAccountFailureReason(kind, item.failure);
+  const keyRefused =
+    kind === "authentication_error" && isRefusedKey(item.failure.message, item.failure.code);
+  const message = shortMessage(named(accountReason ?? item.failure.message));
   if (message.length === 0) return null;
   const occurredAt = DateTime.toEpochMillis(event.occurredAt);
   // Billing/plan changes are infrequent; sign-in and permissions can be fixed
@@ -165,15 +197,27 @@ export function providerHealthUpdate(
         )
       : undefined;
     if (modelSpecific && context.model !== undefined) modelIds ??= [context.model];
-  }
+  } else if (
+    // The plan lacks this one model; the account's others go on.
+    kind === "subscription_error" &&
+    context?.model !== undefined &&
+    /\bmodel/iu.test(`${item.failure.code ?? ""} ${item.failure.message}`.replaceAll("_", " "))
+  )
+    modelIds = [context.model];
+  modelIds ??= ofMaker;
   return {
     instanceId,
     failure: {
       kind,
+      ...(keyRefused ? { keyRefused } : {}),
       message,
       occurredAt: DateTime.formatIso(event.occurredAt),
       resetAt,
-      ...(modelIds === undefined ? {} : { modelIds }),
+      ...(modelIds === undefined
+        ? {}
+        : kind === "usage_limit"
+          ? { modelIds }
+          : { onlyModels: modelIds }),
     },
   };
 }
@@ -232,6 +276,20 @@ export function makeModelAvailabilityTracker() {
   });
 }
 
+/**
+ * Whether work that went well began before `failure`, and so says nothing about it. With many
+ * chats on one account, others still finish answers and commands after one is told of a limit.
+ */
+function beganBefore(
+  event: OrchestrationV2DomainEvent,
+  failure: ServerProviderRecentFailure | undefined,
+): boolean {
+  if (failure === undefined || (event.type !== "run.updated" && event.type !== "turn-item.updated"))
+    return false;
+  const { startedAt } = event.payload;
+  return startedAt != null && DateTime.toEpochMillis(startedAt) < Date.parse(failure.occurredAt);
+}
+
 const OUTPUT_REPORT_MS = 2_000;
 
 /**
@@ -285,12 +343,14 @@ export const layer = Layer.effectDiscard(
                 : runId === undefined || runId === null
                   ? undefined
                   : modelAvailability.modelOf(runId);
-            // Only a limit being recorded is worth a read of the chat's runs, once per failed
-            // run. Output never is: it streams, and a chat can hold thousands of runs. Output
-            // of a run not seen here leaves a scoped limit standing until its reset.
+            // Only a failure that may be about some models is worth a read of the chat's runs,
+            // once per failed run. Output never is: it streams, and a chat can hold thousands of
+            // runs. Output of a run not seen here leaves a scoped failure standing.
             if (
               model === undefined &&
-              update.failure?.kind === "usage_limit" &&
+              (update.failure?.kind === "usage_limit" ||
+                update.failure?.kind === "subscription_error" ||
+                (update.failure !== null && hasKeyPerMaker(provider?.driver))) &&
               runId !== undefined &&
               runId !== null &&
               !modelAvailability.hasRun(runId)
@@ -307,9 +367,7 @@ export const layer = Layer.effectDiscard(
               if (run !== undefined) model = modelAvailability.remember(run).model;
               else modelAvailability.rememberMissing(runId);
             }
-            if (update.failure?.kind === "usage_limit") {
-              update = providerHealthUpdate(event, { provider, model });
-            }
+            if (update.failure !== null) update = providerHealthUpdate(event, { provider, model });
             // Output on a healthy provider has nothing to clear; avoid a traced call per chunk.
             // Output on an unrelated model does not clear a scoped limit.
             if (
@@ -319,10 +377,13 @@ export const layer = Layer.effectDiscard(
                 provider !== undefined &&
                 provider.recentFailure === undefined
               ) &&
+              !(update.failure === null && beganBefore(event, provider?.recentFailure)) &&
               !(
                 update.failure === null &&
-                provider?.recentFailure?.modelIds !== undefined &&
-                (model === undefined || !provider.recentFailure.modelIds.includes(model))
+                provider?.recentFailure !== undefined &&
+                failureModels(provider.recentFailure) !== undefined &&
+                (model === undefined ||
+                  failureModels(provider.recentFailure)?.includes(model) !== true)
               )
             ) {
               yield* providers.setProviderRecentFailure(update);

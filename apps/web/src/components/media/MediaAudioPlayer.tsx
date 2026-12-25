@@ -24,12 +24,16 @@ export function MediaAudioPlayer(props: {
   readonly src: string | null;
   readonly label: string;
   readonly sourceFailed?: boolean | undefined;
+  /** The file's version: with it, a renewed link to the same file loads nothing again. */
+  readonly revision?: string | null | undefined;
   readonly copyMarkdown?: string | undefined;
   readonly onRetry?: (() => Promise<unknown>) | undefined;
   readonly actionsSource: MediaActionSource;
 }) {
   const media = useRef<HTMLMediaElement | null>(null);
-  const playback = useMediaSource(props.src, null, { failed: props.sourceFailed === true });
+  const playback = useMediaSource(props.src, props.revision ?? null, {
+    failed: props.sourceFailed === true,
+  });
   const { url, error, encrypted } = useEnvironmentObjectUrl(playback.src);
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -48,7 +52,7 @@ export function MediaAudioPlayer(props: {
     if (!element) return;
     const release = mediaDownloadRef(element);
     return () => {
-      if (playing === element) playing = null;
+      // `playing` stays: a recording goes on in a chat that is only hidden.
       media.current = null;
       release?.();
     };
@@ -91,7 +95,7 @@ export function MediaAudioPlayer(props: {
             </span>
             <Button size="sm" variant="secondary" disabled={retrying} onClick={() => void retry()}>
               <RotateCwIcon />
-              {retrying ? "Retrying…" : "Retry"}
+              {retrying ? "Trying again…" : "Try again"}
             </Button>
           </>
         ) : (
@@ -104,11 +108,18 @@ export function MediaAudioPlayer(props: {
                 preload="metadata"
                 className="hidden"
                 onLoadedMetadata={(event) => {
-                  setDuration(event.currentTarget.duration);
+                  const element = event.currentTarget;
+                  setDuration(element.duration);
+                  // Its link was renewed. The recording goes on from where it was.
+                  if (time > 0 && time < element.duration) element.currentTime = time;
                   playback.loaded();
                 }}
+                onEmptied={() => setIsPlaying(false)}
                 onDurationChange={(event) => setDuration(event.currentTarget.duration)}
-                onTimeUpdate={(event) => setTime(event.currentTarget.currentTime)}
+                onTimeUpdate={(event) => {
+                  // A new link first reports the start, before anything of it is loaded.
+                  if (event.currentTarget.readyState > 0) setTime(event.currentTarget.currentTime);
+                }}
                 onPlay={() => {
                   setIsPlaying(true);
                   playback.play();

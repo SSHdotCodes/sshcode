@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it, expect } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -13,6 +14,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as TeamBoardGit from "./TeamBoardGit.ts";
 import { overlapEdits } from "./model.ts";
+import { showSignatures } from "../testUtils/signedCommits.ts";
 
 const layer = TeamBoardGit.layer.pipe(
   Layer.provideMerge(GitVcsDriver.layer),
@@ -129,6 +131,30 @@ it.live("retains small hunks when a neighboring file exceeds the patch budget", 
       false,
     );
   }).pipe(Effect.provide(layer)),
+);
+
+it.live.each([
+  { name: "", relative: "false" },
+  // Git lists the paths of a diff or a log from the folder it runs in then.
+  { name: ", with diff.relative on", relative: "true" },
+])(
+  "finds the edited lines when the project is a folder inside its repository$name",
+  ({ relative }) =>
+    Effect.gen(function* () {
+      const { fs, path, cmd, board, lead } = yield* setup;
+      yield* cmd(lead, "config", "diff.relative", relative);
+      const project = path.join(lead, "packages", "app");
+      yield* fs.makeDirectory(project, { recursive: true });
+      yield* fs.writeFileString(path.join(project, "page.ts"), lines(64));
+      yield* cmd(lead, "add", "--all");
+      yield* cmd(lead, "commit", "-qm", "App");
+      const base = (yield* board.head(project))!;
+      yield* fs.writeFileString(path.join(project, "page.ts"), lines(64, { 10: "edit" }));
+      const edited = [{ path: "packages/app/page.ts", ranges: [{ start: 10, end: 10 }] }];
+      expect((yield* board.inspect(project, base))!.files).toEqual(edited);
+      yield* cmd(project, "commit", "-qam", "Edit");
+      expect((yield* board.inspect(project, base))!.files).toEqual(edited);
+    }).pipe(Effect.provide(layer)),
 );
 
 it.live("parses hunks with user diff.noprefix enabled", () =>
@@ -475,6 +501,19 @@ it.live("a hard reset to another branch's tip lists nothing from that branch", (
   }).pipe(Effect.provide(layer)),
 );
 
+it.live("a reset to before the base still lists the edits made there", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup;
+    const { fs, path, cmd, board, lead, worktree } = fixture;
+    yield* commitFiles(fixture, lead, ["later.ts"]);
+    const base = (yield* board.head(lead))!;
+    const sol = yield* worktree("sol");
+    yield* cmd(sol, "reset", "-q", "--hard", "HEAD~1");
+    yield* fs.writeFileString(path.join(sol, "small.ts"), lines(64, { 10: "sol edit" }));
+    expect(paths((yield* board.inspect(sol, base))!)).toEqual(["small.ts"]);
+  }).pipe(Effect.provide(layer)),
+);
+
 it.live(
   "merge rule: a file/directory clash conflicts, and each step merges onto the steps before it",
   () =>
@@ -538,4 +577,29 @@ it.live("checks a single handoff against the lead target and stops after its con
     yield* cmd(sol, "commit", "-qam", "Sol revised", "--amend");
     expect(yield* board.head(lead, "sol")).not.toBe(first);
   }).pipe(Effect.provide(layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "lists the files of signed commits where Git is set to show signatures",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const board = yield* TeamBoardGit.TeamBoardGit;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "board-signed-" });
+      const git = (args: ReadonlyArray<string>) =>
+        driver.execute({ operation: "test.teamBoard.signed", cwd, args });
+      yield* git(["init", "-q"]);
+      yield* git(["config", "user.name", "Fixture"]);
+      yield* git(["config", "user.email", "fixture@example.test"]);
+      yield* showSignatures(yield* fs.makeTempDirectoryScoped({ prefix: "board-signer-" }), git);
+      yield* git(["commit", "-S", "--allow-empty", "-m", "Baseline"]);
+      const base = (yield* board.head(cwd))!;
+      expect(yield* board.worktreeBase(cwd)).toBe(base);
+      yield* fs.writeFileString(path.join(cwd, "one.ts"), "one\n");
+      yield* git(["add", "--all"]);
+      yield* git(["commit", "-S", "-m", "One"]);
+      expect((yield* board.inspect(cwd, base))?.committed).toEqual(new Set(["one.ts"]));
+    }).pipe(Effect.provide(layer), Effect.scoped),
 );

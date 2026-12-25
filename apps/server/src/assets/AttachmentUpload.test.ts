@@ -366,6 +366,56 @@ describe("AttachmentUpload", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("continues a large upload that broke off when the rest of it still fits", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const sizeBytes = PROVIDER_SEND_TURN_MAX_FILE_BYTES + 1;
+      const heldBytes = sizeBytes - 3;
+      const disk = yield* Effect.promise(() => NodeFSP.statfs(config.attachmentsDir));
+      // Just enough for one upload when it started; what arrived since is on the disk.
+      let bavail = sizeBytes * 2 + 1024 ** 3;
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          vi
+            .spyOn(NodeFSP, "statfs")
+            .mockImplementation(() => Promise.resolve({ ...disk, bavail, bsize: 1 })),
+        ),
+        (statfs) => Effect.sync(() => statfs.mockRestore()),
+      );
+      const startAndHold = Effect.fn(function* (name: string) {
+        bavail = sizeBytes * 2 + 1024 ** 3;
+        const claims = yield* fileClaims(name, sizeBytes);
+        const sent = yield* Deferred.make<void>();
+        const request = yield* storeAttachmentUpload(
+          claims,
+          stalledBody(new Uint8Array(1), sent),
+          0,
+        ).pipe(Effect.forkScoped);
+        yield* Deferred.await(sent);
+        const part = NodeFS.readdirSync(config.attachmentsDir).find((entry) =>
+          entry.startsWith(claims.attachmentId),
+        );
+        // Grown without writing 50 MB.
+        NodeFS.truncateSync(NodePath.join(config.attachmentsDir, part!), heldBytes);
+        bavail -= heldBytes;
+        return { claims, request };
+      });
+
+      const broken = yield* startAndHold("broken.mp4");
+      yield* Fiber.interrupt(broken.request);
+      expect(yield* storeAttachmentUpload(broken.claims, new Uint8Array(3), heldBytes)).toEqual({
+        ok: true,
+      });
+
+      // The phone is back before the server can tell that its old connection is gone.
+      const stale = yield* startAndHold("stale.mp4");
+      expect(yield* storeAttachmentUpload(stale.claims, new Uint8Array(3), heldBytes)).toEqual({
+        ok: true,
+      });
+      expect(yield* Fiber.join(stale.request)).toMatchObject({ ok: false, status: 409 });
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("stores an original beside its sent copy and deletes both together", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;

@@ -21,4 +21,12 @@ describe("memoizeText", () => {
     for (const text of ["a", "b", "c", "c", "a"]) remembered(text);
     expect(compute.mock.calls.flat()).toEqual(["a", "b", "c", "a"]);
   });
+
+  it("holds no more than its characters, and never a text longer than that", () => {
+    const compute = vi.fn((text: string) => text);
+    const remembered = memoizeText(compute, 100, 6);
+    for (const text of ["aaa", "bbb", "aaa", "c", "bbb", "too long", "too long", "bbb"])
+      remembered(text);
+    expect(compute.mock.calls.flat()).toEqual(["aaa", "bbb", "c", "bbb", "too long", "too long"]);
+  });
 });

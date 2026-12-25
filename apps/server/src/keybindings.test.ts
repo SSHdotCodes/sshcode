@@ -223,7 +223,8 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
       assert.deepEqual(configState.issues, [
         {
           kind: "keybindings.malformed-config",
-          message: configState.issues[0]?.message ?? "",
+          message:
+            "keybindings.json is not a valid list, so the standard shortcuts are used. Open it and correct it.",
         },
       ]);
       assert.equal(yield* fs.readFileString(keybindingsConfigPath), "{ not-json");
@@ -257,12 +258,14 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
         {
           kind: "keybindings.invalid-entry",
           index: 2,
-          message: configState.issues[0]?.message ?? "",
+          message:
+            'The shortcut "mod+shift+d+o" in keybindings.json is not valid, so it was left out. Check its keys and its command.',
         },
         {
           kind: "keybindings.invalid-entry",
           index: 3,
-          message: configState.issues[1]?.message ?? "",
+          message:
+            'The shortcut "mod+x" in keybindings.json is not valid, so it was left out. Check its keys and its command.',
         },
       ]);
     }).pipe(Effect.provide(layerKeybindings())),
@@ -554,6 +557,39 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
     }).pipe(Effect.provide(layerKeybindings())),
   );
 
+  // Settings only knows what a rule means, so it names one in its own words.
+  it.effect("changes and removes a rule that the file spells differently", () =>
+    Effect.gen(function* () {
+      const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
+      const keybindings = yield* Keybindings.Keybindings;
+      const previousPrompt = Keybindings.DEFAULT_KEYBINDINGS.find(
+        (rule) => rule.command === "chat.previousPrompt",
+      )!;
+      yield* writeKeybindingsConfig(keybindingsConfigPath, [
+        previousPrompt,
+        { key: "Shift+Cmd+Escape", command: "terminal.toggle" },
+        { key: "cmd+escape", command: "terminal.toggle" },
+      ]);
+
+      const when = "(!terminalFocus && !previewFocus) && !modelPickerOpen";
+      yield* keybindings.upsertKeybindingRule({
+        key: "mod+alt+p",
+        command: "chat.previousPrompt",
+        when,
+        replace: { key: previousPrompt.key, command: "chat.previousPrompt", when },
+      });
+      yield* keybindings.removeKeybindingRule({
+        key: "meta+shift+esc",
+        command: "terminal.toggle",
+      });
+
+      assert.deepEqual(yield* readKeybindingsConfig(keybindingsConfigPath), [
+        { key: "cmd+escape", command: "terminal.toggle" },
+        { key: "mod+alt+p", command: "chat.previousPrompt", when },
+      ]);
+    }).pipe(Effect.provide(layerKeybindings())),
+  );
+
   it.effect("refuses to overwrite malformed keybindings config", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -567,7 +603,10 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
           command: "script.run-tests.run",
         });
       }).pipe(toDetailResult);
-      assertFailure(result, "expected JSON array");
+      assertFailure(
+        result,
+        "The shortcuts file is not a valid list, so nothing was changed. Open it and correct it.",
+      );
 
       const persistedRaw = yield* fs.readFileString(keybindingsConfigPath);
       assert.equal(persistedRaw, "{ not-json");
@@ -590,7 +629,10 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
           command: "script.run-tests.run",
         });
       }).pipe(toDetailResult);
-      assertFailure(firstResult, "expected JSON array");
+      assertFailure(
+        firstResult,
+        "The shortcuts file is not a valid list, so nothing was changed. Open it and correct it.",
+      );
 
       const secondResult = yield* Effect.gen(function* () {
         const keybindings = yield* Keybindings.Keybindings;
@@ -599,7 +641,10 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
           command: "script.run-tests.run",
         });
       }).pipe(toDetailResult);
-      assertFailure(secondResult, "expected JSON array");
+      assertFailure(
+        secondResult,
+        "The shortcuts file is not a valid list, so nothing was changed. Open it and correct it.",
+      );
     }).pipe(Effect.provide(layerKeybindings())),
   );
 
@@ -623,7 +668,10 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
             command: "script.run-tests.run",
           });
         }).pipe(toDetailResult);
-        assertFailure(result, "failed to write keybindings config");
+        assertFailure(
+          result,
+          "The shortcuts could not be saved. Check that the disk is not full, then try again.",
+        );
 
         yield* fs.chmod(dirname(keybindingsConfigPath), 0o700);
 
@@ -661,7 +709,10 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
 
       const keybindings = yield* Keybindings.Keybindings;
       const failed = yield* toDetailResult(keybindings.loadConfigState);
-      assertFailure(failed, "failed to read keybindings config");
+      assertFailure(
+        failed,
+        "The shortcuts file could not be read. Check that SSHCode is allowed to open it.",
+      );
 
       yield* fileSystem.remove(keybindingsConfigPath, { recursive: true });
       yield* writeKeybindingsConfig(keybindingsConfigPath, [

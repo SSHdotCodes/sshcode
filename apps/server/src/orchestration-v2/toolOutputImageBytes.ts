@@ -1,4 +1,5 @@
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+import { base64BodyEnd } from "@t3tools/shared/base64Body";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
 import {
   MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
@@ -11,7 +12,6 @@ const IMAGE_BODY_KEYS = new Set(["data", "blob", "base64"]);
 const MAX_DEPTH = 32;
 // Shorter strings are identifiers or tiny fixtures, not pixels worth removing.
 const MIN_BODY_LENGTH = 64;
-const BASE64_BODY = /^[A-Za-z0-9+/_-]+={0,2}$/;
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -39,7 +39,11 @@ function isImageBody(record: UnknownRecord, key: string | undefined): boolean {
 }
 
 function isBase64Body(value: unknown): value is string {
-  return typeof value === "string" && value.length >= MIN_BODY_LENGTH && BASE64_BODY.test(value);
+  return (
+    typeof value === "string" &&
+    value.length >= MIN_BODY_LENGTH &&
+    base64BodyEnd(value, 0, true) === value.length
+  );
 }
 
 function base64DecodedLength(encoded: string): number {

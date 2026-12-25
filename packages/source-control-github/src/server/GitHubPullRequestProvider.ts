@@ -18,6 +18,7 @@ import {
   type ProviderChangeRequestDetail,
   type PullRequestProviderApi,
   type ProviderRepositoryRef,
+  requireUnmovedHead,
 } from "@t3tools/source-control-core/server/PullRequestProvider";
 import type { GitHubViewerAccess, GitHubWorkflowRunApproval } from "./gitHubPullRequestJson.ts";
 import { definition } from "../client/definition.ts";
@@ -513,10 +514,9 @@ export const make = Effect.gen(function* () {
               editedAt: reviewThreads.editedAtById.get(comment.id) ?? comment.editedAt ?? null,
             }))
             .toSorted((left, right) => left.createdAt.localeCompare(right.createdAt)),
-          // `gh pr view --json comments,reviews` follows GitHub's cursors itself, so those two
-          // are always whole and only the thread walk can stop short of the host.
-          commentCount: pullRequest.comments.length + reviewThreads.commentCount,
-          commentsTruncated: reviewThreads.truncated,
+          commentCount:
+            pullRequest.comments.length + pullRequest.unreadCount + reviewThreads.commentCount,
+          commentsTruncated: pullRequest.unreadCount > 0 || reviewThreads.truncated,
           reviewThreadsTruncated: reviewThreads.reviewThreadsTruncated,
           reviewThreads: reviewThreads.reviewThreads.map((thread) => ({
             ...thread,
@@ -573,8 +573,33 @@ export const make = Effect.gen(function* () {
     getFilesViewed: (input) =>
       cli.getPullRequestFilesViewed(input).pipe(Effect.mapError(fail("getFilesViewed"))),
 
-    setFilesViewed: (input) =>
-      cli.setPullRequestFilesViewed(input).pipe(Effect.mapError(fail("setFilesViewed"))),
+    setFilesViewed: ({ expectedHeadSha, ...input }) => {
+      const cleared = input.files.filter((file) => file.viewed);
+      return cli.setPullRequestFilesViewed(input).pipe(
+        Effect.mapError(fail("setFilesViewed")),
+        Effect.flatMap((headSha) =>
+          cleared.length === 0
+            ? Effect.void
+            : requireUnmovedHead({
+                provider: SourceControlProviderKind.make("github"),
+                operation: "setFilesViewed",
+                expected: expectedHeadSha,
+                current: headSha,
+              }).pipe(
+                // GitHub marks the newest version whatever the reader had on screen, so marks on
+                // a version nobody has seen are taken back.
+                Effect.tapError(() =>
+                  cli
+                    .setPullRequestFilesViewed({
+                      ...input,
+                      files: cleared.map(({ path }) => ({ path, viewed: false })),
+                    })
+                    .pipe(Effect.ignore),
+                ),
+              ),
+        ),
+      );
+    },
 
     listReviewerCandidates: (input) =>
       cli.listReviewerCandidates(input).pipe(Effect.mapError(fail("listReviewerCandidates"))),
@@ -620,6 +645,9 @@ export const make = Effect.gen(function* () {
             ? {}
             : { expectedStackHeads: input.expectedStackHeads }),
           ...(input.mergeMethod === undefined ? {} : { mergeMethod: input.mergeMethod }),
+          ...(input.expectedHeadSha === undefined
+            ? {}
+            : { expectedHeadSha: input.expectedHeadSha }),
           ...(input.updateMethod === undefined ? {} : { updateMethod: input.updateMethod }),
         })
         .pipe(Effect.mapError(fail("runAction"))),

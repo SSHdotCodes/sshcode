@@ -27,6 +27,7 @@ export const linkPrimaryEnvironment = createRuntimeCommand(connectionAtomRuntime
     readonly clerkToken: string;
     readonly mode?: CloudLinkMode;
     readonly installRelayClient?: boolean;
+    readonly onInstalling?: (installing: boolean) => void;
     readonly isCurrent?: () => boolean;
   }) => linkPrimaryEnvironmentToCloud(input),
 });

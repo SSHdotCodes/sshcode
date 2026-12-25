@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { BOT_EVENT_PHRASES } from "@t3tools/client-runtime/state/bots";
 import { ThreadId, type EnvironmentId } from "@t3tools/contracts";
@@ -97,7 +98,11 @@ function ChatTitleLink(props: {
 }) {
   const threadId = ThreadId.make(props.threadId);
   const shell = useLinkedThreadShell(scopeThreadRef(props.environmentId, threadId));
-  const title = shell?.title.trim() || props.title.trim() || "a chat";
+  const title = usePrivacyLabel()(
+    "Chat",
+    props.threadId,
+    shell?.title.trim() || props.title.trim() || "a chat",
+  );
   if (shell === null) return <span className="truncate font-medium">{title}</span>;
   return (
     <button

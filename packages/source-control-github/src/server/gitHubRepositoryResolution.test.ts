@@ -43,6 +43,14 @@ describe("selectGitHubBaseRepository", () => {
     );
   });
 
+  it("reads the remotes of a partial clone, which name their filter", () => {
+    const partial = remotes(
+      ["origin", "git@github.com:me/web.git"],
+      ["upstream", "https://github.com/acme/web.git"],
+    ).replaceAll("(fetch)", "(fetch) [blob:none]");
+    assert.deepStrictEqual(select({ remotes: partial }), { owner: "acme", name: "web" });
+  });
+
   it("leaves gh to choose when it might weigh the remotes differently", () => {
     for (const input of [
       { remotes: "" },
@@ -78,9 +86,18 @@ describe("selectGitHubBaseRepository", () => {
 describe("gitHubApiHostForRemote", () => {
   it("reads an SSH alias through github.com and a real host as itself", () => {
     assert.strictEqual(gitHubApiHostForRemote("git@github:acme/web.git"), "github.com");
+    assert.strictEqual(gitHubApiHostForRemote("git@github.com-work:acme/web.git"), "github.com");
+    assert.strictEqual(
+      gitHubApiHostForRemote("ssh://git@ssh.github.com:443/acme/web.git"),
+      "github.com",
+    );
     assert.strictEqual(
       gitHubApiHostForRemote("git@github.example.com:a/b.git"),
       "github.example.com",
+    );
+    assert.strictEqual(
+      gitHubApiHostForRemote("ssh://git@ssh.github.com:443/acme/web.git"),
+      "github.com",
     );
     assert.strictEqual(gitHubApiHostForRemote("git@gitlab.com:a/b.git"), null);
   });

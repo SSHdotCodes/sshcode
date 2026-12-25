@@ -18,7 +18,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
 import * as ServerConfig from "../config.ts";
-import { resolveAttachmentPath } from "../attachmentStore.ts";
+import { resolveAttachmentPath, resolveAttachmentPathById } from "../attachmentStore.ts";
 import * as LocalFiles from "./LocalFileAttachments.ts";
 import { codexAudioInputs } from "../orchestration-v2/Adapters/CodexAudio.ts";
 
@@ -59,6 +59,53 @@ it.layer(layer)("LocalFileAttachments", (it) => {
       ]);
       yield* result.discard;
       expect(yield* Effect.forEach(files, (file) => fs.exists(file))).toEqual([false, false]);
+    }),
+  );
+
+  it.effect("finds an agent's picture again by its id, whatever its name ends in", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped();
+      const paths = ["shot.png", "photo.jpeg", "photo.jfif"];
+      for (const name of paths) yield* fs.writeFileString(path.join(workspaceRoot, name), "pixels");
+      const result = yield* (yield* LocalFiles.LocalFileAttachments).copyToThread({
+        paths,
+        workspaceRoot,
+        threadId: ThreadId.make("receiver"),
+      });
+      expect(
+        result.attachments.map(({ id }) =>
+          resolveAttachmentPathById({ attachmentsDir, attachmentId: id }),
+        ),
+      ).toEqual(
+        result.attachments.map((attachment) =>
+          resolveAttachmentPath({ attachmentsDir, attachment }),
+        ),
+      );
+      yield* result.discard;
+    }),
+  );
+
+  it.effect("takes a picture's type from its bytes, not from its name", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped();
+      yield* fs.writeFile(
+        path.join(workspaceRoot, "really-a-jpeg.png"),
+        new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46]),
+      );
+      const result = yield* (yield* LocalFiles.LocalFileAttachments).copyToThread({
+        paths: ["really-a-jpeg.png"],
+        workspaceRoot,
+        threadId: ThreadId.make("receiver"),
+      });
+      expect(result.attachments).toMatchObject([
+        { type: "image", mimeType: "image/jpeg", name: "really-a-jpeg.png" },
+      ]);
+      yield* result.discard;
     }),
   );
 

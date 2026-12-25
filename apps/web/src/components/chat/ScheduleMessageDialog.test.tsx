@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import { formatInlineContextReference } from "../../lib/composerContextReferences";
 import { ScheduleMessageDialog } from "./ScheduleMessageDialog";
 
 let root: Root;
@@ -67,4 +68,19 @@ it("does not repeat the empty-composer message in both the preview box and alert
   const bodyText = document.body.textContent ?? "";
   const matches = bodyText.match(/Write a message in the composer first\./g) ?? [];
   expect(matches).toHaveLength(1);
+});
+
+it("shows a picture in the text by its name", async () => {
+  const chip = formatInlineContextReference({ kind: "image", contextId: "a1", label: "bug.png" });
+  await act(async () =>
+    root.render(
+      <ScheduleMessageDialog
+        prompt={`Look at ${chip} tomorrow`}
+        disabledReason="Scheduled messages support text only."
+        onClose={() => {}}
+        onSchedule={async () => {}}
+      />,
+    ),
+  );
+  expect(document.body.textContent).toContain("Look at bug.png tomorrow");
 });

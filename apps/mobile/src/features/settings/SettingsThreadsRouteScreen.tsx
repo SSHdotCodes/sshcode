@@ -4,7 +4,7 @@ import { AutoSettleDaysField } from "./components/AutoSettleDaysField";
 import { ScreenScrollView as ScrollView } from "../../components/ScreenScrollView";
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/reactivity";
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -26,16 +26,11 @@ import {
   AndroidSettingsEnvironmentFilter,
   SettingsEnvironmentFilterHeader,
 } from "./components/SettingsEnvironmentFilterHeader";
-import { planAutoSettleSettingsSync, type AutoSettleSettings } from "./autoSettleSettingsSync";
+import { planAutoSettleSettingsSync } from "./autoSettleSettingsSync";
 import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
-import {
-  planMobileScopedSettingsClear,
-  planMobileScopedSettingsPatch,
-  previewMobileScopedSettingsWrites,
-  resolveMobileSettingsTargets,
-  uniformMobileSetting,
-  type ScopedMobileSettingsTarget,
-} from "./settings-scoped-server";
+import { resolveMobileSettingsTargets, uniformMobileSetting } from "./settings-scoped-server";
+import { alertSettingsNotSaved } from "./settingsNotSavedAlert";
+import { useSettingsWrites } from "./useSettingsWrites";
 
 export function SettingsThreadsRouteScreen() {
   const insets = useSafeAreaInsets();
@@ -70,6 +65,28 @@ function ChatListLayoutSection() {
     (target) => supportsSharedSettingsSync(target) && writable.has(target.environmentId),
   );
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings);
+  const [chosen, setChosen] = useState<boolean | null>(null);
+  const showTabs = async (value: boolean) => {
+    const targets = syncTargets.filter(({ environmentId }) =>
+      readEnvironmentScope(environmentId, AuthSettingsWriteScope),
+    );
+    setChosen(value);
+    try {
+      alertSettingsNotSaved(
+        await Promise.all(
+          targets.map(async ({ environmentId, label }) => ({
+            label,
+            result: await updateSettings({
+              environmentId,
+              input: { patch: { chatListTabsEnabled: value } },
+            }),
+          })),
+        ),
+      );
+    } finally {
+      setChosen(null);
+    }
+  };
   return (
     <View className="gap-3">
       <SettingsSection title="Chat list">
@@ -77,18 +94,9 @@ function ChatListLayoutSection() {
           icon="folder"
           label="Chat list tabs"
           subtitle="Show tabs for your folders above the chat list"
-          value={enabled !== false}
-          disabled={syncTargets.length === 0}
-          onValueChange={(value) => {
-            for (const { environmentId } of syncTargets) {
-              if (readEnvironmentScope(environmentId, AuthSettingsWriteScope)) {
-                void updateSettings({
-                  environmentId,
-                  input: { patch: { chatListTabsEnabled: value } },
-                });
-              }
-            }
-          }}
+          value={chosen ?? enabled !== false}
+          disabled={syncTargets.length === 0 || chosen !== null}
+          onValueChange={(value) => void showTabs(value)}
         />
         <SettingsSwitchRow
           icon="square.on.square"
@@ -116,15 +124,6 @@ function AutoSettleSettingsRows() {
   const selectedProject = projectGroups.find((group) => group.key === selectedProjectKey);
   const writableEnvironments = useEnvironmentsWithScope(selectedTargets, AuthSettingsWriteScope);
   const projectSelected = selectedProjectKey !== null;
-  const [pendingWrites, setPendingWrites] = useState(0);
-  const writeInFlight = useRef(false);
-  const [pendingTargets, setPendingTargets] = useState<
-    readonly ScopedMobileSettingsTarget[] | null
-  >(null);
-  const updateSettings = useAtomCommand(serverEnvironment.updateSettings, {
-    label: "server settings update",
-    reportFailure: true,
-  });
 
   const syncEnvironments = selectedTargets.filter(supportsSharedSettingsSync);
   const syncTargets = resolveMobileSettingsTargets(
@@ -134,43 +133,18 @@ function AutoSettleSettingsRows() {
   const canWriteSettings =
     syncTargets.length > 0 &&
     syncTargets.every((target) => writableEnvironments.has(target.environment.environmentId));
-  const displayTargets =
-    pendingWrites > 0 && pendingTargets !== null ? pendingTargets : syncTargets;
+  const {
+    displayTargets,
+    saving,
+    write,
+    clearProjectOverrides: clearOverrides,
+  } = useSettingsWrites(syncTargets, projectSelected);
   const reference = displayTargets[0] ?? null;
   const referenceSettings = reference?.settings ?? null;
 
   if (reference === null || referenceSettings === null) {
     return null;
   }
-
-  const writeToAll = (
-    patch: Partial<AutoSettleSettings> & {
-      autoResumeLimitedThreads?: boolean;
-      snoozeLimitedThreads?: boolean;
-    },
-  ) => {
-    if (
-      writeInFlight.current ||
-      !syncTargets.every((target) =>
-        readEnvironmentScope(target.environment.environmentId, AuthSettingsWriteScope),
-      )
-    )
-      return;
-    const writes = planMobileScopedSettingsPatch(syncTargets, projectSelected, patch);
-    if (writes.length === 0) return;
-    writeInFlight.current = true;
-    setPendingTargets(previewMobileScopedSettingsWrites(syncTargets, writes));
-    setPendingWrites((count) => count + 1);
-    void Promise.allSettled(
-      writes.map((entry) =>
-        updateSettings({ environmentId: entry.environmentId, input: { patch: entry.patch } }),
-      ),
-    ).finally(() => {
-      writeInFlight.current = false;
-      setPendingTargets(null);
-      setPendingWrites((count) => count - 1);
-    });
-  };
 
   const { patch: autoSettlePatch, mismatches } = planAutoSettleSettingsSync(
     {
@@ -190,8 +164,7 @@ function AutoSettleSettingsRows() {
     (target) =>
       target.environment.serverConfig.environment.capabilities.projectSettingsOverrides === true,
   );
-  const disabled =
-    !canWriteSettings || pendingWrites > 0 || (projectSelected && !supportsProjectOverrides);
+  const disabled = !canWriteSettings || saving || (projectSelected && !supportsProjectOverrides);
   const hasProjectOverrides =
     projectSelected &&
     syncTargets.some(
@@ -199,33 +172,6 @@ function AutoSettleSettingsRows() {
         target.sources.sidebarAutoSettleOnMerge === "project" ||
         target.sources.sidebarAutoSettleAfterDays === "project",
     );
-  const clearProjectOverrides = () => {
-    if (
-      writeInFlight.current ||
-      !syncTargets.every((target) =>
-        readEnvironmentScope(target.environment.environmentId, AuthSettingsWriteScope),
-      )
-    )
-      return;
-    const writes = planMobileScopedSettingsClear(syncTargets, [
-      "sidebarAutoSettleOnMerge",
-      "sidebarAutoSettleAfterDays",
-    ]);
-    if (writes.length === 0) return;
-    writeInFlight.current = true;
-    setPendingTargets(previewMobileScopedSettingsWrites(syncTargets, writes));
-    setPendingWrites((count) => count + 1);
-    void Promise.allSettled(
-      writes.map((entry) =>
-        updateSettings({ environmentId: entry.environmentId, input: { patch: entry.patch } }),
-      ),
-    ).finally(() => {
-      writeInFlight.current = false;
-      setPendingTargets(null);
-      setPendingWrites((count) => count - 1);
-    });
-  };
-
   const afterDays = referenceSettings.sidebarAutoSettleAfterDays;
 
   return (
@@ -235,9 +181,9 @@ function AutoSettleSettingsRows() {
           projectLabel={selectedProject?.label ?? "Unavailable project"}
           hasOverrides={hasProjectOverrides}
           supportsOverrides={supportsProjectOverrides}
-          pending={pendingWrites > 0}
+          pending={saving}
           disabled={!canWriteSettings}
-          onClear={clearProjectOverrides}
+          onClear={() => clearOverrides(["sidebarAutoSettleOnMerge", "sidebarAutoSettleAfterDays"])}
         />
       ) : null}
       {!projectSelected ? (
@@ -245,10 +191,10 @@ function AutoSettleSettingsRows() {
           <SettingsSwitchRow
             icon="clock"
             label="Continue stopped chats"
-            subtitle="Resume chats after a usage reset or Claude sign-in recovery."
+            subtitle="Resume chats after a usage reset, or once a signed-out account works again."
             value={uniformMobileSetting(displayTargets, "autoResumeLimitedThreads")}
             disabled={disabled}
-            onValueChange={(value) => writeToAll({ autoResumeLimitedThreads: value })}
+            onValueChange={(value) => write({ autoResumeLimitedThreads: value })}
           />
           <SettingsSwitchRow
             icon="clock"
@@ -256,7 +202,7 @@ function AutoSettleSettingsRows() {
             subtitle="Snooze chats until their usage limits reset."
             value={uniformMobileSetting(displayTargets, "snoozeLimitedThreads")}
             disabled={disabled}
-            onValueChange={(value) => writeToAll({ snoozeLimitedThreads: value })}
+            onValueChange={(value) => write({ snoozeLimitedThreads: value })}
           />
         </SettingsSection>
       ) : null}
@@ -267,7 +213,7 @@ function AutoSettleSettingsRows() {
           subtitle="Mark chats as settled when their pull requests merge."
           value={referenceSettings.sidebarAutoSettleOnMerge}
           disabled={disabled}
-          onValueChange={(value) => writeToAll({ sidebarAutoSettleOnMerge: value })}
+          onValueChange={(value) => write({ sidebarAutoSettleOnMerge: value })}
         />
         <SettingsSwitchRow
           icon="clock"
@@ -276,7 +222,7 @@ function AutoSettleSettingsRows() {
           value={afterDays !== null}
           disabled={disabled}
           onValueChange={(value) =>
-            writeToAll({ sidebarAutoSettleAfterDays: value ? AUTO_SETTLE_DEFAULT_DAYS : null })
+            write({ sidebarAutoSettleAfterDays: value ? AUTO_SETTLE_DEFAULT_DAYS : null })
           }
         />
         {afterDays !== null ? (
@@ -286,12 +232,12 @@ function AutoSettleSettingsRows() {
             <AutoSettleDaysField
               value={afterDays}
               disabled={disabled}
-              onValueChange={(value) => writeToAll({ sidebarAutoSettleAfterDays: value })}
+              onValueChange={(value) => write({ sidebarAutoSettleAfterDays: value })}
             />
           </View>
         ) : null}
       </SettingsSection>
-      {pendingWrites === 0 && mismatches.length > 0 ? (
+      {!saving && mismatches.length > 0 ? (
         <SettingsSection title="Across environments">
           <View className="gap-3 p-4">
             <Text className="text-base text-foreground">Auto-settle defaults differ</Text>
@@ -302,7 +248,7 @@ function AutoSettleSettingsRows() {
               accessibilityRole="button"
               disabled={disabled}
               hitSlop={6}
-              onPress={() => writeToAll(autoSettlePatch)}
+              onPress={() => write(autoSettlePatch)}
               className="self-start rounded-full bg-subtle px-4 py-2 active:opacity-70"
             >
               <Text className="text-sm font-t3-medium text-foreground">

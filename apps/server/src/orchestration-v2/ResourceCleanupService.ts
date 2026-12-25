@@ -1,9 +1,11 @@
 import { ThreadId, type OrchestrationV2AppThread } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import {
@@ -78,21 +80,42 @@ export const layer = Layer.effect(
       if (hasMoved && deleted) deletedMoved.add(id);
       else deletedMoved.delete(id);
     };
-    const existing = yield* sql<{
-      readonly thread_id: string;
-      readonly deleted_at: string | null;
-      readonly moved: number;
-      readonly parent: string | null;
-    }>`
-      SELECT thread_id, deleted_at,
-             (json_type(payload_json, '$.movedFrom') IS NOT NULL
-               OR json_type(payload_json, '$.movedTo') IS NOT NULL) AS moved,
-             CASE WHEN json_extract(payload_json, '$.forkedFrom.type') = 'run'
-               THEN json_extract(payload_json, '$.forkedFrom.threadId') END AS parent
-      FROM orchestration_v2_projection_threads
-    `.pipe(Effect.orDie);
-    for (const row of existing)
-      track(row.thread_id, row.deleted_at !== null, row.moved === 1, row.parent);
+    // Every chat ever made, read when the first files are cleaned up: at the start it would hold
+    // up everything. A chat written before that is newer than its row.
+    let listed = false;
+    const written = new Set<string>();
+    const listLock = yield* Semaphore.make(1);
+    const listChats = listLock.withPermits(1)(
+      Effect.suspend(() =>
+        listed
+          ? Effect.void
+          : sql<{
+              readonly thread_id: string;
+              readonly deleted_at: string | null;
+              readonly moved: number;
+              readonly parent: string | null;
+            }>`
+              SELECT thread_id, deleted_at,
+                     (json_type(payload_json, '$.movedFrom') IS NOT NULL
+                       OR json_type(payload_json, '$.movedTo') IS NOT NULL) AS moved,
+                     CASE WHEN json_extract(payload_json, '$.forkedFrom.type') = 'run'
+                       THEN json_extract(payload_json, '$.forkedFrom.threadId') END AS parent
+              FROM orchestration_v2_projection_threads
+            `.pipe(
+              NodeSqliteClient.backgroundRead,
+              Effect.map((rows) => {
+                for (const row of rows)
+                  if (!written.has(row.thread_id))
+                    track(row.thread_id, row.deleted_at !== null, row.moved === 1, row.parent);
+                listed = true;
+                written.clear();
+              }),
+              Effect.mapError(
+                (cause) => new ResourceCleanupError({ operation: "attachment", cause }),
+              ),
+            ),
+      ),
+    );
 
     const hasLiveFork = (id: string) => {
       const descendants = [...(forks.get(id) ?? [])];
@@ -107,13 +130,15 @@ export const layer = Layer.effect(
       return false;
     };
     return {
-      trackThread: (thread: AttachmentThread) =>
+      trackThread: (thread: AttachmentThread) => {
+        if (!listed) written.add(thread.id);
         track(
           thread.id,
           thread.deletedAt !== null,
           thread.movedFrom !== undefined || thread.movedTo !== undefined,
           thread.forkedFrom?.type === "run" ? thread.forkedFrom.threadId : null,
-        ),
+        );
+      },
       cleanupTerminals: (threadId: string) =>
         terminals
           .close({ threadId, deleteHistory: true })
@@ -132,20 +157,23 @@ export const layer = Layer.effect(
           ),
       cleanupAttachments: Effect.fnUntraced(function* (attachmentIds: ReadonlyArray<string>) {
         if (attachmentIds.length === 0) return;
+        yield* listChats;
         // Attachment ids encode their owner. Only those owners and moved copies
         // can hold a local message row for a shared file. Forks read the owner's rows.
         const candidates = new Set(moved);
         for (const id of deletedMoved) {
           if (hasLiveFork(id)) candidates.add(id);
         }
+        const retained = new Set<string>();
         for (const attachmentId of attachmentIds) {
           const segment = parseThreadSegmentFromAttachmentId(attachmentId);
           if (segment === null) continue;
           for (const owner of owners.get(segment) ?? []) {
-            if (alive.has(owner) || hasLiveFork(owner)) candidates.add(owner);
+            // Also published pages and pictures on question cards, which no message row names.
+            if (hasLiveFork(owner)) retained.add(attachmentId);
+            else if (alive.has(owner)) candidates.add(owner);
           }
         }
-        const retained = new Set<string>();
         // Older subagents share their lead's picture. The file goes with the last chat showing it.
         for (const pictureId of attachmentIds.filter(isThreadPictureAssetId)) {
           const shown = yield* sql<{ readonly found: number }>`

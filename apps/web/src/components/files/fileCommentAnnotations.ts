@@ -1,5 +1,8 @@
 import type { LineAnnotation, SelectedLineRange } from "@pierre/diffs";
 
+import { fileCommentSectionId, type ReviewCommentContext } from "~/reviewCommentContext";
+import { changedLines } from "./mergeFileEdits";
+
 export interface FileCommentAnnotationEntry {
   id: string;
   kind: "draft" | "comment";
@@ -53,10 +56,68 @@ export function remapFileCommentAnnotations(
   }));
 }
 
+/** The comments with each one on the line it ends on. */
+function onTheirLines(
+  entries: ReadonlyArray<FileCommentAnnotationEntry>,
+): FileCommentLineAnnotation[] {
+  const byLine = new Map<number, FileCommentAnnotationEntry[]>();
+  for (const entry of entries) {
+    const onLine = byLine.get(entry.endLine);
+    if (onLine) onLine.push(entry);
+    else byLine.set(entry.endLine, [entry]);
+  }
+  return Array.from(byLine, ([lineNumber, entries]) => ({ lineNumber, metadata: { entries } }));
+}
+
+/** Where these lines are now: still at `start`, or at the only place that reads like them. */
+function placeOfLines(
+  lines: ReadonlyArray<string>,
+  contents: ReadonlyArray<string>,
+  start: number,
+): number | null {
+  const isAt = (place: number) => lines.every((line, index) => contents[place + index] === line);
+  if (isAt(start)) return start;
+  if (lines.every((line) => line.trim() === "")) return null;
+  const places = contents.flatMap((_line, place) => (isAt(place) ? [place] : []));
+  return places.length === 1 ? places[0]! : null;
+}
+
+/** What a file shows of its comments when it is opened again: those still in the message box. */
+export function fileCommentsInMessageBox(
+  comments: ReadonlyArray<ReviewCommentContext>,
+  relativePath: string,
+  contents: string,
+): FileCommentLineAnnotation[] {
+  const sectionId = fileCommentSectionId(relativePath);
+  const lines = contents.split("\n");
+  return onTheirLines(
+    comments.flatMap((comment): FileCommentAnnotationEntry[] => {
+      if (comment.sectionId !== sectionId) return [];
+      const quoted = comment.diff.split("\n");
+      const place = placeOfLines(quoted, lines, comment.startIndex);
+      if (place === null) return [];
+      const { id, text } = comment;
+      return [{ id, kind: "comment", startLine: place + 1, endLine: place + quoted.length, text }];
+    }),
+  );
+}
+
+/** Moves each comment; those `move` has no place for are left out. */
+function moveFileComments(
+  annotations: FileCommentLineAnnotation[],
+  move: (entry: FileCommentAnnotationEntry) => FileCommentAnnotationEntry | null,
+): FileCommentLineAnnotation[] {
+  const entries = annotations.flatMap((annotation) => annotation.metadata.entries);
+  const moved = entries.map(move);
+  if (moved.every((entry, index) => entry === entries[index])) return annotations;
+  return onTheirLines(moved.filter((entry) => entry !== null));
+}
+
 /**
- * The comments that still fit after the file changed on disk. The next edit quotes each comment's
- * lines again, so one whose lines are different now is no longer shown here; the composer keeps
- * it with the code it was written for. A half-written one goes only when its line is gone.
+ * The comments after the file changed on disk, each still on the lines it is about, also when
+ * those moved. The next edit quotes each comment's lines again, so one whose lines are different
+ * now is no longer shown here; the composer keeps it with the code it was written for. A
+ * half-written one is nowhere else and always stays, at the end of the file when that got shorter.
  */
 export function fileCommentsAfterReload(
   annotations: FileCommentLineAnnotation[],
@@ -66,17 +127,24 @@ export function fileCommentsAfterReload(
   if (annotations.length === 0) return annotations;
   const linesBefore = before.split("\n");
   const linesAfter = after.split("\n");
-  const fits = (entry: FileCommentAnnotationEntry) =>
-    entry.endLine <= linesAfter.length &&
-    (entry.kind === "draft" ||
-      linesBefore
-        .slice(entry.startLine - 1, entry.endLine)
-        .every((line, index) => line === linesAfter[entry.startLine - 1 + index]));
-  if (annotations.every((annotation) => annotation.metadata.entries.every(fits))) {
-    return annotations;
-  }
-  return annotations.flatMap((annotation) => {
-    const entries = annotation.metadata.entries.filter(fits);
-    return entries.length > 0 ? [{ ...annotation, metadata: { entries } }] : [];
+  const change = changedLines(linesBefore, linesAfter);
+  const linesAdded = linesAfter.length - linesBefore.length;
+  /** Where the lines from `start` up to `end` are now, counted from zero. */
+  const placeAfter = (start: number, end: number): number | null => {
+    if (end <= change.start) return start;
+    if (start >= change.end) return start + linesAdded;
+    // Changes above and below: unchanged lines in between are the only ones that read like them.
+    const lines = linesBefore.slice(start, end);
+    return lines.length === 0 ? null : placeOfLines(lines, linesAfter, start);
+  };
+  return moveFileComments(annotations, (entry) => {
+    const place = placeAfter(entry.startLine - 1, entry.endLine);
+    if (place === null && entry.kind === "comment") return null;
+    const by = place === null ? 0 : place - (entry.startLine - 1);
+    const endLine = Math.min(entry.endLine + by, linesAfter.length);
+    const startLine = Math.min(entry.startLine + by, endLine);
+    return startLine === entry.startLine && endLine === entry.endLine
+      ? entry
+      : { ...entry, startLine, endLine };
   });
 }

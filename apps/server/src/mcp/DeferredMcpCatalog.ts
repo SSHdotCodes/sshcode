@@ -1,7 +1,7 @@
 import { AGENT_EFFORT_GUIDANCE } from "./agentEffort.ts";
 import { routerActive } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { T3_MCP_DISPATCH_TOOL } from "@t3tools/shared/t3McpToolPresentation";
+import { readT3McpDispatch, T3_MCP_DISPATCH_TOOL } from "@t3tools/shared/t3McpToolPresentation";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -25,6 +25,7 @@ import * as TeamBoard from "../teamBoard/TeamBoard.ts";
 import * as ThreadLinkFiles from "../orchestration-v2/ThreadLinkFiles.ts";
 import { TEAM_BOARD_TOOL } from "../teamBoard/model.ts";
 import { withCompactAgentCatalog } from "./EagerAgentToolCatalog.ts";
+import { refreshesLinkFilesCatalog as refreshesToolList } from "./LinkFilesCatalog.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 
 // Includes every identifiable Muse call in the sample and 57% of the broader
@@ -159,7 +160,7 @@ export const layerDeferredMcpDispatcher = Layer.effectDiscard(
       handle: (payload) =>
         Effect.withFiber((fiber) =>
           Effect.gen(function* () {
-            const args = decodeArguments(payload);
+            const args = decodeArguments(readT3McpDispatch(payload));
             if (Option.isNone(args))
               return errorResult("Provide a tool name and optional input object.");
             const { name, input } = args.value;
@@ -184,13 +185,19 @@ export const layerDeferredMcpDispatcher = Layer.effectDiscard(
               board?.toolListed,
               files?.toolListed,
             );
-            if (
-              !settings.available ||
-              (settings.agentBehavior.tokens !== "low" && !catalog.deferred)
-            )
-              return errorResult("Deferred tools are unavailable for this chat.");
+            if (!settings.available) return errorResult("Tools are unavailable right now.");
             if (!entry || !catalog.visible(name))
               return errorResult("Tool is unavailable. Use a name from the catalog.");
+            // Raising Token use lists the tools directly again. A program that never re-reads its
+            // tool list has only this one until its next start, so it keeps working there.
+            const instanceId = scope?.thread?.providerInstanceId;
+            if (
+              settings.agentBehavior.tokens !== "low" &&
+              !catalog.deferred &&
+              (instanceId === undefined ||
+                refreshesToolList(settings.providerInstances, instanceId))
+            )
+              return errorResult(`Your tools are listed directly now: call ${name} itself.`);
             const client = Context.getOrUndefined(fiber.context, McpSchema.McpServerClient);
             const enabledWhen = Context.getOrUndefined(entry.annotations, McpSchema.EnabledWhen);
             if (!client || (enabledWhen && !enabledWhen(client.initializePayload)))

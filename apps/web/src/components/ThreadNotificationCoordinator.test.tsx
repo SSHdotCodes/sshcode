@@ -39,6 +39,7 @@ const state = vi.hoisted(() => ({
   sessionError: false,
   turnError: false,
   limited: false,
+  retryAt: null as string | null,
   helper: false,
   subagent: false,
   bot: false,
@@ -102,6 +103,7 @@ function mockThreadShell() {
         ? "failed"
         : "running",
     lastErrorClass: state.limited ? "usage_limit" : null,
+    ...(state.retryAt === null ? {} : { providerRetryAt: state.retryAt }),
     pendingRuntimeRequest: state.input
       ? { id: state.inputRequestId, kind: "user_input", createdAt: SHELL_NOW }
       : state.approval
@@ -242,6 +244,7 @@ vi.mock("./ui/toast", () => ({
 }));
 
 import { type OpenChatWindow, useChatWindowsStore } from "../chatWindow/chatWindows";
+import { useAnnouncements } from "../lib/announce";
 import { useSplitChatStore } from "../splitChatStore";
 import {
   ThreadNotificationCoordinator,
@@ -368,6 +371,43 @@ describe("a chat in a window of its own", () => {
     await nativeResponse({ type: "click" });
     expect(openWindow).toHaveBeenCalledExactlyOnceWith(own);
     expect(state.navigate).not.toHaveBeenCalled();
+  });
+});
+
+describe("for a screen reader, with every alert off", () => {
+  const spoken = () => useAnnouncements.getState().spoken.map(({ text }) => text);
+  beforeEach(() => {
+    state.inApp = false;
+    useAnnouncements.setState({ spoken: [] });
+  });
+
+  it("names the chat that finished or asks something", async () => {
+    await render();
+    await complete();
+    expect(spoken()).toEqual(["Finished: Fix the login form"]);
+    state.input = true;
+    await render();
+    expect(spoken()).toEqual(["Finished: Fix the login form", "Question: Fix the login form"]);
+    expect(state.add).not.toHaveBeenCalled();
+    expect(state.notification).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["is muted", { muted: true }],
+    ["is on the screen", { active: { environmentId: "env-1", threadId: "thread-1" } }],
+    ["changes while another app is in front", { focused: false }],
+  ])("says nothing when the chat %s", async (_, change) => {
+    Object.assign(state, change);
+    await render();
+    await complete();
+    expect(spoken()).toEqual([]);
+  });
+
+  it("keeps the title to itself in privacy mode", async () => {
+    state.privacy = true;
+    await render();
+    await complete();
+    expect(spoken()).toEqual(["Finished: Chat"]);
   });
 });
 
@@ -799,6 +839,24 @@ describe("thread notifications", () => {
       "Secret needed",
     );
     expect(threadNotificationTitle("input", "approval", "request-1")).toBe("Approval needed");
+  });
+
+  it("says a chat failed only after the last of its automatic retries", async () => {
+    state.mode = "notifications-and-sound";
+    state.focused = false;
+    await render();
+    for (const attempt of [1, 2, 3]) {
+      Object.assign(state, { turnError: true, retryAt: "2026-09-13T09:00:05.000Z" });
+      await render();
+      Object.assign(state, { turnError: false, retryAt: null, runId: `retry-${attempt}` });
+      await render();
+    }
+    expect(state.notification).not.toHaveBeenCalled();
+    expect(state.sound).not.toHaveBeenCalled();
+    state.turnError = true;
+    await render();
+    expect(state.notification).toHaveBeenCalledTimes(1);
+    expect(state.notification).toHaveBeenCalledWith("Failed", expect.anything());
   });
 
   it("alerts again for a second request in the same run", async () => {

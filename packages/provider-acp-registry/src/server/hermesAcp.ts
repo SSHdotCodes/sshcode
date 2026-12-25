@@ -1,13 +1,21 @@
-import type { ProviderApprovalOption } from "@t3tools/contracts";
-import type { AcpAdapterV2Flavor } from "@t3tools/provider-acp/server/adapter";
+import { type ProviderApprovalOption } from "@t3tools/contracts";
+import type {
+  AcpAdapterV2ExtensionContext,
+  AcpAdapterV2Flavor,
+} from "@t3tools/provider-acp/server/adapter";
+import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import { acpRequestErrorMessage } from "@t3tools/provider-acp/server/failure";
 import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { collectToolFilePaths } from "@t3tools/shared/toolActivity";
 import type * as Acp from "effect-acp/compat";
+import * as EffectAcpErrors from "effect-acp/errors";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import type * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import { isHermesAcpInstance } from "../settings.ts";
 import { followLogLines } from "./followLog.ts";
 
@@ -54,7 +62,7 @@ export function hermesTurnFailureMessage(message: string, replyText: string | un
     reason?.trim() ??
     (replyText?.trim()
       ? "Hermes could not finish this turn. Its last message says why."
-      : "Hermes could not finish this turn, so retry it.")
+      : "Hermes could not finish this turn, so try again.")
   );
 }
 
@@ -372,6 +380,124 @@ function approvalOptions(
   ];
 }
 
+const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
+const lostTurns = (error: EffectAcpErrors.AcpError) => {
+  const message = isAcpRequestError(error) ? acpRequestErrorMessage(error) : "";
+  return message.includes("(nothing was submitted)")
+    ? [...message.matchAll(/`(\/discard \w+)`/gu)].map((lost) => lost[1]!)
+    : [];
+};
+
+const decodeDispatch = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({ status: Schema.Literal("dispatched"), goals: Schema.Array(Schema.String) }),
+  ),
+);
+
+/**
+ * Hermes' own `delegate_task`, one call for one or more tasks. They always run in the background:
+ * the call ends at launch, and Hermes gives the answers in a turn of its own.
+ */
+const extractHermesSubagentUpdate: NonNullable<AcpAdapterV2Flavor["extractSubagentUpdate"]> = (
+  tool,
+) => {
+  if (wireToolName(tool) !== "delegate_task") return undefined;
+  const text = contentText(tool.data.content) ?? "";
+  const dispatch = Option.getOrUndefined(decodeDispatch(text));
+  const goals =
+    dispatch?.goals ??
+    [...text.matchAll(/^(?:\d+\. |Delegating task:\n)(.+)$/gmu)].map((goal) => goal[1]!);
+  const failure = /^Delegation failed: ([\s\S]+)$/u.exec(text)?.[1];
+  const titled = /^delegate_task: (?:\d+ tasks: )?(.+)$/u.exec(String(tool.data.title))?.[1];
+  const prompt =
+    goals.length > 1
+      ? goals.map((goal, index) => `${index + 1}. ${goal}`).join("\n")
+      : (goals[0] ?? (failure === undefined ? undefined : titled));
+  if (prompt === undefined) return undefined;
+  return {
+    nativeTaskId: tool.toolCallId,
+    childSessionId: null,
+    prompt,
+    title: goals.length > 1 ? `${goals.length} tasks` : null,
+    model: null,
+    status: failure === undefined && tool.status !== "failed" ? "running" : "failed",
+    result: failure ?? null,
+  };
+};
+
+/**
+ * Hermes answers the end of its background work in a turn of its own and never says when that turn
+ * is over. Its last word is text, so a short silence after text ends the turn.
+ */
+const registerHermesTurns = (context: AcpAdapterV2ExtensionContext) => {
+  let running = false;
+  let spoke = false;
+  let quietSeconds = 0;
+  return context.runtime.handleSessionUpdate(({ sessionId, update }) => {
+    const text = update.sessionUpdate === "agent_message_chunk";
+    if (text || update.sessionUpdate === "agent_thought_chunk") {
+      // Hermes' notices about the session have no message id.
+      if (update.messageId == null) return Effect.void;
+    } else if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update")
+      return Effect.void;
+    if (update.sessionUpdate !== "tool_call_update") spoke = text;
+    quietSeconds = 0;
+    if (running) return Effect.void;
+    running = true;
+    const waitForEnd = Effect.gen(function* () {
+      while (quietSeconds < (spoke ? 3 : 120)) {
+        yield* Effect.sleep("1 second");
+        quietSeconds += 1;
+      }
+      running = false;
+      yield* context.reportForegroundWork({ sessionId, state: "idle", ownTurn: true });
+    });
+    return Effect.andThen(
+      context.reportForegroundWork({ sessionId, state: "running", ownTurn: true }),
+      Effect.forkDetach(waitForEnd),
+    );
+  });
+};
+
+/**
+ * A turn cut off with Hermes itself, as in a power cut, blocks its chat: Hermes refuses every
+ * prompt until `/discard <id>` lets go of that turn. SSHCode has already shown it as failed, so it
+ * does that and sends the prompt again, which Hermes says it has not taken.
+ */
+export const discardLostHermesTurns = (
+  runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+): AcpSessionRuntime.AcpSessionRuntime["Service"] => {
+  let receipts = 0;
+  return {
+    ...runtime,
+    handleSessionUpdate: (handler) =>
+      runtime.handleSessionUpdate((notification) => {
+        const { update } = notification;
+        if (
+          receipts > 0 &&
+          update.sessionUpdate === "agent_message_chunk" &&
+          update.content.type === "text" &&
+          update.content.text.startsWith("Discarded the lost turn.")
+        ) {
+          receipts -= 1;
+          return Effect.void;
+        }
+        return handler(notification);
+      }),
+    prompt: (payload, options) =>
+      runtime.prompt(payload, options).pipe(
+        Effect.catchIf(
+          (error) => lostTurns(error).length > 0,
+          (error) =>
+            Effect.forEach(lostTurns(error), (command) => {
+              receipts += 1;
+              return runtime.prompt({ prompt: [{ type: "text", text: command }] });
+            }).pipe(Effect.andThen(runtime.prompt(payload, options))),
+        ),
+      ),
+  };
+};
+
 export function hermesAcpPresentation(
   settings: Parameters<typeof isHermesAcpInstance>[0],
   host: Parameters<typeof makeHermesRetryWatcher>[0],
@@ -388,6 +514,11 @@ export function hermesAcpPresentation(
       /^(?:edit-approval|perm-check)-\d+$/u.test(tool.toolCallId) ||
       (wireToolName(tool) === "todo" && tool.status !== "failed"),
     trimAssistantLeadingBlankLines: true,
+    enablePostSettleContinuation: true,
+    wakeOnDetachedRequest: true,
+    extractSubagentUpdate: extractHermesSubagentUpdate,
+    subagentsIdleOnTurnCompletion: true,
+    registerExtensions: registerHermesTurns,
     toolAbandonedOnCancel: (tool) =>
       tool.status === "failed" &&
       contentText(tool.data.content) ===

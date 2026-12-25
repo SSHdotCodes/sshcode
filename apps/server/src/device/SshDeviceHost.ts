@@ -12,6 +12,7 @@ import * as Crypto from "effect/Crypto";
 import * as Exit from "effect/Exit";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Scope from "effect/Scope";
@@ -317,22 +318,28 @@ export const make = Effect.fn("SshDeviceHost.make")(function* (
     ready = next;
     yield* onStatus("ready");
     // Reconnect also repairs helpers that died while SSH itself stayed connected.
+    // A refusal means a helper is gone. Silence can be a busy computer or a short gap in the
+    // line, and reconnecting cuts off every open device view, so it takes as long as SSH allows.
+    const answers = (url: string) =>
+      http.get(url).pipe(
+        Effect.map((response) => response.status === 200),
+        Effect.orElseSucceed(() => false),
+        Effect.timeoutOption("5 seconds"),
+      );
     const unhealthy = Effect.gen(function* () {
+      let silentChecks = 0;
       while (true) {
         yield* Effect.sleep("10 seconds");
-        const alive = yield* http.get(`${next.hub.origin}/readyz`).pipe(
-          Effect.timeout("5 seconds"),
-          Effect.map((r) => r.status === 200),
-          Effect.orElseSucceed(() => false),
+        const checks = yield* Effect.all(
+          [
+            answers(`${next.hub.origin}/readyz`),
+            ...(next.agentDevice ? [answers(`${next.agentDevice.baseUrl}/health`)] : []),
+          ],
+          { concurrency: "unbounded" },
         );
-        const daemonAlive = next.agentDevice
-          ? yield* http.get(`${next.agentDevice!.baseUrl}/health`).pipe(
-              Effect.timeout("5 seconds"),
-              Effect.map((r) => r.status === 200),
-              Effect.orElseSucceed(() => false),
-            )
-          : true;
-        if (!alive || !daemonAlive) return;
+        if (checks.some((check) => Option.contains(check, false))) return;
+        silentChecks = checks.some(Option.isNone) ? silentChecks + 1 : 0;
+        if (silentChecks === 3) return;
       }
     });
     yield* Effect.gen(function* () {

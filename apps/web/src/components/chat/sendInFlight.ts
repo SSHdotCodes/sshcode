@@ -159,6 +159,8 @@ export function settleWithin<A>(
 }
 
 export class SendTimeoutError extends Error {
+  /** By which `sendOnce` knows that it may have arrived all the same. */
+  readonly _tag = "SendTimeoutError";
   constructor() {
     super("The send did not finish within 3 minutes.");
   }

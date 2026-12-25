@@ -206,6 +206,12 @@ describe("benchmarkFeedRowsFor", () => {
     ).toEqual(["gpt-6-1-sol", "gpt-6-1-sol-high", "gpt-6-2-sol", "gpt-6-2-sol-xhigh"]);
   });
 
+  it("asks for a new version's own figures where the table has the version before it", () => {
+    const older = { ...table, models: [{ ...table.models[0]!, id: "claude-opus-5" }] };
+    const rows = [row("claude-opus-5-6"), row("claude-opus-5-6-high")];
+    expect(benchmarkFeedRowsFor(older, ["claude-opus-5-6"], rows)).toEqual(rows);
+  });
+
   it("finds a first version the publisher lists without its number", () => {
     const rows = [
       row("muse-ember", { name: "Muse Ember (Max)", intelligenceIndex: 36 }),
@@ -221,6 +227,17 @@ describe("benchmarkFeedRowsFor", () => {
 });
 
 describe("the built-in table", () => {
+  it.each([
+    ["gpt-6.3-astra", 64, 61],
+    ["gpt-6.2-astra", 62, 60],
+    ["gpt-6.2-sol", 57, 55],
+  ])("scores and prices %s without the daily read", (id, max, high) => {
+    const at = (effort: string) => benchmarkFor(id, benchmarksAtEffort(MODEL_BENCHMARKS, effort));
+    expect(at("max")?.scores).toEqual({ aaIntelligenceIndex: max });
+    expect(at("high")?.scores).toEqual({ aaIntelligenceIndex: high });
+    expect(at("max")?.price).toBeDefined();
+  });
+
   it.each([
     ["gpt-6.2-sol", { max: 40360, xhigh: 24323, high: 20160, medium: 13651, low: 5980 }],
     ["gpt-6.2-astra", { max: 41029, xhigh: 22238, high: 17828, medium: 13165, low: 5216 }],

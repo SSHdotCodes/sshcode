@@ -141,6 +141,20 @@ describe("buildRemoteOpenUrl", () => {
     ).toBe("vscode://vscode-remote/ssh-remote+sol/C%3A/Users/theo");
   });
 
+  it("names a line of a file, which VS Code would open as a folder without one", () => {
+    const open = (editor: "vscode" | "zed" | "pycharm", absolutePath: string) =>
+      buildRemoteOpenUrl({ editor, host: "sol", absolutePath, file: true });
+    expect(open("vscode", "/work/a.ts")).toBe(
+      "vscode://vscode-remote/ssh-remote+sol/work/a.ts%3A1",
+    );
+    expect(open("vscode", "/work/a.ts:12:3")).toBe(
+      "vscode://vscode-remote/ssh-remote+sol/work/a.ts%3A12%3A3",
+    );
+    expect(open("zed", "/work/a.ts")).toBe("zed://ssh/sol/work/a.ts");
+    expect(open("pycharm", "/work/a.py:12:3")).toContain("projectHint=%2Fwork%2Fa.py");
+    expect(open("pycharm", "/work/a.py:12:3")).not.toContain("a.py%3A");
+  });
+
   it("builds Zed's ssh deep link", () => {
     expect(
       buildRemoteOpenUrl({

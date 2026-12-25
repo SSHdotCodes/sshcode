@@ -220,7 +220,9 @@ it.each(["garbage\n", "x".repeat(4 * 1024 * 1024 + 1)])(
     handler = async (_request, socket) => {
       socket.write(reply);
     };
-    await expect(checkNiriCaptureSupport(socketPath)).rejects.toThrow(/invalid|oversized/);
+    await expect(checkNiriCaptureSupport(socketPath)).rejects.toThrow(
+      /could not be read|oversized/,
+    );
   },
 );
 
@@ -235,7 +237,7 @@ it("bounds requests even when the compositor never answers", async () => {
   vi.useFakeTimers();
   const received = Promise.withResolvers<void>();
   handler = async () => received.resolve();
-  const result = expect(checkNiriCaptureSupport(socketPath)).rejects.toThrow("timed out");
+  const result = expect(checkNiriCaptureSupport(socketPath)).rejects.toThrow("took too long");
   await received.promise;
   await vi.advanceTimersByTimeAsync(5_000);
   await result;

@@ -109,6 +109,26 @@ describe("environment summary subscriptions", () => {
     }
   });
 
+  it("keeps the connection the same object through config refreshes", () => {
+    const h = harness();
+    const atom = h.full.presentationAtom(FIRST);
+    const stop = h.registry.subscribe(atom, () => {});
+    try {
+      const before = h.registry.get(atom)?.connection;
+      h.registry.set(h.configs(FIRST), config(false, "/elsewhere"));
+      expect(h.registry.get(atom)?.serverConfig?.cwd).toBe("/elsewhere");
+      expect(h.registry.get(atom)?.connection).toBe(before);
+      h.registry.set(
+        h.state,
+        AsyncResult.success({ ...AVAILABLE_CONNECTION_STATE, phase: "offline" }),
+      );
+      expect(h.registry.get(atom)?.connection.phase).toBe("offline");
+    } finally {
+      stop();
+      h.registry.dispose();
+    }
+  });
+
   it("keeps connected search targets stable through config refreshes and updates them on disconnect", () => {
     const h = harness();
     let changes = 0;

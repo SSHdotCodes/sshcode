@@ -7,6 +7,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   ThreadId,
   TurnItemId,
   type OrchestrationV2DomainEvent,
@@ -101,6 +102,49 @@ layer("OrchestrationEventStore", (it) => {
           if (stored.event.payload.type !== "command_execution") return;
           assert.equal(stored.event.payload.input, input);
         }
+      }),
+    ),
+  );
+
+  it.effect("a follower of a few events never holds or measures the others", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const store = yield* OrchestrationEventStore.OrchestrationEventStore;
+        const afterSequence = yield* store.latestApplicationSequence;
+        const now = yield* DateTime.now;
+        const wanted = ThreadId.make("thread:follower:wanted");
+        const other = ThreadId.make("thread:follower:other");
+        const append = (threadId: ThreadId, id: string) =>
+          store.appendAgentEvents({
+            events: [
+              {
+                id: EventId.make(`event:follower:${id}`),
+                type: "provider-session.detached",
+                threadId,
+                occurredAt: now,
+                payload: { providerSessionId: ProviderSessionId.make(id), detachedAt: now },
+              },
+            ],
+          });
+        yield* append(other, "old-other");
+        const [old] = yield* append(wanted, "old-wanted");
+        const pull = yield* Stream.toPull(
+          store.streamProjectedApplicationEvents({
+            afterSequence,
+            filter: (stored) => "event" in stored && stored.event.threadId === wanted,
+            project: ({ sequence }) => ({ sequence }),
+          }),
+        );
+        assert.deepEqual(yield* pull, [{ sequence: old!.sequence }]);
+        const [skipped] = yield* append(other, "live-other");
+        const [live] = yield* append(wanted, "live-wanted");
+        // An event that must not be measured says so when it is.
+        const unmeasured = Object.assign(
+          { ...skipped! },
+          { toJSON: () => assert.fail("made into JSON for a follower that leaves it out") },
+        );
+        yield* store.publishCommitted([unmeasured, live!]);
+        assert.deepEqual(yield* pull, [{ sequence: live!.sequence }]);
       }),
     ),
   );

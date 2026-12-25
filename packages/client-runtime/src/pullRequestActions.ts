@@ -50,10 +50,11 @@ export function canPerformPullRequestAction(
   if (pr.state !== "open") return false;
   switch (action) {
     case "update-branch":
-      // Updating a current branch is a no-op, and a conflicting one cannot update cleanly.
+      // Updating a current branch is a no-op, and a conflicting one cannot update cleanly. Some
+      // hosts cannot say how far a branch is behind, so an update is offered there too.
       return (
-        pr.baseComparison === "behind" &&
-        pr.mergeability === "mergeable" &&
+        pr.baseComparison !== "up-to-date" &&
+        pr.mergeability !== "conflicting" &&
         allowedPullRequestUpdateMethods(pr).length > 0
       );
     case "approve-workflows":

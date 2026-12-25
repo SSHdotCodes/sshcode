@@ -35,6 +35,7 @@ import { TraitsPicker } from "../chat/TraitsPicker";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
+import { DraftTextarea } from "./DraftTextarea";
 import { toastManager } from "../ui/toast";
 import { Button } from "../ui/button";
 import {
@@ -93,8 +94,6 @@ export function SourceControlWritingSettingsSection() {
   const mixedWriterModel = useScopedSettingsMixed(["sourceControlWriterModelSelection"]);
   const mixedReviewGuideModel = useScopedSettingsMixed(["reviewGuideModelSelection"]);
   const mixedReviewGuideInstructions = useScopedSettingsMixed(["reviewGuideInstructions"]);
-  const reviewGuideInstructionsEdited = useRef(false);
-  const scopeKey = targets.map((target) => `${target.environmentId}:${target.projectId}`).join(",");
   const customInstructionsRef = useRef<HTMLTextAreaElement>(null);
   const [editingAllInstructions, setEditingAllInstructions] = useState(false);
   const [allInstructions, setAllInstructions] = useState<string | null>(null);
@@ -240,6 +239,7 @@ export function SourceControlWritingSettingsSection() {
             {editingAllInstructions ? (
               <>
                 <Textarea
+                  autoFocus
                   value={allInstructions ?? ""}
                   onChange={(event) => setAllInstructions(event.target.value)}
                   rows={4}
@@ -279,16 +279,12 @@ export function SourceControlWritingSettingsSection() {
           </div>
         ) : style.mode === "custom" ? (
           <div className="mt-3 max-w-2xl pb-3.5">
-            <Textarea
-              key={style.customInstructions}
+            <DraftTextarea
               ref={customInstructionsRef}
-              defaultValue={style.customInstructions}
-              onBlur={(event) => {
-                const customInstructions = event.target.value.trim();
-                if (customInstructions !== style.customInstructions) {
-                  updateSettings({ sourceControlWritingStyle: { customInstructions } });
-                }
-              }}
+              value={style.customInstructions}
+              onCommit={(next) =>
+                updateSettings({ sourceControlWritingStyle: { customInstructions: next.trim() } })
+              }
               rows={4}
               placeholder="Keep titles concise. Use short bullet points in descriptions."
               aria-label="Custom source control writing instructions"
@@ -351,7 +347,7 @@ export function SourceControlWritingSettingsSection() {
                   No agent is signed in yet. Sign in under Providers.
                 </span>
               ) : null}
-              {usesDedicatedModel && canEnableDedicatedModel ? (
+              {(usesDedicatedModel || mixedWriterModel) && canEnableDedicatedModel ? (
                 <ProviderModelPicker
                   environmentId={environmentId}
                   activeInstanceId={activeSelection.instanceId}
@@ -421,19 +417,35 @@ export function SourceControlWritingSettingsSection() {
                 />
               ) : null}
               <Switch
-                checked={usesDedicatedModel}
+                mixed={mixedWriterModel}
+                checked={mixedWriterModel ? false : usesDedicatedModel}
                 disabled={!usesDedicatedModel && !canEnableDedicatedModel}
-                onCheckedChange={(checked) =>
+                onCheckedChange={(checked) => {
+                  if (!checked) {
+                    updateSettings({ sourceControlWriterModelSelection: null });
+                    return;
+                  }
+                  // Every selected target gets this model, so it must run on all of them.
+                  const reason = writerModelDisabledReason(
+                    defaultModelSelection.instanceId,
+                    defaultModelSelection.model,
+                  );
+                  if (reason) {
+                    toastManager.add({
+                      type: "error",
+                      title: "Source control writer model not saved",
+                      description: reason,
+                    });
+                    return;
+                  }
                   updateSettings({
-                    sourceControlWriterModelSelection: checked
-                      ? createModelSelection(
-                          defaultModelSelection.instanceId,
-                          defaultModelSelection.model,
-                          defaultModelSelection.options,
-                        )
-                      : null,
-                  })
-                }
+                    sourceControlWriterModelSelection: createModelSelection(
+                      defaultModelSelection.instanceId,
+                      defaultModelSelection.model,
+                      defaultModelSelection.options,
+                    ),
+                  });
+                }}
                 aria-label="Use a separate source control writer model"
               />
             </div>
@@ -583,28 +595,16 @@ export function SourceControlWritingSettingsSection() {
             }
           >
             <div className="mt-3 max-w-2xl pb-3.5">
-              <Textarea
-                key={`${scopeKey}:${mixedReviewGuideInstructions}:${settings.reviewGuideInstructions}`}
+              <DraftTextarea
                 aria-label="Review guide instructions"
-                onChange={() => {
-                  reviewGuideInstructionsEdited.current = true;
-                }}
                 rows={4}
-                defaultValue={mixedReviewGuideInstructions ? "" : settings.reviewGuideInstructions}
+                value={mixedReviewGuideInstructions ? "" : settings.reviewGuideInstructions}
                 placeholder={
                   mixedReviewGuideInstructions
                     ? "Mixed. Enter instructions to apply to all selected targets."
                     : "Show service interfaces before implementations. Skip test files unless they change behavior. Keep summaries to two sentences."
                 }
-                onBlur={(event) => {
-                  const value = event.target.value.trim();
-                  if (
-                    reviewGuideInstructionsEdited.current &&
-                    (mixedReviewGuideInstructions || value !== settings.reviewGuideInstructions)
-                  )
-                    updateSettings({ reviewGuideInstructions: value });
-                  reviewGuideInstructionsEdited.current = false;
-                }}
+                onCommit={(next) => updateSettings({ reviewGuideInstructions: next.trim() })}
               />
             </div>
           </SettingsRow>

@@ -1,6 +1,6 @@
 import {
-  loadXPostPreview,
   rememberedXPostPreview,
+  watchXPostPreview,
 } from "@t3tools/client-runtime/state/xPostPreviews";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { xPostLinks, type XPostLink } from "@t3tools/shared/xPostLinks";
@@ -9,6 +9,7 @@ import { memo, useEffect, useMemo, useState, type MouseEvent } from "react";
 
 import { isElectron } from "../../env";
 import { readLocalApi } from "../../localApi";
+import { useConnectedEnvironmentIds } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 
@@ -40,20 +41,24 @@ function XPostCard(props: { environmentId: EnvironmentId; link: XPostLink }) {
   const [imageFailed, setImageFailed] = useState(false);
   const preview = rememberedXPostPreview(key) ?? null;
 
+  // A lookup that failed is made again once the computer, or the network, is back.
+  const connected = useConnectedEnvironmentIds().includes(environmentId);
   useEffect(() => {
-    if (rememberedXPostPreview(key) !== undefined) return;
-    let cancelled = false;
-    void loadXPostPreview(key, () =>
-      read({ environmentId, input: { url: link.url } }).then((result) =>
-        result._tag === "Success" ? result.value : undefined,
-      ),
-    ).then((value) => {
-      if (!cancelled && value) redraw((count) => count + 1);
-    });
+    if (!connected) return;
+    const watch = watchXPostPreview(
+      key,
+      () =>
+        read({ environmentId, input: { url: link.url } }).then((result) =>
+          result._tag === "Success" ? result.value : undefined,
+        ),
+      () => redraw((count) => count + 1),
+    );
+    window.addEventListener("online", watch.again);
     return () => {
-      cancelled = true;
+      watch.stop();
+      window.removeEventListener("online", watch.again);
     };
-  }, [environmentId, key, link.url, read]);
+  }, [connected, environmentId, key, link.url, read]);
 
   if (preview === null) return null;
   const date = postDate(preview.createdAt);

@@ -283,6 +283,8 @@ export type ServerProviderUpdateState = typeof ServerProviderUpdateState.Type;
  */
 export const ServerProviderRecentFailure = Schema.Struct({
   outOfCredit: Schema.optionalKey(Schema.Boolean),
+  /** With `authentication_error`: the provider refused the API key, so it needs another key. */
+  keyRefused: Schema.optionalKey(Schema.Boolean),
   kind: Schema.Literals([
     "usage_limit",
     "provider_error",
@@ -296,6 +298,11 @@ export const ServerProviderRecentFailure = Schema.Struct({
   resetAt: Schema.optionalKey(IsoDateTime),
   /** Usage-limit scope; absent means every model on the account. */
   modelIds: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  /**
+   * The only models another kind of failure is about, as with one maker's key or a model the
+   * plan lacks. Absent, or read by an older app, it is about the whole account.
+   */
+  onlyModels: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
 });
 export type ServerProviderRecentFailure = typeof ServerProviderRecentFailure.Type;
 
@@ -439,6 +446,19 @@ export const ServerProvider = Schema.Struct({
 });
 export type ServerProvider = typeof ServerProvider.Type;
 
+/** The models a failure is limited to, or undefined when it is about the whole account. */
+export const failureModels = (failure: {
+  readonly kind: string;
+  readonly modelIds?: ReadonlyArray<string>;
+  readonly onlyModels?: ReadonlyArray<string>;
+}): ReadonlyArray<string> | undefined =>
+  failure.kind === "usage_limit" ? failure.modelIds : failure.onlyModels;
+
+const isAbout = (failure: ServerProviderRecentFailure, model: string | undefined) => {
+  const models = failureModels(failure);
+  return models === undefined || (model !== undefined && models.includes(model));
+};
+
 /**
  * The provider's recent failure when it still applies at `now`: a usage limit past its
  * reset time no longer does. Without a model, only account-wide failures apply.
@@ -450,12 +470,7 @@ export const activeProviderFailure = (
 ): ServerProviderRecentFailure | null => {
   const failure = snapshot.recentFailure;
   if (!failure) return null;
-  if (
-    failure.kind === "usage_limit" &&
-    failure.modelIds !== undefined &&
-    (model === undefined || !failure.modelIds.includes(model))
-  )
-    return null;
+  if (!isAbout(failure, model)) return null;
   if (failure.resetAt !== undefined && Date.parse(failure.resetAt) <= now) return null;
   return failure;
 };
@@ -467,8 +482,18 @@ export const activeProviderFailure = (
  * recovered, so unlike `activeProviderFailure` this does not lapse with it and
  * it survives a restart. A plan that lacks one model, a refused permission and
  * a usage limit say nothing lasting about the whole account and are left out.
+ * One about some models only, as with one maker's key, is left out unless `model` is one of them.
  */
 export const rememberedAccountFailure = (
+  snapshot: Pick<ServerProvider, "recentFailure">,
+  model?: string,
+): ServerProviderRecentFailure | null => {
+  const failure = lastingFailure(snapshot);
+  return failure !== null && isAbout(failure, model) ? failure : null;
+};
+
+/** As `rememberedAccountFailure`, whichever models it is about: what a restart must not forget. */
+export const lastingFailure = (
   snapshot: Pick<ServerProvider, "recentFailure">,
 ): ServerProviderRecentFailure | null => {
   const failure = snapshot.recentFailure;
@@ -906,6 +931,8 @@ export const ServerConfig = Schema.Struct({
   reasoningMessages: Schema.optionalKey(Schema.Boolean),
   /** The server signs several files in one `assets.createUrls` call. */
   assetUrlBatches: Schema.optionalKey(Schema.Boolean),
+  /** This connection may save any file a chat links (`media-file` with `save`). */
+  saveFiles: Schema.optionalKey(Schema.Boolean),
   threadFind: Schema.optionalKey(Schema.Boolean),
   threadFindProgressive: Schema.optionalKey(Schema.Boolean),
   threadSearchProgressive: Schema.optionalKey(Schema.Boolean),
@@ -996,13 +1023,6 @@ export type ServerUpsertKeybindingResult = typeof ServerUpsertKeybindingResult.T
 
 export const ServerRemoveKeybindingResult = ServerUpsertKeybindingResult;
 export type ServerRemoveKeybindingResult = typeof ServerRemoveKeybindingResult.Type;
-
-export const ServerConfigUpdatedPayload = Schema.Struct({
-  issues: ServerConfigIssues,
-  providers: ServerProviders,
-  settings: Schema.optional(ServerSettings),
-});
-export type ServerConfigUpdatedPayload = typeof ServerConfigUpdatedPayload.Type;
 
 export const ServerConfigKeybindingsUpdatedPayload = Schema.Struct({
   keybindings: ResolvedKeybindingsConfig,
@@ -1195,7 +1215,7 @@ export class ServerProviderUpdateError extends Schema.TaggedError<ServerProvider
   },
 ) {
   override get message(): string {
-    return `Provider update failed for ${this.provider}: ${this.reason}`;
+    return this.reason;
   }
 }
 
@@ -1250,6 +1270,6 @@ export class ServerSelfUpdateError extends Schema.TaggedError<ServerSelfUpdateEr
   },
 ) {
   override get message(): string {
-    return `Server update failed: ${this.reason}`;
+    return this.reason;
   }
 }

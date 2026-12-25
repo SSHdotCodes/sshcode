@@ -1,0 +1,585 @@
+// @vitest-environment jsdom
+import { RegistryContext } from "@effect/atom-react";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  MessageId,
+  RunId,
+  RuntimeRequestId,
+  type ScopedThreadRef,
+  ThreadId,
+} from "@t3tools/contracts";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterContextProvider,
+} from "@tanstack/react-router";
+import * as Cause from "effect/Cause";
+import { AsyncResult, Atom } from "effect/reactivity";
+import { act, type ReactNode, type RefObject, useImperativeHandle } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+
+import { discardDeliveredSentDraft, useComposerDraftStore } from "../composerDraftStore";
+import { usePendingUserInputDraftStore } from "../pendingUserInputDraftStore";
+import { appAtomRegistry } from "../rpc/atomRegistry";
+import { threadEnvironment } from "../state/threads";
+import { makeThreadFixture, makeThreadProjectionFixture } from "../test-fixtures";
+import { answeredRequestsAtom } from "./chat/answeredRequests";
+import ChatView from "./ChatView";
+import type { ChatComposerProps } from "./chat/ChatComposer";
+import type { EditQueuedRunRequest } from "./chat/QueuedRunsControl";
+import { toastManager } from "./ui/toast";
+import { questionAttachmentDraftId } from "../questionAttachments";
+
+const threads = ["first", "other"].map((name) => makeThreadFixture({ id: ThreadId.make(name) }));
+const [first, other] = threads.map((thread) => scopeThreadRef(thread.environmentId, thread.id));
+const base = makeThreadProjectionFixture();
+const bootstraps = new Map(
+  threads.map((thread) => [
+    thread.id,
+    { shell: thread, detailRef: scopeThreadRef(thread.environmentId, thread.id) },
+  ]),
+);
+const details = new Map(
+  threads.map(({ id }) => [id, { projection: { ...base, thread: { ...base.thread, id } } }]),
+);
+const emptyDetails = [...details];
+const project = {
+  id: base.thread.projectId,
+  environmentId: first!.environmentId,
+  title: "Project",
+  workspaceRoot: "/project",
+  defaultModelSelection: null,
+  scripts: [],
+};
+const plan = {
+  id: "plan",
+  runId: null,
+  planMarkdown: "# Plan",
+  status: "active",
+  createdAt: "2026-12-24T00:00:00.000Z",
+  updatedAt: "2026-12-24T00:00:00.000Z",
+};
+const question = {
+  requestId: "ask",
+  createdAt: "2026-12-24T00:00:00.000Z",
+  questions: [
+    {
+      id: "which",
+      header: "Which",
+      question: "Which logs?",
+      options: [{ label: "Today's", description: "" }],
+      multiSelect: false,
+    },
+  ],
+  responseCapability: "live",
+  dismissible: true,
+};
+const pendingRequests = Atom.family((_threadKey: string) =>
+  Atom.keepAlive(Atom.make({ approvals: [], userInputs: [] } as { userInputs: unknown[] })),
+);
+/** Opens these questions in the chat, or closes what is open there. */
+const ask = (ref: ScopedThreadRef, userInputs: ReadonlyArray<unknown>) =>
+  appAtomRegistry.set(pendingRequests(scopedThreadKey(ref)), {
+    approvals: [],
+    userInputs: [...userInputs],
+  } as never);
+const state = vi.hoisted(() => ({
+  plan: false,
+  answer: null as null | Promise<unknown>,
+  answers: null as unknown,
+  composer: null as null | ChatComposerProps,
+  sent: [] as Array<unknown>,
+  onSend: null as null | (() => void),
+  editQueued: null as null | ((request: EditQueuedRunRequest) => void),
+}));
+
+vi.mock("../state/entities", async (load) => ({
+  ...(await load<typeof import("../state/entities")>()),
+  useThreadBootstrap: (ref: ScopedThreadRef) => bootstraps.get(ref.threadId),
+  useThreadProjection: (ref: ScopedThreadRef) => details.get(ref.threadId),
+  useThreadStatus: () => "live",
+  useProject: () => project,
+}));
+vi.mock("../state/threads", async (load) => {
+  const actual = await load<typeof import("../state/threads")>();
+  return {
+    ...actual,
+    environmentThreadDetails: {
+      ...actual.environmentThreadDetails,
+      pendingRequestsAtom: (ref: ScopedThreadRef) => pendingRequests(scopedThreadKey(ref)),
+    },
+  };
+});
+vi.mock("../state/session", async (load) => ({
+  ...(await load<typeof import("../state/session")>()),
+  readEnvironmentScope: () => true,
+  useEnvironmentScope: () => true,
+  useEnvironmentScopesPending: () => false,
+}));
+vi.mock("../hooks/useSettings", async (load) => ({
+  ...(await load<typeof import("../hooks/useSettings")>()),
+  useClientSettingsHydrated: () => true,
+}));
+const environments = {
+  isReady: true,
+  environments: [
+    {
+      environmentId: first!.environmentId,
+      label: "Workstation",
+      connection: { phase: "connected" },
+      serverConfig: null,
+    },
+  ],
+};
+vi.mock("../state/environments", async (load) => ({
+  ...(await load<typeof import("../state/environments")>()),
+  useEnvironments: () => environments,
+}));
+vi.mock("../state/use-atom-command", async (load) => {
+  const actual = await load<typeof import("../state/use-atom-command")>();
+  return {
+    ...actual,
+    useAtomCommand: ((command, options) => {
+      const run = actual.useAtomCommand(command, options);
+      if (
+        (command as unknown) === threadEnvironment.editQueuedRun ||
+        (command as unknown) === threadEnvironment.dismissUserInput
+      )
+        return () => new Promise(() => {});
+      return run;
+    }) as typeof actual.useAtomCommand,
+  };
+});
+vi.mock("../state/use-orchestration-command", async (load) => ({
+  ...(await load<typeof import("../state/use-orchestration-command")>()),
+  useOrchestrationCommand: () => async (command: { readonly input: unknown }) => {
+    state.sent.push(command.input);
+    if (state.answer && "message" in (command.input as object)) return state.answer;
+    return AsyncResult.success({ sequence: 1 });
+  },
+}));
+vi.mock("../session-logic", async (load) => {
+  const actual = await load<typeof import("../session-logic")>();
+  return {
+    ...actual,
+    isLatestRunSettled: (...args: Parameters<typeof actual.isLatestRunSettled>) =>
+      state.plan || actual.isLatestRunSettled(...args),
+  };
+});
+vi.mock("@t3tools/client-runtime/state/proposed-plan", async (load) => ({
+  ...(await load<typeof import("@t3tools/client-runtime/state/proposed-plan")>()),
+  findLatestProposedPlan: () => (state.plan ? plan : null),
+  shouldShowPlanFollowUpPrompt: () => state.plan,
+}));
+vi.mock("./chat/QueuedRunsControl", () => ({
+  QueuedRunsControl: (props: { onEditQueuedRun: typeof state.editQueued }) => {
+    state.editQueued = props.onEditQueuedRun;
+    return null;
+  },
+}));
+vi.mock("./chat/ChatHeader", () => ({ ChatHeader: () => null }));
+vi.mock("./chat/ChatComposer", () => ({
+  ChatComposer: (props: {
+    onSend: () => void;
+    composerRef: RefObject<unknown>;
+    composerDraftTarget: ScopedThreadRef;
+    promptRef: { current: string };
+    activePendingDraftAnswers: unknown;
+    activePendingProgress: { customAnswer: string } | null;
+    queuedRunsControl: ReactNode;
+  }) => {
+    state.onSend = props.onSend;
+    state.answers = props.activePendingDraftAnswers;
+    state.composer = props as unknown as ChatComposerProps;
+    const prompt = useComposerDraftStore(
+      (store) => store.getComposerDraft(props.composerDraftTarget)?.prompt ?? "",
+    );
+    // An open question's answer is what the box shows then.
+    props.promptRef.current = props.activePendingProgress?.customAnswer ?? prompt;
+    useImperativeHandle(props.composerRef, () => ({
+      focusAtEnd: () => {},
+      resetCursorState: () => {},
+      validateProviderInput: () => true,
+      getSendContext: () => ({
+        prompt,
+        images: [],
+        files: [],
+        terminalContexts: [],
+        previewAnnotations: [],
+        reviewComments: [],
+        threadContexts: [],
+        selectedPromptEffort: null,
+        selectedModelSelection: threads[0]!.modelSelection,
+        multipleModelSelections: null,
+        providerAvailable: true,
+        selectedProvider: "codex",
+        selectedModel: "gpt-5.4",
+        selectedProviderModels: [],
+        interactionMode: "default",
+        interactionModeEnabled: state.plan,
+      }),
+    }));
+    return props.queuedRunsControl;
+  },
+}));
+
+const router = createRouter({
+  routeTree: createRootRoute(),
+  history: createMemoryHistory({ initialEntries: ["/"] }),
+});
+
+beforeEach(() => {
+  Object.assign(state, { plan: false, answer: null });
+  state.sent.length = 0;
+  usePendingUserInputDraftStore.setState({ answersByRequestKey: {} });
+  for (const [id, detail] of emptyDetails) details.set(id, detail);
+  for (const ref of [first!, other!]) {
+    ask(ref, []);
+    appAtomRegistry.set(answeredRequestsAtom(scopedThreadKey(ref)), new Set());
+  }
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  vi.stubGlobal("matchMedia", () => ({
+    matches: false,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+});
+afterEach(() => vi.unstubAllGlobals());
+
+/** One chat view for every chat, as a chat's own window and a split pane have it. */
+function view() {
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  return {
+    isLocked: () => host.querySelector("[inert][aria-busy=true]") !== null,
+    open: (ref: ScopedThreadRef) =>
+      act(async () =>
+        root.render(
+          <RegistryContext.Provider value={appAtomRegistry}>
+            <RouterContextProvider router={router}>
+              <ChatView
+                routeKind="server"
+                environmentId={ref.environmentId}
+                threadId={ref.threadId}
+              />
+            </RouterContextProvider>
+          </RegistryContext.Provider>,
+        ),
+      ),
+    press: () => act(async () => void state.onSend!()),
+    unmount: () => act(async () => root.unmount()),
+  };
+}
+
+const failures = {
+  refused: Cause.fail(new Error("Not allowed.")),
+  unconfirmed: Cause.interrupt(),
+};
+it.each(["refused", "unconfirmed"] as const)(
+  "offers an answer to a plan again when it is %s and something newer is typed",
+  async (outcome) => {
+    const { open, press, unmount } = view();
+    const toast = vi.spyOn(toastManager, "add");
+    let answer!: (result: unknown) => void;
+    const answered = new Promise<unknown>((resolve) => (answer = resolve));
+    Object.assign(state, { plan: true, answer: answered });
+    const chat = other!;
+    const draft = useComposerDraftStore.getState();
+    draft.setPrompt(chat, "leave the last step out");
+    await open(chat);
+    await press();
+    expect(state.sent).toContainEqual(
+      expect.objectContaining({
+        interactionMode: "plan",
+        message: expect.objectContaining({ text: "leave the last step out" }),
+      }),
+    );
+    await act(async () => draft.setPrompt(chat, "and then the tests"));
+    toast.mockClear();
+    await act(async () => answer(AsyncResult.failure(failures[outcome])));
+
+    expect(toast.mock.calls.map(([shown]) => shown.actionProps?.children)).toEqual([
+      "Copy message",
+    ]);
+    // It did arrive after all: that is no reason to drop what was typed since.
+    discardDeliveredSentDraft(chat);
+    expect(useComposerDraftStore.getState().getComposerDraft(chat)?.prompt).toBe(
+      "and then the tests",
+    );
+    toast.mockRestore();
+    await unmount();
+  },
+);
+
+it("does not offer a message that arrived as the answer to the question it led to", async () => {
+  const chat = other!;
+  Object.assign(state, {
+    answer: Promise.resolve(AsyncResult.failure(Cause.interrupt())),
+  });
+  useComposerDraftStore.getState().setPrompt(chat, "please check the logs");
+  const before = view();
+  await before.open(chat);
+  await before.press();
+  const promptOf = () => useComposerDraftStore.getState().getComposerDraft(chat)?.prompt ?? "";
+  expect(promptOf()).toBe("please check the logs");
+  await before.unmount();
+
+  // It had arrived, and the agent asked something meanwhile.
+  const sent = state.sent.at(-1) as { message: { messageId: string } };
+  const detail = details.get(chat.threadId)!;
+  details.set(chat.threadId, {
+    projection: { ...detail.projection, messages: [{ id: sent.message.messageId } as never] },
+  });
+  ask(other!, [question]);
+  const after = view();
+  await after.open(chat);
+  expect(JSON.stringify(state.answers)).not.toContain("please check the logs");
+  expect(promptOf()).toBe("");
+  await after.unmount();
+});
+
+it("does not put a failed message behind a question that opened meanwhile", async () => {
+  const chat = other!;
+  const { open, press, unmount } = view();
+  const toast = vi.spyOn(toastManager, "add");
+  let answer!: (result: unknown) => void;
+  const answered = new Promise<unknown>((resolve) => (answer = resolve));
+  Object.assign(state, { answer: answered });
+  useComposerDraftStore.getState().setPrompt(chat, "use the staging data");
+  await open(chat);
+  await press();
+  await act(async () => ask(chat, [question]));
+  toast.mockClear();
+  await act(async () => answer(AsyncResult.failure(Cause.fail(new Error("Not allowed.")))));
+
+  // The composer shows the answer now, and its next key replaces the chat's draft.
+  expect(toast.mock.calls.map(([shown]) => shown.actionProps?.children)).toEqual(["Copy message"]);
+  expect(useComposerDraftStore.getState().getComposerDraft(chat)?.prompt ?? "").toBe("");
+  toast.mockRestore();
+  await unmount();
+});
+
+/** Opens chat `first` and edits the message that waits in its queue. */
+async function editQueuedMessage(open: ReturnType<typeof view>["open"]) {
+  const messageId = MessageId.make("queued-message");
+  const runId = RunId.make("queued-run");
+  const detail = details.get(first!.threadId)!;
+  details.set(first!.threadId, {
+    projection: {
+      ...detail.projection,
+      runs: [
+        {
+          id: runId,
+          status: "queued",
+          modelSelection: base.thread.modelSelection,
+          providerInstanceId: base.thread.providerInstanceId,
+          requestedAt: base.thread.createdAt,
+          startedAt: null,
+          completedAt: null,
+        } as never,
+      ],
+      messages: [{ id: messageId, text: "queued words", attachments: [] } as never],
+    },
+  });
+  useComposerDraftStore.getState().setPrompt(other!, "");
+  await open(first!);
+  await act(async () =>
+    state.editQueued!({ runId, messageId, text: "queued words", attachments: [] }),
+  );
+}
+
+it("does not answer another chat's question with the edit of a queued message", async () => {
+  const { open, unmount } = view();
+  await editQueuedMessage(open);
+
+  ask(other!, [question]);
+  await open(other!);
+  expect(JSON.stringify(state.answers)).not.toContain("queued words");
+  await unmount();
+});
+
+it("does not answer a question with the queued message that is being edited", async () => {
+  const { open, press, unmount } = view();
+  const store = useComposerDraftStore.getState();
+  await editQueuedMessage(open);
+  const edit = state.composer!.composerDraftTarget;
+  await act(async () => store.setPrompt(edit, "queued words, edited"));
+  await act(async () => ask(first!, [question]));
+  expect(JSON.stringify(state.answers)).not.toContain("queued words");
+
+  // The edit waits above the box, and another one cannot take the place of the answer.
+  await act(async () =>
+    state.editQueued!({
+      runId: RunId.make("queued-run"),
+      messageId: MessageId.make("queued-message"),
+      text: "queued words",
+      attachments: [],
+    }),
+  );
+  await act(async () =>
+    state.composer!.onChangeActivePendingUserInputCustomAnswer(
+      "which",
+      "Only today",
+      10,
+      10,
+      false,
+    ),
+  );
+  state.sent.length = 0;
+  await press();
+  expect(state.sent).toMatchObject([{ answers: { which: "Only today" } }]);
+  expect(store.getComposerDraft(edit)?.prompt).toBe("queued words, edited");
+  await unmount();
+});
+
+it("does not lock the message box of another chat while an edit is being saved", async () => {
+  const { open, press, isLocked, unmount } = view();
+  await editQueuedMessage(open);
+  await press();
+  expect(isLocked()).toBe(true);
+  await open(other!);
+  expect(isLocked()).toBe(false);
+  await unmount();
+});
+
+/** Opens chat `other` with a question and types an answer to it. */
+async function answerQuestion(open: ReturnType<typeof view>["open"], text: string) {
+  ask(other!, [question]);
+  useComposerDraftStore.getState().setPrompt(other!, "");
+  await open(other!);
+  await act(async () =>
+    state.composer!.onChangeActivePendingUserInputCustomAnswer(
+      "which",
+      text,
+      text.length,
+      text.length,
+      false,
+    ),
+  );
+}
+
+it("puts text that an option took the place of back into the box once the question is answered", async () => {
+  const { open, press, unmount } = view();
+  await answerQuestion(open, "also look at the memory use");
+  await act(async () => state.composer!.onSelectActivePendingUserInputOption("which", "Today's"));
+  await act(async () =>
+    state.composer!.onChangeActivePendingUserInputCustomAnswer(
+      "which",
+      "Only today",
+      10,
+      10,
+      false,
+    ),
+  );
+  state.sent.length = 0;
+  await press();
+  expect(state.sent).toMatchObject([{ answers: { which: "Only today" } }]);
+  expect(useComposerDraftStore.getState().getComposerDraft(other!)?.prompt).toBe(
+    "also look at the memory use",
+  );
+  await unmount();
+});
+
+it("keeps what was typed and attached for a question that is dismissed", async () => {
+  const { open, unmount } = view();
+  await answerQuestion(open, "Only today");
+  const attached = questionAttachmentDraftId(
+    other!.environmentId,
+    other!.threadId,
+    question.requestId,
+    "which",
+  );
+  const picture = {
+    type: "image" as const,
+    id: "screenshot",
+    name: "screenshot.png",
+    mimeType: "image/png",
+    sizeBytes: 5,
+    previewUrl: "blob:screenshot",
+    file: new File(["image"], "screenshot.png", { type: "image/png" }),
+  };
+  await act(async () => {
+    useComposerDraftStore.getState().addImages(attached, [picture]);
+    state.composer!.onDismissActivePendingUserInput(RuntimeRequestId.make(question.requestId));
+  });
+
+  // The chat shows it closed before the computer's reply to the click is here.
+  const detail = details.get(other!.threadId)!;
+  details.set(other!.threadId, {
+    projection: {
+      ...detail.projection,
+      runtimeRequests: [
+        { id: question.requestId, kind: "user_input", status: "resolved" } as never,
+      ],
+      turnItems: [
+        {
+          type: "user_input_request",
+          requestId: question.requestId,
+          questions: question.questions,
+        } as never,
+      ],
+    },
+  });
+  await act(async () => ask(other!, []));
+  await open(other!);
+  const draft = useComposerDraftStore.getState().getComposerDraft(other!);
+  expect(draft?.prompt).toBe("Only today");
+  expect(draft?.images.map(({ id }) => id)).toEqual(["screenshot"]);
+  expect(usePendingUserInputDraftStore.getState().answersByRequestKey).toEqual({});
+  await unmount();
+});
+
+it("does not put a failed message behind a question of a chat that is no longer shown", async () => {
+  const chat = other!;
+  const { open, press, unmount } = view();
+  const toast = vi.spyOn(toastManager, "add");
+  let answer!: (result: unknown) => void;
+  const answered = new Promise<unknown>((resolve) => (answer = resolve));
+  Object.assign(state, { answer: answered });
+  useComposerDraftStore.getState().setPrompt(chat, "use the staging data");
+  await open(chat);
+  await press();
+  await act(async () => ask(chat, [question]));
+  await open(first!);
+  toast.mockClear();
+  await act(async () => answer(AsyncResult.failure(Cause.fail(new Error("Not allowed.")))));
+
+  expect(toast.mock.calls.map(([shown]) => shown.actionProps?.children)).toEqual(["Copy message"]);
+  expect(useComposerDraftStore.getState().getComposerDraft(chat)?.prompt ?? "").toBe("");
+  toast.mockRestore();
+  await unmount();
+});
+
+it("does not double a typed answer when a code comment was added and an option is picked", async () => {
+  const { open, unmount } = view();
+  await answerQuestion(open, "Only today");
+  const store = useComposerDraftStore.getState();
+  await act(async () => {
+    store.addReviewComment(other!, {
+      id: "comment",
+      sectionId: "changes",
+      sectionTitle: "Changes",
+      filePath: "a.ts",
+      startIndex: 0,
+      endIndex: 0,
+      rangeLabel: "L1",
+      text: "Look here",
+      diff: "+a",
+    });
+  });
+  await act(async () => {
+    state.composer!.onSelectActivePendingUserInputOption("which", "Today's");
+  });
+  expect(store.getComposerDraft(other!)?.prompt.match(/Only today/g)).toHaveLength(1);
+  await unmount();
+});

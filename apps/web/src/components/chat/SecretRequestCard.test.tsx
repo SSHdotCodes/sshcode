@@ -2,6 +2,7 @@ import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { expect, it, vi } from "vite-plus/test";
 import { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type { ConnectionOwnerAccess } from "@t3tools/client-runtime/connection";
 import type { SecretRequestItem } from "@t3tools/client-runtime/secret-request";
 
@@ -10,6 +11,13 @@ const test = vi.hoisted(() => ({
   allowed: true,
   access: "unknown" as ConnectionOwnerAccess,
   keys: [] as Array<Record<string, unknown>>,
+  hideNames: false,
+}));
+vi.mock("../../hooks/useSettings", async (original) => ({
+  ...(await original<typeof import("../../hooks/useSettings")>()),
+  useClientSettings: (select: (settings: typeof DEFAULT_CLIENT_SETTINGS) => unknown) =>
+    select({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: test.hideNames }),
+  useClientSettingsHydrated: () => true,
 }));
 vi.mock("@effect/atom-react", () => ({
   useAtomValue: (atom: unknown) => (atom === "owner-access" ? test.access : test.allowed),
@@ -97,6 +105,13 @@ it("starts each approval in this chat, names the repo on explicit opt-in, and ne
     ]);
     await act(async () => radios()[1]!.props.onChange());
     expect(JSON.stringify(view!.toJSON())).toContain("/work/project");
+    // With names hidden the choice stays, without the repo's name and folders.
+    test.hideNames = true;
+    await act(async () => view!.update(render("one", true)));
+    expect(radios()[1]!.props.checked).toBe(true);
+    expect(JSON.stringify(view!.toJSON())).not.toMatch(/project"|\/project/);
+    test.hideNames = false;
+    await act(async () => view!.update(render("one", true)));
     await act(async () => confirm("Allow for this repo").props.onClick());
     expect(test.answer).toHaveBeenCalledWith({
       environmentId: "device",

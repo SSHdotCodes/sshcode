@@ -71,7 +71,7 @@ export class GitHubStackPermissionError extends Schema.TaggedError<GitHubStackPe
   stackErrorIdentity,
 ) {
   override get message(): string {
-    return "You cannot update every branch in this stack. Check write access and fork maintainer permissions before retrying.";
+    return "You cannot update every branch in this stack. Check your write access and the permissions of the fork, then try again.";
   }
 }
 
@@ -83,7 +83,7 @@ export class GitHubStackRebaseFailedError extends Schema.TaggedError<GitHubStack
     // A conflict or a refused push already says which layer and what to do about it.
     return this.cause instanceof Error && this.cause.message !== ""
       ? this.cause.message
-      : `Stack rebase stopped at PR #${this.number} after ${this.completed} layers. Earlier updates remain on GitHub; resolve the failing layer before retrying.`;
+      : `Stack rebase stopped at PR #${this.number} after ${this.completed} layers. The pull requests before it are already updated on GitHub. Fix this one, then try again.`;
   }
 }
 

@@ -29,7 +29,8 @@ export function collectThreadFindRanges(container: HTMLElement, query: string): 
     if (!rowId) continue;
 
     let text = "";
-    let nodes: { node: Node; start: number; end: number }[] = [];
+    // A drawn formula is found by its source and highlighted as a whole.
+    let nodes: { node: Node; start: number; end: number; whole?: boolean }[] = [];
     const flush = () => {
       // Offsets ascend, so both node cursors only move forward: linear in text nodes.
       let startIndex = 0;
@@ -42,8 +43,10 @@ export function collectThreadFindRanges(container: HTMLElement, query: string): 
         const end = nodes[endIndex];
         if (!start || !end) continue;
         const range = container.ownerDocument.createRange();
-        range.setStart(start.node, offset - start.start);
-        range.setEnd(end.node, offset + query.length - end.start);
+        if (start.whole) range.setStartBefore(start.node);
+        else range.setStart(start.node, offset - start.start);
+        if (end.whole) range.setEndAfter(end.node);
+        else range.setEnd(end.node, offset + query.length - end.start);
         const occurrence = occurrenceByRowId.get(rowId) ?? 0;
         ranges.push({ rowId, occurrence, range });
         occurrenceByRowId.set(rowId, occurrence + 1);
@@ -51,9 +54,24 @@ export function collectThreadFindRanges(container: HTMLElement, query: string): 
       text = "";
       nodes = [];
     };
+    const visitFormula = (formula: Element, source: string) => {
+      const lines = source.split("\n");
+      for (const line of lines) {
+        if (lines.length > 1) flush();
+        const start = text.length;
+        // The searched text is Markdown's reading of the source, without its escapes.
+        text += line.replace(/\\([!-/:-@[-`{-~])/g, "$1");
+        nodes.push({ node: formula, start, end: text.length, whole: true });
+      }
+      if (lines.length > 1) flush();
+    };
     const visit = (node: Node, inPre = false) => {
       const element = node.nodeType === 1 ? (node as Element) : null;
       if (element?.matches("svg")) return;
+      if (element?.hasAttribute("data-markdown-math")) {
+        visitFormula(element, element.getAttribute("data-markdown-copy") ?? "");
+        return;
+      }
       if (element?.matches(`${THREAD_FIND_IGNORE_SELECTOR}, [role="toolbar"]`)) {
         flush();
         return;

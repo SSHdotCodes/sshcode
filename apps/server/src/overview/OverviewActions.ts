@@ -6,6 +6,7 @@ import {
   type OverviewOfferActionInput,
   type ThreadId,
 } from "@t3tools/contracts";
+import { stoppableRunId } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 
@@ -56,7 +57,7 @@ function validateOverviewAction(
   }
   const runId =
     input.action === "stop"
-      ? thread.activeRunId
+      ? stoppableRunId(thread)
       : input.action === "retry"
         ? thread.latestRunId
         : null;

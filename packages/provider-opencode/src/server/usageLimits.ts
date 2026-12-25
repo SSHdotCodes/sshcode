@@ -1,5 +1,4 @@
 import type { ServerProviderUsageWindow } from "@t3tools/contracts";
-import * as NodeSqlite from "node:sqlite";
 
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
@@ -19,6 +18,7 @@ import {
   makeUsageLimits,
 } from "@t3tools/provider-core/server/usageLimits";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { readSqliteFile, type SqliteFileReadError } from "@t3tools/shared/sqliteFileReader";
 
 const AuthFile = Schema.Struct({ "opencode-go": Schema.optionalKey(Schema.Unknown) });
 const ApiAuth = Schema.Struct({ type: Schema.Literal("api"), key: Schema.String });
@@ -118,34 +118,27 @@ function credentialKey(value: unknown): string | undefined {
 }
 
 /**
- * Read-only. The caller has already checked that the file is there.
- * The key stays in the returned value and is never logged. A failure,
- * including a lock or a file that is not a database, is unreadable.
+ * The caller has already checked that the file is there. The key stays in the
+ * returned value and is never logged. A failure, including a lock or a file
+ * that is not a database, is unreadable.
  */
-function readStoredGoCredential(filename: string): StoredGoCredential {
-  try {
-    const database = new NodeSqlite.DatabaseSync(filename, { readOnly: true, timeout: 200 });
-    try {
-      database.exec("PRAGMA query_only = ON");
-      const table = database
-        .prepare(
-          "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'credential'",
-        )
-        .get();
-      if (table === undefined) return { _tag: "Missing" };
-      const row = database.prepare(SELECTED_GO_CREDENTIAL).get() as
-        | { readonly value: unknown }
-        | undefined;
-      if (row === undefined) return { _tag: "Empty" };
-      const key = credentialKey(row.value);
-      return key === undefined ? { _tag: "Unusable" } : { _tag: "Key", key };
-    } finally {
-      database.close();
-    }
-  } catch {
-    return { _tag: "Unread" };
-  }
-}
+const readStoredGoCredential = Effect.fn("readStoredGoCredential")(
+  function* (filename: string): Effect.fn.Return<StoredGoCredential, SqliteFileReadError> {
+    const [table] = yield* readSqliteFile(
+      filename,
+      "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'credential'",
+    );
+    if (table === undefined) return { _tag: "Missing" };
+    const [row] = yield* readSqliteFile<{ readonly value: unknown }>(
+      filename,
+      SELECTED_GO_CREDENTIAL,
+    );
+    if (row === undefined) return { _tag: "Empty" };
+    const key = credentialKey(row.value);
+    return key === undefined ? { _tag: "Unusable" } : { _tag: "Key", key };
+  },
+  Effect.orElseSucceed((): StoredGoCredential => ({ _tag: "Unread" })),
+);
 
 const readLegacyGoKey = Effect.fn("readLegacyGoKey")(function* (input: {
   readonly environment: NodeJS.ProcessEnv;
@@ -300,7 +293,9 @@ export const readOpenCodeGoUsageLimits = Effect.fn("readOpenCodeGoUsageLimits")(
 
     // A missing file is not a failure: a new official install still has auth.json.
     const present = yield* fs.exists(databasePath);
-    const stored = present ? readStoredGoCredential(databasePath) : ({ _tag: "Missing" } as const);
+    const stored = present
+      ? yield* readStoredGoCredential(databasePath)
+      : ({ _tag: "Missing" } as const);
     if (stored._tag === "Unread") {
       return makeUnavailableUsageLimits({
         checkedAt,

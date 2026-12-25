@@ -10,6 +10,7 @@ import {
   describeLimitForecast,
   headlineWindows,
   limitForecast,
+  limitPeriodKey,
   poolForecast,
   limitPaceWarning,
   recentUsageRunOut,
@@ -233,6 +234,16 @@ describe("forecast", () => {
       limitPaceWarning({ ...weekly(60, at(17, 9)), recentPercentPerHour: 30 }, friday),
     ).toBeNull();
     expect(limitPaceWarning(weekly(87, at(17, 9)), friday)).toBeNull();
+  });
+
+  it("keeps one period apart from the next whatever minute it resets at", () => {
+    // Claude's sessions reset on ten-minute marks, a second early or late in each reading.
+    const key = (ms: number) => limitPeriodKey(weekly(87, ms));
+    for (let minute = 0; minute < 60; minute += 5) {
+      const reset = at(17, 9, minute);
+      expect([minute, key(reset - 1_000)]).toEqual([minute, key(reset + 1_000)]);
+      expect(key(reset)).not.toBe(key(reset + 5 * 3_600_000));
+    }
   });
 
   it("only projects a recent run-out before an active reset", () => {

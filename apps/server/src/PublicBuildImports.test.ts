@@ -75,7 +75,11 @@ it("the public build wires the default model-routing extension and ships no priv
     "apps/web/src/components/settings/private",
     "apps/mobile/src/features/settings/agents/extensions/private",
   ]) {
-    assert.strictEqual(NodeFS.existsSync(NodePath.join(REPO_ROOT, dir)), false, `unexpected ${dir}`);
+    assert.strictEqual(
+      NodeFS.existsSync(NodePath.join(REPO_ROOT, dir)),
+      false,
+      `unexpected ${dir}`,
+    );
   }
   const packagesDir = NodePath.join(REPO_ROOT, "packages");
   const privatePackages: string[] = [];

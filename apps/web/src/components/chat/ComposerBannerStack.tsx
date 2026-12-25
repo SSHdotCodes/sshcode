@@ -40,6 +40,16 @@ function bannerPriority(item: ComposerBannerStackEntry) {
   return 2;
 }
 
+/**
+ * How a screen reader hears of the notice: a problem at once, other news at the next pause. Work
+ * that goes on is only there to walk to: its counts change all the time, and the chat says itself
+ * when it finishes or needs an answer.
+ */
+function bannerRole(item: ComposerBannerStackItem) {
+  if (item.priority === "activity") return undefined;
+  return item.variant === "error" || item.variant === "warning" ? "alert" : "status";
+}
+
 interface ComposerBannerStackProps {
   readonly className?: string;
   readonly items: ReadonlyArray<ComposerBannerStackEntry>;
@@ -351,7 +361,7 @@ function ComposerBannerStackAlert({
   }
   return (
     <ComposerBanner.Root
-      role="alert"
+      role={bannerRole(item)}
       placement={attached ? "attached" : "floating"}
       variant={item.variant}
       density="comfortable"

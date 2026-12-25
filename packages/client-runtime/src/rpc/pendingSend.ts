@@ -104,8 +104,8 @@ export const sendWithSocketRecovery = Effect.fn("EnvironmentRpc.sendWithSocketRe
       exit.cause.reasons.some(
         (reason) =>
           reason._tag === "Fail" &&
-          (isRpcClientError(reason.error) ||
-            (isUnavailable(reason.error) && Option.getOrUndefined(current) !== session)),
+          // Unavailable on a session that is still published: a phone waited for the answer in vain.
+          (isRpcClientError(reason.error) || isUnavailable(reason.error)),
       );
     if (!lost || resends >= 2) return yield* Effect.failCause(exit.cause);
     // A protocol error can leave this very socket live. A successful probe makes
@@ -149,3 +149,16 @@ export const sendWithSocketRecovery = Effect.fn("EnvironmentRpc.sendWithSocketRe
     session = replacement.value;
   }
 });
+
+/**
+ * `sendWithSocketRecovery` for a Stop: one the connection drops under is sent again once it is
+ * back, while one pressed without a connection says so at once instead of waiting for minutes.
+ */
+export const sendStopWithSocketRecovery = Effect.fn("EnvironmentRpc.sendStopWithSocketRecovery")(
+  function* <A, E, R>(operation: Effect.Effect<A, E, R>) {
+    const { session } = yield* EnvironmentSupervisor;
+    if (Option.isNone(yield* SubscriptionRef.get(session)))
+      return yield* unavailable("is not connected.");
+    return yield* sendWithSocketRecovery(operation);
+  },
+);

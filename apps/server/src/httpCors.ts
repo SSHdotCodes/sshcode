@@ -10,9 +10,15 @@ export const browserApiCorsAllowedHeaders = [
   "dpop",
   "if-none-match",
   "if-modified-since",
+  "range",
   ORCHESTRATION_PROTOCOL_HEADER,
 ] as const;
-export const browserApiCorsExposedHeaders = ["etag"] as const;
+export const browserApiCorsExposedHeaders = [
+  "accept-ranges",
+  "content-length",
+  "content-range",
+  "etag",
+] as const;
 
 /** Origins of the Electron renderer, packaged and dev. */
 export const DESKTOP_RENDERER_ORIGINS = ["t3code://app", "t3code-dev://app"] as const;

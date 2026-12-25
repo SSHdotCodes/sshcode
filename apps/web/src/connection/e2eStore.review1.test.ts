@@ -16,10 +16,7 @@ describe("review 1 reproductions: IndexedDB browserTrustStore", () => {
             createObjectStore() {},
             transaction(_name: string, _mode?: IDBTransactionMode) {
               if (generation === 1 && firstDbDead) {
-                throw new DOMException(
-                  "The database connection is closing.",
-                  "InvalidStateError",
-                );
+                throw new DOMException("The database connection is closing.", "InvalidStateError");
               }
               const tx = new EventTarget();
               const store = {
@@ -79,7 +76,9 @@ describe("review 1 reproductions: IndexedDB browserTrustStore", () => {
               const tx = new EventTarget();
               const store = {
                 get() {
-                  const req = Object.assign(new EventTarget(), { result: "corrupt-key" as unknown });
+                  const req = Object.assign(new EventTarget(), {
+                    result: "corrupt-key" as unknown,
+                  });
                   queueMicrotask(() => {
                     req.dispatchEvent(new Event("success"));
                   });

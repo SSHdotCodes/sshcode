@@ -96,7 +96,9 @@ describe("decodePullRequestListJson", () => {
   it.each([
     ["succeeded", "mergeable"],
     ["conflicts", "conflicting"],
-    ["rejectedByPolicy", "conflicting"],
+    // No conflict for anybody to resolve.
+    ["rejectedByPolicy", "unknown"],
+    ["failure", "unknown"],
     ["queued", "unknown"],
     ["notSet", "unknown"],
   ])("reads the %s merge status as %s", (mergeStatus, expected) => {
@@ -294,7 +296,7 @@ describe("decodeThreadsJson", () => {
       ),
     );
 
-    expect(comments[0]).toMatchObject({ kind: "review-comment", path: "/src/app.ts" });
+    expect(comments[0]).toMatchObject({ kind: "review-comment", path: "src/app.ts" });
   });
 
   it("keeps the replies under a thread, which are as much of the conversation", () => {

@@ -44,6 +44,9 @@ export const cancelProviderAuthCallback = DesktopIpc.makeIpcMethod({
   handler: (authorizationUrl) =>
     Effect.try({
       try: () => cancelCodexAuthCallback(authorizationUrl),
-      catch: () => new CodexAuthCallbackError({ detail: "Invalid ChatGPT sign-in request." }),
+      catch: () =>
+        new CodexAuthCallbackError({
+          detail: "This ChatGPT sign-in is not valid. Start it again.",
+        }),
     }),
 });

@@ -1,3 +1,4 @@
+import { usePrivacyLabel, usePrivateComputers } from "../../hooks/usePrivacyMode";
 import { Link } from "@tanstack/react-router";
 import { planActivityKey, planVerdict } from "@t3tools/client-runtime/state/usage-contributors";
 import { PlanActivity } from "./PlanActivity";
@@ -25,6 +26,7 @@ import {
   monthlyBudgetDetail,
   isUsageWindowLimited,
   remainingPercent,
+  currentResetCredits,
   remainingPercentLabel,
 } from "@t3tools/shared/usageLimits";
 import { newSessionAccountKeys } from "@t3tools/shared/accountBalance";
@@ -32,7 +34,6 @@ import { collectStorage, describeStorage } from "@t3tools/shared/storageUsage";
 import {
   bankedResetTip,
   borrowedPoolForecast,
-  currentResetCredits,
   describeBankedResetTip,
   describeLimitForecast,
   type BankedResetTip,
@@ -42,7 +43,6 @@ import {
   AlertTriangleIcon,
   CloudIcon,
   ExternalLinkIcon,
-  GaugeIcon,
   TicketIcon,
   TimerResetIcon,
 } from "lucide-react";
@@ -55,7 +55,7 @@ import { cn } from "../../lib/utils";
 import { formatClockTime, formatUpcomingTimestamp } from "../../timestampFormat";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { providerClients } from "../settings/providerDriverMeta";
-import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty";
+import { ListState } from "../ui/list-state";
 import { RedactedSensitiveText } from "../settings/RedactedSensitiveText";
 import { Button } from "../ui/button";
 import { OpenAI } from "../Icons";
@@ -203,10 +203,10 @@ function SegmentPopover({
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   const remainingLabel = remainingPercentLabel(window);
   const resetsIn = formatResetsIn(window, now);
+  const signedInOn = usePrivateComputers(account.environments);
+  const source = usePrivateSource(account.sourceLabel);
   const where =
-    account.environments.length > 0
-      ? account.environments.map((environment) => environment.label).join(", ")
-      : account.sourceLabel;
+    signedInOn.length > 0 ? signedInOn.map((environment) => environment.label).join(", ") : source;
   const credits = currentResetCredits(account.limits.resetCredits, now);
   return (
     <div className="flex w-72 max-w-[calc(100vw-3rem)] flex-col gap-2.5 text-xs">
@@ -877,9 +877,15 @@ function UseBankedReset({
   );
 }
 
+/** Where an account without a sign-in of its own is read from; it can name a computer. */
+function usePrivateSource(label: string | null) {
+  const privateLabel = usePrivacyLabel();
+  return label && privateLabel("Computer", label, label);
+}
+
 /** A plan that read no numbers keeps its place with its one-line notice. */
 function UnreadPlan({ account }: { readonly account: LimitAccount }) {
-  const where = account.sourceLabel;
+  const where = usePrivateSource(account.sourceLabel);
   return (
     <div className="flex flex-col gap-1 rounded-lg border border-border/60 p-4 text-xs">
       <span className="flex min-w-0 items-center gap-2 text-sm font-medium text-foreground">
@@ -976,6 +982,27 @@ function StorageSection({
 }
 
 /**
+ * The section of the plan a sidebar ring asked for. Rings leave out plans that read nothing, so
+ * beside a signed-out account the same plan can have another key here.
+ */
+function sectionOfRing(
+  ring: string,
+  pools: readonly LimitPool[],
+  presentations: Parameters<typeof collectLimitAccounts>[0],
+  now: number,
+): string {
+  const asked = collectLimitPools(collectLimitAccounts(presentations, { now }), now).find(
+    (pool) => pool.key === ring,
+  );
+  const sources = new Set(asked?.accounts.flatMap((account) => account.sourceKeys));
+  return (
+    pools.find((pool) =>
+      pool.accounts.some((account) => account.sourceKeys.some((key) => sources.has(key))),
+    )?.key ?? ring
+  );
+}
+
+/**
  * Accounts pooled per provider: what is open across all of them, who resets
  * next, and how much of the pool that hands back. Answers "can I keep going"
  * before "on which account".
@@ -1001,16 +1028,35 @@ export function UsageLimitsPooled({
   const pools = limitPoolsByUse(collectLimitPools(accounts, clock, use), use).map((pool) =>
     poolSummary(pool, clock),
   );
-  const notices = collectLimitNotices(presentations, clock);
+  const privateLabel = usePrivacyLabel();
+  // Notices name the computer in a sentence, so they are given the name this window may show.
+  const notices = collectLimitNotices(
+    new Map(
+      Array.from(presentations, ([id, presentation]) => {
+        const label = privateLabel("Computer", id, presentation.entry.target.label);
+        return [id, { ...presentation, entry: { target: { label } } }] as const;
+      }),
+    ),
+    clock,
+  );
   const startsNewChats = newSessionAccountKeys(presentations, clock);
   const externalLinks = collectExternalUsageLinks(presentations);
   // A ring in the sidebar's status dock opens this tab on its plan.
-  const focusedPlan = useUsageLimitsFocus();
+  const focusedRing = useUsageLimitsFocus();
+  const focusedPlan =
+    focusedRing &&
+    sectionOfRing(
+      focusedRing,
+      pools.map(({ pool }) => pool),
+      presentations,
+      clock,
+    );
   useEffect(() => {
     if (focusedPlan === null) return;
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     document
       .getElementById(usageLimitsPlanId(focusedPlan))
-      ?.scrollIntoView({ block: "start", behavior: "smooth" });
+      ?.scrollIntoView({ block: "start", behavior: reduceMotion ? "auto" : "smooth" });
     clearUsageLimitsFocus();
   }, [focusedPlan]);
   const cursorPromptAt =
@@ -1021,20 +1067,7 @@ export function UsageLimitsPooled({
   return (
     <div className="flex flex-col gap-8">
       {pools.length === 0 && notices.length === 0 && !cursorPrompt && externalLinks.length === 0 ? (
-        <Empty>
-          <EmptyMedia variant="icon">
-            <GaugeIcon aria-hidden />
-          </EmptyMedia>
-          <EmptyHeader>
-            <EmptyTitle>No limits to show</EmptyTitle>
-            <EmptyDescription>
-              None of the agents on these computers report a plan limit.
-            </EmptyDescription>
-          </EmptyHeader>
-          <Button variant="outline" size="sm" render={<Link to="/settings/providers" />}>
-            Sign in to an agent
-          </Button>
-        </Empty>
+        <NoLimits presentations={presentations} />
       ) : null}
       {pools.length > 0 ? (
         <div className="@container/plans">
@@ -1096,6 +1129,44 @@ export function UsageLimitsPooled({
         </section>
       ))}
       <LimitNotices notices={notices} />
+    </div>
+  );
+}
+
+/** Why there is nothing to draw: a computer that never answered says nothing about its agents. */
+function NoLimits({
+  presentations,
+}: {
+  readonly presentations: Parameters<typeof collectLimitAccounts>[0];
+}) {
+  const unheard = [...presentations.values()].filter((entry) => entry.serverConfig === null);
+  const loading = unheard.some(
+    ({ connection }) => connection?.phase === "connecting" || connection?.phase === "connected",
+  );
+  const noneHeard = unheard.length > 0 && unheard.length === presentations.size;
+  return (
+    <div className="py-8">
+      {loading ? (
+        <ListState loading title="Loading limits…" />
+      ) : (
+        <ListState
+          align="center"
+          title="No limits to show"
+          description={
+            noneHeard
+              ? unheard.length === 1
+                ? "This computer is not connected."
+                : "These computers are not connected."
+              : `None of the agents on ${unheard.length > 0 ? "the connected" : "these"} computers report a plan limit.`
+          }
+        >
+          {noneHeard ? null : (
+            <Button variant="outline" size="sm" render={<Link to="/settings/providers" />}>
+              Sign in to an agent
+            </Button>
+          )}
+        </ListState>
+      )}
     </div>
   );
 }

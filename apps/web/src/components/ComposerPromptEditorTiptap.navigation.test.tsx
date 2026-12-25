@@ -263,3 +263,31 @@ it("bounds retained undo entries and skips oversized deleted text", async () => 
   const empty = await show("big", "");
   expect(empty.can().undo()).toBe(false);
 });
+
+it("goes on in the new editor when a draft becomes a chat", async () => {
+  const draftEditor = await mountEditor("", true, undefined, "draft");
+  await act(async () => draftEditor.view.focus());
+  const chatEditor = await mountEditor("", true, undefined, "chat");
+  expect(chatEditor).not.toBe(draftEditor);
+  expect(document.activeElement).toBe(chatEditor.view.dom);
+});
+
+it("goes on in the message after a question took its place", async () => {
+  const before = await mountEditor("", true, undefined, "chat");
+  await act(async () => before.view.focus());
+  // Whoever is typing as a question arrives goes on in its answer, so no letter is lost.
+  const answer = await mountEditor("");
+  expect(document.activeElement).toBe(answer.view.dom);
+  const editor = await mountEditor("", true, undefined, "chat");
+  expect(document.activeElement).toBe(editor.view.dom);
+});
+
+it("leaves the focus with whatever took it while the editor changed", async () => {
+  const draftEditor = await mountEditor("", true, undefined, "draft");
+  await act(async () => draftEditor.view.focus());
+  const search = document.body.appendChild(document.createElement("input"));
+  search.focus();
+  await mountEditor("", true, undefined, "chat");
+  expect(document.activeElement).toBe(search);
+  search.remove();
+});

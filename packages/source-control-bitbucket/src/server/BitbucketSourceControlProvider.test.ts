@@ -52,6 +52,19 @@ it.effect("maps Bitbucket PR summaries into provider-neutral change requests", (
   }),
 );
 
+it.effect("asks for a branch once, with room for other forks that use its name", () =>
+  Effect.gen(function* () {
+    const provider = yield* makeProvider({});
+    assert.deepStrictEqual(
+      provider.headBranchProbe?.({
+        headSelectors: ["octocat:feature/x", "fork:feature/x", "feature/x"],
+        state: "open",
+      }),
+      { headSelectors: ["feature/x"], limit: 20 },
+    );
+  }),
+);
+
 it.effect("adds repository context while retaining Bitbucket API causes", () =>
   Effect.gen(function* () {
     const upstreamCause = new Error("raw upstream failure");
@@ -82,7 +95,7 @@ it.effect("adds repository context while retaining Bitbucket API causes", () =>
         command: undefined,
         cwd: "/repo",
         repository: "owner/repo",
-        detail: "Failed to get repository clone URLs.",
+        detail: "Bitbucket did not say where to clone this repository from. Try again.",
       },
     );
     assert.strictEqual(error.cause, cause);

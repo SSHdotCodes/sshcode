@@ -5,6 +5,7 @@ import {
   linkedPeerIds,
   remoteLinkPeerName,
   remoteLinkRowLabel,
+  standingLinkEntries,
   supportsRemoteThreadLinks,
   threadLinkEntries,
 } from "@t3tools/client-runtime/thread-links";
@@ -21,14 +22,14 @@ export function LinkedChatGlyph({ thread }: { readonly thread: EnvironmentThread
   const config = useServerConfig(thread.environmentId);
   const remoteSupported = supportsRemoteThreadLinks(config?.environment.capabilities ?? {});
   const allEntries = threadLinkEntries(thread);
-  const entries = remoteSupported
-    ? allEntries
-    : allEntries.filter((entry) => entry.kind === "local");
+  const entries = standingLinkEntries(
+    remoteSupported ? allEntries : allEntries.filter((entry) => entry.kind === "local"),
+  );
   if (entries.length === 0) return null;
   const first = entries[0]!;
   const firstName =
     first.kind === "remote"
-      ? remoteLinkPeerName(first.remote)
+      ? privateLabel("Chat", first.link.id, remoteLinkPeerName(first.remote))
       : peer === null
         ? null
         : privateLabel("Chat", peer.id, peer.title);

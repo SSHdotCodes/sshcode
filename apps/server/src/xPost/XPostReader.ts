@@ -13,7 +13,8 @@ const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unkno
 const UNAVAILABLE = "X did not return this post; it may be deleted, private or age-restricted.";
 
 export class XPostReadError extends Schema.TaggedError<XPostReadError>()("XPostReadError", {
-  reason: Schema.Literals(["invalid_url", "unavailable", "timeout"]),
+  /** "unreachable": no source answered, as without a network. */
+  reason: Schema.Literals(["invalid_url", "unavailable", "unreachable", "timeout"]),
 }) {
   override get message(): string {
     return this.reason === "invalid_url"
@@ -39,9 +40,13 @@ export class XPostReader extends Context.Service<
 const make = Effect.gen(function* () {
   const fetch = yield* FetchHttpClient.Fetch;
 
-  /** Fetch and consume under one timeout; redirects are refused before another host is contacted. */
-  const request = (url: string, image = false) =>
-    Effect.tryPromise({
+  /**
+   * Fetch and consume under one timeout; redirects are refused before another host is contacted.
+   * Null for an answer that is of no use, undefined for no answer.
+   */
+  const request = (url: string, image = false) => {
+    let answered = false;
+    return Effect.tryPromise({
       try: async (signal) => {
         const response = await fetch(url, {
           signal,
@@ -50,6 +55,7 @@ const make = Effect.gen(function* () {
           referrerPolicy: "no-referrer",
           headers: { "user-agent": "Mozilla/5.0", accept: image ? "image/*" : "application/json" },
         });
+        answered = true;
         const cap = image ? 4 * 1024 * 1024 : 1024 * 1024;
         const reader = response.body?.getReader();
         if (!reader) throw new Error("Empty response");
@@ -84,14 +90,17 @@ const make = Effect.gen(function* () {
     }).pipe(
       Effect.timeout("8 seconds"),
       Effect.catchTags({
-        XPostRequestError: () => Effect.succeed(undefined),
-        TimeoutError: () => Effect.succeed(undefined),
+        XPostRequestError: () => Effect.succeed(answered ? null : undefined),
+        TimeoutError: () => Effect.succeed(answered ? null : undefined),
       }),
     );
+  };
 
+  /** Null when no source has the post, undefined when none answered. */
   const load = (id: string, handle: string, deadline: number) =>
     Effect.gen(function* () {
       let best: NormalizedPost | undefined;
+      let answered = false;
       const token = ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, "");
       const sources = [
         [
@@ -107,7 +116,9 @@ const make = Effect.gen(function* () {
         const response = yield* request(url).pipe(
           Effect.timeoutOrElse({ duration: remaining, orElse: () => Effect.succeed(undefined) }),
         );
-        if (!response) continue;
+        if (response === undefined) continue;
+        answered = true;
+        if (response === null) continue;
         const value = decodeJson(new TextDecoder().decode(response.bytes));
         if (Option.isNone(value)) continue;
         const normalized = normalizePost(value.value, source, id);
@@ -141,7 +152,7 @@ const make = Effect.gen(function* () {
           best = candidate;
         if (!candidate.incomplete) break;
       }
-      return best;
+      return best ?? (answered ? null : undefined);
     });
 
   const read: XPostReader["Service"]["read"] = Effect.fn("XPostReader.read")(function* (input) {
@@ -152,7 +163,12 @@ const make = Effect.gen(function* () {
     if (!main)
       return yield* Effect.fail(
         new XPostReadError({
-          reason: (yield* Clock.currentTimeMillis) >= deadline ? "timeout" : "unavailable",
+          reason:
+            (yield* Clock.currentTimeMillis) >= deadline
+              ? "timeout"
+              : main === undefined
+                ? "unreachable"
+                : "unavailable",
         }),
       );
     const limits = ["Replies and later posts in the thread are not available."];

@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import {
   countProviderAgentToolOverrides,
@@ -90,10 +91,13 @@ function providerToolSource(policy: AgentToolPolicy, tool: string, provider: Pro
 /** Skills & tools: the shared skill library, then which SSHCode tools agents get. */
 export function ToolsSettingsPanel() {
   const { environment, scope, connectedEnvironments } = useSettingsScope();
+  const privateLabel = usePrivacyLabel();
   const skills = (
     <SharedSkillsSettings
       environmentId={environment?.environmentId ?? null}
-      environmentLabel={environment?.label ?? null}
+      environmentLabel={
+        environment ? privateLabel("Computer", environment.environmentId, environment.label) : null
+      }
       showMachineNote={connectedEnvironments.length > 1}
     />
   );
@@ -107,7 +111,7 @@ export function ToolsSettingsPanel() {
             title="No computer connected"
             description={
               scope.kind === "environment"
-                ? `Reconnect ${scope.label} to manage its tools.`
+                ? `Reconnect ${privateLabel("Computer", scope.environmentId, scope.label)} to manage its tools.`
                 : "Connect a computer to manage its tools."
             }
           />
@@ -153,6 +157,9 @@ function ToolsEnvironmentSettings({
   readonly supported: boolean;
   readonly skills: ReactNode;
 }) {
+  // One choice covers every project on the computer, so the rows lock when a project is picked.
+  const { scope } = useSettingsScope();
+  const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
   const query = useEnvironmentQuery(
     supported ? agentToolsEnvironment.state({ environmentId, input: {} }) : null,
   );
@@ -294,7 +301,7 @@ function ToolsEnvironmentSettings({
         >
           <span>Could not load the tool catalog: {query.error}</span>
           <Button size="xs" variant="outline" onClick={() => void reload()}>
-            Retry
+            Try again
           </Button>
         </div>
       ) : null}
@@ -331,11 +338,12 @@ function ToolsEnvironmentSettings({
                 return (
                   <SettingsRow
                     key={group}
+                    serverScoped
                     title={group.slice(0, 1).toUpperCase() + group.slice(1)}
                     description={`${enabledCount} of ${tools.length} on`}
                     control={
                       <BulkToolActions
-                        label={`${group} tools`}
+                        label={group.endsWith("tools") ? group : `${group} tools`}
                         disabled={disabled}
                         // A provider row can still pin an inherited value, so only global rows go inert.
                         state={
@@ -366,6 +374,7 @@ function ToolsEnvironmentSettings({
           {selectedProvider === undefined ? (
             <SettingsSection title="All providers">
               <SettingsRow
+                serverScoped
                 title="All SSHCode tools"
                 description="Turns every tool on or off for all providers, and clears what you chose for a single provider."
                 control={
@@ -386,6 +395,7 @@ function ToolsEnvironmentSettings({
                 return (
                   <SettingsRow
                     key={tool.name}
+                    serverScoped
                     title={tool.title}
                     description={agentToolSummary(tool.description)}
                     status={
@@ -427,7 +437,7 @@ function ToolsEnvironmentSettings({
                     <Button
                       size="xs"
                       variant="ghost"
-                      disabled={disabled || !customized}
+                      disabled={disabled || !customized || isProjectScope}
                       onClick={() =>
                         void save(resetProviderAgentTools(policy, provider.instanceId))
                       }
@@ -437,6 +447,7 @@ function ToolsEnvironmentSettings({
                   }
                 >
                   <SettingsRow
+                    serverScoped
                     title={`All tools for ${providerName}`}
                     description="Turns every tool on or off for this provider only."
                     control={
@@ -456,6 +467,7 @@ function ToolsEnvironmentSettings({
                     return (
                       <SettingsRow
                         key={tool.name}
+                        serverScoped
                         title={tool.title}
                         description={agentToolSummary(tool.description)}
                         status={providerToolSource(policy, tool.name, provider.instanceId)}

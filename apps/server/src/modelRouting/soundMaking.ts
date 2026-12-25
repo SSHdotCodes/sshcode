@@ -15,12 +15,15 @@ const OTHER_WAY =
   /\b(?:eleven\s?labs|suno|udio|lyria|web audio|tone\.js|synthesi[sz]e|oscillator|ffmpeg|script)\b/i;
 const VERB = /(?:generate|make|create|produce|compose|record)/;
 const SOUND =
-  /(?:sounds?\s+(?:effects?|of|for)|sounds|sfx|soundtracks?|soundscapes?|music|jingles?|chimes?|ambience|voice-?overs?|narration|audio\s+clips?)(?!\s+(?:player|app|library|page|button|icon|settings?|toggle|api|component|controls?|video|like)\b)/;
+  /(?:sounds?\s+(?:effects?|of|for)|sounds|sfx|soundtracks?|soundscapes?|music|jingles?|chimes?|ambience|voice-?overs?|narration|audio\s+clips?)(?!\s+(?:player|app|library|page|button|icon|settings?|toggle|api|component|controls?|video|like|volume|sliders?|modules?|tables?|licen[cs]es?|quieter|louder|softer|shorter|longer|plays?|works?|stops?)\b)/;
 /** The thing being built, when that is not the sound: "make a game with sound effects". */
 const BUILDS =
-  /(?:apps?|games?|sites?|websites?|pages?|components?|videos?|animations?|scenes?|worlds?|demos?|tools?|features?|players?|it)/;
+  /(?:apps?|games?|sites?|websites?|pages?|components?|videos?|animations?|scenes?|worlds?|demos?|tools?|features?|players?|it|tests?|lists?|reports?|branch(?:es)?|prs?|captions?|subtitles?|migrations?)/;
+/** What the verb is about ended before the sound: "make sure the text sounds human". */
+const ENDS =
+  /(?:sure|for|from|in|on|to|with|that|which|where|when|how|if|so|an?|the|this|these|my|our|its)/;
 const MAKES = new RegExp(
-  `\\b${VERB.source}\\s+(?:(?!${BUILDS.source}\\b)[^\\s.!?]+\\s+){0,6}?${SOUND.source}`,
+  `\\b${VERB.source}\\s+(?:(?:me|us)\\s+)?(?:(?:an?|the|this|these|my|our)\\s+)?(?:(?!(?:${BUILDS.source}|${ENDS.source})\\b)[^\\s.!?]+\\s+){0,5}?${SOUND.source}`,
   "i",
 );
 

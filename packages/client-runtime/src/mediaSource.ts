@@ -1,5 +1,9 @@
 import type { AssetResource, ThreadId } from "@t3tools/contracts";
-import { mediaMimeType, mediaMimeTypeFromExtension } from "@t3tools/shared/filePreview";
+import {
+  linkedMediaKind,
+  mediaMimeType,
+  mediaMimeTypeFromExtension,
+} from "@t3tools/shared/filePreview";
 
 import {
   classifyMarkdownImageSource,
@@ -59,6 +63,8 @@ export function resolveMediaSource(
 ): ResolvedMediaSource | null {
   const classified = classify(source, input);
   if (classified._tag === "Blocked") return null;
+  if (classified._tag === "Direct" && !input.imageEmbed && linkedMediaKind(classified.uri) === null)
+    return null;
 
   const path =
     classified._tag === "Direct"

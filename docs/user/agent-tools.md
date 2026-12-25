@@ -16,17 +16,17 @@ A command server takes `command`, `args` and `env`. An HTTP server takes `url`, 
 {
   "url": "https://example.org/mcp",
   "headers": { "Authorization": "Bearer ${DOCS_TOKEN}" },
-  "oauth": { "clientId": "my-client", "clientSecret": "{{DOCS_CLIENT_SECRET}}" }
+  "oauth": { "clientId": "my-client", "clientSecret": "${DOCS_CLIENT_SECRET}" }
 }
 ```
 
-Name an environment variable with `${NAME}` or an all-chats SSHCode API key with `{{NAME}}`. The host resolves these when it prepares the agent session. Keep credentials out of URLs and command arguments. A missing reference leaves that server out of the session. Use **Edit** to change or remove a server, or switch it off to keep its configuration.
+Name an environment variable with `${NAME}`. Keys saved in SSHCode do not reach MCP servers. The host resolves these names when it prepares the agent session. Keep credentials out of URLs and command arguments. A missing reference leaves that server out of the session; the chat and the server's row in Settings say which one is missing. Use **Edit** to change or remove a server, or switch it off to keep its configuration.
 
-Settings changes and saved key rotations reach an open chat at the next turn after its background work finishes. SSHCode reads `${VAR}` exports from your login shell profile once per server run. Restart SSHCode after rotating a profile value, or wait for a missing variable to trigger a fresh read after ten minutes. Enabling a server or skill for one chat requires permission to write settings.
+Settings changes reach an open chat at the next turn after its background work finishes. SSHCode reads `${VAR}` exports from your login shell profile once per server run. Restart SSHCode after rotating a profile value, or wait for a missing variable to trigger a fresh read after ten minutes. Enabling a server or skill for one chat requires permission to write settings.
 
 An unlinked chat in full-access and default interaction mode can add, replace or remove a server with `t3_mcp_server_update`. Give it a project ID for a project-only server or to switch an inherited server there. In the chat header, **Chat tools** lets an idle chat override individual servers and skills. Choose **Default** to follow the project again. **Skill defaults** under MCP servers sets the environment defaults. Claude, Codex and OpenCode apply skill switches.
 
-Claude Code, Codex, Cursor and Muse support command and URL servers. Both OpenCode versions support managed MCP servers when SSHCode launches OpenCode. OpenCode 2 registers them per chat. ACP agents accept commands, and agents advertising HTTP support also accept URLs. Antigravity accepts URLs even on versions that omit the capability. Pi and Step Code use the session registration API on versions that provide it. Registered OAuth clients work in Claude, Codex, Cursor, SSHCode-launched OpenCode and Pi-compatible versions with native MCP. The built-in `t3-code` server stays available independently of these choices.
+Claude Code, Codex, Cursor and Muse support command and URL servers. Both OpenCode versions support managed MCP servers when SSHCode launches OpenCode. OpenCode 2 registers them per chat. ACP agents accept both too. Pi and Step Code use the session registration API on versions that provide it. Registered OAuth clients work in Claude, Codex, Cursor, SSHCode-launched OpenCode and Pi-compatible versions with native MCP. The built-in `t3-code` server stays available independently of these choices.
 
 Set named environment variables on the machine running the chat. A subagent working in another project inherits explicit off switches. Enabled overrides apply only within the same project.
 
@@ -41,6 +41,10 @@ Global switches set the default for every provider. A provider can then override
 These controls only affect tools supplied by SSHCode. Provider-native CLI tools and external plugin tools keep their existing behavior. Native Claude RC Terminal sessions are unchanged and receive no MCP tooling from this feature.
 
 An older environment shows an update prompt instead of tool controls. Read-only connections can inspect settings but cannot save changes.
+
+## Finding what was said in another chat
+
+Ask an agent about something from another chat, such as "which accent color did I pick for all my sites?", and it can look it up (`t3_thread_search`). It finds words in any chat on its computer, in every project and archived too. A linked chat finds only the chats it can already read. To keep agents from searching, switch the tool off here.
 
 ## X posts and X search
 

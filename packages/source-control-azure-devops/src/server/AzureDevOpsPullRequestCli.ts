@@ -61,7 +61,7 @@ export class AzureDevOpsViewerUnavailableError extends Schema.TaggedError<AzureD
   },
 ) {
   get detail(): string {
-    return "Azure CLI could not name the signed-in account. Run `az login` and retry.";
+    return "Azure CLI could not name the signed-in account. Run `az login`, then try again.";
   }
 
   override get message(): string {
@@ -775,7 +775,10 @@ export const make = Effect.gen(function* () {
             "json",
           ],
         })
-        .pipe(Effect.asVoid),
+        .pipe(
+          Effect.asVoid,
+          Effect.mapError(AzureDevOpsCli.namingLongDescription(input.body ?? "")),
+        ),
   });
 });
 

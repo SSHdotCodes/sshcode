@@ -190,7 +190,7 @@ const make = Effect.gen(function* () {
           (cause) =>
             new UsageReadError({
               reason: "scanFailed",
-              detail: "Antigravity profile directory could not be resolved.",
+              detail: "The folder of this Antigravity account could not be found.",
               cause,
             }),
         ),

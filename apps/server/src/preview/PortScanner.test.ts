@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- A real TLS server with a self-signed certificate.
+import * as NodeHttps from "node:https";
 import * as NodeNet from "node:net";
 
 import { it as effectIt } from "@effect/vitest";
@@ -23,8 +25,10 @@ import * as Tracer from "effect/Tracer";
 import { expect } from "vite-plus/test";
 import { FetchHttpClient } from "effect/http";
 
+import { TEST_HOST_CERT, TEST_HOST_KEY } from "../link/fakeLinkHost.test-utils.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as PortScanner from "./PortScanner.ts";
+import { countingSleeps } from "../testUtils/countingSleeps.ts";
 const processProbeFailure: ProcessRunner.ProcessRunner["Service"]["run"] = (input) =>
   Effect.fail(
     new ProcessRunner.ProcessSpawnError({
@@ -430,6 +434,50 @@ effectIt.effect("writes no poll span while no client retains the scanner", () =>
   }).pipe(Effect.scoped, Effect.provide(layer), Effect.withTracer(tracer));
 });
 
+effectIt.effect(
+  "sets no timer while no client retains the scanner, and polls again for the next",
+  () => {
+    let pollSpans = 0;
+    const tracer = Tracer.make({
+      span: (options) => {
+        if (options.name === "PortDiscovery.pollTick") pollSpans += 1;
+        return new Tracer.NativeSpan(options);
+      },
+    });
+    const sleeps = { count: 0 };
+    const seconds = Effect.fnUntraced(function* (count: number) {
+      for (let second = 0; second < count; second++) yield* TestClock.adjust(Duration.seconds(1));
+    });
+
+    return Effect.gen(function* () {
+      const scanner = yield* PortScanner.PortDiscovery;
+      yield* seconds(60);
+      expect(sleeps.count).toBe(0);
+
+      for (let client = 0; client < 2; client++) {
+        const scope = yield* Scope.make();
+        pollSpans = 0;
+        yield* Scope.provide(scanner.retain, scope);
+        yield* seconds(12);
+        // The scan of the client itself, and one every three seconds.
+        expect(pollSpans).toBeGreaterThanOrEqual(4);
+        yield* Scope.close(scope, Exit.void);
+        yield* seconds(3);
+        sleeps.count = 0;
+        pollSpans = 0;
+        yield* seconds(60);
+        expect(sleeps.count).toBe(0);
+        expect(pollSpans).toBe(0);
+      }
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(layerProbeFailure(processProbeFailure)),
+      Effect.withTracer(tracer),
+      countingSleeps(sleeps),
+    );
+  },
+);
+
 effectIt.effect("uses the current configured fragment when readiness comes from cache", () => {
   const requests: string[] = [];
   const fetchFn = ((input: Parameters<typeof globalThis.fetch>[0]) => {
@@ -539,6 +587,39 @@ effectIt.effect("falls back to HTTPS and does not follow redirects while probing
     expect(servers[0]?.url).toBe(`https://localhost:${LSOF_TEST_PORT}`);
     expect(redirects).toEqual(["manual", "manual"]);
   }).pipe(Effect.provide(layer));
+});
+
+effectIt.live("lists a dev server whose certificate only the user's browser may know", () => {
+  let port = 0;
+  const layer = layerLsofScanner({
+    pid: () => 1234,
+    fetch: globalThis.fetch,
+    stdout: () => `p1234\ncnode\nn127.0.0.1:${port}\n`,
+  });
+  return Effect.gen(function* () {
+    const server = NodeHttps.createServer(
+      { key: TEST_HOST_KEY, cert: TEST_HOST_CERT },
+      (_request, response) => {
+        response.setHeader("content-type", "text/html");
+        response.end("<h1>app</h1>");
+      },
+    );
+    yield* Effect.acquireRelease(
+      Effect.callback<void>((resume) => {
+        server.listen(0, "localhost", () => resume(Effect.void));
+      }),
+      () =>
+        Effect.callback<void>((resume) => {
+          server.close(() => resume(Effect.void));
+          server.closeAllConnections();
+        }),
+    );
+    port = (server.address() as NodeNet.AddressInfo).port;
+    const scanner = yield* ownedScanner();
+    expect((yield* scanner.scan()).map((found) => found.url)).toEqual([
+      `https://localhost:${port}`,
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(layer));
 });
 
 effectIt.effect("probes a port only while T3 terminals own every listener on it", () => {

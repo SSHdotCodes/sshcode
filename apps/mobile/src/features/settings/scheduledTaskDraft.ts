@@ -13,9 +13,11 @@ import type {
   ScheduledTaskUpsertInput,
   ScheduledTaskUpsertSchedule,
   ScheduledTaskWebhookSignature,
+  ThreadId,
 } from "@t3tools/contracts";
 
-import { DEFAULT_SERVER_SETTINGS, MAX_WEBHOOK_DELIVERY_AGE_MINUTES } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
+import { scheduledTaskFormProblem } from "@t3tools/client-runtime/scheduled-task-form";
 import { parseMaxDeliveryAge } from "@t3tools/client-runtime/scheduled-task-webhook";
 import {
   resolveProjectSettings,
@@ -166,22 +168,33 @@ export function scheduleFromDraft(draft: ScheduleDraft): ScheduledTaskUpsertSche
 type Workspace = "worktree" | "root" | "existing_worktree";
 export type ScheduledTaskDraft = {
   readonly task: ScheduledTask | null;
+  /** The chat it writes in, or null to start a new one each time. */
+  readonly threadId: ThreadId | null;
   readonly title: string;
   readonly prompt: string;
   readonly projectId: ProjectId | null;
   readonly modelSelection: ModelSelection | null;
   readonly modelSelectionIsExplicit: boolean;
+  /** Whether the account was picked by name. Absent where the form can't: the task's own stays. */
+  readonly accountPinned?: boolean;
+  /** Absent where Auto can't be picked. The computer then keeps it until the model changes. */
+  readonly autoModel?: boolean;
   readonly schedule: ScheduleDraft;
   readonly workspace: Workspace;
   readonly baseRef: string;
   readonly checkoutPath: string;
   readonly enabled: boolean;
+  /** The switch was used in this form. */
+  readonly enabledChosen?: boolean;
   readonly startFromOrigin: boolean;
   readonly runtimeMode: RuntimeMode;
 };
 
 function draftSignature(draft: ScheduledTaskDraft): string {
   return JSON.stringify([
+    draft.threadId,
+    draft.autoModel ?? null,
+    draft.accountPinned ?? null,
     draft.title,
     draft.prompt,
     draft.projectId,
@@ -219,6 +232,7 @@ export function createDraft(
 ): ScheduledTaskDraft {
   return {
     task: null,
+    threadId: null,
     title: "",
     prompt: "",
     projectId,
@@ -237,6 +251,7 @@ export function createDraft(
 export function editDraft(task: ScheduledTask): ScheduledTaskDraft {
   return {
     task,
+    threadId: task.threadId,
     title: task.title,
     prompt: task.prompt,
     projectId: task.projectId,
@@ -257,6 +272,12 @@ export function editDraft(task: ScheduledTask): ScheduledTaskDraft {
     runtimeMode: task.runtimeMode,
   };
 }
+
+/** Until it is switched here, a pause from elsewhere stays: saving must not start the task again. */
+export const scheduledTaskDraftEnabled = (
+  draft: Pick<ScheduledTaskDraft, "enabled" | "enabledChosen">,
+  live: Pick<ScheduledTask, "enabled"> | undefined,
+): boolean => (draft.enabledChosen ? draft.enabled : (live?.enabled ?? draft.enabled));
 
 /** What saving a draft sends, or why it cannot be saved yet. */
 export function scheduledTaskInput(
@@ -282,33 +303,28 @@ export function scheduledTaskInput(
       ? { ...draft.schedule, signature: live.signature }
       : draft.schedule,
   );
-  if (
-    draft.schedule.mode === "webhook" &&
-    parseMaxDeliveryAge(draft.schedule.maxDeliveryAgeMinutes) === undefined
-  )
-    return stop(
-      "Invalid age limit",
-      `Enter whole minutes from 1 to ${MAX_WEBHOOK_DELIVERY_AGE_MINUTES}, or leave it blank.`,
-    );
-  if (
-    !draft.title.trim() ||
-    !draft.prompt.trim() ||
-    !draft.projectId ||
-    !draft.modelSelection ||
-    !schedule ||
-    (draft.workspace === "existing_worktree" && !draft.checkoutPath.trim())
-  )
-    return stop(
-      "Incomplete task",
-      "Add a name, prompt, project, model, valid schedule, and checkout path if needed.",
-    );
+  const problem = scheduledTaskFormProblem({
+    name: draft.title,
+    prompt: draft.prompt,
+    project: draft.projectId !== null,
+    model: draft.modelSelection !== null,
+    type: draft.schedule.mode,
+    schedule,
+    hasSecret: current.task?.webhook?.hasSecret === true,
+    workspace: draft.workspace,
+    checkoutPath: draft.checkoutPath,
+  });
+  if (problem) return { problem };
+  if (!schedule || !draft.projectId || !draft.modelSelection)
+    return stop("Scheduled task is incomplete", "Fill in Project and Model.");
   if (!current.projects.some((project) => project.id === draft.projectId))
-    return stop("Project unavailable", "Choose a project in this environment.");
+    return stop("Project unavailable", "Choose a project on this computer.");
   const { task } = draft;
   // An account picked by name stays picked until the draft moves to another account.
   const accountPinned =
-    task?.accountPinned === true &&
-    task.modelSelection.instanceId === draft.modelSelection.instanceId;
+    draft.accountPinned ??
+    (task?.accountPinned === true &&
+      task.modelSelection.instanceId === draft.modelSelection.instanceId);
   return {
     input: {
       ...(task ? { id: task.id, requireExisting: true } : {}),
@@ -318,8 +334,9 @@ export function scheduledTaskInput(
       modelSelection: draft.modelSelection,
       ...(accountPinned ? { accountPinned } : {}),
       schedule,
-      enabled: draft.enabled,
-      threadId: task?.threadId ?? null,
+      enabled: scheduledTaskDraftEnabled(draft, current.task),
+      threadId: draft.threadId,
+      ...(draft.autoModel === undefined ? {} : { autoModel: draft.autoModel }),
       workspaceStrategy:
         draft.workspace === "root"
           ? { type: "root" }

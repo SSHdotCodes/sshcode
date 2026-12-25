@@ -6,6 +6,7 @@ import {
   ProviderInstanceId,
   RunId,
   RuntimeRequestId,
+  SECRET_REQUEST_TURN_ITEM_ID_PREFIX,
   ThreadId,
   type OrchestrationV2ThreadShell,
   type ThreadLinkRemoteShell,
@@ -180,6 +181,19 @@ describe("who a broadcast lists and ticks", () => {
       "asking a question",
       { ...running, ...asks("user_input") },
       { state: "needs-you", stateLabel: "Needs your answer", delivery: "after-answer" },
+      false,
+    ],
+    [
+      "asking for a key",
+      {
+        ...running,
+        pendingRuntimeRequest: {
+          id: RuntimeRequestId.make(`${SECRET_REQUEST_TURN_ITEM_ID_PREFIX}request`),
+          kind: "user_input",
+          createdAt: at,
+        },
+      },
+      { state: "needs-you", stateLabel: "Needs a key", delivery: "after-answer" },
       false,
     ],
     [
@@ -542,6 +556,34 @@ describe("a dialog that says itself that it was sent", () => {
     expect(app.notices).toEqual([]);
   });
 
+  it("does not offer the same words again while they are on their way", async () => {
+    const app = desk();
+    let finish = (_: BroadcastResult) => {};
+    const slow = {
+      text: "Save",
+      run: () => new Promise<BroadcastResult>((resolve) => void (finish = resolve)),
+    };
+    app.open(null);
+    app.setDraft(null, " Save ");
+    const running = app.run(slow, titleOf);
+    app.close();
+    app.open(null);
+    expect(app.draft(null)).toBe("");
+    // What is written meanwhile is another message, and stays.
+    app.setDraft(null, "Then stop");
+    finish({ sent: 8, finished: [], failed: [] });
+    await running;
+    expect(app.draft(null)).toBe("Then stop");
+  });
+
+  it("gives the words back when nobody got them", async () => {
+    const app = desk();
+    app.open(null);
+    app.setDraft(null, "Save");
+    await app.run(sends({ sent: 0, finished: [], failed: [] }), titleOf);
+    expect(app.draft(null)).toBe("Save");
+  });
+
   it("leaves it to a notice once closed, or when nobody got it", async () => {
     const app = desk();
     app.open(null);
@@ -602,25 +644,29 @@ function harness(threads: ReadonlyArray<EnvironmentThreadShell>) {
   const accepted = new Set<string>();
   const live = new Map(threads.map((thread) => [thread.id, thread]));
   let answer = (_command: Command, accept: () => Answer): Answer | Promise<Answer> => accept();
-  const broadcast = createBroadcast({
-    text: "  Save your work  ",
-    targets: list(threads),
-    newId: () => "id",
-    readThread: ({ threadId }) => live.get(threadId) ?? null,
-    send: async (command) => {
-      commands.push(command);
-      return answer(command, () => {
-        const id = command.input.commandId!;
-        if (!accepted.has(id)) {
-          accepted.add(id);
-          got.set(command.input.threadId, (got.get(command.input.threadId) ?? 0) + 1);
-        }
-        return sent;
-      });
-    },
-  });
+  let made = 0;
+  const create = () =>
+    createBroadcast({
+      text: "  Save your work  ",
+      targets: list(threads),
+      newId: () => `id${(made += 1)}`,
+      readThread: ({ threadId }) => live.get(threadId) ?? null,
+      send: async (command) => {
+        commands.push(command);
+        return answer(command, () => {
+          const id = command.input.commandId!;
+          if (!accepted.has(id)) {
+            accepted.add(id);
+            got.set(command.input.threadId, (got.get(command.input.threadId) ?? 0) + 1);
+          }
+          return sent;
+        });
+      },
+    });
   return {
-    broadcast,
+    broadcast: create(),
+    /** The same words to the same chats, from a dialog opened anew. */
+    create,
     commands,
     got,
     live,
@@ -681,6 +727,43 @@ describe("createBroadcast", () => {
     expect(test.idsFor("b")).toHaveLength(2);
     expect(new Set(test.idsFor("b").map(String)).size).toBe(1);
     expect([...test.got.values()]).toEqual([1, 1]);
+  });
+
+  it("reaches nobody twice when the words come back and are sent from a dialog opened anew", async () => {
+    const test = harness([chat("a"), chat("b")]);
+    let request: BroadcastRequest | null = null;
+    const app = createBroadcastDesk({
+      read: () => request,
+      write: (next) => void (request = next),
+      notify: () => {},
+    });
+    const sendAnew = () => {
+      app.open(null);
+      return app.run(test.create(), ({ title }) => title);
+    };
+    // Everything arrived, and every answer was lost on the way back.
+    test.answerWith((_, accept) => {
+      accept();
+      return noAnswer;
+    });
+    await sendAnew();
+    app.close();
+    expect(app.draft(null)).toBe("Save your work");
+    test.answerWith((_, accept) => accept());
+    await sendAnew();
+    expect([...test.got.values()]).toEqual([1, 1]);
+
+    // Words typed again later are a message of their own.
+    test.answerWith((_, accept) => {
+      accept();
+      return noAnswer;
+    });
+    await sendAnew();
+    app.setDraft(null, "Save");
+    app.setDraft(null, "Save your work");
+    test.answerWith((_, accept) => accept());
+    await sendAnew();
+    expect([...test.got.values()]).toEqual([3, 3]);
   });
 
   it("takes a new command id only after the server refused the old one", async () => {
@@ -760,6 +843,22 @@ describe("createBroadcast", () => {
     expect(new Set(test.got.values())).toEqual(new Set([1]));
     expect(new Set(test.commands.map((command) => command.input.message.messageId)).size).toBe(150);
     expect(most).toBe(8);
+  });
+
+  it("reaches everyone on one computer while another does not answer", async () => {
+    const chats = (name: string, environmentId: EnvironmentId) =>
+      Array.from({ length: 10 }, (_, index) => chat(`${name}-${index}`, running, environmentId));
+    const test = harness([...chats("asleep", tower), ...chats("awake", mac)]);
+    // It wakes up once everyone on the other one has the message.
+    const wakesUp = Promise.withResolvers<void>();
+    let awake = 0;
+    test.answerWith(async (command, accept) => {
+      if (command.environmentId === tower) await wakesUp.promise;
+      else if (++awake === 10) wakesUp.resolve();
+      return accept();
+    });
+    expect((await test.broadcast.run()).sent).toBe(20);
+    expect(new Set(test.got.values())).toEqual(new Set([1]));
   });
 });
 

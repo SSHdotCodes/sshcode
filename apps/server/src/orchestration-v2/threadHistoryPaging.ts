@@ -28,6 +28,9 @@ export function clampSnapshotUserTurnLimit(limit?: number): number {
 
 export const OLDER_THREAD_USER_TURN_LIMIT = 20;
 
+/** An older page leaves out the file list of a turn that changed more files than this. */
+export const THREAD_HISTORY_MAX_CHECKPOINT_FILES = 1_000;
+
 /** Load conversation rows before the bulk of a turn's folded tool activity. */
 export function isConversationHistoryItem(item: Pick<OrchestrationV2TurnItem, "type">): boolean {
   return !["command_execution", "reasoning", "file_change", "dynamic_tool"].includes(item.type);
@@ -342,16 +345,22 @@ export function olderHistoryPagePolicy<Row extends HistoryRow>(input: {
     (row) => (row.item.messageId ?? row.item.id) === input.throughEntryId,
   );
   if (targetIndex < 0 || targetIndex >= anchorIndex) return policy;
-  const turns = input.items
-    .slice(targetIndex, anchorIndex)
-    .filter((row) => isThreadHistoryUserTurn(row.item)).length;
+  return reachingHistoryPagePolicy(policy, input.items.slice(targetIndex, anchorIndex));
+}
+
+/** `rows` starts at the target and ends before the cursor. All rows read will do for a target further back. */
+export function reachingHistoryPagePolicy(
+  policy: ThreadHistoryPagePolicy,
+  rows: ReadonlyArray<HistoryRow>,
+): ThreadHistoryPagePolicy {
+  const turns = rows.filter((row) => isThreadHistoryUserTurn(row.item)).length;
   return {
     ...policy,
     maxUserTurns: Math.min(
       OLDER_THREAD_USER_TURN_LIMIT * 2,
       Math.max(
         OLDER_THREAD_USER_TURN_LIMIT,
-        turns + (isThreadHistoryUserTurn(input.items[targetIndex]!.item) ? 0 : 1),
+        turns + (rows[0] !== undefined && isThreadHistoryUserTurn(rows[0].item) ? 0 : 1),
       ),
     ),
     maxItems: policy.maxItems * 2,

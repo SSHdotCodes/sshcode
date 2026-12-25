@@ -1,14 +1,13 @@
-import { describe, expect, it } from "vite-plus/test";
 import {
-  allowedMergeMethods,
-  allowedUpdateMethods,
+  allowedPullRequestMergeMethods,
+  allowedPullRequestUpdateMethods,
   canPerformPullRequestAction,
-  mergeSummary,
-  mergeUnavailableReason,
-  ALL_PR_ACTIONS,
-} from "./pullRequestActions";
+  type PullRequestActionSubject,
+} from "@t3tools/client-runtime/pull-request-actions";
+import { describe, expect, it } from "vite-plus/test";
+import { mergeSummary, mergeUnavailableReason, ALL_PR_ACTIONS } from "./pullRequestActions";
 
-type Detail = Parameters<typeof allowedMergeMethods>[0];
+type Detail = PullRequestActionSubject;
 
 function detail(overrides: Partial<Detail> = {}): Detail {
   return {
@@ -29,10 +28,10 @@ function detail(overrides: Partial<Detail> = {}): Detail {
 
 describe("mobile pull request actions", () => {
   it("offers branch updates only through strategies supported by the provider and account", () => {
-    expect(allowedUpdateMethods(detail())).toEqual(["merge"]);
+    expect(allowedPullRequestUpdateMethods(detail())).toEqual(["merge"]);
     expect(canPerformPullRequestAction(detail(), "update-branch")).toBe(true);
     const unsupported = detail({ viewerPermissions: { actions: ALL_PR_ACTIONS } });
-    expect(allowedUpdateMethods(unsupported)).toEqual([]);
+    expect(allowedPullRequestUpdateMethods(unsupported)).toEqual([]);
     expect(canPerformPullRequestAction(unsupported, "update-branch")).toBe(false);
     const disallowed = detail({
       viewerPermissions: { actions: ALL_PR_ACTIONS, updateMethods: ["rebase"] },
@@ -50,9 +49,9 @@ describe("mobile pull request actions", () => {
     ).toBe(false);
   });
   it("offers only merge strategies allowed by both the provider and repository", () => {
-    expect(allowedMergeMethods(detail())).toEqual(["merge", "squash"]);
+    expect(allowedPullRequestMergeMethods(detail())).toEqual(["merge", "squash"]);
     const pr = detail({ capabilities: { actions: ALL_PR_ACTIONS, mergeMethods: ["merge"] } });
-    expect(allowedMergeMethods(pr)).toEqual(["merge"]);
+    expect(allowedPullRequestMergeMethods(pr)).toEqual(["merge"]);
     expect(mergeSummary(pr, true)).toBe("Merge · auto-merge off");
   });
 

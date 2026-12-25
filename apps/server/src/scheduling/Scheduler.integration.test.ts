@@ -1,5 +1,6 @@
 import * as ScheduledTaskStateTest from "../scheduledTasks/ScheduledTaskState.testkit.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it } from "@effect/vitest";
 import {
   CommandId,
@@ -18,7 +19,17 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
+import { makeLocalFileTracer } from "@t3tools/shared/observability";
 
+import * as ServerConfig from "../config.ts";
+import * as Observability from "../observability/Observability.ts";
+import * as MediaLimitRecoveryWorker from "../orchestration-v2/MediaLimitRecoveryWorker.ts";
+import * as ProviderRetryWorker from "../orchestration-v2/ProviderRetryWorker.ts";
+import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
+import * as SignInRecoveryWorker from "../orchestration-v2/SignInRecoveryWorker.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -157,3 +168,62 @@ it.effect.each(["on time", "after restart"])(
       }).pipe(Effect.provide(layerWorkers));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
+
+it.effect("writes nothing to the trace file while no work is due", () => {
+  const written: Array<string> = [];
+  return Effect.gen(function* () {
+    const layerTracer = Layer.effect(
+      Tracer.Tracer,
+      makeLocalFileTracer({
+        filePath: "unused",
+        maxBytes: 1024,
+        maxFiles: 1,
+        batchWindowMs: 10_000,
+        sink: {
+          filePath: "unused",
+          push: (record) => {
+            if (record.type === "effect-span") written.push(record.name);
+          },
+          flush: Effect.void,
+          close: () => Effect.void,
+        },
+        routineSpanNames: Observability.ROUTINE_TRACE_SPANS,
+        routineSpanMinDurationMs: Observability.ROUTINE_TRACE_SPAN_MIN_DURATION_MS,
+      }),
+    );
+    const layerWorkers = Layer.mergeAll(
+      ScheduledTasks.layer.pipe(Layer.provide(ScheduledTaskStateTest.layer)),
+      UsageLimitRecoveryWorker.layer,
+      MediaLimitRecoveryWorker.layer,
+      SignInRecoveryWorker.layer,
+      ProviderRetryWorker.layer,
+    ).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          NodeCrypto.layer,
+          ProjectionStore.layer,
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-idle-trace-" }),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+          Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+            listInstances: Effect.succeed([]),
+          }),
+          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+          Layer.mock(ServerSettings.ServerSettingsService)({
+            getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
+        ),
+      ),
+      Layer.provide(Scheduler.layer),
+    );
+    yield* Effect.gen(function* () {
+      yield* TestClock.adjust("5 seconds");
+      written.length = 0;
+      for (let tick = 0; tick < 12; tick++) yield* TestClock.adjust("5 seconds");
+      assert.deepEqual(written, []);
+    }).pipe(Effect.provide(Layer.provideMerge(layerWorkers, layerTracer)));
+  }).pipe(Effect.provide(Layer.merge(SqlitePersistence.layerMemory, NodeServices.layer)));
+});

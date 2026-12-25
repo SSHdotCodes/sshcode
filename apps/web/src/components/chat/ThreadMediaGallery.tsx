@@ -122,7 +122,10 @@ function Tile(props: { item: ThreadMediaItem; environmentId: EnvironmentId; onOp
         </span>
       ) : null}
       {desktop.error ? (
-        <span className="absolute bottom-0 left-0 right-0 bg-black/75 p-2 text-xs text-white">
+        <span
+          role="alert"
+          className="absolute bottom-0 left-0 right-0 bg-black/75 p-2 text-xs text-white"
+        >
           {desktop.error}
         </span>
       ) : null}

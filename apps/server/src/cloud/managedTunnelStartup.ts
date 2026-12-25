@@ -69,6 +69,30 @@ export const retryManagedTunnelRegistration = <A, E, R>(
   );
 };
 
+/**
+ * Links again at startup, as `sshcode connect link` asked for. A computer that starts without internet,
+ * such as before its router is up, is linked once it has it, however long that takes. When T3
+ * Connect or the sign-in answered with a failure, asking ends with the window.
+ */
+export const retryDesiredLinkReconcile = <A, E, R>(
+  reconcile: Effect.Effect<A, E, R>,
+  isRetryable: (error: E) => boolean,
+  isUnanswered: (error: E) => boolean,
+) => {
+  const keepRetrying = (error: E) => isRetryable(error) && isUnanswered(error);
+  const steadySchedule = Schedule.spaced("30 seconds").pipe(Schedule.jittered);
+  return retryManagedTunnelRegistration(reconcile, isRetryable).pipe(
+    Effect.catchIf(keepRetrying, (cause) =>
+      Effect.logWarning("T3 Connect can't be reached; linking is tried again", { cause }).pipe(
+        Effect.andThen(Effect.sleep("30 seconds")),
+        Effect.andThen(
+          reconcile.pipe(Effect.retry({ while: keepRetrying, schedule: steadySchedule })),
+        ),
+      ),
+    ),
+  );
+};
+
 // A host asks the relay for a replacement tunnel at most this often. Every
 // managed host shares one relay, so a host stuck in a bad loop must not turn
 // into a fleet-wide request storm.

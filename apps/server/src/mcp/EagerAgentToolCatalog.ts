@@ -116,26 +116,15 @@ export function callerUsesCompactCatalog(
 
 // Harnesses without MCP tool search forward every listed declaration to the model on
 // every request. Behind `t3_tool` they list the core tools and look the rest up when
-// needed. Qwen Code scored as well or better that way on Qwen 3.8 27B with half the
-// prompt; Hermes stays eager (DeepSeek V4.1 Flash dropped 41/66 to 35/66, 12-19,
-// evals/mcp-tool-use/dispatcher-ab.ts).
-type DeferredRegistryHarness = "devin" | "qwenCode";
-const deferredRegistryAgents: Readonly<Record<string, DeferredRegistryHarness>> = {
-  devin: "devin",
-  qwen: "qwenCode",
-  "qwen-code": "qwenCode",
-};
-const deferredRegistryCommands: ReadonlyArray<readonly [RegExp, DeferredRegistryHarness]> = [
-  [/(?:^|[/\\])devin(?:\.exe|\.cmd)?$/iu, "devin"],
-  [/(?:^|[/\\])qwen(?:-code)?(?:\.exe|\.cmd)?$/iu, "qwenCode"],
-];
-
+// needed. Hermes stays eager (DeepSeek V4.1 Flash dropped 41/66 to 35/66, 12-19,
+// evals/mcp-tool-use/dispatcher-ab.ts). Qwen Code is not one of them: since 0.31 it defers
+// every MCP tool itself and shows only names, so `t3_tool` hid the other names twice.
 export function deferredMcpHarness(
   instances: Readonly<
     Record<string, { readonly driver: string; readonly config?: unknown } | undefined>
   >,
   id: string | undefined,
-): "devin" | "muse" | "stepCode" | DeferredRegistryHarness | undefined {
+): "devin" | "muse" | "stepCode" | undefined {
   if (id === undefined) return undefined;
   const instance = resolveMcpProviderInstance(instances, id);
   const driver = instance?.driver ?? id;
@@ -143,19 +132,23 @@ export function deferredMcpHarness(
   if (driver !== "acpRegistry") return undefined;
   const config = instance?.config;
   if (typeof config !== "object" || config === null) return undefined;
-  if ("agentId" in config && typeof config.agentId === "string") {
-    const agent = deferredRegistryAgents[config.agentId.trim()];
-    if (agent) return agent;
-  }
-  if (!("commandPath" in config) || typeof config.commandPath !== "string") return undefined;
-  const command = config.commandPath.trim();
-  return deferredRegistryCommands.find(([pattern]) => pattern.test(command))?.[1];
+  if (
+    "agentId" in config &&
+    typeof config.agentId === "string" &&
+    config.agentId.trim() === "devin"
+  )
+    return "devin";
+  return "commandPath" in config &&
+    typeof config.commandPath === "string" &&
+    /(?:^|[/\\])devin(?:\.exe|\.cmd)?$/iu.test(config.commandPath.trim())
+    ? "devin"
+    : undefined;
 }
 
 const descriptions: Readonly<Record<string, string>> = {
   t3_mcp_servers_read: "MCP settings or projectId overrides (unshared/unlinked).",
   t3_mcp_server_update:
-    "Set command/args/env or url/headers/oauth (full-access/default, unlinked). ${ENV} or all-chats {{KEY}}; null removes; projectId scopes; {enabled} toggles.",
+    "Set command/args/env or url/headers/oauth (full-access/default, unlinked). ${ENV} for keys; null removes; projectId scopes; {enabled} toggles.",
   bot_memory: "Add, edit or remove dated notes.",
   ask_user: "Ask <=4 card questions ('(Recommended)' first); answers arrive as messages.",
   computer_action: "Act on desktop lease via snapshot refs (clickAt needs captureId).",
@@ -209,10 +202,12 @@ const descriptions: Readonly<Record<string, string>> = {
   t3_thread_list: "Chats and task IDs; filter by project; cursor=nextCursor.",
   t3_thread_read:
     "Read chat/activity by threadId/taskId; view=user for human turns; older: beforePosition=prevPosition.",
+  t3_thread_search:
+    "Find words said in any chat, archived too (all must occur); open hits with t3_thread_read(threadId,itemId).",
   t3_thread_send:
     "Message thread/subagent (peers wake on finish). Questions: t3_pending_request_respond; reviews: delegate_task.",
   t3_thread_update:
-    "Edit metadata/queue on either computer; set_model sets next-turn target (direct subagents/self unless user asked now: userNamedModel=true).",
+    "Edit metadata/queue on either computer; set_model sets next-turn target (direct subagents unless user asked now: userNamedModel=true).",
   t3_thread_wait: "Wait for a run (prefer wakes); timeout leaves it running.",
   task_cancel: "Stop owned subagent, later turns and nested work, or drop queued send.",
   merge_task: "Check subagent merge and return apply command.",

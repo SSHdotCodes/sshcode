@@ -3,13 +3,14 @@ import * as Hex from "effect/encoding/Hex";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { PATCH_RENDER_PREFIX_ARGS } from "../vcs/GitVcsDriverCore.ts";
+import { EDITS_APPLY_ARGS, EDITS_DIFF_ARGS } from "../vcs/GitVcsDriverCore.ts";
 
 const MAX_BYTES = 25 * 1024 * 1024;
 const Manifest = Schema.Struct({
@@ -69,6 +70,9 @@ const secretPath = (file: string) =>
       ),
     );
 
+/** A repository of its own inside the parent's: Git names only its folder, and no patch holds it. */
+const isRepository = (file: string) => file.endsWith("/");
+
 /** Implementation behind GitVcsDriver, with no parent mutations. */
 export const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
@@ -89,6 +93,7 @@ export const make = Effect.gen(function* () {
     maximum = MAX_BYTES,
     stdin?: string,
     allowOne = false,
+    env: Record<string, string> = {},
   ) =>
     protect(
       Effect.scoped(
@@ -96,7 +101,7 @@ export const make = Effect.gen(function* () {
           const child = yield* spawner.spawn(
             ChildProcess.make("git", args, {
               cwd,
-              env: { GIT_OPTIONAL_LOCKS: "0", GIT_LITERAL_PATHSPECS: "0" },
+              env: { GIT_OPTIONAL_LOCKS: "0", GIT_LITERAL_PATHSPECS: "0", ...env },
               extendEnv: true,
               stdin: stdin === undefined ? "ignore" : Stream.make(new TextEncoder().encode(stdin)),
               stdout: "pipe",
@@ -162,35 +167,70 @@ export const make = Effect.gen(function* () {
           const split = (bytes: Uint8Array) =>
             new TextDecoder().decode(bytes).split("\0").filter(Boolean);
           const tracked = split(
-            yield* run(root, ["diff", "--name-only", "--no-renames", "-z", baseCommit, "--"]),
+            yield* run(root, [
+              "diff",
+              "--name-only",
+              // As in the patches below: `diff.ignoreSubmodules=all` hides a moved submodule.
+              "--ignore-submodules=dirty",
+              "--no-renames",
+              "-z",
+              baseCommit,
+              "--",
+            ]),
           );
           const untracked = split(
             yield* run(root, ["ls-files", "--others", "--exclude-standard", "-z"]),
           );
           const candidates = [...new Set([...tracked, ...untracked])].sort();
+          const isLink = (file: string) =>
+            fs.readLink(path.join(root, file)).pipe(Effect.isSuccess);
+          const folders = new Set<string>();
+          for (const file of candidates)
+            for (let end = file.lastIndexOf("/"); end > 0; end = file.lastIndexOf("/", end - 1)) {
+              if (folders.has(file.slice(0, end))) break;
+              folders.add(file.slice(0, end));
+            }
+          const linkedFolders = yield* Effect.filter(folders, isLink, { concurrency: 16 });
+          // Files of a folder that is a link now. Git calls it an error to ask whether they are ignored.
+          const replaced = new Set(
+            linkedFolders.length === 0
+              ? []
+              : candidates.filter((file) =>
+                  linkedFolders.some((folder) => file.startsWith(`${folder}/`)),
+                ),
+          );
+          const present = candidates.filter((file) => !replaced.has(file));
           const ignored = new Set(
-            candidates.length === 0
+            present.length === 0
               ? []
               : split(
                   yield* run(
                     root,
                     ["check-ignore", "--no-index", "-z", "--stdin"],
                     MAX_BYTES,
-                    `${candidates.join("\0")}\0`,
+                    `${present.join("\0")}\0`,
                     true,
                   ),
                 ),
           );
-          const skippedPaths = candidates.filter((file) => ignored.has(file) || secretPath(file));
+          const skippedPaths = candidates.filter(
+            (file) => ignored.has(file) || secretPath(file) || isRepository(file),
+          );
           const skipped = new Set(skippedPaths);
           const safeTracked = tracked.filter((file) => !skipped.has(file));
           let contentBytes = 0;
-          for (const file of candidates.filter((file) => !skipped.has(file))) {
-            if (yield* fs.exists(path.join(root, file))) {
-              contentBytes += Number((yield* fs.stat(path.join(root, file))).size);
-              if (contentBytes > MAX_BYTES)
-                return yield* new ParentEditsSnapshotError({ reason: "size", cause: undefined });
+          const links = new Set<string>();
+          for (const file of present.filter((file) => !skipped.has(file))) {
+            const absolute = path.join(root, file);
+            if (yield* isLink(file)) {
+              links.add(file);
+              continue;
             }
+            // None when the file is gone, also with its folder, in whose place may be a file.
+            const info = yield* fs.stat(absolute).pipe(Effect.option);
+            if (Option.isSome(info)) contentBytes += Number(info.value.size);
+            if (contentBytes > MAX_BYTES)
+              return yield* new ParentEditsSnapshotError({ reason: "size", cause: undefined });
           }
           const parts: Array<Uint8Array> = [];
           let size = 0;
@@ -198,36 +238,62 @@ export const make = Effect.gen(function* () {
             parts.push(part);
             size += part.byteLength;
           };
-          const diffArgs = [
-            "--binary",
-            "--no-color",
-            // `git apply` drops one folder, so the user's diff.noprefix would lose a real one.
-            ...PATCH_RENDER_PREFIX_ARGS,
-            "--full-index",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-          ];
+          const diffArgs = [...EDITS_DIFF_ARGS, "--full-index", "--no-renames"];
           // Per-path diffs avoid command-line length limits and keep skipped file contents out of memory.
           for (const file of safeTracked)
             append(
               yield* run(
                 root,
-                ["diff", ...diffArgs, baseCommit, "--", `:(literal)${file}`],
+                [
+                  ...diffArgs,
+                  baseCommit,
+                  "--",
+                  `:(literal)${file}`,
+                  // Of what was a folder, the files have patches of their own.
+                  ...(folders.has(file)
+                    ? [`:(exclude,glob)${file.replace(/[\\*?[]/g, "\\$&")}/**`]
+                    : []),
+                ],
                 MAX_BYTES - size,
               ),
             );
-          for (const file of untracked.filter((file) => !skipped.has(file))) {
+          const newFiles = untracked.filter((file) => !skipped.has(file));
+          for (const file of newFiles.filter((file) => !links.has(file)))
             append(
               yield* run(
                 root,
-                ["diff", ...diffArgs, "--no-index", "--", "/dev/null", file],
+                [...diffArgs, "--no-index", "--", "/dev/null", file],
                 MAX_BYTES - size,
                 undefined,
                 true,
               ),
             );
-          }
+          // Outside its index Git follows a link to a folder. An index of our own has only the names.
+          const newLinks = newFiles.filter((file) => links.has(file));
+          if (newLinks.length > 0)
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                const temp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-parent-links-" });
+                const env = { GIT_INDEX_FILE: path.join(temp, "index") };
+                yield* run(
+                  root,
+                  [
+                    "--literal-pathspecs",
+                    "add",
+                    "--intent-to-add",
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                  ],
+                  MAX_BYTES,
+                  newLinks.join("\0"),
+                  false,
+                  env,
+                );
+                append(
+                  yield* run(root, [...diffArgs, "--"], MAX_BYTES - size, undefined, false, env),
+                );
+              }),
+            );
           if ((yield* text(root, ["rev-parse", "HEAD"])) !== baseCommit)
             return yield* new ParentEditsSnapshotError({ reason: "changed", cause: undefined });
           const patch = new Uint8Array(size);
@@ -268,9 +334,8 @@ export const make = Effect.gen(function* () {
             return yield* new ParentEditsSnapshotError({ reason: "integrity", cause: undefined });
           if (Number((yield* fs.stat(path.join(directory, "snapshot.patch"))).size) > 0)
             yield* run(cwd, [
-              "apply",
+              ...EDITS_APPLY_ARGS,
               "--index",
-              "--binary",
               path.join(directory, "snapshot.patch"),
             ]);
           yield* run(cwd, snapshotCommitArgs(directory));
@@ -289,5 +354,12 @@ export const removeSnapshotDirectory = (fs: FileSystem.FileSystem, directory: st
     ? fs.remove(directory, { recursive: true }).pipe(Effect.ignore)
     : Effect.void;
 
-export const snapshotNotice = (snapshot: ParentEditsSnapshot) =>
-  `The subagent started from the parent's edits (snapshot ${snapshot.fingerprint}).${snapshot.skippedPaths.length ? ` Skipped secret or ignored paths: ${snapshot.skippedPaths.join(", ")}.` : ""}`;
+export const snapshotNotice = (snapshot: ParentEditsSnapshot) => {
+  const skipped = (what: string, files: ReadonlyArray<string>) =>
+    files.length === 0 ? "" : ` Skipped ${what}: ${files.join(", ")}.`;
+  const files = snapshot.skippedPaths;
+  return `The subagent started from the parent's edits (snapshot ${snapshot.fingerprint}).${skipped(
+    "secret or ignored paths",
+    files.filter((file) => !isRepository(file)),
+  )}${skipped("repositories inside it", files.filter(isRepository))}`;
+};

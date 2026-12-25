@@ -1,24 +1,28 @@
 import * as NodeAssert from "node:assert/strict";
 
+import { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as RegExpUtils from "effect/RegExp";
 import { describe, it } from "vite-plus/test";
 
+import { openCodePermissionRules } from "./adapter.ts";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 
 function actionFor(
-  runtimeMode: Parameters<typeof OpenCodeRuntime.buildOpenCodePermissionRules>[0],
+  runtimeMode: ProviderAdapterV2RuntimePolicy["runtimeMode"],
   permission: string,
   target = "*",
 ) {
   // OpenCode uses the last matching rule. Its wildcards match directory separators.
-  return OpenCodeRuntime.buildOpenCodePermissionRules(runtimeMode).findLast(
+  return openCodePermissionRules(
+    ProviderAdapterV2RuntimePolicy.make({ runtimeMode, interactionMode: "default", cwd: null }),
+  ).findLast(
     (rule) =>
       (rule.permission === "*" || rule.permission === permission) &&
       new RegExp(`^${RegExpUtils.escape(rule.pattern).replaceAll("\\*", ".*")}$`, "s").test(target),
   )?.action;
 }
 
-describe("buildOpenCodePermissionRules", () => {
+describe("openCodePermissionRules", () => {
   it("pre-approves edits once the user has chosen to auto-accept them", () => {
     NodeAssert.equal(actionFor("auto-accept-edits", "edit"), "allow");
   });
@@ -66,13 +70,6 @@ describe("buildOpenCodePermissionRules", () => {
       NodeAssert.equal(actionFor(runtimeMode, "doom_loop"), "ask");
       NodeAssert.equal(actionFor(runtimeMode, "custom_tool"), "ask");
     }
-  });
-
-  it("allows everything only under full access", () => {
-    NodeAssert.deepEqual(OpenCodeRuntime.buildOpenCodePermissionRules("full-access"), [
-      { permission: "*", pattern: "*", action: "allow" },
-      { permission: "external_directory", pattern: "*", action: "allow" },
-    ]);
   });
 });
 

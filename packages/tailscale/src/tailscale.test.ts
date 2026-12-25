@@ -1,5 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -20,6 +21,7 @@ import {
   parseTailscaleStatus,
   readTailscaleSshEnabled,
   readTailscaleStatus,
+  serveOverTailscale,
   TAILSCALE_STATUS_TIMEOUT,
   TailscaleCommandExitError,
   TailscaleCommandSpawnError,
@@ -399,5 +401,43 @@ describe("tailscale", () => {
         { command: "tailscale", args: ["serve", "--https=8443", "off"] },
       ]);
     });
+  });
+
+  describe("serveOverTailscale", () => {
+    const served = (stderr: string, upAfter: number) =>
+      Effect.gen(function* () {
+        const commands: Array<string> = [];
+        let up = false;
+        const layer = layerMockSpawner((_command, args) => {
+          commands.push(args.at(-1) === "off" ? "off" : up ? "served" : "failed");
+          return up ? {} : { code: 1, stderr };
+        });
+        yield* Effect.gen(function* () {
+          yield* serveOverTailscale({ localPort: 13773, servePort: 8443 });
+          yield* TestClock.adjust(Duration.minutes(upAfter));
+          up = true;
+          yield* TestClock.adjust("2 minutes");
+          commands.push("closing");
+        }).pipe(Effect.scoped, Effect.provide(layer));
+        return commands;
+      });
+
+    it.effect("serves once Tailscale is up, however long after the server", () =>
+      Effect.gen(function* () {
+        const commands = yield* served("failed to connect to local tailscaled", 60);
+        assert.deepEqual(commands.slice(commands.indexOf("served")), ["served", "closing", "off"]);
+        // About every two minutes while it is not up.
+        assert.isBelow(commands.length, 45);
+      }),
+    );
+
+    it.effect("asks once where this user may not serve, and has nothing to take back", () =>
+      Effect.gen(function* () {
+        assert.deepEqual(yield* served("Access denied: serve config denied", 60), [
+          "failed",
+          "closing",
+        ]);
+      }),
+    );
   });
 });

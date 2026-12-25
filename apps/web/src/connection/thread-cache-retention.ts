@@ -151,5 +151,14 @@ export function makeThreadCacheRetention(options: {
       );
     });
 
-  return { retain, save, touch };
+  /** Takes a chat that is gone out. The others keep their sizes and the order they were read in. */
+  const remove = (environmentId: EnvironmentId, threadId: ThreadId) =>
+    serialize(environmentId, async () => {
+      const key = `${environmentId}:${threadId}`;
+      const index = await backend.readIndex(environmentId);
+      const { [key]: _gone, ...entries } = index.entries;
+      await backend.commit(environmentId, { ...index, entries }, [key]);
+    });
+
+  return { retain, save, touch, remove };
 }

@@ -98,6 +98,8 @@ export interface ScriptedTurn {
   readonly runOrdinal: number;
   /** Asks a blocking question and waits for its answer. */
   readonly ask: (question: string) => Effect.Effect<void>;
+  /** Writes a line and goes on working. */
+  readonly write: (text: string) => Effect.Effect<void>;
 }
 
 export interface ScriptedEnd {
@@ -275,6 +277,25 @@ export function makeScriptedAdapter(
                   turnItem: { ...asked, status: "completed", completedAt: done, updatedAt: done },
                 });
               });
+            let written = 0;
+            const write = (text: string) =>
+              Effect.gen(function* () {
+                written += 1;
+                const at = yield* DateTime.now;
+                yield* publish({
+                  type: "turn_item.updated",
+                  driver,
+                  turnItem: {
+                    ...item(`note-${written}`, 1, at),
+                    status: "completed",
+                    completedAt: at,
+                    type: "assistant_message",
+                    messageId: MessageId.make(`message:codex:${key}:note-${written}`),
+                    text,
+                    streaming: false,
+                  },
+                });
+              });
             const stop = yield* Deferred.make<void>();
             stops.set(providerTurnId, stop);
             const stopped = Deferred.await(stop).pipe(
@@ -305,6 +326,7 @@ export function makeScriptedAdapter(
                 text: turn.message.text,
                 runOrdinal: turn.runOrdinal,
                 ask,
+                write,
               });
               const completedAt = yield* DateTime.now;
               const status = end.failure === undefined ? "completed" : "failed";
@@ -646,7 +668,9 @@ export const runLeadTrace = <A, E>(
       Effect.gen(function* () {
         if (turn.threadId === LEAD) {
           yield* react(turn.text);
-          yield* Effect.sleep(busy.ms);
+          yield* Effect.sleep(busy.ms / 4);
+          yield* turn.write("Working on it.");
+          yield* Effect.sleep((busy.ms * 3) / 4);
           return { reply: "Noted." };
         }
         // A restart continues the child with a prompt that no longer names it.

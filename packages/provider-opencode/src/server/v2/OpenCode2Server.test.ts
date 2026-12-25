@@ -71,7 +71,7 @@ describe("OpenCode2Server.verifyServer", () => {
           body: UNAUTHORIZED_BODY,
         }),
       ).pipe(Effect.flip);
-      assert.include(error.detail, "rejected the server password");
+      assert.include(error.detail, "did not accept the password");
     }),
   );
 
@@ -79,7 +79,7 @@ describe("OpenCode2Server.verifyServer", () => {
   it.effect("reports an empty-body 401 as a rejected password", () =>
     Effect.gen(function* () {
       const error = yield* verify(layerServerReplying({ status: 401, body: "" })).pipe(Effect.flip);
-      assert.include(error.detail, "rejected the server password");
+      assert.include(error.detail, "did not accept the password");
     }),
   );
 
@@ -155,10 +155,10 @@ describe("OpenCode2Server error details", () => {
       ];
       assert.deepStrictEqual(details, [
         "Could not reach the OpenCode server.",
-        "The OpenCode server rejected the server password.",
+        "The OpenCode server did not accept the password.",
         "The OpenCode server returned HTTP 502.",
         "The server is not an OpenCode 2 server.",
-        "Timed out waiting for the OpenCode server.",
+        "OpenCode took too long to start. Try again.",
       ]);
       for (const detail of details) {
         assert.notInclude(detail, "url-secret");
@@ -237,51 +237,48 @@ server.listen(0, "127.0.0.1", () => {
 `;
 
 describe("OpenCode2Server spawned server", () => {
-  it.live(
-    "is ready once /api/info accepts the generated password",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const platform = yield* HostProcess.Platform;
-        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode2-fake-" });
-        const isWindows = platform === "win32";
-        const binaryPath = path.join(directory, isWindows ? "opencode.cmd" : "opencode");
-        const scriptPath = path.join(directory, "opencode.mjs");
-        yield* fs.writeFileString(scriptPath, FAKE_SERVER);
-        yield* fs.writeFileString(
-          binaryPath,
-          isWindows
-            ? `@echo off\r\n"${yield* HostProcess.ExecutablePath}" "${scriptPath}" %*\r\n`
-            : `#!/bin/sh\nexec "${yield* HostProcess.ExecutablePath}" "${scriptPath}" "$@"\n`,
-        );
-        if (!isWindows) yield* fs.chmod(binaryPath, 0o755);
+  it.live("is ready once /api/info accepts the generated password", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const platform = yield* HostProcess.Platform;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode2-fake-" });
+      const isWindows = platform === "win32";
+      const binaryPath = path.join(directory, isWindows ? "opencode.cmd" : "opencode");
+      const scriptPath = path.join(directory, "opencode.mjs");
+      yield* fs.writeFileString(scriptPath, FAKE_SERVER);
+      yield* fs.writeFileString(
+        binaryPath,
+        isWindows
+          ? `@echo off\r\n"${yield* HostProcess.ExecutablePath}" "${scriptPath}" %*\r\n`
+          : `#!/bin/sh\nexec "${yield* HostProcess.ExecutablePath}" "${scriptPath}" "$@"\n`,
+      );
+      if (!isWindows) yield* fs.chmod(binaryPath, 0o755);
 
-        const server = yield* OpenCode2Server.make({
-          binaryPath,
-          serverUrl: "",
-          serverPassword: "",
-          directory,
-          environment: { ...(yield* HostProcess.Environment), OPENCODE_SERVER_PASSWORD: "ambient" },
-        });
-        const first = yield* server.withConnection((connection) => Effect.succeed(connection));
-        const second = yield* server.withConnection((connection) => Effect.succeed(connection));
-        assert.strictEqual(first.version, "2.0.18");
-        assert.strictEqual(first.external, false);
-        assert.strictEqual(second.client, first.client);
-        if (first.processExit === undefined)
-          return yield* Effect.die("Missing owned process lifetime");
-        return first.processExit;
-      }).pipe(
-        Effect.scoped,
-        Effect.flatten,
-        Effect.provide(
-          Layer.mergeAll(
-            OpenCode2Client.layer,
-            OpenCodeRuntime.layer.pipe(Layer.provide(OpenCodeServerLedger.layerTest)),
-          ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, FetchHttpClient.layer))),
-        ),
+      const server = yield* OpenCode2Server.make({
+        binaryPath,
+        serverUrl: "",
+        serverPassword: "",
+        directory,
+        environment: { ...(yield* HostProcess.Environment), OPENCODE_SERVER_PASSWORD: "ambient" },
+      });
+      const first = yield* server.withConnection((connection) => Effect.succeed(connection));
+      const second = yield* server.withConnection((connection) => Effect.succeed(connection));
+      assert.strictEqual(first.version, "2.0.18");
+      assert.strictEqual(first.external, false);
+      assert.strictEqual(second.client, first.client);
+      if (first.processExit === undefined)
+        return yield* Effect.die("Missing owned process lifetime");
+      return first.processExit;
+    }).pipe(
+      Effect.scoped,
+      Effect.flatten,
+      Effect.provide(
+        Layer.mergeAll(
+          OpenCode2Client.layer,
+          OpenCodeRuntime.layer.pipe(Layer.provide(OpenCodeServerLedger.layerTest)),
+        ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, FetchHttpClient.layer))),
       ),
-    15_000,
+    ),
   );
 });

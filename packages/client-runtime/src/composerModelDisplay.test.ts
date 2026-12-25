@@ -4,6 +4,7 @@ import {
   effortChoices,
   effortDisplay,
   effortGauge,
+  modelDisplayLabel,
   retainedModelDisplay,
 } from "./composerModelDisplay.ts";
 
@@ -59,6 +60,19 @@ const options = [
   { id: "high", label: "High", isDefault: true },
   { id: "medium", label: "Medium" },
 ];
+
+describe("an id with a tag", () => {
+  it.each([
+    ["gpt-oss:20b", "GPT Oss 20B"],
+    ["glm-4.7-flash:latest", "GLM 4.7 Flash"],
+    ["glm-5.3:free", "GLM 5.3 Free"],
+    ["claude-opus-5.5:high", "Claude Opus 5.5 High"],
+    ["custom:lab:glm-5.3-flash", "GLM 5.3 Flash"],
+    ["anthropic:claude-opus-5-5", "Claude Opus 5.5"],
+  ])("still names the model: %s", (id, name) => {
+    expect(modelDisplayLabel(id)).toBe(name);
+  });
+});
 
 describe("effort levels", () => {
   it("orders only offered levels and keeps provider values and modes", () => {

@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
   ProviderDriverKind,
+  ProjectId,
   ProviderInstanceId,
   RunId,
   ThreadId,
@@ -55,7 +56,11 @@ const keyVariable = (value: string) => ({ name: "OPENCODE_API_KEY", sensitive: t
 function harness(
   providerInstances: ProviderInstanceConfigMap,
   sharedKeys = {},
-  extra: { failWrite?: boolean; failRefresh?: boolean } = {},
+  extra: {
+    failWrite?: boolean;
+    failRefresh?: boolean;
+    settings?: Parameters<typeof Settings.layerTest>[0];
+  } = {},
 ) {
   const put = vi.fn((_providerId: string, _value: string) =>
     extra.failWrite ? Effect.fail({ _tag: "FakeWriteError" }) : Effect.void,
@@ -77,7 +82,7 @@ function harness(
   );
   const patch = vi.fn((_config: ProviderInstanceConfigMap) => Effect.void);
   const base = Layer.mergeAll(
-    Settings.layerTest({ providerInstances, sharedKeys }),
+    Settings.layerTest({ providerInstances, sharedKeys, ...extra.settings }),
     Layer.succeed(Registry.ProviderInstanceRegistry, {
       listInstances: Effect.succeed(instances),
       getInstance: (id: ProviderInstanceId) =>
@@ -137,6 +142,39 @@ describe("provider credential replacement", () => {
         "openai",
       ]);
       expect(h.patch).toHaveBeenCalledOnce();
+    }).pipe(Effect.provide(h.layer));
+  });
+
+  it.effect("replacing a key leaves the accounts that do not use it as they run", () => {
+    const linked = { ...keyVariable(""), sharedKey: "zen" };
+    const h = harness(
+      {
+        [instanceId]: { driver, environment: [linked] },
+        // Off on this computer; only one project has it on.
+        [otherId]: { driver, enabled: false, environment: [linked] },
+        [isolatedId]: { driver, enabled: false },
+      },
+      { zen: { label: "Zen key", value: "synthetic-old-key" } },
+      {
+        settings: {
+          projectSettingsOverrides: {
+            [ProjectId.make("project")]: {
+              providerInstances: {
+                [otherId]: { enabled: true },
+                [isolatedId]: { enabled: true },
+              },
+            },
+          },
+        },
+      },
+    );
+    return Effect.gen(function* () {
+      const credentials = yield* Credentials.ProviderCredentials;
+      const { credentialRef } = (yield* credentials.enrichRun(run, failure)).credentialRecovery!;
+      yield* credentials.replace({ credentialRef, value: "synthetic-new-key" });
+      const patched = h.patch.mock.calls[0]![0];
+      expect(Object.keys(patched)).toEqual([instanceId, otherId]);
+      expect(patched[otherId]?.enabled).toBe(true);
     }).pipe(Effect.provide(h.layer));
   });
 

@@ -138,7 +138,10 @@ describe("runAttachmentUploadCycle", () => {
 function uploadServer(options: {
   /** For each POST, how many bytes arrive before the connection breaks; undefined lets it finish. */
   readonly breakAfter: (post: number) => number | undefined;
-  readonly resumable?: boolean;
+  /** `false`: no such route. `"app page"`: a server from before resuming, whose answer is its page. */
+  readonly resumable?: false | "app page";
+  /** The status that ends a broken POST, instead of the connection closing without one. */
+  readonly breakStatus?: number;
   readonly loseAnswer?: (post: number) => boolean;
 }) {
   const state = {
@@ -153,6 +156,10 @@ function uploadServer(options: {
     if (state.offline) throw broken();
     const url = new URL(String(input));
     if (init?.method !== "POST") {
+      if (options.resumable === "app page")
+        return new Response("<!doctype html><html></html>", {
+          headers: { "content-type": "text/html" },
+        });
       return options.resumable === false
         ? new Response("Not Found", { status: 404 })
         : Response.json({ receivedBytes: state.stored[0]?.length ?? state.held.length });
@@ -173,7 +180,10 @@ function uploadServer(options: {
       if (limit < 0) break;
     }
     state.held = new Uint8Array(await new Blob(chunks as Uint8Array<ArrayBuffer>[]).arrayBuffer());
-    if (limit < 0) throw broken();
+    if (limit < 0) {
+      if (options.breakStatus === undefined) throw broken();
+      return new Response(null, { status: options.breakStatus });
+    }
     expect(new Headers(init.headers).get("content-length")).toBe(String(sent));
     state.stored.push(state.held);
     if (options.loseAnswer?.(post)) throw broken();
@@ -244,6 +254,71 @@ describe("sendAttachmentBytes", () => {
     }),
   );
 
+  // regression: such a server answers 200 with the app's page, so the file was never sent again.
+  it.effect("starts over on an older server that answers with the app's page", () =>
+    Effect.gen(function* () {
+      const server = uploadServer({
+        resumable: "app page",
+        breakAfter: (post) => (post === 0 ? 700_000 : undefined),
+      });
+      const upload = yield* sendAttachmentBytes(transferOf(server.fetch)).pipe(Effect.forkChild);
+      yield* TestClock.adjust("3 minutes");
+      yield* Fiber.join(upload);
+      expect(server.state.offsets).toEqual([0, 0]);
+      expect(sameBytes(server.state.stored[0]!)).toBe(true);
+    }),
+  );
+
+  // regression: Node ends a request after five minutes with a 408, which a browser reports as an
+  // answer, so a file on a slow connection failed for good with most of it already there.
+  it.effect("goes on after the server's time limit for one request", () =>
+    Effect.gen(function* () {
+      const server = uploadServer({
+        breakStatus: 408,
+        breakAfter: (post) => (post < 2 ? 1_000_000 : undefined),
+      });
+      yield* sendAttachmentBytes(transferOf(server.fetch));
+      expect(server.state.offsets).toEqual([0, 1_000_000, 2_000_000]);
+      expect(sameBytes(server.state.stored[0]!)).toBe(true);
+    }),
+  );
+
+  // A proxy or tunnel answers 502 for a computer that restarts; the bytes there are still held.
+  it.effect("goes on where it stopped after a proxy answered for a restarting computer", () =>
+    Effect.gen(function* () {
+      const server = uploadServer({
+        breakStatus: 502,
+        breakAfter: (post) => (post === 0 ? 1_000_000 : undefined),
+      });
+      let unanswered = 2;
+      const upload = yield* sendAttachmentBytes(
+        transferOf(async (input, init) =>
+          init?.method !== "POST" && unanswered-- > 0
+            ? new Response("Bad Gateway", { status: 502 })
+            : server.fetch(input, init),
+        ),
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 seconds");
+      yield* Fiber.join(upload);
+      expect(server.state.offsets).toEqual([0, 1_000_000]);
+      expect(sameBytes(server.state.stored[0]!)).toBe(true);
+    }),
+  );
+
+  it.effect("does not run into the time limit again on a server that keeps nothing", () =>
+    Effect.gen(function* () {
+      const server = uploadServer({
+        breakStatus: 408,
+        breakAfter: () => 1_000_000,
+        resumable: false,
+      });
+      expect(yield* sendAttachmentBytes(transferOf(server.fetch)).pipe(Effect.flip)).toMatchObject({
+        status: 408,
+      });
+      expect(server.state.offsets).toEqual([0]);
+    }),
+  );
+
   it.effect("does not send the file twice when only the answer was lost", () =>
     Effect.gen(function* () {
       const server = uploadServer({ breakAfter: () => undefined, loseAnswer: () => true });
@@ -277,7 +352,7 @@ describe("sendAttachmentBytes", () => {
       const lost = yield* sendAttachmentBytes(transfer).pipe(Effect.flip, Effect.forkChild);
       yield* TestClock.adjust("3 minutes");
       expect(yield* Fiber.join(lost)).toMatchObject({
-        message: "The connection was lost during the upload.",
+        message: "The connection was lost during the upload. Try again.",
       });
     }),
   );
@@ -401,14 +476,15 @@ describe("file attachment limits", () => {
     );
   });
 
-  it("clamps the advertised limit to the turn contract cap", () => {
+  it("clamps the advertised limit for a client that sends a file in one request", () => {
     expect(clampFileAttachmentUploadBytes(1024)).toBe(1024);
     expect(clampFileAttachmentUploadBytes(PROVIDER_SEND_TURN_MAX_FILE_BYTES * 2)).toBe(
       PROVIDER_SEND_TURN_MAX_FILE_BYTES,
     );
   });
 
-  it("lets a client that streams from disk take a larger offer", () => {
+  it("takes the server's offer up to the turn contract cap", () => {
+    expect(streamedFileUploadBytes(1024)).toBe(1024);
     expect(streamedFileUploadBytes(PROVIDER_SEND_TURN_MAX_FILE_BYTES)).toBe(
       PROVIDER_SEND_TURN_MAX_FILE_BYTES,
     );

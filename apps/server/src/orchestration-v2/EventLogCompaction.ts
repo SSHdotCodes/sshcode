@@ -160,6 +160,10 @@ export const layerCursor = Layer.effect(
             shortenedThrough: patch.shortenedThrough ?? state.shortenedThrough,
           };
           yield* fs.writeFileString(`${cursorPath}.tmp`, encodeCursor(state));
+          // An empty file after a power cut would let windows resume in a range already trimmed.
+          yield* Effect.scoped(
+            Effect.flatMap(fs.open(`${cursorPath}.tmp`, { flag: "r+" }), (file) => file.sync),
+          );
           yield* fs.rename(`${cursorPath}.tmp`, cursorPath);
         }),
       );

@@ -56,6 +56,7 @@ function layerFor(input: {
   readonly diffCheckpoints?: CheckpointStore.CheckpointStore["Service"]["diffCheckpoints"];
   readonly authoredPaths?: ReadonlySet<string>;
   readonly authoredLookup?: CheckpointStore.CheckpointStore["Service"]["listAuthoredPaths"];
+  readonly existingRefs?: ReadonlyArray<CheckpointRef>;
 }) {
   return CheckpointDiffQuery.layer.pipe(
     Layer.provide(
@@ -65,6 +66,8 @@ function layerFor(input: {
         }),
         Layer.mock(CheckpointStore.CheckpointStore)({
           diffCheckpoints: input.diffCheckpoints ?? (() => Effect.succeed("diff")),
+          hasCheckpointRef: ({ checkpointRef }) =>
+            Effect.succeed(input.existingRefs?.includes(checkpointRef) === true),
           listAuthoredPaths:
             input.authoredLookup ?? (() => Effect.succeed(input.authoredPaths ?? null)),
         }),
@@ -231,6 +234,129 @@ it.effect("excludes ready checkpoints from rolled-back runs", () => {
       { requestedTurnCount: 2, availableTurnCount: 1 },
     );
   }).pipe(Effect.provide(layer));
+});
+
+it.effect("diffs a stopped or failed turn, and the turn after it", () =>
+  Effect.gen(function* () {
+    const stoppedRef = CheckpointRef.make("refs/t3/test/stopped");
+    for (const status of ["interrupted", "cancelled", "failed"] as const) {
+      const projection = makeProjection();
+      const diffCheckpoints = vi.fn((_input: CheckpointStore.DiffCheckpointsInput) =>
+        Effect.succeed("diff"),
+      );
+      yield* Effect.gen(function* () {
+        const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
+        yield* query.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 1 });
+        yield* query.getTurnDiff({ threadId, fromTurnCount: 1, toTurnCount: 2 });
+      }).pipe(
+        Effect.provide(
+          layerFor({
+            projection: Effect.succeed({
+              ...projection,
+              runs: projection.runs.map((run) =>
+                run.id === firstRunId ? { ...run, status } : run,
+              ),
+              checkpoints: [
+                {
+                  ...projection.checkpoints[0]!,
+                  scopeId: firstScopeId,
+                  runId: firstRunId,
+                  appRunOrdinal: 1,
+                  ref: stoppedRef,
+                },
+                ...projection.checkpoints,
+              ],
+            }),
+            diffCheckpoints,
+          }),
+        ),
+      );
+      assert.equal(diffCheckpoints.mock.calls[0]?.[0].toCheckpointRef, stoppedRef);
+      assert.equal(diffCheckpoints.mock.calls[1]?.[0].fromCheckpointRef, stoppedRef);
+    }
+  }),
+);
+
+it.effect.each([
+  { saved: "today", appRunOrdinal: 1 },
+  { saved: "by an older version", appRunOrdinal: null },
+])("diffs the first turn after a rewind from the files saved $saved", ({ appRunOrdinal }) =>
+  Effect.gen(function* () {
+    const projection = makeProjection();
+    const baselineRef = yield* checkpointRefForScopeOrdinal({
+      scopeId: secondScopeId,
+      ordinalWithinScope: 1,
+    });
+    const diffCheckpoints = vi.fn((_input: CheckpointStore.DiffCheckpointsInput) =>
+      Effect.succeed("diff"),
+    );
+    yield* Effect.gen(function* () {
+      const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
+      yield* query.getTurnDiff({ threadId, fromTurnCount: 1, toTurnCount: 2 });
+      // The rewound turn itself can't be opened.
+      const own = yield* query
+        .getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 1 })
+        .pipe(Effect.result);
+      assert.equal(own._tag, "Failure");
+    }).pipe(
+      Effect.provide(
+        layerFor({
+          projection: Effect.succeed({
+            ...projection,
+            runs: projection.runs.map((run) =>
+              run.id === firstRunId ? { ...run, status: "rolled_back" as const } : run,
+            ),
+            checkpoints: [
+              // It replaced the checkpoint of the rewound turn.
+              {
+                ...projection.checkpoints[0]!,
+                runId: null,
+                appRunOrdinal,
+                ref: baselineRef,
+              },
+              ...projection.checkpoints,
+            ],
+          }),
+          diffCheckpoints,
+        }),
+      ),
+    );
+    assert.equal(diffCheckpoints.mock.calls[0]?.[0].fromCheckpointRef, baselineRef);
+  }).pipe(Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect("diffs the first turn in another worktree from the files it found there", () => {
+  const projection = makeProjection();
+  const firstRef = CheckpointRef.make("refs/t3/test/first");
+  const startRef = CheckpointRef.make("refs/t3/test/first-start");
+  const diffCheckpoints = vi.fn((_input: CheckpointStore.DiffCheckpointsInput) =>
+    Effect.succeed("diff"),
+  );
+  return Effect.gen(function* () {
+    const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
+    yield* query.getTurnDiff({ threadId, fromTurnCount: 1, toTurnCount: 2 });
+    assert.equal(diffCheckpoints.mock.calls[0]?.[0].fromCheckpointRef, startRef);
+  }).pipe(
+    Effect.provide(
+      layerFor({
+        projection: Effect.succeed({
+          ...projection,
+          checkpoints: [
+            {
+              ...projection.checkpoints[0]!,
+              scopeId: firstScopeId,
+              runId: firstRunId,
+              appRunOrdinal: 1,
+              ref: firstRef,
+            },
+            ...projection.checkpoints,
+          ],
+        }),
+        diffCheckpoints,
+        existingRefs: [startRef],
+      }),
+    ),
+  );
 });
 
 it.effect("preserves the typed missing-baseline-ref error contract", () => {

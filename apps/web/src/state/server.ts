@@ -57,10 +57,14 @@ export const environmentServerConfigsAtom = createEnvironmentServerConfigsAtom({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
   serverConfigValueAtom: serverEnvironment.configValueAtom,
 });
-export const chatListTabsEnabledAtom = Atom.map(
-  environmentServerConfigsAtom,
-  syncedChatListTabsEnabled,
-);
+export const chatListTabsEnabledAtom = Atom.make((get) => {
+  const configs = get(environmentServerConfigsAtom);
+  // An edit made here is the newest choice, though no server has dated it yet.
+  const edits = [...configs.keys()]
+    .flatMap((environmentId) => get(pendingSettingsAtom(environmentId)))
+    .flatMap(({ chatListTabsEnabled }) => chatListTabsEnabled ?? []);
+  return edits.at(-1) ?? syncedChatListTabsEnabled(configs);
+});
 
 interface PrimaryServerState {
   readonly config: ServerConfig | null;

@@ -39,6 +39,8 @@ export function ProviderSubagentBar(props: {
   readonly onOpenParent: (() => void) | null;
   /** Sends a message through the parent chat; resolves false when it didn't go. */
   readonly onSendThroughParent: ((text: string) => Promise<boolean>) | null;
+  /** Told of every change of the message that is being written. */
+  readonly onEditMessage: () => void;
   /** What this phone sent through the parent, oldest first. */
   readonly sentThroughParent: ReadonlyArray<RelayedSubagentMessage>;
 }) {
@@ -131,7 +133,10 @@ export function ProviderSubagentBar(props: {
           <TextInput
             multiline
             value={draft}
-            onChangeText={setDraft}
+            onChangeText={(text) => {
+              props.onEditMessage();
+              setDraft(text);
+            }}
             editable={!sending}
             placeholder="Message this subagent through its parent"
             accessibilityLabel="Message this subagent"

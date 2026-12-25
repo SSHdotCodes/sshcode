@@ -35,6 +35,9 @@ export const AssetResource = Schema.Union([
     // Written relative to the thread's workspace, so only that host's file is
     // meant: never fall back to another environment's file at the same path.
     hostOnly: Schema.optionalKey(Schema.Literal(true)),
+    // Any kind of file, handed out only as a download so nothing in it is ever shown.
+    // For the owner alone, and only from servers that announce `saveFiles` in their config.
+    save: Schema.optionalKey(Schema.Literal(true)),
   }),
   // A workspace file named by a draft that has no thread yet. The draft names
   // its workspace root explicitly instead of resolving one from a thread.
@@ -189,7 +192,7 @@ export class AttachmentUploadSigningKeyError extends Schema.TaggedError<Attachme
   },
 ) {
   override get message(): string {
-    return "Failed to load the attachment upload signing key.";
+    return "This computer could not get ready for the upload. Try again.";
   }
 }
 
@@ -200,7 +203,7 @@ export class AssetWorkspaceContextNotFoundError extends Schema.TaggedError<Asset
   },
 ) {
   override get message(): string {
-    return "Workspace context was not found.";
+    return "The chat or project this file belongs to is gone.";
   }
 }
 
@@ -212,7 +215,7 @@ export class AssetWorkspaceContextResolutionError extends Schema.TaggedError<Ass
   },
 ) {
   override get message(): string {
-    return "Failed to resolve workspace context.";
+    return "The project of this file could not be read. Try again.";
   }
 }
 
@@ -224,7 +227,7 @@ export class AssetWorkspaceRootNormalizationError extends Schema.TaggedError<Ass
   },
 ) {
   override get message(): string {
-    return "Failed to normalize the workspace root.";
+    return "The project's folder could not be opened. It may have been moved or deleted.";
   }
 }
 
@@ -236,7 +239,7 @@ export class AssetWorkspacePathValidationError extends Schema.TaggedError<AssetW
   },
 ) {
   override get message(): string {
-    return "Workspace file path must be relative to the project root.";
+    return "This file is outside the project's folder.";
   }
 }
 
@@ -250,8 +253,8 @@ export class AssetPreviewTypeValidationError extends Schema.TaggedError<AssetPre
     // Draft resources serve absolute paths through the same host-media
     // validation as media files, so they share its message.
     return this.resource._tag === "media-file" || this.resource._tag === "draft-workspace-file"
-      ? "Only images, videos, audio, HTML, and PDF files can be previewed."
-      : "Only browser documents and images can be previewed.";
+      ? "Only images, videos, audio, HTML and PDF files can be shown here."
+      : "Only web pages, PDF files and images can be shown here.";
   }
 }
 
@@ -263,9 +266,7 @@ export class AssetWorkspaceAssetInspectionError extends Schema.TaggedError<Asset
   },
 ) {
   override get message(): string {
-    return this.resource._tag === "media-file"
-      ? "Failed to inspect the media file."
-      : "Failed to inspect the workspace asset.";
+    return "The file could not be read. Try again.";
   }
 }
 
@@ -276,11 +277,9 @@ export class AssetWorkspaceAssetNotFoundError extends Schema.TaggedError<AssetWo
   },
 ) {
   override get message(): string {
-    return this.resource._tag === "media-file"
-      ? "Media file was not found."
-      : this.resource._tag === "tool-output-image"
-        ? "Tool output image was not found."
-        : "Workspace asset was not found.";
+    return this.resource._tag === "tool-output-image"
+      ? "The picture is no longer there."
+      : FILE_SAVE_FAILURE_MESSAGES.missing;
   }
 }
 
@@ -292,7 +291,7 @@ export class AssetWorkspaceResolutionError extends Schema.TaggedError<AssetWorks
   },
 ) {
   override get message(): string {
-    return "Failed to resolve workspace.";
+    return "The project's folder could not be opened. Try again.";
   }
 }
 
@@ -303,7 +302,7 @@ export class AssetAttachmentNotFoundError extends Schema.TaggedError<AssetAttach
   },
 ) {
   override get message(): string {
-    return "Attachment was not found.";
+    return "The attachment is no longer there.";
   }
 }
 
@@ -315,7 +314,7 @@ export class AssetProjectFaviconResolutionError extends Schema.TaggedError<Asset
   },
 ) {
   override get message(): string {
-    return "Failed to resolve project favicon.";
+    return "The project's icon could not be found. Try again.";
   }
 }
 
@@ -327,7 +326,7 @@ export class AssetProjectFaviconInspectionError extends Schema.TaggedError<Asset
   },
 ) {
   override get message(): string {
-    return "Failed to inspect the project favicon.";
+    return "The project's icon could not be read. Try again.";
   }
 }
 
@@ -338,7 +337,7 @@ export class AssetProjectFaviconNotFoundError extends Schema.TaggedError<AssetPr
   },
 ) {
   override get message(): string {
-    return "Project favicon was not found.";
+    return "The project's icon is no longer there.";
   }
 }
 
@@ -350,7 +349,7 @@ export class AssetSigningKeyLoadError extends Schema.TaggedError<AssetSigningKey
   },
 ) {
   override get message(): string {
-    return "Failed to load the asset signing key.";
+    return "This computer could not hand over the file. Try again.";
   }
 }
 
@@ -359,7 +358,49 @@ export class AssetGitHubMediaUrlValidationError extends Schema.TaggedError<Asset
   {},
 ) {
   override get message(): string {
-    return "Only media hosted by GitHub can be fetched with a GitHub credential.";
+    return "Only pictures and files on GitHub can be loaded with your GitHub sign-in.";
+  }
+}
+
+/** Why a linked file could not be saved. */
+export const FileSaveFailure = Schema.Literals([
+  "missing",
+  "changed",
+  "no_permission",
+  "not_a_file",
+  "not_owner",
+  "unreadable",
+]);
+export type FileSaveFailure = typeof FileSaveFailure.Type;
+
+/** The words for it, the same on every device. */
+export const FILE_SAVE_FAILURE_MESSAGES: Record<FileSaveFailure, string> = {
+  missing: "The file is no longer there.",
+  changed: "The file changed while it was being saved. Try again.",
+  no_permission: "SSHCode is not allowed to read this file on its computer.",
+  not_a_file: "This is a folder or a special file, so there is nothing to save.",
+  not_owner: "Only the owner of this computer can save files from it.",
+  unreadable: "The file could not be read. Try again.",
+};
+
+/** How the download itself answers for each reason. */
+export const FILE_SAVE_STATUS: Record<FileSaveFailure, number> = {
+  missing: 404,
+  changed: 409,
+  no_permission: 403,
+  not_a_file: 422,
+  not_owner: 403,
+  unreadable: 500,
+};
+
+export class AssetFileSaveError extends Schema.TaggedError<AssetFileSaveError>()(
+  "AssetFileSaveError",
+  {
+    reason: FileSaveFailure,
+  },
+) {
+  override get message(): string {
+    return FILE_SAVE_FAILURE_MESSAGES[this.reason];
   }
 }
 
@@ -378,6 +419,7 @@ export const AssetAccessError = Schema.Union([
   AssetProjectFaviconNotFoundError,
   AssetGitHubMediaUrlValidationError,
   AssetSigningKeyLoadError,
+  AssetFileSaveError,
 ]);
 export type AssetAccessError = typeof AssetAccessError.Type;
 

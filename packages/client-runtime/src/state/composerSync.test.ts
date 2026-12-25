@@ -153,6 +153,25 @@ describe("cross-device drafts", () => {
       base: draftFingerprint("old"),
     });
   });
+  it("asks nothing when the draft was cleared by sending it here, also after a restart", async () => {
+    const a = device();
+    a.receive("first message");
+    a.edit("");
+    // The send reached the server, but the line dropped before this device heard of it.
+    a.edit("next message");
+    a.sync.stop();
+    const b = device("next message", a.receipts());
+    b.receive("");
+    expect(b.conflict()).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(360);
+    expect(b.write).toHaveBeenCalledExactlyOnceWith({ target: id, text: "next message", base: "" });
+    // Cleared elsewhere while this device was still writing on it: that is for the user to say.
+    const c = device();
+    c.receive("draft");
+    c.edit("draft, longer");
+    c.receive("");
+    expect(c.conflict()?.other).toBe("");
+  });
   it("preserves a clear while the previous write is still awaiting acknowledgement", async () => {
     let finish: (ok: boolean) => void = () => {};
     const b = device(
@@ -314,6 +333,27 @@ describe("cross-device drafts", () => {
       base: draftFingerprint("the"),
     });
   });
+  it.each(["in the open app", "after a restart"])(
+    "does not take its own clear for another device's when a sent message's answer is lost, %s",
+    async (when) => {
+      const a = device("", "", async ({ text }) => (text === "sent words" ? true : null));
+      a.receive("");
+      a.edit("sent words");
+      await vi.advanceTimersByTimeAsync(400);
+      a.receive("sent words");
+      // Sent: the clear reaches the server, its answer does not come back.
+      a.edit("");
+      expect(a.write).toHaveBeenLastCalledWith(expect.objectContaining({ text: "" }));
+      await vi.advanceTimersByTimeAsync(10);
+      a.edit("the next message");
+      const b = when === "after a restart" ? device(a.text()!, a.receipts()) : a;
+      b.receive("");
+      expect(b.conflict() ?? null).toBeNull();
+      await vi.advanceTimersByTimeAsync(400);
+      expect(b.write).toHaveBeenLastCalledWith({ target: id, text: "the next message", base: "" });
+      expect(b.text()).toBe("the next message");
+    },
+  );
   it("retries transport failure without dropping more recent edits", async () => {
     let attempts = 0;
     const b = device("", "", async () => (++attempts === 1 ? null : true));

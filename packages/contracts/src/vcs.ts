@@ -98,7 +98,7 @@ export class VcsProcessSpawnError extends Schema.TaggedError<VcsProcessSpawnErro
   },
 ) {
   override get message(): string {
-    return `VCS process failed to spawn in ${this.operation}: ${this.command} (${this.cwd})`;
+    return `Could not start ${this.command}. Check that it is installed on this computer.`;
   }
 
   static fromProcessSpawnError(context: VcsProcessErrorContext, error: VcsProcessSpawnFailure) {
@@ -126,7 +126,7 @@ export class VcsProcessExitError extends Schema.TaggedError<VcsProcessExitError>
   },
 ) {
   override get message(): string {
-    return `VCS process failed in ${this.operation}: ${this.command} (${this.cwd}) exited with ${this.exitCode} - ${this.detail}`;
+    return `${this.command}: ${this.detail}`;
   }
 
   static fromProcessExit(
@@ -145,8 +145,8 @@ export class VcsProcessExitError extends Schema.TaggedError<VcsProcessExitError>
               ? "Merge request not found."
               : context.command === "gh" || context.command === "az"
                 ? "Pull request not found."
-                : "VCS resource not found."
-            : "Process exited with a non-zero status.";
+                : "Not found."
+            : "It stopped with an error.";
 
     return new VcsProcessExitError({
       ...context,
@@ -171,7 +171,7 @@ export class VcsProcessTimeoutError extends Schema.TaggedError<VcsProcessTimeout
   },
 ) {
   override get message(): string {
-    return `VCS process timed out in ${this.operation}: ${this.command} (${this.cwd}) after ${this.timeoutMs}ms`;
+    return `${this.command} took longer than ${Math.max(1, Math.round(this.timeoutMs / 1000))} s and was stopped.`;
   }
 
   static fromProcessTimeoutError(context: VcsProcessErrorContext, error: VcsProcessTimeoutFailure) {
@@ -198,7 +198,7 @@ export class VcsProcessStdinWriteError extends Schema.TaggedError<VcsProcessStdi
   },
 ) {
   override get message(): string {
-    return `VCS process failed to write ${this.stdinBytes} bytes to stdin in ${this.operation}: ${this.command} (${this.cwd})`;
+    return `${this.command} stopped before it was done.`;
   }
 }
 
@@ -211,7 +211,7 @@ export class VcsProcessOutputReadError extends Schema.TaggedError<VcsProcessOutp
   },
 ) {
   override get message(): string {
-    return `VCS process failed to read ${this.stream} in ${this.operation}: ${this.command} (${this.cwd})`;
+    return `${this.command} stopped before it was done.`;
   }
 }
 
@@ -225,7 +225,7 @@ export class VcsProcessOutputLimitError extends Schema.TaggedError<VcsProcessOut
   },
 ) {
   override get message(): string {
-    return `VCS process ${this.stream} produced ${this.observedBytes} bytes in ${this.operation}: ${this.command} (${this.cwd}), exceeding the ${this.maxBytes} byte limit`;
+    return `${this.command} answered with more than SSHCode can read.`;
   }
 }
 
@@ -234,17 +234,9 @@ export class VcsProcessMissingExitCodeError extends Schema.TaggedError<VcsProces
   VcsProcessBoundaryErrorFields,
 ) {
   override get message(): string {
-    return `VCS process completed without an exit code in ${this.operation}: ${this.command} (${this.cwd})`;
+    return `${this.command} stopped before it was done.`;
   }
 }
-
-export const VcsOutputDecodeError = Schema.Union([
-  VcsProcessStdinWriteError,
-  VcsProcessOutputReadError,
-  VcsProcessOutputLimitError,
-  VcsProcessMissingExitCodeError,
-]);
-export type VcsOutputDecodeError = typeof VcsOutputDecodeError.Type;
 
 export class VcsRepositoryDetectionError extends Schema.TaggedError<VcsRepositoryDetectionError>()(
   "VcsRepositoryDetectionError",
@@ -256,7 +248,7 @@ export class VcsRepositoryDetectionError extends Schema.TaggedError<VcsRepositor
   },
 ) {
   override get message(): string {
-    return `VCS repository detection failed in ${this.operation}: ${this.cwd} - ${this.detail}`;
+    return this.detail;
   }
 }
 
@@ -269,7 +261,7 @@ export class VcsUnsupportedOperationError extends Schema.TaggedError<VcsUnsuppor
   },
 ) {
   override get message(): string {
-    return `VCS operation is unsupported for ${this.kind} in ${this.operation}: ${this.detail}`;
+    return this.detail;
   }
 }
 

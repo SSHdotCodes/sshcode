@@ -69,7 +69,9 @@ export const linkCreatedPullRequest = <E>(input: {
       .getThreadShell(input.threadId)
       .pipe(Effect.map(Option.fromNullishOr));
     if (Option.isNone(thread)) return;
-    const project = Option.getOrUndefined(yield* projects.getShell(thread.value.projectId));
+    const project = Option.getOrUndefined(
+      yield* projects.getShell(thread.value.projectId, { awaitRepositoryIdentity: true }),
+    );
     const key = createdPullRequestKey(input.result, project);
     if (key === null) return;
     const commandId = yield* input.commandId;

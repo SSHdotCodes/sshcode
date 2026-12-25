@@ -1,10 +1,13 @@
+import { usePrivateComputers } from "../../hooks/usePrivacyMode";
 import type {
   EnvironmentId,
   WorkflowAgentStatus,
   WorkflowDefinition,
+  WorkflowOperation,
   WorkflowRun,
 } from "@t3tools/contracts";
 import { WorkflowId } from "@t3tools/contracts";
+import { currentWorkflowAgents } from "@t3tools/client-runtime/workflow-run";
 import { useNavigate } from "@tanstack/react-router";
 import {
   CopyIcon,
@@ -15,18 +18,24 @@ import {
   Trash2Icon,
   WorkflowIcon,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
 import { isElectron } from "../../env";
 import { cn, randomUUID } from "../../lib/utils";
 import { readLocalApi } from "../../localApi";
-import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
+import { useKeptState } from "../../hooks/useKeptState";
+import {
+  useEnvironments,
+  usePrimaryEnvironmentId,
+  usePrimaryEnvironmentPending,
+} from "../../state/environments";
 import { RelativeTimeLabel } from "~/components/RelativeTimeLabel";
 import { WorkspacePageContainer } from "../WorkspacePageContainer";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { ListState } from "../ui/list-state";
+import { PanelLoading } from "../ui/panel-loading";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { Skeleton } from "../ui/skeleton";
 import { toastManager } from "../ui/toast";
@@ -47,13 +56,21 @@ import styles from "./workflows.module.css";
 
 export function WorkflowsPage() {
   const primary = usePrimaryEnvironmentId();
-  const { environments: allEnvironments } = useEnvironments();
+  const allEnvironments = usePrivateComputers(useEnvironments().environments);
   const environments = allEnvironments.filter(
     (entry) => entry.serverConfig?.settings.workflowsBeta === true,
   );
-  const [selected, setSelected] = useState<EnvironmentId | null>(null);
+  const [selected, setSelected] = useKeptState<EnvironmentId | null>("workflows-computer", null);
+  const own = allEnvironments.find((entry) => entry.environmentId === primary);
+  // Another computer can answer before this one does; its workflows are not the ones to show then.
+  const waiting =
+    usePrimaryEnvironmentPending() ||
+    (own?.serverConfig === null &&
+      (own.connection.phase === "connecting" || own.connection.phase === "connected"));
   const environment =
-    environments.find((entry) => entry.environmentId === (selected ?? primary)) ?? environments[0];
+    environments.find((entry) => entry.environmentId === selected) ??
+    environments.find((entry) => entry.environmentId === primary) ??
+    (waiting ? undefined : environments[0]);
   return (
     <>
       <WorkspacePageHeader electron={isElectron}>
@@ -62,11 +79,11 @@ export function WorkflowsPage() {
         <Badge variant="secondary" size="sm">
           Beta
         </Badge>
-        {environments.length > 1 ? (
+        {environment && environments.length > 1 ? (
           <select
             aria-label="Computer for workflows"
             className="ml-auto bg-background text-sm"
-            value={environment?.environmentId}
+            value={environment.environmentId}
             onChange={(event) => setSelected(event.target.value as EnvironmentId)}
           >
             {environments.map((entry) => (
@@ -82,6 +99,8 @@ export function WorkflowsPage() {
           key={environment.environmentId}
           environmentId={environment.environmentId}
         />
+      ) : waiting ? (
+        <PanelLoading label="Loading workflows…" toolbar={false} />
       ) : (
         <div className="flex min-h-0 flex-1 items-center justify-center p-6">
           <ListState
@@ -124,12 +143,17 @@ function EnvironmentWorkflows({ environmentId }: { readonly environmentId: Envir
     }
     return result.ok;
   };
+  // Stays set until the new one is open, so a double click does not make two.
+  const creating = useRef(false);
   const create = async (example: boolean) => {
+    if (creating.current) return;
+    creating.current = true;
     const now = new Date().toISOString();
     const workflow = example
       ? exampleWorkflow(now, false)
       : newWorkflowDefinition("Untitled workflow", now);
     if (await save(workflow)) open(workflow.id);
+    else creating.current = false;
   };
   const duplicate = async (workflow: WorkflowDefinition) => {
     const now = new Date().toISOString();
@@ -150,6 +174,15 @@ function EnvironmentWorkflows({ environmentId }: { readonly environmentId: Envir
     const result = await commands.mutate({ type: "delete", id: workflow.id });
     if (!result.ok && !result.interrupted) {
       toastManager.add({ type: "error", title: "Couldn't delete", description: result.message });
+    }
+  };
+  const changeRun = async (
+    operation: Extract<WorkflowOperation, { type: "cancelRun" | "deleteRun" }>,
+    failed: string,
+  ) => {
+    const result = await commands.mutate(operation);
+    if (!result.ok && !result.interrupted) {
+      toastManager.add({ type: "error", title: failed, description: result.message });
     }
   };
 
@@ -262,8 +295,12 @@ function EnvironmentWorkflows({ environmentId }: { readonly environmentId: Envir
                       params: { environmentId, runId: run.id },
                     })
                   }
-                  onCancel={() => void commands.mutate({ type: "cancelRun", runId: run.id })}
-                  onDelete={() => void commands.mutate({ type: "deleteRun", runId: run.id })}
+                  onCancel={() =>
+                    void changeRun({ type: "cancelRun", runId: run.id }, "Couldn't cancel the run")
+                  }
+                  onDelete={() =>
+                    void changeRun({ type: "deleteRun", runId: run.id }, "Couldn't remove the run")
+                  }
                 />
               ))}
             </ul>
@@ -350,9 +387,10 @@ function WorkflowCard({
   const liveStatuses = useMemo(() => {
     if (!lastRun || !isRunLive(lastRun.status)) return undefined;
     const statuses = new Map<string, WorkflowAgentStatus>();
+    const agents = currentWorkflowAgents(lastRun.agents);
     for (const node of lastRun.snapshot.nodes) {
       if (!isAgent(node)) continue;
-      statuses.set(node.id, boxStatus(lastRun.agents.filter((agent) => agent.nodeId === node.id)));
+      statuses.set(node.id, boxStatus(agents.filter((agent) => agent.nodeId === node.id)));
     }
     return statuses;
   }, [lastRun]);
@@ -360,6 +398,7 @@ function WorkflowCard({
     <li className="group relative flex flex-col overflow-hidden rounded-xl border border-border/60 bg-card transition-[border-color,box-shadow] duration-150 hover:border-border/90 hover:shadow-sm dark:inset-shadow-card-highlight">
       <button
         type="button"
+        aria-label={`Open ${workflow.name}`}
         className="flex flex-col text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
         onClick={onOpen}
       >
@@ -379,18 +418,7 @@ function WorkflowCard({
       <div className="flex flex-col gap-2 p-3">
         <div className="flex items-center gap-2">
           {renaming ? (
-            <input
-              autoFocus
-              aria-label="Workflow name"
-              defaultValue={workflow.name}
-              maxLength={120}
-              className="min-w-0 flex-1 rounded-sm bg-transparent text-sm font-medium outline-none ring-1 ring-ring"
-              onBlur={(event) => onRenamed(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") event.currentTarget.blur();
-                if (event.key === "Escape") onRenamed(workflow.name);
-              }}
-            />
+            <CardNameInput name={workflow.name} onRenamed={onRenamed} />
           ) : (
             <button
               type="button"
@@ -464,6 +492,44 @@ function WorkflowCard({
 /** A card's drawing area in pixels (h-32 less padding, at the usual card width). */
 const CARD_PREVIEW_AREA = { width: 230, height: 104 };
 
+function CardNameInput({
+  name,
+  onRenamed,
+}: {
+  readonly name: string;
+  readonly onRenamed: (name: string) => void;
+}) {
+  const typed = useRef<string | null>(null);
+  const finish = (next: string) => {
+    typed.current = null;
+    onRenamed(next);
+  };
+  // A shortcut to another page takes the field away without a blur.
+  const saveOnLeaving = useEffectEvent(() => {
+    if (typed.current !== null) finish(typed.current);
+  });
+  useEffect(() => () => saveOnLeaving(), []);
+  return (
+    <input
+      autoFocus
+      aria-label="Workflow name"
+      defaultValue={name}
+      maxLength={120}
+      className="min-w-0 flex-1 rounded-sm bg-transparent text-sm font-medium outline-none ring-1 ring-ring"
+      onChange={(event) => {
+        typed.current = event.target.value;
+      }}
+      onBlur={(event) => finish(event.target.value)}
+      onKeyDown={(event) => {
+        // Enter and Escape that end a word in an input method belong to that word.
+        if (event.nativeEvent.isComposing) return;
+        if (event.key === "Enter") event.currentTarget.blur();
+        if (event.key === "Escape") finish(name);
+      }}
+    />
+  );
+}
+
 function RunRow({
   environmentId,
   run,
@@ -487,17 +553,18 @@ function RunRow({
     : live
       ? now
       : Date.parse(run.updatedAt);
+  const agents = useMemo(() => currentWorkflowAgents(run.agents), [run.agents]);
   const boxes = useMemo(() => {
     const out: Array<{ id: string; status: WorkflowAgentStatus }> = [];
     for (const node of run.snapshot.nodes) {
       if (!isAgent(node)) continue;
       out.push({
         id: node.id,
-        status: boxStatus(run.agents.filter((agent) => agent.nodeId === node.id)),
+        status: boxStatus(agents.filter((agent) => agent.nodeId === node.id)),
       });
     }
     return out;
-  }, [run.agents, run.snapshot.nodes]);
+  }, [agents, run.snapshot.nodes]);
   return (
     <li className="group flex items-center gap-3 bg-card px-3 py-2.5 transition-colors duration-120 hover:bg-accent/40">
       <button
@@ -510,7 +577,7 @@ function RunRow({
           <span className="truncate text-sm">{title}</span>
           <span className="truncate text-xs text-muted-foreground">
             {run.snapshot.name} · <RelativeTimeLabel at={run.createdAt} /> ·{" "}
-            {run.agents.length === 1 ? "1 agent" : `${run.agents.length} agents`}
+            {agents.length === 1 ? "1 agent" : `${agents.length} agents`}
           </span>
         </span>
         <span className="hidden items-center gap-1 sm:flex" aria-hidden>

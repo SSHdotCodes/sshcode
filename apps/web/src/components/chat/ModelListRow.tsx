@@ -133,6 +133,7 @@ export const ModelListRow = memo(function ModelListRow(props: {
           {props.showNewBadge ? (
             <span
               className="inline-flex h-4 shrink-0 items-center rounded-sm border border-update/35 bg-update/15 px-1.5 text-3xs font-semibold uppercase leading-none tracking-wide text-update-foreground"
+              role="img"
               aria-label="New model"
             >
               New

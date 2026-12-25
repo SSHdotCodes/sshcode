@@ -18,8 +18,10 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import { Tool, Toolkit } from "effect/ai";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import { redactHttpTelemetry } from "./httpObservability.ts";
+import * as NodeSqliteClient from "./nodeSqliteClient.ts";
 import { vi } from "vite-plus/test";
 
 import {
@@ -314,6 +316,14 @@ describe("observability", () => {
         "/api/hooks/task-id/hook-secret",
         "/api/debug-log/session/debug-secret",
         "/ws?dpop=proof-secret",
+        "https://app.test/pair?next=1#token=hash-secret",
+        "/pair#token=relative-hash-secret",
+        "https://hooks.slack.com/services/T0/B0/slack-secret",
+        "hooks.slack.com/services/T0/B0/bare-slack-secret",
+        "https://api.telegram.org/bot1:telegram-secret/sendMessage",
+        "api.telegram.org/bot1:bare-telegram-secret/sendMessage",
+        "postgres://me:database-secret@db/app",
+        "https://store.test/?passwd=password-secret",
       ];
       yield* Effect.gen(function* () {
         const span = yield* Effect.currentSpan;
@@ -472,7 +482,7 @@ describe("observability", () => {
     ).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.live("writes routine spans only when they fail or run slow", () =>
+  it.live("writes routine spans only when they fail, run slow or carry a log line", () =>
     Effect.gen(function* () {
       const records: Array<EffectTraceRecord> = [];
       const tracer = yield* makeLocalFileTracer({
@@ -498,6 +508,12 @@ describe("observability", () => {
       yield* run(Effect.fail("locked").pipe(Effect.withSpan("sqlite")));
       const slow = yield* run(Effect.sleep("60 millis").pipe(Effect.withSpan("sqlite")));
       yield* run(Effect.void.pipe(Effect.withSpan("EventSink.write")));
+      yield* run(
+        Effect.currentSpan.pipe(
+          Effect.tap((span) => Effect.sync(() => span.event("Resumed a chat", 0n))),
+          Effect.withSpan("sqlite"),
+        ),
+      );
 
       assert.isTrue(Exit.isSuccess(slow));
       assert.deepStrictEqual(
@@ -506,9 +522,55 @@ describe("observability", () => {
           ["sqlite", "Failure"],
           ["sqlite", "Success"],
           ["EventSink.write", "Success"],
+          ["sqlite", "Success"],
         ],
       );
+      assert.deepStrictEqual(
+        records.at(-1)?.events.map((event) => event.name),
+        ["Resumed a chat"],
+      );
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("a quick SQL transaction is routine although its span marks the commit", () =>
+    Effect.gen(function* () {
+      const records: Array<EffectTraceRecord> = [];
+      const tracer = yield* makeLocalFileTracer({
+        filePath: "unused",
+        maxBytes: 1024,
+        maxFiles: 1,
+        batchWindowMs: 10_000,
+        sink: {
+          filePath: "unused",
+          push: (record) => {
+            if (record.type === "effect-span") records.push(record);
+          },
+          flush: Effect.void,
+          close: () => Effect.void,
+        },
+        routineSpanNames: new Set(["sql.transaction", "sqlite"]),
+        routineSpanMinDurationMs: 60_000,
+      });
+      const sql = yield* SqlClient.SqlClient;
+      const logged = sql.withTransaction(
+        Effect.currentSpan.pipe(Effect.tap(() => Effect.logInfo("Moved a chat"))),
+      );
+      yield* sql.withTransaction(sql`SELECT 1`).pipe(Effect.provideService(Tracer.Tracer, tracer));
+      assert.deepStrictEqual(records, []);
+
+      yield* logged.pipe(
+        Effect.provideService(Tracer.Tracer, tracer),
+        Effect.provideService(Logger.CurrentLoggers, new Set([Logger.tracerLogger])),
+      );
+      assert.deepStrictEqual(
+        records.map((record) => record.events.map((event) => event.name)),
+        [["Moved a chat", "effect.sql.transaction.commit"]],
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.merge(NodeServices.layer, NodeSqliteClient.layer({ filename: ":memory:" })),
+      ),
+    ),
   );
 
   it.effect("preserves failure and interruption causes in spans and exported traces", () =>
@@ -1022,6 +1084,50 @@ describe("observability", () => {
           assert.notInclude(cause, "cause-secret");
         }),
       ),
+    );
+
+    it.effect("keeps keys and passwords that errors and log lines quote out of the file", () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-trace-secrets-" });
+        const tracePath = path.join(tempDir, "shared.trace.ndjson");
+        const secret = "madeUp0123456789abcdefABCDEF";
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* Effect.logWarning(
+              `Command failed: docker login -u me -p ${secret} registry`,
+            ).pipe(
+              Effect.annotateLogs({
+                singleWordToken: `ghp_${secret}`,
+                password: secret,
+                command: ["docker", "login", "-p", secret],
+                nested: { apiKey: secret },
+              }),
+            );
+            yield* Effect.logInfo(`retrying with Authorization: Bearer ${secret}`).pipe(
+              Effect.annotateLogs({
+                stderr: `could not connect to postgres://me:${secret}@db/app`,
+                singleWordToken: `sk-proj-${secret}`,
+                password: secret,
+                command: ["mongosh", "-p", secret],
+              }),
+              Effect.andThen(Effect.die(new Error(`git: the server refused ghp_${secret}`))),
+              Effect.withSpan("inner"),
+              Effect.withSpan("outer"),
+              Effect.exit,
+            );
+          }).pipe(Effect.provide(layerLogTest(tracePath))),
+        );
+
+        const text = yield* fileSystem.readFileString(tracePath);
+        assert.notInclude(text, secret);
+        assert.include(text, "docker login -u me -p [REDACTED] registry");
+        assert.include(text, "retrying with Authorization: Bearer [REDACTED]");
+        assert.include(text, "postgres://me:[REDACTED]@db/app");
+        assert.equal(text.split("git: the server refused [REDACTED]").length - 1 >= 2, true);
+      }),
     );
 
     it.effect("keeps a warning inside a span as only a span event", () =>

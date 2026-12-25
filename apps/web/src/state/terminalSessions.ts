@@ -201,18 +201,28 @@ export function useKnownTerminalSessions(input: {
   readonly environmentId: EnvironmentId | null;
   readonly threadId: ThreadId | null;
 }): ReadonlyArray<KnownTerminalSession> | null {
-  const canRead = useEnvironmentScope(input.environmentId, AuthTerminalReadScope);
-  return useAtomValue(
-    input.environmentId === null || !canRead
-      ? NO_KNOWN_TERMINAL_SESSIONS_ATOM
-      : knownTerminalSessionsAtom(input.environmentId, input.threadId),
-  );
+  return useAtomValue(useKnownTerminalSessionsAtom(input));
 }
+
+function useKnownTerminalSessionsAtom(input: {
+  readonly environmentId: EnvironmentId | null;
+  readonly threadId: ThreadId | null;
+}) {
+  const canRead = useEnvironmentScope(input.environmentId, AuthTerminalReadScope);
+  return input.environmentId === null || !canRead
+    ? NO_KNOWN_TERMINAL_SESSIONS_ATOM
+    : knownTerminalSessionsAtom(input.environmentId, input.threadId);
+}
+
+const NO_RUNNING_TERMINALS: ReadonlyArray<string> = [];
+const runningTerminalIds = (sessions: ReadonlyArray<KnownTerminalSession> | null) => {
+  const ids = selectRunningSubprocessTerminalIds(sessions ?? []);
+  return ids.length === 0 ? NO_RUNNING_TERMINALS : ids;
+};
 
 export function useThreadRunningTerminalIds(input: {
   readonly environmentId: EnvironmentId | null;
   readonly threadId: ThreadId | null;
 }): ReadonlyArray<string> {
-  const sessions = useKnownTerminalSessions(input);
-  return useMemo(() => selectRunningSubprocessTerminalIds(sessions ?? []), [sessions]);
+  return useAtomValue(useKnownTerminalSessionsAtom(input), runningTerminalIds);
 }

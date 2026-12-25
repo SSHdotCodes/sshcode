@@ -1,8 +1,10 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import type { OtlpEndpointCheckResult, OtlpSignal } from "@t3tools/contracts";
 import { useEffect, useEffectEvent, useState } from "react";
 
 import { serverEnvironment } from "../../state/server";
+import { toastCommandFailure } from "../../state/commandFailureToast";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -58,6 +60,7 @@ export function TelemetryExportSettings() {
 
 function TelemetryExportForm() {
   const { environment } = useSettingsScope();
+  const privateLabel = usePrivacyLabel();
   const saved = useScopedSettings((settings) => settings.observability);
   const [draft, setDraft] = useState<Partial<typeof saved>>({});
   const [saving, setSaving] = useState(false);
@@ -141,6 +144,7 @@ function TelemetryExportForm() {
               setDraft({});
               setMessage("Saved. Restart the server to apply.");
             }
+            toastCommandFailure(result, "Could not save the export endpoints");
           } finally {
             setSaving(false);
           }
@@ -153,7 +157,10 @@ function TelemetryExportForm() {
         {!canEdit && (
           <p className="text-xs text-muted-foreground">
             This connection lacks permission to change settings on{" "}
-            {environment?.label ?? "the selected computer"}.
+            {environment
+              ? privateLabel("Computer", environment.environmentId, environment.label)
+              : "the selected computer"}
+            .
           </p>
         )}
         {SIGNALS.map(({ key, label, signal }) => {

@@ -95,6 +95,43 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
     }).pipe(Effect.provide(Logger.layer([logCapture], { mergeWithExisting: false })));
   });
 
+  it.effect("keeps keys and passwords in commands and output out of the file", () =>
+    Effect.gen(function* () {
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+      const basePath = NodePath.join(tempDir, "provider-native.ndjson");
+      const secret = "madeUp0123456789abcdefABCDEF";
+      const event = {
+        type: "assistant",
+        input: { command: `docker login -u me -p ${secret} registry`, env: { GH_TOKEN: secret } },
+        output: `HOME=/x\nOPENAI_API_KEY=${secret}\nDEBUG=1`,
+      };
+
+      try {
+        const logger = yield* makeEventNdjsonLogger(basePath, { stream: "native" });
+        assert.exists(logger);
+        if (!logger) return;
+        yield* logger.write(event, ThreadId.make("thread-1"));
+        yield* logger.close();
+
+        const line = parseLogLine(
+          NodeFS.readFileSync(ownedLogPath(basePath, "thread-1"), "utf8").trim(),
+        );
+        assert.deepEqual(JSON.parse(line.payload), {
+          type: "assistant",
+          input: {
+            command: "docker login -u me -p [REDACTED] registry",
+            env: { GH_TOKEN: "[REDACTED]" },
+          },
+          output: "HOME=/x\nOPENAI_API_KEY=[REDACTED]\nDEBUG=1",
+        });
+        // The event itself goes on to the chat unchanged.
+        assert.include(event.input.command, secret);
+      } finally {
+        NodeFS.rmSync(tempDir, { recursive: true, force: true });
+      }
+    }),
+  );
+
   it.effect("writes effect-style lines to thread-scoped files", () =>
     Effect.gen(function* () {
       const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));

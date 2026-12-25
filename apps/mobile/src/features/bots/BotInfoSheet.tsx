@@ -186,6 +186,8 @@ function BotInfoContent(props: { readonly entry: BotEntry; readonly onDeleted: (
   const { bot } = entry;
   const runtime = useBotRuntime(entry);
   const status = useBotStatus(entry, runtime);
+  // The message box can switch the chat's model too, so the chat's own is the one in use.
+  const chat = useThreadShell(scopeThreadRef(entry.environmentId, bot.threadId));
   const run = useBotMutation();
   const actions = useBotActions();
   const changeModel = useCallback(
@@ -261,7 +263,7 @@ function BotInfoContent(props: { readonly entry: BotEntry; readonly onDeleted: (
           <BotModelRow
             ownerId={`bot-info:${entry.environmentId}:${bot.id}`}
             environmentId={entry.environmentId}
-            selection={bot.target}
+            selection={chat?.modelSelection ?? bot.target}
             onChange={changeModel}
           />
         </ListSection>

@@ -36,6 +36,7 @@ export const make = Effect.gen(function* () {
 
   return SourceControlProvider.SourceControlProvider.of({
     kind: SourceControlProviderKind.make("bitbucket"),
+    headBranchProbe: SourceControlProvider.probeBranchName,
     listChangeRequests: (input) => {
       const source = SourceControlProvider.sourceControlRefFromInput(input);
       return bitbucket
@@ -58,7 +59,7 @@ export const make = Effect.gen(function* () {
                 reference: SourceControlProvider.transportSafeSourceControlErrorValue(
                   input.headSelector,
                 ),
-                detail: "Failed to list change requests.",
+                detail: "The pull requests could not be loaded from Bitbucket. Try again.",
                 cause: error,
               }),
           ),
@@ -76,7 +77,7 @@ export const make = Effect.gen(function* () {
               reference: SourceControlProvider.transportSafeSourceControlErrorValue(
                 input.reference,
               ),
-              detail: "Failed to get change request.",
+              detail: "The pull request could not be loaded from Bitbucket. Try again.",
               cause: error,
             }),
         ),
@@ -104,7 +105,7 @@ export const make = Effect.gen(function* () {
                 reference: SourceControlProvider.transportSafeSourceControlErrorValue(
                   input.headSelector,
                 ),
-                detail: "Failed to create change request.",
+                detail: "Bitbucket did not open the pull request. Try again.",
                 cause: error,
               }),
           ),
@@ -121,7 +122,7 @@ export const make = Effect.gen(function* () {
               repository: SourceControlProvider.transportSafeSourceControlErrorValue(
                 input.repository,
               ),
-              detail: "Failed to get repository clone URLs.",
+              detail: "Bitbucket did not say where to clone this repository from. Try again.",
               cause: error,
             }),
         ),
@@ -137,7 +138,7 @@ export const make = Effect.gen(function* () {
               repository: SourceControlProvider.transportSafeSourceControlErrorValue(
                 input.repository,
               ),
-              detail: "Failed to create repository.",
+              detail: "Bitbucket did not create the repository. Try again.",
               cause: error,
             }),
         ),
@@ -155,7 +156,7 @@ export const make = Effect.gen(function* () {
                 provider: SourceControlProviderKind.make("bitbucket"),
                 operation: "getDefaultBranch",
                 cwd: input.cwd,
-                detail: "Failed to get default branch.",
+                detail: "The default branch could not be read from Bitbucket. Try again.",
                 cause: error,
               }),
           ),
@@ -178,7 +179,7 @@ export const make = Effect.gen(function* () {
                 reference: SourceControlProvider.transportSafeSourceControlErrorValue(
                   input.reference,
                 ),
-                detail: "Failed to check out change request.",
+                detail: error.detail,
                 cause: error,
               }),
           ),

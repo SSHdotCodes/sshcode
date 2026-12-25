@@ -43,6 +43,7 @@ import {
   readCustomModelEntries,
   toCustomModelSetting,
 } from "@t3tools/shared/model";
+import { requestConfirmDialog } from "../../confirmDialog";
 import { cn } from "../../lib/utils";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { normalizeProviderAccentColor } from "../../providerInstances";
@@ -104,6 +105,8 @@ type EnvironmentDraftRow = {
   readonly value: string;
   readonly sensitive: boolean;
   readonly valueRedacted?: boolean;
+  /** The name the server keeps the hidden value under. */
+  readonly storedName?: string;
   readonly sharedKey?: SharedKeyId;
 };
 
@@ -117,8 +120,74 @@ function makeEnvironmentDraftRow(
     value: variable.value,
     sensitive: variable.sensitive,
     ...(variable.valueRedacted !== undefined ? { valueRedacted: variable.valueRedacted } : {}),
+    ...(variable.valueRedacted === true ? { storedName: variable.name } : {}),
     ...(variable.sharedKey !== undefined ? { sharedKey: variable.sharedKey } : {}),
   };
+}
+
+/** A row with something in it that cannot be saved under its name; it holds the others back. */
+const hasUnusableName = (row: EnvironmentDraftRow): boolean => {
+  const name = row.name.trim();
+  return (
+    !ENVIRONMENT_VARIABLE_NAME_PATTERN.test(name) &&
+    (name.length > 0 ||
+      row.value.length > 0 ||
+      row.sensitive !== true ||
+      row.valueRedacted !== undefined)
+  );
+};
+
+/**
+ * A saved secret under a new name or as plain text. The server keeps the value under the old name
+ * and never sends it back, so saving this would erase it: the row waits for the value.
+ */
+const needsValueAgain = (row: EnvironmentDraftRow): boolean =>
+  row.valueRedacted === true &&
+  row.sharedKey === undefined &&
+  (!row.sensitive || row.name.trim() !== row.storedName);
+
+/**
+ * The first name two rows share, or that a field of its own holds. The server keeps one value per
+ * name, so an empty second one would erase the first one's saved key.
+ */
+function nameUsedTwice(
+  rows: ReadonlyArray<EnvironmentDraftRow>,
+  reservedNames: ReadonlySet<string> | undefined,
+): string | undefined {
+  const seen = new Set(reservedNames);
+  for (const row of rows) {
+    const name = row.name.trim();
+    if (name.length === 0) continue;
+    if (seen.has(name)) return name;
+    seen.add(name);
+  }
+  return undefined;
+}
+
+/**
+ * The rows after the saved variables changed. A row stays the same row, so whoever types in it is
+ * not interrupted, and so does a new one that could not be saved yet.
+ */
+function mergeEnvironmentRows(
+  rows: ReadonlyArray<EnvironmentDraftRow>,
+  previous: ReadonlyArray<ProviderInstanceEnvironmentVariable>,
+  environment: ReadonlyArray<ProviderInstanceEnvironmentVariable>,
+): ReadonlyArray<EnvironmentDraftRow> {
+  const left = [...rows];
+  const saved = environment.map((variable, index) => {
+    const match = left.findIndex(
+      (row) => (needsValueAgain(row) ? row.storedName : row.name.trim()) === variable.name,
+    );
+    const [row] = match === -1 ? [] : left.splice(match, 1);
+    if (row && needsValueAgain(row)) return row;
+    const id = row?.id ?? nextEnvironmentVariableDraftId();
+    return { ...makeEnvironmentDraftRow(variable, index), id };
+  });
+  // A name that was saved before and is gone was removed elsewhere.
+  const removed = new Set(previous.map((variable) => variable.name));
+  for (const variable of environment) removed.delete(variable.name);
+  const unsaved = left.filter((row) => row.valueRedacted !== true && !removed.has(row.name.trim()));
+  return [...saved, ...unsaved];
 }
 
 function providerEnvironmentsEqual(
@@ -203,7 +272,11 @@ export function deriveProviderModelsForDisplay(input: {
             name: entry.name,
             isCustom: true,
             capabilities:
-              entry.capabilities ?? liveCustomModelsBySlug.get(entry.slug)?.capabilities ?? null,
+              (entry.capabilities?.optionDescriptors
+                ? entry.capabilities
+                : liveCustomModelsBySlug.get(entry.slug)?.capabilities) ??
+              entry.capabilities ??
+              null,
           },
         ],
   );
@@ -274,6 +347,18 @@ export function nextProviderEnvironmentWithFieldValue(
   return next;
 }
 
+/** A saved secret can't be shown or brought back, so what erases one asks this first. */
+async function confirmLosingValue(
+  question: string,
+  variable: { readonly valueRedacted?: boolean | undefined } | undefined,
+): Promise<boolean> {
+  if (variable?.valueRedacted !== true) return true;
+  const message = `${question}\nIts saved value can't be shown or brought back.`;
+  return (
+    (await requestConfirmDialog(message, { variant: "destructive" })) ?? window.confirm(message)
+  );
+}
+
 function ProviderEnvironmentFieldRow(props: {
   readonly field: ProviderEnvironmentField;
   readonly variable: ProviderInstanceEnvironmentVariable | undefined;
@@ -283,6 +368,10 @@ function ProviderEnvironmentFieldRow(props: {
 }) {
   const inputId = `${props.idPrefix}-environment-${props.field.name}`;
   const value = props.variable?.valueRedacted ? "" : (props.variable?.value ?? "");
+  const remove = async () => {
+    if (await confirmLosingValue(`Remove ${props.field.label}?`, props.variable))
+      props.onRemove(props.field);
+  };
 
   return (
     <SettingsRow
@@ -318,7 +407,7 @@ function ProviderEnvironmentFieldRow(props: {
               type="button"
               size="icon-sm"
               variant="ghost-destructive"
-              onClick={() => props.onRemove(props.field)}
+              onClick={() => void remove()}
               aria-label={`Clear ${props.field.label}`}
             >
               <XIcon className="size-3.5" />
@@ -403,6 +492,10 @@ export function ProviderEnvironmentSection(props: {
   readonly onChange: (environment: ReadonlyArray<ProviderInstanceEnvironmentVariable>) => void;
   readonly sharedKeys?: ServerSettings["sharedKeys"] | undefined;
   readonly description?: string | undefined;
+  /** True while a row can't be used yet, so `onChange` holds its rows back. */
+  readonly onUnsavedChange?: ((unsaved: boolean) => void) | undefined;
+  /** Names that have a field of their own on the page. */
+  readonly reservedNames?: ReadonlySet<string> | undefined;
 }) {
   const sharedKeyEntries = Object.entries(props.sharedKeys ?? {}).toSorted(([, a], [, b]) =>
     a.label.localeCompare(b.label),
@@ -428,25 +521,20 @@ export function ProviderEnvironmentSection(props: {
     ) {
       return;
     }
-    setRows(props.environment.map(makeEnvironmentDraftRow));
+    setRows((current) => mergeEnvironmentRows(current, previousEnvironment, props.environment));
   }, [props.environment]);
 
   const publishRows = (nextRows: ReadonlyArray<EnvironmentDraftRow>) => {
+    const unsaved =
+      nextRows.some((row) => hasUnusableName(row) || needsValueAgain(row)) ||
+      nameUsedTwice(nextRows, props.reservedNames) !== undefined;
+    props.onUnsavedChange?.(unsaved);
+    if (unsaved) return;
     const published: ProviderInstanceEnvironmentVariable[] = [];
     for (const row of nextRows) {
       const name = row.name.trim();
-      if (!ENVIRONMENT_VARIABLE_NAME_PATTERN.test(name)) {
-        if (
-          name.length > 0 ||
-          row.value.length > 0 ||
-          row.sensitive !== true ||
-          row.valueRedacted !== undefined
-        ) {
-          return;
-        }
-        continue;
-      }
-      const { id: _id, ...rest } = row;
+      if (name.length === 0) continue;
+      const { id: _id, storedName: _storedName, ...rest } = row;
       // A linked variable stores no value of its own; the server fills it.
       published.push(
         rest.sharedKey !== undefined
@@ -473,9 +561,13 @@ export function ProviderEnvironmentSection(props: {
   };
 
   // Linking or unlinking starts the variable without a value of its own.
-  const linkVariable = (id: string, sharedKey: SharedKeyId | undefined) => {
+  const linkVariable = async (linked: EnvironmentDraftRow, sharedKey: SharedKeyId | undefined) => {
+    // A linked variable is redacted too, but its value stays with the shared key.
+    const ownValue = linked.sharedKey === undefined ? linked : undefined;
+    const name = linked.storedName ?? linked.name;
+    if (!(await confirmLosingValue(`Use a shared key for ${name}?`, ownValue))) return;
     const nextRows = rows.map((row): EnvironmentDraftRow => {
-      if (row.id !== id) return row;
+      if (row.id !== linked.id) return row;
       const base = { id: row.id, name: row.name, value: "", sensitive: true };
       return sharedKey === undefined ? base : { ...base, sharedKey };
     });
@@ -483,8 +575,10 @@ export function ProviderEnvironmentSection(props: {
     publishRows(nextRows);
   };
 
-  const removeVariable = (id: string) => {
-    const nextRows = rows.filter((row) => row.id !== id);
+  const removeVariable = async (removed: EnvironmentDraftRow) => {
+    if (!(await confirmLosingValue(`Remove ${removed.storedName ?? removed.name}?`, removed)))
+      return;
+    const nextRows = rows.filter((row) => row.id !== removed.id);
     setRows(nextRows);
     publishRows(nextRows);
   };
@@ -499,6 +593,8 @@ export function ProviderEnvironmentSection(props: {
         sensitive: true,
       },
     ]);
+
+  const usedTwice = nameUsedTwice(rows, props.reservedNames);
 
   return (
     <SettingsRow
@@ -550,7 +646,7 @@ export function ProviderEnvironmentSection(props: {
                   value={variable.valueRedacted ? "" : variable.value}
                   onCommit={(value) => updateVariable(variable.id, { value })}
                   placeholder="value"
-                  configured={variable.valueRedacted === true}
+                  configured={variable.valueRedacted === true && !needsValueAgain(variable)}
                   spellCheck={false}
                   aria-label={`Environment variable value ${index + 1}`}
                 />
@@ -572,7 +668,7 @@ export function ProviderEnvironmentSection(props: {
                   entries={sharedKeyEntries}
                   selected={variable.sharedKey}
                   label={variable.name || String(index + 1)}
-                  onSelect={(sharedKey) => linkVariable(variable.id, sharedKey)}
+                  onSelect={(sharedKey) => void linkVariable(variable, sharedKey)}
                 />
               ) : null}
               <Tooltip>
@@ -583,15 +679,9 @@ export function ProviderEnvironmentSection(props: {
                       size="icon-micro"
                       variant="ghost-muted"
                       disabled={variable.sharedKey !== undefined}
-                      onClick={() => {
-                        const sensitive = !variable.sensitive;
-                        updateVariable(variable.id, {
-                          sensitive,
-                          ...(sensitive && variable.valueRedacted === undefined
-                            ? {}
-                            : { valueRedacted: sensitive ? variable.valueRedacted : false }),
-                        });
-                      }}
+                      onClick={() =>
+                        updateVariable(variable.id, { sensitive: !variable.sensitive })
+                      }
                       aria-pressed={variable.sensitive}
                       aria-label={`Mark environment variable ${variable.name || index + 1} as sensitive`}
                     >
@@ -610,19 +700,62 @@ export function ProviderEnvironmentSection(props: {
                 type="button"
                 size="icon-micro"
                 variant="ghost-destructive"
-                onClick={() => removeVariable(variable.id)}
+                onClick={() => void removeVariable(variable)}
                 aria-label={`Remove environment variable ${variable.name || index + 1}`}
               >
                 <XIcon className="size-3" />
               </Button>
             </div>
           ))}
+          {rows.some(hasUnusableName) ? (
+            <p role="alert" className="text-xs text-destructive">
+              Not saved yet. A name needs letters, digits or _ and can't start with a digit.
+            </p>
+          ) : null}
+          {usedTwice !== undefined ? (
+            <p role="alert" className="text-xs text-destructive">
+              Not saved yet. {usedTwice} is already in use, so change that one or use another name.
+            </p>
+          ) : null}
+          {rows.some(needsValueAgain) ? (
+            <p role="alert" className="text-xs text-destructive">
+              Not saved yet. A saved value can't be shown or moved to another name, so type it
+              again, or change this back.
+            </p>
+          ) : null}
           <p className="text-xs text-muted-foreground">
             Sensitive values are stored separately and never returned to the app.
           </p>
         </div>
       ) : null}
     </SettingsRow>
+  );
+}
+
+/** Nothing brings back a deleted provider's settings and saved keys, so it asks first. */
+export function DeleteProviderInstanceButton(props: {
+  readonly instanceId: ProviderInstanceId;
+  readonly name: string;
+  readonly disabled: boolean;
+  readonly onDelete: () => void;
+}) {
+  const confirmDelete = async () => {
+    const message = `Delete ${props.name}?\nIts settings and saved keys are removed. Chats that used it are kept.`;
+    const confirmed =
+      (await requestConfirmDialog(message, { variant: "destructive" })) ?? window.confirm(message);
+    if (confirmed) props.onDelete();
+  };
+  return (
+    <Button
+      type="button"
+      size="icon-xs"
+      variant="ghost-destructive"
+      disabled={props.disabled}
+      onClick={() => void confirmDelete()}
+      aria-label={`Delete instance ${props.instanceId}`}
+    >
+      <Trash2Icon />
+    </Button>
   );
 }
 
@@ -645,7 +778,7 @@ function ProjectOverrideInheritance({
 }) {
   const layers = [
     { key: "project", label: "Project", enabled: projectEnabled, effective: true },
-    { key: "device", label: "Device", enabled: deviceEnabled, effective: false },
+    { key: "device", label: "Computer", enabled: deviceEnabled, effective: false },
   ];
   return (
     <Popover>
@@ -1259,7 +1392,7 @@ export function ProviderInstanceCard({
               />
               <SettingResetButton
                 label={`${displayName} enablement`}
-                tooltip="Reset to the device setting"
+                tooltip="Reset to the computer's setting"
                 disabled={readOnly || !canWriteSettings}
                 onClick={projectOverride.onReset}
               />
@@ -1293,16 +1426,12 @@ export function ProviderInstanceCard({
       >
         {titleTailNode}
         {onDelete ? (
-          <Button
-            type="button"
-            size="icon-xs"
-            variant="ghost-destructive"
+          <DeleteProviderInstanceButton
+            instanceId={instanceId}
+            name={displayName}
             disabled={readOnly}
-            onClick={onDelete}
-            aria-label={`Delete instance ${instanceId}`}
-          >
-            <Trash2Icon />
-          </Button>
+            onDelete={onDelete}
+          />
         ) : null}
       </span>
     </div>
@@ -1476,6 +1605,7 @@ export function ProviderInstanceCard({
         <ProviderEnvironmentSection
           environment={genericEnvironment}
           onChange={updateGenericEnvironment}
+          reservedNames={environmentFieldNames}
           sharedKeys={sharedKeys}
           description={
             isModelScopeQwenInstanceId(instanceId)

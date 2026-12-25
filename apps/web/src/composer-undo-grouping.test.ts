@@ -1,7 +1,7 @@
 import { getSchema } from "@tiptap/core";
 import { saveComposerHistory, restoreComposerHistory } from "./composerUndoHistory";
 import { history, undo, undoDepth } from "@tiptap/pm/history";
-import { EditorState, TextSelection, type Transaction } from "@tiptap/pm/state";
+import { AllSelection, EditorState, TextSelection, type Transaction } from "@tiptap/pm/state";
 import StarterKit from "@tiptap/starter-kit";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -31,7 +31,7 @@ function composer(text = "") {
   });
   const dispatch = (tr: Transaction) => {
     tr.setTime(clock);
-    previous = groupUndoByChangeKind(tr, previous);
+    previous = groupUndoByChangeKind(tr, previous, state.selection);
     state = state.apply(tr);
   };
   dispatch(state.tr.setSelection(TextSelection.atEnd(state.doc)));
@@ -45,6 +45,11 @@ function composer(text = "") {
       }
       return api;
     },
+    select: (from: number, to: number) => {
+      dispatch(state.tr.setSelection(TextSelection.create(state.doc, from + 1, to + 1)));
+      return api;
+    },
+    selectAll: () => (dispatch(state.tr.setSelection(new AllSelection(state.doc))), api),
     backspace: (n: number) => {
       for (let i = 0; i < n; i += 1) {
         clock += 80;
@@ -102,6 +107,17 @@ function composer(text = "") {
 describe("composer undo grouping", () => {
   it("keeps a continuous run of typing as one step", () => {
     expect(composer().type("hello world").undo().text()).toBe("");
+  });
+
+  it("brings back text that was typed over in one undo", () => {
+    const editor = composer().type("hello world").select(6, 11).type("there");
+    expect(editor.text()).toBe("hello there");
+    expect(editor.undo().text()).toBe("hello world");
+    expect(editor.undo().text()).toBe("");
+
+    const replaced = composer("an old draft").selectAll().type("new").selectAll().type("newer");
+    expect(replaced.undo().text()).toBe("new");
+    expect(replaced.undo().text()).toBe("an old draft");
   });
 
   it("starts a new step when typing turns into deleting, and back", () => {

@@ -9,6 +9,7 @@ import { isReasoningOptionId, isReasoningSelectDescriptor } from "@t3tools/share
 export const AGENT_EFFORT_GUIDANCE =
   "Effort defaults to the level the user uses on that model. Keep it unless you have a very specific reason.";
 
+/** Antigravity 1.3 IDs append the thinking level (`gemini-3.8-flash-high`); the agent still accepts them. */
 export function antigravitySuffixedModel(provider: ServerProvider, model: string) {
   if (provider.driver !== "antigravity" || provider.models.some((entry) => entry.slug === model))
     return;

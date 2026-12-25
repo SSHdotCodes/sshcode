@@ -35,7 +35,6 @@ import {
   type PreparedHttpAuthorization,
 } from "../connection/model.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
-import { type RemoteEnvironmentRequestError } from "../rpc/http.ts";
 import * as RpcHttp from "../rpc/http.ts";
 import * as PullRequestDiffLoader from "./pullRequestDiffHttp.ts";
 import { withOrchestrationProtocolHeader } from "./environmentHttpAuth.ts";
@@ -195,7 +194,7 @@ const LOADERS: ReadonlyArray<{
     input: HttpInput,
   ) => Effect.Effect<
     unknown,
-    RemoteEnvironmentRequestError | PullRequestDiffLoader.PullRequestDiffCredentialRejectedError,
+    PullRequestDiffLoader.PullRequestDiffLoadError,
     HttpClient.HttpClient
   >;
 }> = [
@@ -706,7 +705,7 @@ describe("authenticated environment HTTP requests", () => {
 
       expect(error).toMatchObject({
         _tag: "RemoteEnvironmentAuthFetchError",
-        message: "The environment rejected the renewed session authorization.",
+        message: "That computer did not accept this device's sign-in. Connect to it again.",
       });
       expect(harness.calls).toHaveLength(2);
       const rejectedLookup = AsyncResult.failure<AuthSessionState, typeof error>(Cause.fail(error));
@@ -823,7 +822,7 @@ describe("authenticated environment HTTP requests", () => {
 
       expect(error).toMatchObject({
         _tag: "RemoteEnvironmentAuthFetchError",
-        message: "Could not authorize the environment request.",
+        message: "That computer did not accept this device's sign-in. Try again.",
         cause: failure,
       });
       expect(harness.calls).toEqual([]);
@@ -841,7 +840,7 @@ describe("authenticated environment HTTP requests", () => {
 
       expect(error).toMatchObject({
         _tag: "RemoteEnvironmentAuthFetchError",
-        message: "No relay authorization service is available for the environment request.",
+        message: "This device is not signed in to T3 Connect. Sign in, then try again.",
       });
       expect(harness.calls).toEqual([]);
     }),

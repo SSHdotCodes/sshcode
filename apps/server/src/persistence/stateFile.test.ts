@@ -4,7 +4,9 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import * as ScheduledTaskState from "../scheduledTasks/ScheduledTaskState.ts";
@@ -46,6 +48,36 @@ it.layer(NodeServices.layer)("loadStateFile", (it) => {
       yield* fs.makeDirectory(folder);
       assert.isTrue(Exit.isFailure(yield* Effect.exit(load(folder))));
       assert.isTrue(yield* fs.exists(folder));
+    }),
+  );
+
+  it.effect("reads a file again that the disk failed for a moment", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* makeRoot;
+      const file = `${root}/userdata/list.json`;
+      yield* fs.writeFileString(file, "[1,2]");
+      let reads = 0;
+      const loaded = yield* load(file).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          readFileString: (path, encoding) =>
+            Effect.suspend(() =>
+              ++reads <= 2
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "Unknown",
+                      module: "FileSystem",
+                      method: "readFile",
+                      pathOrDescriptor: path,
+                    }),
+                  )
+                : fs.readFileString(path, encoding),
+            ),
+        }),
+        TestClock.withLive,
+      );
+      assert.deepEqual(loaded, [1, 2]);
     }),
   );
 

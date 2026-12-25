@@ -27,12 +27,13 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import { isHandoffSourceRun } from "./ContextHandoffService.ts";
 import * as MediaLimitRecovery from "./MediaLimitRecoveryWorker.ts";
 import { nativeContextState } from "./nativeContextState.ts";
 import { resultsForNextTurn } from "./NotificationMailbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { runsToRetell } from "./ProviderTurnStartService.ts";
 import {
+  messageIdsWithoutNotes,
   continuesAccountMove,
   isRestartNoteContinuation,
   pendingRestartCancelledBackgroundWork,
@@ -87,6 +88,9 @@ const decisions = (context: Context, runId: RunId) => {
               source.id === handoff.targetRunId &&
               (source.status === "failed" ||
                 source.status === "interrupted" ||
+                (source.status === "cancelled" &&
+                  (source.startedAt !== null ||
+                    runs.some((row) => row.restartContinuationOfRunId === source.id))) ||
                 (source.status === "completed" &&
                   handoff.delivery === undefined &&
                   messages.some((row) => row.id === source.userMessageId && isCompact(row)))),
@@ -177,7 +181,10 @@ const decisions = (context: Context, runId: RunId) => {
     sentToThread: attempts.some(
       (source) => source.providerThreadId === providerThread.id && source.runId !== run.id,
     ),
-    hasSource: runs.some((source) => source.ordinal < run.ordinal && isHandoffSourceRun(source)),
+    hasSource: runsToRetell(run, context).length > 0,
+    hasSourceHere: runsToRetell(run, context).some(
+      (source) => source.providerThreadId === providerThread.id,
+    ),
     usage: latestNativeContextUsage(context, providerThread),
     previousSelection: runs.findLast(
       (source) =>
@@ -193,7 +200,7 @@ const decisions = (context: Context, runId: RunId) => {
     noteContinuation: isRestartNoteContinuation(run, runs, providerTurns, attempts),
     restartWork: pendingRestartCancelledBackgroundWork({
       ...work,
-      compactionMessageIds: new Set(messages.filter(isCompact).map((row) => row.id)),
+      messageIdsWithoutNotes: messageIdsWithoutNotes(messages),
     }),
     sent: sent(nativeId),
   };
@@ -237,6 +244,7 @@ const scenario = (seed: number, threads: number) =>
         legacy: trait(),
         dropped: trait(),
         compact: trait(),
+        command: trait(),
         turnless: trait(),
         oldSession: trait(),
         steered: trait(),
@@ -409,10 +417,14 @@ const scenario = (seed: number, threads: number) =>
               runId: id,
               nodeId,
               role: "user",
-              text: chance(shares.compact) ? pick(["/compact", " /COMPACT\n"]) : "hello",
+              text: chance(shares.compact)
+                ? pick(["/compact", " /COMPACT\n"])
+                : chance(shares.command)
+                  ? pick(["/review src/a.ts", "\n/apps/web:deploy", "/home/me/app.log:12 is empty"])
+                  : "hello",
               attachments: [],
               streaming: false,
-              createdBy: "user",
+              createdBy: pick(["user", "agent"] as const),
               creationSource: pick(["web", "provider"] as const),
               createdAt: at(ordinal),
               updatedAt: at(ordinal),
@@ -479,7 +491,12 @@ const scenario = (seed: number, threads: number) =>
       );
       const runId = runs.at(-1)!.id;
       const context = yield* store.getTurnStartContext(threadId, runId);
-      const stored = yield* store.getThreadRecords(threadId, ["runs", "attempts", "providerTurns"]);
+      const stored = yield* store.getThreadRecords(threadId, [
+        "runs",
+        "attempts",
+        "providerTurns",
+        "messages",
+      ]);
       const whole = decisions({ ...context, ...stored }, runId);
       assert.deepEqual(decisions(context, runId), whole, `seed ${seed} chat ${n}`);
       assert.deepEqual(wholeTurnStartHistory(context, stored), {

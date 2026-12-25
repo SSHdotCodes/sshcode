@@ -4,7 +4,8 @@ import { presentSessionBox } from "@t3tools/client-runtime/state/session-boxes";
 import { useMemo } from "react";
 
 import { useClientSettings } from "../hooks/useSettings";
-import { shouldShowInstanceBadge, type ProviderInstanceEntry } from "../providerInstances";
+import { shouldShowInstanceBadge } from "../providerInstances";
+import type { RowProviderEntry } from "../state/rowProviders";
 import { useThreadAppearance } from "../state/threadAppearance";
 import type { SidebarThreadSummary } from "../types";
 import { ProviderInstanceIcon } from "./chat/ProviderInstanceIcon";
@@ -55,7 +56,7 @@ export function ChatRowPictureOf(props: {
 /** The agent's logo, after any agents the chat was handed from (dimmed). */
 export function ChatAgentLogo(props: {
   thread: SidebarThreadSummary;
-  providerEntryByInstanceId: ReadonlyMap<string, ProviderInstanceEntry>;
+  providerEntryByInstanceId: ReadonlyMap<string, RowProviderEntry>;
   /** The logo stands alone at the end of a picture row, a size up from an inline mark. */
   column?: boolean;
 }) {

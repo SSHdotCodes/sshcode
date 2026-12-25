@@ -204,6 +204,7 @@ const make = Effect.gen(function* () {
       threadManagement,
       scope.thread?.threadId,
       requestedThreadId,
+      scope.environmentId,
     );
     const shell = yield* threadManagement
       .getThreadShell(threadId)

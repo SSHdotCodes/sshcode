@@ -3,7 +3,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useAtomValue } from "@effect/atom-react";
 import type { ServerProvider } from "@t3tools/contracts";
 import { CircleCheckIcon, DownloadIcon, TriangleAlertIcon, XIcon } from "lucide-react";
-import { useCallback, useEffect, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useEffectEvent, useState, type CSSProperties } from "react";
 
 import { primaryServerProvidersAtom } from "../../state/server";
 import {
@@ -18,7 +18,7 @@ const PROVIDER_UPDATE_PILL_STYLES = {
   success:
     "bg-sidebar-control-surface text-sidebar-foreground group-has-[button[data-provider-update-main]:hover]/provider-update:bg-sidebar-row-hover",
   warning:
-    "bg-warning/12 text-warning group-has-[button[data-provider-update-main]:hover]/provider-update:bg-warning/18",
+    "bg-warning/12 text-warning-foreground group-has-[button[data-provider-update-main]:hover]/provider-update:bg-warning/18",
   error:
     "bg-destructive/12 text-destructive group-has-[button[data-provider-update-main]:hover]/provider-update:bg-destructive/18",
 } as const;
@@ -28,6 +28,9 @@ const PROVIDER_UPDATE_PILL_PROGRESS_STYLES = {
   warning: "bg-warning/14",
   error: "bg-destructive/14",
 } as const;
+
+/** The fade out below, `duration-180`, and a little for the frame that starts it. */
+const EXIT_MS = 200;
 
 function latestProviderCheckedAt(
   providers: ReadonlyArray<Pick<ServerProvider, "checkedAt">>,
@@ -119,6 +122,23 @@ export function SidebarProviderUpdatePill() {
     return () => window.clearTimeout(timeoutId);
   }, [dismissAfterVisibleMs, exitingKey, startExit, viewKey]);
 
+  const finishExit = useEffectEvent((key: string) => {
+    if (dismissAfterExitKey === key) {
+      setDismissedKeys((previous) => new Set(previous).add(key));
+    }
+    setRenderedView(pendingView);
+    setPendingView(null);
+    setExitingKey(null);
+    setDismissAfterExitKey(null);
+  });
+  // Not on `transitionend`: a theme change switches all transitions off for a moment, and a fade
+  // that starts then never ends. The pill would stay, unseen, and hold back every later one.
+  useEffect(() => {
+    if (exitingKey === null) return;
+    const timeoutId = window.setTimeout(() => finishExit(exitingKey), EXIT_MS);
+    return () => window.clearTimeout(timeoutId);
+  }, [exitingKey]);
+
   if (!displayedView) {
     return null;
   }
@@ -132,21 +152,6 @@ export function SidebarProviderUpdatePill() {
           ? "pointer-events-none translate-y-1.5 opacity-0"
           : "translate-y-0 opacity-100"
       }`}
-      onTransitionEnd={(event) => {
-        if (event.target !== event.currentTarget) {
-          return;
-        }
-        if (!displayedView || exitingKey !== displayedView.key) {
-          return;
-        }
-        if (dismissAfterExitKey === displayedView.key) {
-          setDismissedKeys((previous) => new Set(previous).add(displayedView.key));
-        }
-        setRenderedView(pendingView);
-        setPendingView(null);
-        setExitingKey(null);
-        setDismissAfterExitKey(null);
-      }}
     >
       {showDismissProgress ? (
         <div

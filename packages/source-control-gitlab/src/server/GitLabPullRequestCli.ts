@@ -21,6 +21,7 @@ import type {
 
 import * as GitLabCli from "./GitLabCli.ts";
 import {
+  answersWithoutProject,
   AWARD_EMOJI_GRAPHQL_QUERY,
   decodeAwardEmojiJson,
   decodeCommitDiffRefsJson,
@@ -32,6 +33,7 @@ import {
   decodeMergeRequestListJson,
   decodeNotesJson,
   decodeOwnAwardIdJson,
+  decodeProjectFullPathJson,
   decodeProjectMergeCapabilitiesJson,
   decodeProjectUsersJson,
   decodeRepositoryBlobsJson,
@@ -300,7 +302,10 @@ export class GitLabPullRequestCli extends Context.Service<
       readonly repository: string;
       readonly number: number;
       readonly paths: ReadonlyArray<string>;
-    }) => Effect.Effect<ReadonlyMap<string, string>, GitLabPullRequestCliError>;
+    }) => Effect.Effect<
+      { readonly revisions: ReadonlyMap<string, string>; readonly headSha?: string },
+      GitLabPullRequestCliError
+    >;
 
     /**
      * Who this merge request may be sent to, and who it has already been sent to. Two reads at
@@ -327,6 +332,8 @@ export class GitLabPullRequestCli extends Context.Service<
       readonly number: number;
       readonly action: PullRequestAction;
       readonly mergeMethod?: PullRequestMergeMethod;
+      /** Only read for `merge`: GitLab refuses it when the branch has moved to another commit. */
+      readonly expectedHeadSha?: string;
     }) => Effect.Effect<void, GitLabPullRequestCliError>;
 
     /** Whichever of the two is given is sent. GitLab calls a merge request's body its description. */
@@ -367,6 +374,8 @@ export class GitLabPullRequestCli extends Context.Service<
       readonly repository: string;
       readonly number: number;
       readonly verdict: PullRequestReviewVerdict;
+      /** The commit an approval is for: GitLab refuses it when the branch has moved on. */
+      readonly headSha?: string;
       readonly body: string;
       readonly comments: ReadonlyArray<PullRequestReviewCommentDraft>;
     }) => Effect.Effect<void, GitLabPullRequestCliError>;
@@ -535,7 +544,7 @@ function actionArgs(
 export const make = Effect.gen(function* () {
   const gitlab = yield* GitLabCli.GitLabCli;
 
-  const api = (input: {
+  const send = (input: {
     readonly cwd: string;
     readonly path: string;
     readonly method?: string;
@@ -560,6 +569,76 @@ export const make = Effect.gen(function* () {
       ...(input.maxOutputBytes === undefined ? {} : { maxOutputBytes: input.maxOutputBytes }),
       ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
     });
+
+  /** Where a renamed or moved project is now, or null for one that still has the path asked for. */
+  const movedTo = (input: { readonly cwd: string; readonly repository: string }) =>
+    send({ cwd: input.cwd, path: `projects/${projectPath(input.repository)}` }).pipe(
+      Effect.map((result) => {
+        const path = decodeProjectFullPathJson(result.stdout.trim());
+        return path === null || path.toLowerCase() === input.repository.trim().toLowerCase()
+          ? null
+          : path;
+      }),
+      Effect.orElseSucceed(() => null),
+    );
+
+  /**
+   * GitLab sends a read of a project's earlier path on to the present one, and refuses every write
+   * there. So a write that failed on an earlier path did nothing, and is safe to send again.
+   */
+  const write = <A>(
+    input: { readonly cwd: string; readonly repository: string },
+    request: (repository: string) => Effect.Effect<A, GitLabCli.GitLabCliError>,
+  ) =>
+    request(input.repository).pipe(
+      Effect.catchTags({
+        GitLabCliCommandError: (error) =>
+          movedTo(input).pipe(
+            Effect.flatMap((repository) =>
+              repository === null ? Effect.fail(error) : request(repository),
+            ),
+          ),
+      }),
+    );
+
+  const api = (input: Parameters<typeof send>[0]) => {
+    const [, repository, rest] = /^projects\/([^/?]+)(\/.*)$/.exec(input.path) ?? [];
+    return input.method === undefined || repository === undefined
+      ? send(input)
+      : write({ cwd: input.cwd, repository: decodeURIComponent(repository) }, (present) =>
+          send({ ...input, path: `projects/${projectPath(present)}${rest}` }),
+        );
+  };
+
+  /** GraphQL knows a project by its present path only: under an earlier one it finds none. */
+  const graphql = (input: {
+    readonly cwd: string;
+    readonly repository: string;
+    readonly query: string;
+    readonly variables: Readonly<Record<string, unknown>>;
+  }) => {
+    const ask = (fullPath: string) =>
+      send({
+        cwd: input.cwd,
+        path: "graphql",
+        method: "POST",
+        stdin: JSON.stringify({
+          query: input.query,
+          variables: { fullPath, ...input.variables },
+        }),
+      });
+    return ask(input.repository).pipe(
+      Effect.flatMap((result) =>
+        answersWithoutProject(result.stdout.trim())
+          ? movedTo(input).pipe(
+              Effect.flatMap((repository) =>
+                repository === null ? Effect.succeed(result) : ask(repository),
+              ),
+            )
+          : Effect.succeed(result),
+      ),
+    );
+  };
 
   /**
    * `per_page` stops at 100, so a larger page is walked one request at a time. The walk is
@@ -1009,18 +1088,11 @@ export const make = Effect.gen(function* () {
     },
     GitLabPullRequestCliError
   > =>
-    api({
+    graphql({
       cwd: input.cwd,
-      path: "graphql",
-      method: "POST",
-      stdin: JSON.stringify({
-        query: AWARD_EMOJI_GRAPHQL_QUERY,
-        variables: {
-          fullPath: input.repository,
-          iid: String(input.number),
-          cursor: input.cursor,
-        },
-      }),
+      repository: input.repository,
+      query: AWARD_EMOJI_GRAPHQL_QUERY,
+      variables: { iid: String(input.number), cursor: input.cursor },
     }).pipe(
       Effect.flatMap((result) => {
         const decoded = decodeAwardEmojiJson(result.stdout.trim());
@@ -1063,14 +1135,11 @@ export const make = Effect.gen(function* () {
     readonly ref: string;
     readonly paths: ReadonlyArray<string>;
   }): Effect.Effect<ReadonlyMap<string, string> | null, GitLabPullRequestCliError> =>
-    api({
+    graphql({
       cwd: input.cwd,
-      path: "graphql",
-      method: "POST",
-      stdin: JSON.stringify({
-        query: REPOSITORY_BLOBS_GRAPHQL_QUERY,
-        variables: { fullPath: input.repository, ref: input.ref, paths: input.paths },
-      }),
+      repository: input.repository,
+      query: REPOSITORY_BLOBS_GRAPHQL_QUERY,
+      variables: { ref: input.ref, paths: input.paths },
     }).pipe(
       Effect.flatMap(
         (result): Effect.Effect<ReadonlyMap<string, string> | null, GitLabPullRequestCliError> => {
@@ -1094,9 +1163,12 @@ export const make = Effect.gen(function* () {
     readonly repository: string;
     readonly number: number;
     readonly paths: ReadonlyArray<string>;
-  }): Effect.Effect<ReadonlyMap<string, string>, GitLabPullRequestCliError> =>
+  }): Effect.Effect<
+    { readonly revisions: ReadonlyMap<string, string>; readonly headSha?: string },
+    GitLabPullRequestCliError
+  > =>
     input.paths.length === 0
-      ? Effect.succeed(new Map())
+      ? Effect.succeed({ revisions: new Map() })
       : getDiffRefs(input).pipe(
           Effect.flatMap((refs) => {
             const batches: Array<ReadonlyArray<string>> = [];
@@ -1127,7 +1199,7 @@ export const make = Effect.gen(function* () {
                     if (!revisions.has(path)) revisions.set(path, "");
                   }
                 }
-                return revisions as ReadonlyMap<string, string>;
+                return { revisions, headSha: refs.headSha };
               }),
             );
           }),
@@ -1185,25 +1257,36 @@ export const make = Effect.gen(function* () {
         // award of that name is looked up first. Nothing to delete is success: the reaction the
         // caller asked to take back is already gone.
         const viewer = yield* viewerUsername({ cwd: input.cwd });
-        const listed = yield* api({ cwd: input.cwd, path: subject });
-        const own = decodeOwnAwardIdJson(listed.stdout.trim(), {
-          content: input.content,
-          viewer,
-        });
-        if (!Result.isSuccess(own)) {
-          return yield* new GitLabMergeRequestReadError({
-            command: "glab",
+        for (let page = 1; page <= CONVERSATION_PAGES; page += 1) {
+          const listed = yield* api({
             cwd: input.cwd,
-            operation: "setReaction",
-            cause: own.failure,
+            path: `${subject}?${query([
+              ["per_page", String(MAX_PAGE_SIZE)],
+              ["page", String(page)],
+            ])}`,
           });
+          const own = decodeOwnAwardIdJson(listed.stdout.trim(), {
+            content: input.content,
+            viewer,
+          });
+          if (!Result.isSuccess(own)) {
+            return yield* new GitLabMergeRequestReadError({
+              command: "glab",
+              cwd: input.cwd,
+              operation: "setReaction",
+              cause: own.failure,
+            });
+          }
+          if (own.success.id !== null) {
+            yield* api({
+              cwd: input.cwd,
+              path: `${subject}/${own.success.id}`,
+              method: "DELETE",
+            });
+            return;
+          }
+          if (own.success.rawCount < MAX_PAGE_SIZE) return;
         }
-        if (own.success === null) return;
-        yield* api({
-          cwd: input.cwd,
-          path: `${subject}/${own.success}`,
-          method: "DELETE",
-        });
       }),
 
     listCommits: (input) =>
@@ -1346,15 +1429,19 @@ export const make = Effect.gen(function* () {
           // whole set, so the set that is already there is read first and the change applied to
           // it. Asking again for somebody already on it writes the same set back, which is how
           // GitLab re-requests a review.
-          const ids = new Set(mergeRequest.reviewerIds);
-          for (const reviewer of input.reviewers) {
-            const id = Number(reviewer.id);
-            // A candidate GitLab did not name is not an id it would accept, and sending it would
-            // rewrite the reviewer set around a number nobody chose.
-            if (!Number.isSafeInteger(id) || id <= 0) continue;
-            if (input.requested) ids.add(id);
-            else ids.delete(id);
-          }
+          //
+          // A candidate GitLab did not name is not an id it would accept, and sending it would
+          // rewrite the reviewer set around a number nobody chose.
+          const chosen = input.reviewers
+            .map((reviewer) => Number(reviewer.id))
+            .filter((id) => Number.isSafeInteger(id) && id > 0);
+          // The new ones go first: where a plan allows one reviewer, GitLab keeps the first of the
+          // list and says nothing of the rest, as its own page swaps the one for the other.
+          const ids = new Set(
+            input.requested
+              ? [...chosen, ...mergeRequest.reviewerIds]
+              : mergeRequest.reviewerIds.filter((id) => !chosen.includes(id)),
+          );
           return api({
             cwd: input.cwd,
             path: `projects/${projectPath(input.repository)}/merge_requests/${input.number}`,
@@ -1377,12 +1464,26 @@ export const make = Effect.gen(function* () {
         }).pipe(Effect.asVoid);
       }
       const [subcommand, ...flags] = actionArgs(input.action, input.mergeMethod);
-      return gitlab
-        .execute({
+      return write(input, (repository) =>
+        gitlab.execute({
           cwd: input.cwd,
-          args: ["mr", subcommand!, String(input.number), "--repo", input.repository, ...flags],
-        })
-        .pipe(Effect.asVoid);
+          args: [
+            "mr",
+            subcommand!,
+            String(input.number),
+            "--repo",
+            repository,
+            ...flags,
+            // An armed auto-merge is meant to take the commits that still come. A rebase replaces
+            // the commit, and glab refuses the two flags together; the provider compares it first.
+            ...(input.action === "merge" &&
+            input.mergeMethod !== "rebase" &&
+            input.expectedHeadSha !== undefined
+              ? ["--sha", input.expectedHeadSha]
+              : []),
+          ],
+        }),
+      ).pipe(Effect.asVoid);
     },
 
     updateMergeRequest: (input) =>
@@ -1469,7 +1570,15 @@ export const make = Effect.gen(function* () {
           });
         }
         if (input.verdict === "approve") {
-          yield* api({ cwd: input.cwd, path: `${mergeRequest}/approve`, method: "POST" });
+          yield* api({
+            cwd: input.cwd,
+            path: `${mergeRequest}/approve`,
+            method: "POST",
+            ...(input.headSha === undefined
+              ? {}
+              : // @effect-diagnostics-next-line preferSchemaOverJson:off
+                { stdin: JSON.stringify({ sha: input.headSha }) }),
+          });
         }
       }),
 

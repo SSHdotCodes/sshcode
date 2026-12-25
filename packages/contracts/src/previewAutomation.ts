@@ -12,9 +12,16 @@ import {
 import { ProviderInstanceId } from "./providerInstance.ts";
 import { BrowserProfileId } from "./browserProfile.ts";
 
-const BoundedUrl = Schema.String.check(Schema.isTrimmed())
-  .check(Schema.isNonEmpty())
-  .check(Schema.isMaxLength(2048));
+/**
+ * Text an agent may send with spaces or line breaks around it: they are cut off, not refused.
+ * Tool schemas show the untrimmed side, so the limit and the description belong there.
+ */
+const TrimmedInput = (maxLength: number, description: string) =>
+  Schema.String.check(Schema.isNonEmpty())
+    .check(Schema.isMaxLength(maxLength))
+    .annotate({ description })
+    .pipe(Schema.decodeTo(TrimmedNonEmptyString));
+const BoundedUrl = (description: string) => TrimmedInput(2048, description);
 const URL_GUIDANCE =
   "Absolute http(s) URL or a schemeless host such as t3.chat or localhost:5173. Schemeless public hosts use https; loopback hosts use http.";
 const PROFILE_GUIDANCE =
@@ -179,9 +186,7 @@ export type PreviewAutomationDialogInput = typeof PreviewAutomationDialogInput.T
 
 export const PreviewAutomationOpenInput = Schema.Struct({
   ...PreviewAutomationTabTargetFields,
-  url: Schema.optional(BoundedUrl).annotate({
-    description: `Initial page URL. ${URL_GUIDANCE} Omit for a blank tab.`,
-  }),
+  url: Schema.optional(BoundedUrl(`Initial page URL. ${URL_GUIDANCE} Omit for a blank tab.`)),
   open: Schema.optional(
     Schema.Boolean.annotate({
       description:
@@ -223,9 +228,7 @@ export const BrowserNavigationTarget = Schema.Union([
     kind: Schema.Literal("url").annotate({
       description: "Selects direct URL navigation.",
     }),
-    url: BoundedUrl.annotate({
-      description: `Website URL. ${URL_GUIDANCE}`,
-    }),
+    url: BoundedUrl(`Website URL. ${URL_GUIDANCE}`),
   }),
   Schema.Struct({
     kind: Schema.Literal("environment-port").annotate({
@@ -250,9 +253,11 @@ export type BrowserNavigationTarget = typeof BrowserNavigationTarget.Type;
 
 export const PreviewAutomationNavigateInput = Schema.Struct({
   ...PreviewAutomationTabTargetFields,
-  url: Schema.optional(BoundedUrl).annotate({
-    description: `Website URL. ${URL_GUIDANCE} Use this for public pages and directly reachable URLs.`,
-  }),
+  url: Schema.optional(
+    BoundedUrl(
+      `Website URL. ${URL_GUIDANCE} Use this for public pages and directly reachable URLs.`,
+    ),
+  ),
   target: Schema.optional(
     BrowserNavigationTarget.annotate({
       description:
@@ -669,18 +674,10 @@ export type PreviewAutomationActInput = typeof PreviewAutomationActInput.Type;
 
 export const PreviewAutomationEvaluateInput = Schema.Struct({
   ...PreviewAutomationTabTargetFields,
-  expression: Schema.String.check(Schema.isTrimmed())
-    .check(
-      Schema.isNonEmpty({
-        description:
-          "JavaScript expression evaluated in the page's main frame, for example document.title or (() => ({href: location.href}))().",
-      }),
-    )
-    .check(Schema.isMaxLength(64_000))
-    .annotateKey({
-      description:
-        "JavaScript expression evaluated in the page's main frame, for example document.title or (() => ({href: location.href}))().",
-    }),
+  expression: TrimmedInput(
+    64_000,
+    "JavaScript expression evaluated in the page's main frame, for example document.title or (() => ({href: location.href}))().",
+  ),
   awaitPromise: Schema.optional(
     Schema.Boolean.annotate({ description: "Await a returned Promise. Defaults to true." }),
   ),
@@ -816,6 +813,8 @@ export const PreviewAutomationRecordingArtifact = Schema.Struct({
   mimeType: Schema.String,
   sizeBytes: Schema.Int,
   createdAt: Schema.String,
+  /** Why the file does not hold all that was meant to be recorded. */
+  note: Schema.optionalKey(Schema.String),
 });
 export type PreviewAutomationRecordingArtifact = typeof PreviewAutomationRecordingArtifact.Type;
 
@@ -1056,7 +1055,9 @@ export class PreviewAutomationTimeoutError extends Schema.TaggedError<PreviewAut
           ? "Retry unchanged: yes; wait for loading or increase timeoutMs."
           : this.operation === "snapshot" || this.operation === "status"
             ? "Retry unchanged: yes; wait for loading."
-            : `Retry unchanged: no; inspect preview_snapshot first. The action ${this.notRun ? "did not run" : "may have run"}.`;
+            : this.operation === "navigate"
+              ? "Retry unchanged: no; it may have run and still be loading. Use preview_wait_for or preview_snapshot."
+              : `Retry unchanged: no; inspect preview_snapshot first. The action ${this.notRun ? "did not run" : "may have run"}.`;
     return `${this.operation} timed out after ${this.timeoutMs}ms.${target} ${recovery}`;
   }
 }
@@ -1150,9 +1151,12 @@ export class PreviewAutomationTargetNotEditableError extends Schema.TaggedError<
     ...PreviewAutomationRemoteDiagnosticFields,
     selectorKind: Schema.optional(Schema.Literals(["focused-element", "locator", "selector"])),
     selectorLength: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+    /** What the server's own browser says about the target. Absent for other hosts. */
+    reason: Schema.optional(Schema.String),
   },
 ) {
   override get message(): string {
+    if (this.reason !== undefined) return this.reason;
     if (this.selectorKind === "focused-element") {
       return `Preview automation ${this.operation} requires an editable focused element.`;
     }

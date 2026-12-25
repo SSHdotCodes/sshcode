@@ -1,5 +1,10 @@
-import { ProjectId, ProviderDriverKind } from "@t3tools/contracts";
-import type { OrchestrationV2TurnItemStatus } from "@t3tools/contracts";
+import {
+  type OrchestrationV2ThreadShell,
+  type OrchestrationV2TurnItemStatus,
+  ProjectId,
+  ProviderDriverKind,
+  SECRET_REQUEST_TURN_ITEM_ID_PREFIX,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
   subagentSeenLine,
@@ -19,6 +24,7 @@ import {
   teamRingSlots,
   subagentActivityLine,
   subagentLine,
+  subagentNeedsYou,
   subagentResultLine,
 } from "./subagentDisplay.js";
 
@@ -387,6 +393,15 @@ describe("research subagents", () => {
       ],
       pages: 4,
     });
+    expect(
+      researchSources("See [it](https://en.wikipedia.org/wiki/Swift_(bird)) (https://a.dev/b)."),
+    ).toEqual({
+      sites: [
+        { url: "https://en.wikipedia.org/wiki/Swift_(bird)", site: "en.wikipedia.org" },
+        { url: "https://a.dev/b", site: "a.dev" },
+      ],
+      pages: 2,
+    });
     expect(researchSources(null)).toEqual({ sites: [], pages: 0 });
   });
 
@@ -396,6 +411,12 @@ describe("research subagents", () => {
         "## Findings\n\n- **Full-archive** search is on [pay-per-use](https://docs.x.com/a).\n| a | b |\n---\nProfiles cost `$0.010`.",
       ),
     ).toBe("Findings Full-archive search is on pay-per-use. Profiles cost $0.010.");
+    expect(
+      researchReportPreview(
+        "_Only_ `max_tokens` and run_all.ts, __never__ `src/**/*.ts` or 2 * 3.",
+      ),
+    ).toBe("Only max_tokens and run_all.ts, never src/**/*.ts or 2 * 3.");
+    expect(researchReportPreview("**重要**内容 and **bold**er")).toBe("重要内容 and bolder");
     expect(researchReportPreview("x".repeat(400), 20)).toBe(`${"x".repeat(20)}…`);
     expect(researchReportPreview("   ")).toBeNull();
   });
@@ -469,6 +490,26 @@ describe("one line per subagent", () => {
     for (const status of ["pending", "running", "waiting", "idle", "completed"] as const)
       expect(subagentLine({ status }).detail).toBeTruthy();
     expect(subagentLine({ status: "interrupted" }).lead).toBe("Stopped");
+  });
+
+  it("says a subagent that asked for a saved key needs a key, not an answer", () => {
+    const asking = (kind: string, id: string) =>
+      ({
+        id: "child",
+        status: "running",
+        lineage: { rootThreadId: "lead", parentThreadId: "lead", relationshipToParent: "subagent" },
+        pendingRuntimeRequest: { id, kind },
+      }) as unknown as OrchestrationV2ThreadShell;
+    const key = asking("user_input", `${SECRET_REQUEST_TURN_ITEM_ID_PREFIX}1`);
+    expect(subagentNeedsYou(key)).toBe("key");
+    // Its lead's chat lists it as asking as well.
+    expect(subagentNeedsYou(key, { any: true })).toBe("key");
+    expect(subagentLine({ status: "running", needsYou: "key" }).lead).toBe("Needs a key");
+    expect(subagentNeedsYou(asking("user_input", "question"))).toBe("input");
+    expect(subagentNeedsYou(asking("command_approval", "command"))).toBe("approval");
+    expect(subagentNeedsYou(null)).toBeNull();
+    expect(subagentNeedsYou(null, { any: true })).toBe("input");
+    expect(subagentNeedsYou(null, { any: true, approval: true })).toBe("approval");
   });
 
   it("prefers a working subagent's own words to the kind of step it is on", () => {

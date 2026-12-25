@@ -38,9 +38,14 @@ const fenceEnd = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 const quoteLine = /^ {0,3}>/;
 const blank = /^[ \t]*$/;
 // NotificationMailbox.delegatedCompletionWakeDetail writes this header with
-// SubagentSeen.seenLineForLead's `App saw:` line right below it.
-const subagentHeader = /^Subagent t[\w-]+: (?:completed|failed|cancelled|interrupted) \(/;
-const subagentStart = "Subagent t";
+// SubagentSeen.seenLineForLead's `App saw:` line right below it. The test takes its header
+// from there, so a new wording cannot leave this behind again.
+const subagentHeader =
+  /^Subagent (?:"[^"]*" \(t[\w-]+\)|t[\w-]+) (?:completed|FAILED|cancelled|interrupted) \(/;
+const subagentName = /^Subagent (?:"[^"]*" \(t[\w-]+\)|t[\w-]+)/;
+/** A name still being written, up to its last character but one. */
+const subagentNameStart = /^Subagent (?:$|t$|"[^"]*(?:$|"(?:$| (?:$|\((?:$|t[\w-]*$)))))/;
+const subagentTails = [" completed (", " FAILED (", " cancelled (", " interrupted ("];
 const seenLine = "App saw:";
 
 /** `USER_REQUEST` is matched in any case; the other names as agy and SSHCode write them. */
@@ -56,15 +61,11 @@ function couldBecomeToken(partial: string) {
   if (text === "") return partial !== "";
   const lower = text.toLowerCase();
   if (tokenPrefixes.some((token) => token.startsWith(lower))) return true;
-  if (subagentStart.startsWith(text)) return true;
-  if (!text.startsWith(subagentStart)) return false;
-  const rest = text.slice(/^Subagent t[\w-]*/.exec(text)![0].length);
-  return (
-    subagentHeader.test(text) ||
-    [": completed (", ": failed (", ": cancelled (", ": interrupted ("].some((tail) =>
-      tail.startsWith(rest),
-    )
-  );
+  if ("Subagent ".startsWith(text) || subagentNameStart.test(text)) return true;
+  const name = subagentName.exec(text)?.[0];
+  if (name === undefined) return false;
+  const rest = text.slice(name.length);
+  return subagentHeader.test(text) || subagentTails.some((tail) => tail.startsWith(rest));
 }
 
 /** Markdown context of each line, enough to tell a column-0 line of prose from code or quotes. */

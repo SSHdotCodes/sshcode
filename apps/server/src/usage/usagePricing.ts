@@ -11,7 +11,7 @@ import type {
   UsageCategoryCost,
   UsageCostSource,
   UsageModelPriceOverride,
-  UsageTokenTotals,
+  UsageProviderKind,
 } from "@t3tools/contracts";
 
 import type { UsageRecord, UsageSpeed } from "@t3tools/provider-core/server/usage";
@@ -22,17 +22,15 @@ export interface TokenRates {
   readonly outputCostPerToken: number;
   readonly cacheReadCostPerToken: number;
   readonly cacheCreationCostPerToken: number;
+  /** Writing a cache entry kept for an hour. Absent where it is not priced apart. */
+  readonly hourCacheCreationCostPerToken?: number;
 }
 
 /**
- * The subset of a LiteLLM entry we price against: standard rates, plus rates
- * for each faster speed the model publishes. A request at a speed with no
- * published rates bills at the standard rates.
- *
- * LiteLLM also publishes `*_above_272k_tokens`, `*_flex`, and `*_batches`
- * variants. Transcripts don't record those, so we don't price them.
+ * Standard rates, plus rates for each faster speed the model publishes. A
+ * request at a speed with no published rates bills at the standard rates.
  */
-export interface ModelRate extends TokenRates {
+interface SpeedRates extends TokenRates {
   /**
    * From LiteLLM's `provider_specific_entry.fast` multiple (Claude fast mode),
    * or else its `*_priority` rates (Codex `priority`).
@@ -40,6 +38,21 @@ export interface ModelRate extends TokenRates {
   readonly fast: TokenRates | null;
   /** From LiteLLM's `*_ultrafast` rates (Codex `ultrafast`). */
   readonly ultrafast: TokenRates | null;
+}
+
+/** What a whole request costs once its input is longer than `aboveTokens`. */
+interface LongRequestRates extends SpeedRates {
+  readonly aboveTokens: number;
+}
+
+/**
+ * The subset of a LiteLLM entry we price against. LiteLLM also publishes
+ * `*_flex` and `*_batches` variants. Transcripts don't record those, so we
+ * don't price them.
+ */
+export interface ModelRate extends SpeedRates {
+  /** From LiteLLM's `*_above_272k_tokens` rates and the like, longest first. */
+  readonly long?: readonly LongRequestRates[];
 }
 
 export type RateTable = ReadonlyMap<string, ModelRate>;
@@ -97,6 +110,11 @@ function readTokenRates(
     (standard !== undefined && standard.inputCostPerToken > 0
       ? (standard[field] / standard.inputCostPerToken) * input
       : input);
+  const hourCacheCreation =
+    finiteNumber(entry[`cache_creation_input_token_cost_above_1hr${suffix}`]) ??
+    (standard?.hourCacheCreationCostPerToken !== undefined && standard.inputCostPerToken > 0
+      ? (standard.hourCacheCreationCostPerToken / standard.inputCostPerToken) * input
+      : null);
   return {
     inputCostPerToken: input,
     outputCostPerToken: output,
@@ -105,6 +123,7 @@ function readTokenRates(
       "cache_creation_input_token_cost",
       "cacheCreationCostPerToken",
     ),
+    ...(hourCacheCreation === null ? {} : { hourCacheCreationCostPerToken: hourCacheCreation }),
   };
 }
 
@@ -114,6 +133,9 @@ function scaleTokenRates(rates: TokenRates, multiple: number): TokenRates {
     outputCostPerToken: rates.outputCostPerToken * multiple,
     cacheReadCostPerToken: rates.cacheReadCostPerToken * multiple,
     cacheCreationCostPerToken: rates.cacheCreationCostPerToken * multiple,
+    ...(rates.hourCacheCreationCostPerToken === undefined
+      ? {}
+      : { hourCacheCreationCostPerToken: rates.hourCacheCreationCostPerToken * multiple }),
   };
 }
 
@@ -123,6 +145,31 @@ function fastMultiplier(entry: LiteLlmEntry): number | null {
   if (typeof specific !== "object" || specific === null) return null;
   const fast = finiteNumber((specific as Record<string, unknown>)["fast"]);
   return fast !== null && fast > 0 ? fast : null;
+}
+
+function readSpeedRates(entry: LiteLlmEntry, suffix: string, base?: TokenRates): SpeedRates | null {
+  const standard = readTokenRates(entry, suffix, base);
+  if (standard === null) return null;
+  const multiple = fastMultiplier(entry);
+  return {
+    ...standard,
+    fast:
+      multiple === null
+        ? readTokenRates(entry, `${suffix}_priority`, standard)
+        : scaleTokenRates(standard, multiple),
+    ultrafast: readTokenRates(entry, `${suffix}_ultrafast`, standard),
+  };
+}
+
+function readLongRequestRates(entry: LiteLlmEntry, base: TokenRates): readonly LongRequestRates[] {
+  return Object.keys(entry)
+    .flatMap((name) => {
+      const thousands = /^input_cost_per_token_above_(\d+)k_tokens$/.exec(name)?.[1];
+      if (thousands === undefined) return [];
+      const rates = readSpeedRates(entry, `_above_${thousands}k_tokens`, base);
+      return rates === null ? [] : [{ ...rates, aboveTokens: Number(thousands) * 1000 }];
+    })
+    .sort((a, b) => b.aboveTokens - a.aboveTokens);
 }
 
 /**
@@ -142,20 +189,13 @@ export function parseRateTable(document: unknown): RateTable {
   for (const [name, raw] of Object.entries(document as Record<string, unknown>)) {
     if (typeof raw !== "object" || raw === null) continue;
     const entry = raw as LiteLlmEntry;
-    const standard = readTokenRates(entry, "");
-    if (standard === null) continue;
+    const rates = readSpeedRates(entry, "");
+    if (rates === null) continue;
 
     const key = normalizeRateKey(name);
     if (key.length === 0) continue;
-    const multiple = fastMultiplier(entry);
-    table.set(key, {
-      ...standard,
-      fast:
-        multiple === null
-          ? readTokenRates(entry, "_priority", standard)
-          : scaleTokenRates(standard, multiple),
-      ultrafast: readTokenRates(entry, "_ultrafast", standard),
-    });
+    const long = readLongRequestRates(entry, rates);
+    table.set(key, long.length === 0 ? rates : { ...rates, long });
   }
 
   // `null` marks a bare name claimed at conflicting rates: no alias for it.
@@ -183,11 +223,12 @@ function sameTokenRates(a: TokenRates | null, b: TokenRates | null): boolean {
     a.inputCostPerToken === b.inputCostPerToken &&
     a.outputCostPerToken === b.outputCostPerToken &&
     a.cacheReadCostPerToken === b.cacheReadCostPerToken &&
-    a.cacheCreationCostPerToken === b.cacheCreationCostPerToken
+    a.cacheCreationCostPerToken === b.cacheCreationCostPerToken &&
+    a.hourCacheCreationCostPerToken === b.hourCacheCreationCostPerToken
   );
 }
 
-// Resellers often omit speed tiers, so a missing tier fills from the other entry instead of conflicting.
+// Resellers often omit speed and length tiers, so a missing tier fills from the other entry instead of conflicting.
 function mergeAliasRate(a: ModelRate, b: ModelRate): ModelRate | null {
   const fast = a.fast ?? b.fast;
   const ultrafast = a.ultrafast ?? b.ultrafast;
@@ -198,11 +239,28 @@ function mergeAliasRate(a: ModelRate, b: ModelRate): ModelRate | null {
   ) {
     return null;
   }
-  return { ...a, fast, ultrafast };
+  const long = a.long ?? b.long;
+  return { ...a, fast, ultrafast, ...(long === undefined ? {} : { long }) };
+}
+
+/** Providers whose records each hold one request. The others can add up a whole turn. */
+const ONE_REQUEST_PER_RECORD: ReadonlySet<string> = new Set([
+  "claude",
+  "codex",
+  "antigravity",
+  "qwen-code",
+] satisfies UsageProviderKind[]);
+
+/** The rates for the length of the record's request, where the record tells it. */
+function ratesForLength(rate: ModelRate, { provider, totals }: PricedRecord): SpeedRates {
+  if (rate.long === undefined || provider === undefined || !ONE_REQUEST_PER_RECORD.has(provider))
+    return rate;
+  const input = totals.uncachedInputTokens + totals.cachedInputTokens + totals.cacheCreationTokens;
+  return rate.long.find(({ aboveTokens }) => input > aboveTokens) ?? rate;
 }
 
 /** The rates a request at `speed` bills at. */
-function ratesAt(rate: ModelRate, speed: UsageSpeed): TokenRates {
+function ratesAt(rate: SpeedRates, speed: UsageSpeed): TokenRates {
   return (speed === "standard" ? null : rate[speed]) ?? rate;
 }
 
@@ -279,8 +337,10 @@ function resolveRate(table: RateTable, model: string): ModelRate | null {
 /** The parts of a transcript record that decide its price. */
 export type PricedRecord = Pick<
   UsageRecord,
-  "model" | "rateModel" | "totals" | "speed" | "reportedCostUsd"
->;
+  "model" | "rateModel" | "totals" | "hourCacheCreationTokens" | "speed" | "reportedCostUsd"
+> &
+  // Left out for tokens added up over several requests.
+  Partial<Pick<UsageRecord, "provider">>;
 
 export interface PricedUsage {
   readonly costUsd: number;
@@ -291,11 +351,17 @@ export interface PricedUsage {
   readonly speedPremiumUsd: number;
 }
 
-function costByCategory(totals: UsageTokenTotals, rates: TokenRates): UsageCategoryCost {
+function costByCategory(
+  { totals, hourCacheCreationTokens = 0 }: Pick<PricedRecord, "totals" | "hourCacheCreationTokens">,
+  rates: TokenRates,
+): UsageCategoryCost {
   return {
     input: totals.uncachedInputTokens * rates.inputCostPerToken,
     cacheRead: totals.cachedInputTokens * rates.cacheReadCostPerToken,
-    cacheWrite: totals.cacheCreationTokens * rates.cacheCreationCostPerToken,
+    cacheWrite:
+      (totals.cacheCreationTokens - hourCacheCreationTokens) * rates.cacheCreationCostPerToken +
+      hourCacheCreationTokens *
+        (rates.hourCacheCreationCostPerToken ?? rates.cacheCreationCostPerToken),
     output: totals.outputTokens * rates.outputCostPerToken,
   };
 }
@@ -318,7 +384,7 @@ export function priceUsage(
   record: PricedRecord,
   overrides?: RateTable,
 ): PricedUsage {
-  const { model, totals, reportedCostUsd } = record;
+  const { model, reportedCostUsd } = record;
   const override = overrides?.get(model.trim());
   const reported =
     override === undefined && reportedCostUsd !== null && Number.isFinite(reportedCostUsd)
@@ -330,16 +396,17 @@ export function priceUsage(
     categoryCostUsd: null,
     speedPremiumUsd: 0,
   });
-  const rate = override ?? lookupRate(table, record.rateModel ?? model);
-  if (rate === null) {
+  const listed = override ?? lookupRate(table, record.rateModel ?? model);
+  if (listed === null) {
     return reported === null ? unsplit(0, "unpriced") : unsplit(reported, "providerReported");
   }
 
-  const listCost = costByCategory(totals, ratesAt(rate, record.speed));
+  const rate = ratesForLength(listed, record);
+  const listCost = costByCategory(record, ratesAt(rate, record.speed));
   const listCostUsd = sumCategories(listCost);
   if (reported !== null && listCostUsd <= 0) return unsplit(reported, "providerReported");
   const premiumUsd =
-    record.speed === "standard" ? 0 : listCostUsd - sumCategories(costByCategory(totals, rate));
+    record.speed === "standard" ? 0 : listCostUsd - sumCategories(costByCategory(record, rate));
   const scale = reported === null ? 1 : reported / listCostUsd;
   return {
     costUsd: reported ?? listCostUsd,
@@ -366,6 +433,6 @@ export function cacheSavingsUsd(
   const rate =
     overrides?.get(record.model.trim()) ?? lookupRate(table, record.rateModel ?? record.model);
   if (rate === null) return 0;
-  const rates = ratesAt(rate, record.speed);
+  const rates = ratesAt(ratesForLength(rate, record), record.speed);
   return record.totals.cachedInputTokens * (rates.inputCostPerToken - rates.cacheReadCostPerToken);
 }

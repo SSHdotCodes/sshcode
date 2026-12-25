@@ -1,3 +1,4 @@
+import { privateNameNow, usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
@@ -14,16 +15,19 @@ import { Input } from "../ui/input";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
+  currentSubagent,
   deriveWorkflowGroups,
   projectedSubagentsToRuntime,
   type RuntimeSubagent,
+  subagentPause,
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
   formatSubagentDisplayTitle,
   resolveSubagentMetadata,
   subagentChatsNeedingYou,
+  type SubagentNeed,
+  subagentNeedsYou,
 } from "@t3tools/client-runtime/state/subagent-display";
-import { subagentWaitsOn } from "@t3tools/client-runtime/state/threads";
 import {
   deriveThreadRelationshipGraph,
   immediateThreadRelationships,
@@ -49,6 +53,15 @@ import {
   subagentTakeoverSourceDetail,
   subagentTakeoverSummary,
 } from "@t3tools/client-runtime/state/subagent-takeover";
+import { withFinishedSubagents } from "@t3tools/client-runtime/state/thread-subagents";
+import { threadFamilyRead, type ThreadFamilyRead } from "@t3tools/client-runtime/state/threads";
+import {
+  SUBAGENT_FIND_HINT,
+  SUBAGENT_NOT_FOUND,
+  subagentFinder,
+  stopSubagentWords,
+  stopWorkflowWords,
+} from "@t3tools/client-runtime/state/subagent-list";
 import {
   squashAtomCommandFailure,
   isAtomCommandInterrupted,
@@ -61,6 +74,7 @@ import {
   type OrchestrationV2SubagentTakeoverSource,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
+  type OrchestrationV2UsageLimitPause,
   type ServerProvider,
   type ThreadId,
   type OrchestrationV2ThreadProjection,
@@ -69,18 +83,19 @@ import { subagentsToggleNeedsConfirm } from "@t3tools/shared/chatControls";
 import { SUBAGENTS_OFF_IN_SETTINGS } from "@t3tools/client-runtime/state/agent-behavior";
 import { useSubagentsOffInSettings } from "../../hooks/useSettings";
 import * as DateTime from "effect/DateTime";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   ArrowRightIcon,
   BotIcon,
   CornerLeftUpIcon,
   GitForkIcon,
   ArrowDownToLineIcon,
-  LoaderCircleIcon,
   MessagesSquareIcon,
   MoreHorizontalIcon,
+  Rows3Icon,
   SearchIcon,
   UnplugIcon,
+  UsersIcon,
 } from "lucide-react";
 import { Fragment, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
@@ -95,7 +110,14 @@ import {
 } from "../../state/entities";
 import { rememberSubagentLead, useRemovedSubagents } from "../../state/subagentStart";
 import { useRelatedThreadShells } from "../../state/relatedThreadShells";
-import { threadEnvironment, useOlderFinishedIds, useThreadFamily } from "../../state/threads";
+import {
+  threadEnvironment,
+  useOlderFinishedIds,
+  useFinishedSubagents,
+  useRemoteFinishedIds,
+  useThreadFamily,
+  useThreadFamilyResult,
+} from "../../state/threads";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
@@ -119,7 +141,9 @@ import {
 import { randomUUID } from "~/lib/utils";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { toastCommandFailure } from "../../state/commandFailureToast";
+import { arriveAtChat } from "../ModelComparisonView.logic";
 import { toastManager } from "../ui/toast";
+import { Spinner } from "../ui/spinner";
 import { requestConfirmDialog } from "../../confirmDialog";
 import {
   THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS,
@@ -135,7 +159,9 @@ const LATEST_FINISHED_COUNT = 3;
 interface SubagentRowEntry {
   readonly row: ThreadRelationshipWalkRow;
   readonly live: boolean;
-  readonly needsYou: "approval" | "input" | null;
+  readonly needsYou: SubagentNeed | null;
+  /** Set while it waits for its plan's limit to reset. */
+  readonly pause: OrchestrationV2UsageLimitPause | undefined;
   readonly startedAt: number;
   readonly finishedAt: number;
 }
@@ -173,11 +199,13 @@ function FinishedSubagents(props: {
   /** How many more finished before those; their rows come once `onReachOlder` was called. */
   readonly olderCount: number;
   readonly onReachOlder: () => void;
+  /** Whether those rows are still on their way. */
+  readonly olderRead: ThreadFamilyRead;
   /** Everything a row can be found by: its name, model and how it ended. */
   readonly searchText: (entry: SubagentRowEntry) => string;
   readonly children: (entry: SubagentRowEntry) => ReactNode;
 }) {
-  const { entries, olderCount, onReachOlder, searchText } = props;
+  const { entries, olderCount, onReachOlder, olderRead, searchText } = props;
   const total = entries.length + olderCount;
   const [open, toggle] = useThreadDetailsFold("agents");
   const [query, setQuery] = useState("");
@@ -188,16 +216,10 @@ function FinishedSubagents(props: {
   useLayoutEffect(() => {
     if (pressed) sectionRef.current?.scrollIntoView({ block: "nearest" });
   }, [pressed]);
-  const words = query.toLowerCase().split(/\s+/u).filter(Boolean);
   const all = open && total > LATEST_FINISHED_COUNT;
-  const found =
-    !all || words.length === 0
-      ? entries
-      : entries.filter((entry) => {
-          const text = searchText(entry).toLowerCase();
-          return words.every((word) => text.includes(word));
-        });
-  if (entries.length === 0) return null;
+  const finds = all ? subagentFinder(query) : null;
+  const found = finds === null ? entries : entries.filter((entry) => finds(searchText(entry)));
+  if (total === 0) return null;
   // The newest rows fill the list, so an open one asks for the rest when it is reached for.
   const reachOlder = all && olderCount > 0 ? onReachOlder : undefined;
   return (
@@ -229,18 +251,18 @@ function FinishedSubagents(props: {
               value={query}
               autoFocus={pressed}
               aria-label="Find a finished subagent"
-              placeholder="Find by name"
+              placeholder={SUBAGENT_FIND_HINT}
               onChange={(event) => setQuery(event.currentTarget.value)}
             />
           </div>
           {found.length === 0 ? (
             olderCount > 0 ? null : (
-              <p className="px-2.5 py-2 text-xs text-muted-foreground">No subagent by that name.</p>
+              <p className="px-2.5 py-2 text-xs text-muted-foreground">{SUBAGENT_NOT_FOUND}</p>
             )
           ) : (
             <WindowedRows
               // A new search starts at its first match.
-              key={words.join(" ")}
+              key={query.trim()}
               label="Finished subagents"
               rows={found}
               rowKey={rowEntryKey}
@@ -250,6 +272,11 @@ function FinishedSubagents(props: {
               {props.children}
             </WindowedRows>
           )}
+          {finds !== null && olderCount > 0 ? (
+            <p role="status" className="px-2.5 py-2 text-xs text-muted-foreground">
+              {olderRead === "failed" ? "Could not load the older ones." : "Looking in older ones…"}
+            </p>
+          ) : null}
         </>
       ) : (
         <>
@@ -295,6 +322,8 @@ const SETTLED_ROW_STATUSES = new Set([
   "idle",
 ]);
 
+const NO_SUBAGENTS: ReadonlyArray<OrchestrationV2Subagent> = [];
+
 /** The lead's record of a subagent, in the shape its row draws. */
 type ProjectedSubagent = RuntimeSubagent &
   Pick<
@@ -309,42 +338,6 @@ type ProjectedSubagent = RuntimeSubagent &
     | "remote"
     | "modelSelection"
   > & { readonly nativeStatus: OrchestrationV2Subagent["status"] };
-
-/**
- * The row's timer and hover card follow current child work, including queued
- * follow-ups whose provider turn has not started yet.
- */
-function currentSubagent<Agent extends RuntimeSubagent>(
-  agent: Agent | undefined,
-  childThread: OrchestrationV2ThreadShell | null | undefined,
-): Agent | undefined {
-  const liveStatus =
-    childThread?.activityRunStatus ?? (childThread?.status === "queued" ? "queued" : null);
-  if (!agent || !childThread) return agent;
-  const newerRun =
-    childThread.latestRunRequestedAt &&
-    DateTime.toEpochMillis(childThread.latestRunRequestedAt) >
-      Date.parse(agent.completedAt ?? agent.startedAt ?? agent.updatedAt);
-  if (!liveStatus && !newerRun) return agent;
-  const status = liveStatus ?? childThread.status;
-  const startedAt = liveStatus ? childThread.activityRunStartedAt : childThread.latestRunStartedAt;
-  const completedAt = liveStatus ? null : childThread.latestRunCompletedAt;
-  return {
-    ...agent,
-    status:
-      status === "preparing" || status === "starting" || status === "queued"
-        ? "pending"
-        : status === "rolled_back"
-          ? "interrupted"
-          : status,
-    startedAt: startedAt ? DateTime.formatIso(startedAt) : null,
-    completedAt: completedAt ? DateTime.formatIso(completedAt) : null,
-    // The task's output belongs to its recorded run, not newer child work.
-    progress: null,
-    result: null,
-    error: null,
-  };
-}
 
 /** What the panel reads of a chat; the streamed messages and steps stay out. */
 const relationshipParts = (projection: OrchestrationV2ThreadProjection) => ({
@@ -363,10 +356,36 @@ export function ThreadRelationshipsPanel(props: {
   const ref = scopeThreadRef(props.environmentId, props.threadId);
   const projection = useThreadProjectionPart(ref, relationshipParts);
   useThreadFamily(props.environmentId, props.threadId, "newest");
-  const olderFinishedIds = useOlderFinishedIds(props.environmentId, props.threadId);
+  const olderFinishedHere = useOlderFinishedIds(props.environmentId, props.threadId);
+  const remoteFinishedIds = useRemoteFinishedIds(props.environmentId, props.threadId);
+  const olderFinishedIds = useMemo(
+    () =>
+      remoteFinishedIds.length === 0
+        ? olderFinishedHere
+        : [...olderFinishedHere, ...remoteFinishedIds],
+    [olderFinishedHere, remoteFinishedIds],
+  );
+  const [olderWanted, setOlderWanted] = useState(false);
+  // The list of chats has no rows for these, so theirs come from the chat's own records.
+  const remoteFinished = useFinishedSubagents(
+    olderWanted && remoteFinishedIds.length > 0
+      ? scopeThreadRef(props.environmentId, props.threadId)
+      : null,
+  );
   const configs = useServerConfigs();
+  const privateLabel = usePrivacyLabel();
   const { removed } = useRemovedSubagents();
-  const allSubagents = projection?.subagents;
+  const loadedSubagents = projection?.subagents;
+  const allSubagents = useMemo(
+    () =>
+      loadedSubagents === undefined
+        ? undefined
+        : withFinishedSubagents(
+            loadedSubagents,
+            remoteFinished.subagents.filter((subagent) => subagent.remote !== undefined),
+          ),
+    [loadedSubagents, remoteFinished.subagents],
+  );
   const recordedSubagents = useMemo(
     () =>
       removed.size === 0
@@ -479,19 +498,26 @@ export function ThreadRelationshipsPanel(props: {
           graph.nodes.get(agent.childThreadId as ThreadId)?.missing !== false,
       ),
     ) === true;
-  const [olderWanted, setOlderWanted] = useState(false);
-  useThreadFamily(
-    props.environmentId,
+  const olderFrom =
     olderWanted || workflowMemberUnknown
       ? (projection?.thread.lineage.rootThreadId ?? props.threadId)
-      : null,
+      : null;
+  useThreadFamily(props.environmentId, olderFrom);
+  const familyRead = threadFamilyRead(
+    useThreadFamilyResult(
+      olderFrom === null ? null : scopeThreadRef(props.environmentId, olderFrom),
+      "all",
+    ),
   );
+  const olderRead =
+    familyRead === "settled" && remoteFinishedIds.length > 0 ? remoteFinished.read : familyRead;
   const currentThread = projection?.thread ?? graph.nodes.get(props.threadId)?.thread;
   const currentProject = projects.find(
     (project) =>
       project.environmentId === props.environmentId && project.id === currentThread?.projectId,
   );
   const navigate = useNavigate();
+  const router = useRouter();
   const mergeBack = useAtomCommand(threadEnvironment.mergeBack);
   const stopSession = useAtomCommand(threadEnvironment.stopSession);
   const interruptTurn = useAtomCommand(threadEnvironment.interruptTurn);
@@ -568,19 +594,17 @@ export function ThreadRelationshipsPanel(props: {
       );
       const settled = SETTLED_ROW_STATUSES.has(edge.status ?? "");
       // Its own question, one from a subagent under it, or one on the other computer.
-      const waitsOn = shell === undefined ? null : subagentWaitsOn(shell.source);
-      const needsYou =
-        waitsOn === "approval" || approvals.has(threadId)
-          ? ("approval" as const)
-          : waitsOn === "user_input" || asking.has(threadId)
-            ? ("input" as const)
-            : null;
+      const needsYou = subagentNeedsYou(shell?.source, {
+        approval: approvals.has(threadId),
+        any: asking.has(threadId),
+      });
       const completed = Date.parse(agent?.completedAt ?? "") || 0;
       const childCompleted = shell?.source.latestRunCompletedAt;
       const entry: SubagentRowEntry = {
         row,
         live: !settled || needsYou !== null,
         needsYou,
+        pause: subagentPause(agent, shell?.source),
         startedAt:
           Date.parse(agent?.startedAt ?? agent?.firstSeenAt ?? shell?.createdAt ?? "") || 0,
         finishedAt: Math.max(
@@ -616,9 +640,14 @@ export function ThreadRelationshipsPanel(props: {
     heldKeys === null ? finished : finished.filter((entry) => !heldKeys.has(rowEntryKey(entry)));
   const olderCount = useMemo(() => {
     if (olderFinishedIds.length === 0) return 0;
-    const listed = new Set(relationshipRows.map((row) => row.threadId));
+    const listed = new Set<string | null>(relationshipRows.map((row) => row.threadId));
+    // Taken off this list by hand: only the chat's records tell which chat that was.
+    for (const subagent of remoteFinished.subagents) {
+      if (removed.has(subagent.id)) listed.add(subagent.childThreadId);
+    }
     return olderFinishedIds.filter((threadId) => !listed.has(threadId)).length;
-  }, [olderFinishedIds, relationshipRows]);
+  }, [olderFinishedIds, relationshipRows, remoteFinished.subagents, removed]);
+  const subagentCount = live.length + finished.length + olderCount;
   // Subagents without a child thread yet have no row, so count them separately.
   const activeCount =
     (projection?.subagents.filter(
@@ -627,25 +656,28 @@ export function ThreadRelationshipsPanel(props: {
         (agent.status === "pending" || agent.status === "running" || agent.status === "waiting"),
     ).length ?? 0) + live.length;
 
+  const currentShell = shellsByKey.get(scopedThreadKey(ref));
   // A subagent reports to a turn of the chat: a chat that never ran has none to report to,
-  // and one that moved to another computer takes no new work here.
+  // and one that moved to another computer takes no new work here. The chat list knows both,
+  // so the row does not push the rest of the panel down when the chat itself has loaded.
+  const leadThread = projection?.thread ?? currentShell?.source;
+  const leadRan = projection ? projection.runs.length > 0 : currentShell?.latestRun != null;
   const newSubagentProviders =
-    projection !== null && projection.runs.length > 0 && projection.thread.movedTo === undefined
+    leadRan && leadThread?.movedTo === undefined
       ? configs.get(props.environmentId)?.providers
       : undefined;
   const newSubagent =
-    projection !== null && newSubagentProviders !== undefined ? (
+    leadThread !== undefined && newSubagentProviders !== undefined ? (
       <NewSubagentControl
         environmentId={props.environmentId}
         threadId={props.threadId}
-        projectId={projection.thread.projectId}
+        projectId={leadThread.projectId}
         providers={newSubagentProviders}
-        subagents={projection.subagents}
+        subagents={projection?.subagents ?? NO_SUBAGENTS}
       />
     ) : null;
 
   // The chat's subagents switch is rarely touched: it lives in the section's menu.
-  const currentShell = shellsByKey.get(scopedThreadKey(ref));
   // Settings > Agents at None turns every chat's switch off; the chat keeps its own choice.
   const offInSettings = useSubagentsOffInSettings(props.environmentId);
   const subagentsEnabled = !offInSettings && currentShell?.subagentsEnabled !== false;
@@ -655,8 +687,11 @@ export function ThreadRelationshipsPanel(props: {
       input: { action: "subagents", threadId: props.threadId, enabled },
     }).then((result) => toastCommandFailure(result, "Could not change subagents for this chat"));
   const canToggleSubagents = canOperateChat && currentShell !== undefined;
+  // A switch with the mark the other lines have, as in the composer's + menu: a check mark's
+  // own column put this line's words 6 px to the right of the lines under it.
   const subagentsSwitch = canToggleSubagents ? (
     <MenuCheckboxItem
+      variant="switch"
       checked={subagentsEnabled}
       disabled={offInSettings}
       onCheckedChange={(checked) =>
@@ -665,14 +700,20 @@ export function ThreadRelationshipsPanel(props: {
           : setSubagents(checked)
       }
     >
-      {offInSettings ? (
-        <span className="flex flex-col">
-          Subagents
-          <span className="text-xs text-muted-foreground">{SUBAGENTS_OFF_IN_SETTINGS}</span>
-        </span>
-      ) : (
-        "Subagents"
-      )}
+      <span className="flex items-center gap-2">
+        <UsersIcon
+          aria-hidden
+          className="-mx-0.5 size-3.5 shrink-0 text-muted-foreground opacity-80"
+        />
+        {offInSettings ? (
+          <span className="flex flex-col">
+            Subagents
+            <span className="text-xs text-muted-foreground">{SUBAGENTS_OFF_IN_SETTINGS}</span>
+          </span>
+        ) : (
+          "Subagents"
+        )}
+      </span>
     </MenuCheckboxItem>
   ) : null;
 
@@ -703,6 +744,7 @@ export function ThreadRelationshipsPanel(props: {
   const merge = async () => {
     if (!latestMergeBackRun || mergeTargetThreadId === null || busyAction !== null) return;
     setBusyAction("merge");
+    const sentFrom = router.state.location.pathname;
     const result = await mergeBack({
       environmentId: props.environmentId,
       input: {
@@ -713,7 +755,12 @@ export function ThreadRelationshipsPanel(props: {
     });
     setBusyAction(null);
     if (result._tag === "Success") {
-      openThread(mergeTargetThreadId);
+      arriveAtChat(
+        router,
+        sentFrom,
+        resolveRelatedThreadRef(props.environmentId, projection, mergeTargetThreadId),
+        parentTitle ? `Merged back into “${parentTitle}”` : "Merged back",
+      );
     } else if (!isAtomCommandInterrupted(result)) {
       const cause = squashAtomCommandFailure(result);
       toastManager.add({
@@ -754,10 +801,10 @@ export function ThreadRelationshipsPanel(props: {
     title: string,
   ) => {
     if (stoppingId !== null) return;
-    const confirmation = requestConfirmDialog(
-      `Stop subagent “${title}”?\nWhat it has done so far stays in its chat.`,
-      { variant: "destructive" },
-    );
+    const words = stopSubagentWords(title);
+    const confirmation = requestConfirmDialog(`${words.title}\n${words.effect}`, {
+      variant: "destructive",
+    });
     if (confirmation !== undefined && !(await confirmation)) return;
     setStoppingId(childThreadId);
     const result = await interruptTurn({
@@ -768,15 +815,15 @@ export function ThreadRelationshipsPanel(props: {
           : { threadId: childThreadId },
     });
     setStoppingId(null);
-    toastCommandFailure(result, "Could not stop subagent");
+    toastCommandFailure(result, words.failed);
   };
 
   const stopWorkflow = async (subagentId: string, title: string) => {
     if (stoppingId !== null) return;
-    const confirmation = requestConfirmDialog(
-      `Stop workflow “${title}”?\nEvery subagent it is running stops with it.`,
-      { variant: "destructive" },
-    );
+    const words = stopWorkflowWords(title);
+    const confirmation = requestConfirmDialog(`${words.title}\n${words.effect}`, {
+      variant: "destructive",
+    });
     if (confirmation !== undefined && !(await confirmation)) return;
     setStoppingId(subagentId);
     const result = await stopWorkflowCommand({
@@ -784,7 +831,7 @@ export function ThreadRelationshipsPanel(props: {
       input: { threadId: props.threadId, subagentId: NodeId.make(subagentId) },
     });
     setStoppingId(null);
-    toastCommandFailure(result, "Could not stop workflow");
+    toastCommandFailure(result, words.failed);
   };
 
   const refreshTakeoverSources = async () => {
@@ -793,11 +840,9 @@ export function ThreadRelationshipsPanel(props: {
       environmentId: props.environmentId,
       input: { threadId: props.threadId },
     });
+    // Read ahead for its submenu, which says so itself: the menu was opened for something else.
     if (result._tag === "Failure") {
       setTakeoverSources("error");
-      if (!isAtomCommandInterrupted(result)) {
-        toastManager.add({ type: "error", title: "Could not load chats" });
-      }
       return;
     }
     setTakeoverSources(result.value);
@@ -824,7 +869,10 @@ export function ThreadRelationshipsPanel(props: {
       });
       return;
     }
-    const summary = subagentTakeoverSummary(source.title, result.value);
+    const summary = subagentTakeoverSummary(
+      privateNameNow("Chat", source.threadId, source.title),
+      result.value,
+    );
     toastManager.add({ type: result.value.moved > 0 ? "success" : "info", ...summary });
   };
 
@@ -840,7 +888,7 @@ export function ThreadRelationshipsPanel(props: {
         <MenuSubPopup className="min-w-56 max-w-80">
           {takeoverSources === null ? (
             <MenuItem disabled>
-              <LoaderCircleIcon className="size-3.5 animate-spin" />
+              <Spinner aria-hidden size="sm" />
               Looking…
             </MenuItem>
           ) : takeoverSources === "error" ? (
@@ -850,7 +898,9 @@ export function ThreadRelationshipsPanel(props: {
           ) : (
             takeoverSources.map((source) => (
               <MenuItem key={source.threadId} onClick={() => void takeOverSubagents(source)}>
-                <span className="min-w-0 flex-1 truncate">{source.title}</span>
+                <span className="min-w-0 flex-1 truncate">
+                  {privateLabel("Chat", source.threadId, source.title)}
+                </span>
                 <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                   {subagentTakeoverSourceDetail(source.count)}
                 </span>
@@ -864,14 +914,22 @@ export function ThreadRelationshipsPanel(props: {
   const parentTitle =
     mergeTargetThreadId === null
       ? null
-      : (graph.nodes.get(mergeTargetThreadId)?.thread?.title ?? null);
+      : privateLabel(
+          "Chat",
+          mergeTargetThreadId,
+          graph.nodes.get(mergeTargetThreadId)?.thread?.title ?? "",
+        );
 
   const askingCount = live.filter((entry) => entry.needsYou !== null).length;
-  const runningCount = activeCount - askingCount;
+  const pausedCount = live.filter(
+    (entry) => entry.needsYou === null && entry.pause !== undefined,
+  ).length;
+  const runningCount = activeCount - askingCount - pausedCount;
   const subagentsTitle = [
     "Subagents",
     askingCount > 0 ? `${askingCount} ${askingCount === 1 ? "needs" : "need"} you` : null,
     runningCount > 0 ? `${runningCount} running` : null,
+    pausedCount > 0 ? `${pausedCount} paused` : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -912,22 +970,20 @@ export function ThreadRelationshipsPanel(props: {
     return `${subagentTitle(entry.row.threadId, rowThread)} ${modelLabel} ${ended}`;
   };
 
-  const subagentRow = ({ row, needsYou }: SubagentRowEntry) => {
+  const subagentRow = ({ row, needsYou, pause }: SubagentRowEntry) => {
     const { threadId, edge } = row;
     const { rowEnvironmentId, rowThread, providers } = rowFacts(threadId);
     const projected = subagentsByThreadId.get(threadId);
     const workflowGroup =
       projected === undefined ? undefined : workflowGroupsById.get(projected.id);
-    const current = workflowGroup ? projected : currentSubagent(projected, rowThread);
-    const pause =
-      current?.usageLimitPause ??
-      (rowThread?.limitRecovery?.autoResume ? rowThread.limitRecovery.delegated : undefined);
-    const agent = current === undefined ? undefined : { ...current, usageLimitPause: pause };
+    const agent = workflowGroup
+      ? projected && { ...projected, usageLimitPause: pause }
+      : currentSubagent(projected, rowThread);
     const provider = providerOf(
       providers,
       agent?.providerInstanceId ?? rowThread?.providerInstanceId,
     );
-    const title = subagentTitle(threadId, rowThread);
+    const title = privateLabel("Chat", threadId, subagentTitle(threadId, rowThread));
     const canStop =
       agent !== undefined &&
       (agent.origin === "app_owned" ||
@@ -997,9 +1053,13 @@ export function ThreadRelationshipsPanel(props: {
     const rowStatus = threadRelationshipRowStatus(graph, { threadId, edge });
     const missing = graph.nodes.get(threadId)?.missing === true;
     const failed = rowStatus === "failed" || rowStatus === "error";
-    const title = isSubagent
-      ? formatSubagentDisplayTitle(rowThread?.title ?? threadId)
-      : (rowThread?.title ?? threadId);
+    const title = privateLabel(
+      "Chat",
+      threadId,
+      isSubagent
+        ? formatSubagentDisplayTitle(rowThread?.title ?? threadId)
+        : (rowThread?.title ?? threadId),
+    );
     const content = (
       <>
         <ThreadRelationshipIcon
@@ -1024,7 +1084,7 @@ export function ThreadRelationshipsPanel(props: {
     );
     const hint = missing
       ? "This related chat is unavailable"
-      : `Open ${relationshipLabel(edge, props.threadId).toLowerCase()} in this chat`;
+      : `Open ${relationshipLabel(edge, props.threadId).toLowerCase()}`;
     if (!isMergeTarget) {
       return (
         <li key={threadId} className="group flex h-8 items-center rounded-lg">
@@ -1086,7 +1146,7 @@ export function ThreadRelationshipsPanel(props: {
                   onClick={() => void merge()}
                 >
                   {busyAction === "merge" ? (
-                    <LoaderCircleIcon className="size-3 animate-spin" />
+                    <Spinner aria-hidden size="xs" />
                   ) : (
                     <PullRequestGlyph.merged className="size-3" />
                   )}
@@ -1161,10 +1221,10 @@ export function ThreadRelationshipsPanel(props: {
           {related.map(relatedRow)}
         </ul>
       )}
-      {related.length > 0 && (live.length > 0 || finished.length > 0) ? (
+      {related.length > 0 && subagentCount > 0 ? (
         <p className={GROUP_LABEL_CLASS}>{subagentsTitle}</p>
       ) : null}
-      {shownLive.length === 0 && shownFinished.length === 0 ? null : (
+      {subagentCount === 0 ? null : (
         <div {...holdProps}>
           {shownLive.length === 0 ? null : (
             <WindowedRows
@@ -1181,11 +1241,27 @@ export function ThreadRelationshipsPanel(props: {
             entries={shownFinished}
             olderCount={olderCount}
             onReachOlder={() => setOlderWanted(true)}
+            olderRead={olderRead}
             searchText={searchText}
           >
             {subagentRow}
           </FinishedSubagents>
         </div>
+      )}
+      {subagentCount < 2 ? null : (
+        <ThreadDetailsControl
+          part="row"
+          tone="muted"
+          onClick={() =>
+            void navigate({
+              to: "/team/$leadEnvironmentId/$leadThreadId",
+              params: { leadEnvironmentId: ref.environmentId, leadThreadId: ref.threadId },
+            })
+          }
+        >
+          <Rows3Icon aria-hidden className="size-4 shrink-0" />
+          All {subagentCount.toLocaleString("en-US")} on one page
+        </ThreadDetailsControl>
       )}
       {/* One quiet last line: start a subagent yourself; says so when the chat's switch is off.
           The Settings reason is longer, so it wraps under the button in a narrow panel. */}

@@ -161,9 +161,9 @@ export function SubagentStartView(props: {
           </WorkspaceBreadcrumbSeparator>
           <WorkspaceBreadcrumbItem current className="min-w-10 flex-1 gap-2 whitespace-nowrap">
             {/* The room the chat's own title keeps for its menu arrow. */}
-            <h2 className="min-w-0 pe-4.5">
+            <h1 className="min-w-0 pe-4.5">
               <WorkspaceBreadcrumbText>{title}</WorkspaceBreadcrumbText>
-            </h2>
+            </h1>
             {starting ? (
               <SubagentChatStateText label="Starting" tone="plain" since={null} at={null} />
             ) : (

@@ -18,6 +18,7 @@ export const ClaudeHistoryOptions = Schema.Struct({
   agentId: Schema.optionalKey(Schema.String),
   includeSystemMessages: Schema.optionalKey(Schema.Boolean),
   upToMessageId: Schema.optionalKey(Schema.String),
+  messageId: Schema.optionalKey(Schema.String),
 });
 const decodeHistoryOptions = Schema.decodeSync(Schema.fromJsonString(ClaudeHistoryOptions));
 
@@ -35,6 +36,12 @@ export async function runClaudeHistoryWorker(
       break;
     case "forkSession":
       result = await forkSession(sessionId, options);
+      break;
+    // Only the answer travels back: a long chat's messages overflow the pipe.
+    case "holdsMessage":
+      result = (await getSessionMessages(sessionId, options)).some(
+        (message) => message.uuid === options.messageId,
+      );
       break;
     case "subagentLaunchToolUseId": {
       if (!options.agentId) throw new Error("Claude subagent id is required.");

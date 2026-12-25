@@ -49,7 +49,7 @@ export class GitHubApiAuthenticationError extends Schema.TaggedError<GitHubApiAu
   { host: Schema.String, operation: Schema.String },
 ) {
   override get message(): string {
-    return `GitHub refused the credential for ${this.host}. Run \`gh auth login --hostname ${this.host}\` and retry.`;
+    return `GitHub refused the credential for ${this.host}. Run \`gh auth login --hostname ${this.host}\`, then try again.`;
   }
 }
 
@@ -62,7 +62,7 @@ export class GitHubApiRateLimitError extends Schema.TaggedError<GitHubApiRateLim
   },
 ) {
   override get message(): string {
-    return "GitHub API rate limit exceeded.";
+    return "GitHub's rate limit is reached. Try again in a few minutes.";
   }
 }
 
@@ -211,13 +211,20 @@ function rateLimitAttributes(
   return attributes;
 }
 
-/** The pause GitHub asked for, from `retry-after` or the primary limit's reset. */
+/** What GitHub asks a client to wait when only its burst limit was hit and it names no time. */
+const BURST_LIMIT_WAIT_MS = 60_000;
+
+/**
+ * The pause GitHub asked for: `retry-after`, or the reset of a quota that is used up. With quota
+ * left it was the burst ("secondary") limit, which has nothing to do with the hourly reset.
+ */
 function retryAtFrom(
   headers: Readonly<Record<string, string | undefined>>,
   now: number,
 ): number | undefined {
   const fromRetryAfter = SourceControlRateLimit.retryAtFromHeader(headers["retry-after"], now);
   if (fromRetryAfter !== undefined) return fromRetryAfter;
+  if (Number(headers["x-ratelimit-remaining"] ?? 0) > 0) return now + BURST_LIMIT_WAIT_MS;
   const reset = Number(headers["x-ratelimit-reset"]) * 1_000;
   return Number.isFinite(reset) && reset > now ? reset : undefined;
 }
@@ -311,7 +318,9 @@ function classify(input: {
     (input.graphql && errors !== undefined && headers["x-ratelimit-remaining"] === "0") ||
     (input.graphql &&
       messages !== undefined &&
-      messages.some((message) => /rate limit (already )?exceeded/i.test(message))) ||
+      messages.some((message) =>
+        /rate limit (already )?exceeded|secondary rate limit/i.test(message),
+      )) ||
     (status === 403 &&
       (headers["x-ratelimit-remaining"] === "0" ||
         headers["retry-after"] !== undefined ||

@@ -1,9 +1,12 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useParams } from "@tanstack/react-router";
+import type { ScopedThreadRef } from "@t3tools/contracts";
 import { Suspense, useEffect, useState } from "react";
 
+import { readComposerDraftStore } from "../../composerDraftStore";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { resolveThreadRouteTarget, sameThreadRouteTarget } from "../../threadRoutes";
-import { environmentThreadShells } from "../../state/threads";
+import { environmentThreadDetails, environmentThreadShells } from "../../state/threads";
 import { KeptChatPane } from "./KeptChatPane";
 
 type ChatModule = typeof import("./SplitChatSurface");
@@ -58,6 +61,31 @@ function useChatModule(needed: boolean): ChatModule | null {
   return chat;
 }
 
+/** The chat view asks for the messages itself by then; until its first frame they must not go. */
+const MESSAGES_HANDOVER_MS = 5_000;
+
+/**
+ * Reads the messages of the chat the app opens on while the chat view draws for the first time.
+ * The view asks for them only after its own first frames and the connection's start, so the chat
+ * was empty for a moment. Not sooner than the list's own frame: the list and the message box
+ * would come later.
+ */
+function useEarlyMessages(threadRef: ScopedThreadRef | null): void {
+  const listShown = useAtomValue(environmentThreadShells.threadRefsAtom, hasEntries);
+  useEffect(() => {
+    // A draft's id is only reserved here: its chat may not exist yet.
+    if (threadRef === null || !listShown) return;
+    if (readComposerDraftStore().getDraftThreadByRef(threadRef)) return;
+    const frame = requestAnimationFrame(() =>
+      setTimeout(() => {
+        const release = appAtomRegistry.mount(environmentThreadDetails.stateAtom(threadRef));
+        setTimeout(release, MESSAGES_HANDOVER_MS);
+      }),
+    );
+    return () => cancelAnimationFrame(frame);
+  }, [threadRef, listShown]);
+}
+
 const hasEntries = (list: ReadonlyArray<unknown>) => list.length > 0;
 
 /**
@@ -77,6 +105,7 @@ export function ChatSurfaceHost() {
       : routeTarget;
   if (nextTarget !== target) setTarget(nextTarget);
   const chat = useChatModule(nextTarget !== null);
+  useEarlyMessages(chat === null && nextTarget?.kind === "server" ? nextTarget.threadRef : null);
   if (nextTarget === null || chat === null) return null;
   return (
     <KeptChatPane hidden={routeTarget === null}>

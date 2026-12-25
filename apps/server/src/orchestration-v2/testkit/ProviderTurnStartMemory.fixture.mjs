@@ -75,6 +75,7 @@ const dependencies = Layer.mergeAll(
         return run && { status: run.status, activeAttemptId: run.activeAttemptId };
       }),
     hasUnpairedRunInterruptRequest: () => Effect.succeed(false),
+    getThread: () => Effect.sync(() => current.thread),
     getThreadRecords: (threadId, fields) =>
       Effect.sync(() => {
         NodeAssert.equal(threadId, current.thread.id);

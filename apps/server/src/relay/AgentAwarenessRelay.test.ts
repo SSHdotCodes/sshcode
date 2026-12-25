@@ -157,9 +157,13 @@ const makeTestRelay = Effect.fnUntraced(function* (
     readonly failSecretRead?: (name: string) => boolean;
     /** Starts unlinked with publishing off when false. */
     readonly linked?: boolean;
+    /** What an earlier server on this computer stored. */
+    readonly stored?: ReadonlyMap<string, Uint8Array>;
     /** Serves shells from this source instead of `currentShell`. */
     readonly readShell?: (threadId: ThreadId) => Effect.Effect<OrchestrationV2ThreadShell | null>;
     readonly domainEvents?: Stream.Stream<OrchestrationV2DomainEvent>;
+    /** Lists `currentShell` as the only active thread for catch-up publishes. */
+    readonly listCurrentShell?: boolean;
   } = {},
 ) {
   const values = new Map<string, Uint8Array>(
@@ -170,6 +174,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
           [RELAY_URL_SECRET, new TextEncoder().encode("https://relay.example.test")],
           [RELAY_ISSUER_SECRET, new TextEncoder().encode("https://relay.example.test")],
           [RELAY_ENVIRONMENT_CREDENTIAL_SECRET, new TextEncoder().encode("credential-1")],
+          ...(options.stored ?? []),
         ],
   );
   const secretReads: string[] = [];
@@ -204,9 +209,15 @@ const makeTestRelay = Effect.fnUntraced(function* (
         Effect.andThen(options.readShell?.(threadId) ?? Ref.get(currentShell)),
       ),
     getShellSnapshot: () =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         catchUp.shellSnapshotReads += 1;
-        return { schemaVersion: 2, snapshotSequence: 1, threads: [], archivedThreads: [] };
+        const thread = options.listCurrentShell ? yield* Ref.get(currentShell) : null;
+        return {
+          schemaVersion: 2,
+          snapshotSequence: 1,
+          threads: thread === null ? [] : [thread],
+          archivedThreads: [],
+        };
       }),
     readShellSnapshot: unused,
     ensureLegacyTranscript: unused,
@@ -292,7 +303,9 @@ const makeTestRelay = Effect.fnUntraced(function* (
       update: unused,
       delete: unused,
       getByWorkspaceRoot: unused,
-      snapshot: Effect.succeed({ projects: [] } as never),
+      snapshot: Effect.succeed({
+        projects: options.listCurrentShell ? [{ id: PROJECT_ID, title: "Project" }] : [],
+      } as never),
       getShell: unused,
       listShells: unused,
       getById: () =>
@@ -312,7 +325,16 @@ const makeTestRelay = Effect.fnUntraced(function* (
     Effect.provideService(FetchHttpClient.Fetch, fetch),
     Effect.provide(NodeCrypto.layer),
   );
-  return { relay, secrets, secretReads, currentShell, shellReads, publications, catchUp };
+  return {
+    relay,
+    secrets,
+    stored: values,
+    secretReads,
+    currentShell,
+    shellReads,
+    publications,
+    catchUp,
+  };
 });
 
 describe("AgentAwarenessRelay", () => {
@@ -463,6 +485,50 @@ describe("AgentAwarenessRelay", () => {
       yield* relay.publishThread(THREAD_ID);
       assert.equal(publications.length, 2);
       assert.equal(publications[1]?.state?.threadTitle, "Renamed thread");
+    }),
+  );
+
+  it.effect("a finished chat renamed or unarchived later keeps the time it finished", () =>
+    Effect.gen(function* () {
+      const { relay, currentShell, publications } = yield* makeTestRelay();
+      const runId = RunId.make("run:finished");
+      const change = Effect.fnUntraced(function* (overrides: Partial<OrchestrationV2ThreadShell>) {
+        const updatedAt = yield* DateTime.now;
+        yield* Ref.set(
+          currentShell,
+          shell({
+            status: "completed",
+            latestRunId: runId,
+            latestRunCompletedAt: updatedAt,
+            updatedAt,
+            ...overrides,
+          }),
+        );
+        yield* relay.publishThread(THREAD_ID);
+        yield* TestClock.adjust("5 seconds");
+        yield* relay.drain;
+        return DateTime.formatIso(updatedAt);
+      });
+      yield* TestClock.adjust("1 minute");
+      const finishedAt = yield* change({});
+      assert.equal(publications.at(-1)?.state?.updatedAt, finishedAt);
+
+      // The relay rings the phone for any end that says it is under two minutes old.
+      yield* TestClock.adjust("3 hours");
+      yield* change({ title: "Renamed thread" });
+      assert.equal(publications.at(-1)?.state?.threadTitle, "Renamed thread");
+      assert.equal(publications.at(-1)?.state?.updatedAt, finishedAt);
+      yield* change({ archivedAt: yield* DateTime.now });
+      assert.isNull(publications.at(-1)?.state);
+      yield* change({});
+      assert.equal(publications.at(-1)?.state?.phase, "completed");
+      assert.equal(publications.at(-1)?.state?.updatedAt, finishedAt);
+
+      // The next end of the same chat is news again, also of a run that went on by itself.
+      yield* change({ status: "running" });
+      const finishedAgainAt = yield* change({});
+      assert.notEqual(finishedAgainAt, finishedAt);
+      assert.equal(publications.at(-1)?.state?.updatedAt, finishedAgainAt);
     }),
   );
 
@@ -623,6 +689,20 @@ describe("AgentAwarenessRelay", () => {
     }),
   );
 
+  it.effect("sends no key that stands in a chat's title", () =>
+    Effect.gen(function* () {
+      const { relay, currentShell, publications } = yield* makeTestRelay({
+        respond: () => Response.json({ ok: true, deliveries: [] }),
+      });
+      yield* Ref.set(
+        currentShell,
+        shell({ title: `Rotate ghp_${"madeUp0123456789".repeat(2)} today` }),
+      );
+      yield* relay.publishThread(THREAD_ID);
+      assert.equal(publications[0]?.state?.threadTitle, "Rotate [REDACTED] today");
+    }),
+  );
+
   it.effect("cancels a stale retry when a newer update publishes successfully", () =>
     Effect.gen(function* () {
       const { relay, currentShell, shellReads, publications } = yield* makeTestRelay({
@@ -678,6 +758,23 @@ describe("AgentAwarenessRelay", () => {
       yield* relay.drain;
       assert.equal(publications.length, 1);
       assert.equal(publications[0]?.state?.phase, "running");
+    }),
+  );
+
+  it.effect("starts with an empty signing key file, keeps it, and publishes once it is back", () =>
+    Effect.gen(function* () {
+      const KEY = "cloud-link-ed25519-key-pair";
+      const { relay, stored, publications } = yield* makeTestRelay({
+        stored: new Map([[KEY, new Uint8Array()]]),
+      });
+      yield* relay.publishThread(THREAD_ID);
+      assert.equal(publications.length, 0);
+      assert.equal(stored.get(KEY)?.length, 0);
+      const healthy = yield* makeTestRelay();
+      stored.set(KEY, healthy.stored.get(KEY)!);
+      yield* TestClock.adjust("1 second");
+      yield* relay.drain;
+      assert.equal(publications.length, 1);
     }),
   );
 
@@ -739,6 +836,216 @@ describe("AgentAwarenessRelay", () => {
       yield* relay.drain;
       assert.equal(publications.length, whileOffline + 1);
       assert.equal(publications.at(-1)?.state?.phase, "completed");
+    }),
+  );
+
+  it.effect("tells the phone of chats that asked something during an outage of any length", () =>
+    Effect.gen(function* () {
+      let online = true;
+      const question = {
+        status: "waiting" as const,
+        pendingRuntimeRequest: {
+          id: RuntimeRequestId.make("request:outage"),
+          kind: "user_input" as const,
+          createdAt: DateTime.makeUnsafe(NOW),
+        },
+      };
+      const shells = yield* Ref.make<Partial<OrchestrationV2ThreadShell>>({});
+      const { relay, publications } = yield* makeTestRelay({
+        readShell: (id) => Ref.get(shells).pipe(Effect.map((extra) => shell({ id, ...extra }))),
+        respond: () =>
+          online
+            ? Response.json({ ok: true, deliveries: [] })
+            : new Response("relay unavailable", { status: 503 }),
+      });
+      const wait = Effect.fnUntraced(function* (seconds: number) {
+        for (let second = 0; second < seconds; second += 5) {
+          yield* TestClock.adjust("5 seconds");
+          yield* relay.drain;
+        }
+      });
+      yield* relay.start();
+      yield* relay.publishThread(THREAD_ID);
+      yield* relay.publishThread(SECOND_THREAD_ID);
+      online = false;
+      yield* Ref.set(shells, question);
+      yield* relay.publishThread(THREAD_ID);
+      yield* relay.publishThread(SECOND_THREAD_ID);
+      yield* wait(20 * 60);
+      const beforeLongWait = publications.length;
+      yield* wait(60 * 60);
+      // One request each five minutes looks for the relay, whatever the number of chats.
+      assert.isAtMost(publications.length - beforeLongWait, 12);
+      const whileOffline = publications.length;
+      online = true;
+      yield* wait(5 * 60);
+      assert.deepEqual(
+        publications.slice(whileOffline).map(({ url, state }) => ({
+          second: url.includes(SECOND_THREAD_ID),
+          phase: state?.phase,
+        })),
+        [
+          { second: false, phase: "waiting_for_input" },
+          { second: true, phase: "waiting_for_input" },
+        ],
+      );
+      yield* wait(30 * 60);
+      assert.equal(publications.length, whileOffline + 2);
+    }).pipe(Effect.scoped),
+  );
+
+  describe("an outage", () => {
+    const outage = Effect.gen(function* () {
+      const link = { answers: true };
+      const test = yield* makeTestRelay({
+        respond: () =>
+          link.answers
+            ? Response.json({ ok: true, deliveries: [] })
+            : new Response("relay unavailable", { status: 503 }),
+      });
+      const wait = Effect.fnUntraced(function* (seconds: number) {
+        for (let second = 0; second < seconds; second += 5) {
+          yield* TestClock.adjust("5 seconds");
+          yield* test.relay.drain;
+        }
+      });
+      const change = Effect.fnUntraced(function* (overrides: Partial<OrchestrationV2ThreadShell>) {
+        yield* Ref.set(test.currentShell, shell({ updatedAt: yield* DateTime.now, ...overrides }));
+        yield* test.relay.publishThread(THREAD_ID);
+        yield* wait(5);
+      });
+      const finish = Effect.fnUntraced(function* (run: string) {
+        yield* change({
+          status: "completed",
+          latestRunId: RunId.make(run),
+          latestRunCompletedAt: DateTime.add(yield* DateTime.now, { milliseconds: 1 }),
+        });
+      });
+      const ageOfLast = Effect.gen(function* () {
+        const at = DateTime.makeUnsafe(test.publications.at(-1)?.state?.updatedAt ?? 0);
+        return (yield* DateTime.now).epochMilliseconds - at.epochMilliseconds;
+      });
+      yield* test.relay.start();
+      return { ...test, link, wait, change, finish, ageOfLast };
+    });
+
+    it.effect("does not hide a whole turn of a chat that was done before", () =>
+      Effect.gen(function* () {
+        const { publications, link, wait, finish, change, ageOfLast } = yield* outage;
+        yield* finish("run:before");
+        assert.equal(publications.at(-1)?.state?.phase, "completed");
+        yield* wait(600);
+        link.answers = false;
+        yield* change({ status: "running", latestRunId: RunId.make("run:meanwhile") });
+        yield* wait(120);
+        yield* finish("run:meanwhile");
+        yield* wait(60);
+        const whileOffline = publications.length;
+        link.answers = true;
+        yield* wait(600);
+        assert.equal(publications.length, whileOffline + 1);
+        assert.equal(publications.at(-1)?.state?.phase, "completed");
+        assert.isBelow(yield* ageOfLast, 600_000);
+      }).pipe(Effect.scoped),
+    );
+
+    it.effect("does not leave a chat that worked for hours off the lock screen", () =>
+      Effect.gen(function* () {
+        const { publications, link, wait, change, ageOfLast } = yield* outage;
+        link.answers = false;
+        yield* change({ status: "running" });
+        yield* wait(3 * 60 * 60);
+        link.answers = true;
+        yield* wait(300);
+        assert.equal(publications.at(-1)?.state?.phase, "running");
+        // The relay drops a working row that says it is two hours old.
+        assert.isBelow(yield* ageOfLast, 600_000);
+      }).pipe(Effect.scoped),
+    );
+
+    it.effect("still rings for an end when something else happens as the internet returns", () =>
+      Effect.gen(function* () {
+        const { publications, link, wait, finish, change, currentShell, ageOfLast } = yield* outage;
+        yield* change({ status: "running", latestRunId: RunId.make("run:one") });
+        link.answers = false;
+        yield* finish("run:one");
+        yield* wait(240);
+        const finished = yield* Ref.get(currentShell);
+        assert.isNotNull(finished);
+        link.answers = true;
+        // The pull request of the chat is read again as soon as there is internet.
+        yield* change({ ...finished, title: "Renamed thread" });
+        assert.equal(publications.at(-1)?.state?.phase, "completed");
+        // The relay stays quiet for an end that says it is over two minutes old.
+        assert.isBelow(yield* ageOfLast, 60_000);
+      }).pipe(Effect.scoped),
+    );
+
+    it.effect("does not leave the card of a chat that was muted meanwhile", () =>
+      Effect.gen(function* () {
+        const { publications, link, wait, change } = yield* outage;
+        // The relay takes the row, but its answer gets lost.
+        link.answers = false;
+        yield* change({ status: "running" });
+        yield* change({ status: "running", notificationsMuted: true });
+        link.answers = true;
+        yield* wait(600);
+        assert.isNull(publications.at(-1)?.state);
+      }).pipe(Effect.scoped),
+    );
+  });
+
+  it.effect("an end that could not be sent for minutes still rings the phone, but only once", () =>
+    Effect.gen(function* () {
+      let online = true;
+      const { relay, currentShell, publications } = yield* makeTestRelay({
+        respond: () =>
+          online
+            ? Response.json({ ok: true, deliveries: [] })
+            : new Response("relay unavailable", { status: 503 }),
+      });
+      const wait = Effect.fnUntraced(function* (seconds: number) {
+        for (let second = 0; second < seconds; second++) {
+          yield* TestClock.adjust("1 second");
+          yield* relay.drain;
+        }
+      });
+      const ageWhenSent = Effect.gen(function* () {
+        const state = publications.at(-1)?.state;
+        assert.equal(state?.phase, "completed");
+        return (
+          (yield* DateTime.now).epochMilliseconds -
+          DateTime.makeUnsafe(state!.updatedAt).epochMilliseconds
+        );
+      });
+      const finishedAt = DateTime.add(yield* DateTime.now, { seconds: 1 });
+      const finished = {
+        status: "completed" as const,
+        latestRunId: RunId.make("run:late"),
+        latestRunCompletedAt: finishedAt,
+        updatedAt: finishedAt,
+      };
+      yield* relay.publishThread(THREAD_ID);
+      online = false;
+      yield* Ref.set(currentShell, shell(finished));
+      yield* relay.publishThread(THREAD_ID);
+      yield* wait(180);
+      const whileOffline = publications.length;
+      online = true;
+      while (publications.length === whileOffline) yield* wait(1);
+      // The relay stays quiet for an end that says it is over two minutes old.
+      assert.isBelow(yield* ageWhenSent, 5_000);
+
+      online = false;
+      yield* wait(60);
+      yield* Ref.set(currentShell, shell({ ...finished, title: "Renamed thread" }));
+      yield* relay.publishThread(THREAD_ID);
+      yield* wait(10);
+      online = true;
+      const beforeRename = publications.length;
+      while (publications.length === beforeRename) yield* wait(1);
+      assert.equal(publications.at(-1)?.state?.threadTitle, "Renamed thread");
+      assert.equal(publications.at(-1)?.state?.updatedAt, DateTime.formatIso(finishedAt));
     }),
   );
 
@@ -1100,6 +1407,12 @@ describe("AgentAwarenessRelay", () => {
       yield* deliver(
         itemEvent("event:held-item:tool", item("item:tool", { ...background, status: "running" })),
       );
+      // Nor does another tool call that ends while the run is at work.
+      const readsBeforeToolEnd = shellReads.length;
+      yield* deliver(
+        itemEvent("event:held-item:other", item("item:other", { ...background, status: "failed" })),
+      );
+      assert.equal(shellReads.length, readsBeforeToolEnd);
       yield* deliver({
         id: EventId.make("event:held-item:run-completed"),
         type: "run.updated",
@@ -1304,6 +1617,142 @@ describe("AgentAwarenessRelay", () => {
   );
 });
 
+describe("a turn of many hours", { concurrent: false }, () => {
+  it.effect("is told again before the relay takes it for gone, and no longer once it ended", () =>
+    Effect.gen(function* () {
+      const { relay, currentShell, publications } = yield* makeTestRelay({
+        listCurrentShell: true,
+      });
+      const hours = Effect.fnUntraced(function* (count: number) {
+        for (let step = 0; step < count * 60; step += 1) yield* TestClock.adjust("1 minute");
+      });
+      yield* relay.start();
+      yield* TestClock.adjust("1 second");
+      yield* hours(6);
+      yield* relay.drain;
+      const said = publications.map(({ state }) =>
+        DateTime.toEpochMillis(DateTime.makeUnsafe(state?.updatedAt ?? NOW)),
+      );
+      // The relay counts two hours from the time in the row.
+      const gaps = said.slice(2).map((at, index) => at - said[index + 1]!);
+      assert.isAtLeast(gaps.length, 3);
+      for (const gap of gaps) {
+        assert.isAtLeast(gap, 60 * 60_000);
+        assert.isBelow(gap, 2 * 60 * 60_000);
+      }
+
+      yield* Ref.set(currentShell, shell({ status: "interrupted" }));
+      yield* relay.publishThread(THREAD_ID);
+      yield* TestClock.adjust("5 seconds");
+      yield* relay.drain;
+      const count = publications.length;
+      assert.isNull(publications.at(-1)?.state);
+      yield* hours(3);
+      yield* relay.drain;
+      assert.equal(publications.length, count);
+    }).pipe(Effect.scoped),
+  );
+});
+
+describe("a snoozed chat", { concurrent: false }, () => {
+  const question = {
+    status: "waiting" as const,
+    pendingRuntimeRequest: {
+      id: RuntimeRequestId.make("request:snoozed"),
+      kind: "user_input" as const,
+      createdAt: DateTime.makeUnsafe(NOW),
+    },
+  };
+
+  it.effect("that waits for an answer is back on the phone when it wakes", () =>
+    Effect.gen(function* () {
+      const { relay, currentShell, publications } = yield* makeTestRelay({
+        listCurrentShell: true,
+      });
+      const phases = () => publications.map(({ state }) => state?.phase ?? null);
+      yield* Ref.set(currentShell, shell(question));
+      yield* relay.start();
+      yield* TestClock.adjust("1 second");
+      yield* relay.drain;
+      const snoozedUntil = DateTime.add(yield* DateTime.now, { hours: 1 });
+      yield* Ref.set(currentShell, shell({ ...question, snoozedUntil }));
+      yield* relay.publishThread(THREAD_ID);
+      yield* TestClock.adjust("5 seconds");
+      yield* relay.drain;
+      assert.deepEqual(phases(), ["waiting_for_input", null]);
+
+      // Nothing happens in the chat: it waits.
+      for (let minute = 0; minute < 55; minute += 1) yield* TestClock.adjust("1 minute");
+      yield* relay.drain;
+      assert.deepEqual(phases(), ["waiting_for_input", null]);
+      for (let minute = 0; minute < 6; minute += 1) yield* TestClock.adjust("1 minute");
+      yield* relay.drain;
+      assert.deepEqual(phases(), ["waiting_for_input", null, "waiting_for_input"]);
+      for (let minute = 0; minute < 30; minute += 1) yield* TestClock.adjust("1 minute");
+      yield* relay.drain;
+      assert.equal(publications.length, 3);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("whose agents go on working does not clear its row again and again", () =>
+    Effect.gen(function* () {
+      const { relay, currentShell, publications } = yield* makeTestRelay();
+      const change = Effect.fnUntraced(function* (overrides: Partial<OrchestrationV2ThreadShell>) {
+        yield* Ref.set(currentShell, shell({ updatedAt: yield* DateTime.now, ...overrides }));
+        yield* relay.publishThread(THREAD_ID);
+        yield* TestClock.adjust("5 seconds");
+        yield* relay.drain;
+      });
+      const phases = () => publications.map(({ state }) => state?.phase ?? null);
+      const snoozedUntil = DateTime.add(yield* DateTime.now, { hours: 8 });
+      yield* change({ status: "running" });
+      yield* change({ status: "running", snoozedUntil });
+      assert.deepEqual(phases(), ["running", null]);
+      // Every subagent that starts, moves on or ends is an event of the chat.
+      for (let event = 0; event < 10; event += 1)
+        yield* change({ status: "running", snoozedUntil });
+      assert.deepEqual(phases(), ["running", null]);
+      yield* change({ status: "running" });
+      yield* change({ status: "running", snoozedUntil });
+      assert.deepEqual(phases(), ["running", null, "running", null]);
+    }),
+  );
+
+  it("is told of when it is woken by hand", () => {
+    assert.include(AgentAwarenessRelay.AGENT_AWARENESS_EVENT_TYPES, "thread.unsnoozed");
+    assert.isTrue(
+      AgentAwarenessRelay.shouldPublishAgentAwarenessEvent({ type: "thread.unsnoozed" }),
+    );
+  });
+
+  it.effect("that finished meanwhile does not ring as if it had finished when it is woken", () =>
+    Effect.gen(function* () {
+      const { relay, currentShell, publications } = yield* makeTestRelay();
+      const change = Effect.fnUntraced(function* (overrides: Partial<OrchestrationV2ThreadShell>) {
+        yield* Ref.set(currentShell, shell({ updatedAt: yield* DateTime.now, ...overrides }));
+        yield* relay.publishThread(THREAD_ID);
+        yield* TestClock.adjust("5 seconds");
+        yield* relay.drain;
+      });
+      const snoozedUntil = DateTime.add(yield* DateTime.now, { hours: 8 });
+      yield* change({ status: "running", snoozedUntil });
+      yield* TestClock.adjust("1 minute");
+      const finishedAt = yield* DateTime.now;
+      const finished = {
+        status: "completed" as const,
+        latestRunId: RunId.make("run:snoozed"),
+        latestRunCompletedAt: finishedAt,
+      };
+      yield* change({ ...finished, snoozedUntil });
+      yield* TestClock.adjust("3 hours");
+      // Waking a chat moves its `updatedAt`, which the relay reads as the time of the end.
+      yield* change(finished);
+      assert.equal(publications.at(-1)?.state?.phase, "completed");
+      assert.equal(publications.at(-1)?.state?.updatedAt, DateTime.formatIso(finishedAt));
+    }),
+  );
+});
+
 describe("startup catch-up", { concurrent: false }, () => {
   const link = (secrets: ServerSecretStore.ServerSecretStore["Service"]) =>
     Effect.all(
@@ -1318,6 +1767,44 @@ describe("startup catch-up", { concurrent: false }, () => {
     secrets.set(PUBLISH_AGENT_ACTIVITY_SECRET, new TextEncoder().encode("true"));
   const linkChecks = (secretReads: ReadonlyArray<string>) =>
     secretReads.filter((name) => name === RELAY_URL_SECRET).length;
+
+  it.effect.each([
+    { end: "interrupted", told: null },
+    { end: "completed", told: "completed" },
+  ] as const)(
+    "tells the phone about a chat it shows as working that was $end while no server could say so",
+    ({ end, told }) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.makeUnsafe(NOW)));
+        const before = yield* makeTestRelay();
+        yield* before.relay.publishThread(THREAD_ID);
+        assert.deepEqual(
+          before.publications.map(({ state }) => state?.phase),
+          ["running"],
+        );
+
+        const ended = DateTime.makeUnsafe(NOW);
+        yield* TestClock.adjust("1 minute");
+        const start = Effect.fnUntraced(function* (stored: ReadonlyMap<string, Uint8Array>) {
+          const server = yield* makeTestRelay({ stored });
+          yield* Ref.set(server.currentShell, shell({ status: end, latestRunCompletedAt: ended }));
+          yield* server.relay.start();
+          yield* TestClock.adjust("1 second");
+          yield* server.relay.drain;
+          yield* TestClock.adjust("10 seconds");
+          yield* server.relay.drain;
+          return server;
+        });
+        const after = yield* start(before.stored);
+        assert.deepEqual(
+          after.publications.map(({ state }) => state?.phase ?? null),
+          [told],
+        );
+        // Told once: later starts stay quiet about it.
+        const later = yield* start(after.stored);
+        assert.deepEqual(later.publications, []);
+      }).pipe(Effect.scoped),
+  );
 
   it.effect("checks an unlinked environment once a minute and still catches up once linked", () =>
     Effect.gen(function* () {
@@ -1353,6 +1840,78 @@ describe("startup catch-up", { concurrent: false }, () => {
       yield* relay.requestCatchUp();
       yield* TestClock.adjust("1 second");
       assert.equal(catchUp.shellSnapshotReads, 1);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("says nothing about chats that finished hours before publishing was turned on", () =>
+    Effect.gen(function* () {
+      const { relay, secrets, currentShell, publications } = yield* makeTestRelay({
+        linked: false,
+        listCurrentShell: true,
+      });
+      yield* link(secrets);
+      yield* relay.start();
+      yield* TestClock.adjust("1 minute");
+      const now = yield* DateTime.now;
+      yield* Ref.set(
+        currentShell,
+        shell({ status: "completed", latestRunCompletedAt: now, updatedAt: now }),
+      );
+      yield* TestClock.adjust("5 hours");
+      yield* enablePublishing(secrets);
+      yield* relay.requestCatchUp();
+      // The check itself, then the wait that confirms a finish.
+      yield* TestClock.adjust("1 second");
+      yield* TestClock.adjust("5 seconds");
+      yield* relay.drain;
+      assert.deepStrictEqual(publications, []);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("tells of a chat that finished shortly before publishing was turned on", () =>
+    Effect.gen(function* () {
+      const { relay, secrets, currentShell, publications } = yield* makeTestRelay({
+        linked: false,
+        listCurrentShell: true,
+      });
+      yield* link(secrets);
+      yield* relay.start();
+      yield* TestClock.adjust("1 minute");
+      const now = yield* DateTime.now;
+      yield* Ref.set(
+        currentShell,
+        shell({ status: "completed", latestRunCompletedAt: now, updatedAt: now }),
+      );
+      yield* TestClock.adjust("1 minute");
+      yield* enablePublishing(secrets);
+      yield* relay.requestCatchUp();
+      yield* TestClock.adjust("1 second");
+      yield* TestClock.adjust("5 seconds");
+      yield* relay.drain;
+      assert.deepStrictEqual(
+        publications.map(({ state }) => state?.phase),
+        ["completed"],
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("tells a new link about a chat at work without waiting for its next event", () =>
+    Effect.gen(function* () {
+      const { relay, secrets, publications } = yield* makeTestRelay({ listCurrentShell: true });
+      yield* relay.start();
+      yield* TestClock.adjust("1 second");
+      yield* relay.drain;
+      yield* secrets.set(
+        RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
+        new TextEncoder().encode("credential-2"),
+      );
+      yield* relay.requestCatchUp();
+      yield* TestClock.adjust("1 second");
+      yield* relay.drain;
+      assert.deepStrictEqual(
+        publications.map(({ authorization }) => authorization),
+        ["Bearer credential-1", "Bearer credential-2"],
+      );
     }).pipe(Effect.scoped),
   );
 

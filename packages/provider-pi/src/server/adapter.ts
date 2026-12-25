@@ -75,6 +75,10 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import {
+  isProviderNativeImageAttachment,
+  providerMessageTextWithAttachmentPaths,
+} from "@t3tools/provider-core/server/attachmentPrompt";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -93,6 +97,7 @@ import {
   makeProviderFailure,
   makeProviderRetryTurnItem,
 } from "@t3tools/provider-core/server/failure";
+import { mcpFailureNotice } from "@t3tools/provider-core/server/mcpFailureNotice";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import {
   currentAgentBehavior,
@@ -100,7 +105,9 @@ import {
   SubagentsEnabled,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import {
+  describePiEnd,
   makePiRpcConnection,
+  piExtensionDisplayName,
   findReportedPiModel,
   isAmbiguousPiModel,
   parsePiModelSlug,
@@ -446,6 +453,8 @@ function piGenerationField(turn: Pick<ActivePiTurn, "generation">) {
 
 interface OpenPiSubagent {
   readonly agent: string;
+  /** Step Code's name for the task. */
+  readonly description?: string | undefined;
   readonly task: string;
   readonly model: string | null;
 }
@@ -538,9 +547,11 @@ interface ActivePiTurn {
   activeCompaction: PiCompactionState | null;
   activeProviderRetry: PiProviderRetryState | null;
   failure: ReturnType<typeof makeProviderFailure> | null;
-  /** Native retry can recover its work without accepting a rejected joining prompt. */
+  /** The prompt this turn sent, until Pi reads it: messages sent meanwhile wait behind it. */
+  unreadPrompt: string | undefined;
   /** Pi reads queued steering at the next step boundary in prompt order. */
   readonly unreadSteers: Map<MessageId, { readonly text: string; readonly queued: boolean }>;
+  /** Native retry can recover its work without accepting a rejected joining prompt. */
   rejectedPromptFailure: ReturnType<typeof makeProviderFailure> | null;
   /** Session-tree refs read just before Stop terminates Pi, when no read is possible later. */
   stopTreeRefs?: PiTurnTreeRefs | null;
@@ -592,6 +603,50 @@ function piApprovalRequestKind(title: string, stepCode: boolean): "command" | "f
     (PI_FILE_CHANGE_TOOLS as ReadonlyArray<string>).includes(toolName)
     ? "file-change"
     : "command";
+}
+
+/**
+ * Pi's one report of MCP servers that failed or want a sign-in, as the notices other agents' chats
+ * show. Undefined for any other message, and for a report with a line this build does not know.
+ */
+export function piMcpNotices(
+  message: string,
+  givenServers: ReadonlySet<string>,
+): ReadonlyArray<string> | undefined {
+  const [head, ...lines] = message.split("\n");
+  if (head !== "MCP servers need attention:") return undefined;
+  const notices: Array<string> = [];
+  for (const line of lines) {
+    if (line === "Run /mcp to fix.") continue;
+    const [, name, state] = /^ {2}(.+?): (needs sign-in|failed: .*)$/.exec(line) ?? [];
+    if (name === undefined || state === undefined) return undefined;
+    notices.push(
+      mcpFailureNotice({
+        name,
+        error: state,
+        needsSignIn: state === "needs sign-in",
+        signInCommand: givenServers.has(name) ? undefined : `pi mcp login ${name}`,
+      }),
+    );
+  }
+  return notices;
+}
+
+/**
+ * Step Code asks with the call's internal id, its input clipped to one line of 240 characters and
+ * a note about batches. Shows the whole command or the file instead, and why a dangerous one asks.
+ */
+function stepApprovalPrompt(
+  title: string,
+  message: string | undefined,
+  toolArgs: ReadonlyMap<string, unknown> | undefined,
+): string | undefined {
+  const [, callId, reason, clipped] =
+    /^Call: (\S+)\n(.*?)\n\n(.*)\n\nBatch calls may ask separately\n/su.exec(message ?? "") ?? [];
+  if (callId === undefined) return undefined;
+  const args = toolArgs?.get(callId);
+  const target = recordString(args, "command") ?? recordString(args, "path") ?? clipped;
+  return title.startsWith("Dangerous ") ? `${reason}\n\n${target}` : target;
 }
 
 interface PiThreadState {
@@ -667,6 +722,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const scope = yield* Effect.scope;
       const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
       const mcpSession = yield* mcpSessions.read(input.threadId);
+      const givenMcpServers = new Set(mcpSession?.tools?.servers.map(({ name }) => name));
       // Step Code speaks Pi RPC, but it does not load the Pi extension commands.
       const backgroundCompactionEnabled = stepCode
         ? Effect.succeed(false)
@@ -707,6 +763,15 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         const realCwd = yield* fileSystem.realPath(cwd).pipe(Effect.orElseSucceed(() => cwd));
         return sessionCwd === realCwd;
       });
+      const sessionFileIsGone = (sessionFile: string) =>
+        fileSystem.exists(path.resolve(cwd, sessionFile)).pipe(
+          Effect.map((exists) => !exists),
+          Effect.orElseSucceed(() => false),
+        );
+      // Asked before the spawn: Pi puts an empty session where the file was.
+      const initialSessionGone =
+        input.initialNativeThreadId !== undefined &&
+        (yield* sessionFileIsGone(input.initialNativeThreadId));
       // Spawning on a session from another cwd would skip the handoff fork in registerThread.
       const initialSessionPath =
         !stepCode &&
@@ -1636,7 +1701,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 runId: planBase.runId,
                 nodeId: planBase.nodeId,
                 kind: "proposed_plan",
-                status: "completed",
+                // Waits for the user, who carries it out or asks for changes.
+                status: "active",
                 markdown,
               },
             });
@@ -1755,7 +1821,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         turn: ActivePiTurn,
         toolCallId: string,
         nativeTaskId: string,
-        { agent, task, model }: OpenPiSubagent,
+        { agent, description, task, model }: OpenPiSubagent,
         status: OrchestrationV2Subagent["status"],
         outputText: string,
       ) {
@@ -1790,7 +1856,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             childThreadId: null,
             nativeTaskRef: providerRef(nativeTaskId),
             prompt: task,
-            title: agent,
+            title: description ?? agent,
             model,
             nativeType: agent,
             status,
@@ -1807,7 +1873,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           turnItem: {
             ...baseItemFields(turn, nativeTaskId, startedAt, emittedAt),
             status,
-            title: agent,
+            title: description ?? agent,
             completedAt: finished ? emittedAt : null,
             type: "subagent",
             subagentId,
@@ -1885,7 +1951,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         for (const child of Array.isArray(children) ? children : []) {
           const id = recordString(child, "id");
           const agent = recordString(child, "agent");
-          const status = piAsyncSubagentStatus(recordString(child, "state"));
+          const reported = piAsyncSubagentStatus(recordString(child, "state"));
+          // A chain that ended early leaves its later steps queued. They never start.
+          const status = terminal && reported === "pending" ? "cancelled" : reported;
           if (recordString(child, "kind") !== "step" || !id || !agent || !status) continue;
           if (status === "running" || status === "pending" || status === "waiting") working = true;
           const model = recordString(child, "model") ?? null;
@@ -2028,7 +2096,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 ? "completed"
                 : "running";
           const outputText = piSubagentOutput(result, finished);
-          const member = { agent, task, model: recordString(result, "model") ?? null };
+          const member = {
+            agent,
+            description: recordString(result, "description") || undefined,
+            task,
+            model: recordString(result, "model") ?? null,
+          };
           if (finished) open.delete(nativeTaskId);
           else open.set(nativeTaskId, member);
           yield* publishSubagent(turn, toolCallId, nativeTaskId, member, status, outputText);
@@ -2137,6 +2210,15 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         });
       });
 
+      // Pi connects MCP servers beside the first prompt and reports failures once, often before the
+      // first turn exists, as extensions do with their own when they load. They wait here for it.
+      const heldNotices: Array<{ readonly message: string; readonly notifyType?: string }> = [];
+      const showHeldNotices = Effect.fnUntraced(function* () {
+        if (!threadState?.activeTurn && !threadState?.lastOutput) return;
+        for (const { message, notifyType } of heldNotices.splice(0))
+          yield* emitExtensionOutput(message, notifyType);
+      });
+
       const handleExtensionUiRequest = Effect.fnUntraced(function* (event: PiRpcRecord) {
         const method = recordString(event, "method");
         const nativeRequestId = recordString(event, "id");
@@ -2147,10 +2229,19 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         }
         if (stepCode && method === "setStatus") return;
         if (method === "notify") {
-          return yield* emitExtensionOutput(
-            recordString(event, "message") ?? "",
-            recordString(event, "notifyType") ?? "info",
-          );
+          const mcpNotices = piMcpNotices(recordString(event, "message") ?? "", givenMcpServers);
+          if (mcpNotices !== undefined) {
+            heldNotices.push(...mcpNotices.map((message) => ({ message })));
+            return yield* showHeldNotices();
+          }
+          const message = recordString(event, "message") ?? "";
+          const notifyType = recordString(event, "notifyType") ?? "info";
+          // A greeting before the first turn is dropped; what went wrong waits for it.
+          if (notifyType !== "info") {
+            heldNotices.push({ message, notifyType });
+            return yield* showHeldNotices();
+          }
+          return yield* emitExtensionOutput(message, notifyType);
         }
         if (
           method !== "select" &&
@@ -2236,7 +2327,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           nativeRequestId,
         });
         const nodeId = idAllocator.derive.approvalNode({ requestId });
-        const title = recordString(event, "title") ?? method;
+        const asked = recordString(event, "title") ?? method;
+        const title = stepCode
+          ? asked.replace(/^((?:Approve|Dangerous) \S+) \[.*\]$/u, "$1")
+          : asked;
         const threadId =
           turn?.turnInput.threadId ?? state?.providerThread.appThreadId ?? input.threadId;
         const providerThreadId = state?.providerThread.id ?? null;
@@ -2297,8 +2391,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 ...itemBase,
                 type: "approval_request",
                 requestId,
-                requestKind: piApprovalRequestKind(title, stepCode),
-                prompt: piApprovalPrompt(title, recordString(event, "message")),
+                requestKind: piApprovalRequestKind(asked, stepCode),
+                prompt:
+                  (stepCode
+                    ? stepApprovalPrompt(title, recordString(event, "message"), turn?.toolArgs)
+                    : undefined) ?? piApprovalPrompt(title, recordString(event, "message")),
               }
             : {
                 ...itemBase,
@@ -2657,6 +2754,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         );
       };
 
+      // A steer outdates the settle probe before it. One that starts no run has to ask again.
+      const probeAfterSteer = (turn: ActivePiTurn) =>
+        Effect.suspend(() =>
+          turn.settleWhenIdle && threadState?.activeTurn === turn
+            ? scheduleSettleProbe(turn, true)
+            : Effect.void,
+        );
+
       const stopPendingWake = Effect.fnUntraced(function* (wake: PiWake) {
         if (pendingWake !== wake || threadState !== wake.state || closed) return;
         pendingWake = null;
@@ -2794,6 +2899,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               turn.messageOrdinal += 1;
             }
             if (turn !== null && role === "user") {
+              const text = contentText(recordField(event["message"], "content"));
+              if (turn.unreadPrompt !== undefined && text.startsWith(turn.unreadPrompt)) {
+                turn.unreadPrompt = undefined;
+                return;
+              }
               const first = turn.unreadSteers.entries().next().value;
               if (first !== undefined) {
                 turn.unreadSteers.delete(first[0]);
@@ -2881,13 +2991,17 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                   (turn.usage.reasoningTokens ?? 0) + Math.min(output, reasoning);
             }
             yield* completeOpenStreamItems(turn);
-            if (recordString(message, "stopReason") === "error" && turn.failure === null) {
-              turn.failure = makeProviderFailure({
+            const stopReason = recordString(message, "stopReason");
+            if (stopReason === "error") {
+              turn.failure ??= makeProviderFailure({
                 message:
                   recordString(message, "errorMessage") ??
                   `${flavor.label} reported a model error.`,
                 class: "provider_error",
               });
+            } else if (stopReason !== undefined && stopReason !== "aborted") {
+              // Pi goes on with a queued message after an error, so an answer means it recovered.
+              turn.failure = null;
             }
             // Some providers stream zero usage and report it only on the finished message, whose
             // totalTokens is the context Pi compares to its compaction point.
@@ -3044,7 +3158,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               return;
             }
             const failure = makeProviderFailure({
-              message: recordString(event, "finalError") ?? "Pi auto-retry failed.",
+              message: recordString(event, "finalError") ?? "Pi tried again, but that failed too.",
               class: "provider_error",
               retryable: false,
             });
@@ -3162,6 +3276,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             if (event["success"] === true) {
               if (responseTurn !== null && pendingPrompt?.messageId !== undefined) {
                 yield* queuedSteer(responseTurn, pendingPrompt.messageId, event["data"]);
+                yield* probeAfterSteer(responseTurn);
               }
               // Deferred success ack. Command-only prompts (pure extension
               // slash commands) never start an agent run and never emit
@@ -3171,7 +3286,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               if (
                 pendingPrompt?.kind === "turn_start" &&
                 responseTurn !== null &&
-                ((responseTurn.promptMayBeCommandOnly && !responseTurn.sawAgentActivity) ||
+                (((responseTurn.promptMayBeCommandOnly ||
+                  // An extension's `input` hook can answer any prompt itself.
+                  recordString(event["data"], "disposition") === "handled") &&
+                  !responseTurn.sawAgentActivity) ||
                   (responseTurn.adoptedWake &&
                     (responseTurn.settleWhenIdle || responseTurn.promptMayBeCommandOnly)))
               ) {
@@ -3181,11 +3299,15 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             }
             if (event["success"] !== false) return;
             if (command === "steer" || pendingPrompt?.kind === "steer") {
-              if (pendingPrompt?.messageId !== undefined)
-                responseTurn?.unreadSteers.delete(pendingPrompt.messageId);
               // A rejected steer only means that one message was refused. The
               // turn it was aimed at is still running on Pi, so terminalizing
               // here would report a failure while output keeps streaming.
+              // Left unread, the chat sends the message again after this turn.
+              if (responseTurn !== null && pendingPrompt?.messageId !== undefined) {
+                yield* markSteerQueued(responseTurn, pendingPrompt.messageId);
+                responseTurn.unreadSteers.delete(pendingPrompt.messageId);
+                yield* probeAfterSteer(responseTurn);
+              }
               yield* Effect.logWarning("Pi rejected a steer message.", {
                 errorLength: recordString(event, "error")?.length,
               });
@@ -3270,9 +3392,24 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             }
             if (
               recordField(data, "isStreaming") !== true &&
-              recordField(data, "isCompacting") !== true &&
-              (recordNumber(data, "pendingMessageCount") ?? 0) === 0
+              recordField(data, "isCompacting") !== true
             ) {
+              if ((recordNumber(data, "pendingMessageCount") ?? 0) > 0) {
+                if (!settleAfterAgentActivity) return;
+                if (attempt < SETTLE_PROBE_MAX_ATTEMPTS) {
+                  yield* Effect.sleep(SETTLE_PROBE_RETRY_DELAY).pipe(
+                    Effect.andThen(scheduleSettleProbe(turn, true, attempt + 1)),
+                    Effect.forkIn(scope),
+                  );
+                  return;
+                }
+                // An extension's `ctx.abort()` stops the run and keeps the queue, which Pi would
+                // read at the next prompt. Left unread, the chat sends those messages again.
+                yield* request({ type: "clear_queue" }, 2_000).pipe(Effect.ignore);
+                for (const messageId of turn.unreadSteers.keys())
+                  yield* markSteerQueued(turn, messageId);
+                turn.unreadSteers.clear();
+              }
               turn.settleWhenIdle = false;
               if (state === null) return;
               adoptLiveSessionFile(state, data);
@@ -3343,12 +3480,13 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 );
               pendingWake = null;
               const interrupted = state?.activeTurn?.interrupted === true;
+              const ended = describePiEnd(flavor.label, Cause.squash(cause));
               if (state?.activeTurn != null) {
                 state.activeTurn.failure = interrupted
                   ? null
                   : makeProviderFailure({
                       cause,
-                      message: `${flavor.label} process exited unexpectedly.`,
+                      message: ended,
                       class: "transport_error",
                     });
                 yield* finalizeTurn(state, true);
@@ -3364,9 +3502,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               } else {
                 yield* updateProviderSession(
                   "error",
-                  interrupted
-                    ? `${flavor.label} process was stopped.`
-                    : `${flavor.label} process exited unexpectedly.`,
+                  interrupted ? `${flavor.label} process was stopped.` : ended,
                 );
                 yield* Queue.fail(
                   events,
@@ -3485,7 +3621,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             const disposition = recordString(result, "disposition");
             if (disposition !== undefined && disposition !== "handled") {
               return yield* protocolError(
-                "T3 Code's Pi extension did not take the prepared compaction",
+                "SSHCode's Pi extension did not take the prepared compaction",
               );
             }
             if (payload === undefined) preparedMayBeInstalled = false;
@@ -4075,7 +4211,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             parsePiModelSlug(slug, stepCode ? flavor.defaultProvider : undefined);
           if (parsed === null) {
             return yield* protocolError(
-              `${flavor.label} model '${modelSelection.model}' must use provider/model format`,
+              `${flavor.label} model '${modelSelection.model}' has no provider in its name. Pick another model`,
             );
           }
           const selectedModel = yield* request(
@@ -4156,22 +4292,23 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         attachments: ReadonlyArray<ChatAttachment>,
       ) {
         const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
-        const extraLines: Array<string> = [];
         for (const attachment of attachments) {
+          // Pi hands an image to the model as it is, and a model refuses SVG, TIFF or HEIC.
+          if (!isProviderNativeImageAttachment(attachment)) continue;
           const path = host.resolveAttachmentPath(attachment);
           if (path === null) continue;
-          if (attachment.mimeType.startsWith("image/")) {
-            const bytes = yield* fileSystem.readFile(path);
-            images.push({
-              type: "image",
-              data: Buffer.from(bytes).toString("base64"),
-              mimeType: attachment.mimeType,
-            });
-          } else {
-            extraLines.push(`[Attachment saved at ${path}]`);
-          }
+          const bytes = yield* fileSystem.readFile(path);
+          images.push({
+            type: "image",
+            data: Buffer.from(bytes).toString("base64"),
+            mimeType: attachment.mimeType,
+          });
         }
-        const message = extraLines.length === 0 ? text : `${text}\n\n${extraLines.join("\n")}`;
+        const message = providerMessageTextWithAttachmentPaths({
+          text,
+          attachments,
+          resolveAttachmentPath: host.resolveAttachmentPath,
+        });
         return { message, images };
       });
 
@@ -4233,12 +4370,26 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             ),
           ),
         resumeThread: (threadInput) =>
-          registerThread({
-            threadId:
-              threadInput.threadId ?? threadInput.providerThread.appThreadId ?? input.threadId,
-            modelSelection: threadInput.modelSelection ?? input.modelSelection,
-            runtimePolicy: threadInput.runtimePolicy ?? input.runtimePolicy,
-            existingProviderThread: threadInput.providerThread,
+          Effect.gen(function* () {
+            const { nativeThreadRef, nativeConversationHeadRef } = threadInput.providerThread;
+            const sessionFile = nativeThreadRef?.nativeId;
+            // Pi opens a file that is gone as an empty session. A chat it has answered in would go
+            // on there without its memory; refused, it gets its history as text instead.
+            if (
+              sessionFile != null &&
+              nativeConversationHeadRef != null &&
+              threadState?.providerThread.nativeThreadRef?.nativeId !== sessionFile &&
+              ((initialSessionGone && sessionFile === input.initialNativeThreadId) ||
+                (yield* sessionFileIsGone(sessionFile)))
+            )
+              return yield* protocolError(`${flavor.label}'s record of this chat is gone`);
+            return yield* registerThread({
+              threadId:
+                threadInput.threadId ?? threadInput.providerThread.appThreadId ?? input.threadId,
+              modelSelection: threadInput.modelSelection ?? input.modelSelection,
+              runtimePolicy: threadInput.runtimePolicy ?? input.runtimePolicy,
+              existingProviderThread: threadInput.providerThread,
+            });
           }).pipe(
             Effect.mapError(
               (cause) =>
@@ -4394,6 +4545,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               activeCompaction: null,
               activeProviderRetry: null,
               failure: null,
+              unreadPrompt: payload?.message,
               unreadSteers: new Map(),
               rejectedPromptFailure: null,
             };
@@ -4454,6 +4606,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 threadId: turnInput.threadId,
                 providerTurn,
               });
+              yield* showHeldNotices();
               if (notice && !reportedEfforts.has(notice)) {
                 const id = `${syntheticNativeTurnId}:thinking-fallback`;
                 yield* emitItemNode(activeTurn, id, "system", "completed", startedAt, startedAt);
@@ -4557,13 +4710,20 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                     ...(payload.images.length === 0 ? {} : { images: payload.images }),
                   };
                   if (!payload.message.trimStart().startsWith("/")) {
-                    const reply = yield* connection.beginRequest(prompt, PI_REQUEST_TIMEOUT_MS);
+                    // Its own scope: Pi may answer after this call has stopped waiting.
+                    const requestScope = yield* Scope.fork(scope);
+                    const reply = yield* connection
+                      .beginRequest(prompt, Infinity)
+                      .pipe(Scope.provide(requestScope));
                     turn.unreadSteers.set(steerInput.message.messageId, {
                       text: payload.message,
                       queued: false,
                     });
                     turn.settleProbeGeneration += 1;
-                    return reply;
+                    return yield* reply.pipe(
+                      Effect.ensuring(Scope.close(requestScope, Exit.void)),
+                      Effect.forkIn(scope),
+                    );
                   }
                   yield* connection.send(prompt);
                   turn.unreadSteers.set(steerInput.message.messageId, {
@@ -4580,29 +4740,40 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               }),
             );
             if (reply) {
-              const data = yield* reply.pipe(
-                Effect.onError(() =>
-                  Effect.sync(() => {
-                    turn.unreadSteers.delete(steerInput.message.messageId);
-                  }),
-                ),
+              const { messageId } = steerInput.message;
+              const whileActive = (update: Effect.Effect<void>) =>
+                sessionEventPermit.withPermits(1)(
+                  Effect.suspend(() => (threadState?.activeTurn === turn ? update : Effect.void)),
+                );
+              const data = yield* Fiber.join(reply).pipe(
+                Effect.timeoutOption(Duration.millis(PI_REQUEST_TIMEOUT_MS)),
+                Effect.onError(() => Effect.sync(() => turn.unreadSteers.delete(messageId))),
+                Effect.ensuring(probeAfterSteer(turn)),
                 Effect.catchIf(
                   (error) => error._tag === "PiRpcError" && error.operation === "prompt",
-                  () =>
-                    Effect.fail(
-                      new ProviderAdapter.ProviderAdapterSteerRunUnsupportedError({
-                        driver,
-                        providerThreadId: steerInput.providerThread.id,
-                      }),
-                    ),
+                  () => Effect.fail(handBack),
                 ),
               );
-              yield* sessionEventPermit.withPermits(1)(
-                Effect.suspend(() =>
-                  threadState?.activeTurn === turn
-                    ? queuedSteer(turn, steerInput.message.messageId, data)
-                    : Effect.void,
+              if (Option.isSome(data))
+                return yield* whileActive(queuedSteer(turn, messageId, data.value));
+              // Pi has the line and still takes it, as after an extension's slow `input` hook.
+              // Failing now would make the chat send the message again, so it only stays unread.
+              yield* whileActive(markSteerQueued(turn, messageId));
+              yield* Fiber.await(reply).pipe(
+                Effect.flatMap((answer) =>
+                  whileActive(
+                    Effect.gen(function* () {
+                      const disposition = Exit.isSuccess(answer)
+                        ? (recordString(answer.value, "disposition") ?? "queued")
+                        : "refused";
+                      if (disposition === "queued" || !turn.unreadSteers.delete(messageId)) return;
+                      if (disposition !== "refused")
+                        yield* emitSteerStatus(turn, messageId, "completed");
+                      yield* probeAfterSteer(turn);
+                    }),
+                  ),
                 ),
+                Effect.forkIn(scope),
               );
             }
           }).pipe(
@@ -5392,7 +5563,8 @@ function piAsyncSubagentStatus(
     case "running":
       return "running";
     case "paused":
-      return "waiting";
+      // The run has ended; only a new request resumes it.
+      return "idle";
     case "complete":
     case "partial":
       return "completed";
@@ -5668,21 +5840,13 @@ function piSubagentOutput(result: unknown, finished: boolean): string {
     if (failure !== undefined && failure.length > 0) return failure;
   }
   const messages = recordField(result, "messages");
-  if (!Array.isArray(messages)) return "";
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
+  for (const message of Array.isArray(messages) ? messages.toReversed() : []) {
     if (recordString(message, "role") !== "assistant") continue;
     const text = contentText(recordField(message, "content"));
     if (text.length > 0) return text;
   }
-  return "";
-}
-
-function piExtensionDisplayName(extensionPath: string | undefined): string {
-  if (extensionPath === undefined) return "Pi extension";
-  const normalized = extensionPath.replace(/\\/g, "/").replace(/\/+$/, "");
-  const name = normalized.slice(normalized.lastIndexOf("/") + 1).replace(/\.[^.]+$/, "");
-  return name.length === 0 ? "Pi extension" : name;
+  // Step Code (0.3) leaves `messages` empty.
+  return recordString(result, "activeText") ?? "";
 }
 
 function piThreadSnapshot(

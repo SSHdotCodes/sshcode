@@ -1,5 +1,6 @@
 import { splitPromptIntoComposerSegments } from "./composer-editor-mentions";
 import type { ThreadContextRecord, UserInputQuestion } from "@t3tools/contracts";
+import { stripInlineContextReferences } from "./lib/composerContextReferences";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 
@@ -24,6 +25,8 @@ export function projectPendingUserInputAnswer(
 export interface PendingUserInputDraftAnswer {
   selectedOptionValues?: string[];
   customAnswer?: string;
+  /** Typed text an option took the place of. It goes to the chat's draft once the question ends. */
+  displacedAnswers?: ReadonlyArray<string>;
   /** A pre-existing composer must retain its editor instance, selection and formatting. */
   keepComposerEditor?: boolean;
   attachmentCount?: number;
@@ -114,6 +117,7 @@ export function setPendingUserInputCustomAnswer(
 
   return {
     ...(draft?.keepComposerEditor ? { keepComposerEditor: true } : {}),
+    ...(draft?.displacedAnswers ? { displacedAnswers: draft.displacedAnswers } : {}),
     customAnswer,
     ...(selectedOptionValues && selectedOptionValues.length > 0 ? { selectedOptionValues } : {}),
   };
@@ -160,9 +164,35 @@ export function pendingUserInputAnswersForSend(
   );
 }
 
+/**
+ * Whether the chat's draft shows an answer that was just sent. A code comment or page element
+ * added to the chat meanwhile has its chip in the draft but not in the answer.
+ */
+export function promptHoldsSentAnswer(
+  prompt: string,
+  answers: Readonly<Record<string, unknown>>,
+): boolean {
+  const words = (text: unknown) =>
+    typeof text === "string" ? stripInlineContextReferences(text).trim() : null;
+  return Object.values(answers)
+    .flat()
+    .some((answer) => words(answer) === words(prompt));
+}
+
+/** Whether `prompt` has these words as paragraphs of its own. Chips count only without words. */
+export function holdsText(prompt: string, text: string): boolean {
+  if (!stripInlineContextReferences(text).trim()) return prompt.includes(text.trim());
+  const paragraphs = (value: string) => `\n\n${stripInlineContextReferences(value).trim()}\n\n`;
+  return paragraphs(prompt).includes(paragraphs(text));
+}
+
 /** Answers carry text; retain chips and their normal-draft payloads for a later message. */
 export function promptAfterPendingUserInputSubmit(prompt: string, submitted: string): string {
-  if (prompt !== submitted) return prompt;
+  // Compared by words: a code comment added while the answer was on its way is one more chip.
+  if (
+    stripInlineContextReferences(prompt).trim() !== stripInlineContextReferences(submitted).trim()
+  )
+    return prompt;
   const chips = splitPromptIntoComposerSegments(prompt)
     .filter((segment) => segment.type !== "text" && segment.type !== "github-link")
     .map((segment) => segment.source);
@@ -189,9 +219,16 @@ export function togglePendingUserInputOptionSelection(
     };
   }
 
+  const typed = draft?.customAnswer ?? "";
+  // The same text comes back with undo, so it can be displaced twice.
+  const displacedAnswers = [
+    ...(draft?.displacedAnswers ?? []).filter((earlier) => !holdsText(typed, earlier)),
+    ...(typed.trim() ? [typed] : []),
+  ];
   return {
     customAnswer: "",
     selectedOptionValues: [optionValue],
+    ...(displacedAnswers.length > 0 ? { displacedAnswers } : {}),
   };
 }
 

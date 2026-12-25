@@ -12,6 +12,7 @@ import {
   modelRankingFamily,
   modelRankingSelectionKey,
 } from "@t3tools/shared/modelRankings";
+import { billsPerToken } from "@t3tools/shared/subscriptionPlans";
 
 import { heldAsBackup } from "./accountAvailability.ts";
 import { accountRefusal } from "./accountRefusal.ts";
@@ -53,7 +54,7 @@ export function preferSiblingAccount(input: {
         heldAsBackup(account, pool, input.now, input.model) === undefined,
     ),
     { instanceId: current.instanceId, model: input.model, options: input.options },
-    { now: input.now, accepts: input.accepts },
+    { now: input.now, accepts: input.accepts, askedRefuses: input.limitReached },
   );
   if (pick === null) return undefined;
   const asked = pick.standings.find((entry) => entry.instanceId === current.instanceId);
@@ -95,17 +96,14 @@ export function preferSiblingAccount(input: {
 }
 
 /** By the name or id of a registry agent, such as `acpRegistry_devin`. */
-const isAgent = ({ displayName, instanceId }: ServerProvider, name: "devin" | "hermes") =>
+const isDevin = ({ displayName, instanceId }: ServerProvider) =>
   `${displayName ?? ""} ${instanceId}`
     .toLowerCase()
     .split(/[^a-z]+/)
-    .includes(name);
+    .includes("devin");
 /** Routes that carry other makers' models only while the maker's own plans are out. */
 const isOverflow = (provider: ServerProvider) =>
-  provider.driver === "antigravity" || isAgent(provider, "devin");
-/** Billed per token, not another plan of the user's. */
-const isPerToken = (provider: ServerProvider) =>
-  provider.driver === "opencode" || provider.driver === "pi" || isAgent(provider, "hermes");
+  provider.driver === "antigravity" || isDevin(provider);
 
 /**
  * The user's other plans that can run `model` now, as one sentence for the agent whose account
@@ -140,7 +138,7 @@ export function otherPlanNote(input: {
       (candidate.driver === provider.driver &&
         group !== undefined &&
         group === provider.continuation?.groupKey) ||
-      isPerToken(candidate)
+      billsPerToken(candidate)
     )
       return [];
     const slugs = candidate.models

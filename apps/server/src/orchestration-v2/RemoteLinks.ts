@@ -96,7 +96,7 @@ export function remoteEndedNotice(peerName: string, reason: ThreadLinkRemoteEnde
   const peer = `“${linkPeerTitle(peerName)}”`;
   switch (reason) {
     case "encryption":
-      return `Link with ${peer} ended: this Mac now requires end-to-end encryption`;
+      return `Link with ${peer} ended: this computer now requires end-to-end encryption`;
     case "peer-encryption":
       return `Link with ${peer} ended: the other computer now requires end-to-end encryption`;
     case "peer-unlinked":
@@ -153,7 +153,7 @@ export function remoteRefusalNotice(peerName: string, reason: string) {
     case "size":
       return `${peer} refused a message: too long`;
     case "busy":
-      return `${peer} has too many messages waiting for review. Yours go out once there is room.`;
+      return `${peer} can’t take messages right now. Yours go out by themselves once it can.`;
     case "version":
       return "The other SSHCode is too old for linking.";
     default:

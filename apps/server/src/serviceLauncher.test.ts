@@ -173,48 +173,54 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
     }),
   );
 
-  it.effect("a fresh launcher clears a restart deferred by sshcode update", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-restart-" });
-      const statePath = path.join(root, "runtime", "service-state.json");
-      const restartPending = path.join(root, "runtime", SERVICE_RESTART_PENDING_FILE);
-      yield* writeFakeRuntime(
-        fs,
-        path,
-        path.join(root, "runtime", "versions", "1.0.0"),
-        "setInterval(() => {}, 1_000);\n",
-      );
-      yield* Effect.promise(() =>
-        writeServiceState(statePath, {
-          protocol: SERVICE_LAUNCHER_PROTOCOL,
-          activeVersion: "1.0.0",
-        }),
-      );
-      const run = () =>
-        Effect.gen(function* () {
-          const launcher = makeLauncher(
-            root,
-            yield* Effect.promise(() => readServiceState(statePath)),
-          );
-          const running = launcher.run();
-          yield* Effect.promise(() => launcher.stop("SIGTERM"));
-          yield* Effect.promise(() => running);
-        });
+  it.effect(
+    "a fresh launcher clears an earlier stop and a restart deferred by sshcode update",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-restart-" });
+        const statePath = path.join(root, "runtime", "service-state.json");
+        const restartPending = path.join(root, "runtime", SERVICE_RESTART_PENDING_FILE);
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(root, "runtime", "versions", "1.0.0"),
+          "setInterval(() => {}, 1_000);\n",
+        );
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
+          }),
+        );
+        const stopMarker = path.join(root, "runtime", SERVICE_STOP_MARKER_FILE);
+        const run = () =>
+          Effect.gen(function* () {
+            const launcher = makeLauncher(
+              root,
+              yield* Effect.promise(() => readServiceState(statePath)),
+            );
+            // Left by the stop before this start.
+            yield* fs.writeFileString(stopMarker, "");
+            const running = launcher.run();
+            assert.isFalse(yield* fs.exists(stopMarker));
+            yield* Effect.promise(() => launcher.stop("SIGTERM"));
+            yield* Effect.promise(() => running);
+          });
 
-      // A launcher that is still the old version leaves a marker that waits
-      // for a newer one.
-      yield* fs.writeFileString(restartPending, "1.0.1\n");
-      yield* run();
-      assert.isTrue(yield* fs.exists(restartPending));
+        // A launcher that is still the old version leaves a marker that waits
+        // for a newer one.
+        yield* fs.writeFileString(restartPending, "1.0.1\n");
+        yield* run();
+        assert.isTrue(yield* fs.exists(restartPending));
 
-      // Whoever restarted the service, the launcher now runs what the unit
-      // names, so the deferred-restart marker is gone.
-      yield* fs.writeFileString(restartPending, "1.0.0\n");
-      yield* run();
-      assert.isFalse(yield* fs.exists(restartPending));
-    }),
+        // Whoever restarted the service, the launcher now runs what the unit
+        // names, so the deferred-restart marker is gone.
+        yield* fs.writeFileString(restartPending, "1.0.0\n");
+        yield* run();
+        assert.isFalse(yield* fs.exists(restartPending));
+      }),
   );
 
   it.effect("stays idle instead of exiting when another server owns the SSHCode home", () =>
@@ -275,8 +281,9 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
           activeVersion: "1.0.0",
         }),
       );
-      let freeBytes = 1024;
+      let freeBytes = 3.5 * 1024 ** 2;
       let waits = 0;
+      let log = "";
       yield* Effect.acquireRelease(
         Effect.sync(() => {
           vi.useFakeTimers({
@@ -284,6 +291,7 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
           });
           return vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
             if (String(chunk).includes("Waiting for free space")) waits += 1;
+            log += String(chunk);
             return true;
           });
         }),
@@ -308,6 +316,10 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
 
       // Startup on a full disk waits rather than spawning a server that would crash.
       yield* Effect.promise(() => vi.waitFor(() => assert.equal(waits, 1)));
+      assert.include(
+        log,
+        "needs at least 64 MB of free disk space to start, and only 3 MB is free",
+      );
       assert.equal(spawnedChildren.length, spawnedBefore);
       yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
       assert.equal(spawnedChildren.length, spawnedBefore);
@@ -331,6 +343,165 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
 
       yield* Effect.promise(() => launcher.stop("SIGTERM"));
       yield* Effect.promise(() => running);
+    }),
+  );
+
+  // Putting the old database back is what frees the space: waiting for somebody to
+  // free it would leave this computer unreachable after its own update.
+  it.effect("rolls back a trial that filled the disk without waiting for free space", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-trial-full-" });
+      const statePath = path.join(root, "runtime", "service-state.json");
+      const databasePath = path.join(root, "userdata", "state.sqlite");
+      yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+      yield* fs.writeFileString(databasePath, "before trial");
+      const childSource = `
+import { writeFileSync } from "node:fs";
+const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
+if (context.update?.status === "pending") {
+  writeFileSync(context.update.dbPath + "-wal", "x".repeat(100_000));
+  process.exit(1);
+}
+process.exit(0);
+`;
+      for (const version of ["1.0.0", "1.1.0"]) {
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(root, "runtime", "versions", version),
+          childSource,
+        );
+      }
+      const pending = {
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        activeVersion: "1.0.0",
+        update: {
+          id: "update-1",
+          fromVersion: "1.0.0",
+          targetVersion: "1.1.0",
+          dbPath: databasePath,
+          status: "pending",
+        },
+      } as const;
+      yield* Effect.promise(() => writeServiceState(statePath, pending));
+      const waited = Promise.withResolvers<"waits">();
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+            if (String(chunk).includes("Waiting for free space")) waited.resolve("waits");
+            return true;
+          }),
+        ),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      );
+      const { statSync } = yield* Effect.promise(() => import("node:fs"));
+      const launcher = makeLauncher(root, pending, {
+        // What the trial wrote is what fills the disk.
+        readStartFreeBytes: async () =>
+          (statSync(`${databasePath}-wal`, { throwIfNoEntry: false })?.size ?? 0) > 0
+            ? 1024
+            : 1024 ** 3,
+      });
+      const running = launcher.run().then(
+        () => "ended" as const,
+        () => "ended" as const,
+      );
+      // The run ends once the old version, back in place, exits on its own.
+      const outcome = yield* Effect.promise(() => Promise.race([running, waited.promise]));
+      if (outcome === "waits") yield* Effect.promise(() => launcher.stop("SIGTERM"));
+
+      assert.equal(outcome, "ended");
+      const state = yield* Effect.promise(() => readServiceState(statePath));
+      assert.equal(state.update?.status, "rolled-back");
+      assert.equal(yield* fs.readFileString(databasePath), "before trial");
+    }),
+  );
+
+  it.effect("tries a rollback again once there is space when a full disk stopped it", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-rollback-full-" });
+      const statePath = path.join(root, "runtime", "service-state.json");
+      const databasePath = path.join(root, "userdata", "state.sqlite");
+      yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+      yield* fs.writeFileString(databasePath, "before trial");
+      const childSource = `
+import { chmodSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
+if (context.update?.status !== "pending") process.exit(0);
+writeFileSync(context.update.dbPath, "after trial");
+// A Mac clones the backup over the file, for which the folder has to be writable.
+chmodSync(context.update.dbPath, 0o400);
+chmodSync(dirname(context.update.dbPath), 0o500);
+process.exit(1);
+`;
+      for (const version of ["1.0.0", "1.1.0"]) {
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(root, "runtime", "versions", version),
+          childSource,
+        );
+      }
+      const pending = {
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        activeVersion: "1.0.0",
+        update: {
+          id: "update-1",
+          fromVersion: "1.0.0",
+          targetVersion: "1.1.0",
+          dbPath: databasePath,
+          status: "pending",
+        },
+      } as const;
+      yield* Effect.promise(() => writeServiceState(statePath, pending));
+      const waits = Promise.withResolvers<void>();
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          vi.useFakeTimers({
+            toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"],
+          });
+          return vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+            if (String(chunk).includes("Waiting for free space")) waits.resolve();
+            return true;
+          });
+        }),
+        (spy) =>
+          Effect.sync(() => {
+            spy.mockRestore();
+            vi.useRealTimers();
+          }),
+      );
+      const { statSync } = yield* Effect.promise(() => import("node:fs"));
+      const launcher = makeLauncher(root, pending, {
+        // The trial leaves a database that cannot be written, as on a full disk.
+        readStartFreeBytes: async () =>
+          (statSync(databasePath).mode & 0o200) === 0 ? 1024 : 1024 ** 3,
+      });
+      const running = launcher.run().then(
+        () => "ended",
+        () => "ended",
+      );
+      assert.isUndefined(
+        yield* Effect.promise(() => Promise.race([waits.promise, running])),
+        "it waits instead of ending",
+      );
+      assert.equal(
+        (yield* Effect.promise(() => readServiceState(statePath))).update?.status,
+        "pending",
+      );
+
+      yield* fs.chmod(path.dirname(databasePath), 0o700);
+      yield* fs.chmod(databasePath, 0o600);
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
+      yield* Effect.promise(() => running);
+      const state = yield* Effect.promise(() => readServiceState(statePath));
+      assert.equal(state.update?.status, "rolled-back");
+      assert.equal(yield* fs.readFileString(databasePath), "before trial");
     }),
   );
 
@@ -358,9 +529,12 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
       const stopping = launcher.stop("SIGTERM");
       // An explicit stop leaves the marker that tells a child shutting down
       // mid-update that no replacement server is coming. It is present as
-      // soon as stop() returns its promise, before queued transitions run.
-      assert.isTrue(yield* fs.exists(path.join(root, "runtime", SERVICE_STOP_MARKER_FILE)));
+      // soon as stop() returns its promise, before queued transitions run, and
+      // stays: starting up only removes the marker of an earlier stop.
+      const marker = path.join(root, "runtime", SERVICE_STOP_MARKER_FILE);
+      assert.isTrue(yield* fs.exists(marker));
       yield* Effect.promise(() => stopping);
+      assert.isTrue(yield* fs.exists(marker));
       yield* Effect.promise(() => running);
     }),
   );
@@ -888,7 +1062,8 @@ setInterval(() => {}, 1_000);
         ),
       );
 
-      assert.include(failure.message, "Active child exited unexpectedly (3)");
+      // Said of every server that ends by itself, also one that ran for weeks.
+      assert.include(failure.message, "SSHCode's server stopped by itself (3)");
       const state = yield* Effect.promise(() => readServiceState(statePath));
       assert.equal(state.activeVersion, "1.0.0");
       assert.isUndefined(state.update);

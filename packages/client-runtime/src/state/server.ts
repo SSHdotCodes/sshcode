@@ -38,12 +38,14 @@ import {
   createEnvironmentRpcSubscriptionAtomFamily,
   createEnvironmentSubscriptionAtomFamily,
   createRuntimeCommand,
+  failWhenConnectionDrops,
   provideRpcPermissions,
   scheduleAtomCommandEffect,
 } from "./runtime.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { publishSharedSkillsCatalog } from "../providerSkills.ts";
+import { failureMessage } from "../errors/plainFailure.ts";
 import { safeErrorLogAttributes } from "../errors/safeLog.ts";
 import * as Persistence from "../platform/persistence.ts";
 import { runCachePersistence } from "./cachePersistence.ts";
@@ -146,7 +148,7 @@ export class ServerUpdateResumeTimeoutError extends Schema.TaggedError<ServerUpd
   },
 ) {
   override get message(): string {
-    return `The server did not resume on sshcode@${this.targetVersion}.`;
+    return `The computer did not come back with version ${this.targetVersion}. Check that it is on and online.`;
   }
 }
 
@@ -157,9 +159,19 @@ export class ServerUpdateProgressIncompleteError extends Schema.TaggedError<Serv
   },
 ) {
   override get message(): string {
-    return `The sshcode@${this.targetVersion} update ended before the server accepted the restart.`;
+    return `The computer did not restart into ${this.targetVersion}. Update again.`;
   }
 }
+
+/** The service launcher's codes for an update it took back, in words. */
+const UPDATE_END_REASONS: Readonly<Record<string, string>> = {
+  "candidate-exited": "the new version stopped while starting",
+  "candidate-start-failed": "the new version could not start",
+  "db-backup-failed": "its data could not be backed up first",
+  "prepared-timeout": "the new version took too long to start",
+  "state-dir-owned": "another SSHCode there uses the same data",
+  "target-runtime-missing": "the download was missing",
+};
 
 export class ServerUpdateTerminalError extends Schema.TaggedError<ServerUpdateTerminalError>()(
   "ServerUpdateTerminalError",
@@ -170,7 +182,10 @@ export class ServerUpdateTerminalError extends Schema.TaggedError<ServerUpdateTe
   },
 ) {
   override get message(): string {
-    return this.reason ?? `The sshcode@${this.targetVersion} update ${this.status}.`;
+    const failed = `The update to ${this.targetVersion} did not work`;
+    if (this.reason === undefined) return `${failed}.`;
+    const why = UPDATE_END_REASONS[this.reason.split(":")[0]!];
+    return `${failed}${why === undefined ? "" : `: ${why}`}. The computer is back on the version before.`;
   }
 }
 
@@ -215,9 +230,7 @@ export function validateServerUpdateReadyEvent(
     new ServerUpdateTerminalError({
       targetVersion: result.targetVersion,
       status: outcome?.status ?? "failed",
-      reason:
-        outcome?.reason ??
-        "The service launcher resumed without committing the requested server version.",
+      ...(outcome?.reason === undefined ? {} : { reason: outcome.reason }),
     }),
   );
 }
@@ -366,7 +379,7 @@ export function serverUpdateStateForServerVersion(
 }
 
 export function serverUpdateFailureMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "Server update failed.";
+  return failureMessage(error, "The update failed.");
 }
 
 function isRpcSocketError(error: unknown): boolean {
@@ -450,6 +463,25 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
     );
     const persistence = yield* Queue.sliding<ServerConfig>(1);
     const pendingPersistence = yield* Ref.make<Option.Option<ServerConfig>>(Option.none());
+    // The session saves a digest as soon as it arrives, up to ten seconds before the settings it
+    // stands for are written. An app closed in between would claim settings it never saved and
+    // keep showing the old ones, so the saved digest is taken back until they are.
+    const cursors = yield* Persistence.BootSyncCursorStore;
+    let withheldDigest: string | undefined;
+    const withholdDigest = Effect.suspend(() => {
+      const digest = cursors.readSync(environmentId)?.serverConfigDigest;
+      if (!digest) return Effect.void;
+      withheldDigest = digest;
+      return cursors.save(environmentId, { serverConfigDigest: "" });
+    });
+    const releaseDigest = Effect.suspend(() => {
+      const digest = withheldDigest;
+      withheldDigest = undefined;
+      // Anything else was saved since, or forgotten with the computer.
+      return digest === undefined || cursors.readSync(environmentId)?.serverConfigDigest !== ""
+        ? Effect.void
+        : cursors.save(environmentId, { serverConfigDigest: digest });
+    });
 
     const persist = Effect.fn("EnvironmentServerConfigState.persist")(function* (
       config: ServerConfig,
@@ -471,12 +503,15 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
     const persistPending = Effect.fn("EnvironmentServerConfigState.persistPending")(function* (
       config: ServerConfig,
     ) {
-      if (!(yield* persist(config))) {
+      if (supervisor.isRemoved?.() === true || !(yield* persist(config))) {
         return;
       }
-      yield* Ref.update(pendingPersistence, (pending) =>
-        Option.isSome(pending) && pending.value === config ? Option.none() : pending,
+      const settled = yield* Ref.modify(pendingPersistence, (pending) =>
+        Option.isSome(pending) && pending.value === config
+          ? [true, Option.none()]
+          : [false, pending],
       );
+      if (settled) yield* releaseDigest;
     });
 
     yield* Effect.addFinalizer(() =>
@@ -484,7 +519,7 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
         Effect.flatMap(
           Option.match({
             onNone: () => Effect.void,
-            onSome: (config) => persist(config).pipe(Effect.asVoid),
+            onSome: persistPending,
           }),
         ),
       ),
@@ -510,7 +545,10 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
           const liveOnly =
             event.type === "environmentThemesUpdated" || event.type === "usageLimitSourcesUpdated";
           const save = !liveOnly || Option.isSome(yield* Ref.get(pendingPersistence));
-          if (save) yield* Ref.set(pendingPersistence, Option.some(next.value.config));
+          if (save) {
+            yield* Ref.set(pendingPersistence, Option.some(next.value.config));
+            yield* withholdDigest;
+          }
           yield* SubscriptionRef.set(state, next);
           if (save) yield* Queue.offer(persistence, next.value.config);
         }),
@@ -751,6 +789,8 @@ export function createServerEnvironmentAtoms<R, E>(
   const configScheduler = createAtomCommandScheduler();
   // Updates stay serial end-to-end, but only their handoff phase occupies the config lane.
   const updateScheduler = createAtomCommandScheduler();
+  // Installing a program takes minutes, which settings must not wait for. An app update still does.
+  const providerUpdateScheduler = createAtomCommandScheduler();
   const configConcurrency = {
     mode: "serial" as const,
     key: ({ environmentId }: { readonly environmentId: string }) => environmentId,
@@ -861,8 +901,8 @@ export function createServerEnvironmentAtoms<R, E>(
 
             const supportsProgress =
               currentConfig?.environment.capabilities.serverSelfUpdateProgress === true;
-            const updateResult: ServerSelfUpdateResult = supportsProgress
-              ? yield* Effect.gen(function* () {
+            const download = supportsProgress
+              ? Effect.gen(function* () {
                   const terminal = yield* Ref.make<Option.Option<ServerSelfUpdateResult>>(
                     Option.none(),
                   );
@@ -897,7 +937,7 @@ export function createServerEnvironmentAtoms<R, E>(
                     streamExit,
                   );
                 })
-              : yield* Effect.gen(function* () {
+              : Effect.gen(function* () {
                   const selfUpdateMethod = currentConfig?.environment.capabilities.serverSelfUpdate;
                   const exit = yield* environmentRegistry
                     .run(target.environmentId, request(WS_METHODS.serverUpdateServer, target.input))
@@ -916,6 +956,11 @@ export function createServerEnvironmentAtoms<R, E>(
                   }
                   return yield* Effect.failCause(exit.cause);
                 });
+            // The computer stops an update whose client is gone, so a dropped connection ends it.
+            const updateResult: ServerSelfUpdateResult = yield* environmentRegistry.run(
+              target.environmentId,
+              failWhenConnectionDrops(download),
+            );
 
             if (
               updateResult.method === "desktop-app" &&
@@ -948,6 +993,14 @@ export function createServerEnvironmentAtoms<R, E>(
             });
             return updateResult;
           }),
+        ).pipe((handoff) =>
+          scheduleAtomCommandEffect(
+            atomRegistry,
+            providerUpdateScheduler,
+            configConcurrency,
+            target,
+            handoff,
+          ),
         );
 
         // The update restart is intentional and the server stays unreachable
@@ -1443,7 +1496,7 @@ export function createServerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.providerInstallStart,
       concurrency: {
         mode: "singleFlight",
-        key: ({ environmentId }) => environmentId,
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input]),
       },
     }),
     cancelProviderInstall: createEnvironmentRpcCommand(runtime, {
@@ -1530,21 +1583,23 @@ export function createServerEnvironmentAtoms<R, E>(
       refreshTrigger: ({ environmentId }) => usageScanSettingsAtom(environmentId),
       execute: (input, emit) =>
         request(WS_METHODS.serverGetThreadUsage, input).pipe(
-          Effect.flatMap((usage) =>
-            usage.refreshing === true
+          Effect.flatMap((usage) => {
+            const { refreshing, ...cached } = usage;
+            return refreshing === true
               ? emit(usage).pipe(
                   Effect.andThen(
                     request(WS_METHODS.serverGetThreadUsage, { ...input, awaitRefresh: true }),
                   ),
+                  // The cached numbers stay, but nothing is updating them any more.
                   Effect.catch((error) =>
                     Effect.logWarning("Could not refresh chat usage.").pipe(
                       Effect.annotateLogs({ ...safeErrorLogAttributes(error) }),
-                      Effect.as(usage),
+                      Effect.as(cached),
                     ),
                   ),
                 )
-              : Effect.succeed(usage),
-          ),
+              : Effect.succeed(usage);
+          }),
         ),
     }),
     /** Settings > Agents' token cost line; the server caches request sizes for an hour. */
@@ -1639,6 +1694,7 @@ export function createServerEnvironmentAtoms<R, E>(
             input.fresh ?? false,
             input.refreshModels ?? false,
             input.catalogOnly ?? false,
+            input.limitsOnly ?? false,
             input.clearOutOfCredit ?? false,
             input.omitProviders ?? false,
             input.workspaceSnapshotOnly ?? false,
@@ -1648,7 +1704,7 @@ export function createServerEnvironmentAtoms<R, E>(
     updateProvider: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:update-provider",
       tag: WS_METHODS.serverUpdateProvider,
-      scheduler: configScheduler,
+      scheduler: providerUpdateScheduler,
       concurrency: configConcurrency,
     }),
     updateServer,

@@ -1,4 +1,4 @@
-import { SourceControlProviderKind } from "@t3tools/contracts";
+import { GitManagerError, SourceControlProviderKind } from "@t3tools/contracts";
 import {
   EnvironmentId,
   ProjectId,
@@ -8,23 +8,30 @@ import {
   type ThreadPullRequestLink,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { EnvironmentRpcUnavailableError } from "@t3tools/client-runtime/rpc";
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
 import { act, type ReactNode, type ReactElement, type ComponentProps } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 
-const { newThread, prepareThread, refresh, Wrapper, Trigger } = vi.hoisted(() => ({
-  newThread: vi.fn(),
-  prepareThread: vi.fn(),
-  refresh: vi.fn(),
-  Wrapper: ({ children }: { children?: ReactNode }) => children,
-  Trigger: ({ children, render }: { children?: ReactNode; render?: ReactElement }) => (
-    <>
-      {render}
-      {children}
-    </>
-  ),
-}));
+const { live, newThread, prepareThread, refresh, refreshStack, runCommand, Wrapper, Trigger } =
+  vi.hoisted(() => ({
+    live: { refresh: () => {} },
+    refreshStack: vi.fn(),
+    runCommand: vi.fn(),
+    newThread: vi.fn(),
+    prepareThread: vi.fn(),
+    refresh: vi.fn(),
+    Wrapper: ({ children }: { children?: ReactNode }) => children,
+    Trigger: ({ children, render }: { children?: ReactNode; render?: ReactElement }) => (
+      <>
+        {render}
+        {children}
+      </>
+    ),
+  }));
 vi.mock("~/state/session", async (original) => ({
   ...(await original<typeof import("~/state/session")>()),
   useEnvironmentScope: () => true,
@@ -47,13 +54,25 @@ vi.mock("~/hooks/useSettings", () => ({
   useEnvironmentSettings: () => undefined,
   useClientSettings: (select: (settings: typeof DEFAULT_CLIENT_SETTINGS) => unknown) =>
     select(DEFAULT_CLIENT_SETTINGS),
+  useClientSettingsHydrated: () => true,
 }));
-vi.mock("~/hooks/useLiveRefresh", () => ({ useLiveRefresh: () => {} }));
+vi.mock("~/hooks/useLiveRefresh", () => ({
+  useLiveRefresh: (read: () => void) => {
+    live.refresh = read;
+  },
+}));
 vi.mock("~/hooks/useHandleNewThread", () => ({ useNewThreadHandler: () => newThread }));
 vi.mock("~/lib/sourceControlActions", () => ({
   usePreparePullRequestThreadAction: () => ({ run: prepareThread, isAllowed: true, error: null }),
 }));
-vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
+vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: () => runCommand }));
+// The second press that confirms a merge listens on the real document.
+vi.mock("./useInlineActionConfirm", () => ({
+  useInlineActionConfirm: () => ({
+    isArmed: () => false,
+    props: (_action: string, onConfirm: () => void) => ({ onClick: onConfirm }),
+  }),
+}));
 vi.mock("~/state/pullRequests", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/state/pullRequests")>()),
   pullRequestEnvironment: {
@@ -81,8 +100,9 @@ vi.mock("~/state/usePullRequestStack", () => ({
     data: null,
     isSuccess: true,
     isPending: false,
+    isFresh: true,
     error: null,
-    refresh,
+    refresh: refreshStack,
   }),
 }));
 vi.mock("../ui/toast", () => ({ toastManager: { add: vi.fn(), update: vi.fn() } }));
@@ -141,9 +161,11 @@ vi.mock("./PullRequestGuideTab", () => ({ PullRequestGuideTab: () => null }));
 vi.mock("./PullRequestCodeTab", () => ({
   default: ({
     onAddToAgentSelection,
+    onPlaceRestored,
     scrollerRef,
   }: ComponentProps<typeof import("./PullRequestCodeTab").default>) => (
     <div ref={scrollerRef} data-test-scroll="code">
+      <button onClick={onPlaceRestored}>Back to the place</button>
       <button
         onClick={() =>
           onAddToAgentSelection?.({
@@ -169,6 +191,7 @@ vi.mock("./PullRequestCodeTab", () => ({
 }));
 
 import { PullRequestDetailPanel } from "./PullRequestDetailPanel";
+import { toastManager } from "../ui/toast";
 import { pullRequestPanelContext } from "./pullRequestDetail.logic";
 
 const detail: PullRequestDetailView = {
@@ -366,6 +389,125 @@ describe.each([
   });
 });
 
+it("saves the title once Enter no longer only picks a word in an input method", async () => {
+  runCommand.mockReset().mockResolvedValue({ _tag: "Success", value: detail });
+  await act(async () => {
+    renderer = create(
+      <PullRequestDetailPanel
+        environmentId={threadRef.environmentId}
+        reference={detail}
+        context="page"
+        shortcutsEnabled={false}
+        getShortcutContext={() => ({
+          terminalFocus: false,
+          terminalOpen: false,
+          previewFocus: false,
+          previewOpen: false,
+          isWeb: true,
+          isDesktop: false,
+        })}
+      />,
+    );
+  });
+  await click("Edit title");
+  const field = () => renderer.root.findByProps({ "aria-label": "Pull request title" });
+  await act(async () => field().props.onChange({ target: { value: "新しい" } }));
+  const enter = (isComposing: boolean) =>
+    act(async () =>
+      field().props.onKeyDown({ key: "Enter", nativeEvent: { isComposing }, preventDefault() {} }),
+    );
+
+  await enter(true);
+  expect(runCommand).not.toHaveBeenCalled();
+
+  await enter(false);
+  expect(runCommand).toHaveBeenCalledWith(
+    expect.objectContaining({ input: expect.objectContaining({ title: "新しい" }) }),
+  );
+});
+
+it("keeps a half-written title while another tab or chat is open", async () => {
+  runCommand.mockReset().mockResolvedValue({ _tag: "Success", value: detail });
+  const open = () =>
+    act(async () => {
+      renderer = create(
+        <PullRequestDetailPanel
+          environmentId={threadRef.environmentId}
+          reference={detail}
+          context="page"
+          shortcutsEnabled={false}
+          getShortcutContext={() => ({
+            terminalFocus: false,
+            terminalOpen: false,
+            previewFocus: false,
+            previewOpen: false,
+            isWeb: true,
+            isDesktop: false,
+          })}
+        />,
+      );
+    });
+  const fields = () => renderer.root.findAllByProps({ "aria-label": "Pull request title" });
+  await open();
+  await click("Edit title");
+  expect(fields()[0]!.props.autoFocus).toBe(true);
+  await act(async () => fields()[0]!.props.onChange({ target: { value: "A better ti" } }));
+
+  await act(async () => renderer.unmount());
+  await open();
+  expect(fields()[0]!.props.value).toBe("A better ti");
+  // The reader may be typing a message by now.
+  expect(fields()[0]!.props.autoFocus).toBe(false);
+
+  await act(async () =>
+    fields()[0]!.props.onKeyDown({ key: "Escape", nativeEvent: {}, preventDefault() {} }),
+  );
+  await act(async () => renderer.unmount());
+  await open();
+  expect(fields()).toHaveLength(0);
+});
+
+it("is on the same tab when it is opened again beside its chat, and on the summary elsewhere", async () => {
+  const open = (beside: ScopedThreadRef | undefined) =>
+    act(async () => {
+      renderer = create(
+        <PullRequestDetailPanel
+          environmentId={threadRef.environmentId}
+          reference={detail}
+          context="page"
+          {...(beside ? { composerDraftTarget: beside, threadRef: beside } : {})}
+          shortcutsEnabled={false}
+          getShortcutContext={() => ({
+            terminalFocus: false,
+            terminalOpen: false,
+            previewFocus: false,
+            previewOpen: false,
+            isWeb: true,
+            isDesktop: false,
+          })}
+        />,
+      );
+    });
+  const showsCode = () =>
+    renderer.root.findAllByProps({ "data-test-scroll": "code" }).some((code) => {
+      let node = code.parent;
+      while (node && !String(node.props.className).includes("absolute inset-0")) node = node.parent;
+      return node !== null && !node.props.className.includes("invisible");
+    });
+  const chat = { ...threadRef, threadId: ThreadId.make("reading") };
+  await open(chat);
+  expect(showsCode()).toBe(false);
+  await click("Code");
+  expect(showsCode()).toBe(true);
+  // The terminal's tab, and back.
+  await act(async () => renderer.unmount());
+  await open(chat);
+  expect(showsCode()).toBe(true);
+  await act(async () => renderer.unmount());
+  await open({ ...threadRef, threadId: ThreadId.make("another") });
+  expect(showsCode()).toBe(false);
+});
+
 it("changes the title only for the active tab's main scroller", async () => {
   const scrollers = new Map<string, { scrollTop: number; scrollHeight: number }>();
   await act(async () => {
@@ -443,6 +585,250 @@ it("changes the title only for the active tab's main scroller", async () => {
   code.scrollTop = 0;
   await act(async () => mainScroll.props.onScrollCapture({ target: code }));
   expect(titleFold().props.inert).toBe(false);
+
+  // Scrolled back to where it was left, the code stays there though the title folds.
+  await click("Back to the place");
+  code.scrollTop = 900;
+  await act(async () => mainScroll.props.onScrollCapture({ target: code }));
+  expect(titleFold().props.inert).toBe(true);
+  expect(code.scrollTop).toBe(900);
+});
+
+it("merges the commits it shows, and reads the pull request again when that is refused", async () => {
+  currentDetail = {
+    ...detail,
+    headSha: "abc123",
+    mergeability: "mergeable",
+    mergeCapabilities: { merge: true, squash: false, rebase: false },
+    capabilities: { ...detail.capabilities, actions: ["merge"], mergeMethods: ["merge"] },
+    viewerPermissions: { ...detail.viewerPermissions, actions: ["merge"] },
+  };
+  runCommand
+    .mockReset()
+    .mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("Head branch was modified."))));
+  await act(async () => {
+    renderer = create(
+      <PullRequestDetailPanel
+        environmentId={threadRef.environmentId}
+        reference={currentDetail}
+        context="page"
+        shortcutsEnabled={false}
+        getShortcutContext={() => ({
+          terminalFocus: false,
+          terminalOpen: false,
+          previewFocus: false,
+          previewOpen: false,
+          isWeb: true,
+          isDesktop: false,
+        })}
+      />,
+    );
+  });
+  refresh.mockClear();
+  refreshStack.mockClear();
+  await click("Merge");
+
+  expect(runCommand).toHaveBeenCalledWith({
+    environmentId: threadRef.environmentId,
+    input: expect.objectContaining({ action: "merge", expectedHeadSha: "abc123" }),
+  });
+  expect(refresh).toHaveBeenCalled();
+  // With the host out of reach a failed stack lookup would take the "Merge" button away.
+  expect(refreshStack).not.toHaveBeenCalled();
+});
+
+it.each([
+  // GitHub dates every change, so the conversation is read again once the date has moved.
+  ["github", 1],
+  // Azure DevOps dates nothing, so an open page would never show a new comment or commit.
+  ["azure-devops", 2],
+])("reads again what it cannot tell has changed on %s", async (provider, reads) => {
+  currentDetail = { ...detail, provider: SourceControlProviderKind.make(provider) };
+  await act(async () => {
+    renderer = create(
+      <PullRequestDetailPanel
+        environmentId={threadRef.environmentId}
+        reference={currentDetail}
+        context="page"
+        shortcutsEnabled={false}
+        getShortcutContext={() => ({
+          terminalFocus: false,
+          terminalOpen: false,
+          previewFocus: false,
+          previewOpen: false,
+          isWeb: true,
+          isDesktop: false,
+        })}
+      />,
+    );
+  });
+  refresh.mockClear();
+  await act(async () => live.refresh());
+  expect(refresh).toHaveBeenCalledTimes(reads);
+});
+
+it("approves the workflows of the commit it shows, and reads again once refused", async () => {
+  currentDetail = {
+    ...detail,
+    headSha: "abc123",
+    workflowApprovalsRequired: 1,
+    capabilities: { ...detail.capabilities, actions: ["approve-workflows"] },
+    viewerPermissions: { ...detail.viewerPermissions, actions: ["approve-workflows"] },
+  };
+  runCommand
+    .mockReset()
+    .mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("The head revision changed."))));
+  await act(async () => {
+    renderer = create(
+      <PullRequestDetailPanel
+        environmentId={threadRef.environmentId}
+        reference={currentDetail}
+        context="page"
+        shortcutsEnabled={false}
+        getShortcutContext={() => ({
+          terminalFocus: false,
+          terminalOpen: false,
+          previewFocus: false,
+          previewOpen: false,
+          isWeb: true,
+          isDesktop: false,
+        })}
+      />,
+    );
+  });
+  refresh.mockClear();
+  await click("Approve workflows to run");
+
+  expect(runCommand).toHaveBeenCalledWith({
+    environmentId: threadRef.environmentId,
+    input: expect.objectContaining({ action: "approve-workflows", expectedHeadSha: "abc123" }),
+  });
+  expect(refresh).toHaveBeenCalled();
+});
+
+it.each([true, false])("tells the list a merge is done, queue %s", async (mergeQueueEnabled) => {
+  currentDetail = {
+    ...detail,
+    mergeQueueEnabled,
+    mergeability: "mergeable",
+    mergeCapabilities: { merge: true, squash: false, rebase: false },
+    capabilities: { ...detail.capabilities, actions: ["merge"], mergeMethods: ["merge"] },
+    viewerPermissions: { ...detail.viewerPermissions, actions: ["merge"] },
+  };
+  runCommand.mockReset().mockResolvedValue(AsyncResult.success(undefined));
+  const onActed = vi.fn();
+  await act(async () => {
+    renderer = create(
+      <PullRequestDetailPanel
+        environmentId={threadRef.environmentId}
+        reference={currentDetail}
+        context="page"
+        onActed={onActed}
+        shortcutsEnabled={false}
+        getShortcutContext={() => ({
+          terminalFocus: false,
+          terminalOpen: false,
+          previewFocus: false,
+          previewOpen: false,
+          isWeb: true,
+          isDesktop: false,
+        })}
+      />,
+    );
+  });
+  await click("Merge");
+
+  // A queue leaves it open, so naming the merge would draw its row as merged.
+  expect(onActed.mock.lastCall).toEqual(mergeQueueEnabled ? [] : ["merge", "done"]);
+});
+
+it("sends a revert again under the same id when its answer was lost", async () => {
+  currentDetail = {
+    ...detail,
+    state: "merged",
+    capabilities: { ...detail.capabilities, actions: ["revert"] },
+    viewerPermissions: { ...detail.viewerPermissions, actions: ["revert"] },
+  };
+  runCommand
+    .mockReset()
+    .mockResolvedValueOnce(
+      AsyncResult.failure(
+        Cause.fail(
+          new EnvironmentRpcUnavailableError({
+            environmentId: threadRef.environmentId,
+            message: "The connection was lost.",
+          }),
+        ),
+      ),
+    )
+    .mockResolvedValue(AsyncResult.success(undefined));
+  await act(async () => {
+    renderer = create(
+      <PullRequestDetailPanel
+        environmentId={threadRef.environmentId}
+        reference={currentDetail}
+        context="page"
+        shortcutsEnabled={false}
+        getShortcutContext={() => ({
+          terminalFocus: false,
+          terminalOpen: false,
+          previewFocus: false,
+          previewOpen: false,
+          isWeb: true,
+          isDesktop: false,
+        })}
+      />,
+    );
+  });
+  await click("Revert changes");
+  await click("Revert changes");
+  await click("Revert changes");
+
+  const ids = runCommand.mock.calls.map(([call]) => call.input.clientRequestId);
+  expect(ids).toHaveLength(3);
+  expect(ids[0]).toEqual(expect.any(String));
+  // The lost one is tried again as itself; after an answer the next press is a new revert.
+  expect(ids[1]).toBe(ids[0]);
+  expect(ids[2]).not.toBe(ids[0]);
+});
+
+it("says why the checkout behind a fix could not be prepared", async () => {
+  prepareThread.mockResolvedValue(
+    AsyncResult.failure(
+      Cause.fail(
+        new GitManagerError({
+          operation: "preparePullRequestThread",
+          cwd: "/workspace",
+          detail: "This pull request's branch is already checked out in the main repo.",
+        }),
+      ),
+    ),
+  );
+  await act(async () => {
+    renderer = create(
+      <PullRequestDetailPanel
+        environmentId={threadRef.environmentId}
+        reference={detail}
+        context="page"
+        shortcutsEnabled={false}
+        getShortcutContext={() => ({
+          terminalFocus: false,
+          terminalOpen: false,
+          previewFocus: false,
+          previewOpen: false,
+          isWeb: true,
+          isDesktop: false,
+        })}
+      />,
+    );
+  });
+  await click("Fix check");
+
+  expect(toastManager.update).toHaveBeenLastCalledWith(undefined, {
+    type: "error",
+    title: "Could not prepare the pull request checkout",
+    description: "This pull request's branch is already checked out in the main repo.",
+  });
 });
 
 it("hides worktree handoff actions when the pull request has no local checkout root", async () => {

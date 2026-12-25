@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
-import { act } from "react";
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
+import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
@@ -41,13 +43,18 @@ vi.mock("../computer-use/ComputerUseStatus", () => ({ ComputerUseStatus: () => n
 vi.mock("../workflows/WorkflowRunCrumb", () => ({ WorkflowRunCrumb: () => null }));
 
 import { ChatHeader } from "./ChatHeader";
+import { toastManager } from "../ui/toast";
 
 const environmentId = EnvironmentId.make("local");
 const threadId = ThreadId.make("chat");
 let root: Root;
 let host: HTMLDivElement;
 
-const render = (title: string, movedAway = false) =>
+const render = (
+  title: string,
+  movedAway = false,
+  parentThreadLink: ComponentProps<typeof ChatHeader>["parentThreadLink"] = null,
+) =>
   act(() =>
     root.render(
       <ChatHeader
@@ -57,7 +64,7 @@ const render = (title: string, movedAway = false) =>
         isServerThread
         movedAway={movedAway}
         activeProject={null}
-        parentThreadLink={null}
+        parentThreadLink={parentThreadLink}
         onOpenThread={() => {}}
         rightPanelOpen={false}
         sideChatControlShown={false}
@@ -115,4 +122,62 @@ it("renames to the title an earlier, abandoned rename started from", () => {
     environmentId,
     input: { threadId, title: "Old" },
   });
+});
+
+it("keeps the typed title when another button takes focus, not when a breadcrumb does", () => {
+  const elsewhere = document.body.appendChild(document.createElement("button"));
+  const leaveBy = (target: Element) => {
+    startRename();
+    titleField()!.value = "Typed";
+    act(() => {
+      (target as HTMLElement).focus();
+    });
+    expect(titleField()).toBeNull();
+  };
+  // A parent crumb makes the header measure itself, which jsdom cannot.
+  Object.defineProperty(document, "fonts", { value: new EventTarget(), configurable: true });
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  render("Old", false, { threadId: ThreadId.make("parent"), title: "Parent" });
+
+  leaveBy(host.querySelector('button[aria-label="Open parent chat: Parent"]')!);
+  expect(updateMetadata).not.toHaveBeenCalled();
+
+  leaveBy(elsewhere);
+  expect(updateMetadata).toHaveBeenCalledWith({
+    environmentId,
+    input: { threadId, title: "Typed" },
+  });
+  elsewhere.remove();
+});
+
+it("offers a typed title once more when the rename did not reach the computer", async () => {
+  const add = vi.spyOn(toastManager, "add").mockReturnValue("toast");
+  const close = vi.spyOn(toastManager, "close");
+  updateMetadata.mockResolvedValueOnce(
+    AsyncResult.failure(Cause.fail(new Error("This computer is not connected."))),
+  );
+  render("Old");
+  startRename();
+  titleField()!.value = "A long new title";
+  await act(async () => press("Enter"));
+  const notice = add.mock.calls[0]![0];
+  expect(notice).toMatchObject({ title: "Could not rename chat", timeout: 0 });
+
+  const again = notice.actionProps as { onClick: () => void };
+  await act(async () => again.onClick());
+  expect(close).toHaveBeenCalledWith("toast");
+  expect(updateMetadata).toHaveBeenCalledTimes(2);
+  expect(updateMetadata).toHaveBeenLastCalledWith({
+    environmentId,
+    input: { threadId, title: "A long new title" },
+  });
+  expect(add).toHaveBeenCalledTimes(1);
+  vi.restoreAllMocks();
 });

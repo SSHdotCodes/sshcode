@@ -506,7 +506,10 @@ it.effect(
         expect(cards).toHaveLength(1);
         expect(JSON.stringify([ready, cards])).not.toContain("fixture-private-only");
         current = ThreadId.make("api-key-other-chat");
-        expect((yield* prepare).isError).toBe(true);
+        const elsewhere = yield* prepare;
+        expect(elsewhere.isError).toBe(true);
+        // The agent reads what to do next, not only a code.
+        expect(JSON.stringify(elsewhere)).toContain("Use request_api_key");
         current = threadId;
         // A key saved without a provider tells the agent how to fix it; the card then asks the
         // owner to confirm that very key instead of pasting it again.
@@ -687,7 +690,8 @@ it.effect(
         });
         expect(reused.structuredContent).toMatchObject({
           status: "api_key_saved",
-          note: "Project key ready. Use prepare_api_key with OPENROUTER_API_KEY.",
+          // Asking again opens no card, so the note says how a refused key gets replaced.
+          note: "Project key ready. Use prepare_api_key with OPENROUTER_API_KEY. If the provider refuses it, ask the user to replace it in Settings › API keys.",
         });
         const prep = yield* call("prepare_api_key", { name: alias });
         expect(prep.structuredContent).toMatchObject({

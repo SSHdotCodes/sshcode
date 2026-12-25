@@ -82,7 +82,7 @@ class NiriConnection {
           const value = decodeJson(line);
           for (const listener of this.listeners) listener(value);
         } catch {
-          this.close(new Error("Niri returned an invalid message."));
+          this.close(new Error("Niri's answer could not be read. Try again."));
           return;
         }
       }
@@ -111,10 +111,17 @@ class NiriConnection {
             resolve(selected);
           }
         } catch (error) {
-          fail(error instanceof Error ? error : new Error("Invalid Niri response."));
+          fail(
+            error instanceof Error
+              ? error
+              : new Error("Niri's answer could not be read. Try again."),
+          );
         }
       };
-      const timer = setTimeout(() => fail(new Error("Niri snapshot timed out.")), TIMEOUT_MS);
+      const timer = setTimeout(
+        () => fail(new Error("The screenshot took too long. Try again.")),
+        TIMEOUT_MS,
+      );
       this.listeners.add(listener);
       this.failures.add(fail);
     });

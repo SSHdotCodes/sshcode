@@ -244,13 +244,6 @@ export type SessionBoxAttention = (typeof SESSION_BOX_ATTENTION)[number];
 export const SESSION_BOX_STATES = ["asking", "done", "failed", "limited"] as const;
 export type SessionBoxState = (typeof SESSION_BOX_STATES)[number];
 
-export const SESSION_BOX_STATE_INFO: Record<SessionBoxState, { readonly picture: string }> = {
-  asking: { picture: "a raised hand" },
-  done: { picture: "a check mark in one brush stroke" },
-  failed: { picture: "a cracked plate" },
-  limited: { picture: "an empty fuel gauge" },
-};
-
 /** A topic's further paintings, after its first (`topic-<id>`): `topic-<id>-2` and on. */
 export const SESSION_BOX_FACE_VARIANTS = [2, 3, 4, 5, 6] as const;
 export type SessionBoxFaceVariant = (typeof SESSION_BOX_FACE_VARIANTS)[number];
@@ -273,9 +266,3 @@ export type SessionBoxIconId =
 export function sessionBoxBaseIconId(id: SessionBoxIconId): SessionBoxBaseIconId {
   return id.replace(/-\d+$/u, "") as SessionBoxBaseIconId;
 }
-
-export const SESSION_BOX_ICON_IDS: ReadonlyArray<SessionBoxBaseIconId> = [
-  ...SESSION_BOX_TOPICS.map((id) => `topic-${id}` as const),
-  ...SESSION_BOX_ACTIVITIES.map((id) => `activity-${id}` as const),
-  ...SESSION_BOX_STATES.map((id) => `state-${id}` as const),
-];

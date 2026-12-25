@@ -2,6 +2,7 @@ import { EnvironmentThemeFile } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -10,6 +11,7 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "./config.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
@@ -127,6 +129,53 @@ it.layer(NodeServices.layer)("environment theme", (it) => {
   // file, or a stray name are each that file's problem alone.
   // The subscription is acquired before the current set is read, so nothing
   // published while a client connects can fall between snapshot and stream.
+  it.effect("looks at the directory only for a client that follows it", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      let looks = 0;
+      // A directory watch that never reports anything, as when the system drops an event.
+      const deafFileSystem = FileSystem.FileSystem.of({
+        ...fs,
+        watch: () => Stream.never,
+        readDirectory: (path, options) => {
+          looks += 1;
+          return fs.readDirectory(path, options);
+        },
+      });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-environment-theme-" });
+      const layer = EnvironmentTheme.layer.pipe(
+        Layer.provide(Layer.succeed(FileSystem.FileSystem, deafFileSystem)),
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), baseDir)),
+      );
+      yield* Effect.gen(function* () {
+        const environmentTheme = yield* EnvironmentTheme.EnvironmentThemeService;
+        const { environmentThemesDir } = yield* ServerConfig.ServerConfig;
+        looks = 0;
+        for (let second = 0; second < 60; second += 1) yield* TestClock.adjust("1 second");
+        assert.equal(looks, 0);
+
+        const seen = yield* Queue.unbounded<number>();
+        const following = yield* environmentTheme.streamChanges.pipe(
+          Stream.runForEach((themes) => Queue.offer(seen, themes.length)),
+          Effect.forkScoped,
+        );
+        assert.equal(yield* Queue.take(seen), 0);
+        yield* fs.writeFileString(
+          `${environmentThemesDir}/nightfall.json`,
+          encodeThemeFile(NIGHTFALL_THEME),
+        );
+        yield* TestClock.adjust("10 seconds");
+        assert.equal(yield* Queue.take(seen), 1);
+
+        yield* Fiber.interrupt(following);
+        yield* TestClock.adjust("10 seconds");
+        looks = 0;
+        for (let second = 0; second < 60; second += 1) yield* TestClock.adjust("1 second");
+        assert.equal(looks, 0);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("streams the current set first", () =>
     withEnvironmentThemes(
       { "nightfall.json": encodeThemeFile(NIGHTFALL_THEME) },

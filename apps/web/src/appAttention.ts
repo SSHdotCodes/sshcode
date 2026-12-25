@@ -71,13 +71,16 @@ function isEndless(animation: Animation): boolean {
 }
 
 /**
- * The loops that play while agents work: chat auras, the list's glow and spinner, live marks.
+ * The loops that play while agents work: chat auras, the list's glow and spinner, live marks, the
+ * board's badges and paint strokes.
  * A sheen, a meteor and lightning move fast, but rest for most of their loop.
  */
 const WORKING_MOTION =
-  /^(aura-(?!sheen|meteor|flash|strike)|row-glow-|working-dash-|live-(status|activity)-)/;
+  /^(aura-(?!sheen|meteor|flash|strike)|row-glow-|working-strip|live-(status|activity)-|session-box-(dab|wet-paint)$)/;
 /** At this rate a step moves these loops two pixels at most, usually less than one. */
 const MOTION_STEP_MS = 1000 / 30;
+/** The spinner is a strip of pictures with steps of its own, and only shares the start. */
+const STEPPED_MOTION = "working-strip";
 
 /**
  * Moves a working loop 30 times a second, on steps it shares with every other one. Left alone
@@ -85,16 +88,16 @@ const MOTION_STEP_MS = 1000 / 30;
  * two that move in far corners redraw the whole window. The curve stays the loop's own.
  */
 function pace(animation: Animation) {
-  if (!("animationName" in animation) || !WORKING_MOTION.test(String(animation.animationName))) {
-    return;
-  }
+  if (!("animationName" in animation)) return;
+  const name = String(animation.animationName);
+  if (!WORKING_MOTION.test(name)) return;
   const { effect, startTime } = animation;
   // Let go within the last frame: it gets its start time with the next one.
   if (animation.pending) animation.ready.then(motionResumed, () => {});
   if (effect === null || typeof startTime !== "number" || !isEndless(animation)) return;
   const { duration, easing } = effect.getTiming();
   const steps = `steps(${Math.max(1, Math.round(Number(duration) / MOTION_STEP_MS))})`;
-  if (easing !== steps) effect.updateTiming({ easing: steps });
+  if (name !== STEPPED_MOTION && easing !== steps) effect.updateTiming({ easing: steps });
   const shared = Math.round(startTime / MOTION_STEP_MS) * MOTION_STEP_MS;
   if (Math.abs(shared - startTime) > 0.1) animation.startTime = shared;
 }
@@ -130,6 +133,9 @@ export function installAppAttentionMotionPause(): () => void {
   // Animations that start while unattended (a chat begins working) are held as they start.
   const holdStarted = (event: AnimationEvent) => {
     if (!(event.target instanceof Element)) return;
+    // One whose row left the page is idle for good, and keeping it would keep that row in memory
+    // until somebody comes back: all night beside working agents.
+    for (const animation of held) if (animation.playState === "idle") held.delete(animation);
     for (const animation of event.target.getAnimations({ subtree: true })) {
       if ("animationName" in animation && animation.animationName === event.animationName) {
         hold(animation);

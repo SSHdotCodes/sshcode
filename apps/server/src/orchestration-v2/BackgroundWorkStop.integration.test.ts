@@ -43,6 +43,7 @@ const stopEarlierBackgroundWork = ({
   stopWithQueue,
   olderStart = false,
   cancelQueued = false,
+  stopNextStart,
   stalledRun,
   workflowMember = false,
 }: {
@@ -50,6 +51,7 @@ const stopEarlierBackgroundWork = ({
   readonly stopWithQueue?: "thread.stop" | "run.interrupt";
   readonly olderStart?: boolean;
   readonly cancelQueued?: boolean;
+  readonly stopNextStart?: "thread.stop" | "run.interrupt";
   readonly workflowMember?: boolean;
   readonly stalledRun?:
     | "missing-session"
@@ -510,6 +512,46 @@ const stopEarlierBackgroundWork = ({
         });
         yield* Fiber.join(settled);
         yield* worker.drain();
+
+        if (stopNextStart !== undefined) {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("next-message"),
+            threadId,
+            messageId: MessageId.make("message:next"),
+            text: "Is it up?",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const next = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+          assert.equal(next.status, "starting");
+          yield* orchestrator.dispatch(
+            stopNextStart === "thread.stop"
+              ? { type: "thread.stop", commandId: CommandId.make("stop"), threadId }
+              : {
+                  type: "run.interrupt",
+                  commandId: CommandId.make("stop"),
+                  threadId,
+                  runId: next.id,
+                  holdQueue: true,
+                },
+          );
+          yield* worker.drain();
+          assert.lengthOf(started, 1);
+          assert.deepEqual(
+            interrupts.map((interrupt) => interrupt.providerTurnId),
+            [codexTurn.id],
+          );
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(after.runs.at(-1)?.status, "interrupted");
+          assert.equal(
+            after.turnItems.find((item) => item.id === devServerId)?.status,
+            "interrupted",
+          );
+          return;
+        }
 
         const codexProviderThread = (yield* orchestrator.getThreadProjection(threadId))
           .providerThreads[0]!;
@@ -1065,6 +1107,11 @@ it.effect.each(["thread.stop", "run.interrupt"] as const)(
 it.effect.each(["thread.stop", "run.interrupt"] as const)(
   "%s stops background work after a queued message is cancelled",
   (stopType) => stopEarlierBackgroundWork({ stopWithQueue: stopType, cancelQueued: true }),
+);
+
+it.effect.each(["thread.stop", "run.interrupt"] as const)(
+  "%s stops background work on the same provider thread while the next run is starting",
+  (stopType) => stopEarlierBackgroundWork({ stopNextStart: stopType }),
 );
 
 it.effect.each(["thread.stop", "run.interrupt"] as const)(

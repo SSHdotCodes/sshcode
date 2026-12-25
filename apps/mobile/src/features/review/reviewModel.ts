@@ -136,19 +136,18 @@ function stripTrailingNewline(value: string): string {
   return value.replace(/\r?\n$|\r$/, "");
 }
 
+/** Without the line breaks around it. The last line shown can be blank or end in spaces. */
+export function trimDiffLineBreaks(diff: string): string {
+  return diff.replace(/^\s*\n|\n+$/g, "");
+}
+
 function splitTruncationMarker(diff: string): {
   readonly text: string;
   readonly truncated: boolean;
 } {
-  const trimmed = diff.trimEnd();
-  if (!trimmed.endsWith("[truncated]")) {
-    return { text: trimmed, truncated: false };
-  }
-
-  return {
-    text: trimmed.replace(/\n*\[truncated\]\s*$/, "").trimEnd(),
-    truncated: true,
-  };
+  // The server puts it on a line of its own; a changed line that ends in it starts with + or -.
+  const text = diff.replace(/(?:^|\n+)\[truncated\]\s*$/, "");
+  return { text, truncated: text !== diff };
 }
 
 function runDiffParserSilently<T>(callback: () => T): T {
@@ -220,14 +219,9 @@ function fnv1a32(input: string, seed: number, multiplier: number): number {
 }
 
 function buildPatchCacheKey(patch: string, scope: string): string {
-  const normalizedPatch = patch.trim();
-  const primary = fnv1a32(normalizedPatch, FNV_OFFSET_BASIS_32, FNV_PRIME_32).toString(36);
-  const secondary = fnv1a32(
-    normalizedPatch,
-    SECONDARY_HASH_SEED,
-    SECONDARY_HASH_MULTIPLIER,
-  ).toString(36);
-  return `${scope}:${normalizedPatch.length}:${primary}:${secondary}`;
+  const primary = fnv1a32(patch, FNV_OFFSET_BASIS_32, FNV_PRIME_32).toString(36);
+  const secondary = fnv1a32(patch, SECONDARY_HASH_SEED, SECONDARY_HASH_MULTIPLIER).toString(36);
+  return `${scope}:${patch.length}:${primary}:${secondary}`;
 }
 
 function getFileExtension(path: string): string | null {
@@ -474,8 +468,8 @@ export function buildReviewParsedDiff(
   diff: string | null | undefined,
   cacheScope: string,
 ): ReviewParsedDiff {
-  const normalized = diff?.trim();
-  if (!normalized) {
+  const normalized = diff ? trimDiffLineBreaks(diff) : "";
+  if (!normalized.trim()) {
     return { kind: "empty" };
   }
 
@@ -523,7 +517,7 @@ export function buildReviewParsedDiff(
       text,
       reason: truncated
         ? "Diff was truncated before it could be parsed completely. Showing the raw excerpt."
-        : "Failed to parse patch. Showing raw patch.",
+        : "This change could not be laid out, so it is shown as plain text.",
       notice,
     };
   }

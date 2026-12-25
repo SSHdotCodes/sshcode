@@ -94,7 +94,9 @@ export function modelManagerBoxView(
     secrets,
     activity: needsInput || finished ? null : activity.replace(/\s+/g, " ").slice(0, 240),
     label: needsInput
-      ? "Needs your answer"
+      ? pending.approvals.length + pending.userInputs.length === 0
+        ? "Needs a key"
+        : "Needs your answer"
       : status === "completed"
         ? "Done. Models refresh in a moment."
         : finished
@@ -125,7 +127,10 @@ export function modelManagerQuestionAnswers(
         : null;
     const answer =
       customAnswer !== null && customAnswer.length > 0
-        ? customAnswer
+        ? // As in a chat: the ticked options, then the user's own words.
+          question.multiSelect && values.length > 0
+          ? [...values, customAnswer]
+          : customAnswer
         : question.multiSelect
           ? values.length > 0
             ? [...values]

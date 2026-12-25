@@ -6,9 +6,10 @@ import {
   MonitorStartInput,
   MonitorStartResult,
   MonitorStopInput,
-  MonitorStopResult,
+  MonitorStopAnswer,
   MonitorListResult,
 } from "@t3tools/contracts";
+import { ThreadInterruptAnswer, ThreadListAnswer, ThreadWaitAnswer } from "../../agentAnswers.ts";
 import * as MonitorMcpService from "../../MonitorMcpService.ts";
 import {
   OrchestratorMcpCapabilitiesInput,
@@ -43,15 +44,12 @@ import {
   OrchestratorMcpTaskStatusInput,
   OrchestratorMcpTaskTeamResult,
   OrchestratorMcpThreadInterruptInput,
-  OrchestratorMcpThreadInterruptResult,
   OrchestratorMcpThreadListInput,
-  OrchestratorMcpThreadListResult,
   OrchestratorMcpThreadReadInput,
   OrchestratorMcpThreadReadResult,
   OrchestratorMcpThreadSendInput,
   OrchestratorMcpThreadSendResult,
   OrchestratorMcpThreadWaitInput,
-  OrchestratorMcpThreadWaitResult,
   ThreadMetadataMcpUpdateInput,
   ThreadMetadataMcpUpdateResult,
 } from "@t3tools/contracts";
@@ -61,7 +59,6 @@ import {
   ApiKeyName,
   ApiKeyScope,
   ApiKeyExpiry,
-  ApiKeyError,
 } from "@t3tools/contracts";
 import * as ApiKeyStore from "../../../secrets/ApiKeyStore.ts";
 import { Tool, Toolkit } from "effect/ai";
@@ -135,7 +132,7 @@ export const DelegateTaskTool = Tool.make("delegate_task", {
 
 const TaskStatusTool = Tool.make("task_status", {
   description:
-    "Read one subagent's status or clipped report. Use team=true for your direct children, questions first, or team=nextCursor for the next 12. Don't poll running tasks. Wakes deliver results. Pass waitForChangeMs to wait for a status change, up to 25 seconds. summary is the original result; pass nextSummaryOffset or a wake's UTF-16 offset as summaryOffset. latestTerminal* covers later non-monitor turns, omitted when they would repeat summary. workState: working, waiting_for_children or result_available. failure may be retryable; hasPendingChildRuns flags later turns. Wakes and terminal reads ack delivery. Team reads never do.",
+    "Read one subagent's status or clipped report. Use team=true for your direct children, questions first, or team=nextCursor for more. Don't poll running tasks. Wakes deliver results. Pass waitForChangeMs to wait for a status change, up to 25 seconds. summary is the original result; pass nextSummaryOffset or a wake's UTF-16 offset as summaryOffset. latestTerminal* covers later non-monitor turns, omitted when they would repeat summary. workState: working, waiting_for_children or result_available. failure may be retryable; hasPendingChildRuns flags later turns. Wakes and terminal reads ack delivery. Team reads never do.",
   parameters: OrchestratorMcpTaskStatusInput,
   success: Schema.Union([OrchestratorMcpDelegateTaskResult, OrchestratorMcpTaskTeamResult]),
   failure: OrchestratorMcpFailure,
@@ -160,7 +157,8 @@ const TaskCancelTool = Tool.make("task_cancel", {
   .annotate(Tool.Destructive, true);
 
 const MergeTaskTool = Tool.make("merge_task", {
-  description: "Validate finished subagent merge; return the exact apply command. Lead only.",
+  description:
+    "Validate merging finished subagents (one id or several); return the exact apply command. Lead only.",
   parameters: OrchestratorMcpMergeTaskInput,
   success: OrchestratorMcpMergeTaskResult,
   failure: OrchestratorMcpFailure,
@@ -255,7 +253,7 @@ const RequestApiKeyTool = Tool.make("request_api_key", {
     clientRequestId: OrchestratorMcpRequestSecretInput.fields.clientRequestId,
   }),
   success: OrchestratorMcpRequestApiKeyResult,
-  failure: Schema.Union([ApiKeyError, OrchestratorMcpFailure]),
+  failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies: [...dependencies, ApiKeyStore.ApiKeyStore],
 }).annotate(Tool.Destructive, false);
@@ -275,7 +273,7 @@ const ListApiKeysTool = Tool.make("list_api_keys", {
       }),
     ),
   }),
-  failure: Schema.Union([ApiKeyError, OrchestratorMcpFailure]),
+  failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies: [...dependencies, ApiKeyStore.ApiKeyStore],
 }).annotate(Tool.Readonly, true);
@@ -321,7 +319,7 @@ const PrepareApiKeyTool = Tool.make("prepare_api_key", {
       ),
     }),
   ]),
-  failure: Schema.Union([ApiKeyError, OrchestratorMcpFailure]),
+  failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies: [...dependencies, ApiKeyStore.ApiKeyStore],
 })
@@ -385,7 +383,7 @@ const ThreadListTool = Tool.make("t3_thread_list", {
   description:
     "List project threads, newest first. Default this project, 20 rows; filter by status/title/settled/snoozed; page via nextCursor. includeDetails adds metadata. Snoozed threads wake on question, failure or finish.",
   parameters: OrchestratorMcpThreadListInput,
-  success: OrchestratorMcpThreadListResult,
+  success: ThreadListAnswer,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies,
@@ -443,7 +441,7 @@ const ThreadWaitTool = Tool.make("t3_thread_wait", {
   description:
     "Wait for a thread run to finish. Prefer wakes for subagents and peer sends. Omits runId for latest run; idle returns immediately. Timeout leaves work running without acking delegated results.",
   parameters: OrchestratorMcpThreadWaitInput,
-  success: OrchestratorMcpThreadWaitResult,
+  success: ThreadWaitAnswer,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies,
@@ -457,7 +455,7 @@ const ThreadInterruptTool = Tool.make("t3_thread_interrupt", {
   description:
     "Interrupt a running turn in any accessible thread. Default: newest interruptible run; terminal/idle threads no-op. clientRequestId dedupes retries.",
   parameters: OrchestratorMcpThreadInterruptInput,
-  success: OrchestratorMcpThreadInterruptResult,
+  success: ThreadInterruptAnswer,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies,
@@ -499,7 +497,7 @@ const monitorDependencies = [
 
 const MonitorStartTool = Tool.make("monitor_start", {
   description:
-    "Run a monitored shell command (full-access/default). Returns monitorId and wakes on output/exit. Own process >10m: durable:true survives restarts and keeps logPath. External waits: read-only check with restartable:true + silenceMs for stalls. Default 1h timeout unless persistent:true (max 24h); stops on excessive output. Use line-buffered output and wakeOn regex for milestones. Stop/archive/removal kills the entire process group. Max 8/thread; reuse clientRequestId only on retry.",
+    "Run a monitored shell command (full-access/default). Returns monitorId and wakes on output/exit. Own process >10m: durable:true survives restarts and keeps logPath. External waits: read-only check with restartable:true + silenceMs for stalls. Default 1h timeout unless persistent:true (max 24h). Use line-buffered output and wakeOn regex for milestones. Stop/archive/removal kills the entire process group. Max 8/thread; reuse clientRequestId only on retry.",
   parameters: MonitorStartInput,
   success: MonitorStartResult,
   failure: OrchestratorMcpFailure,
@@ -514,7 +512,7 @@ const MonitorStopTool = Tool.make("monitor_stop", {
   description:
     "Stop a monitor and its process group. stopped=false if already ended. Prefer native Monitor for native Claude monitors.",
   parameters: MonitorStopInput,
-  success: MonitorStopResult,
+  success: MonitorStopAnswer,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies: monitorDependencies,

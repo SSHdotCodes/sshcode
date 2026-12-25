@@ -3,12 +3,16 @@ import {
   type EnvironmentId as EnvironmentIdType,
   GitActionProgressPhase,
   type GitActionProgressEvent,
+  GitCommandError,
+  GitManagerError,
+  SourceControlProviderError,
+  SourceControlRepositoryError,
+  TextGenerationError,
   type GitRunStackedActionInput,
   type GitRunStackedActionResult,
   GitStackedAction,
   type ThreadId,
   type ProjectId,
-  WS_METHODS,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -19,7 +23,7 @@ import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import * as Persistence from "../platform/persistence.ts";
-import { runStreamGuarded, RpcPermissionGuard } from "../rpc/client.ts";
+import { runGitActionGuarded, RpcPermissionGuard } from "../rpc/client.ts";
 import {
   createRuntimeCommand,
   runStreamInEnvironment,
@@ -29,7 +33,7 @@ import {
 } from "./runtime.ts";
 import { createCommandPermissions } from "./commandPermissions.ts";
 import { vcsCommandScheduler } from "./vcsCommandScheduler.ts";
-import { invalidateCachedVcsRefs } from "./vcsRefInvalidation.ts";
+import { invalidateVcsRefsAndFiles } from "./vcsRefInvalidation.ts";
 
 export const VcsActionOperation = Schema.Literals([
   "refresh_status",
@@ -95,9 +99,16 @@ export class VcsActionUnavailableError extends Schema.TaggedError<VcsActionUnava
   },
 ) {
   override get message(): string {
-    return `Source control operation '${this.operation.replaceAll("_", " ")}' is unavailable.`;
+    return "This chat has no project folder, so Git cannot be used here.";
   }
 }
+
+const FAILED_GIT_PHASES: Readonly<Record<GitActionProgressPhase, string>> = {
+  branch: "The branch was not created.",
+  commit: "The commit was not made.",
+  push: "The push did not go through.",
+  pr: "The pull request was not opened.",
+};
 
 export class VcsActionRemoteFailureError extends Schema.TaggedError<VcsActionRemoteFailureError>()(
   "VcsActionRemoteFailureError",
@@ -112,8 +123,9 @@ export class VcsActionRemoteFailureError extends Schema.TaggedError<VcsActionRem
   },
 ) {
   override get message(): string {
-    const phase = this.phase === null ? "execution" : this.phase;
-    return `Source control action '${this.action}' failed during ${phase}.`;
+    return this.phase === null
+      ? "Git did not finish. Try again."
+      : `${FAILED_GIT_PHASES[this.phase]} Try again.`;
   }
 }
 
@@ -128,7 +140,7 @@ export class VcsActionMissingTerminalEventError extends Schema.TaggedError<VcsAc
   },
 ) {
   override get message(): string {
-    return `Source control action '${this.action}' ended without a terminal result.`;
+    return "No answer came from Git. Check whether it worked, then try again.";
   }
 }
 
@@ -233,8 +245,53 @@ function failVcsActionState(
     ...EMPTY_VCS_ACTION_STATE,
     operation,
     actionId,
-    error: error instanceof Error ? error.message : "Source control action failed.",
+    error: error instanceof Error ? error.message : "Git did not finish. Try again.",
   };
+}
+
+/** Lines of a hook's output that are worth showing with its refusal. */
+const HOOK_OUTPUT_LINES = 3;
+
+/** Collects the last lines a hook printed, for `gitFailureDescription`. */
+export function trackHookOutput() {
+  const lines: string[] = [];
+  return {
+    onProgress: (event: GitActionProgressEvent) => {
+      if (event.kind === "phase_started") lines.length = 0;
+      if (event.kind !== "hook_output") return;
+      lines.push(event.text);
+      if (lines.length > HOOK_OUTPUT_LINES) lines.shift();
+    },
+    text: () => lines.join("\n"),
+  };
+}
+
+const isDetailedGitError = Schema.is(
+  Schema.Union([
+    GitManagerError,
+    GitCommandError,
+    SourceControlProviderError,
+    SourceControlRepositoryError,
+  ]),
+);
+
+const isTextGenerationError = Schema.is(TextGenerationError);
+
+/**
+ * What a person reads when a git action fails: the reason, without the operation and folder the
+ * error's own message carries for logs. `hookOutput` is what the hook that stopped it printed.
+ */
+export function gitFailureDescription(error: unknown, hookOutput?: string | null): string {
+  if (isDetailedGitError(error)) {
+    const output = error.detail.endsWith("hook stopped the commit.") ? hookOutput?.trim() : "";
+    return output ? `${error.detail.slice(0, -1)}:\n${output}` : error.detail;
+  }
+  if (isTextGenerationError(error)) {
+    return error.operation === "generateCommitMessage"
+      ? `No commit message could be written: ${error.detail.replace(/(?:\. Try again)?[.\s]+$/, "")}. Type one in the commit dialog, or choose another model in Settings.`
+      : error.detail;
+  }
+  return error instanceof Error ? error.message : "An error occurred.";
 }
 
 export function createVcsActionTransportId(
@@ -487,10 +544,7 @@ export function createVcsActionManager<R, E>(
           }
         });
         return consumeVcsActionProgress(
-          runStreamInEnvironment(
-            target.environmentId,
-            runStreamGuarded(WS_METHODS.gitRunStackedAction, rpcInput),
-          ),
+          runStreamInEnvironment(target.environmentId, runGitActionGuarded(rpcInput)),
           {
             target,
             transportActionId,
@@ -517,7 +571,7 @@ export function createVcsActionManager<R, E>(
             authorize: (id, method, payload) =>
               createCommandPermissions(runtime, method).authorize(registry, id, payload),
           }),
-          Effect.ensuring(invalidateCachedVcsRefs(registry, target)),
+          Effect.ensuring(invalidateVcsRefsAndFiles(registry, target)),
           Effect.tap(() => clearOwnedState),
           Effect.tapError((error) =>
             Effect.sync(() => {

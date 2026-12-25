@@ -41,6 +41,10 @@ interface FeedRevision {
   readonly previousRevision: object | null;
   readonly originRevision: object;
   readonly index: number | null;
+  /** Entries before this one are those of `previousRevision`; the ones from here on are new. */
+  readonly tailFrom?: number;
+  /** The new tail reads the same in `summarizeFeed` as the one it replaced. */
+  readonly sameSummary?: boolean;
   readonly previousEntry?: MessageEntry;
   readonly originEntry?: MessageEntry;
 }
@@ -77,6 +81,68 @@ function replaceStreamingMessage<T extends ThreadFeedEntry>(
           originEntry: previous.index === index ? previous.originEntry : previousEntry,
         }
       : {}),
+  });
+  return next;
+}
+
+/** Whether two tails of one feed have the same replies, with nothing but plain work around them. */
+function tailsSummarizeAlike(
+  old: ReadonlyArray<ThreadFeedEntry>,
+  next: ReadonlyArray<ThreadFeedEntry>,
+): boolean {
+  const read = (tail: ReadonlyArray<ThreadFeedEntry>) => {
+    const replies: MessageEntry[] = [];
+    for (const entry of tail) {
+      if (entry.type === "message") {
+        if (entry.message.role !== "assistant") return null;
+        replies.push(entry);
+      } else if (entry.type === "html-render") return null;
+    }
+    return replies;
+  };
+  const before = read(old);
+  const after = read(next);
+  return (
+    before !== null &&
+    after !== null &&
+    before.length === after.length &&
+    after.every(
+      ({ id, message }, index) =>
+        id === before[index]!.id && message.runId === before[index]!.message.runId,
+    ) &&
+    failedFeedRunIds(old, null).size + failedFeedRunIds(next, null).size === 0 &&
+    ![...old, ...next].some(hasMovedWake)
+  );
+}
+
+const hasMovedWake = (entry: ThreadFeedEntry) =>
+  entry.type === "activity-group" &&
+  entry.activities.some(({ projectedItem }) => isMovedWake(projectedItem.item));
+
+/** Keeps the entries before `from` and puts `tail` in place of the ones after them. */
+function replaceFeedTail(
+  feed: ReadonlyArray<ThreadFeedEntry>,
+  from: number,
+  tail: ReadonlyArray<ThreadFeedEntry>,
+  messageIndices: Map<string, number>,
+): ThreadFeedEntry[] {
+  for (let index = from; index < feed.length; index += 1) {
+    const entry = feed[index]!;
+    if (entry.type === "message") messageIndices.delete(entry.id);
+  }
+  const next = feed.slice(0, from);
+  for (const entry of tail) {
+    if (entry.type === "message") messageIndices.set(entry.id, next.length);
+    next.push(entry);
+  }
+  const revision = {};
+  feedRevisions.set(next, {
+    revision,
+    previousRevision: threadFeedRevision(feed).revision,
+    originRevision: revision,
+    index: null,
+    tailFrom: from,
+    sameSummary: from > 0 && tailsSummarizeAlike(feed.slice(from), tail),
   });
   return next;
 }
@@ -125,6 +191,101 @@ function neverFeedVisible(item: OrchestrationV2TurnItem, liveThoughts: boolean):
   );
 }
 
+/** Work and replies only group with their neighbours, so what they change ends at a message. */
+function groupsWithNeighboursOnly(item: OrchestrationV2TurnItem): boolean {
+  return item.type === "assistant_message"
+    ? item.cutText === undefined
+    : (patchableActivityItemType(item.type) && !isDelegateTool(item)) ||
+        item.type === "todo_list" ||
+        item.type === "checkpoint";
+}
+
+type FeedOptions = Parameters<typeof buildThreadFeed>[1];
+type FeedNodes = NonNullable<NonNullable<FeedOptions>["nodes"]>;
+
+/**
+ * The nodes that came with new items. Null when an older node moved: an item finds its attempt
+ * through its node's parents, and a status is no part of that.
+ */
+function addedNodes(before: FeedNodes = [], after: FeedNodes = []): ReadonlySet<string> | null {
+  const added = new Set<string>();
+  if (before === after) return added;
+  if (after.length < before.length) return null;
+  for (let index = before.length; index < after.length; index += 1) added.add(after[index]!.id);
+  for (let index = 0; index < before.length; index += 1) {
+    const old = before[index]!;
+    const node = after[index]!;
+    if (
+      (node !== old &&
+        (node.id !== old.id ||
+          node.rootNodeId !== old.rootNodeId ||
+          node.parentNodeId !== old.parentNodeId)) ||
+      (old.parentNodeId !== null && added.has(old.parentNodeId))
+    )
+      return null;
+  }
+  return added;
+}
+
+/**
+ * The feed after work or replies were added or changed below some message: the entries up to that
+ * message stay, the ones after it are built again. Null when more than that may have changed.
+ */
+function rebuildFeedTail(
+  previous: {
+    readonly rows: ReadonlyArray<OrchestrationV2ProjectedTurnItem>;
+    readonly options: FeedOptions;
+    readonly feed: ThreadFeedEntry[];
+    readonly messageIndices: Map<string, number>;
+  },
+  rows: ReadonlyArray<OrchestrationV2ProjectedTurnItem>,
+  options: FeedOptions,
+): ThreadFeedEntry[] | null {
+  const added = addedNodes(previous.options?.nodes, options?.nodes);
+  if (added === null) return null;
+  const old = previous.rows;
+  let changed = 0;
+  while (changed < rows.length && rows[changed] === old[changed]) changed += 1;
+  let lowestOrdinal = Number.POSITIVE_INFINITY;
+  for (let index = changed; index < Math.max(old.length, rows.length); index += 1) {
+    const before = old[index]?.item;
+    const after = rows[index]?.item;
+    if (before && !groupsWithNeighboursOnly(before)) return null;
+    if (!after) continue;
+    if (!groupsWithNeighboursOnly(after)) return null;
+    lowestOrdinal = Math.min(lowestOrdinal, after.ordinal);
+  }
+  let start = changed;
+  let from: number | undefined;
+  for (; start > 0; start -= 1) {
+    const { item } = rows[start - 1]!;
+    if (item.type === "user_message" || item.type === "assistant_message") {
+      from = previous.messageIndices.get(item.messageId);
+      if (from !== undefined && !("cutText" in item && item.cutText !== undefined)) break;
+    }
+    if (!groupsWithNeighboursOnly(item)) return null;
+  }
+  if (from === undefined || start === 0) return null;
+  let outOfOrder = false;
+  for (let index = 0; index < start; index += 1) {
+    const { item } = rows[index]!;
+    if (item.nodeId !== null && added.has(item.nodeId)) return null;
+    outOfOrder ||= item.ordinal > lowestOrdinal;
+  }
+  // The next item by number tells whether a restart was resumed. A forked chat's own items have
+  // lower numbers than those it began with.
+  if (outOfOrder && rows.slice(0, start).some(({ item }) => item.type === "system_notice"))
+    return null;
+  const tail = buildThreadFeed(rows.slice(start), options);
+  const kept = previous.feed;
+  if (
+    kept.length === from + 1 + tail.length &&
+    tail.every((entry, index) => entry === kept[from + 1 + index])
+  )
+    return kept;
+  return replaceFeedTail(kept, from + 1, tail, previous.messageIndices);
+}
+
 /** A token changes one message, not the grouping or ordering of the transcript. */
 export function createThreadFeedProjector() {
   let previous:
@@ -141,13 +302,13 @@ export function createThreadFeedProjector() {
     options?: Parameters<typeof buildThreadFeed>[1],
   ): ThreadFeedEntry[] => {
     const update = visibleTurnItemsRevision(rows);
-    const sameOptions =
+    const sameSettings =
       previous &&
       previous.options?.attempts === options?.attempts &&
-      previous.options?.nodes === options?.nodes &&
       previous.options?.liveThoughts === options?.liveThoughts &&
       (previous.options?.anchoredMessages === options?.anchoredMessages ||
         (!previous.options?.anchoredMessages?.length && !options?.anchoredMessages?.length));
+    const sameOptions = sameSettings && previous?.options?.nodes === options?.nodes;
     if (previous && sameOptions && previous.rows === rows) return previous.feed;
     if (
       previous &&
@@ -264,30 +425,9 @@ export function createThreadFeedProjector() {
         }
       }
     }
-    // Ordinary replies break activity groups. A command after a message starts a
-    // fresh group, too. Neither changes earlier cards or notices when the prefix
-    // is intact and the new ordinal cannot reorder a restart and its wake.
-    if (
-      previous &&
-      sameOptions &&
-      !options?.anchoredMessages?.length &&
-      rows.length === previous.rows.length + 1
-    ) {
-      const last = rows[rows.length - 1]!;
-      const item = last.item;
-      if (
-        ((item.type === "assistant_message" &&
-          item.cutText === undefined &&
-          !previous.messageIndices.has(item.messageId)) ||
-          (item.type === "command_execution" && previous.feed.at(-1)?.type === "message")) &&
-        previous.rows.every((row, i) => row === rows[i] && row.item.ordinal <= item.ordinal)
-      ) {
-        const tail = buildThreadFeed([last], options);
-        const feed = tail.length === 0 ? previous.feed : [...previous.feed, ...tail];
-        for (const [offset, entry] of tail.entries()) {
-          if (entry.type === "message")
-            previous.messageIndices.set(entry.id, previous.feed.length + offset);
-        }
+    if (previous && sameSettings && !options?.anchoredMessages?.length) {
+      const feed = rebuildFeedTail(previous, rows, options);
+      if (feed) {
         previous = { ...previous, rows, version: update, options, feed };
         return feed;
       }
@@ -349,7 +489,7 @@ export function createThreadFeedPresentationProjector() {
         readonly runs: ReadonlyArray<ThreadFeedRunTiming> | undefined;
         readonly input: ReadonlyArray<ThreadFeedEntry>;
         readonly feed: ThreadFeedEntry[];
-        readonly messageIndices: ReadonlyMap<string, number>;
+        readonly messageIndices: Map<string, number>;
         readonly meta: ThreadFeedPresentationMeta | null;
       }
     | undefined;
@@ -400,6 +540,52 @@ export function createThreadFeedPresentationProjector() {
         return patched;
       }
     }
+    const from = update.tailFrom;
+    // The turn at work does not fold, so its latest work and replies only draw their own rows.
+    if (
+      previous &&
+      sameOptions &&
+      from !== undefined &&
+      update.previousRevision === previous.version.revision &&
+      previous.meta?.activeRunFailed === false &&
+      startedAt &&
+      threadFeedRunIsUnsettled(run) &&
+      run.status !== "preparing" &&
+      [...previous.input.slice(from), ...feed.slice(from)].every((entry) =>
+        entry.type === "message"
+          ? entry.message.runId === run.runId
+          : entry.type === "activity-group" && entry.runId === run.runId,
+      )
+    ) {
+      const boundary = previous.messageIndices.get(feed[from - 1]!.id);
+      if (boundary !== undefined) {
+        const rows = deriveThreadFeedPresentation(
+          feed,
+          run,
+          expandedRuns,
+          expandedGroups,
+          startedAt,
+          runless,
+          runs,
+          botChat,
+          { from, rows: previous.feed.slice(0, boundary + 1) },
+        );
+        const presented = replaceFeedTail(
+          previous.feed,
+          boundary + 1,
+          rows.slice(boundary + 1),
+          previous.messageIndices,
+        );
+        previous = {
+          ...previous,
+          version: update,
+          input: feed,
+          feed: presented,
+          meta: threadFeedPresentationMeta(rows),
+        };
+        return presented;
+      }
+    }
     const presented = deriveThreadFeedPresentation(...args);
     previous = {
       version: update,
@@ -429,6 +615,7 @@ function patchActiveTailGroupPresentation(
   previous: {
     readonly input: ReadonlyArray<ThreadFeedEntry>;
     readonly feed: ThreadFeedEntry[];
+    readonly messageIndices: Map<string, number>;
     readonly meta: ThreadFeedPresentationMeta | null;
   },
   run: ThreadFeedLatestRun | null,
@@ -490,7 +677,12 @@ function patchActiveTailGroupPresentation(
   if (continuedTailRows.length === 1 && previousTailRowCount === 1) {
     return replaceStreamingMessage(previous.feed, meta.tailRowsStart, continuedTailRows[0]!);
   }
-  return [...previous.feed.slice(0, meta.tailRowsStart), ...continuedTailRows];
+  return replaceFeedTail(
+    previous.feed,
+    meta.tailRowsStart,
+    continuedTailRows,
+    previous.messageIndices,
+  );
 }
 
 /** A user-role message drawn as the user's bubble, not folded like a tool row. */
@@ -520,10 +712,7 @@ function summarizeFeed(feed: ReadonlyArray<ThreadFeedEntry>) {
   for (const [index, entry] of feed.entries()) {
     hasContent ||= entry.type !== "thinking";
     hasHtmlRenders ||= entry.type === "html-render";
-    if (
-      entry.type === "activity-group" &&
-      entry.activities.some(({ projectedItem }) => isMovedWake(projectedItem.item))
-    ) {
+    if (hasMovedWake(entry)) {
       runlessReplyCount += 1;
       openRunlessReplyId = undefined;
     }
@@ -580,7 +769,9 @@ export function threadFeedSummary(feed: ReadonlyArray<ThreadFeedEntry>) {
   let summary = feedSummaries.get(update.revision);
   if (!summary) {
     summary =
-      (update.previousRevision && feedSummaries.get(update.previousRevision)) ||
+      ((update.index !== null || update.sameSummary) &&
+        update.previousRevision &&
+        feedSummaries.get(update.previousRevision)) ||
       feedSummaries.get(update.originRevision) ||
       summarizeFeed(feed);
     feedSummaries.set(update.revision, summary);
@@ -603,6 +794,14 @@ export function threadFeedFailedRunIds(
       failed ??= new Set(summary.failedRunIds);
       failed.add(run.id);
     }
+    if (run.status === "completed" && summary.failedRunIds.has(run.id)) {
+      failed ??= new Set(summary.failedRunIds);
+      failed.delete(run.id);
+    }
+  }
+  if (latestRun?.status === "completed" && summary.failedRunIds.has(latestRun.runId)) {
+    failed ??= new Set(summary.failedRunIds);
+    failed.delete(latestRun.runId);
   }
   return failed ?? summary.failedRunIds;
 }

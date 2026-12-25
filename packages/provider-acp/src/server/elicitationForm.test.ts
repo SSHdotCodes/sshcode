@@ -179,4 +179,21 @@ describe("parseElicitationForm", () => {
     });
     assert.isUndefined(form.content({ limit: "", ratio: "", retries: "", threshold: "0.5" }));
   });
+
+  it("never takes silence for a yes: a yes or no field waits for the user", () => {
+    const form = parseElicitationForm(
+      {
+        type: "object",
+        properties: {
+          remove: { type: "boolean", title: "Delete the old database?" },
+          size: { type: "string", enum: ["small", "large"] },
+        },
+      },
+      "Confirm",
+    )!;
+    assert.deepStrictEqual(
+      form.questions.map((question) => question.waitsForUser),
+      [true, undefined],
+    );
+  });
 });

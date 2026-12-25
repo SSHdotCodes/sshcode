@@ -23,6 +23,7 @@ vi.mock("~/state/use-atom-command", () => ({
   useAtomCommand: (command: string) => (input: unknown) => state.command(command, input),
 }));
 vi.mock("../ui/toast", () => ({ toastManager: { add: state.toast } }));
+vi.mock("~/hooks/usePrivacyMode", () => import("~/test/namesShown"));
 
 import { EnvironmentRoutesList } from "./EnvironmentRoutesList";
 
@@ -84,4 +85,26 @@ it("says why a route is still there when removing it was refused", async () => {
       description: "Saved computers could not be written.",
     }),
   );
+});
+
+it("tells a screen reader which route moves, by name and place", async () => {
+  const grip = container.querySelector<HTMLButtonElement>('button[aria-label^="Reorder"]')!;
+  const press = async (target: EventTarget, code: string) => {
+    await act(async () => {
+      target.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, code }));
+      // The library listens for the next key one turn of the event loop later.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  };
+  const spoken = () =>
+    [...document.querySelectorAll('[role="status"]')].map((region) => region.textContent).join("");
+
+  // An ordered list may hold only its rows, so the spoken text is not among them.
+  expect(container.querySelector('[role="status"]')).toBeNull();
+  grip.focus();
+  await press(grip, "Space");
+  expect(spoken()).toMatch(/^Holding .+, place 1 of 2\.$/);
+  expect(spoken()).not.toContain("home");
+  await press(document, "Escape");
+  expect(spoken()).toMatch(/ is back at place 1 of 2\.$/);
 });

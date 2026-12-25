@@ -66,6 +66,8 @@ const REF_PATTERN = /^secret-ref:[0-9a-f]{32}$/;
 /** A value nobody used within this long is dropped; the agent can ask again. */
 const SECRET_REF_TTL_MS = 24 * 60 * 60 * 1000;
 const STORE_NAME_PATTERN = /^(secret-request-[0-9a-f]{32})\.bin$/;
+/** What the store leaves when the server ends halfway through saving a value. */
+const STORE_LEFTOVER_PATTERN = /^secret-request-[0-9a-f]{32}\.bin\..+\.tmp$/;
 const FILE_NAME_PATTERN = /^[0-9a-f]{32}(\.partial)?$/;
 /** Far above any key or credential file. */
 const SECRET_FILE_MAX_BYTES = 1024 * 1024;
@@ -780,9 +782,10 @@ const make = Effect.gen(function* () {
    * consumed its ref does not leave the user's secret on disk.
    */
   const sweepExpired = Effect.gen(function* () {
-    if (store.directory === undefined) return;
+    const { directory } = store;
+    if (directory === undefined) return;
     const now = yield* Clock.currentTimeMillis;
-    const names = (yield* fileSystem.readDirectory(store.directory)).flatMap((file) => {
+    const names = (yield* fileSystem.readDirectory(directory)).flatMap((file) => {
       const match = STORE_NAME_PATTERN.exec(file);
       return match?.[1] === undefined ? [] : [match[1]];
     });
@@ -790,8 +793,18 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const stored = yield* lstatStored(name).pipe(
           Effect.andThen(store.get(name)),
-          Effect.orElseSucceed(Option.none),
+          // One failed read says nothing about the value, so its file's own age decides.
+          Effect.catch(() =>
+            lstat(path.join(directory, `${name}.bin`)).pipe(
+              Effect.map((info) =>
+                info?.isFile() && now - fileTime(info) <= SECRET_REF_TTL_MS
+                  ? undefined
+                  : Option.none(),
+              ),
+            ),
+          ),
         );
+        if (stored === undefined) return false;
         const decoded = Option.flatMap(stored, (bytes) =>
           decodeStored(new TextDecoder().decode(bytes)),
         );
@@ -807,28 +820,34 @@ const make = Effect.gen(function* () {
     Effect.withSpan("SecretRequests.sweepExpired"),
   );
   /** Shell files follow the same 24-hour limit; anything else under such a name goes at once. */
-  const sweepExpiredFiles = Effect.gen(function* () {
-    if (filesDir === undefined || !(yield* fileSystem.exists(filesDir))) return;
-    const now = yield* Clock.currentTimeMillis;
-    const names = (yield* fileSystem.readDirectory(filesDir)).filter((name) =>
-      FILE_NAME_PATTERN.test(name),
+  const sweepExpiredFiles = (directory: string | undefined, pattern: RegExp) =>
+    Effect.gen(function* () {
+      if (directory === undefined || !(yield* fileSystem.exists(directory))) return;
+      const now = yield* Clock.currentTimeMillis;
+      const names = (yield* fileSystem.readDirectory(directory)).filter((name) =>
+        pattern.test(name),
+      );
+      const swept = yield* sweepEach(names, (name) =>
+        Effect.gen(function* () {
+          const file = path.join(directory, name);
+          const info = yield* lstat(file);
+          if (info === undefined || (info.isFile() && now - fileTime(info) <= SECRET_REF_TTL_MS))
+            return false;
+          yield* fileSystem.remove(file, { force: true });
+          return true;
+        }),
+      );
+      yield* Effect.annotateCurrentSpan({ "secret_request.expired_files_removed": swept });
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Could not sweep expired secret files", cause),
+      ),
+      Effect.withSpan("SecretRequests.sweepExpiredFiles"),
     );
-    const swept = yield* sweepEach(names, (name) =>
-      Effect.gen(function* () {
-        const file = path.join(filesDir, name);
-        const info = yield* lstat(file);
-        if (info === undefined || (info.isFile() && now - fileTime(info) <= SECRET_REF_TTL_MS))
-          return false;
-        yield* fileSystem.remove(file, { force: true });
-        return true;
-      }),
-    );
-    yield* Effect.annotateCurrentSpan({ "secret_request.expired_files_removed": swept });
-  }).pipe(
-    Effect.catchCause((cause) => Effect.logWarning("Could not sweep expired secret files", cause)),
-    Effect.withSpan("SecretRequests.sweepExpiredFiles"),
+  const sweep = sweepExpired.pipe(
+    Effect.andThen(sweepExpiredFiles(filesDir, FILE_NAME_PATTERN)),
+    Effect.andThen(sweepExpiredFiles(store.directory, STORE_LEFTOVER_PATTERN)),
   );
-  const sweep = Effect.andThen(sweepExpired, sweepExpiredFiles);
   // Once at startup, then hourly; a value lingers at most an hour past expiry.
   yield* sweep;
   yield* sweep.pipe(

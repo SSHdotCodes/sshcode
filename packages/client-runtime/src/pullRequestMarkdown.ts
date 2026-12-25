@@ -1,3 +1,5 @@
+import { changeRequestRepositoryUrl } from "@t3tools/shared/changeRequestUrl";
+
 /** `id` is positional on purpose: the same attachment can be embedded twice in one body. */
 export type PullRequestBodySegment =
   | { readonly id: string; readonly kind: "markdown"; readonly text: string }
@@ -58,6 +60,25 @@ function attachmentFromLine(
   return null;
 }
 
+/** `![shot](/uploads/<secret>/shot.png)` on GitLab, `![shot](/attachments/<uuid>)` on Forgejo and Gitea. */
+const RELATIVE_UPLOAD_PATTERN =
+  /(\]\(<?|\bsrc\s*=\s*["'])\/?(uploads\/[\da-f]{32}\/[^\s<>()"']+|attachments\/[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})/giu;
+
+/**
+ * Gives the uploads in a change request's text their full address. GitLab, Forgejo and Gitea write
+ * them relative to their own pages, where a client would look for a file on the user's computer.
+ */
+export function withUploadAddresses(body: string, changeRequestUrl: string | null | undefined) {
+  if (!changeRequestUrl || !/(?:uploads|attachments)\//iu.test(body)) return body;
+  const repositoryUrl = changeRequestRepositoryUrl(changeRequestUrl);
+  return repositoryUrl === null
+    ? body
+    : body.replace(
+        RELATIVE_UPLOAD_PATTERN,
+        (_, before, path) => `${before}${repositoryUrl}/${path}`,
+      );
+}
+
 /**
  * Lifts standalone media links and video tags out of prose for both clients.
  * Ordinary links and code examples remain markdown. Images already embedded
@@ -78,7 +99,7 @@ export function splitPullRequestBody(body: string): ReadonlyArray<PullRequestBod
     }
   };
 
-  const lines = body.split("\n");
+  const lines = body.split(/\r?\n/u);
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index]!;
     const fenceMatch = FENCE_PATTERN.exec(line);

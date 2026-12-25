@@ -54,8 +54,10 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { toastManager } from "../ui/toast";
 import {
   isNativeSamplingActive,
+  processEndedToast,
   resourceHistoryBarHeight,
   resourceHistoryCpuScaleMax,
+  saysProcessEnded,
   shouldShowResourceMonitorRetry,
   visibleResourceTelemetryProcesses,
 } from "./ResourceTelemetryDiagnostics.logic";
@@ -208,11 +210,19 @@ function SourceStatusBadge({
   );
 }
 
-function LastSampleLabel({ sampledAt }: { sampledAt: DateTime.Utc | null }) {
+function LastSampleLabel({
+  sampledAt,
+  unread,
+}: {
+  sampledAt: DateTime.Utc | null;
+  unread: boolean;
+}) {
   const nowMs = useRelativeTimeTick();
   if (!sampledAt) {
     return (
-      <span className="whitespace-nowrap text-2xs text-muted-foreground">Waiting for sample</span>
+      <span className="whitespace-nowrap text-2xs text-muted-foreground">
+        {unread ? "Not read" : "Waiting for sample"}
+      </span>
     );
   }
   const relative = formatRelativeTime(DateTime.formatIso(sampledAt), nowMs);
@@ -540,11 +550,13 @@ function ProcessActions({
 
 function ProcessTable({
   processes,
+  emptyLabel,
   canMaintainEnvironment,
   signalingKeys,
   onSignal,
 }: {
   processes: ReadonlyArray<ResourceTelemetryProcess>;
+  emptyLabel: string;
   canMaintainEnvironment: boolean;
   signalingKeys: ReadonlySet<string>;
   onSignal: (process: ResourceTelemetryProcess, signal: ServerProcessSignal) => void;
@@ -608,7 +620,7 @@ function ProcessTable({
             {visible.length === 0 ? (
               <tr>
                 <td colSpan={11} className="px-4 py-5 text-xs text-muted-foreground sm:px-5">
-                  Waiting for the native process monitor.
+                  {emptyLabel}
                 </td>
               </tr>
             ) : null}
@@ -670,8 +682,10 @@ function ProcessTable({
 
 function HistoryProcessTable({
   processes,
+  emptyLabel,
 }: {
   processes: ReadonlyArray<ResourceTelemetryProcessSummary>;
+  emptyLabel: string;
 }) {
   return (
     <div className="border-t border-border/60">
@@ -710,7 +724,7 @@ function HistoryProcessTable({
             {processes.length === 0 ? (
               <tr>
                 <td colSpan={9} className="px-4 py-5 text-xs text-muted-foreground sm:px-5">
-                  No retained process samples in this window.
+                  {emptyLabel}
                 </td>
               </tr>
             ) : null}
@@ -763,7 +777,13 @@ function HistoryProcessTable({
   );
 }
 
-function AttributionTable({ entries }: { entries: ReadonlyArray<ResourceAttributionEntry> }) {
+function AttributionTable({
+  entries,
+  emptyLabel,
+}: {
+  entries: ReadonlyArray<ResourceAttributionEntry>;
+  emptyLabel: string;
+}) {
   return (
     <div className="overflow-x-auto border-t border-border/60">
       <table className="w-full min-w-[720px] table-fixed text-left text-xs">
@@ -789,7 +809,7 @@ function AttributionTable({ entries }: { entries: ReadonlyArray<ResourceAttribut
           {entries.length === 0 ? (
             <tr>
               <td colSpan={6} className="px-4 py-5 text-xs text-muted-foreground sm:px-5">
-                No instrumented application I/O has been recorded yet.
+                {emptyLabel}
               </td>
             </tr>
           ) : null}
@@ -849,7 +869,12 @@ export function ResourceTelemetryDiagnostics({
   }, [environmentId]);
   const [isRetrying, setIsRetrying] = useState(false);
   const snapshot = telemetry.data;
-  const allT3 = snapshot?.groups.allT3;
+  // The server is itself one of the processes, so none at all means nothing was measured.
+  const measured = snapshot !== null && snapshot.groups.allT3.processCount > 0;
+  const allT3 = measured ? snapshot.groups.allT3 : undefined;
+  // An empty table says "nothing there" only when it was really read.
+  const unread = snapshot === null && telemetry.error !== null;
+  const unknown = unread || snapshot !== null ? "–" : "…";
 
   const signalProcess = useCallback(
     async (process: ResourceTelemetryProcess, signal: ServerProcessSignal) => {
@@ -875,7 +900,7 @@ export function ResourceTelemetryDiagnostics({
         let confirmed = false;
         try {
           confirmed = await ensureLocalApi().dialogs.confirm(
-            `Send SIGKILL to process ${process.identity.pid}? This cannot be handled by the process.`,
+            `Send SIGKILL to ${formatProcessName(process)} (process ${process.identity.pid})? This cannot be handled by the process.`,
             { variant: "destructive" },
           );
         } catch (error) {
@@ -883,7 +908,7 @@ export function ResourceTelemetryDiagnostics({
           toastManager.add({
             type: "error",
             title: "Could not confirm signal",
-            description: error instanceof Error ? error.message : `Failed to send ${signal}.`,
+            description: error instanceof Error ? error.message : `Could not send ${signal}.`,
           });
           return;
         }
@@ -913,20 +938,22 @@ export function ResourceTelemetryDiagnostics({
             throw squashAtomCommandFailure(result);
           }
           if (result.value.signaled) return;
+          const message = Option.getOrUndefined(result.value.message);
+          if (saysProcessEnded(message)) {
+            toastManager.add(processEndedToast(process.identity.pid));
+            return;
+          }
           toastManager.add({
             type: "error",
             title: `Could not send ${signal}`,
-            description: Option.getOrElse(
-              result.value.message,
-              () => `Failed to send ${signal} to process ${process.identity.pid}.`,
-            ),
+            description: message ?? `Could not send ${signal} to process ${process.identity.pid}.`,
           });
         })
         .catch((error: unknown) => {
           toastManager.add({
             type: "error",
             title: `Could not send ${signal}`,
-            description: error instanceof Error ? error.message : `Failed to send ${signal}.`,
+            description: error instanceof Error ? error.message : `Could not send ${signal}.`,
           });
         })
         .finally(() => {
@@ -950,7 +977,9 @@ export function ResourceTelemetryDiagnostics({
           type: "error",
           title: "Could not restart resource monitor",
           description:
-            error instanceof Error ? error.message : "The resource monitor retry failed.",
+            error instanceof Error
+              ? error.message
+              : "The resource monitor did not start. Try again.",
         });
       })
       .finally(() => {
@@ -987,7 +1016,7 @@ export function ResourceTelemetryDiagnostics({
             {snapshot ? (
               <SourceStatusBadge label="Native" status={snapshot.health.native.status} />
             ) : null}
-            <LastSampleLabel sampledAt={snapshot?.readAt ?? null} />
+            <LastSampleLabel sampledAt={snapshot?.readAt ?? null} unread={unread} />
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -1026,7 +1055,9 @@ export function ResourceTelemetryDiagnostics({
                 )}
               />
               {snapshot === null
-                ? "Sampling every …"
+                ? unread
+                  ? "Not read"
+                  : "Sampling every …"
                 : nativeSampling
                   ? `Sampling every ${formatSampleInterval(snapshot.sampleIntervalMs)}`
                   : "Not sampling"}
@@ -1036,13 +1067,13 @@ export function ResourceTelemetryDiagnostics({
             <IconStat
               icon={<CpuIcon className="size-3.5" />}
               label="Current CPU"
-              value={allT3 ? `${allT3.currentCpuPercent.toFixed(1)}%` : "…"}
+              value={allT3 ? `${allT3.currentCpuPercent.toFixed(1)}%` : unknown}
               detail={allT3 ? `${formatCpuTime(allT3.cpuTimeMs)} observed CPU time` : undefined}
             />
             <IconStat
               icon={<MemoryStickIcon className="size-3.5" />}
               label="Resident memory"
-              value={allT3 ? formatBytes(allT3.currentRssBytes) : "…"}
+              value={allT3 ? formatBytes(allT3.currentRssBytes) : unknown}
               detail={
                 allT3 ? `${formatBytes(allT3.peakRssBytes)} combined process peaks` : undefined
               }
@@ -1050,7 +1081,7 @@ export function ResourceTelemetryDiagnostics({
             <IconStat
               icon={<ActivityIcon className="size-3.5" />}
               label="Process count"
-              value={allT3 ? String(allT3.processCount) : "…"}
+              value={allT3 ? String(allT3.processCount) : unknown}
               detail={
                 allT3 ? `${allT3.processStarts} starts · ${allT3.processExits} exits` : undefined
               }
@@ -1058,13 +1089,13 @@ export function ResourceTelemetryDiagnostics({
             <IconStat
               icon={<HardDriveIcon className="size-3.5" />}
               label="Read throughput"
-              value={allT3 ? formatRate(allT3.ioReadBytesPerSecond) : "…"}
+              value={allT3 ? formatRate(allT3.ioReadBytesPerSecond) : unknown}
               detail={allT3 ? `${formatBytes(allT3.ioReadBytes)} observed` : undefined}
             />
             <IconStat
               icon={<DatabaseIcon className="size-3.5" />}
               label="Write throughput"
-              value={allT3 ? formatRate(allT3.ioWriteBytesPerSecond) : "…"}
+              value={allT3 ? formatRate(allT3.ioWriteBytesPerSecond) : unknown}
               detail={allT3 ? `${formatBytes(allT3.ioWriteBytes)} observed` : undefined}
               tone={
                 allT3 && allT3.ioWriteBytesPerSecond >= 10 * 1_024 * 1_024
@@ -1078,7 +1109,7 @@ export function ResourceTelemetryDiagnostics({
               icon={<GaugeIcon className="size-3.5" />}
               label="CPU speed limit"
               value={
-                snapshot ? (speedLimit === null ? "Unknown" : `${speedLimit.toFixed(0)}%`) : "…"
+                snapshot ? (speedLimit === null ? "Unknown" : `${speedLimit.toFixed(0)}%`) : unknown
               }
               detail={snapshot ? `${snapshot.power.thermalState} thermal state` : undefined}
               tone={speedLimit !== null && speedLimit < 80 ? "warning" : "default"}
@@ -1090,7 +1121,7 @@ export function ResourceTelemetryDiagnostics({
               <span>{telemetry.error}</span>
             </div>
           ) : null}
-          {snapshot ? (
+          {measured ? (
             <div className="grid border-t border-border/60 bg-muted/10 lg:grid-cols-3">
               <AggregateCard
                 label="Backend + agents"
@@ -1119,7 +1150,7 @@ export function ResourceTelemetryDiagnostics({
           collectorNeedsRetry ? (
             <Button size="xs" variant="outline" disabled={isRetrying} onClick={retryCollector}>
               <RefreshIcon size="xs" refreshing={isRetrying} />
-              Retry monitor
+              Try again
             </Button>
           ) : null
         }
@@ -1187,8 +1218,10 @@ export function ResourceTelemetryDiagnostics({
                   Desktop host signals not connected
                 </div>
                 <p className="mt-1.5 max-w-sm text-2xs leading-relaxed text-muted-foreground">
-                  Power, idle, lock, and thermal state are supplied by the desktop host. Process
-                  telemetry remains fully active in this browser session.
+                  Power, idle, lock, and thermal state are supplied by the desktop host.
+                  {nativeSampling
+                    ? " Process telemetry remains fully active in this browser session."
+                    : null}
                 </p>
               </div>
             )}
@@ -1236,7 +1269,7 @@ export function ResourceTelemetryDiagnostics({
               </>
             ) : (
               <div className="py-4 text-xs text-muted-foreground">
-                Waiting for collector health.
+                {unread ? "Collection health could not be read." : "Waiting for collector health."}
               </div>
             )}
           </div>
@@ -1269,7 +1302,16 @@ export function ResourceTelemetryDiagnostics({
             </div>
           ) : null}
           <ResourceHistoryChart buckets={history.data?.buckets ?? []} />
-          <HistoryProcessTable processes={history.data?.topProcesses ?? []} />
+          <HistoryProcessTable
+            processes={history.data?.topProcesses ?? []}
+            emptyLabel={
+              history.data
+                ? "No retained process samples in this window."
+                : history.error
+                  ? "Process samples could not be read."
+                  : "Loading process samples…"
+            }
+          />
         </div>
       </SettingsSection>
 
@@ -1287,6 +1329,13 @@ export function ResourceTelemetryDiagnostics({
         <div className="overflow-hidden rounded-2xl border border-border/70 bg-card shadow-xs/5">
           <ProcessTable
             processes={snapshot?.processes ?? []}
+            emptyLabel={
+              unread
+                ? "Live processes could not be read."
+                : snapshot && !nativeSampling
+                  ? "The native process monitor is not running."
+                  : "Waiting for the native process monitor."
+            }
             canMaintainEnvironment={canMaintainEnvironment}
             signalingKeys={signalingKeys}
             onSignal={signalProcess}
@@ -1307,7 +1356,16 @@ export function ResourceTelemetryDiagnostics({
             counters identify known {APP_BASE_NAME} operations so process spikes can be correlated
             with specific persistence and logging paths.
           </div>
-          <AttributionTable entries={snapshot?.attribution.entries ?? []} />
+          <AttributionTable
+            entries={snapshot?.attribution.entries ?? []}
+            emptyLabel={
+              snapshot
+                ? "No instrumented application I/O has been recorded yet."
+                : unread
+                  ? "Application I/O could not be read."
+                  : "Loading application I/O…"
+            }
+          />
         </div>
       </SettingsSection>
     </>

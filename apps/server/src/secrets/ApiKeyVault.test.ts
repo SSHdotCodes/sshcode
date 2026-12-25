@@ -10,6 +10,8 @@ const fake = vi.hoisted(() => ({
   value: "obviously-fake-native-key",
   services: [] as string[],
   missing: false,
+  /** Reads work, and a delete is refused, which the library reports as `false`. */
+  keeps: false,
 }));
 vi.mock("@napi-rs/keyring", () => ({
   AsyncEntry: class {
@@ -18,12 +20,14 @@ vi.mock("@napi-rs/keyring", () => ({
     }
     async getPassword() {
       if (fake.missing) return null;
+      if (fake.keeps) return fake.value;
       throw new Error(fake.value);
     }
     async setPassword() {
       throw new Error(fake.value);
     }
     async deleteCredential() {
+      if (fake.missing || fake.keeps) return false;
       throw new Error(fake.value);
     }
   },
@@ -52,6 +56,21 @@ it.effect("native vault failures cannot echo credentials in errors, causes, or t
     assert.isTrue(
       fake.services.every((service) => /^codes\.ssh\.api-keys\.[0-9a-f]{64}$/.test(service)),
     );
+  }).pipe(Effect.provide(layerVault), Effect.scoped),
+);
+
+it.effect("a value the vault did not delete is not taken for deleted", () =>
+  Effect.gen(function* () {
+    const vault = yield* ApiKeyVault.ApiKeyVault;
+    try {
+      fake.keeps = true;
+      assert.equal((yield* vault.remove("fake-id").pipe(Effect.flip)).reason, "storage");
+      fake.keeps = false;
+      fake.missing = true;
+      yield* vault.remove("fake-id");
+    } finally {
+      fake.keeps = fake.missing = false;
+    }
   }).pipe(Effect.provide(layerVault), Effect.scoped),
 );
 

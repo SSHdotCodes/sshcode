@@ -26,7 +26,7 @@ import type {
   WorkflowNodeId,
   WorkflowRunAgent,
 } from "@t3tools/contracts";
-import { WORKFLOW_MAX_MARKS } from "@t3tools/contracts";
+import { WORKFLOW_MAX_MARKS, WORKFLOW_MAX_NODES } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
 import { validateWorkflow } from "@t3tools/shared/workflows";
 import {
@@ -35,7 +35,7 @@ import {
   markStrokePath,
   markStrokeSize,
 } from "@t3tools/shared/workflowSketch";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   ArrowLeftIcon,
   ArrowUpRightIcon,
@@ -62,6 +62,8 @@ import {
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -70,6 +72,7 @@ import {
 } from "react";
 
 import { isElectron } from "../../env";
+import { useKeptText } from "../../hooks/useKeptText";
 import { formatShortcutLabel } from "../../keybindings";
 import { cn } from "../../lib/utils";
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
@@ -100,6 +103,7 @@ import { WorkflowInspector } from "./WorkflowInspector";
 import { WorkflowStartDialog } from "./WorkflowStartDialog";
 import { useWorkflowCommands, useWorkflowsState } from "./useWorkflows";
 import {
+  agentTitle,
   diffWorkflows,
   issueKey,
   START_ONLY_ISSUES,
@@ -121,6 +125,12 @@ import { useWorkflowModelCatalog } from "./workflowModels";
 import styles from "./workflows.module.css";
 
 type Tool = CanvasContextValue["tool"];
+
+/** What a screen reader says of a box that has the focus. */
+const EDITOR_KEYS = {
+  "node.a11yDescription.default":
+    "Press Enter to select the box and Enter again to write in it. Arrow keys move it, Delete removes it.",
+};
 
 /**
  * React Flow re-renders a node whenever its object changes, so unchanged boxes
@@ -186,6 +196,12 @@ const MARK_COLOR_LABELS: Readonly<Record<MarkStyle["color"], string>> = {
   orange: "Orange",
 };
 
+/** Now, but always later than `stamps`: this device's clock may be behind the one that made them. */
+function stampAfter(...stamps: ReadonlyArray<string | undefined>): string {
+  const latest = Math.max(...stamps.map((stamp) => Date.parse(stamp ?? "") || 0));
+  return new Date(Math.max(Date.now(), latest + 1)).toISOString();
+}
+
 const DRAFT_ISSUE = (issue: WorkflowIssue) => !START_ONLY_ISSUES.has(issue.message);
 
 /** A shortcut label for this platform: ⌘Z on a Mac, Ctrl+Z elsewhere. */
@@ -205,7 +221,47 @@ interface Proposal {
   readonly workflow: WorkflowDefinition;
   readonly summary: string;
   readonly issues: ReadonlyArray<WorkflowIssue>;
+  /** The words it was made from; null when it was made from the drawing alone. */
+  readonly prompt: string | null;
 }
+
+/**
+ * What applying a proposal makes of `doc`, which may have changed since the model was asked. Only
+ * boxes and arrows are the model's to replace; a new name and what was drawn by hand stay, and so
+ * do the place and size of each box, which the model never changes.
+ */
+function applied(proposal: Proposal, doc: WorkflowDefinition): WorkflowDefinition {
+  const { base, workflow } = proposal;
+  const boxes = new Map(doc.nodes.map((node) => [node.id, node]));
+  return withMarks(
+    {
+      ...workflow,
+      nodes: workflow.nodes.map((node) => {
+        const box = boxes.get(node.id);
+        return box ? { ...node, x: box.x, y: box.y, width: box.width, height: box.height } : node;
+      }),
+      id: doc.id,
+      createdAt: doc.createdAt,
+      updatedAt: doc.updatedAt,
+      name: doc.name === base.name ? workflow.name : doc.name,
+    },
+    doc.marks ?? [],
+  );
+}
+
+/**
+ * Drawings that could not be saved when their page was left, by computer and workflow. The next
+ * visit goes on with them. Exported for tests.
+ */
+export const unsavedDrawings = new Map<
+  string,
+  {
+    readonly doc: WorkflowDefinition;
+    readonly saved: WorkflowDefinition;
+    readonly ownSavedAt: string;
+    readonly failedSave: { updatedAt: string; doc: WorkflowDefinition } | null;
+  }
+>();
 
 export function WorkflowEditorPage({
   environmentId,
@@ -221,7 +277,8 @@ export function WorkflowEditorPage({
       {remote ? (
         <ReactFlowProvider>
           <WorkflowEditor
-            key={remote.id}
+            // A workflow copied to another computer keeps its id.
+            key={`${environmentId}:${remote.id}`}
             environmentId={environmentId}
             remote={remote}
             canEdit={view.canEdit}
@@ -276,11 +333,15 @@ function WorkflowEditor({
   readonly remote: WorkflowDefinition;
   readonly canEdit: boolean;
 }) {
-  const navigate = useNavigate();
+  const router = useRouter();
   const flow = useReactFlow<WorkflowFlowNode, WorkflowFlowEdge>();
   const commands = useWorkflowCommands(environmentId);
   const catalog = useWorkflowModelCatalog(environmentId);
-  const [doc, setDocState] = useState(remote);
+  const unsavedKey = `${environmentId}:${remote.id}`;
+  const [left] = useState(() => unsavedDrawings.get(unsavedKey));
+  /** What this visit went on with or kept itself. */
+  const kept = useRef(left);
+  const [doc, setDocState] = useState(left?.doc ?? remote);
   // Edits read and write the latest doc synchronously; every setDocState goes through it.
   const docRef = useRef(doc);
   const history = useRef<{ past: WorkflowDefinition[]; future: WorkflowDefinition[] }>({
@@ -288,6 +349,8 @@ function WorkflowEditor({
     future: [],
   });
   const [historyDepth, setHistoryDepth] = useState({ past: 0, future: 0 });
+  /** What the last arrow-key move left, so presses in a row are one undo step. */
+  const nudged = useRef<WorkflowDefinition | null>(null);
   const syncHistory = useCallback(
     () =>
       setHistoryDepth({
@@ -309,7 +372,7 @@ function WorkflowEditor({
   const [showAllIssues, setShowAllIssues] = useState(false);
   const [serverIssues, setServerIssues] = useState<ReadonlyArray<WorkflowIssue>>([]);
   const [aiOpen, setAiOpen] = useState(remote.nodes.length === 0);
-  const [prompt, setPrompt] = useState("");
+  const [prompt, setPrompt] = useKeptText(`workflow-prompt:${environmentId}:${remote.id}`);
   const [compileModel, setCompileModel] = useState<ModelSelection | null>(null);
   const [compiling, setCompiling] = useState<"prompt" | "drawing" | null>(null);
   const [proposal, setProposal] = useState<Proposal | null>(null);
@@ -319,12 +382,12 @@ function WorkflowEditor({
   const [conflict, setConflict] = useState<WorkflowDefinition | null>(null);
   const conflictRef = useRef<WorkflowDefinition | null>(null);
   // The stamp of this editor's own last save, so its echo isn't taken for another device.
-  const ownSavedAt = useRef(remote.updatedAt);
+  const ownSavedAt = useRef(left?.ownSavedAt ?? remote.updatedAt);
   // The last save that got no answer: the server may still have taken it.
-  const failedSave = useRef<{ updatedAt: string; doc: WorkflowDefinition } | null>(null);
+  const failedSave = useRef(left?.failedSave ?? null);
   const connected = useConnectedEnvironmentIds().includes(environmentId);
   const savingRef = useRef<Promise<boolean> | null>(null);
-  const savedRef = useRef(remote);
+  const savedRef = useRef(left?.saved ?? remote);
   const canvasRef = useRef<HTMLDivElement>(null);
   // A text mark being typed for the first time, and the doc before it, so
   // placing and typing it is one undo step and an empty one leaves none.
@@ -341,11 +404,44 @@ function WorkflowEditor({
 
   useEffect(() => observeVisibleAnimation(canvasRef.current), []);
 
+  /** Shows another copy as a whole. What it doesn't have is no longer selected. */
+  const showDoc = useCallback((next: WorkflowDefinition) => {
+    nudged.current = null;
+    docRef.current = next;
+    setDocState(next);
+    const ids = new Set<string>();
+    for (const item of [...next.nodes, ...next.edges, ...(next.marks ?? [])]) ids.add(item.id);
+    for (const node of next.nodes) {
+      if (node.kind === "note" && node.attachedTo !== null) ids.add(`attach:${node.id}`);
+    }
+    const keep = (current: ReadonlySet<string>) =>
+      new Set([...current].filter((id) => ids.has(id)));
+    setSelectedNodes(keep);
+    setSelectedEdges(keep);
+    setServerIssues([]);
+  }, []);
+
   // Another device saved a newer copy: take it when nothing here is unsaved,
   // otherwise ask before either side overwrites the other.
   useEffect(() => {
-    if (remote.updatedAt <= savedRef.current.updatedAt || remote.updatedAt <= ownSavedAt.current)
+    const before = savedRef.current;
+    if (remote.updatedAt <= before.updatedAt || remote.updatedAt <= ownSavedAt.current) {
+      // The computer names a new workflow by itself. That is no edit: the copy keeps its stamp.
+      const same = remote.updatedAt >= before.updatedAt && remote.updatedAt >= ownSavedAt.current;
+      if (!same || remote.name === before.name || savingRef.current !== null) return;
+      const { name } = remote;
+      const named = { ...before, name };
+      const rename = (entry: WorkflowDefinition) =>
+        entry === before ? named : entry.name === before.name ? { ...entry, name } : entry;
+      history.current = {
+        past: history.current.past.map(rename),
+        future: history.current.future.map(rename),
+      };
+      savedRef.current = named;
+      docRef.current = rename(docRef.current);
+      setDocState(docRef.current);
       return;
+    }
     const failed = failedSave.current;
     if (failed && remote.updatedAt === failed.updatedAt) {
       failedSave.current = null;
@@ -354,15 +450,15 @@ function WorkflowEditor({
       if (docRef.current === failed.doc) setSaveState("saved");
       return;
     }
-    if (docRef.current === savedRef.current) {
+    // While the question is open it stays open, about their newest copy.
+    if (conflictRef.current === null && docRef.current === savedRef.current) {
       savedRef.current = remote;
-      docRef.current = remote;
-      setDocState(remote);
+      showDoc(remote);
       return;
     }
     conflictRef.current = remote;
     setConflict(remote);
-  }, [remote]);
+  }, [remote, showDoc]);
 
   /** `record` pushes an undo step; drags and resizes record once, at their start. */
   const setDoc = useCallback(
@@ -390,30 +486,37 @@ function WorkflowEditor({
     const previous = history.current.past.pop();
     if (!previous) return;
     history.current.future.push(docRef.current);
-    docRef.current = previous;
-    setDocState(previous);
+    showDoc(previous);
     syncHistory();
-  }, [syncHistory]);
+  }, [showDoc, syncHistory]);
   const redo = useCallback(() => {
     const next = history.current.future.pop();
     if (!next) return;
     history.current.past.push(docRef.current);
-    docRef.current = next;
-    setDocState(next);
+    showDoc(next);
     syncHistory();
-  }, [syncHistory]);
+  }, [showDoc, syncHistory]);
 
   const save = useCallback(async (): Promise<boolean> => {
     // One save at a time, so an older copy can never land after a newer one.
     while (savingRef.current) await savingRef.current;
     const current = docRef.current;
     if (conflictRef.current) return false;
-    if (current === savedRef.current || !canEdit) return true;
+    if (!canEdit) return current === savedRef.current;
+    if (current === savedRef.current && failedSave.current === null) {
+      setSaveState("saved");
+      return true;
+    }
     const run = (async () => {
       setSaveState("saving");
-      const workflow = { ...current, updatedAt: new Date().toISOString() };
       // The server's echo of this save can arrive before the reply: mark it as ours first.
       const previousOwn = ownSavedAt.current;
+      const updatedAt = stampAfter(
+        previousOwn,
+        savedRef.current.updatedAt,
+        failedSave.current?.updatedAt,
+      );
+      const workflow = { ...current, updatedAt };
       ownSavedAt.current = workflow.updatedAt;
       const result = await commands.mutate({ type: "save", workflow });
       if (!result.ok) {
@@ -450,8 +553,9 @@ function WorkflowEditor({
       conflictRef.current = null;
       setConflict(null);
       if (keep === "mine") {
-        // Their copy has been seen; this one saves over it.
+        // Their copy has been seen and is the one saved now; this one saves over it.
         ownSavedAt.current = theirs.updatedAt;
+        savedRef.current = theirs;
         void save();
         return;
       }
@@ -460,23 +564,45 @@ function WorkflowEditor({
       history.current.future = [];
       syncHistory();
       savedRef.current = theirs;
-      docRef.current = theirs;
-      setDocState(theirs);
+      showDoc(theirs);
       setSaveState("saved");
     },
-    [save, syncHistory],
+    [save, showDoc, syncHistory],
   );
 
   // Autosave shortly after edits settle, and again once a lost connection is back. The wait
   // also lets a newer copy from another device arrive first, so it is asked about.
   useEffect(() => {
-    if (doc === savedRef.current || conflict) return;
+    if (conflict) return;
+    // Undone before it was saved. A save under way still holds the undone edit, and one that got
+    // no answer may have, so save after it.
+    if (doc === savedRef.current && savingRef.current === null && failedSave.current === null) {
+      setSaveState("saved");
+      return;
+    }
     setSaveState(connected ? "saving" : "error");
     if (!connected) return;
     const timer = setTimeout(() => void save(), 600);
     return () => clearTimeout(timer);
   }, [conflict, connected, doc, save]);
-  useEffect(() => () => void save(), [save]);
+  useEffect(
+    () => () =>
+      void save().then((saved) => {
+        if (saved) {
+          // The save of an earlier visit may have failed since: its drawing waits for the next one.
+          if (unsavedDrawings.get(unsavedKey) === kept.current) unsavedDrawings.delete(unsavedKey);
+          return;
+        }
+        kept.current = {
+          doc: docRef.current,
+          saved: savedRef.current,
+          ownSavedAt: ownSavedAt.current,
+          failedSave: failedSave.current,
+        };
+        unsavedDrawings.set(unsavedKey, kept.current);
+      }),
+    [save, unsavedKey],
+  );
 
   const issues = useMemo(() => {
     const local = validateWorkflow(doc);
@@ -487,15 +613,15 @@ function WorkflowEditor({
     [issues, serverIssues.length, showAllIssues],
   );
 
-  const shown = proposal?.workflow ?? doc;
+  const shown = proposal ? applied(proposal, doc) : doc;
   const highlights = useMemo(() => {
     if (!proposal) return null;
-    const diff = diffWorkflows(proposal.base, proposal.workflow);
+    const diff = diffWorkflows(doc, proposal.workflow);
     const map = new Map<string, Highlight>();
     for (const id of diff.added) map.set(id, "added");
     for (const id of diff.changed) map.set(id, "changed");
     return map;
-  }, [proposal]);
+  }, [doc, proposal]);
 
   const nodes = useMemo(() => {
     const issueByNode = new Map<string, string>();
@@ -526,6 +652,7 @@ function WorkflowEditor({
         selected,
         draggable: tool === "select" && !proposal && canEdit,
         zIndex: node.kind === "note" ? 0 : 1,
+        ariaLabel: node.kind === "note" ? "Note" : agentTitle(node),
       };
       const flowNode: AgentFlowNode | NoteFlowNode =
         node.kind === "agent"
@@ -637,6 +764,15 @@ function WorkflowEditor({
       }
       if (selects.length > 0) setSelectedNodes((current) => applySelection(current, selects));
       if (moves.size > 0 && !proposal) {
+        // Arrow keys move boxes without a drag start. A drag ends where it already is.
+        const { nodes, marks = [] } = docRef.current;
+        const byKeys = changes.some((change) => {
+          if (change.type !== "position" || change.dragging !== false) return false;
+          const item = [...nodes, ...marks].find((entry) => entry.id === change.id);
+          const move = moves.get(change.id);
+          return item && move && (item.x !== move.x || item.y !== move.y);
+        });
+        if (byKeys && docRef.current !== nudged.current) recordStep();
         setDoc((current) => {
           const marks = current.marks?.map((mark) => {
             const move = moves.get(mark.id);
@@ -655,9 +791,10 @@ function WorkflowEditor({
             marks ?? [],
           );
         }, false);
+        if (byKeys) nudged.current = docRef.current;
       }
     },
-    [proposal, setDoc],
+    [proposal, recordStep, setDoc],
   );
   const onEdgesChange = useCallback((changes: EdgeChange<WorkflowFlowEdge>[]) => {
     const selects = changes.filter((change) => change.type === "select");
@@ -696,8 +833,20 @@ function WorkflowEditor({
     [setDoc],
   );
 
+  /** Whether `adding` more boxes are too many, and says so: a workflow with more is never saved. */
+  const boxesFull = useCallback((adding: number) => {
+    if (docRef.current.nodes.length + adding <= WORKFLOW_MAX_NODES) return false;
+    toastManager.add({
+      type: "error",
+      title: "Canvas is full",
+      description: `A workflow keeps up to ${WORKFLOW_MAX_NODES} boxes and notes. Delete some first.`,
+    });
+    return true;
+  }, []);
+
   const addNode = useCallback(
     (kind: "agent" | "note", center: { x: number; y: number }, edit = true) => {
+      if (boxesFull(1)) return null;
       const size = kind === "agent" ? AGENT_BOX : NOTE_BOX;
       const position = { x: center.x - size.width / 2, y: center.y - size.height / 2 };
       const node = kind === "agent" ? newAgentNode(position) : newNoteNode(position);
@@ -707,7 +856,7 @@ function WorkflowEditor({
       if (edit) setEditingId(node.id);
       return node;
     },
-    [setDoc],
+    [boxesFull, setDoc],
   );
 
   const onConnectEnd: OnConnectEnd = useCallback(
@@ -723,7 +872,7 @@ function WorkflowEditor({
       const fromKind = docRef.current.nodes.find((node) => node.id === from)?.kind;
       if (fromKind !== "agent") return;
       const node = addNode("agent", { x: center.x, y: center.y + AGENT_BOX.height / 2 });
-      connect(from, node.id);
+      if (node) connect(from, node.id);
     },
     [addNode, canEdit, connect, flow],
   );
@@ -769,6 +918,7 @@ function WorkflowEditor({
       32,
       32,
     );
+    if (copies.length > 0 && boxesFull(copies.length)) return;
     const markCopies = (docRef.current.marks ?? [])
       .filter((mark) => selectedNodes.has(mark.id))
       .map((mark) => copyMark(mark, 32, 32))
@@ -784,7 +934,7 @@ function WorkflowEditor({
       ),
     );
     setSelectedNodes(new Set([...copies, ...markCopies].map((item) => item.id)));
-  }, [selectedNodes, setDoc]);
+  }, [boxesFull, selectedNodes, setDoc]);
 
   const marksFull = useCallback(() => {
     if ((docRef.current.marks?.length ?? 0) < WORKFLOW_MAX_MARKS) return false;
@@ -983,8 +1133,12 @@ function WorkflowEditor({
 
   const compile = useCallback(
     async (kind: "prompt" | "drawing") => {
-      if (!(await save())) return;
+      if (!canEdit || compiling !== null) return;
       setCompiling(kind);
+      if (!(await save())) {
+        setCompiling(null);
+        return;
+      }
       const base = docRef.current;
       const result = await commands.compile({
         workflow: base,
@@ -1002,25 +1156,26 @@ function WorkflowEditor({
         }
         return;
       }
-      setProposal({ base, ...result.value });
+      setProposal({ base, ...result.value, prompt: kind === "prompt" ? prompt : null });
       setSelectedNodes(new Set());
       setSelectedEdges(new Set());
       requestAnimationFrame(() => void flow.fitView({ padding: 0.2, duration: 320 }));
     },
-    [commands, compileModel, flow, prompt, save],
+    [canEdit, commands, compileModel, compiling, flow, prompt, save],
   );
 
   const applyProposal = useCallback(() => {
     if (!proposal) return;
-    const { workflow } = proposal;
-    setDoc((current) => ({ ...workflow, id: current.id, createdAt: current.createdAt }));
+    setDoc((current) => applied(proposal, current));
     setProposal(null);
-    setPrompt("");
+    // Words that were not part of the question stay for the next one.
+    if (prompt === proposal.prompt) setPrompt("");
     setAiOpen(false);
-  }, [proposal, setDoc]);
+  }, [prompt, proposal, setDoc, setPrompt]);
 
   const start = useCallback(
     async (task: string) => {
+      const requestedFrom = router.state.location.href;
       if (!(await save())) return "Save the workflow first.";
       const result = await commands.start({ workflowId: docRef.current.id, task });
       if (!result.ok) {
@@ -1028,23 +1183,29 @@ function WorkflowEditor({
           setServerIssues(result.issues);
           setShowAllIssues(true);
           setStartOpen(false);
-          return null;
+          // No words: the canvas marks what to fix.
+          return "";
         }
         return result.message;
       }
       setStartOpen(false);
-      void navigate({
-        to: "/workflows/$environmentId/runs/$runId",
-        params: { environmentId, runId: result.value.runId },
-      });
+      // Whoever went to another page meanwhile stays there; the run is in the lists.
+      if (router.state.location.href === requestedFrom) {
+        void router.navigate({
+          to: "/workflows/$environmentId/runs/$runId",
+          params: { environmentId, runId: result.value.runId },
+        });
+      }
       return null;
     },
-    [commands, environmentId, navigate, save],
+    [commands, environmentId, router, save],
   );
 
   // Excalidraw-style shortcuts, ignored while typing.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      // Already used, for example by the undo of a chat just settled from the sidebar.
+      if (event.defaultPrevented) return;
       const target = event.target as HTMLElement | null;
       if (
         target &&
@@ -1066,7 +1227,7 @@ function WorkflowEditor({
       }
       if (mod && key === "y") {
         event.preventDefault();
-        redo();
+        if (!proposal) redo();
         return;
       }
       if (mod && key === "a") {
@@ -1081,7 +1242,7 @@ function WorkflowEditor({
       }
       if (mod && key === "d") {
         event.preventDefault();
-        if (!proposal) duplicateSelection();
+        if (!proposal && canEdit) duplicateSelection();
         return;
       }
       if (mod && (key === "=" || key === "+")) {
@@ -1121,6 +1282,8 @@ function WorkflowEditor({
         return;
       }
       if (key === "enter" && selectedNodes.size === 1) {
+        // A button or link with the focus is what Enter is for.
+        if (target?.closest("button,a,[role=button]")) return;
         const id = [...selectedNodes][0]!;
         const stroke = docRef.current.marks?.some(
           (mark) => mark.id === id && mark.kind === "stroke",
@@ -1153,7 +1316,8 @@ function WorkflowEditor({
 
   const canvasContext = useMemo<CanvasContextValue>(
     () => ({
-      mode: proposal ? "proposal" : "edit",
+      // "proposal" only shows the drawing, which is also right for one you may only read.
+      mode: proposal || !canEdit ? "proposal" : "edit",
       tool,
       describe: catalog.describe,
       editingId,
@@ -1169,7 +1333,7 @@ function WorkflowEditor({
       onResizeEnd: () => {},
       onPickAgent: (_agent: WorkflowRunAgent) => {},
     }),
-    [catalog.describe, commitMarkText, editingId, proposal, recordStep, tool, updateNode],
+    [canEdit, catalog.describe, commitMarkText, editingId, proposal, recordStep, tool, updateNode],
   );
 
   const selectedNode =
@@ -1190,11 +1354,14 @@ function WorkflowEditor({
     <>
       <EditorHeader
         title={
-          <WorkflowNameInput
-            name={doc.name}
-            readOnly={!canEdit}
-            onCommit={(name) => setDoc((current) => ({ ...current, name }), false)}
-          />
+          <>
+            <h1 className="sr-only">{doc.name}</h1>
+            <WorkflowNameInput
+              name={doc.name}
+              readOnly={!canEdit}
+              onCommit={(name) => setDoc((current) => ({ ...current, name }))}
+            />
+          </>
         }
       >
         {/* A phone's width has room for the name and Start, so all is well goes unsaid there. */}
@@ -1285,10 +1452,10 @@ function WorkflowEditor({
               edges={edges}
               nodeTypes={NODE_TYPES}
               edgeTypes={EDGE_TYPES}
+              ariaLabelConfig={EDITOR_KEYS}
               onNodesChange={onNodesChange}
               onEdgesChange={onEdgesChange}
               onNodeDragStart={recordStep}
-              onSelectionDragStart={recordStep}
               onConnect={(connection: Connection) => {
                 connect(connection.source, connection.target);
                 doneWithTool();
@@ -1492,6 +1659,7 @@ function WorkflowEditor({
           {proposal ? (
             <ProposalBar
               proposal={proposal}
+              doc={doc}
               onApply={applyProposal}
               onDiscard={() => setProposal(null)}
             />
@@ -1522,10 +1690,18 @@ function WorkflowNameInput({
   readonly onCommit: (name: string) => void;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
+  const cancelBlur = useRef(false);
   const commit = () => {
+    if (cancelBlur.current) {
+      cancelBlur.current = false;
+      return;
+    }
     if (draft !== null && draft.trim() && draft !== name) onCommit(draft.trim());
     setDraft(null);
   };
+  // A shortcut to another page takes the field away without a blur. The page saves after this.
+  const commitOnLeaving = useEffectEvent(commit);
+  useLayoutEffect(() => () => commitOnLeaving(), []);
   return (
     <input
       aria-label="Workflow name"
@@ -1536,8 +1712,10 @@ function WorkflowNameInput({
       onChange={(event) => setDraft(event.target.value)}
       onBlur={commit}
       onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) return;
         if (event.key === "Enter") event.currentTarget.blur();
         if (event.key === "Escape") {
+          cancelBlur.current = true;
           setDraft(null);
           event.currentTarget.blur();
         }
@@ -1847,14 +2025,16 @@ function EmptyCanvasHint() {
 
 function ProposalBar({
   proposal,
+  doc,
   onApply,
   onDiscard,
 }: {
   readonly proposal: Proposal;
+  readonly doc: WorkflowDefinition;
   readonly onApply: () => void;
   readonly onDiscard: () => void;
 }) {
-  const diff = diffWorkflows(proposal.base, proposal.workflow);
+  const diff = diffWorkflows(doc, proposal.workflow);
   const changes = [
     diff.added.size > 0 ? `${diff.added.size} new` : null,
     diff.changed.size > 0 ? `${diff.changed.size} changed` : null,

@@ -425,12 +425,62 @@ export function isRegularDictionaryVariant(
   return false;
 }
 
+const PLAIN_WORD = /^\p{Lu}?[\p{Ll}\p{M}]+$/u;
+const AROUND_BEFORE = 10;
+const AROUND_AFTER = 2;
+
+/**
+ * The whole words of a stretch of prose: no code, links, abbreviations or single letters, and no
+ * names, which are capitals inside a sentence. `inSentence` says the stretch begins in one.
+ */
+function plainWords(prose: string, inSentence: boolean): string[] {
+  const words: string[] = [];
+  let maybeName = inSentence;
+  for (const token of prose.replace(/`[^`]*`/g, " ").split(/\s+/)) {
+    if (token.length === 0) continue;
+    const word = token.replace(/^[^\p{L}]+|[^\p{L}\p{M}]+$/gu, "");
+    const isName = maybeName && /^\p{Lu}/u.test(word);
+    if (word.length > 1 && PLAIN_WORD.test(word) && !isName) words.push(word);
+    maybeName = !/[.!?:]["')\]]*$/.test(token);
+  }
+  return words;
+}
+
+/**
+ * Whether at least half of the words around [wordStart, wordEnd) are not English. The dictionary and the
+ * model know English only, so in a German or Spanish sentence they would "fix" correct words
+ * (gerade -> grade). `isEnglish` answers null for a word that says nothing about the language.
+ */
+export function isAmongOtherLanguage(
+  text: string,
+  wordStart: number,
+  wordEnd: number,
+  isEnglish: (lowerWord: string) => boolean | null,
+): boolean {
+  // The last word may still be being typed.
+  const after = text.slice(wordEnd).replace(/\S+$/, "");
+  let english = 0;
+  let other = 0;
+  for (const word of [
+    ...plainWords(text.slice(0, wordStart), false).slice(-AROUND_BEFORE),
+    ...plainWords(after, true).slice(0, AROUND_AFTER),
+  ]) {
+    const answer = isEnglish(word.toLowerCase());
+    if (answer === true) english++;
+    else if (answer === false) other++;
+  }
+  return other > 0 && english <= other;
+}
+
+const LETTER_OR_MARK = /[\p{L}\p{M}]/u;
+
 /**
  * Checks whether [wordStart, wordEnd) is inside a protected token or context:
  * - code blocks / inline backticks
  * - URLs, emails, domains, file paths
  * - @mentions, /commands, $skills
  * - words attached to digits, underscores, apostrophes, hyphens, slashes, dots
+ * - the plain part of a word with other letters ("férence" in "différence")
  */
 export function isProtectedContext(text: string, wordStart: number, wordEnd: number): boolean {
   if (wordStart < 0 || wordEnd <= wordStart || wordEnd > text.length) {
@@ -441,12 +491,18 @@ export function isProtectedContext(text: string, wordStart: number, wordEnd: num
     return true;
   }
 
+  if (
+    LETTER_OR_MARK.test(text.charAt(wordStart - 1)) ||
+    LETTER_OR_MARK.test(text.charAt(wordEnd))
+  ) {
+    return true;
+  }
+
   // Immediate neighbor checks around [wordStart, wordEnd).
   if (wordStart > 0) {
     const prev = text.charCodeAt(wordStart - 1);
-    // Attached to another letter, digit, underscore, apostrophe, slash, backslash, dot, @, $, hyphen, or :
+    // Attached to a digit, underscore, apostrophe, slash, backslash, dot, @, $, hyphen, or :
     if (
-      isAsciiLetter(prev) ||
       isAsciiDigit(prev) ||
       prev === 95 /* _ */ ||
       prev === 39 /* ' */ ||
@@ -465,9 +521,8 @@ export function isProtectedContext(text: string, wordStart: number, wordEnd: num
   }
   if (wordEnd < text.length) {
     const next = text.charCodeAt(wordEnd);
-    // Attached to letter, digit, underscore, apostrophe, slash, backslash, @, hyphen, or =
+    // Attached to a digit, underscore, apostrophe, slash, backslash, @, hyphen, or =
     if (
-      isAsciiLetter(next) ||
       isAsciiDigit(next) ||
       next === 95 /* _ */ ||
       next === 39 /* ' */ ||

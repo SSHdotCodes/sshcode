@@ -1,0 +1,243 @@
+import {
+  authorizedFileFetch,
+  FileSaveError,
+  savedName,
+  TRANSFER_WAITING,
+  transferFile,
+  transferLabel,
+} from "@t3tools/client-runtime/file-save";
+import { ManagedRelay } from "@t3tools/client-runtime/relay";
+import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
+import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
+import { executeAtomQuery, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+
+import { toastManager } from "../components/ui/toast";
+import { appAtomRegistry } from "../rpc/atomRegistry";
+import { assetEnvironment } from "../state/assets";
+import { readPreparedConnection } from "../state/session";
+import { downloadBlob } from "./environmentDownload";
+import { environmentFetch } from "./environmentFetch";
+
+export interface LinkedFile {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly absolutePath: string;
+}
+
+/** Chromium's file on disk, written in place. TypeScript has no types for its save dialog. */
+interface PickedFile {
+  readonly name: string;
+  createWritable(): Promise<{
+    write(bytes: Uint8Array): Promise<void>;
+    close(): Promise<void>;
+    abort(): Promise<void>;
+  }>;
+  getFile(): Promise<File>;
+  remove?(): Promise<void>;
+}
+type SaveFilePicker = (options: { readonly suggestedName: string }) => Promise<PickedFile>;
+
+/** A browser without a save dialog collects an encrypted file in memory first. */
+const MAX_IN_MEMORY_BYTES = 256 * 1024 * 1024;
+const PROGRESS_MS = 250;
+/** A browser forgets the click a few seconds after it, and then opens no dialog. */
+const ANSWER_MS = 10_000;
+
+/** The answer, or a lost connection when none comes: a computer that is away gives none at all. */
+const answered = <A>(work: Promise<A>) =>
+  new Promise<A>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new FileSaveError("connection")), ANSWER_MS);
+    void work.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+
+/** A new ticket for the file, or the computer's reason for not giving one. */
+async function signFile(file: LinkedFile) {
+  const result = await executeAtomQuery(
+    appAtomRegistry,
+    assetEnvironment.createUrl({
+      environmentId: file.environmentId,
+      input: {
+        resource: {
+          _tag: "media-file",
+          threadId: file.threadId,
+          path: file.absolutePath,
+          save: true,
+        },
+      },
+    }),
+    { refresh: true, reportFailure: false },
+  );
+  if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+  const base = readPreparedConnection(file.environmentId)?.httpBaseUrl;
+  if (!base) throw new FileSaveError("connection");
+  const url = resolveAssetUrl(base, result.value.relativeUrl);
+  // The file comes from its own computer, over the connection this app has to it.
+  if (url === null || new URL(url).origin !== new URL(base).origin)
+    throw new FileSaveError("unreadable");
+  return { url, revision: result.value.fileRevision };
+}
+
+const pickerOf = (): SaveFilePicker | undefined =>
+  "showSaveFilePicker" in window && typeof window.showSaveFilePicker === "function"
+    ? (window.showSaveFilePicker.bind(window) as SaveFilePicker)
+    : undefined;
+
+/** Where the bytes go. `finish` makes the copy whole, `discard` leaves nothing behind. */
+interface Destination {
+  readonly name: string;
+  readonly maxBytes?: number;
+  readonly write: (bytes: Uint8Array) => Promise<void>;
+  readonly finish: () => Promise<void>;
+  readonly discard: () => Promise<void>;
+}
+
+/** Asks where to save. Null when the person closed the dialog. */
+async function pickDestination(
+  pick: SaveFilePicker,
+  suggestedName: string,
+): Promise<Destination | null> {
+  let picked: PickedFile;
+  try {
+    picked = await pick({ suggestedName });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") return null;
+    // A browser opens the dialog only right after a click, and only one at a time.
+    throw new Error("The save dialog did not open. Press Save file again.", { cause: error });
+  }
+  const writable = await picked.createWritable();
+  return {
+    name: picked.name,
+    write: (bytes) => writable.write(bytes),
+    finish: () => writable.close(),
+    discard: async () => {
+      await writable.abort().catch(() => undefined);
+      // The dialog left an empty file at the chosen place. One with contents is not ours to remove.
+      const left = await picked.getFile().catch(() => null);
+      if (left?.size === 0) await picked.remove?.().catch(() => undefined);
+    },
+  };
+}
+
+function memoryDestination(name: string): Destination {
+  let pieces: Uint8Array<ArrayBuffer>[] = [];
+  let buffered = 0;
+  return {
+    name,
+    maxBytes: MAX_IN_MEMORY_BYTES,
+    write: async (bytes) => {
+      buffered += bytes.byteLength;
+      if (buffered > MAX_IN_MEMORY_BYTES) {
+        throw new Error(
+          `This browser can only save files up to ${formatAttachmentSize(MAX_IN_MEMORY_BYTES)}. Use the SSHCode app for this one.`,
+        );
+      }
+      pieces.push(new Uint8Array(bytes));
+    },
+    finish: async () => downloadBlob(new Blob(pieces), name),
+    discard: async () => {
+      pieces = [];
+      buffered = 0;
+    },
+  };
+}
+
+/**
+ * Saves a copy of a file a chat links, from whichever computer it is on. Shows its own progress,
+ * with a way to stop, and says why when it fails; it goes on when the panel closes.
+ */
+export async function saveLinkedFile(file: LinkedFile): Promise<void> {
+  const suggestedName = savedName(file.absolutePath);
+  const fail = (error: unknown, toast?: string) => {
+    const options = {
+      type: "error",
+      title: `Could not save ${suggestedName}`,
+      description: error instanceof Error ? error.message : "Please try again.",
+      actionProps: undefined,
+    } as const;
+    if (toast === undefined) toastManager.add(options);
+    else toastManager.update(toast, options);
+  };
+
+  let destination: Destination | null;
+  try {
+    // Asked before the dialog: a file that can't be saved needs no place to go.
+    await answered(signFile(file));
+    const pick = pickerOf();
+    destination = pick
+      ? await pickDestination(pick, suggestedName)
+      : memoryDestination(suggestedName);
+  } catch (error) {
+    return fail(error);
+  }
+  if (destination === null) return;
+
+  const { name, maxBytes } = destination;
+  const stop = new AbortController();
+  const onPageHide = () => stop.abort();
+  window.addEventListener?.("pagehide", onPageHide, { once: true });
+  let open = true;
+  const toast = toastManager.add({
+    type: "loading",
+    title: `Saving ${name}…`,
+    actionProps: { children: "Stop", onClick: () => stop.abort() },
+    onClose: () => {
+      open = false;
+    },
+  });
+  const fetchAuthorized = authorizedFileFetch(environmentFetch, () => {
+    const prepared = readPreparedConnection(file.environmentId);
+    if (!prepared) return null;
+    return {
+      httpAuthorization: prepared.httpAuthorization ?? null,
+      createDpopProof: async (input) => {
+        const { runtime } = await import("./runtime");
+        const signer = await runtime.runPromise(
+          Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner),
+        );
+        if (signer._tag === "None") throw new FileSaveError("connection");
+        return runtime.runPromise(signer.value.createProof(input));
+      },
+    };
+  });
+  let shownAt = 0;
+  try {
+    await transferFile({
+      sign: () => signFile(file),
+      fetch: fetchAuthorized,
+      write: destination.write,
+      signal: stop.signal,
+      onWaiting: () => {
+        if (open) toastManager.update(toast, { description: TRANSFER_WAITING });
+      },
+      onProgress: (received, total) => {
+        if (maxBytes !== undefined && Math.max(received, total ?? 0) > maxBytes)
+          throw new Error(
+            `This browser can only save files up to ${formatAttachmentSize(maxBytes)}. Use the SSHCode app for this one.`,
+          );
+        const now = performance.now();
+        if (!open || now - shownAt < PROGRESS_MS) return;
+        shownAt = now;
+        toastManager.update(toast, {
+          description: transferLabel(received, total, formatAttachmentSize),
+        });
+      },
+    });
+    await destination.finish();
+  } catch (error) {
+    await destination.discard();
+    if (stop.signal.aborted) return toastManager.close(toast);
+    return fail(error, open ? toast : undefined);
+  } finally {
+    window.removeEventListener?.("pagehide", onPageHide);
+  }
+  const saved = {
+    type: "success",
+    title: `Saved ${name}`,
+    description: undefined,
+    actionProps: undefined,
+  } as const;
+  if (open) toastManager.update(toast, saved);
+  else toastManager.add(saved);
+}

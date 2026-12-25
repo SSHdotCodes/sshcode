@@ -55,6 +55,7 @@ export function MediaVideoPlayer({
   actionsSource,
 }: MediaVideoPlayerProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const placeRef = useRef({ time: 0, revision });
   const playback = useMediaSource(latestSrc, revision, { failed: sourceFailed });
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
@@ -155,7 +156,7 @@ export function MediaVideoPlayer({
                 onClick={() => void retry()}
               >
                 <RotateCwIcon />
-                {retrying ? "Retrying…" : "Retry video"}
+                {retrying ? "Trying again…" : "Try again"}
               </Button>
             ) : null}
             <OpenMediaLink originalUrl={originalUrl} src={latestSrc ?? src} fileName={label} />
@@ -179,7 +180,16 @@ export function MediaVideoPlayer({
             videoClassName,
           )}
           style={style}
+          onTimeUpdate={(event) => {
+            // A new link first reports the start, before anything of it is loaded.
+            if (event.currentTarget.readyState > 0)
+              placeRef.current = { time: event.currentTarget.currentTime, revision };
+          }}
           onLoadedMetadata={(event) => {
+            // Its link was renewed. The video goes on from where it was.
+            const { time, revision: placeRevision } = placeRef.current;
+            if (placeRevision === revision && time > 0 && time < event.currentTarget.duration)
+              event.currentTarget.currentTime = time;
             prepareVideoFirstFrame(event.currentTarget);
             playback.loaded();
           }}

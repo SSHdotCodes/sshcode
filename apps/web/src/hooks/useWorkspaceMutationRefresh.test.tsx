@@ -59,3 +59,18 @@ it("refreshes what was read before the panel opened again", async () => {
   await show({ firstLoad: true, mutationId: "edit-1", resourceKey: "diff:b" });
   expect(refresh).toHaveBeenCalledTimes(1);
 });
+
+it("lets a read that is under way answer, then reads once for all edits made during it", async () => {
+  const at = (mutationId: string, busy: boolean) =>
+    show({ busy, mutationId, resourceKey: "diff:a" });
+  await at("edit-1", false);
+  expect(refresh).toHaveBeenCalledTimes(1);
+  await at("edit-2", true);
+  await at("edit-3", true);
+  expect(refresh).toHaveBeenCalledTimes(1);
+  await at("edit-3", false);
+  expect(refresh).toHaveBeenCalledTimes(2);
+  await at("edit-3", true);
+  await at("edit-3", false);
+  expect(refresh).toHaveBeenCalledTimes(2);
+});

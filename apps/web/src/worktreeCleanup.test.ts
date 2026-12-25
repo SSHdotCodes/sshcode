@@ -6,6 +6,7 @@ import { makeThreadFixture } from "./test-fixtures";
 import {
   formatWorktreePathForDisplay,
   getOrphanedWorktreePathForThread,
+  chatDeletionQuestion,
   worktreeDeletionQuestion,
 } from "./worktreeCleanup";
 
@@ -124,4 +125,32 @@ it("says what deleting a worktree takes along", () => {
   ]);
   expect(question(3)[0]).toBe("3 files with uncommitted changes are deleted with it.");
   expect(question(null)[0]).toBe("SSHCode could not check it for uncommitted changes.");
+});
+
+it("names the commits that are on no branch beside the uncommitted files", () => {
+  const question = (uncommitted: number | null, looseCommits?: number) =>
+    worktreeDeletionQuestion("/worktrees/thread", uncommitted, looseCommits).split("\n").slice(3);
+  expect(question(0, 1)).toEqual([
+    "1 commit that is on no branch is lost with it.",
+    "Delete the worktree too?",
+  ]);
+  expect(question(2, 3).slice(0, 2)).toEqual([
+    "2 files with uncommitted changes are deleted with it.",
+    "3 commits that are on no branch are lost with it.",
+  ]);
+  expect(question(0, 0)).toEqual(["Delete the worktree too?"]);
+});
+
+it("says that unfinished subagents lose their work with the chat", () => {
+  const work = (runningSubagentCount: number) => ({
+    source: { longRunningWork: { monitorCount: 0, backgroundTaskCount: 0, runningSubagentCount } },
+  });
+  const loss = (chat: Parameters<typeof chatDeletionQuestion>[1]) =>
+    chatDeletionQuestion("Evening round", chat).split("\n").slice(2);
+  expect(loss(null)).toEqual([]);
+  expect(loss(work(0))).toEqual([]);
+  expect(loss(work(1))).toEqual(["1 subagent is still working. It stops, and its work is lost."]);
+  expect(loss(work(11))).toEqual([
+    "11 subagents are still working. They stop, and their work is lost.",
+  ]);
 });

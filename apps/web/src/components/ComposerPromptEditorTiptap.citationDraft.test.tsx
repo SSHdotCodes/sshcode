@@ -91,7 +91,20 @@ function Composer({
   );
 }
 
-it("keeps an unsaved citation comment when a question takes the composer", async () => {
+it.each([
+  [
+    "keeps an unsaved citation comment",
+    "check this",
+    `See ${serializeAssistantCitation(withAssistantCitationComment(citation, "check this"))} `,
+    "Edit citation comment",
+  ],
+  [
+    "keeps the words of a comment that is too long as text of the message",
+    `look: ${"long ".repeat(2_000)}end`,
+    `See ${serializeAssistantCitation(citation)} look: ${"long ".repeat(2_000)}end `,
+    "Add comment to citation",
+  ],
+])("%s when a question takes the composer", async (_name, comment, promptAfter, action) => {
   const editorRef = createRef<ComposerPromptEditorHandle>();
   const drafts = () => container.querySelector("output")?.dataset;
 
@@ -109,7 +122,7 @@ it("keeps an unsaved citation comment when a question takes the composer", async
   if (!textarea) throw new Error("Comment editor did not open");
   await act(async () => {
     const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-    setValue?.call(textarea, "check this");
+    setValue?.call(textarea, comment);
     textarea.dispatchEvent(new Event("input", { bubbles: true }));
   });
 
@@ -117,10 +130,8 @@ it("keeps an unsaved citation comment when a question takes the composer", async
   expect(drafts()?.answer).toBe("");
   await act(async () => root.render(<Composer question={false} editorRef={editorRef} />));
 
-  expect(drafts()?.prompt).toBe(
-    `See ${serializeAssistantCitation(withAssistantCitationComment(citation, "check this"))} `,
-  );
-  expect(container.querySelector('[aria-label="Edit citation comment"]')).not.toBeNull();
+  expect(drafts()?.prompt).toBe(promptAfter);
+  expect(container.querySelector(`[aria-label="${action}"]`)).not.toBeNull();
 });
 
 // upstream #55797: Chromium shares one undo stack across fields, so undoing past a comment

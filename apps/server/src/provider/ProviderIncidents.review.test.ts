@@ -202,7 +202,7 @@ describe("O8 review — outbound HTTP hygiene, response streaming cap, and lifec
         SELECT COUNT(*) AS count
         FROM orchestration_v2_projection_runs AS run
           INDEXED BY orchestration_v2_projection_runs_recovery_idx
-        WHERE run.status IN (${sql.literal(ACTIVE_RUN_STATUS_IN_SQL)})
+        WHERE run.status IN (${sql.literal(ACTIVE_RUN_STATUS_IN_SQL)}) AND run.status <> 'queued'
       `;
       expect(rows.map((row) => row.detail).join("\n")).toContain(
         "SEARCH run USING COVERING INDEX orchestration_v2_projection_runs_recovery_idx (status=?)",
@@ -443,6 +443,40 @@ describe("O8 review — outbound HTTP hygiene, response streaming cap, and lifec
       yield* Effect.yieldNow;
       // Stale incident must not remain pinned forever once polling stops.
       expect((yield* Ref.get(published)).size).toBe(0);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          SqlitePersistence.layerMemory,
+          ServerSettings.layerTest(),
+          FetchHttpClient.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("asks no status page while the only messages left are queued ones", () =>
+    Effect.gen(function* () {
+      yield* insertRun("run-held", "queued");
+      const steps: Array<string> = [];
+      const fetched = yield* Deferred.make<void>();
+      yield* startProviderIncidentPolling({
+        getProviders: Effect.succeed([providerSnapshot("claudeAgent", "claudeAgent")]),
+        setProviderIncidents: () => Effect.void,
+      }).pipe(
+        Effect.provideService(FetchHttpClient.Fetch, async () => {
+          steps.push("asked");
+          Deferred.doneUnsafe(fetched, Effect.void);
+          return new Response(JSON.stringify({ incidents: [] }), { status: 200 });
+        }),
+      );
+      yield* TestClock.adjust("20 minutes");
+
+      steps.push("a chat works");
+      yield* insertRun("run-1", "running");
+      yield* TestClock.adjust("30 seconds");
+      yield* Deferred.await(fetched);
+      expect(steps).toEqual(["a chat works", "asked"]);
     }).pipe(
       Effect.scoped,
       Effect.provide(

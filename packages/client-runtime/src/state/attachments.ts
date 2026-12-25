@@ -234,8 +234,16 @@ const finalFailure = (error: unknown) =>
     : error instanceof EnvironmentFetchError && error.error?._tag === "ConnectionBlockedError"
       ? new AttachmentTransferError({ message: error.message })
       : undefined;
-/** 409: the server holds fewer bytes than this request skipped. The others come from a proxy. */
-const RESUMABLE_STATUSES: ReadonlySet<number> = new Set([409, 502, 503, 504]);
+/** Node ends a request that takes over five minutes. The bytes that arrived are kept. */
+const REQUEST_TIMEOUT_STATUS = 408;
+/** 409: the server holds fewer bytes than this request skipped. The 50x come from a proxy. */
+const RESUMABLE_STATUSES: ReadonlySet<number> = new Set([
+  REQUEST_TIMEOUT_STATUS,
+  409,
+  502,
+  503,
+  504,
+]);
 
 const refusedTransfer = (status: number) =>
   new AttachmentTransferError({
@@ -245,7 +253,7 @@ const refusedTransfer = (status: number) =>
         ? "This connection does not accept a file this large."
         : status === 507
           ? "The computer does not have enough free disk space for this file."
-          : `Attachment upload failed (${status}).`,
+          : `The computer did not take the file (error ${status}). Try again.`,
   });
 
 /** One attachment's bytes on one kind of connection. */
@@ -273,9 +281,10 @@ export const sendAttachmentBytes = Effect.fn("AttachmentUpload.send")(function* 
   let furthest = 0;
   let stalledTries = 0;
   for (;;) {
+    let status: number | undefined;
     if (offset !== undefined) {
       const from: number = offset;
-      const status = yield* Effect.tryPromise({
+      status = yield* Effect.tryPromise({
         try: (signal) => transfer.send(from, signal),
         catch: finalFailure,
       }).pipe(
@@ -295,8 +304,12 @@ export const sendAttachmentBytes = Effect.fn("AttachmentUpload.send")(function* 
       (!Number.isInteger(held.value) || held.value < 0 || held.value > transfer.sizeBytes)
     ) {
       return yield* new AttachmentTransferError({
-        message: "The server reported an invalid upload offset.",
+        message: "The upload got mixed up. Try again.",
       });
+    }
+    // From the start again, the whole file would only run into the same limit.
+    if (status === REQUEST_TIMEOUT_STATUS && Option.isSome(held) && held.value === null) {
+      return yield* refusedTransfer(status);
     }
     offset = Option.isSome(held) ? (held.value ?? 0) : undefined;
     if (offset === transfer.sizeBytes) return;
@@ -308,7 +321,7 @@ export const sendAttachmentBytes = Effect.fn("AttachmentUpload.send")(function* 
     stalledTries += 1;
     if (stalledTries > MAX_STALLED_TRIES) {
       return yield* new AttachmentTransferError({
-        message: "The connection was lost during the upload.",
+        message: "The connection was lost during the upload. Try again.",
       });
     }
     yield* Effect.sleep(stalledDelay(stalledTries));
@@ -327,7 +340,9 @@ export function runAttachmentTransfer(transfer: AttachmentTransfer): AttachmentB
 const UPLOAD_CHUNK_BYTES = 256 * 1024;
 const ANCHOR_BYTES = 4096;
 const CHUNK_SAMPLE_BYTES = 64;
-const decodeUploadStatus = Schema.decodeUnknownOption(AttachmentUploadStatus);
+const decodeUploadStatus = Schema.decodeUnknownOption(
+  Schema.fromJsonString(AttachmentUploadStatus),
+);
 
 const bytesEqual = (left: Uint8Array, right: Uint8Array): boolean => {
   if (left.length !== right.length) return false;
@@ -452,11 +467,14 @@ export function encryptedAttachmentTransfer(input: {
     received: async (signal) => {
       const response = await input.fetch(input.url, { signal });
       if (!response.ok) {
-        // An older server has no such answer and takes the whole file again.
         await response.body?.cancel();
+        // A proxy answers for a computer it cannot reach. What arrived there may still be held.
+        if (response.status >= 500) throw new Error("The computer did not answer.");
         return null;
       }
-      return Option.match(decodeUploadStatus(await response.json()), {
+      // An older server has no such answer, only a 404 or the app's own page, and takes the whole
+      // file again.
+      return Option.match(decodeUploadStatus(await response.text()), {
         onNone: () => null,
         onSome: (status) => status.receivedBytes,
       });
@@ -465,11 +483,20 @@ export function encryptedAttachmentTransfer(input: {
 }
 
 /**
- * The largest file a client that streams from disk may send. A server offers more than the usual
- * cap only to a connection that can carry it: an encrypted session, or a direct route.
+ * The largest file a client may send; each reads it from disk as it goes out. A server offers more
+ * than the usual cap only to a connection that can carry it: an encrypted session, or a direct
+ * route.
  */
 export function streamedFileUploadBytes(advertisedMaxUploadBytes: number): number {
   return Math.min(advertisedMaxUploadBytes, PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES);
+}
+
+/**
+ * The same for a client that sends a file in one request, without `runAttachmentTransfer`: the
+ * new phone app, `apps/mobile-nitro`, on its own branch.
+ */
+export function clampFileAttachmentUploadBytes(advertisedMaxUploadBytes: number): number {
+  return Math.min(advertisedMaxUploadBytes, PROVIDER_SEND_TURN_MAX_FILE_BYTES);
 }
 
 /**
@@ -486,16 +513,6 @@ export function videoPreviewLoadsByItself(
     httpBaseUrl === null ||
     pseudoOriginTarget(httpBaseUrl) === null
   );
-}
-
-/**
- * The effective per-file byte limit for a server that advertises
- * `capabilities.fileAttachments.maxUploadBytes`. The contract caps what a
- * turn may reference, so a larger advertised value must not admit files the
- * send would then refuse.
- */
-export function clampFileAttachmentUploadBytes(advertisedMaxUploadBytes: number): number {
-  return Math.min(advertisedMaxUploadBytes, PROVIDER_SEND_TURN_MAX_FILE_BYTES);
 }
 
 /** "1.4 GB" / "3.2 MB" / "48 KB" label for attachment rows. Never shows "0 KB". */

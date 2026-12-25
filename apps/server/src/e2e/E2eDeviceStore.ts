@@ -111,11 +111,12 @@ export type DeviceChange = {
   readonly deviceId?: string;
 };
 
+// A restart is enough after a save that failed, as on a full disk; a reset forgets every phone.
 const LOCKED_NOTICE =
-  "End-to-end keys can't be read. Remote access is off until you reset end-to-end identity.";
+  "End-to-end keys can't be read. Remote access is off. Restart SSHCode; if that doesn't help, reset end-to-end identity.";
 /** Locked with require mode off: logins keep working, only encrypted connections stop. */
 const LOCKED_OPEN_NOTICE =
-  "End-to-end keys can't be read. Encrypted connections are off until you reset end-to-end identity.";
+  "End-to-end keys can't be read. Encrypted connections are off. Restart SSHCode; if that doesn't help, reset end-to-end identity.";
 const DEGRADED_NOTICE =
   "End-to-end settings were restored from a backup copy. Unencrypted logins on this Mac were signed out.";
 const RESTORED_NOTICE = "End-to-end settings were restored from a backup copy.";
@@ -552,7 +553,24 @@ const make = Effect.gen(function* () {
       ? doc
       : { ...doc, plainSessions, plainLinks };
   };
-  const commit = Effect.fnUntraced(function* (next: Document) {
+  /** Whether the saved settings are still the ones in memory, after a write that failed. */
+  const savedIs = (doc: Document) =>
+    read(CURRENT, MAX_DOCUMENT_BYTES).pipe(
+      Effect.map((bytes) => {
+        const saved = readDocument(bytes);
+        if (saved == null || saved === "newer") return false;
+        const expected = encodeDocument({ ...doc, recoveryVersion: 1 });
+        const actual = encodeDocument({ ...saved, recoveryVersion: 1 });
+        return Option.isSome(expected) && Option.isSome(actual) && actual.value === expected.value;
+      }),
+      Effect.orElseSucceed(() => false),
+    );
+  /**
+   * `adds`: the write takes no access away. When it fails before it replaced anything (a full
+   * disk), everyone else stays connected and only the new login or device is refused. Any other
+   * write that fails locks: whoever it was to shut out must not stay in.
+   */
+  const commit = Effect.fnUntraced(function* (next: Document, adds = false) {
     const current = yield* unlocked;
     const now = yield* DateTime.now;
     const pruned = prune(
@@ -561,7 +579,11 @@ const make = Effect.gen(function* () {
     );
     // A write that would have turned require mode on locks as if it had.
     const document = yield* persist(pruned).pipe(
-      Effect.onError(() => Effect.sync(() => lock(pruned.require))),
+      Effect.onError(() =>
+        Effect.gen(function* () {
+          if (!adds || !(yield* savedIs(current.document))) lock(pruned.require);
+        }),
+      ),
     );
     setState({ ...current, require: document.require, document });
     return DateTime.formatIso(now);
@@ -570,7 +592,10 @@ const make = Effect.gen(function* () {
   const find = (doc: Document, key: Uint8Array) =>
     doc.devices.find((device) => primitives.equal(Buffer.from(device.publicKey, "base64url"), key));
 
-  const updatePolicy: E2eDeviceStore["Service"]["updatePolicy"] = (update) =>
+  const writePolicy = (
+    update: (current: Policy) => Partial<Policy>,
+    adds: (current: Policy) => boolean = () => false,
+  ) =>
     mutex.withPermits(1)(
       Effect.gen(function* () {
         const { document } = yield* unlocked;
@@ -582,12 +607,14 @@ const make = Effect.gen(function* () {
           devices: document.devices,
         };
         if (!isPolicy(next)) return yield* new DeviceStoreError({ reason: "persist" });
-        const at = yield* commit(next);
+        const at = yield* commit(next, adds(document));
         yield* Effect.forEach(policyNotices(document, next), (notice) => changed(notice, at), {
           discard: true,
         });
       }).pipe(Effect.uninterruptible),
     );
+
+  const updatePolicy: E2eDeviceStore["Service"]["updatePolicy"] = (update) => writePolicy(update);
 
   return E2eDeviceStore.of({
     state: Effect.sync(() => state),
@@ -651,7 +678,7 @@ const make = Effect.gen(function* () {
           if (!isDevice(device) || (device.kind === "web") !== (device.codeOrigin !== undefined)) {
             return yield* new DeviceStoreError({ reason: "invalid-device" });
           }
-          yield* commit({ ...document, devices: [...document.devices, device] });
+          yield* commit({ ...document, devices: [...document.devices, device] }, true);
           yield* changed({ change: "added", label: device.label, deviceId: device.id }, at);
           return device;
         }).pipe(Effect.uninterruptible),
@@ -681,24 +708,32 @@ const make = Effect.gen(function* () {
     ),
     updatePolicy,
     setPlainSession: (id, entry) =>
-      updatePolicy(({ plainSessions }) => ({
-        plainSessions: [
-          ...plainSessions.filter((session) => session.id !== id),
-          ...(entry ? [{ ...entry, id }] : []),
-        ],
-      })),
+      writePolicy(
+        ({ plainSessions }) => ({
+          plainSessions: [
+            ...plainSessions.filter((session) => session.id !== id),
+            ...(entry ? [{ ...entry, id }] : []),
+          ],
+        }),
+        ({ plainSessions }) =>
+          entry !== null && !plainSessions.some((session) => session.id === id),
+      ),
     setPlainLink: (id, entry) =>
-      updatePolicy(({ plainLinks }) => ({
-        plainLinks: [
-          ...plainLinks.filter((link) => link.id !== id),
-          ...(entry ? [{ ...entry, id }] : []),
-        ],
-      })),
+      writePolicy(
+        ({ plainLinks }) => ({
+          plainLinks: [
+            ...plainLinks.filter((link) => link.id !== id),
+            ...(entry ? [{ ...entry, id }] : []),
+          ],
+        }),
+        ({ plainLinks }) => entry !== null && !plainLinks.some((link) => link.id === id),
+      ),
     prunePlaintext: mutex.withPermits(1)(
       Effect.gen(function* () {
         const { document } = yield* unlocked;
         const next = prune(document, DateTime.toEpochMillis(yield* DateTime.now));
-        if (next !== document) yield* commit(next);
+        // Only entries past their own expiry go, and that is checked at every use.
+        if (next !== document) yield* commit(next, true);
       }).pipe(Effect.uninterruptible),
     ),
     outsideAgentsEnabled: Effect.gen(function* () {

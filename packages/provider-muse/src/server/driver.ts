@@ -158,6 +158,13 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv, Path.Path> 
           Effect.orElseSucceed(() => undefined),
         );
       let savedWeekKey = lastUsage ? rememberMuseWeek(lastUsage)?.key : undefined;
+      // Muse never says whose allowance it reports, so another sign-in starts without a week.
+      const forgetWeek = Effect.suspend(() => {
+        if (lastUsage === undefined) return Effect.void;
+        lastUsage = undefined;
+        savedWeekKey = undefined;
+        return fileSystem.remove(weekFilePath, { force: true }).pipe(Effect.ignore);
+      });
       const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<MuseSettings>>({
         resolveMaintenance,
         getSettings: snapshotSettings.getSettings,
@@ -166,6 +173,7 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv, Path.Path> 
         initialSnapshot: (settings) =>
           makePendingMuseProvider(settings.provider).pipe(Effect.map(stampIdentity)),
         signInFiles: [authPath],
+        onSignInFilesChanged: forgetWeek,
         checkProvider: checkMuseProviderStatus(effectiveConfig, processEnvironment, cwd).pipe(
           // A plan's allowance is also the one sign-in signal Muse gives without a turn.
           Effect.flatMap((current) =>
@@ -196,6 +204,7 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv, Path.Path> 
                 )
               : Effect.succeed(current),
           ),
+          Effect.tap(({ auth }) => (auth.status === "unauthenticated" ? forgetWeek : Effect.void)),
           Effect.map(stampIdentity),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -221,7 +230,7 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv, Path.Path> 
             new ProviderDriverError({
               driver: DRIVER_KIND,
               instanceId,
-              detail: "Failed to build Muse Code snapshot.",
+              detail: "SSHCode could not set up Muse Code. It tries again by itself.",
               cause,
             }),
         ),

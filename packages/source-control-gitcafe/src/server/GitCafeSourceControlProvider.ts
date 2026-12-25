@@ -224,7 +224,7 @@ export const make = Effect.gen(function* () {
             operation,
             cwd,
             (cause._tag === "VcsProcessExitError" && cliFailure(cause.detail)?.message) ||
-              "GitCafe CLI command failed.",
+              "GitCafe's program stopped with an error. Try again.",
             cause,
           ),
         ),
@@ -327,6 +327,7 @@ export const make = Effect.gen(function* () {
 
   return SourceControlProvider.SourceControlProvider.of({
     kind: SourceControlProviderKind.make("gitcafe"),
+    headBranchProbe: SourceControlProvider.probeBranchName,
     repositoryNameFromRemoteUrl: (url) => GitCafeHosts.parseGitCafeRemote(url)?.repository ?? null,
     getChangeRequest: getPull,
     listChangeRequests: Effect.fn("GitCafeSourceControlProvider.listChangeRequests")(
@@ -456,7 +457,7 @@ export const make = Effect.gen(function* () {
         return yield* error(
           "createRepository",
           input.cwd,
-          `GitCafe repository ${target.repository} is ${resource.state}. Check it on GitCafe before retrying.`,
+          `GitCafe repository ${target.repository} is ${resource.state}. Check it on GitCafe, then try again.`,
         );
       return cloneUrls({ host: target.host, repository: `${resource.owner}/${resource.name}` });
     }),
@@ -528,7 +529,10 @@ export const make = Effect.gen(function* () {
             error(
               "checkoutChangeRequest",
               input.cwd,
-              "Could not check out the GitCafe pull request.",
+              SourceControlProvider.withGitReason(
+                "Could not check out the GitCafe pull request.",
+                cause,
+              ),
               cause,
             ),
           ),

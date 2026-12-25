@@ -46,8 +46,9 @@ export class PreviewUrlNormalizationError extends Schema.TaggedError<PreviewUrlN
   },
 ) {
   override get message(): string {
-    const protocol = this.protocol === undefined ? "" : `: ${this.protocol}`;
-    return `Invalid preview URL (${this.reason}${protocol}; input length ${this.inputLength}). Use one like https://example.com or localhost:3000.`;
+    return this.reason === "unsupported-protocol"
+      ? `The browser cannot open ${this.protocol ?? "this kind of"} addresses. Use one like https://example.com or localhost:3000.`
+      : "This is not a web address. Use one like https://example.com or localhost:3000.";
   }
 }
 

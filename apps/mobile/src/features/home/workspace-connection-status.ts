@@ -32,7 +32,7 @@ function workspaceConnectionStatusLabel(state: WorkspaceState): string {
     return `Reconnecting to ${state.connectingEnvironments[0]!.environmentLabel}`;
   }
   if (state.connectingEnvironments.length > 1) {
-    return `Reconnecting ${state.connectingEnvironments.length} environments`;
+    return `Reconnecting ${state.connectingEnvironments.length} computers`;
   }
   if (state.hasPendingShellSnapshot) {
     return state.hasLoadedShellSnapshot ? "Syncing chats…" : "Loading chats…";
@@ -51,7 +51,7 @@ export function workspaceConnectionStatusPresentation(
   ).length;
   if (state.networkStatus !== "offline" && connected > 0 && connected < machines.length) {
     return {
-      label: `${connected} of ${machines.length} machines connected`,
+      label: `${connected} of ${machines.length} computers connected`,
       hasDetails: state.connectionError !== null || state.shellSnapshotError !== null,
       showsProgress: false,
       symbol: "laptopcomputer",

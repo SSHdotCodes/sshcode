@@ -713,7 +713,7 @@ describe("acpRegistrySnapshotReadiness", () => {
       installed: false,
       version: null,
       status: "error",
-      message: "Local ACP executable is not available on this environment's PATH.",
+      message: "The program of this agent was not found on this computer. Check its name or path.",
     });
 
     expect(
@@ -1063,7 +1063,7 @@ describe("acpRegistrySnapshotReadiness", () => {
       );
 
       expect(snapshot).toMatchObject({ installed: false, status: "error" });
-      expect(snapshot.message).toContain("Could not download ACP Registry agent 'devin'");
+      expect(snapshot.message).toContain("'devin' could not be installed.");
     }),
   );
 
@@ -1090,7 +1090,7 @@ describe("acpRegistrySnapshotReadiness", () => {
         status: "ready",
         version: "1.0.0",
         auth: { status: "unknown" },
-        message: "Checking ACP authentication, models, and commands in the background...",
+        message: "Checking its sign-in, models and commands…",
       });
     }),
   );
@@ -1564,6 +1564,75 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
       yield* instance.invalidateCaches ?? Effect.void;
       yield* instance.snapshot.refresh;
       expect(Option.isSome(yield* Fiber.join(refreshed))).toBe(true);
+    }),
+  );
+
+  it.effect("shows an agent whose program is gone as gone, also after an earlier chat", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "acp-driver-" });
+      const agentPath = path.join(directory, "agent.mjs");
+      const modelsPath = path.join(directory, "models.json");
+      yield* fileSystem.writeFileString(agentPath, fakeAgentSource);
+      yield* fileSystem.writeFileString(modelsPath, JSON.stringify(["model-a"]));
+      const coordinator = yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
+      const program = { agentId: "test-agent", version: "1.0.0", distribution: "npx" } as const;
+      let gone = false;
+      const instance = yield* AcpRegistryDriver.create({
+        instanceId: identity.instanceId,
+        displayName: identity.displayName,
+        enabled: true,
+        environment: [],
+        config: decodeSettings({ agentId: "test-agent" }),
+      }).pipe(
+        Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, {
+          ...catalogWithInspection({ status: "ready", ...program }),
+          inspect: () =>
+            Effect.sync(() =>
+              gone
+                ? { status: "missing_runner", runner: "npm", ...program }
+                : { status: "ready", ...program },
+            ),
+          resolve: () =>
+            Effect.succeed({
+              distribution: "npx" as const,
+              spawn: { command: process.execPath, args: [agentPath, modelsPath] },
+            }),
+          maintenance: () =>
+            Effect.succeed({
+              provider: ProviderDriverKind.make("acpRegistry"),
+              packageName: null,
+              update: null,
+              latestVersion: null,
+            }),
+        }),
+      );
+      const waitFor = (matches: (provider: ServerProvider) => boolean) =>
+        instance.snapshot.streamChanges.pipe(
+          Stream.filter(matches),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+      const ready = yield* waitFor((provider) => provider.models[0]?.slug === "model-a");
+      yield* instance.snapshot.refresh;
+      yield* Fiber.join(ready);
+      yield* coordinator.publishLiveConfiguration(
+        identity.instanceId,
+        normalizeAcpRegistryLiveConfiguration([], undefined, {
+          currentModelId: "model-a",
+          availableModels: [{ modelId: "model-a", name: "model-a" }],
+        }),
+      );
+
+      gone = true;
+      const checked = yield* waitFor((provider) => !provider.installed);
+      yield* instance.snapshot.refresh;
+      expect(yield* Fiber.join(checked)).toMatchObject({
+        status: "error",
+        message: expect.any(String),
+      });
     }),
   );
 
@@ -2519,6 +2588,17 @@ createInterface({ input: process.stdin }).on("line", (line) => {
           expect(Option.getOrThrow(yield* Fiber.join(failedAgain)).message).toBeTruthy();
           expect(yield* countSpawns).toBe(2);
 
+          // The Refresh button also drops what is cached. That is no new start: the reason stays.
+          const failedForButton = yield* instance.snapshot.streamChanges.pipe(
+            Stream.filter((snapshot) => snapshot.status === "warning"),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* instance.invalidateCaches!;
+          yield* instance.snapshot.refresh;
+          expect(Option.getOrThrow(yield* Fiber.join(failedForButton)).refreshing).toBeUndefined();
+          const spawnsBeforeRecovery = yield* countSpawns;
+
           // Once the agent recovers, an explicit manual refresh clears backoff and retries immediately.
           yield* fileSystem.writeFileString(modePath, "ok");
           const recovered = yield* instance.snapshot.streamChanges.pipe(
@@ -2533,7 +2613,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
           yield* instance.snapshot.refresh;
           expect(Option.isSome(yield* Fiber.join(recovered))).toBe(true);
           // One spawn for each check that was due or asked for (0 duplicate auth spawns).
-          expect(yield* countSpawns).toBe(3);
+          expect(yield* countSpawns).toBe(spawnsBeforeRecovery + 1);
         }),
       ),
   );

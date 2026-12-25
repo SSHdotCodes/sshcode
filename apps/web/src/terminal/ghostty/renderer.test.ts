@@ -66,7 +66,21 @@ describe("ghosttyTextRunEnd", () => {
       cell("", GHOSTTY_CELL_WIDE.spacerTail),
       cell(""),
     ];
-    expect(ghosttyTextRunEnd(cells, 0, () => true)).toBe(4);
+    expect(ghosttyTextRunEnd(cells, 0, () => true)).toBe(2);
+    expect(ghosttyTextRunEnd(cells, 2, () => true)).toBe(4);
+  });
+
+  it("places a wide character and the text after it on their own columns", () => {
+    const cells = [
+      cell("a"),
+      cell("界", GHOSTTY_CELL_WIDE.wide),
+      cell("", GHOSTTY_CELL_WIDE.spacerTail),
+      cell("b"),
+      cell("c"),
+    ];
+    expect([0, 1, 3].map((start) => ghosttyTextRunEnd(cells, start, () => true))).toEqual([
+      1, 3, 5,
+    ]);
   });
 });
 

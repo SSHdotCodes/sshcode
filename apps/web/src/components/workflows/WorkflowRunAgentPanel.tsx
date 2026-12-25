@@ -176,7 +176,9 @@ function AgentDetail({
       toastManager.add({
         type: "error",
         title:
-          type === "stopAgent" ? `Couldn't stop ${agent.title}` : `Couldn't retry ${agent.title}`,
+          type === "stopAgent"
+            ? `Couldn't stop ${agent.title}`
+            : `Couldn't start ${agent.title} again`,
         description: result.message,
       });
     }
@@ -209,7 +211,7 @@ function AgentDetail({
           <p className="line-clamp-3 text-xs text-muted-foreground">{agent.progress}</p>
         ) : null}
         {agent.retryOf ? (
-          <p className="text-xs text-muted-foreground">Retry of an earlier attempt</p>
+          <p className="text-xs text-muted-foreground">Started again after an earlier try</p>
         ) : null}
       </div>
       <div className="flex flex-wrap items-center gap-1.5">
@@ -236,7 +238,7 @@ function AgentDetail({
             onClick={() => void mutate("retryAgent")}
           >
             {busy === "retry" ? <Spinner /> : <RotateCcwIcon />}
-            Retry
+            Try again
           </Button>
         ) : null}
       </div>
@@ -298,7 +300,8 @@ function SteerField({
       });
       return;
     }
-    setText("");
+    // Words typed while it was on its way are the next message.
+    setText((current) => (current.trim() === message ? "" : current));
   };
   return (
     <form

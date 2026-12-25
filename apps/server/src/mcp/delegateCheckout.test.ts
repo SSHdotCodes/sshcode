@@ -103,6 +103,17 @@ it.effect("finds no commit in a new repository or outside Git, and still reads a
   }).pipe(Effect.scoped, Effect.provide(layerGit)),
 );
 
+it.effect("names a branch the same with and without edits, also when a tag has its name", () =>
+  Effect.gen(function* () {
+    const { repository, git, reads } = yield* makeFixture;
+    yield* git(repository, "tag", "work");
+    assert.strictEqual((yield* reads.readCheckout(repository)).branch, "work");
+    assert.strictEqual(yield* reads.readBranch(repository), "work");
+    yield* git(repository, "checkout", "--detach");
+    assert.strictEqual(yield* reads.readBranch(repository), "");
+  }).pipe(Effect.scoped, Effect.provide(layerGit)),
+);
+
 it.effect("sixty delegations in one step share the read of their checkout", () =>
   Effect.gen(function* () {
     const { repository, reads, processCount } = yield* makeFixture;

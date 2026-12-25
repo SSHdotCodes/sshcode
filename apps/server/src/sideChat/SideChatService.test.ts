@@ -14,6 +14,7 @@ import {
   type SideChatState,
 } from "@t3tools/contracts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -91,7 +92,12 @@ const makeHarness = Effect.fnUntraced(function* (
                 string,
                 ProviderAdapter.ProviderAdapterProtocolError
               >();
-              yield* onUpdate({ type: "text", text: "partial" });
+              if (prompt === "looks something up")
+                yield* onUpdate({
+                  type: "activity",
+                  activity: { id: "step", label: "Read a file", status: "completed" },
+                });
+              else if (prompt !== "quiet") yield* onUpdate({ type: "text", text: "partial" });
               yield* Queue.offer(questions, { prompt, finish });
               return yield* Deferred.await(finish);
             }).pipe(Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined))),
@@ -324,8 +330,11 @@ describe.each(drivers)("SideChatService (%s)", (driver) => {
       expect(opened[0]?.sideChatId).toBe(opened[1]?.sideChatId);
       const question = yield* Queue.take(harness.questions);
       expect((yield* snapshot(service))?.messages).toHaveLength(2);
+      const askedAt = (yield* snapshot(service))?.askedAt;
+      expect(askedAt).toBe(yield* Clock.currentTimeMillis);
       yield* Deferred.succeed(question.finish, "first answer");
       yield* settled(service);
+      yield* TestClock.adjust("1 second");
       const followup = {
         sideChatId: opened[0]!.sideChatId,
         prompt: "follow-up",
@@ -336,6 +345,7 @@ describe.each(drivers)("SideChatService (%s)", (driver) => {
       });
       const next = yield* Queue.take(harness.questions);
       expect(next.prompt).toBe("follow-up");
+      expect((yield* snapshot(service))?.askedAt).toBe(askedAt! + 1_000);
       const busy = yield* service.send({ ...followup, messageId: "third" }).pipe(Effect.flip);
       expect(busy.reason).toBe("busy");
       yield* Deferred.succeed(next.finish, "second answer");
@@ -443,6 +453,37 @@ describe.each(drivers)("SideChatService (%s)", (driver) => {
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.effect("waits longer for an answer that shows nothing before it is complete", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness(driver);
+      const service = yield* harness.openService;
+      // Claude and Grok send a side answer in one piece, and Codex may think first, also after
+      // it looked something up.
+      for (const prompt of ["quiet", "looks something up"]) {
+        yield* service.open({ threadId, prompt });
+        const question = yield* Queue.take(harness.questions);
+        yield* TestClock.adjust("5 minutes");
+        yield* Deferred.succeed(question.finish, "long answer");
+        const complete = yield* service.subscribe({ threadId }).pipe(
+          Stream.filter((state) => state?.status === "idle" || state?.status === "failed"),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+        expect(complete).toMatchObject({ status: "idle", error: null });
+        expect(complete?.messages.at(-1)?.text).toBe("long answer");
+      }
+      yield* service.open({ threadId, prompt: "quiet" });
+      yield* Queue.take(harness.questions);
+      yield* TestClock.adjust("10 minutes");
+      const failure = yield* service.subscribe({ threadId }).pipe(
+        Stream.filter((state) => state?.status === "failed"),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      );
+      expect(failure?.error).toContain("10 minutes");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("publishes provider errors and opens a fresh harness for the next question", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness(driver);
@@ -468,6 +509,64 @@ describe.each(drivers)("SideChatService (%s)", (driver) => {
       yield* Deferred.succeed(retry.finish, "recovered");
       expect((yield* settled(service))?.messages.at(-1)?.text).toBe("recovered");
       expect(harness.opens()).toBe(2);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("tells a fresh harness the earlier questions the sheet still shows", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness(driver);
+      const answered = (service: SideChatService.SideChatService["Service"], answer: string) =>
+        Effect.gen(function* () {
+          const question = yield* Queue.take(harness.questions);
+          yield* Deferred.succeed(question.finish, answer);
+          yield* settled(service);
+          return question.prompt;
+        });
+      const service = yield* harness.openService;
+      const { sideChatId } = yield* service.open({ threadId, prompt: "Name two editors" });
+      yield* answered(service, "Vim and Emacs");
+      yield* service.send({ sideChatId, prompt: "And the second one?" });
+      const lost = yield* Queue.take(harness.questions);
+      expect(lost.prompt).toBe("And the second one?");
+      yield* Deferred.fail(
+        lost.finish,
+        new ProviderAdapter.ProviderAdapterProtocolError({
+          driver: ProviderDriverKind.make(driver),
+          detail: "Provider connection lost",
+        }),
+      );
+      yield* service.subscribe({ threadId }).pipe(
+        Stream.filter((state) => state?.status === "failed"),
+        Stream.runHead,
+      );
+      const retried = yield* service.open({ threadId, prompt: "And the second one?" });
+      expect(yield* answered(service, "Emacs")).toBe(
+        "Earlier side question: Name two editors\n\nYour answer: Vim and Emacs\n\nSide question: And the second one?",
+      );
+      yield* service.send({ sideChatId: retried.sideChatId, prompt: "Which is older?" });
+      expect(yield* answered(service, "Emacs too")).toBe("Which is older?");
+      // The same after a restart, and the sheet only ever shows what the person wrote.
+      const restored = yield* harness.openService;
+      yield* restored.open({ threadId, prompt: "Since when?" });
+      expect(yield* answered(restored, "1976")).toContain("Your answer: Emacs too");
+      expect((yield* snapshot(restored))?.messages.at(-2)?.text).toBe("Since when?");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("says after a planned restart why the answer under way did not come", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness(driver);
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const service = yield* harness.openService;
+          yield* service.open({ threadId, prompt: "question" });
+          yield* Queue.take(harness.questions);
+        }),
+      );
+      const restored = yield* snapshot(yield* harness.openService);
+      expect(restored?.status).toBe("closed");
+      expect(restored?.messages.at(-1)?.status).toBe("failed");
+      expect(restored?.error).toBe("SSHCode restarted before this answer was done. Ask again.");
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
@@ -547,4 +646,85 @@ it.effect(
         "assistant:command_execution:inProgress:Command: sleep 45\nExit code: unknown\n",
       );
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.effect("a side chat whose agent goes away while it answers fails instead of waiting", () =>
+  Effect.gen(function* () {
+    const harness = yield* makeHarness("claudeAgent");
+    const service = yield* harness.openService;
+    yield* service.open({ threadId, prompt: "question" });
+    const question = yield* Queue.take(harness.questions);
+    // The session the answer comes from ends: whoever waits for it is interrupted, not told why.
+    yield* Deferred.interrupt(question.finish);
+    const failure = yield* service.subscribe({ threadId }).pipe(
+      Stream.filter((state) => state?.status === "failed"),
+      Stream.runHead,
+      Effect.map(Option.getOrThrow),
+    );
+    expect(failure?.messages.at(-1)?.status).toBe("failed");
+    expect(failure?.error).toContain("Ask again");
+    yield* service.open({ threadId, prompt: "again" });
+    const again = yield* Queue.take(harness.questions);
+    yield* Deferred.succeed(again.finish, "recovered");
+    expect((yield* settled(service))?.messages.at(-1)?.text).toBe("recovered");
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.effect("one saved side chat with an unknown word does not cost the others", () =>
+  Effect.gen(function* () {
+    const harness = yield* makeHarness("claudeAgent");
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const file = path.join(stateDir, "side-chats.json");
+    const now = yield* Clock.currentTimeMillis;
+    const chat = (id: string, kind: string) => ({
+      state: {
+        sideChatId: `side-${id}`,
+        threadId: id,
+        kind,
+        status: "closed",
+        messages: [
+          { id: "q", role: "user", text: "question", status: "complete", activities: [] },
+          { id: "a", role: "assistant", text: "answer", status: "complete", activities: [] },
+        ],
+        error: null,
+      },
+      lastUsedAt: now,
+    });
+    yield* fs.writeFileString(
+      file,
+      JSON.stringify({ version: 1, chats: [chat("newer", "aside"), chat(threadId, "btw")] }),
+    );
+    const service = yield* harness.openService;
+    expect((yield* snapshot(service))?.messages.at(-1)?.text).toBe("answer");
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.effect("saved side chats that cannot be read are not saved over", () =>
+  Effect.gen(function* () {
+    const harness = yield* makeHarness("claudeAgent");
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const file = path.join(stateDir, "side-chats.json");
+    const askOnce = Effect.gen(function* () {
+      const service = yield* harness.openService;
+      yield* service.open({ threadId, prompt: "question" });
+      const question = yield* Queue.take(harness.questions);
+      yield* Deferred.succeed(question.finish, "answer");
+      expect((yield* settled(service))?.messages.at(-1)?.text).toBe("answer");
+    }).pipe(Effect.scoped);
+    const damaged = `{"version":1,"chats":[{"state":`;
+    yield* fs.writeFileString(file, damaged);
+    yield* fs.chmod(file, 0o000);
+    yield* askOnce;
+    yield* fs.chmod(file, 0o600);
+    expect(yield* fs.readFileString(file)).toBe(damaged);
+    yield* askOnce;
+    const kept = (yield* fs.readDirectory(stateDir)).find((name) =>
+      name.startsWith("side-chats.json.unreadable-"),
+    );
+    expect(yield* fs.readFileString(path.join(stateDir, kept ?? "missing"))).toBe(damaged);
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );

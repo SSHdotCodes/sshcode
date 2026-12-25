@@ -5,7 +5,9 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { useWatchedSignals } from "@t3tools/shared/testing/watchedSignals";
 import { MonitorError } from "@t3tools/contracts";
+import { linuxGroupStartTime } from "../process/processGroup.ts";
 import * as DurableJobProcess from "./DurableJobProcess.ts";
 
 import {
@@ -74,6 +76,64 @@ it.live("names read and adoption failures instead of reporting a start failure",
   ),
 );
 
+it.live("a log's tail never starts inside a character", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-tail-" });
+    const jobs = yield* DurableJobProcess.DurableJobProcess;
+    const logPath = `${directory}/output.log`;
+    const job = {
+      pid: 2,
+      startTime: "not-a-process",
+      logPath,
+      exitPath: `${directory}/exit`,
+      gatePath: `${directory}/start`,
+      offset: 0,
+      partial: "",
+    };
+    for (const end of ["", "x", "xx", "xxx"]) {
+      yield* fs.writeFileString(logPath, "🎉".repeat(1_000) + end);
+      const tail = yield* jobs.tail(job);
+      expect(tail).not.toContain("�");
+      expect(tail.endsWith(`🎉${end}`)).toBe(true);
+    }
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(DurableJobProcess.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+  ),
+);
+
+it.live("goes on reading a log that was emptied while its job runs", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-emptied-" });
+    const jobs = yield* DurableJobProcess.DurableJobProcess;
+    const logPath = `${directory}/output.log`;
+    const job = {
+      pid: 2,
+      startTime: "not-a-process",
+      logPath,
+      exitPath: `${directory}/exit`,
+      gatePath: `${directory}/start`,
+      offset: 0,
+      partial: "",
+    };
+    yield* fs.writeFileString(logPath, "step 1\nstep 2\nste");
+    const { offset } = yield* jobs.read(job);
+    yield* fs.writeFileString(logPath, "p 3\nstep 4\n");
+    // What came before the cut ends there, so it is no part of the first new line.
+    const read = yield* jobs.read({ ...job, offset, partial: "ste" });
+    expect(read).toMatchObject({ output: "\np 3\nstep 4\n", offset: 11 });
+    // A program that keeps its own place in the file leaves zero bytes up to it.
+    yield* fs.writeFileString(logPath, `${"\0".repeat(20_000)}step 5\n`);
+    expect((yield* jobs.read({ ...job, offset: 11 })).output).toBe("step 5\n");
+    expect(yield* jobs.tail(job)).toBe("step 5\n");
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(DurableJobProcess.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+  ),
+);
+
 it.live("names a process shutdown failure as stop", () =>
   Effect.gen(function* () {
     if ((yield* HostProcess.Platform) === "win32") return;
@@ -96,6 +156,38 @@ it.live("names a process shutdown failure as stop", () =>
     Effect.scoped,
     Effect.provide(DurableJobProcess.layer.pipe(Layer.provideMerge(NodeServices.layer))),
   ),
+);
+
+const watchSignals = useWatchedSignals();
+
+// The group of process 1 is `kill(-1)`: every process of this user.
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "ends nothing for a job that names process 1",
+  () =>
+    Effect.gen(function* () {
+      const signalled = watchSignals();
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-stop-first-" });
+      const exitPath = `${directory}/exit`;
+      yield* fs.writeFileString(exitPath, "0\n");
+      const jobs = yield* DurableJobProcess.DurableJobProcess;
+      const startTime = yield* Effect.promise(() => linuxGroupStartTime(1));
+      yield* jobs
+        .stop({
+          pid: 1,
+          startTime: startTime ?? "",
+          logPath: `${directory}/output.log`,
+          exitPath,
+          gatePath: `${directory}/start`,
+          offset: 0,
+          partial: "",
+        })
+        .pipe(Effect.ignore);
+      expect(signalled).toEqual([]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(DurableJobProcess.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+    ),
 );
 
 it.each([

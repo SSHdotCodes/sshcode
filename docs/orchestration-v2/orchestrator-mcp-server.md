@@ -377,6 +377,16 @@ List and read results report `snoozed` and `snoozedUntil`, and
 client's `effectiveSnoozed`, so agents and the sidebar agree: a snoozed thread
 wakes early when it has a pending request, fails, or completes after the snooze.
 
+### `t3_thread_search`
+
+Finds chats by what was said in them, one hit per chat, archived chats too. Without `projectId` it
+covers every chat the caller may open with `t3_thread_read`, so both must keep using the same rules
+in `threadAccess.ts`; the index is told which chats count, or hits a linked chat may not see would
+use up the page. `ThreadSearch.said` differs from the app's own search on purpose. It reads from the
+newest message back and stops after half a second, because ranking every message with a word found
+nearly everywhere takes seconds, and it never asks the meaning index, which can be asleep. Subagent
+and bot chats are not in the index.
+
 ### `t3_thread_update`
 
 Updates metadata for the calling thread or any other thread in the environment.

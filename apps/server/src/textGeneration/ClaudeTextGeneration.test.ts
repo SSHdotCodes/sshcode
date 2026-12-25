@@ -543,7 +543,7 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
           }),
         );
 
-        expect(error.detail).toBe(`Claude CLI command failed: ${expected}`);
+        expect(error.detail).toBe(`Claude stopped with an error: ${expected}`);
       }),
     ),
   );

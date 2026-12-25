@@ -29,6 +29,17 @@ fit. The parent of a launched process is the launcher, not the server: code that
 server's own children must accept both. Terminals (node-pty) and commands with extra file
 descriptors still fork the server.
 
+### Waits cost more than work
+
+An answer from a file thread, a database reader or a program is only seen when the event loop comes
+round again: 10 to 40 ms with 60 busy agents, however quick the work was. What a person waits for is
+mostly the number of such waits in a row, so ask at once for what does not depend on each other
+([`readTogether`](../../packages/shared/src/nodeSqliteClient.ts) for the database, with `keepRows`
+for reads that need ids from the one before). Some Node calls
+hide many waits: `fs.realpath` has one per parent folder, `fs.rm` three, and `zlib`'s one-shot calls
+one per 16 KB of output. [`QuickFiles`](../../apps/server/src/process/QuickFiles.ts) and
+[`compressInOnePiece`](../../apps/server/src/compressInOnePiece.ts) stand in for those.
+
 ### Pull request linking compatibility
 
 Web, desktop, mobile, and environments upgrade independently. Negotiate linking through the

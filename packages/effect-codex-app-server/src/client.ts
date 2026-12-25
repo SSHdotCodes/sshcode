@@ -15,6 +15,7 @@ import * as CodexProtocol from "./protocol.ts";
 import {
   decodeNotificationPayload,
   decodeOptionalPayload,
+  decodeResponsePayload,
   encodeOptionalPayload,
   runHandler,
 } from "./_internal/shared.ts";
@@ -244,7 +245,7 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
         ): Effect.Effect<
           CodexRpc.ClientRequestResponsesByMethod[M],
           CodexError.CodexAppServerError
-        > => decodeOptionalPayload(method, getClientRequestResponseSchema(method), raw),
+        > => decodeResponsePayload(method, getClientRequestResponseSchema(method), raw),
       ),
     );
 

@@ -6,6 +6,7 @@ import {
   pendingThreadSearchJumpAtom,
   resolveThreadSearchActivityAt,
   threadSearchContextTerms,
+  threadSearchNotice,
   withLoadedMoves,
 } from "@t3tools/client-runtime/state/thread-search";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -37,6 +38,7 @@ import { T3KeyboardCommands } from "../../native/T3KeyboardCommands";
 import { useProjects, useThreadShell, useThreadShells } from "../../state/entities";
 import { useThreadSearch } from "../../state/queries";
 import { useWorkspaceEnvironments } from "../../state/workspace";
+import { searchedComputer } from "../../state/workspaceModel";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
@@ -216,6 +218,7 @@ export function CommandPalette(props: {
                 about: isThreadSearchMatchAbout(match),
                 literal: match.literal,
                 matchStrength: match.matchStrength,
+                closeness: match.closeness,
                 activityAt: match.activityAt ?? match.messageCreatedAt,
               },
             ] as const,
@@ -557,11 +560,10 @@ export function CommandPalette(props: {
                 contentContainerClassName="pb-2"
                 ListEmptyComponent={
                   <Text className="p-5 text-center text-foreground-muted">
-                    {search.isPending
-                      ? "Searching…"
-                      : search.failed
-                        ? "Couldn't search messages"
-                        : "No results"}
+                    {query.trim() === "" || query.startsWith(">")
+                      ? "No results"
+                      : (threadSearchNotice(search, environments.map(searchedComputer)) ??
+                        "No results")}
                   </Text>
                 }
                 renderItem={({ item, index }) => (

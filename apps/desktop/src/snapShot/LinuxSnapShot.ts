@@ -133,7 +133,10 @@ export class LinuxCaptureConnection {
         pending,
         this.disconnected,
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("Snapshot timed out.")), timeoutMs);
+          timer = setTimeout(
+            () => reject(new Error("The screenshot took too long. Try again.")),
+            timeoutMs,
+          );
         }),
       ]);
     } finally {
@@ -270,7 +273,8 @@ export class LinuxCaptureConnection {
         ],
       });
       handle = decodeString(reply.body[0]);
-      if (!handle.startsWith(namespace)) throw new Error("Invalid screenshot request handle.");
+      if (!handle.startsWith(namespace))
+        throw new Error("Your desktop's answer could not be read. Try again.");
       const body = await this.wait(
         new Promise<unknown>((resolve) => {
           deliver = resolve;
@@ -280,8 +284,8 @@ export class LinuxCaptureConnection {
       );
       const [status, results] = decodeResponse(body);
       completed = true;
-      if (status === 1) throw new Error("Snapshot was cancelled.");
-      if (status !== 0) throw new Error("Your desktop did not allow the snapshot.");
+      if (status === 1) throw new Error("The screenshot was stopped.");
+      if (status !== 0) throw new Error("Your desktop did not allow the screenshot.");
       const uri = decodeUri(results.uri).value;
       return { png: await readPortalPng(uri) };
     } finally {
@@ -306,7 +310,7 @@ export class LinuxCaptureConnection {
       this.bus.requestName(`${appId}.SnapShot`, NameFlag.DO_NOT_QUEUE),
     );
     if (result !== RequestNameReply.PRIMARY_OWNER) {
-      throw new Error("Another SSHCode instance is capturing a window. Try again.");
+      throw new Error("Another SSHCode is capturing a window. Try again.");
     }
     const withFeedback = this.feedbackAvailable && options !== undefined;
     const reply = await this.call({
@@ -317,7 +321,8 @@ export class LinuxCaptureConnection {
       ...(withFeedback ? { signature: "bb", body: [options.flash, options.animate] } : {}),
     });
     const bytes: unknown = reply.body[0];
-    if (!(bytes instanceof Uint8Array)) throw new Error("Invalid extension screenshot.");
+    if (!(bytes instanceof Uint8Array))
+      throw new Error("The screenshot could not be read. Try again.");
     const window = decodeWindow(reply.body[1]);
     const png = resizeLinuxCapture(Buffer.from(bytes));
     if (!withFeedback) return { png, window };

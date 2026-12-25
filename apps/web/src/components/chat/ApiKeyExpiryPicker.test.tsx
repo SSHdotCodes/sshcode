@@ -94,3 +94,13 @@ it("reflects an expiry changed by the parent instead of leaving Never selected",
   });
   expect(renderer.root.findByType("input").props.value).toBe("2026-12-25");
 });
+
+it("keeps the date while a year is typed digit by digit", async () => {
+  await render();
+  for (const typed of ["0002-12-25", "0020-12-25", "0202-12-25", "2027-12-25"]) {
+    await act(async () =>
+      renderer.root.findByType("input").props.onChange({ currentTarget: { value: typed } }),
+    );
+    expect(renderer.root.findByType("input").props.value).toBe(typed);
+  }
+});

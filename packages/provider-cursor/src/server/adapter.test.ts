@@ -1119,6 +1119,284 @@ describe("CursorAdapterV2", () => {
     );
   });
 
+  /** The events of one turn in which Cursor sends these updates and then finishes. */
+  const eventsOfTurn = Effect.fn("eventsOfTurn")(function* (
+    updates: ReadonlyArray<InteractionUpdate>,
+  ) {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const workspace = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cursor-v2-steps-" });
+    const instanceId = ProviderInstanceId.make("cursor");
+    const threadId = ThreadId.make("cursor-steps-thread");
+    const modelSelection = { instanceId, model: "composer-2.5" };
+    const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      cwd: workspace,
+    });
+    const adapter = yield* makeCursorAdapterV2({
+      instanceId,
+      settings: yield* decodeCursorSettings({}),
+      environment: { HOME: workspace },
+    }).pipe(
+      Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, {
+        assertComplete: Effect.void,
+        open: () =>
+          Effect.succeed({
+            agentId: "native-cursor-steps",
+            listMessages: Effect.succeed([]),
+            close: Effect.void,
+            send: (input) =>
+              Effect.gen(function* () {
+                for (const update of updates) {
+                  if (input.onDelta !== undefined) {
+                    yield* input.onDelta(update).pipe(Effect.orDie);
+                  }
+                }
+                return {
+                  agentId: "native-cursor-steps",
+                  runId: "native-cursor-steps-run",
+                  wait: Effect.succeed({
+                    id: "native-cursor-steps-run",
+                    requestId: "native-request",
+                    status: "finished" as const,
+                    model: { id: "composer-2.5" },
+                    durationMs: 1,
+                  }),
+                  cancel: Effect.void,
+                };
+              }),
+          }),
+      }),
+      Effect.provide(TestProviderHost.layer({ cwd: workspace })),
+    );
+    const runtime = yield* adapter.openSession({
+      threadId,
+      providerSessionId: ProviderSessionId.make("cursor-steps-session"),
+      modelSelection,
+      runtimePolicy,
+    });
+    const providerThread = yield* runtime.ensureThread({
+      threadId,
+      modelSelection,
+      runtimePolicy,
+    });
+    const now = yield* DateTime.now;
+    yield* runtime.startTurn({
+      threadId,
+      providerThread,
+      modelSelection,
+      runtimePolicy,
+      runId: RunId.make("cursor-steps-run"),
+      runOrdinal: 1,
+      providerTurnOrdinal: 1,
+      attemptId: RunAttemptId.make("cursor-steps-attempt"),
+      rootNodeId: NodeId.make("cursor-steps-root"),
+      appThread: {
+        id: threadId,
+        projectId: ProjectId.make("cursor-steps-project"),
+        createdBy: "user",
+        creationSource: "web",
+        title: "Cursor steps",
+        providerInstanceId: instanceId,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        activeProviderThreadId: providerThread.id,
+        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+        forkedFrom: null,
+        createdAt: now,
+        updatedAt: now,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        lastVisitedAt: null,
+        deletedAt: null,
+      },
+      message: {
+        messageId: MessageId.make("cursor-steps-message"),
+        createdBy: "user",
+        creationSource: "web",
+        text: "look around",
+        attachments: [],
+      },
+    });
+    return yield* runtime.events.pipe(
+      Stream.takeUntil((event) => event.type === "turn.terminal"),
+      Stream.runCollect,
+    );
+  });
+
+  // Subagent steps are Cursor's own messages as JSON, which leaves out every empty field.
+  it.effect(
+    "shows a subagent's folder, lint and MCP steps when Cursor leaves out empty lists",
+    () =>
+      Effect.gen(function* () {
+        const updates = [
+          {
+            type: "tool-call-completed",
+            modelCallId: "native-model-call",
+            callId: "task-1",
+            toolCall: {
+              type: "task",
+              args: { description: "Look around", prompt: "Look around" },
+              result: {
+                status: "success",
+                value: {
+                  isBackground: false,
+                  backgroundReason: "unspecified",
+                  conversationSteps: [
+                    {
+                      toolCall: {
+                        toolCallId: "ls",
+                        lsToolCall: {
+                          args: { path: "/repo" },
+                          result: {
+                            success: {
+                              directoryTreeRoot: {
+                                absPath: "/repo",
+                                childrenDirs: [
+                                  { absPath: "/repo/src", childrenFiles: [{ name: "a.ts" }] },
+                                  { absPath: "/repo/empty" },
+                                ],
+                                childrenFiles: [{ name: "README.md" }],
+                              },
+                            },
+                          },
+                        },
+                      },
+                    },
+                    {
+                      toolCall: { toolCallId: "ls-none", lsToolCall: { result: { success: {} } } },
+                    },
+                    {
+                      toolCall: {
+                        toolCallId: "lints",
+                        readLintsToolCall: { args: {}, result: { success: {} } },
+                      },
+                    },
+                    {
+                      toolCall: {
+                        toolCallId: "lints-file",
+                        readLintsToolCall: {
+                          args: { paths: ["/repo/src/a.ts"] },
+                          result: { success: { fileDiagnostics: [{ path: "/repo/src/a.ts" }] } },
+                        },
+                      },
+                    },
+                    {
+                      toolCall: {
+                        toolCallId: "mcp",
+                        mcpToolCall: {
+                          args: { providerIdentifier: "reports", toolName: "clear" },
+                          result: { success: {} },
+                        },
+                      },
+                    },
+                    { assistantMessage: { text: "Nothing special here." } },
+                  ],
+                },
+              },
+            },
+          },
+          { type: "text-delta", text: "All done." },
+        ] as unknown as ReadonlyArray<InteractionUpdate>;
+        const events = yield* eventsOfTurn(updates);
+        const items = events.flatMap((event) =>
+          event.type === "turn_item.updated" ? [event.turnItem] : [],
+        );
+        const isTurnItem = Schema.is(OrchestrationV2TurnItem);
+        assert.deepEqual(
+          items.filter((item) => !isTurnItem(item)),
+          [],
+        );
+        assert.deepEqual(
+          items.flatMap((item): ReadonlyArray<ReadonlyArray<unknown>> =>
+            item.type === "file_search"
+              ? [[item.pattern, item.results?.map((result) => result.fileName)]]
+              : item.type === "dynamic_tool"
+                ? [[item.toolName, item.status]]
+                : [],
+          ),
+          [
+            ["/repo", ["/repo/README.md", "/repo/src/a.ts"]],
+            [undefined, undefined],
+            ["", undefined],
+            ["/repo/src/a.ts", undefined],
+            ["mcp__reports__clear", "completed"],
+          ],
+        );
+        assert.include(
+          items.flatMap((item) => (item.type === "assistant_message" ? [item.text] : [])),
+          "All done.",
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+        ),
+      ),
+  );
+
+  it.effect("passes on a running command's output in the shape the Cursor SDK sends it", () =>
+    Effect.gen(function* () {
+      const shell = { type: "shell", args: { command: "make" } };
+      const events = yield* eventsOfTurn([
+        { type: "tool-call-started", modelCallId: "m", callId: "make", toolCall: shell },
+        { type: "shell-output-delta", event: { case: "start", value: {} } },
+        { type: "shell-output-delta", event: { case: "stdout", value: { data: "one\n" } } },
+        { type: "shell-output-delta", event: { case: "stderr", value: { data: "two\n" } } },
+        { type: "shell-output-delta", event: { case: "exit", value: { cwd: "/repo" } } },
+      ] as unknown as ReadonlyArray<InteractionUpdate>);
+      assert.deepEqual(
+        events.flatMap((event) => (event.type === "command_output.delta" ? [event.chunk] : [])),
+        ["one\n", "two\n"],
+      );
+      // The turn ended without the command's own result, so its card keeps what was streamed.
+      assert.deepEqual(
+        events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "command_execution" &&
+          event.turnItem.status !== "running"
+            ? [event.turnItem.output]
+            : [],
+        ),
+        ["one\ntwo\n"],
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+      ),
+    ),
+  );
+
+  it("keeps the files and counts a subagent's search found", () => {
+    const found = (workspaceResult: unknown) =>
+      nestedToolCallFromEnvelope({
+        toolCallId: "grep",
+        grepToolCall: {
+          args: { pattern: "x" },
+          result: { success: { workspaceResults: { "/repo": workspaceResult } } },
+        },
+      })?.toolCall.result;
+    assert.deepEqual(found({ files: { files: ["./a.ts"], totalFiles: 1 } }), {
+      status: "success",
+      value: {
+        workspaceResults: { "/repo": { type: "files", output: { files: ["./a.ts"], count: 1 } } },
+      },
+    } as never);
+    assert.deepEqual(found({ count: { counts: [{ file: "./a.ts", count: 3 }] } }), {
+      status: "success",
+      value: {
+        workspaceResults: {
+          "/repo": { type: "count", output: { counts: [{ file: "./a.ts", count: 3 }], total: 1 } },
+        },
+      },
+    } as never);
+  });
+
   it.effect("labels file changes without a path by their tool instead of failing the turn", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;

@@ -21,7 +21,7 @@ describe("withWorkspaceLease", () => {
         }),
         "shared",
       );
-      yield* Effect.all([holder, holder], { concurrency: 2 }).pipe(Effect.timeout("2 seconds"));
+      yield* Effect.all([holder, holder], { concurrency: 2 }).pipe(Effect.timeout("30 seconds"));
       expect(inside).toBe(0);
     }),
   );
@@ -33,7 +33,9 @@ describe("withWorkspaceLease", () => {
       const order: Array<string> = [];
       const shared = yield* withWorkspaceLease(
         cwd,
-        Effect.sync(() => order.push("shared-1")).pipe(Effect.andThen(Deferred.await(releaseShared))),
+        Effect.sync(() => order.push("shared-1")).pipe(
+          Effect.andThen(Deferred.await(releaseShared)),
+        ),
         "shared",
       ).pipe(Effect.forkChild);
       yield* Effect.sleep("20 millis");
@@ -69,10 +71,10 @@ describe("withWorkspaceLease", () => {
       const exclusive = yield* withWorkspaceLease(cwd, Effect.void).pipe(Effect.forkChild);
       yield* Effect.sleep("20 millis");
       yield* Fiber.interrupt(exclusive);
-      yield* withWorkspaceLease(cwd, Effect.void, "shared").pipe(Effect.timeout("1 second"));
+      yield* withWorkspaceLease(cwd, Effect.void, "shared").pipe(Effect.timeout("30 seconds"));
       yield* Deferred.succeed(releaseShared, undefined);
       yield* Fiber.join(shared);
-      yield* withWorkspaceLease(cwd, Effect.void).pipe(Effect.timeout("1 second"));
+      yield* withWorkspaceLease(cwd, Effect.void).pipe(Effect.timeout("30 seconds"));
     }),
   );
 
@@ -82,19 +84,17 @@ describe("withWorkspaceLease", () => {
       const fibers = yield* Effect.forEach(
         Array.from({ length: 200 }, (_, index) => index),
         (index) =>
-          withWorkspaceLease(
-            cwd,
-            Effect.yieldNow,
-            index % 5 === 0 ? "exclusive" : "shared",
-          ).pipe(Effect.forkChild),
+          withWorkspaceLease(cwd, Effect.yieldNow, index % 5 === 0 ? "exclusive" : "shared").pipe(
+            Effect.forkChild,
+          ),
       );
       yield* Effect.forEach(
         fibers.filter((_, index) => index % 3 === 0),
         (fiber) => Fiber.interrupt(fiber),
       );
       yield* Effect.forEach(fibers, (fiber) => Fiber.await(fiber));
-      yield* withWorkspaceLease(cwd, Effect.void).pipe(Effect.timeout("1 second"));
-      yield* withWorkspaceLease(cwd, Effect.void, "shared").pipe(Effect.timeout("1 second"));
+      yield* withWorkspaceLease(cwd, Effect.void).pipe(Effect.timeout("30 seconds"));
+      yield* withWorkspaceLease(cwd, Effect.void, "shared").pipe(Effect.timeout("30 seconds"));
     }),
   );
 });

@@ -115,6 +115,8 @@ export class RcEventDecoder {
   readonly permissions = new Map<string, RcPendingPermission>();
   private streamingId = "";
   private working: boolean;
+  /** The newest message's texts by frame: each content block arrives in a frame of its own. */
+  private written = { id: "", texts: new Map<string, string>() };
   /** Results arrive in a later user frame; pairing them keeps one row per call. */
   private readonly toolCalls = new Map<string, ClaudeRcItem>();
 
@@ -225,8 +227,12 @@ export class RcEventDecoder {
       const messageId = string(message.id) || id;
       const items: ClaudeRcEvent[] = [];
       const body = text(message.content);
-      if (body)
-        items.push({ type: "item", item: { id: messageId, role: "assistant", text: body } });
+      if (body) {
+        if (this.written.id !== messageId) this.written = { id: messageId, texts: new Map() };
+        this.written.texts.set(id, body);
+        const whole = [...this.written.texts.values()].join("\n\n").slice(0, 64_000);
+        items.push({ type: "item", item: { id: messageId, role: "assistant", text: whole } });
+      }
       const meta = new Map<string, Record<string, unknown>>();
       if (Array.isArray(payload.tool_use_meta))
         for (const entry of payload.tool_use_meta) {
@@ -368,9 +374,17 @@ export class RcEventDecoder {
       return [{ type: "status", phase: "connected", working: this.working }];
     }
     if (payload.type === "system" && payload.subtype === "status") {
+      // Each model request, the end of a compaction and a new permission mode report here, too,
+      // also in the middle of a turn: only the turn's own frames say that it is over.
       const status = string(payload.status);
-      this.working = status === "running" || status === "compacting";
-      return [{ type: "status", phase: "connected", working: this.working }];
+      if (status === "running") this.working = true;
+      return [
+        {
+          type: "status",
+          phase: "connected",
+          working: this.working || status === "compacting",
+        },
+      ];
     }
     if (payload.type === "system" && payload.subtype === "local_command_output") {
       return [

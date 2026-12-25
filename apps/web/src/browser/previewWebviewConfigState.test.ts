@@ -19,7 +19,7 @@ describe("loadPreviewWebviewConfig", () => {
 
       expect(error).toBeInstanceOf(PreviewWebviewBridgeUnavailableError);
       expect(error.environmentId).toBe(environmentId);
-      expect(error.message).toContain(environmentId);
+      expect(error.message).toBe("The browser only opens in the SSHCode desktop app.");
       expect("cause" in error).toBe(false);
     }),
   );

@@ -22,8 +22,9 @@ import {
 } from "@t3tools/source-control-core/client/definition";
 
 const CHECKOUT_COMMAND = /^gh\s+pr\s+checkout\s+(.+)$/i;
+// A server named after GitHub counts, as in `parseChangeRequestUrl`: that is how Enterprise is run.
 const CHANGE_REQUEST_REFERENCE =
-  /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/(\d+)(?:[/?#].*)?$/i;
+  /^https:\/\/(?:[^/\s@]+\.)?github\.[^/\s@]+\/[^/\s]+\/[^/\s]+\/pull\/(\d+)(?:[/?#].*)?$/i;
 
 const KIND = SourceControlProviderKind.make("github");
 

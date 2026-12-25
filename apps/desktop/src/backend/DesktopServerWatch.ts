@@ -203,7 +203,8 @@ export const make = Effect.gen(function* () {
       Option.isSome(config) &&
       (yield* answers(config.value.httpBaseUrl, config.value.bootstrap?.desktopBootstrapSecret));
     const now = yield* Clock.currentTimeMillis;
-    const awakeMs = Math.min(now - checkedAt, longestCheck);
+    // Never below zero: a clock set back would undo the silence counted so far.
+    const awakeMs = Math.max(0, Math.min(now - checkedAt, longestCheck));
     checkedAt = now;
 
     if (!desiredRunning || (yield* Ref.get(state.quitting))) {
@@ -232,7 +233,8 @@ export const make = Effect.gen(function* () {
       );
     }
     if (failing) {
-      yield* setTrouble(yield* describeFailedStart);
+      // While the next try is under way, its own server holds the port. What was said stays.
+      if (Option.isNone(activePid)) yield* setTrouble(yield* describeFailedStart);
     } else if (Option.isSome(activePid) && downMs >= Duration.toMillis(SILENT_LIMIT)) {
       yield* setTrouble(slowStart);
     }

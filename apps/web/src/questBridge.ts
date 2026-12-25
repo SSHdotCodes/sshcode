@@ -1,3 +1,4 @@
+import { privateNameNow } from "./hooks/usePrivacyMode";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { isHelperThreadId, type ServerProvider } from "@t3tools/contracts";
 import { harnessMascotForDriver, harnessMascotTurnState } from "@t3tools/shared/harnessMascots";
@@ -116,8 +117,12 @@ export function postQuest<K extends keyof QuestPayloads>(method: K, payload: Que
   return true;
 }
 
+/** Opens a chat in a Quest panel, which shows the title. The bridge hides it while names are hidden. */
 export function openQuestThread(payload: QuestPayloads["openThread"]) {
-  return postQuest("openThread", payload);
+  return postQuest("openThread", {
+    ...payload,
+    title: privateNameNow("Chat", payload.threadId, payload.title),
+  });
 }
 
 export function questThread(

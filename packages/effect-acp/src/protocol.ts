@@ -131,10 +131,20 @@ export const AcpOutgoingQueued = Context.Reference<Deferred.Deferred<void> | und
   { defaultValue: () => undefined },
 );
 
+/**
+ * Provided to a request call, settles with the wire arrival sequence of its reply, on the same
+ * counter as `incomingWireSequence()`.
+ */
+export const AcpResponseSequence = Context.Reference<((sequence: number) => void) | undefined>(
+  "effect-acp/protocol/AcpResponseSequence",
+  { defaultValue: () => undefined },
+);
+
 export interface AcpPatchedProtocol {
   readonly clientProtocol: RpcClient.Protocol["Service"];
   readonly serverProtocol: RpcServer.Protocol["Service"];
   readonly incoming: Stream.Stream<AcpIncomingNotification>;
+  readonly incomingWireSequence: () => number;
   readonly request: (method: string, payload: unknown) => Effect.Effect<unknown, AcpError.AcpError>;
   readonly notify: (method: string, payload: unknown) => Effect.Effect<void, AcpError.AcpError>;
 }
@@ -159,6 +169,17 @@ interface AcpOutgoingWrite {
   readonly acknowledgement?: Deferred.Deferred<void, AcpError.AcpError>;
   readonly payload: string | Uint8Array;
 }
+
+/**
+ * Text that was cut to a length can end in half an emoji. JSON writes such a half as an escape of
+ * its own, and agents written in Rust, such as Grok, refuse the whole message over it.
+ */
+const withoutHalfCharacters = (encoded: string | Uint8Array): string | Uint8Array =>
+  typeof encoded === "string" && encoded.includes("\\ud")
+    ? encoded.replace(/\\(?:\\|ud[89a-f][0-9a-f]{2})/g, (escape) =>
+        escape === "\\\\" ? escape : "\uFFFD",
+      )
+    : encoded;
 
 interface AcpOutgoingWriterState {
   readonly outstandingAcknowledgements: ReadonlySet<Deferred.Deferred<void, AcpError.AcpError>>;
@@ -227,48 +248,68 @@ const decodeElicitationComplete = Schema.decodeUnknownEffect(
   AcpSchema.CompleteElicitationNotification,
 );
 const parserFactory = RpcSerialization.ndJsonRpc();
-// ndJsonRpc skips lines that are not JSON. A malformed agent line has to end the
-// session, so frames are split here and each nonblank one goes through the strict codec.
+/** A program that writes more lines than this before its first message does not speak ACP. */
+const MAX_LEADING_STRAY_LINES = 100;
+/**
+ * The start of a message or batch, or one behind a warning that had no line break. A bare `{`
+ * is an object some code printed over several lines.
+ */
+const MESSAGE_START = /^\s*(?:\[\s*)?\{\s*"|\{\s*"jsonrpc"/u;
+// ndJsonRpc skips every line that is not JSON. Here only a stray line is skipped, such as a
+// warning on the shared output: a broken message has to end the session, or a request would
+// wait for its answer forever.
 const makeStrictNdJsonRpcParser = () => {
   const codec = RpcSerialization.jsonRpc().makeUnsafe();
   const decoder = new TextDecoder();
   let buffer = "";
+  /** Counted up to the first message; from then on any number of stray lines is skipped. */
+  let strayLines = 0;
+  // Every message in a batch line is charged the whole line.
+  const decodeLine = (line: string): ReadonlyArray<AcpDecodedWireMessage> =>
+    line.trim() === ""
+      ? []
+      : codec.decode(line).map((message) => ({
+          message: normalizeAcpJsonRpcError(
+            message as RpcMessage.FromClientEncoded | RpcMessage.FromServerEncoded,
+          ),
+          lineLength: line.length,
+        }));
   return {
-    // Every message in a batch line is charged the whole line.
-    decode: (bytes: Uint8Array | string): ReadonlyArray<AcpDecodedWireMessage> => {
+    /** The messages up to the first broken line, and why that one could not be read. */
+    decode: (
+      bytes: Uint8Array | string,
+    ): {
+      readonly messages: ReadonlyArray<AcpDecodedWireMessage>;
+      readonly broken?: { readonly cause: unknown };
+    } => {
       const chunk = typeof bytes === "string" ? bytes : decoder.decode(bytes, { stream: true });
       const lastNewline = chunk.lastIndexOf("\n");
       // Splitting the whole buffer per chunk is quadratic for multi-megabyte lines.
       if (lastNewline === -1) {
         buffer += chunk;
-        return [];
+        return { messages: [] };
       }
       const lines = (buffer + chunk.slice(0, lastNewline)).split("\n");
       buffer = chunk.slice(lastNewline + 1);
-      return lines.flatMap((line) =>
-        line.trim() === ""
-          ? []
-          : codec.decode(line).map((message) => ({
-              message: normalizeAcpJsonRpcError(
-                message as RpcMessage.FromClientEncoded | RpcMessage.FromServerEncoded,
-              ),
-              lineLength: line.length,
-            })),
-      );
+      const messages: Array<AcpDecodedWireMessage> = [];
+      for (const line of lines) {
+        try {
+          const decoded = decodeLine(line);
+          if (decoded.length > 0) strayLines = Number.NEGATIVE_INFINITY;
+          messages.push(...decoded);
+        } catch (cause) {
+          if (MESSAGE_START.test(line) || ++strayLines > MAX_LEADING_STRAY_LINES)
+            return { messages, broken: { cause } };
+        }
+      }
+      return { messages };
     },
     // A truncated final line is left to the exit status, which explains a crash better.
     end: (): ReadonlyArray<AcpDecodedWireMessage> => {
       const line = buffer + decoder.decode();
       buffer = "";
       try {
-        return line.trim() === ""
-          ? []
-          : codec.decode(line).map((message) => ({
-              message: normalizeAcpJsonRpcError(
-                message as RpcMessage.FromClientEncoded | RpcMessage.FromServerEncoded,
-              ),
-              lineLength: line.length,
-            }));
+        return decodeLine(line);
       } catch {
         return [];
       }
@@ -377,6 +418,7 @@ function normalizeAcpJsonRpcError(
 export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(function* (
   options: AcpPatchedProtocolOptions,
 ): Effect.fn.Return<AcpPatchedProtocol, never, Scope.Scope> {
+  const scope = yield* Effect.scope;
   const parser = makeStrictNdJsonRpcParser();
   const serverQueue = yield* Queue.unbounded<RpcMessage.FromClientEncoded>();
   const clientQueue = yield* Queue.unbounded<RpcMessage.FromServerEncoded>();
@@ -398,6 +440,8 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
   const terminationHandled = yield* Ref.make(false);
   const terminationFailure = yield* Deferred.make<never, AcpError.AcpError>();
   const extPending = yield* Ref.make(new Map<string, AcpPendingRequest>());
+  let incomingWireSequence = 0;
+  const responseSequenceWaiters = new Map<string, (sequence: number) => void>();
 
   const ensureActive = Ref.get(terminationHandled).pipe(
     Effect.flatMap((terminated) => (terminated ? Deferred.await(terminationFailure) : Effect.void)),
@@ -422,6 +466,7 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
     // RpcClient emits `@effect/rpc/Interrupt` when a pending request's fiber is interrupted.
     // ACP has no such method; agents log it as an error and cannot act on it, so drop it.
     if (message._tag === "Interrupt") {
+      responseSequenceWaiters.delete(acpRequestIdentity(message.requestId));
       return;
     }
     yield* ensureActive;
@@ -477,6 +522,15 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
       if (options.testHooks?.onOutgoingWriteAdmitted !== undefined) {
         yield* options.testHooks.onOutgoingWriteAdmitted();
       }
+      const responseSequence =
+        message._tag === "Request" && message.id !== "" ? yield* AcpResponseSequence : undefined;
+      const responseSequenceKey =
+        responseSequence !== undefined && message._tag === "Request"
+          ? acpRequestIdentity(message.id)
+          : undefined;
+      if (responseSequenceKey !== undefined && responseSequence !== undefined) {
+        responseSequenceWaiters.set(responseSequenceKey, responseSequence);
+      }
       yield* Queue.offer(outgoing, {
         payload: encoded,
         ...(acknowledgement === undefined ? {} : { acknowledgement }),
@@ -497,13 +551,21 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
             }),
         ),
         Effect.tapError((error) =>
-          acknowledgement === undefined
-            ? Effect.void
-            : Ref.update(outgoingWriterState, (state) => {
-                const updated = new Set(state.outstandingAcknowledgements);
-                updated.delete(acknowledgement);
-                return { ...state, outstandingAcknowledgements: updated };
-              }).pipe(Effect.andThen(Deferred.fail(acknowledgement, error)), Effect.asVoid),
+          Effect.sync(() => {
+            if (responseSequenceKey !== undefined) {
+              responseSequenceWaiters.delete(responseSequenceKey);
+            }
+          }).pipe(
+            Effect.andThen(
+              acknowledgement === undefined
+                ? Effect.void
+                : Ref.update(outgoingWriterState, (state) => {
+                    const updated = new Set(state.outstandingAcknowledgements);
+                    updated.delete(acknowledgement);
+                    return { ...state, outstandingAcknowledgements: updated };
+                  }).pipe(Effect.andThen(Deferred.fail(acknowledgement, error)), Effect.asVoid),
+            ),
+          ),
         ),
       );
       const queued = yield* AcpOutgoingQueued;
@@ -605,10 +667,34 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
     options.terminationError === undefined
       ? Effect.succeed(fallback)
       : options.terminationError.pipe(
-          Effect.timeoutOption("250 millis"),
+          // On a busy computer the exit is reported over 250 ms after the pipe breaks.
+          Effect.timeoutOption("2 seconds"),
           Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
           Effect.map(Option.getOrElse(() => fallback)),
         );
+
+  const failOutgoingWrites = (error: AcpError.AcpError) =>
+    Ref.modify(outgoingWriterState, (state) => {
+      const terminalError = state.terminalError ?? error;
+      return [
+        [terminalError, state.outstandingAcknowledgements] as const,
+        {
+          ...state,
+          terminalError,
+          outstandingAcknowledgements: new Set<Deferred.Deferred<void, AcpError.AcpError>>(),
+        },
+      ] as const;
+    }).pipe(
+      Effect.flatMap((acknowledgements) =>
+        Effect.forEach(
+          acknowledgements[1],
+          (acknowledgement) => Deferred.fail(acknowledgement, acknowledgements[0]),
+          { concurrency: "unbounded", discard: true },
+        ),
+      ),
+      Effect.andThen(Queue.fail(outgoing, error)),
+      Effect.asVoid,
+    );
 
   const handleTermination = (classify: () => Effect.Effect<AcpError.AcpError>) =>
     Ref.modify(terminationHandled, (handled) => {
@@ -617,11 +703,15 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
       }
       return [
         Effect.gen(function* () {
+          responseSequenceWaiters.clear();
           yield* Queue.offer(disconnects, 0);
           yield* Queue.end(rawNotifications);
           const error = yield* classify();
           yield* Deferred.fail(terminationFailure, error);
           yield* failAllExtPending(error);
+          // A write to the pipe of an agent that ended can wait forever, and closing the
+          // connection waits for every response.
+          yield* failOutgoingWrites(error);
           yield* emitClientProtocolError(error);
           if (options.onTermination) {
             yield* options.onTermination(error);
@@ -780,8 +870,7 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
       Effect.void;
 
     if (!options.serverRequestMethods.has(message.tag)) {
-      return observeIncoming.pipe(
-        Effect.andThen(handleExtRequest(message)),
+      const answer = handleExtRequest(message).pipe(
         Effect.catchTags({
           AcpProtocolParseError: (error) =>
             Effect.logWarning(error).pipe(
@@ -802,6 +891,13 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
               ),
             ),
         }),
+        // Only a broken writer is left, which ends the connection by itself.
+        Effect.ignore,
+      );
+      // Like a core request, on a fiber of its own: a question to the person can wait for hours,
+      // and until then the agent's other messages, and its end, must still be read.
+      return observeIncoming.pipe(
+        Effect.andThen(Effect.forkIn(answer, scope, { startImmediately: true })),
         Effect.asVoid,
       );
     }
@@ -816,8 +912,14 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
       ? Queue.offer(clientQueue, message).pipe(Effect.asVoid)
       : Effect.void;
 
-  const handleExitEncoded = (message: RpcMessage.ResponseExitEncoded) =>
-    Ref.get(extPending).pipe(
+  const handleExitEncoded = (message: RpcMessage.ResponseExitEncoded) => {
+    const waiterKey = acpRequestIdentity(message.requestId);
+    const waiter = responseSequenceWaiters.get(waiterKey);
+    if (waiter !== undefined) {
+      responseSequenceWaiters.delete(waiterKey);
+      waiter(incomingWireSequence);
+    }
+    return Ref.get(extPending).pipe(
       Effect.flatMap((pending) => {
         const pendingRequest = pending.get(acpRequestIdentity(message.requestId));
         if (!pendingRequest) {
@@ -847,11 +949,13 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
         );
       }),
     );
+  };
 
   const routeDecodedMessage = ({
     message,
     lineLength,
   }: AcpDecodedWireMessage): Effect.Effect<void, AcpError.AcpError> => {
+    incomingWireSequence += 1;
     switch (message._tag) {
       case "Request":
         return handleRequestEncoded(message, lineLength);
@@ -890,31 +994,32 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
       : Effect.forEach(messages, routeDecodedMessage, { discard: true });
 
   const receive = (data: Uint8Array) => {
-    let decoded: ReadonlyArray<AcpDecodedWireMessage>;
-    try {
-      decoded = parser.decode(data);
-    } catch (cause) {
-      const error = new AcpError.AcpProtocolParseError({
-        operation: "decode-wire-message",
-        cause,
-      });
-      return Effect.andThen(
+    const { messages, broken } = parser.decode(data);
+    const routed = !options.logIncoming
+      ? routeDecodedMessages(messages)
+      : Effect.andThen(
+          logProtocol({
+            direction: "incoming",
+            stage: "decoded",
+            payload: messages.map(({ message }) => message),
+          }),
+          Effect.suspend(() => routeDecodedMessages(messages)),
+        );
+    if (broken === undefined) return routed;
+    const error = new AcpError.AcpProtocolParseError({
+      operation: "decode-wire-message",
+      cause: broken.cause,
+    });
+    // What came before it in the same read still counts.
+    return routed.pipe(
+      Effect.andThen(
         logProtocol({
           direction: "incoming",
           stage: "decode_failed",
           payload: decodeFailureDiagnostics(error),
         }),
-        Effect.fail(error),
-      );
-    }
-    if (!options.logIncoming) return routeDecodedMessages(decoded);
-    return Effect.andThen(
-      logProtocol({
-        direction: "incoming",
-        stage: "decoded",
-        payload: decoded.map(({ message }) => message),
-      }),
-      Effect.suspend(() => routeDecodedMessages(decoded)),
+      ),
+      Effect.andThen(Effect.fail(error)),
     );
   };
 
@@ -956,28 +1061,6 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
     Effect.forkScoped,
   );
 
-  const failOutgoingWrites = (error: AcpError.AcpError) =>
-    Ref.modify(outgoingWriterState, (state) => {
-      const terminalError = state.terminalError ?? error;
-      return [
-        [terminalError, state.outstandingAcknowledgements] as const,
-        {
-          ...state,
-          terminalError,
-          outstandingAcknowledgements: new Set<Deferred.Deferred<void, AcpError.AcpError>>(),
-        },
-      ] as const;
-    }).pipe(
-      Effect.flatMap((acknowledgements) =>
-        Effect.forEach(
-          acknowledgements[1],
-          (acknowledgement) => Deferred.fail(acknowledgement, acknowledgements[0]),
-          { concurrency: "unbounded", discard: true },
-        ),
-      ),
-      Effect.andThen(Queue.fail(outgoing, error)),
-      Effect.asVoid,
-    );
   const completeOutgoingWrites = () =>
     Ref.modify(outgoingWriterState, (state) => {
       return [
@@ -1010,7 +1093,7 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
         acknowledgement === undefined
           ? Stream.empty
           : Stream.fromEffect(acknowledgeOutgoingWrite(acknowledgement)).pipe(Stream.drain);
-      return Stream.make(write.payload).pipe(Stream.concat(completion));
+      return Stream.make(withoutHalfCharacters(write.payload)).pipe(Stream.concat(completion));
     }),
     Stream.run(options.stdio.stdout()),
     Effect.onExit((exit) =>
@@ -1198,6 +1281,7 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
         ),
       );
     },
+    incomingWireSequence: () => incomingWireSequence,
     request: sendRequest,
     notify: sendNotification,
   } satisfies AcpPatchedProtocol;

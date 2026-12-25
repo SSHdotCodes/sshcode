@@ -34,7 +34,7 @@ import * as TeamBoardGitTestkit from "./TeamBoardGit.testkit.ts";
 import * as TeamBoardTestkit from "./TeamBoard.testkit.ts";
 import * as TeamBoard from "./TeamBoard.ts";
 import * as TeamBoardRuntime from "./TeamBoardRuntime.ts";
-import type { BoardMember, BoardTeam } from "./model.ts";
+import { RECEIPT_BYTES, type BoardMember, type BoardTeam } from "./model.ts";
 
 const fixture = ServerConfig.layerTest(process.cwd(), { prefix: "team-board-review3-" }).pipe(
   Layer.provideMerge(NodeServices.layer),
@@ -98,6 +98,43 @@ it.effect("does not permanently lose earlier fragments when a concurrent board r
         .join(""),
     ).toBe(text);
   }).pipe(Effect.provide(plain)),
+);
+
+it.effect("a long post arrives in parts while a subagent waits for another", () =>
+  Effect.gen(function* () {
+    const board = yield* TeamBoard.TeamBoard;
+    yield* board.updateTeam({ leadId, repo: team.repo, members: [sol, neon, opus] });
+    yield* board.access(neon.threadId, { wait: { on: sol.name } });
+    yield* board.postUser({ threadId: leadId, text: `PIN ${"p".repeat(380)}`, decision: true });
+    const text = `START ${"word ".repeat(300)}END`;
+    yield* board.postUser({ threadId: leadId, text });
+    yield* board.postUser({ threadId: leadId, text: "A short one behind it" });
+    for (const reader of [leadId, sol.threadId]) {
+      const parts: string[] = [];
+      let short = 0;
+      for (let i = 0; i < 12; i++) {
+        const page = yield* board.access(reader, {});
+        expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(RECEIPT_BYTES);
+        for (const post of page.posts) {
+          if (post.text === "A short one behind it") short++;
+          else if (post.part !== undefined) parts.push(post.text);
+        }
+      }
+      expect({ reader, text: parts.join(""), short }).toEqual({ reader, text, short: 1 });
+      const last = yield* board.access(reader, {});
+      expect(last.more).toBeUndefined();
+      expect(last.posts.map(({ pinned }) => pinned)).toEqual([true]);
+      expect(last.notice).toContain("Neon → Sol");
+    }
+  }).pipe(
+    Effect.provide(
+      TeamBoard.layer.pipe(
+        Layer.provideMerge(
+          Layer.merge(fixture, ServerSettings.layerTest({ teamBoardHandOffs: true })),
+        ),
+      ),
+    ),
+  ),
 );
 
 it.effect(

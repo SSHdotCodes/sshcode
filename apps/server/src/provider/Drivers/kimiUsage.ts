@@ -139,15 +139,18 @@ export const kimiUsageReader: ProviderUsageReader<AcpRegistrySettings, Path.Path
     if (config?.agentId !== "kimi") return [];
     const path = yield* Path.Path;
     const home = yield* HostProcess.HomeDirectory;
-    const kimiHome = environment.KIMI_SHARE_DIR?.trim() || environment.KIMI_CODE_HOME?.trim();
-    return [
-      {
-        dir: path.resolve(
-          kimiHome ? expandHomePath(kimiHome, home) : path.join(home, ".kimi"),
-          "sessions",
-        ),
-        fileName: "wire.jsonl",
-      },
-    ];
+    // Kimi CLI 1.x keeps its history in KIMI_SHARE_DIR or ~/.kimi, Kimi Code 2.x in KIMI_CODE_HOME
+    // or ~/.kimi-code. The settings do not say which of them an instance runs.
+    const configured = [environment.KIMI_SHARE_DIR, environment.KIMI_CODE_HOME].flatMap((value) =>
+      value?.trim() ? [expandHomePath(value.trim(), home)] : [],
+    );
+    const homes =
+      configured.length > 0
+        ? new Set(configured)
+        : [path.join(home, ".kimi"), path.join(home, ".kimi-code")];
+    return Array.from(homes, (kimiHome) => ({
+      dir: path.resolve(kimiHome, "sessions"),
+      fileName: "wire.jsonl",
+    }));
   }),
 };

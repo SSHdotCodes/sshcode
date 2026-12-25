@@ -1,4 +1,4 @@
-import { type RefObject, useLayoutEffect, useState } from "react";
+import { type RefObject, useLayoutEffect, useRef, useState } from "react";
 
 import { type ResizableWidthHandlers, useResizableWidth } from "./useResizableWidth";
 import { observeResize } from "../lib/observeResize";
@@ -63,8 +63,11 @@ function useViewportClampedMaxWidth(
       container === undefined ? undefined : lastContainerWidth,
     ),
   );
+  const askedWidthRef = useRef(maxWidth);
   useLayoutEffect(() => {
     if (typeof window === "undefined") return;
+    // The row attaches after this first runs; until then the last one's width holds.
+    if (container === null) return;
     const row = container ?? (enabled ? hostRef?.current?.parentElement : null) ?? null;
     // Measure before first paint: the persisted width must be clamped against
     // the row on the initial render, not one observer tick later (the panel
@@ -74,7 +77,11 @@ function useViewportClampedMaxWidth(
     const measure = () => {
       const width = row?.clientWidth;
       if (container && width) lastContainerWidth = width;
-      setMaxWidth(getPreviewPanelMaxWidth(window.innerWidth, width));
+      const next = getPreviewPanelMaxWidth(window.innerWidth, width);
+      // Set the same width again and React can still run the whole chat view once more.
+      if (next === askedWidthRef.current) return;
+      askedWidthRef.current = next;
+      setMaxWidth(next);
     };
     measure();
     let frame = 0;

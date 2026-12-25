@@ -400,6 +400,25 @@ export function holdOrderedItems<T>(
   return sorted.map((item) => (keptSet.has(keyOf(item)) ? byKey.get(kept[next++]!)! : item));
 }
 
+/**
+ * A held order with the rows that joined the list since, each behind the row shown above it, so
+ * they stay put too. The same array when nothing joined.
+ */
+export function joinHeldOrder(
+  held: readonly string[],
+  shownKeys: readonly string[],
+): readonly string[] {
+  const known = new Set(held);
+  if (shownKeys.every((key) => known.has(key))) return held;
+  const behind = new Map<string | null, string[]>();
+  let above: string | null = null;
+  for (const key of shownKeys) {
+    if (known.has(key)) above = key;
+    else behind.set(above, [...(behind.get(above) ?? []), key]);
+  }
+  return [...(behind.get(null) ?? []), ...held.flatMap((key) => [key, ...(behind.get(key) ?? [])])];
+}
+
 export interface OrderHoldController {
   readonly beginPointer: () => void;
   readonly endPointer: () => void;

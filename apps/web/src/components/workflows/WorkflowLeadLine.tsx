@@ -83,7 +83,7 @@ export function WorkflowLeadLine({ summary }: { readonly summary: WorkflowLeadSu
   })).filter((group) => group.count > 0);
   return (
     <span
-      role="status"
+      role="img"
       aria-label={workflowLeadLabel(summary)}
       className="flex min-w-0 flex-1 items-center gap-1.5"
     >

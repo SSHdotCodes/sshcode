@@ -53,6 +53,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import { taskReference } from "../orchestration-v2/taskReference.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 
@@ -125,7 +126,11 @@ interface Turn {
 const withDelegatedChild = <E>(
   name: string,
   body: (harness: DelegatedChild) => Effect.Effect<void, E, Scope.Scope>,
-  options: { readonly wakes?: boolean } = {},
+  options: {
+    readonly wakes?: boolean;
+    /** The lead runs on an account of its own. */
+    readonly leadElsewhere?: boolean;
+  } = {},
 ) =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -134,7 +139,9 @@ const withDelegatedChild = <E>(
       let interrupt: (
         input: ProviderAdapter.ProviderAdapterV2InterruptInput,
       ) => Effect.Effect<void> = () => Effect.void;
-      const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+      const adapterFor = (
+        instanceId: ProviderInstanceId,
+      ): ProviderAdapter.ProviderAdapterV2["Service"] => ({
         instanceId,
         driver,
         getCapabilities: () => Effect.succeed(ClaudeProviderCapabilitiesV2),
@@ -209,8 +216,11 @@ const withDelegatedChild = <E>(
               forkThread: () => Effect.die("unused"),
             };
           }),
-      };
-      const layerAdapters = ProviderAdapterRegistry.layerSingle(adapter);
+      });
+      const lead = options.leadElsewhere ? ProviderInstanceId.make("claude_lead") : instanceId;
+      const layerAdapters = ProviderAdapterRegistry.layerFromAdapters(
+        [...new Set([instanceId, lead])].map(adapterFor),
+      );
       const layerOrchestrator = ProviderReplayHarness.layerWithRegistry({ name }, layerAdapters, {
         runEffectWorker: false,
         runContinuationWorker: options.wakes === true,
@@ -281,7 +291,7 @@ const withDelegatedChild = <E>(
           threadId: parentThreadId,
           projectId: ProjectId.make(`project:${name}`),
           title: "Parent",
-          modelSelection,
+          modelSelection: { ...modelSelection, instanceId: lead },
           runtimeMode: "full-access",
           interactionMode: "default",
           branch: null,
@@ -417,7 +427,8 @@ const childReport = (input: {
   }) satisfies ProviderAdapter.ProviderAdapterV2Event;
 
 const runSettled =
-  (runId: RunId, status: "waiting" | "completed") => (event: OrchestrationV2DomainEvent) =>
+  (runId: RunId, status: "waiting" | "completed" | "failed") =>
+  (event: OrchestrationV2DomainEvent) =>
     event.type === "run.updated" && event.payload.id === runId && event.payload.status === status;
 
 /** The parent ends the turn that delegated, and its checkpoint settles the run. */
@@ -734,6 +745,161 @@ it.effect("a cancel after a finished child woke its parent leaves the task compl
         const after = yield* service.taskStatus(scope, task.id);
         assert.equal(after.status, "completed");
         assert.equal(after.workState, "result_available");
+      }),
+    { wakes: true },
+  ),
+);
+
+/** The child's turn ends at a usage limit that resets after `hours`. */
+const endAtLimit = (harness: DelegatedChild, hours: number) =>
+  Effect.gen(function* () {
+    const { child, childTurn, worker, watch } = harness;
+    const now = yield* DateTime.now;
+    const failed = yield* watch(runSettled(child.turn.runId, "failed"));
+    yield* Queue.offer(child.events, {
+      type: "provider_turn.updated",
+      driver,
+      providerTurn: { ...childTurn, status: "failed", completedAt: now },
+    });
+    yield* Queue.offer(child.events, {
+      type: "turn.terminal",
+      driver,
+      providerThreadId: childTurn.providerThreadId,
+      providerTurnId: childTurn.id,
+      runOrdinal: child.turn.runOrdinal,
+      status: "failed",
+      failureItemOrdinal: 10,
+      failure: {
+        class: "usage_limit",
+        resetAt: DateTime.formatIso(DateTime.add(now, { hours })),
+        message: "Plan limit",
+        code: null,
+        retryable: false,
+      },
+      threadDisposition: "reusable",
+    });
+    yield* Fiber.join(failed);
+    yield* worker.drain();
+  });
+
+it.effect(
+  "a lead hears at once of a subagent stopped for days, whatever waits behind the limit",
+  () =>
+    withDelegatedChild(
+      "limit-for-days",
+      (harness) =>
+        Effect.gen(function* () {
+          const { orchestrator, service, scope, task, worker, parentThreadId, turns } = harness;
+          yield* endParentTurn(harness);
+          // The child's own monitor reported while it worked; that turn cannot start before the reset.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("queue-wake"),
+            threadId: task.childThreadId!,
+            messageId: MessageId.make("message:queue-wake"),
+            text: "Tests done",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            notification: {
+              source: { kind: "subagent" },
+              outcome: "completed",
+              summary: "Tests done",
+            },
+            createdBy: "agent",
+            creationSource: "server",
+          });
+          yield* endAtLimit(harness, 72);
+          yield* worker.drain();
+
+          const status = yield* service.taskStatus(scope, task.id);
+          assert.equal(status.status, "failed");
+          assert.equal(status.workState, "result_available");
+          const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+          assert.equal(parent.subagents[0]?.status, "failed");
+          assert.equal(turns.filter((turn) => turn.turn.threadId === parentThreadId).length, 2);
+          // The wake itself stays queued for after the reset.
+          const child = yield* orchestrator.getThreadProjection(task.childThreadId!);
+          assert.deepEqual(
+            child.runs.map((run) => [run.status, run.queueHeld === true]),
+            [
+              ["failed", false],
+              ["queued", false],
+            ],
+          );
+        }),
+      { wakes: true },
+    ),
+);
+
+it.effect("a lead on another account hears once that its subagents wait for the reset", () =>
+  withDelegatedChild(
+    "limit-told-once",
+    (harness) =>
+      Effect.gen(function* () {
+        const { orchestrator, worker, watch, turns, parentThreadId, parentTurn, task } = harness;
+        const secondRunning = yield* watch(
+          (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+        );
+        yield* orchestrator.dispatch({
+          type: "delegated_task.request",
+          commandId: CommandId.make("delegate-second"),
+          parentThreadId,
+          parentRunId: parentTurn.turn.runId,
+          parentNodeId: parentTurn.turn.rootNodeId,
+          task: "Check the tests",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          completionWake: "always",
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(secondRunning);
+        const child = turns.at(-1)!;
+        const childTurn = (yield* orchestrator.getThreadProjection(child.turn.threadId))
+          .providerTurns[0]!;
+        yield* endParentTurn(harness);
+
+        const told = yield* watch(
+          (event) =>
+            event.type === "message.updated" &&
+            event.threadId === parentThreadId &&
+            event.payload.notification !== undefined,
+        );
+        yield* endAtLimit(harness, 5);
+        yield* Fiber.join(told);
+        yield* endAtLimit({ ...harness, child, childTurn }, 5);
+        yield* worker.drain();
+
+        const lead = yield* orchestrator.getThreadProjection(parentThreadId);
+        assert.isTrue(lead.subagents.every((entry) => entry.usageLimitPause !== undefined));
+        const notices = lead.messages.filter((message) => message.notification !== undefined);
+        const { planName, resetAt } = lead.subagents[0]!.usageLimitPause!;
+        assert.deepEqual(
+          notices.map((message) => message.text),
+          [
+            `Subagent "Review the change" (${taskReference(task.id)}): ${planName} is out of usage until ${resetAt}. Subagents on it go on by themselves after that.`,
+          ],
+        );
+        // The lead takes a turn on it at once.
+        assert.equal(turns.at(-1)!.turn.threadId, parentThreadId);
+      }),
+    { wakes: true, leadElsewhere: true },
+  ),
+);
+
+it.effect("a lead that is out of usage itself gets no message about its subagent's wait", () =>
+  withDelegatedChild(
+    "limit-shared",
+    (harness) =>
+      Effect.gen(function* () {
+        yield* endParentTurn(harness);
+        yield* endAtLimit(harness, 5);
+        yield* harness.worker.drain();
+        const lead = yield* harness.orchestrator.getThreadProjection(harness.parentThreadId);
+        assert.isDefined(lead.subagents[0]?.usageLimitPause);
+        assert.equal(lead.runs.length, 1);
       }),
     { wakes: true },
   ),

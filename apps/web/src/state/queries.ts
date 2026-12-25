@@ -1,3 +1,4 @@
+import { failureMessage } from "@t3tools/client-runtime/errors";
 import { useAtomValue } from "@effect/atom-react";
 import {
   type CheckpointDiffTarget,
@@ -46,6 +47,10 @@ const EMPTY_PROJECT_ENTRIES: ReadonlyArray<ProjectEntry> = [];
 const EMPTY_CONTENT_MATCHES: ReadonlyArray<ProjectContentMatch> = [];
 const INITIAL_BRANCH_CURSORS = [undefined] as const;
 const EMPTY_THREAD_SEARCH_MATCHES: ReadonlyArray<EnvironmentThreadSearchMatch> = Object.freeze([]);
+const NO_THREAD_SEARCH: {
+  readonly matches: ReadonlyArray<EnvironmentThreadSearchMatch>;
+  readonly query: string;
+} = Object.freeze({ matches: EMPTY_THREAD_SEARCH_MATCHES, query: "" });
 const EMPTY_THREAD_SEARCH_ATOM = Atom.make<ThreadSearchResultsState>({
   matches: EMPTY_THREAD_SEARCH_MATCHES,
   isLoading: false,
@@ -87,7 +92,7 @@ export function useThreadSearch(
   query: string,
 ): {
   readonly matches: ReadonlyArray<EnvironmentThreadSearchMatch>;
-  /** The settled query `matches` came from; it only changes when results do. */
+  /** The query `matches` came from; it only changes when results do. */
   readonly query: string;
   readonly failed: boolean;
   readonly isPending: boolean;
@@ -105,11 +110,19 @@ export function useThreadSearch(
     searchKey === null ? EMPTY_THREAD_SEARCH_ATOM : threadSearchResultsAtom(searchKey),
   );
   const isDebouncing = canSearch && normalizedQuery !== debouncedQuery;
+  // The last answer stays while the next letter is typed and searched, as on the phone. Without it
+  // every row found by message text went away and came back with each key.
+  const [last, setLast] = useState(NO_THREAD_SEARCH);
+  const answered = settledQuery !== null && (!result.isLoading || result.matches.length > 0);
+  let shown = canSearch ? last : NO_THREAD_SEARCH;
+  if (answered && (last.matches !== result.matches || last.query !== settledQuery))
+    shown = { matches: result.matches, query: settledQuery };
+  if (shown !== last) setLast(shown);
   return {
     failed: settledQuery !== null && !result.isLoading && result.failed,
     pagination: result.pagination,
-    matches: isDebouncing ? EMPTY_THREAD_SEARCH_MATCHES : result.matches,
-    query: settledQuery ?? "",
+    matches: shown.matches,
+    query: shown.query,
     isPending: canSearch && (isDebouncing || result.isLoading),
   };
 }
@@ -179,12 +192,7 @@ export function usePaginatedBranches(target: VcsRefTarget) {
   const isFetchingNextPage = isPaginatedBranchesNextPagePending(results);
   const error =
     failed?._tag === "Failure"
-      ? (() => {
-          const cause = Cause.squash(failed.cause);
-          return cause instanceof Error && cause.message.trim().length > 0
-            ? cause.message
-            : "Failed to load branches.";
-        })()
+      ? failureMessage(Cause.squash(failed.cause), "Could not load the branches.")
       : null;
   const refresh = useCallback(() => {
     const firstPage = pageAtoms[0];
@@ -197,6 +205,12 @@ export function usePaginatedBranches(target: VcsRefTarget) {
     if (targetKey === null || data?.nextCursor === null || data?.nextCursor === undefined) {
       return;
     }
+    // The page asked for last did not arrive: ask for it once more.
+    const lastPage = pageAtoms.at(-1);
+    if (lastPage !== undefined && results.at(-1)?._tag === "Failure") {
+      appAtomRegistry.refresh(lastPage);
+      return;
+    }
     setPagination((current) => {
       const currentCursors =
         current.targetKey === targetKey ? current.cursors : INITIAL_BRANCH_CURSORS;
@@ -204,7 +218,7 @@ export function usePaginatedBranches(target: VcsRefTarget) {
         ? { targetKey, cursors: currentCursors }
         : { targetKey, cursors: [...currentCursors, data.nextCursor!] };
     });
-  }, [data?.nextCursor, targetKey]);
+  }, [data?.nextCursor, pageAtoms, results, targetKey]);
 
   return {
     data,

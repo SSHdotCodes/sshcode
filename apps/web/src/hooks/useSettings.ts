@@ -1,3 +1,4 @@
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 /**
  * Environment-scoped settings hooks.
  *
@@ -64,7 +65,11 @@ import {
   serverEnvironment,
 } from "~/state/server";
 import { useEnvironments, usePrimaryEnvironment } from "~/state/environments";
-import { pendingSettingsAtom, withPendingSettings } from "~/state/pendingSettings";
+import {
+  pendingSettingsAtom,
+  saveShowingPending,
+  withPendingSettings,
+} from "~/state/pendingSettings";
 import { toastCommandFailure } from "~/state/commandFailureToast";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useSaveServerSettings } from "./usePendingSettings";
@@ -212,6 +217,29 @@ function enqueueClientSettingsPersistence<A>(work: () => Promise<A>): Promise<A>
   return result;
 }
 
+const UNSAVED_CLIENT_SETTINGS_TOAST_ID = "client-settings-not-saved";
+let clientSettingsUnsaved = false;
+
+/** One notice however many changes fail, such as every step of a slider on a full disk. */
+function noteClientSettingsUnsaved(shown: boolean): void {
+  clientSettingsUnsaved = true;
+  toastManager.add({
+    id: UNSAVED_CLIENT_SETTINGS_TOAST_ID,
+    type: "error",
+    title: "Setting not saved",
+    description: shown
+      ? "This device could not store it, so it is lost when SSHCode restarts. Check that the disk has free space, then change it again."
+      : "This device's saved settings could not be read, so nothing was changed. Try again.",
+  });
+}
+
+/** Every save writes all settings, so the first one that works also stores the ones that failed. */
+function noteClientSettingsSaved(): void {
+  if (!clientSettingsUnsaved) return;
+  clientSettingsUnsaved = false;
+  toastManager.close(UNSAVED_CLIENT_SETTINGS_TOAST_ID);
+}
+
 export function persistClientSettingsPatch(
   patch: ClientSettingsPatch,
   persist: (settings: ClientSettings) => Promise<void> = defaultClientSettingsPersistence,
@@ -226,6 +254,7 @@ export function persistClientSettingsPatch(
     replaceClientSettingsSnapshot({ ...getClientSettingsSnapshot(), ...patch });
     shareClientSettings(patch);
   }
+  let shown = !deferPatch;
   return enqueueClientSettingsPersistence(async () => {
     if (deferPatch) {
       try {
@@ -234,12 +263,15 @@ export function persistClientSettingsPatch(
         }
         replaceClientSettingsSnapshot({ ...getClientSettingsSnapshot(), ...patch });
         shareClientSettings(patch);
+        shown = true;
       } finally {
         deferredClientSettingsPatchCount -= 1;
       }
     }
     await persist(getClientSettingsSnapshot());
+    noteClientSettingsSaved();
   }).catch((error) => {
+    noteClientSettingsUnsaved(shown);
     console.error(`${CLIENT_SETTINGS_PERSISTENCE_ERROR_SCOPE} persist failed`, {
       operation: "persist",
       ...safeErrorLogAttributes(error),
@@ -265,6 +297,7 @@ export async function persistClientSettingsUpdate(
       const current = getClientSettingsSnapshot();
       const next = update(current);
       await persist(next);
+      noteClientSettingsSaved();
       if (getClientSettingsSnapshot() === current) {
         replaceClientSettingsSnapshot(next);
         shareClientSettings(
@@ -311,6 +344,11 @@ function splitPatch(patch: UnifiedSettingsPatch): {
  */
 export function getClientSettings(): ClientSettings {
   return getClientSettingsSnapshot();
+}
+
+/** Whether `getClientSettings` already returns what was saved, not the defaults. */
+export function clientSettingsHydrated(): boolean {
+  return getClientSettingsHydratedSnapshot();
 }
 
 /**
@@ -381,7 +419,15 @@ export function useSetAutoModelEnabled() {
         ) {
           void persist({ environmentId, input: { patch: { autoModelEnabled: enabled } } }).then(
             (result) =>
-              toastCommandFailure(result, `Auto was not saved on ${config.environment.label}`),
+              toastCommandFailure(
+                result,
+                `Auto was not saved on ${privacyLabel(
+                  getClientSettings().screenRecordingPrivacy,
+                  "Computer",
+                  environmentId,
+                  config.environment.label,
+                )}`,
+              ),
           );
         }
       }
@@ -649,18 +695,41 @@ export function useEnvironmentSettings<T = UnifiedSettings>(
   return useMergedSettings(serverSettings ?? DEFAULT_SERVER_SETTINGS, selector);
 }
 
-/** Atomically mutate one provider instance against the server's latest settings snapshot. */
+/**
+ * Atomically mutate one provider instance against the server's latest settings snapshot. An
+ * instance is saved whole, so an edit shows at once: the next one then includes it.
+ */
 export function usePersistEnvironmentProviderInstanceMutation(environmentId: EnvironmentId) {
+  const registry = use(RegistryContext);
   const mutateProviderInstance = useAtomCommand(serverEnvironment.mutateProviderInstance, {
     reportFailure: false,
   });
   return useCallback(
-    (providerInstanceMutation: ProviderInstanceMutation, patch: ServerSettingsPatch = {}) =>
-      mutateProviderInstance({
+    (providerInstanceMutation: ProviderInstanceMutation, patch: ServerSettingsPatch = {}) => {
+      const save = () =>
+        mutateProviderInstance({
+          environmentId,
+          input: { patch, providerInstanceMutation },
+        });
+      const settings = registry.get(shownServerSettingsAtom(environmentId));
+      // The dialog that adds an instance shows its own progress.
+      if (settings === null || providerInstanceMutation.operation === "create") return save();
+      const { instanceId } = providerInstanceMutation;
+      const providerInstances = { ...settings.providerInstances };
+      if (providerInstanceMutation.operation === "remove") delete providerInstances[instanceId];
+      else providerInstances[instanceId] = providerInstanceMutation.instance;
+      return saveShowingPending(registry, {
         environmentId,
-        input: { patch, providerInstanceMutation },
-      }),
-    [environmentId, mutateProviderInstance],
+        patch: { ...patch, providerInstances },
+        settingsAtom: serverEnvironment.settingsValueAtom(environmentId),
+        save,
+        // The server hides keys and tidies the instance, so compare with its own answer.
+        isShown: (current, saved) =>
+          JSON.stringify(current.providerInstances[instanceId]) ===
+          JSON.stringify(saved.value.providerInstances[instanceId]),
+      });
+    },
+    [environmentId, mutateProviderInstance, registry],
   );
 }
 
@@ -718,6 +787,19 @@ export function useSharedSettingsSyncTargetIds(
   return useAtomValue(writableTargetsAtom);
 }
 
+/** The computer's name for a message, or its stand-in while names are hidden. */
+function shownComputerName(
+  environments: ReadonlyArray<{ readonly environmentId: EnvironmentId; readonly label: string }>,
+  environmentId: EnvironmentId,
+): string {
+  return privacyLabel(
+    getClientSettings().screenRecordingPrivacy,
+    "Computer",
+    environmentId,
+    environments.find((target) => target.environmentId === environmentId)?.label ?? environmentId,
+  );
+}
+
 /**
  * Returns an updater that routes each key to the correct backing store.
  *
@@ -736,9 +818,7 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
     async (request: Parameters<typeof persist>[0]) => {
       const result = await persist(request);
       if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-        const label =
-          environments.find((environment) => environment.environmentId === request.environmentId)
-            ?.label ?? request.environmentId;
+        const label = shownComputerName(environments, request.environmentId);
         const error = squashAtomCommandFailure(result);
         toastManager.add({
           type: "error",
@@ -764,7 +844,7 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
         toastManager.add({
           type: "warning",
           title: "Setting not saved",
-          description: `This connection lacks permission to change settings on ${environments.find((target) => target.environmentId === environmentId)?.label ?? "the selected computer"}.`,
+          description: `This connection lacks permission to change settings on ${environments.some((target) => target.environmentId === environmentId) ? shownComputerName(environments, environmentId) : "the selected computer"}.`,
         });
       }
       if (Object.keys(serverPatch).length > 0 && canWriteServerPatch) {
@@ -813,7 +893,7 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
                 readEnvironmentScope(targetId, scope),
               )
             ) {
-              deniedLabels.push(target?.label ?? targetId);
+              deniedLabels.push(shownComputerName(environments, targetId));
               continue;
             }
             writes.push({
@@ -832,9 +912,7 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
           } else {
             void Promise.all(
               writes.map(async (request) => ({
-                label:
-                  environments.find((target) => target.environmentId === request.environmentId)
-                    ?.label ?? request.environmentId,
+                label: shownComputerName(environments, request.environmentId),
                 result: await persist(request),
               })),
             ).then((outcomes) => {
@@ -892,6 +970,7 @@ export function __resetClientSettingsPersistenceForTests(): void {
   clientSettingsHydrationPromise = null;
   clientSettingsPersistenceQueue = Promise.resolve();
   deferredClientSettingsPatchCount = 0;
+  clientSettingsUnsaved = false;
   clientSettingsListeners.clear();
   clientSettingsHydrationListeners.clear();
 }

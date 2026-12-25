@@ -146,14 +146,9 @@ describe("generation formatting", () => {
   });
 
   it("compacts token counts", () => {
-    expect([950, 1_000, 9_820, 12_400, 98_000, 1_240_000].map(formatGenerationTokens)).toEqual([
-      "950",
-      "1K",
-      "9.8K",
-      "12K",
-      "98K",
-      "1.2M",
-    ]);
+    expect(
+      [950, 1_000, 9_820, 12_400, 98_000, 999_700, 1_240_000].map(formatGenerationTokens),
+    ).toEqual(["950", "1K", "9.8K", "12K", "98K", "1M", "1.2M"]);
   });
 
   it("writes the tooltip lines", () => {

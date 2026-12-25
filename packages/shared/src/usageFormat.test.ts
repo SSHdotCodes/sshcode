@@ -8,6 +8,7 @@ import {
   formatHourShort,
   formatPercent,
   formatRelativeHourShort,
+  formatTokens,
   makeWindow,
   threadUsageRows,
 } from "./usageFormat.ts";
@@ -20,6 +21,14 @@ describe("formatPercent", () => {
     expect(formatPercent(0.001)).toBe("0.1%");
     expect(formatPercent(0.023)).toBe("2.3%");
     expect(formatPercent(0.00004, 2)).toBe("<0.01%");
+  });
+});
+
+describe("formatTokens", () => {
+  it("moves to the next unit instead of writing 1000 of the smaller one", () => {
+    expect(
+      [999, 999_499, 999_500, 1_000_000, 999_600_000, 999_700_000_000].map(formatTokens),
+    ).toEqual(["999", "999K", "1M", "1M", "1B", "1T"]);
   });
 });
 
@@ -172,6 +181,19 @@ describe("threadUsageRows", () => {
       value: "2 runs · 12.5K tokens",
       details: ["qa-balanced 2 runs · 12.5K tokens"],
     });
+
+    const [compactRow] = threadUsageRows(
+      {
+        ...singleRun,
+        compactions: { count: 1, summarizedTokens: 0, unknownSizes: 1, last: null },
+      },
+      ThreadId.make("t-1"),
+      () => "12:00 PM",
+    );
+    expect(compactRow?.details).toEqual([
+      "1 compaction · input sizes unavailable",
+      "1 compaction has no reported input size.",
+    ]);
 
     const [updatingRow] = threadUsageRows(
       { ...multiRun, refreshing: true },

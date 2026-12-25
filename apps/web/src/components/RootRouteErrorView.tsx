@@ -1,14 +1,16 @@
+import { failureMessage } from "@t3tools/client-runtime/errors";
 import { type ErrorComponentProps, useLocation, useRouter } from "@tanstack/react-router";
 import { Check, Copy } from "lucide";
 import { useEffect, useMemo } from "react";
 
 import { MorphIcon } from "~/components/MorphIcon";
-import { APP_DISPLAY_NAME, APP_VERSION } from "../branding";
+import { APP_DISPLAY_NAME } from "../branding";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useServerTrouble } from "../hooks/useServerTrouble";
 import { isServerUnreachableError, nextServerRetryDelayMs } from "../lib/serverRetry";
 import { serverTroubleAction } from "../lib/serverTrouble";
 import { cn } from "../lib/utils";
+import { errorReport } from "./rootRouteErrorReport";
 import { Button } from "./ui/button";
 import { StandalonePage, StandalonePageHeader } from "./ui/standalone-page";
 
@@ -51,12 +53,12 @@ export function RootRouteErrorView({ error }: ErrorComponentProps) {
     <StandalonePage tone="error">
       <StandalonePageHeader
         eyebrow={APP_DISPLAY_NAME}
-        title={trouble?.title ?? "Something went wrong."}
+        title={
+          trouble?.title ??
+          (retriesOnItsOwn ? "This computer doesn't answer" : "Something went wrong")
+        }
         description={
-          trouble?.detail ??
-          (retriesOnItsOwn
-            ? `${message} Trying again on its own until the server answers.`
-            : message)
+          trouble?.detail ?? (retriesOnItsOwn ? "This page opens by itself once it does." : message)
         }
       />
 
@@ -92,53 +94,12 @@ function CopyErrorButton({ report }: { report: string }) {
   );
 }
 
+const PAGE_FAILED =
+  "This page could not be shown. Try again, or reload the app. The report below has the details.";
+
+/** SSHCode's own errors carry a sentence for a person. What any other error says is in the report. */
 function errorMessage(error: unknown): string {
-  if (error instanceof Error && error.message.trim().length > 0) {
-    return error.message;
-  }
-
-  if (typeof error === "string" && error.trim().length > 0) {
-    return error;
-  }
-
-  return "An unexpected router error occurred.";
-}
-
-function errorDetails(error: unknown): string {
-  if (error instanceof Error) {
-    return error.stack ?? error.message;
-  }
-
-  if (typeof error === "string") {
-    return error;
-  }
-
-  try {
-    return JSON.stringify(error, null, 2);
-  } catch {
-    return "No additional error details are available.";
-  }
-}
-
-const MAX_ERROR_CAUSE_DEPTH = 5;
-
-/**
- * Full error text for bug reports: app build, page path, time, then the stack
- * and any cause chain. Takes the pathname only so tokens in the query never
- * land on the clipboard.
- */
-function errorReport(error: unknown, pathname: string): string {
-  const lines = [
-    `${APP_DISPLAY_NAME} ${APP_VERSION}`,
-    `Path: ${pathname}`,
-    `Time: ${new Date().toISOString()}`,
-    "",
-    errorDetails(error),
-  ];
-  let cause = error instanceof Error ? error.cause : undefined;
-  for (let depth = 0; cause !== undefined && depth < MAX_ERROR_CAUSE_DEPTH; depth += 1) {
-    lines.push("", "Caused by:", errorDetails(cause));
-    cause = cause instanceof Error ? cause.cause : undefined;
-  }
-  return lines.join("\n");
+  return typeof error === "object" && error !== null && "_tag" in error
+    ? failureMessage(error, PAGE_FAILED)
+    : PAGE_FAILED;
 }

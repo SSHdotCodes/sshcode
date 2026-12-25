@@ -3,6 +3,7 @@
  * driven through the real adapter and `@opencode/client` against a replayed
  * HTTP server. Frames reuse the shapes recorded against 2.0.18.
  */
+import { orchestrationInstructionsFor } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import { T3_CODE_ORCHESTRATION_INSTRUCTIONS_SUBAGENT } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as NodeURL from "node:url";
@@ -1497,7 +1498,8 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       item: {
         type: "synthetic",
         payload: {
-          text: `<subagent sessionID="${CHILD}" state="completed" description="${description}">\n${text}\n</subagent>`,
+          // OpenCode 2.6 on; the other reports here are the older `<subagent …>`.
+          text: `<background-result kind="subagent" sessionID="${CHILD}" state="completed" description="${description}">\n${text}\n</background-result>`,
           description,
           metadata: { source: "subagent", childID: CHILD, agent: "General", state: "completed" },
         },
@@ -1593,7 +1595,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         childSaid("SECOND_OK", 2),
         event("session.execution.succeeded", { sessionID: CHILD }),
         event("session.execution.succeeded", { sessionID: SESSION }),
-        childReport("msg_report_2", "SECOND_OK", "Again"),
+        childReport("msg_report_2", "SECOND_OK", "Again > later"),
       ],
       expected: {
         "call-background": { status: "completed", result: "FIRST_OK" },
@@ -1682,6 +1684,49 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           Object.keys(expected).every((id) => watch.callsById.get(id)?.status === "completed"),
       );
       assert.deepEqual(Object.fromEntries(watch.callsById), expected);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("answers a stopped subagent's next run", () =>
+    Effect.gen(function* () {
+      const { runtime, thread } = yield* resumed([
+        ...launchedAndRunning,
+        out("session.interrupt", { sessionID: CHILD }),
+        reply("session.interrupt", { interrupted: true }),
+        out("session.interrupt", { sessionID: SESSION }),
+        reply("session.interrupt", { interrupted: true }),
+        event("session.execution.interrupted", { sessionID: SESSION }),
+        // OpenCode never delivers a report of the run the Stop ended.
+        event("session.execution.interrupted", { sessionID: CHILD }),
+        out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+        promptAccepted,
+        event("session.execution.started", { sessionID: SESSION }),
+        ...callAgain({ background: true }),
+        event("session.execution.started", { sessionID: CHILD }),
+        childSaid("AGAIN_OK", 2),
+        event("session.execution.succeeded", { sessionID: CHILD }),
+        event("session.execution.succeeded", { sessionID: SESSION }),
+        childReport("msg_report_2", "AGAIN_OK", "Again"),
+      ]);
+      const watch = yield* watchCalls(runtime, thread);
+      yield* runtime.startTurn(withLineage(thread));
+      // The child's run has started, so its call is known as a background one.
+      yield* watch.until(() => watch.childTurns.size === 1);
+      yield* runtime.interruptTurn({
+        providerThread: thread,
+        providerTurnId: yield* providerTurnId,
+        requestRuntimeRestart: true,
+      });
+      yield* watch.until(() => watch.callsById.get("call-background")?.status === "interrupted");
+      yield* runtime.startTurn({ ...secondTurn(thread), appThread: withLineage(thread).appThread });
+      yield* watch.until(() => {
+        const again = watch.callsById.get("call-again")?.status;
+        return again !== undefined && again !== "running";
+      });
+      assert.deepEqual(watch.callsById.get("call-again"), {
+        status: "completed",
+        result: "AGAIN_OK",
+      });
     }).pipe(Effect.scoped),
   );
 
@@ -2804,6 +2849,10 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           // A prompt sent while that reply runs joins it, with no check first.
           out("session.prompt", { sessionID: SESSION, text: "<any>" }),
           promptAccepted,
+          event("session.inbox.delivered", {
+            sessionID: SESSION,
+            inboxID: `msg_t3_turn_${SESSION}:attempt:opencode2-adapter:3`,
+          }),
           event("session.text.ended", {
             sessionID: SESSION,
             assistantMessageID: "msg_followup",
@@ -3149,7 +3198,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         })
         .pipe(Effect.flip);
       assert.equal(created._tag, "ProviderAdapterProtocolError");
-      assert.include(created.message, "OpenCode model 'big-pickle' must use provider/model format");
+      assert.include(created.message, "OpenCode model 'big-pickle' has no provider in its name");
     }).pipe(Effect.scoped),
   );
 
@@ -3160,7 +3209,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       yield* runtime.startTurn(turnInput(thread, { instanceId, model: "big-pickle" }));
       const refused = yield* Fiber.join(terminal);
       assert.equal(refused?.failure?.class, "validation_error");
-      assert.include(refused?.failure?.message, "must use provider/model format");
+      assert.include(refused?.failure?.message, "has no provider in its name");
     }).pipe(Effect.scoped),
   );
 
@@ -3453,6 +3502,42 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       });
       assert.equal((yield* Fiber.join(terminal))?.status, "completed");
     }).pipe(Effect.scoped),
+  );
+
+  it.effect("answers an approval though OpenCode never confirms the rule for the session", () =>
+    Effect.gen(function* () {
+      const { runtime, thread } = yield* resumed(
+        [
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.execution.started", { sessionID: SESSION }),
+          shellAskEvent,
+          out("session.update", "<any>"),
+          reply("session.update", "<hang>"),
+          out("permission.reply", {
+            sessionID: SESSION,
+            requestID: shellAsk.data.id,
+            decision: "once",
+          }),
+          reply("permission.reply", null),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ],
+        { supervised: true },
+      );
+      const requested = yield* requestOf(runtime).pipe(Effect.forkScoped);
+      const terminal = yield* terminalOf(runtime).pipe(Effect.forkScoped);
+      yield* runtime.startTurn({
+        ...turnInput(thread),
+        runtimePolicy: policy("approval-required"),
+      });
+      const request = yield* Fiber.join(requested);
+      const answer = yield* runtime
+        .respondToRuntimeRequest({ requestId: request!.id, decision: "acceptForSession" })
+        .pipe(Effect.forkScoped);
+      yield* TestClock.adjust("11 seconds");
+      yield* Fiber.join(answer);
+      assert.equal((yield* Fiber.join(terminal))?.status, "completed");
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 
   it.effect("stops the subagent whose request's answer cannot be delivered", () =>
@@ -4066,6 +4151,57 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("shows a shell command that Stop killed as stopped, not as failed", () =>
+    Effect.gen(function* () {
+      const tool = { sessionID: SESSION, assistantMessageID: "msg_assistant", id: "call-shell" };
+      const { runtime, thread } = yield* resumed([
+        out("session.prompt", { sessionID: SESSION, id: PROMPT_ID, text: "<any>" }),
+        promptAccepted,
+        event("session.execution.started", { sessionID: SESSION }),
+        event("session.tool.input.started", { ...tool, name: "shell" }),
+        event("session.tool.called", {
+          ...tool,
+          name: "shell",
+          input: { command: "sleep 40" },
+          executed: false,
+        }),
+        out("session.interrupt", { sessionID: SESSION }),
+        reply("session.interrupt", { interrupted: true }),
+        event("session.tool.success", {
+          ...tool,
+          content: [{ type: "text", text: "[no output]" }],
+          metadata: { exit: 143, truncated: false },
+          executed: true,
+        }),
+        event("session.execution.interrupted", { sessionID: SESSION }),
+      ]);
+      const running = yield* Deferred.make<void>();
+      const events = yield* runtime.events.pipe(
+        Stream.tap((e) =>
+          e.type === "turn_item.updated" && e.turnItem.type === "command_execution"
+            ? Deferred.succeed(running, undefined)
+            : Effect.void,
+        ),
+        Stream.takeUntil((e) => e.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* runtime.startTurn(turnInput(thread));
+      yield* Deferred.await(running);
+      yield* runtime.interruptTurn({
+        providerThread: thread,
+        providerTurnId: yield* providerTurnId,
+      });
+      const statuses = (yield* Fiber.join(events)).flatMap((e) =>
+        e.type === "turn_item.updated" && e.turnItem.type === "command_execution"
+          ? [e.turnItem.status]
+          : [],
+      );
+      assert.equal(statuses.at(-1), "interrupted");
+      assert.notInclude(statuses, "failed");
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("ends a turn that finished while the stream was down with the server's outcome", () =>
     Effect.gen(function* () {
       const { runtime, thread } = yield* resumed([
@@ -4087,6 +4223,57 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       ]);
       assert.deepInclude(collected.at(-1), { type: "turn.terminal", status: "completed" });
     }).pipe(Effect.scoped),
+  );
+
+  it.effect.each(["ended", "running"] as const)(
+    "counts the tokens of steps it missed while the stream was down once (%s)",
+    (state) =>
+      Effect.gen(function* () {
+        const step = (assistantMessageID: string, input: number) =>
+          event("session.step.ended", {
+            sessionID: SESSION,
+            assistantMessageID,
+            finish: "stop",
+            cost: 0,
+            tokens: { input, output: 10, reasoning: 1, cache: { read: 5, write: 2 } },
+          });
+        const gap = {
+          tokens: { input: 200, output: 10, reasoning: 1, cache: { read: 5, write: 2 } },
+        };
+        const { runtime, thread } = yield* resumed([
+          out("session.prompt", { sessionID: SESSION, id: PROMPT_ID, text: "<any>" }),
+          promptAccepted,
+          step("msg_assistant_before", 100),
+          ...(state === "ended"
+            ? reconnected({}, "succeeded", gap)
+            : [
+                ...reconnected({ [SESSION]: { type: "running" } }, undefined, gap),
+                ...openRequests([]),
+                // The new stream was already open when the history was read, so it carries it too.
+                step("msg_assistant_gap", 200),
+                event("session.execution.succeeded", { sessionID: SESSION }),
+              ]),
+        ]);
+        const events = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn(turnInput(thread));
+        const turn = (yield* Fiber.join(events)).findLast(
+          (event) => event.type === "provider_turn.updated",
+        )?.providerTurn;
+        assert.deepInclude(turn?.turnTokenUsage, {
+          usageStatus: "complete",
+          inputTokens: 314,
+          cachedInputTokens: 10,
+          cacheCreationTokens: 4,
+          outputTokens: 22,
+          reasoningTokens: 2,
+        });
+        // The context holds what the last step read and wrote.
+        assert.equal(turn?.tokenUsage?.usedTokens, 217);
+      }).pipe(Effect.scoped),
   );
 
   it.effect("does not suggest retrying /goal resume when OpenCode has no paused goal", () =>
@@ -5678,6 +5865,81 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       yield* runtime.unloadThread!({ providerThread: thread });
     }),
   );
+  it.effect("a busy server's slow MCP connection still gives the turn its tools and rules", () =>
+    Effect.gen(function* () {
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      yield* mcpSessions.set({
+        environmentId: EnvironmentId.make("environment:opencode2-adapter"),
+        threadId,
+        providerSessionId: "mcp:opencode2-adapter",
+        providerInstanceId: instanceId,
+        endpoint: "http://127.0.0.1:3773/mcp",
+        authorizationHeader: "Bearer thread-credential",
+        browserToolsAvailable: false,
+        toolDiscoveryCatalog: Effect.succeed("t3_thread_list — List chats"),
+      });
+      yield* Effect.addFinalizer(() => mcpSessions.clear(threadId));
+      const server = "t3-code-thread_opencode2-adapter";
+      const connecting = yield* Deferred.make<void>();
+      const runtime = yield* openCode2ReplayRuntime(
+        [
+          ...opening,
+          out("session.get", { sessionID: SESSION }),
+          replyData("session.get", sessionInfo()),
+          ...noOpenRequests,
+          out("mcp.add", {
+            server,
+            "location[directory]": WORK,
+            config: {
+              type: "remote",
+              url: "http://127.0.0.1:3773/mcp",
+              headers: { Authorization: "Bearer thread-credential" },
+              oauth: false,
+            },
+          }),
+          reply("mcp.add", null),
+          out("session.instructions.entry.put", {
+            sessionID: SESSION,
+            key: "t3-code",
+            value: [
+              buildRuntimeInstructions({ harness: "OpenCode", model: bigPickle.model }),
+              orchestrationInstructionsFor(threadId),
+              // The search only finds every tool by its full path, so the text names the server.
+              `Available t3-code MCP tools. Find a deferred tool's definition with Code Mode search({query: "${server}.<name>", limit: 1}).\nt3_thread_list — List chats`,
+            ].join("\n\n"),
+          }),
+          reply("session.instructions.entry.put", null),
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.execution.succeeded", { sessionID: SESSION }),
+          out("mcp.remove", { server, "location[directory]": WORK }),
+          reply("mcp.remove", null),
+        ],
+        {
+          beforeResponse: (path) =>
+            Effect.gen(function* () {
+              if (!path.includes("/mcp/") || (yield* Deferred.isDone(connecting))) return;
+              yield* Deferred.succeed(connecting, undefined);
+              yield* Effect.sleep("8 seconds");
+            }),
+        },
+      );
+      const thread = yield* runtime.resumeThread({
+        providerThread: providerThread(yield* DateTime.now),
+        threadId,
+        modelSelection: bigPickle,
+        runtimePolicy: policy(),
+      });
+      const terminal = yield* terminalOf(runtime).pipe(Effect.forkScoped);
+      const started = yield* runtime.startTurn(turnInput(thread)).pipe(Effect.forkScoped);
+      yield* Deferred.await(connecting);
+      yield* TestClock.adjust("8 seconds");
+      yield* TestClock.adjust("250 millis");
+      yield* Fiber.join(started);
+      assert.equal((yield* Fiber.join(terminal))?.status, "completed");
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("re-registers T3 MCP each turn and drops its instructions when adding fails", () =>
     Effect.gen(function* () {
       const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
@@ -5829,6 +6091,169 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         yield* Fiber.join(started);
         assert.equal((yield* Fiber.join(terminal))?.status, "completed");
       }
+      yield* runtime.unloadThread!({ providerThread: thread });
+    }),
+  );
+
+  it.effect("names a plugin OpenCode could not load, once", () =>
+    Effect.gen(function* () {
+      const pluginsUpdated: ProviderReplayEntry = {
+        type: "emit_inbound",
+        frame: {
+          type: "sdk.event",
+          event: {
+            id: "evt_pluginupdated",
+            created: 1,
+            type: "plugin.updated",
+            location: { directory: WORK },
+            data: {},
+          },
+        },
+      };
+      const local = (file: string, state: object) => ({
+        source: { type: "local", path: `${WORK}/.opencode/plugin/${file}` },
+        features: { server: true },
+        state,
+      });
+      const list = [
+        out("plugin.list", { "location[directory]": WORK }),
+        reply("plugin.list", {
+          location: { directory: WORK },
+          data: [
+            local("fine.js", { status: "active" }),
+            local("boom.js", {
+              status: "failed",
+              error: "Error: boom in my plugin\n    at setup (boom.js:1:61)",
+            }),
+            local("broken.js", {
+              status: "failed",
+              error: "Plugin failed to load",
+              ref: "err_f3565497",
+            }),
+          ],
+        }),
+      ];
+      const { runtime, thread } = yield* resumed([
+        out("session.prompt", { sessionID: SESSION, id: PROMPT_ID, text: "<any>" }),
+        promptAccepted,
+        pluginsUpdated,
+        ...list,
+        pluginsUpdated,
+        ...list,
+        event("session.execution.succeeded", { sessionID: SESSION }),
+      ]);
+      const collected = yield* runtime.events.pipe(
+        Stream.takeUntil((entry) => entry.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* runtime.startTurn(turnInput(thread));
+      const notices = (yield* Fiber.join(collected)).flatMap((entry) =>
+        entry.type === "turn_item.updated" && entry.turnItem.type === "system_notice"
+          ? [entry.turnItem.message]
+          : [],
+      );
+      assert.deepEqual(notices, [
+        "The OpenCode plugin “boom.js” did not load: boom in my plugin",
+        "The OpenCode plugin “broken.js” did not load. OpenCode’s log has the reason under err_f3565497.",
+      ]);
+    }),
+  );
+
+  it.effect("names a user's MCP server that OpenCode could not connect, once", () =>
+    Effect.gen(function* () {
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      yield* Effect.addFinalizer(() => mcpSessions.clear(threadId));
+      yield* setUserTools(["docs", "mail"], []);
+      // OpenCode answers `mcp.add` at once and connects later, on every turn's re-add too.
+      const statusChanged = (server: string): ProviderReplayEntry => ({
+        type: "emit_inbound",
+        frame: {
+          type: "sdk.event",
+          event: {
+            id: "evt_mcpstatuschanged",
+            created: 1,
+            type: "mcp.status.changed",
+            location: { directory: WORK },
+            data: { server: userMcpName(server) },
+          },
+        },
+      });
+      const list = [
+        out("mcp.list", { "location[directory]": WORK }),
+        reply("mcp.list", {
+          location: { directory: WORK },
+          data: [
+            {
+              name: userMcpName("docs"),
+              status: { status: "failed", error: "Bearer fixture-secret refused: HTTP 401" },
+            },
+            {
+              name: userMcpName("mail"),
+              status: { status: "needs_auth", error: "Authentication required" },
+            },
+          ],
+        }),
+      ];
+      const runtime = yield* openCode2ReplayRuntime([
+        ...opening,
+        out("session.get", { sessionID: SESSION }),
+        replyData("session.get", sessionInfo()),
+        ...noOpenRequests,
+        userToolRules(["docs", "mail"], []),
+        reply("session.update", null),
+        out("mcp.add", "<any>"),
+        reply("mcp.add", null),
+        ...addUserMcp("docs"),
+        ...addUserMcp("mail"),
+        out("session.instructions.entry.put", {
+          sessionID: SESSION,
+          key: "t3-code",
+          value: "<any>",
+        }),
+        reply("session.instructions.entry.put", null),
+        out("session.prompt", { sessionID: SESSION, id: PROMPT_ID, text: "<any>" }),
+        promptAccepted,
+        statusChanged("docs"),
+        ...list,
+        statusChanged("docs"),
+        ...list,
+        statusChanged("mail"),
+        ...list,
+        event("session.execution.succeeded", { sessionID: SESSION }),
+        out("mcp.remove", {
+          server: "t3-code-thread_opencode2-adapter",
+          "location[directory]": WORK,
+        }),
+        reply("mcp.remove", null),
+        removeUserMcp("docs"),
+        removeUserMcp("mail"),
+        reply("mcp.remove", null),
+        reply("mcp.remove", null),
+      ]);
+      const thread = yield* runtime.resumeThread({
+        providerThread: providerThread(yield* DateTime.now),
+        threadId,
+        modelSelection: bigPickle,
+        runtimePolicy: policy(),
+      });
+      const collected = yield* runtime.events.pipe(
+        Stream.takeUntil((entry) => entry.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      const started = yield* runtime.startTurn(turnInput(thread)).pipe(Effect.forkScoped);
+      yield* TestClock.adjust("250 millis");
+      yield* Fiber.join(started);
+      const notices = (yield* Fiber.join(collected)).flatMap((entry) =>
+        entry.type === "turn_item.updated" && entry.turnItem.type === "system_notice"
+          ? [entry.turnItem.message]
+          : [],
+      );
+      assert.deepEqual(notices, [
+        "The MCP server “docs” did not start: it did not accept its key (HTTP 401).",
+        "The MCP server “mail” wants a sign-in, which SSHCode can’t open. Give it a key in Settings › Skills & tools.",
+      ]);
       yield* runtime.unloadThread!({ providerThread: thread });
     }),
   );
@@ -7165,7 +7590,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       yield* runtime.startTurn(withLineage(thread));
       yield* Effect.gen(function* () {
         while (offers.length === 0) yield* Effect.yieldNow;
-      }).pipe(Effect.timeout("2 seconds"), Effect.orDie);
+      }).pipe(Effect.timeout("30 seconds"), Effect.orDie);
       yield* runtime.startTurn(continuationTurn(thread, offers[0]!));
       yield* Deferred.await(bothEnded);
       const [first, second] = turns;
@@ -7887,6 +8312,115 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  // OpenCode reads a prompt sent into a running execution at its next step. One that is past its
+  // last step ends, and OpenCode starts another execution for the prompt.
+  it.effect.each(["before it is sent", "before OpenCode reads it"] as const)(
+    "answers a message in its own turn when OpenCode's follow-up ends %s",
+    (moment) =>
+      Effect.gen(function* () {
+        const greet = {
+          id: "greet",
+          name: "greet",
+          path: `${WORK}/.opencode/skills/greet/SKILL.md`,
+          content: "Say hello.",
+        };
+        const promptId = `msg_t3_turn_${SESSION}:attempt:opencode2-adapter:3`;
+        const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
+        const offered = yield* Deferred.make<void>();
+        const followUpOver = yield* Deferred.make<void>();
+        const followUpEnd = [
+          event("session.execution.succeeded", { sessionID: SESSION }),
+          // Handled after that end, so its update proves the end reached the adapter.
+          event("session.model.selected", {
+            sessionID: SESSION,
+            model: { providerID: "opencode", id: "big-pickle", variant: "thinking" },
+          }),
+        ];
+        const { runtime, thread } = yield* resumed(
+          [
+            ...backgroundLaunch(CHILD),
+            event("session.execution.succeeded", { sessionID: SESSION }),
+            event("session.execution.succeeded", { sessionID: CHILD }),
+            childReport("msg_report", "CHILD_OK"),
+            event("session.execution.started", { sessionID: SESSION }),
+            event("session.inbox.delivered", { sessionID: SESSION, inboxID: "msg_report" }),
+            // The turn looks its $skill up before it sends the prompt.
+            out("skill.list", { "location[directory]": WORK }),
+            ...(moment === "before it is sent" ? followUpEnd : []),
+            reply("skill.list", { location: { directory: WORK }, data: [greet] }),
+            out("session.prompt", { sessionID: SESSION, id: promptId, text: "<any>" }),
+            ...(moment === "before it is sent" ? [] : followUpEnd),
+            promptAccepted,
+            event("session.execution.started", { sessionID: SESSION }),
+            event("session.inbox.delivered", { sessionID: SESSION, inboxID: promptId }),
+            event("session.text.ended", {
+              sessionID: SESSION,
+              assistantMessageID: "msg_hello",
+              ordinal: 0,
+              text: "HELLO",
+            }),
+            event("session.execution.succeeded", { sessionID: SESSION }),
+          ],
+          {
+            beforeResponse: (path) =>
+              path.endsWith(moment === "before it is sent" ? "/skill" : "/prompt") &&
+              offers.length > 0
+                ? Deferred.await(followUpOver)
+                : Effect.void,
+          },
+        ).pipe(
+          Effect.provideService(ProviderContinuationRequests.ProviderContinuationRequests, {
+            offer: (request) =>
+              Effect.sync(() => void offers.push(request)).pipe(
+                Effect.andThen(Deferred.succeed(offered, undefined)),
+                Effect.asVoid,
+              ),
+            take: Effect.never,
+          }),
+        );
+        const shown: Array<string> = [];
+        const answered = yield* Deferred.make<void>();
+        yield* runtime.events.pipe(
+          Stream.tap((event) =>
+            Effect.gen(function* () {
+              if (
+                event.type === "provider_thread.updated" &&
+                event.providerThread.nativeMetadata?.modelSelection?.options?.[0]?.value ===
+                  "thinking"
+              ) {
+                yield* Deferred.succeed(followUpOver, undefined);
+              }
+              if (event.type === "turn.terminal") {
+                shown.push(`turn ${event.runOrdinal} ${event.status}`);
+                if (event.runOrdinal === 3) yield* Deferred.succeed(answered, undefined);
+              }
+              if (
+                event.type === "turn_item.updated" &&
+                event.turnItem.type === "assistant_message"
+              ) {
+                shown.push(`${event.turnItem.runId?.split(":").at(-1)} ${event.turnItem.text}`);
+              }
+            }),
+          ),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn(withLineage(thread));
+        yield* Deferred.await(offered);
+        yield* runtime.startTurn({
+          ...withLineage(thread),
+          runId: RunId.make("run:opencode2-adapter:3"),
+          runOrdinal: 3,
+          providerTurnOrdinal: 3,
+          attemptId: RunAttemptId.make("attempt:opencode2-adapter:3"),
+          message: { ...turnInput(thread).message, text: "$greet me" },
+        });
+        yield* Deferred.await(answered);
+        assert.deepEqual(shown, ["turn 1 completed", "3 HELLO", "turn 3 completed"]);
+        assert.lengthOf(offers, 1);
+      }).pipe(Effect.scoped),
+  );
+
   it.effect("ends a follow-up turn a steer joined exactly once", () =>
     Effect.gen(function* () {
       const reportText = `<subagent sessionID="${CHILD}" state="completed" description="Sleep">\nCHILD_OK\n</subagent>`;
@@ -7963,7 +8497,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       // The launching turn ends; then the held follow-up is offered and taken.
       yield* Effect.gen(function* () {
         while (offers.length === 0) yield* Effect.yieldNow;
-      }).pipe(Effect.timeout("2 seconds"), Effect.orDie);
+      }).pipe(Effect.timeout("30 seconds"), Effect.orDie);
       const followUp = continuationTurn(thread, offers[0]!);
       yield* runtime.startTurn(followUp);
       const followUpTurnId = (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({

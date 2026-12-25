@@ -51,6 +51,7 @@ import { mergePathEntries } from "@t3tools/shared/shell";
 
 import { acpRegistryManagedBinaryDirectories } from "@t3tools/provider-acp-registry/server";
 import { getTerminalLabel } from "@t3tools/shared/terminalLabels";
+import { terminalModesAfter } from "@t3tools/shared/terminalModes";
 import * as DateTime from "effect/DateTime";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -112,6 +113,7 @@ const DEFAULT_HISTORY_BYTE_LIMIT = 8 * 1024 * 1024;
 const INACTIVE_HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const MAX_HISTORY_CHUNK_LENGTH = 16 * 1024;
 const DEFAULT_PERSIST_DEBOUNCE_MS = 250;
+const MAX_CONCURRENT_HISTORY_SAVES = 32;
 /** Up to this size a history file is written whole each time; above it, new output is added to its end. */
 const WHOLE_HISTORY_WRITE_BYTES = 64 * 1024;
 const DEFAULT_SUBPROCESS_POLL_INTERVAL_MS = 1_000;
@@ -124,6 +126,8 @@ const DEFAULT_OPEN_ROWS = 30;
 // so inheriting them points multiplexer-aware tools at that unrelated pane.
 const TERMINAL_ENV_BLOCKLIST = new Set([
   "PORT",
+  // Meant for the background service's own server; another one that inherits it refuses to start.
+  "T3_SERVICE_LAUNCHER_CONTEXT",
   "ELECTRON_RENDERER_PORT",
   "ELECTRON_RUN_AS_NODE",
   "TMUX",
@@ -165,7 +169,7 @@ class TerminalProcessSignalError extends Schema.TaggedError<TerminalProcessSigna
   "TerminalProcessSignalError",
   {
     cause: Schema.optional(Schema.Defect()),
-    signal: Schema.Literals(["SIGTERM", "SIGKILL"]),
+    signal: Schema.Literals(["SIGHUP", "SIGKILL"]),
     terminalPid: Schema.Number,
   },
 ) {
@@ -212,6 +216,12 @@ export class TerminalManager extends Context.Service<
       input: TerminalObserveInput,
       listener: (event: TerminalAttachStreamEvent) => Effect.Effect<void>,
     ) => Effect.Effect<() => void, TerminalError>;
+
+    /** Hands `read` the terminal as it is now, or null when it is closed. No event runs in between. */
+    readonly current: <A>(
+      input: TerminalObserveInput,
+      read: (terminal: TerminalSessionSnapshot | null) => A,
+    ) => Effect.Effect<A>;
 
     /**
      * Write input bytes to a terminal session.
@@ -431,7 +441,8 @@ function snapshot(session: TerminalSessionState): TerminalSessionSnapshot {
     worktreePath: session.worktreePath,
     status: session.status,
     pid: session.pid,
-    history: session.history.value(),
+    // Half a sequence is here already and its rest comes as output; alone, that would show as text.
+    history: session.history.replay() + session.pendingHistoryControlSequence,
     exitCode: session.exitCode,
     exitSignal: session.exitSignal,
     label: terminalWireLabel(session),
@@ -905,6 +916,8 @@ export class BoundedTerminalHistory {
   // Reading the old string's tail on each append can force chunk concatenation.
   private lastCodeUnit: number | undefined;
   private cachedValue: string | null = "";
+  /** Sets the modes the program had switched on in the text dropped from the front. */
+  private droppedModes = "";
   /** Bytes in the history file, or null when only a whole write leaves it right. */
   private savedBytes: number | null = null;
   private unsaved: Array<string> = [];
@@ -993,6 +1006,7 @@ export class BoundedTerminalHistory {
 
   private discardChunk(): void {
     const first = this.chunks[this.start]!;
+    this.droppedModes = terminalModesAfter(first.data, this.droppedModes);
     this.byteLength -= first.byteLength;
     this.lineBreaks -= first.lineBreaks;
     this.chunks[this.start++] = undefined;
@@ -1004,6 +1018,7 @@ export class BoundedTerminalHistory {
       this.discardChunk();
       return;
     }
+    this.droppedModes = terminalModesAfter(first.data.slice(0, offset), this.droppedModes);
     first.data = first.data.slice(offset);
     first.byteLength -= byteLength;
     first.lineBreaks -= lineBreaks;
@@ -1071,6 +1086,19 @@ export class BoundedTerminalHistory {
     this.lineBreaks = 0;
     this.lastCodeUnit = undefined;
     this.cachedValue = "";
+    this.droppedModes = "";
+  }
+
+  /** Empties the history of a program that goes on, in the modes it has set. */
+  clearText(): void {
+    const modes = terminalModesAfter(this.value(), this.droppedModes);
+    this.clear();
+    this.droppedModes = modes;
+  }
+
+  /** What draws the terminal of the running program anew. */
+  replay(): string {
+    return this.droppedModes + this.value();
   }
 
   value(): string {
@@ -1212,6 +1240,18 @@ function stripStringTerminator(value: string): string {
   return value;
 }
 
+/** A longer string is no query to leave out, so one that never ends holds back only this much. */
+const MAX_HELD_CONTROL_STRING = 8 * 1024;
+
+function holdControlString(visibleText: string, held: string) {
+  if (held.length <= MAX_HELD_CONTROL_STRING) return { visibleText, pendingControlSequence: held };
+  const kept = held.endsWith("\u001b") ? held.length - 1 : held.length;
+  return {
+    visibleText: visibleText + held.slice(0, kept),
+    pendingControlSequence: held.slice(kept),
+  };
+}
+
 function findStringTerminatorIndex(input: string, start: number, osc: boolean): number | null {
   for (let index = start; index < input.length; index += 1) {
     const codePoint = input.charCodeAt(index);
@@ -1222,8 +1262,10 @@ function findStringTerminatorIndex(input: string, start: number, osc: boolean): 
     ) {
       return index + 1;
     }
-    if (codePoint === 0x1b && input.charCodeAt(index + 1) === 0x5c) {
-      return index + 2;
+    if (codePoint === 0x1b) {
+      if (index + 1 === input.length) return null;
+      // Any other escape ends the string as well, as it does in the terminal that shows it.
+      return input.charCodeAt(index + 1) === 0x5c ? index + 2 : index;
     }
   }
   return null;
@@ -1305,9 +1347,7 @@ function sanitizeTerminalHistoryChunk(
         nextCodePoint === 0x5f
       ) {
         const terminatorIndex = findStringTerminatorIndex(input, index + 2, nextCodePoint === 0x5d);
-        if (terminatorIndex === null) {
-          return { visibleText, pendingControlSequence: input.slice(index) };
-        }
+        if (terminatorIndex === null) return holdControlString(visibleText, input.slice(index));
         const sequence = input.slice(index, terminatorIndex);
         const content = stripStringTerminator(input.slice(index + 2, terminatorIndex));
         const strip =
@@ -1351,9 +1391,7 @@ function sanitizeTerminalHistoryChunk(
 
     if (codePoint === 0x9d || codePoint === 0x90 || codePoint === 0x9e || codePoint === 0x9f) {
       const terminatorIndex = findStringTerminatorIndex(input, index + 1, codePoint === 0x9d);
-      if (terminatorIndex === null) {
-        return { visibleText, pendingControlSequence: input.slice(index) };
-      }
+      if (terminatorIndex === null) return holdControlString(visibleText, input.slice(index));
       const sequence = input.slice(index, terminatorIndex);
       const content = stripStringTerminator(input.slice(index + 1, terminatorIndex));
       const strip =
@@ -1844,6 +1882,11 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   const terminalEventListeners = new Set<(event: TerminalEvent) => Effect.Effect<void>>();
   const commandEndListeners = new Set<(cwd: string) => Effect.Effect<void>>();
   const sessionStarted = yield* Latch.make();
+  /**
+   * New terminals count their events on from here. If they began at zero, a viewer that joins meanwhile
+   * could not tell the end of the closed one from theirs.
+   */
+  let lastClosedSequence = 0;
   const workerScope = yield* Scope.make("sequential");
   yield* Effect.addFinalizer(() => Scope.close(workerScope, Exit.void));
 
@@ -1852,6 +1895,17 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       for (const listener of terminalEventListeners) {
         yield* listener(event).pipe(Effect.ignoreCause({ log: true }));
       }
+    });
+
+  /** Also for a shell that ends: a command typed just before it is over, too. */
+  const tellCommandEnd = (session: TerminalSessionState) =>
+    Effect.suspend(() => {
+      if (session.enteredCommand === null) return Effect.void;
+      session.enteredCommand = null;
+      const { cwd } = session;
+      return Effect.forEach(commandEndListeners, (listener) => listener(cwd), {
+        discard: true,
+      }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(workerScope), Effect.asVoid);
     });
 
   const historyPath = (threadId: string, terminalId: string) => {
@@ -1883,8 +1937,20 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           ),
         ),
       );
-    for (const name of yield* fileSystem.readDirectory(root)) {
-      if (!name.endsWith(".log") || (yield* protectedHistory(name))) continue;
+    // The server starts only once this is done, so the many files that stay cost one look each.
+    const expired = yield* Effect.filter(
+      yield* fileSystem.readDirectory(root),
+      (name) =>
+        name.endsWith(".log")
+          ? fileSystem.stat(path.join(root, name)).pipe(
+              Effect.map(({ mtime }) => Option.exists(mtime, (at) => at.getTime() < cutoff)),
+              Effect.orElseSucceed(() => false),
+            )
+          : Effect.succeed(false),
+      { concurrency: 16 },
+    );
+    for (const name of expired) {
+      if (yield* protectedHistory(name)) continue;
       const target = path.join(root, name);
       yield* Effect.gen(function* () {
         if ((yield* fileSystem.realPath(target)) !== target) return;
@@ -1970,12 +2036,14 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     threadId: string,
     terminalId: string,
   ) {
+    // What closing a terminal window sends. An interactive shell ignores SIGTERM and passes only
+    // SIGHUP on to its background jobs, which would otherwise outlive their terminal.
     const terminated = yield* Effect.try({
-      try: () => process.kill("SIGTERM"),
+      try: () => process.kill("SIGHUP"),
       catch: (cause) =>
         new TerminalProcessSignalError({
           cause,
-          signal: "SIGTERM",
+          signal: "SIGHUP",
           terminalPid: process.pid,
         }),
     }).pipe(
@@ -1984,7 +2052,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         Effect.logWarning("failed to kill terminal process", {
           threadId,
           terminalId,
-          signal: "SIGTERM",
+          signal: "SIGHUP",
           cause: error,
         }).pipe(Effect.as(false)),
       ),
@@ -2037,19 +2105,24 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     yield* registerKillFiber(process, fiber);
   });
 
+  /** Released when somebody waits for a save: the ones that wait for more output go on at once. */
+  const saveNow = Latch.makeUnsafe();
   const persistWorker = yield* makeKeyedCoalescingWorker<
     string,
     PersistHistoryRequest,
     never,
     never
   >({
+    // Each save waits a moment for more output, so in one line behind the others a terminal
+    // waited a quarter of a second for every one that prints before it was closed.
+    concurrency: MAX_CONCURRENT_HISTORY_SAVES,
     merge: (current, next) => ({
       history: next.history,
       immediate: current.immediate || next.immediate,
     }),
     process: Effect.fn("terminal.persistHistoryWorker")(function* (sessionKey, request) {
       if (!request.immediate) {
-        yield* Effect.sleep(DEFAULT_PERSIST_DEBOUNCE_MS);
+        yield* Effect.raceFirst(Effect.sleep(DEFAULT_PERSIST_DEBOUNCE_MS), saveNow.await);
       }
 
       const [threadId, terminalId] = sessionKey.split("\u0000");
@@ -2089,6 +2162,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     threadId: string,
     terminalId: string,
   ) {
+    yield* saveNow.release;
     yield* persistWorker.drainKey(toSessionKey(threadId, terminalId));
   });
 
@@ -2151,14 +2225,16 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       const history = new BoundedTerminalHistory(historyLineLimit, raw, historyByteLimit);
       const capped = history.value();
       if (truncated || capped !== raw) {
-        yield* fileSystem
-          .writeFileString(nextPath, capped)
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new TerminalHistoryError({ operation: "truncate", threadId, terminalId, cause }),
-            ),
-          );
+        // A full disk must not keep the terminal from opening; the next save tries again.
+        yield* fileSystem.writeFileString(nextPath, capped).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("failed to shorten terminal history", {
+              threadId,
+              terminalId,
+              cause,
+            }),
+          ),
+        );
       }
       return history;
     }
@@ -2449,6 +2525,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         exitCode: action.exitCode,
         exitSignal: action.exitSignal,
       });
+      yield* tellCommandEnd(session);
       yield* evictInactiveSessionsIfNeeded();
       return;
     }
@@ -2480,6 +2557,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       terminalId: session.terminalId,
     });
     yield* startKillEscalation(process, session.threadId, session.terminalId);
+    yield* tellCommandEnd(session);
     yield* evictInactiveSessionsIfNeeded();
   });
 
@@ -2763,6 +2841,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     });
 
     if (removed) {
+      lastClosedSequence = Math.max(lastClosedSequence, closedEventSequence);
       yield* publishEvent({
         type: "closed",
         threadId,
@@ -2774,7 +2853,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     if (deleteHistoryOnClose) {
       yield* deleteHistory(threadId, terminalId);
     }
-  });
+    // Once the shell is stopped, everyone hears of it even if the client that asked has left.
+  }, Effect.uninterruptible);
 
   const pollSubprocessActivity = Effect.fn("terminal.pollSubprocessActivity")(function* () {
     const state = yield* readManagerState;
@@ -2830,6 +2910,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       }
 
       const next = inspectResult.value;
+      // Closed while its processes were read: registering it now would keep it for ever.
+      if (session.pid !== terminalPid) return;
       yield* registerTerminalProcesses({
         threadId: session.threadId,
         terminalId: session.terminalId,
@@ -2877,10 +2959,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         session.enteredCommand = "seen";
         return;
       }
-      session.enteredCommand = null;
-      yield* Effect.forEach(commandEndListeners, (listener) => listener(session.cwd), {
-        discard: true,
-      }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(workerScope));
+      yield* tellCommandEnd(session);
     });
 
     yield* Effect.forEach(runningSessions, checkSubprocessActivity, {
@@ -2975,7 +3054,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         exitCode: null,
         exitSignal: null,
         updatedAt: yield* nowIso,
-        eventSequence: 0,
+        eventSequence: lastClosedSequence,
         inputCount: 0,
         enteredCommand: null,
         cols,
@@ -3017,7 +3096,15 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       return snapshot(session);
     }
 
-    const liveSession = existing.value;
+    return yield* reopenSession(existing.value, input);
+  });
+
+  /** A shell it stops is replaced even if the client that asked has left by then. */
+  const reopenSession = Effect.fn("terminal.reopenSession")(function* (
+    liveSession: TerminalSessionState,
+    input: TerminalOpenInput,
+  ) {
+    const terminalId = input.terminalId;
     const nextRuntimeEnv = normalizedRuntimeEnv(input.env);
     const currentRuntimeEnv = liveSession.runtimeEnv;
     const targetCols = input.cols ?? liveSession.cols;
@@ -3077,7 +3164,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     }
 
     return snapshot(liveSession);
-  });
+  }, Effect.uninterruptible);
 
   const openLocked = (input: TerminalOpenInput) =>
     withWorkspaceLease(
@@ -3181,6 +3268,30 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       };
     });
 
+  const withinHistoryBudget = (
+    value: TerminalSessionSnapshot,
+    maxHistoryBytes: number | undefined,
+  ): TerminalSessionSnapshot => {
+    if (maxHistoryBytes === undefined) return value;
+    const { history } = value;
+    const kept = retainedTerminalHistory(history, maxHistoryBytes);
+    if (kept.length === history.length) return value;
+    const dropped = history.slice(0, history.length - kept.length);
+    return { ...value, history: terminalModesAfter(dropped) + kept };
+  };
+
+  const current: TerminalManager["Service"]["current"] = (input, read) =>
+    Effect.sync(() => {
+      const session = SynchronizedRef.getUnsafe(managerStateRef).sessions.get(
+        toSessionKey(input.threadId, input.terminalId),
+      );
+      return read(
+        session === undefined
+          ? null
+          : withinHistoryBudget(snapshot(session), input.maxHistoryBytes),
+      );
+    });
+
   const streamSession = (
     input: TerminalObserveInput,
     initial: Effect.Effect<TerminalSessionSnapshot, TerminalError>,
@@ -3192,13 +3303,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         ? send
         : (event: TerminalAttachStreamEvent) =>
             "snapshot" in event
-              ? send({
-                  ...event,
-                  snapshot: {
-                    ...event.snapshot,
-                    history: retainedTerminalHistory(event.snapshot.history, maxHistoryBytes),
-                  },
-                })
+              ? send({ ...event, snapshot: withinHistoryBudget(event.snapshot, maxHistoryBytes) })
               : send(event);
     let unsubscribe: (() => void) | null = null;
 
@@ -3401,19 +3506,18 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       Effect.gen(function* () {
         const terminalId = input.terminalId;
         const session = yield* requireSession(input.threadId, terminalId);
-        session.history.clear();
-        session.pendingHistoryControlSequence = "";
-        session.pendingProcessEvents = [];
-        session.pendingProcessEventIndex = 0;
-        session.processEventDrainRunning = false;
+        // What the shell still has in line goes on: the rest of a sequence, or its exit.
+        session.history.clearText();
         const eventStamp = advanceEventSequence(session);
-        yield* persistHistory(input.threadId, terminalId, session.history);
+        // Told before the wait for the disk: a client drops all it has by then, and what is
+        // printed during that wait comes after.
         yield* publishEvent({
           type: "cleared",
           threadId: input.threadId,
           terminalId,
           sequence: eventStamp.sequence,
         });
+        yield* persistHistory(input.threadId, terminalId, session.history);
       }),
     );
 
@@ -3421,8 +3525,6 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     Effect.gen(function* () {
       yield* increment(terminalRestartsTotal, { scope: "thread" });
       const terminalId = input.terminalId;
-      yield* assertValidCwd(input.cwd);
-
       const sessionKey = toSessionKey(input.threadId, terminalId);
       const existingSession = yield* getSession(input.threadId, terminalId);
       let session: TerminalSessionState;
@@ -3444,7 +3546,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           exitCode: null,
           exitSignal: null,
           updatedAt: yield* nowIso,
-          eventSequence: 0,
+          eventSequence: lastClosedSequence,
           inputCount: 0,
           enteredCommand: null,
           cols,
@@ -3503,7 +3605,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         Effect.flatMap((resolved) =>
           withWorkspaceLease(
             path.resolve(resolved.worktreePath ?? resolved.cwd),
-            restartResolved(resolved),
+            assertValidCwd(resolved.cwd).pipe(
+              // As when opening: the old shell is gone by then, so the new one always follows.
+              Effect.andThen(Effect.uninterruptible(restartResolved(resolved))),
+            ),
           ),
         ),
       ),
@@ -3528,7 +3633,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         if (input.deleteHistory) {
           yield* deleteAllHistoryForThread(input.threadId);
         }
-      }),
+      }).pipe(Effect.uninterruptible),
     );
 
   const closeIdle: TerminalManager["Service"]["closeIdle"] = (input) =>
@@ -3581,6 +3686,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     open,
     attachStream,
     observeStream,
+    current,
     write,
     resize,
     clear,

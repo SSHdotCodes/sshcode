@@ -251,6 +251,14 @@ function attachedNotes(workflow: WorkflowDefinition, id: WorkflowNodeId) {
 }
 
 /** An agent receives its box and direct children only, never the scene or other branches. */
+const CHILD_BOXES =
+  "Delegate only these boxes, using exactly their models, machine and isolation. Start each title with the box label. Exact counts are required; up-to counts are your choice.";
+const NO_CHILD_BOXES = "No child boxes. Do not delegate.";
+
+/** Whether a task's text ends with the plan `compactWorkflowPlan` wrote for its agent. */
+export const isWorkflowBrief = (text: string) =>
+  /^Workflow: /m.test(text) && (text.includes(CHILD_BOXES) || text.includes(NO_CHILD_BOXES));
+
 export function compactWorkflowPlan(workflow: WorkflowDefinition, nodeId: WorkflowNodeId): string {
   const own = workflowAgents(workflow).find((n) => n.id === nodeId);
   if (!own) return "";
@@ -263,17 +271,14 @@ export function compactWorkflowPlan(workflow: WorkflowDefinition, nodeId: Workfl
       if (n.kind === "note" && !n.attachedTo && !workflow.edges.some((e) => e.from === n.id))
         lines.push(n.text);
   if (children.length) {
-    lines.push(
-      "Delegate only these boxes, using exactly their models, machine and isolation. Start each title with the box label. Exact counts are required; up-to counts are your choice.",
-      ...children.map(describe),
-    );
+    lines.push(CHILD_BOXES, ...children.map(describe));
     const ids = new Set(children.map((n) => n.id));
     for (const e of workflow.edges)
       if (e.kind === "then" && ids.has(e.from) && ids.has(e.to))
         lines.push(
           `Then: ${children.find((n) => n.id === e.from)!.label} completes before ${children.find((n) => n.id === e.to)!.label}; pass its result.`,
         );
-  } else lines.push("No child boxes. Do not delegate.");
+  } else lines.push(NO_CHILD_BOXES);
   return lines.join("\n");
 }
 
@@ -410,41 +415,4 @@ export function workflowRunDiagnostics(run: WorkflowRun): WorkflowRunDiagnostic[
   );
   if (root) visit(root, null, 1);
   return diagnostics;
-}
-
-export type AgentChatTarget =
-  | { readonly kind: "app"; readonly environmentId: string; readonly threadId: string }
-  | { readonly kind: "web"; readonly url: string };
-
-/**
- * Where a run agent's chat opens. Remote agents carry a link to
- * `<app>/<environment>/<thread>`: open it in the app when this client is
- * connected to that environment, else as a web link.
- */
-export function agentChatTarget(
-  agent: { readonly threadId: string; readonly threadLink?: string | null },
-  environmentId: string,
-  isConnected: (environmentId: string) => boolean,
-): AgentChatTarget {
-  const local = { kind: "app", environmentId, threadId: agent.threadId } as const;
-  if (!agent.threadLink) return local;
-  let url: URL;
-  try {
-    url = new URL(agent.threadLink);
-  } catch {
-    return local;
-  }
-  if (url.protocol !== "https:" && url.protocol !== "http:") return local;
-  const [remoteEnvironment, remoteThread] = url.pathname.split("/").filter(Boolean).slice(-2);
-  try {
-    if (remoteEnvironment && remoteThread) {
-      const target = decodeURIComponent(remoteEnvironment);
-      if (isConnected(target)) {
-        return { kind: "app", environmentId: target, threadId: decodeURIComponent(remoteThread) };
-      }
-    }
-  } catch {
-    // A malformed escape still has a usable web link.
-  }
-  return { kind: "web", url: url.href };
 }

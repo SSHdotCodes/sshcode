@@ -25,6 +25,8 @@ export interface NoticeDelivery {
   readonly text: string;
   readonly notices: ReadonlyArray<TeamBoardNotice>;
   readonly finish: (accepted: boolean) => Effect.Effect<void>;
+  /** The agent never read the prompt these went out with: what outlives the run is owed again. */
+  readonly takeBack: Effect.Effect<void>;
 }
 
 export const make = Effect.fnUntraced(function* (
@@ -451,6 +453,28 @@ export const make = Effect.fnUntraced(function* (
             }),
           )
           .pipe(Effect.flatMap((changed) => (changed ? Effect.asVoid(save) : Effect.void))),
+      takeBack: lane
+        .withPermits(1)(
+          Effect.sync(() => {
+            if (!finished) {
+              finished = true;
+              for (const notice of selected) reserved.delete(notice.id);
+              return false;
+            }
+            const current = getBox(threadId);
+            const owed = selected.filter((notice) => notice.durable && !current.has(notice.id));
+            const since = [...current];
+            current.clear();
+            for (const notice of owed) {
+              current.set(notice.id, notice);
+              offered.add(notice.id);
+            }
+            for (const [id, notice] of since) current.set(id, notice);
+            if (current.size === 0) boxes.delete(threadId);
+            return owed.length > 0;
+          }),
+        )
+        .pipe(Effect.flatMap((changed) => (changed ? Effect.asVoid(save) : Effect.void))),
     };
   };
   const prune = lane.withPermits(1)(

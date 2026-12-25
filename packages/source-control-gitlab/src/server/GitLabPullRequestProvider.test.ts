@@ -2,6 +2,7 @@ import { assert, describe, expect, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import * as GitLabCli from "./GitLabCli.ts";
 import * as GitLabPullRequestCli from "./GitLabPullRequestCli.ts";
 import { gitLabViewerPermissions, make } from "./GitLabPullRequestProvider.ts";
 
@@ -102,6 +103,76 @@ describe("getChangeRequest base freshness", () => {
       expect(
         yield* read({ cwd: "/w", repository: "group/subgroup/web", host: "gitlab.com", number: 7 }),
       ).toEqual({ state: "open", checks: [] });
+    }),
+  );
+
+  it.effect("posts nothing of an approval written on an older commit", () =>
+    Effect.gen(function* () {
+      const posted: Array<string | undefined> = [];
+      const provider = yield* make.pipe(
+        Effect.provide(
+          Layer.mock(GitLabPullRequestCli.GitLabPullRequestCli)({
+            getMergeRequestDetail: () => Effect.succeed({ ...detail, headSha: "new" }),
+            submitReview: ({ headSha }) => Effect.sync(() => void posted.push(headSha)),
+          }),
+        ),
+      );
+      const review = {
+        cwd: "/w",
+        repository: "acme/web",
+        host: "gitlab.com",
+        number: 7,
+        verdict: "approve",
+        body: "Looks right.",
+        comments: [],
+      } as const;
+
+      const error = yield* Effect.flip(provider.submitReview({ ...review, headSha: "old" }));
+      expect(error.detail).toContain("New commits were pushed");
+      // GitLab takes line numbers for the newest commit only, so these would land elsewhere.
+      const onLines = yield* Effect.flip(
+        provider.submitReview({
+          ...review,
+          verdict: "comment",
+          comments: [{ path: "a.ts", position: { kind: "added", newLine: 4 }, body: "nit" }],
+          headSha: "old",
+        }),
+      );
+      expect(onLines.detail).toContain("New commits were pushed");
+      expect(posted).toEqual([]);
+
+      yield* provider.submitReview({ ...review, headSha: "new" });
+      expect(posted).toEqual(["new"]);
+    }),
+  );
+
+  it.effect("does not rebase and merge a commit pushed after the one the reader saw", () =>
+    Effect.gen(function* () {
+      const merged: Array<string | undefined> = [];
+      const provider = yield* make.pipe(
+        Effect.provide(
+          Layer.mock(GitLabPullRequestCli.GitLabPullRequestCli)({
+            getMergeRequestDetail: () => Effect.succeed({ ...detail, headSha: "new" }),
+            runMergeRequestAction: ({ expectedHeadSha }) =>
+              Effect.sync(() => void merged.push(expectedHeadSha)),
+          }),
+        ),
+      );
+      const merge = {
+        cwd: "/w",
+        repository: "acme/web",
+        host: "gitlab.com",
+        number: 7,
+        action: "merge",
+        mergeMethod: "rebase",
+      } as const;
+
+      const error = yield* Effect.flip(provider.runAction({ ...merge, expectedHeadSha: "old" }));
+      expect(error.detail).toContain("New commits were pushed");
+      expect(merged).toEqual([]);
+
+      yield* provider.runAction({ ...merge, expectedHeadSha: "new" });
+      expect(merged).toHaveLength(1);
     }),
   );
 
@@ -274,6 +345,87 @@ describe("expanding unchanged lines", () => {
         operation: "getDiffFileContents",
         reason: "failed",
         detail: "The diff file 'assets/logo.png' is binary.",
+      });
+    }),
+  );
+});
+
+describe("getChangeRequestActivity", () => {
+  it.effect.each(["listNotes", "listCommits", "listDiscussions", "listReactions"] as const)(
+    "leaves a gap where %s fails, and passes on that GitLab limits the account",
+    (operation) =>
+      Effect.gen(function* () {
+        const failure = {
+          operation: "execute",
+          command: "glab",
+          cwd: "/w",
+          cause: new Error("glab"),
+        } as const;
+        const activity = (error: GitLabCli.GitLabCliError) =>
+          make.pipe(
+            Effect.provide(
+              Layer.mock(GitLabPullRequestCli.GitLabPullRequestCli)({
+                listNotes: () => Effect.succeed({ comments: [], truncated: false }),
+                listCommits: () => Effect.succeed([]),
+                listDiscussions: () => Effect.succeed({ threads: [], truncated: false }),
+                listReactions: () =>
+                  Effect.succeed({ reactions: [], reactionsByNoteId: new Map() }),
+                [operation]: () => Effect.fail(error),
+              }),
+            ),
+            Effect.flatMap((provider) =>
+              provider.getChangeRequestActivity({
+                cwd: "/w",
+                repository: "acme/web",
+                host: "gitlab.com",
+                number: 7,
+              }),
+            ),
+            Effect.result,
+          );
+
+        expect(yield* activity(new GitLabCli.GitLabCliCommandError(failure))).toMatchObject({
+          _tag: "Success",
+        });
+        expect(yield* activity(new GitLabCli.GitLabCliRateLimitError(failure))).toMatchObject({
+          _tag: "Failure",
+          failure: { reason: "rate-limited", operation: "getChangeRequestActivity" },
+        });
+      }),
+  );
+
+  it.effect("does not call a conversation empty when GitLab cannot be reached", () =>
+    Effect.gen(function* () {
+      const unreachable = Effect.fail(
+        new GitLabCli.GitLabCliCommandError({
+          operation: "execute",
+          command: "glab",
+          cwd: "/w",
+          cause: new Error("dial tcp: lookup gitlab.com: no such host"),
+        }),
+      );
+      const activity = yield* make.pipe(
+        Effect.provide(
+          Layer.mock(GitLabPullRequestCli.GitLabPullRequestCli)({
+            listNotes: () => unreachable,
+            listCommits: () => unreachable,
+            listDiscussions: () => unreachable,
+            listReactions: () => unreachable,
+          }),
+        ),
+        Effect.flatMap((provider) =>
+          provider.getChangeRequestActivity({
+            cwd: "/w",
+            repository: "acme/web",
+            host: "gitlab.com",
+            number: 7,
+          }),
+        ),
+        Effect.result,
+      );
+      expect(activity).toMatchObject({
+        _tag: "Failure",
+        failure: { reason: "failed", operation: "getChangeRequestActivity" },
       });
     }),
   );

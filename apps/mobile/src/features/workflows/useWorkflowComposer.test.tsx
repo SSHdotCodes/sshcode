@@ -3,6 +3,7 @@ import { act, useLayoutEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { EnvironmentId, ThreadId, WorkflowId } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import { formatComposerContextReference } from "@t3tools/shared/composerContextReferences";
 import type { ComposerDraft } from "../../state/use-composer-drafts";
 import { workflowComposerRecord } from "./workflowComposer";
@@ -23,6 +24,10 @@ vi.mock("@react-navigation/native", () => ({
   useNavigation: () => ({ dispatch: mocks.dispatch }),
   StackActions: { push: (name: string, params: object) => ({ name, params }) },
 }));
+vi.mock("../../lib/uuid", () => {
+  let next = 0;
+  return { uuidv4: () => `id-${++next}` };
+});
 vi.mock("react-native", () => ({ Alert: { alert: mocks.alert } }));
 vi.mock("./state", () => ({
   useWorkflowsEnabled: () => [mocks.beta],
@@ -110,13 +115,29 @@ describe("workflow composer send", () => {
     await current.interceptSend();
     expect(mocks.start).toHaveBeenCalledWith({
       environmentId,
-      input: { workflowId: workflow.id, chatThreadId: threadId, task: "Build it" },
+      input: {
+        workflowId: workflow.id,
+        chatThreadId: threadId,
+        task: "Build it",
+        startKey: expect.any(String),
+      },
     });
     expect(mocks.clear).toHaveBeenCalledWith("draft", { expectedContent: draft });
     expect(mocks.dispatch).toHaveBeenCalledWith({
       name: "Workflows",
       params: { environmentId, runId: "run-1" },
     });
+  });
+  it("starts one team when a start without an answer is sent again", async () => {
+    selectedDraft();
+    await render();
+    mocks.start.mockResolvedValueOnce({ _tag: "Failure", cause: Cause.interrupt() });
+    await current.interceptSend();
+    await current.interceptSend();
+    await current.interceptSend();
+    const [lost, again, next] = mocks.start.mock.calls.map(([{ input }]) => input.startKey);
+    expect(again).toBe(lost);
+    expect(next).not.toBe(lost);
   });
   it("coalesces double taps until the first start finishes", async () => {
     selectedDraft();

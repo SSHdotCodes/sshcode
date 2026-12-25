@@ -244,6 +244,41 @@ it("waits for the phone confirmation before enabling writing in link settings", 
   );
 });
 
+it("says a linked computer is offline in link settings instead of idle", () => {
+  const linkId = CommandId.make("remote-link");
+  harness.thread = {
+    ...source,
+    worktreePath: null,
+    threadLinks: [
+      {
+        id: linkId,
+        anchorThreadId: source.id,
+        memberIds: [source.id],
+        remote: {
+          role: "host",
+          audience: "other",
+          peerName: "Studio",
+          peerWorking: false,
+          offlineSince: "2025-03-04T17:05:00.000Z",
+          state: "active",
+          policy: { folder: "read", incoming: "deliver", showModel: true },
+        },
+      },
+    ],
+  };
+  act(() =>
+    root.render(
+      <LinkSettingsSheet
+        route={{
+          params: { environmentId: source.environmentId, threadId: source.id, linkId },
+        }}
+      />,
+    ),
+  );
+  expect(host.textContent).toContain("Offline since Mar 4, 2025");
+  expect(host.textContent).not.toContain("Idle");
+});
+
 it("shows the T3 Connect line without Create invite on a dialer-only server and keeps paste", () => {
   harness.invites = "no-guest-address";
   act(() => root.render(<RemoteLinkPane source={source} />));
@@ -262,7 +297,7 @@ it("hides invite creation when encryption is required", () => {
   harness.invites = "encryption-required";
   act(() => root.render(<RemoteLinkPane source={source} />));
   expect(host.textContent).toContain(
-    'Turn off "require end-to-end encryption" to link with another computer.',
+    "Turn off “Only allow encrypted connections from away” on this computer to link with another one.",
   );
   expect(
     [...host.querySelectorAll("button")].some((button) => button.textContent === "Create invite"),

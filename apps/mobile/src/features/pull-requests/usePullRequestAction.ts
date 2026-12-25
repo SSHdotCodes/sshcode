@@ -1,3 +1,4 @@
+import { canPerformPullRequestAction } from "@t3tools/client-runtime/pull-request-actions";
 import { useAtomRefresh } from "@effect/atom-react";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type {
@@ -8,10 +9,11 @@ import type {
 import { useRef, useState } from "react";
 import { Alert } from "react-native";
 import { composerPullRequests } from "../../state/pull-requests";
+import { sendOnce } from "../../state/sendOnce";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { canPerformPullRequestAction } from "./pullRequestActions";
 import { pullRequestTarget, type PullRequestParams } from "./usePullRequestDiff";
 import { usePullRequestPermissions } from "./usePullRequestPermissions";
+import { pullRequestFailureText } from "./pullRequestFailure";
 
 /** Small row actions stay in place, preserving expanded rows and scroll position. */
 export function usePullRequestAction(params: PullRequestParams, pr: PullRequestDetail | null) {
@@ -29,18 +31,27 @@ export function usePullRequestAction(params: PullRequestParams, pr: PullRequestD
     pending.current = true;
     setBusy(true);
     try {
-      const response = await run({
-        ...target,
-        input: { ...target.input, action, ...(updateMethod ? { updateMethod } : {}) },
-      });
+      const send = (clientRequestId?: string) =>
+        run({
+          ...target,
+          input: {
+            ...target.input,
+            action,
+            ...(clientRequestId === undefined ? {} : { clientRequestId }),
+            ...(updateMethod ? { updateMethod } : {}),
+            // A fork can push after the reader looked, and approving runs whatever is there.
+            ...(action === "approve-workflows" && pr?.headSha
+              ? { expectedHeadSha: pr.headSha }
+              : {}),
+          },
+        });
+      // A revert opens another pull request each time; tried again after a lost answer it is one.
+      const response = await (action === "revert" ? sendOnce([action, target], send) : send());
       if (response._tag === "Failure") throw squashAtomCommandFailure(response);
       refreshDetail();
       refreshActivity();
     } catch (cause) {
-      Alert.alert(
-        "Couldn't update this pull request",
-        cause instanceof Error ? cause.message : "Try again.",
-      );
+      Alert.alert("Couldn't update this pull request", pullRequestFailureText(cause));
     } finally {
       pending.current = false;
       setBusy(false);

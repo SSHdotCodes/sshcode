@@ -28,6 +28,7 @@ import {
   subscribeToThemePreview,
   subscribeToCustomThemes,
   themeAllowsSidebarArtwork,
+  themeIdFromName,
   T3_CHAT_THEME,
   EMBER_THEME,
   GROVE_THEME,
@@ -388,6 +389,43 @@ describe("theme files", () => {
 
     expect(theme.sidebarArtwork).toBeUndefined();
     expect(JSON.parse(serializeThemeFile(theme))).not.toHaveProperty("sidebarArtwork");
+  });
+
+  it("keeps themes named in other scripts apart", () => {
+    const stored = new Map<string, string>();
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (key: string) => stored.get(key) ?? null,
+        setItem: (key: string, value: string) => stored.set(key, value),
+      },
+    });
+    invalidateCustomThemes();
+    try {
+      for (const name of ["夜空", "桜", "Тёмная 2", "Светлая 2", "夜空 Dark"]) {
+        installCustomTheme(
+          parseThemeFile({
+            version: THEME_FILE_VERSION,
+            name,
+            appearance: "dark",
+            colors: { canvas: "#101014" },
+          }),
+        );
+      }
+      expect(getCustomThemes().map((theme) => theme.label)).toEqual([
+        "夜空",
+        "桜",
+        "Тёмная 2",
+        "Светлая 2",
+        "夜空 Dark",
+      ]);
+      // The id comes from the name alone, and names in Latin letters keep the ids they had.
+      expect(themeIdFromName(" 夜空 ")).toBe(themeIdFromName("夜空"));
+      expect(themeIdFromName("My Theme (soft)")).toBe("my-theme-soft");
+      expect(themeIdFromName("Café Noir")).toBe("caf-noir");
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateCustomThemes();
+    }
   });
 
   it("suppresses sidebar artwork during a live custom-theme preview", () => {
@@ -857,7 +895,7 @@ describe("theme files", () => {
           colors: { accent: "#5b6cff" },
         }),
       ),
-    ).toThrow(`Failed to read the theme library from ${CUSTOM_THEMES_STORAGE_KEY}.`);
+    ).toThrow("Your themes could not be read in this browser. Reload the page, then try again.");
     expect(setItem).not.toHaveBeenCalled();
 
     vi.unstubAllGlobals();

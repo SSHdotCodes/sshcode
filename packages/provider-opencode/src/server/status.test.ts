@@ -11,7 +11,11 @@ import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import { ProviderDriverKind, ProviderInstanceId, ServerProviders } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { beforeEach } from "vite-plus/test";
+
+import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshotProbe";
 
 import { OpenCodeSettings } from "../settings.ts";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
@@ -20,6 +24,7 @@ import {
   checkOpenCodeProviderStatus,
   loadOpenCode2Workspace,
   makeOpenCode2ModelLoader,
+  nameBrokenOpenCodeConfig,
   type OpenCode2Model,
   type OpenCode2Workspace,
   openCode2CommandsToServerProviderSlashCommands,
@@ -34,6 +39,7 @@ import {
   replayOpenCodeServer,
 } from "./probeResponses.fixture.ts";
 const decodeOpenCodeSettings = Schema.decodeSync(OpenCodeSettings);
+const encodeProviders = Schema.encodeSync(ServerProviders);
 
 const DEFAULT_VERSION_STDOUT = "opencode 1.14.19\n";
 
@@ -445,9 +451,15 @@ it.layer(layerTest)("checkOpenCodeProviderStatus", (it) => {
 
       NodeAssert.equal(snapshot.status, "error");
       NodeAssert.equal(snapshot.installed, false);
+      NodeAssert.match(
+        snapshot.message ?? "",
+        /^OpenCode is not installed on this computer\. In a terminal here, run `.*opencode.*`, then refresh\.$/,
+      );
+
+      const elsewhere = yield* checkProvider(makeOpenCodeSettings({ binaryPath: "/opt/oc" }));
       NodeAssert.equal(
-        snapshot.message,
-        "OpenCode CLI (`opencode`) is not installed or not on PATH.",
+        elsewhere.message,
+        "Could not find OpenCode at `/opt/oc`. Check its binary path in Settings › Providers.",
       );
     }),
   );
@@ -459,7 +471,8 @@ it.layer(layerTest)("checkOpenCodeProviderStatus", (it) => {
 
       NodeAssert.equal(snapshot.status, "error");
       NodeAssert.equal(snapshot.installed, true);
-      NodeAssert.equal(snapshot.message, "Failed to execute OpenCode CLI health check.");
+      NodeAssert.equal(snapshot.message, "OpenCode could not be started.");
+      NodeAssert.equal(snapshot.refreshing, undefined);
     }),
   );
 
@@ -469,15 +482,14 @@ it.layer(layerTest)("checkOpenCodeProviderStatus", (it) => {
       const probeFiber = yield* checkProvider(makeOpenCodeSettings()).pipe(Effect.forkChild);
 
       yield* Effect.yieldNow;
-      yield* TestClock.adjust("4 seconds");
+      yield* TestClock.adjust("20 seconds");
       const snapshot = yield* Fiber.join(probeFiber);
 
       NodeAssert.equal(snapshot.status, "error");
       NodeAssert.equal(snapshot.installed, true);
-      NodeAssert.equal(
-        snapshot.message,
-        "Failed to execute OpenCode CLI health check: OpenCode CLI version probe timed out after 4 seconds.",
-      );
+      NodeAssert.equal(snapshot.message, "OpenCode took too long to say its version. Try again.");
+      // Asked again soon; the account that worked with this program stays usable meanwhile.
+      NodeAssert.equal(snapshot.refreshing, true);
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
@@ -845,8 +857,33 @@ it.layer(layerTest)("checkOpenCodeProviderStatus", (it) => {
       NodeAssert.equal(snapshot.models.length, 0);
       NodeAssert.equal(
         snapshot.message,
-        "Failed to load OpenCode provider inventory: opencode models failed",
+        "OpenCode's models could not be loaded: opencode models failed",
       );
+    }),
+  );
+
+  it.effect("speaks of macOS only on a Mac", () =>
+    Effect.gen(function* () {
+      const failed = "OpenCode server exited before startup completed: auth.json is corrupted";
+      runtimeMock.state.inventoryError = new Error(failed);
+      const check = checkProvider(makeOpenCodeSettings());
+      const linux = yield* check.pipe(Effect.provideService(HostProcess.Platform, "linux"));
+      NodeAssert.equal(linux.message, failed);
+      const mac = yield* check.pipe(Effect.provideService(HostProcess.Platform, "darwin"));
+      NodeAssert.match(mac.message ?? "", /^macOS stopped OpenCode/);
+    }),
+  );
+
+  it.effect("does not call an OpenCode missing that only misses a file of its own", () =>
+    Effect.gen(function* () {
+      const failed =
+        "OpenCode server exited before startup completed (code: 1).\n\nstderr:\nENOENT: no such file or directory, open '/home/me/.config/opencode/prompts/review.md'";
+      runtimeMock.state.inventoryError = new Error(failed);
+      const snapshot = yield* checkProvider(makeOpenCodeSettings());
+
+      NodeAssert.equal(snapshot.installed, true);
+      NodeAssert.equal(snapshot.version, "1.14.19");
+      NodeAssert.equal(snapshot.message, failed);
     }),
   );
 });
@@ -936,6 +973,32 @@ it.layer(layerTest)("checkOpenCodeProviderStatus with configured server URL", (i
     }),
   );
 
+  it.effect("keeps an OpenCode 2 account whose config leaves a model's name empty", () =>
+    Effect.gen(function* () {
+      const snapshot = yield* checkProvider(
+        makeOpenCodeSettings({
+          serverUrl: "http://127.0.0.1:9999",
+          serverPassword: "secret-password",
+        }),
+        process.cwd(),
+        undefined,
+        replayOpenCodeServer(OPENCODE_2_RESPONSES, "secret-password"),
+        Effect.succeed([{ providerID: "local", id: "qwen", name: " ", variants: [] }]),
+      );
+      const provider = {
+        ...snapshot,
+        instanceId: ProviderInstanceId.make("opencode"),
+        driver: ProviderDriverKind.make("opencode"),
+      };
+      // What clients get: an account that cannot be sent is left out without a word.
+      const sent = encodeProviders([provider]);
+      NodeAssert.deepEqual(
+        sent.map((each) => each.models.map((model) => model.name)),
+        [["qwen"]],
+      );
+    }),
+  );
+
   it.effect("reports a rejected OpenCode 2 password as an auth error, not a version", () =>
     Effect.gen(function* () {
       const snapshot = yield* checkProvider(
@@ -948,7 +1011,7 @@ it.layer(layerTest)("checkOpenCodeProviderStatus with configured server URL", (i
       NodeAssert.equal(snapshot.status, "error");
       NodeAssert.equal(
         snapshot.message,
-        "OpenCode server rejected authentication. Check the server URL and password.",
+        "The OpenCode server did not accept the password. Check the server address and password.",
       );
     }),
   );
@@ -983,7 +1046,7 @@ it.layer(layerTest)("checkOpenCodeProviderStatus with configured server URL", (i
       NodeAssert.equal(snapshot.installed, true);
       NodeAssert.equal(
         snapshot.message,
-        "OpenCode server rejected authentication. Check the server URL and password.",
+        "The OpenCode server did not accept the password. Check the server address and password.",
       );
     }),
   );
@@ -1004,7 +1067,7 @@ it.layer(layerTest)("checkOpenCodeProviderStatus with configured server URL", (i
       NodeAssert.equal(snapshot.installed, true);
       NodeAssert.equal(
         snapshot.message,
-        "Couldn't reach the configured OpenCode server at http://127.0.0.1:9999. Check that the server is running and the URL is correct.",
+        "The OpenCode server did not answer at http://127.0.0.1:9999. Check that it is running and that the address is right.",
       );
     }),
   );
@@ -1241,6 +1304,10 @@ it("lists an OpenCode 2 directory's skills by id and its commands after /compact
     ],
   );
   NodeAssert.deepEqual(
+    openCode2SkillsToServerProviderSkills([{ id: "notes", name: "", path: "/s/notes.md" }]),
+    [{ name: "notes", path: "/s/notes.md", enabled: true }],
+  );
+  NodeAssert.deepEqual(
     openCode2CommandsToServerProviderSlashCommands([
       ...scanned.commands,
       { name: "compact", description: "a workspace command named like T3's own" },
@@ -1248,3 +1315,32 @@ it("lists an OpenCode 2 directory's skills by id and its commands after /compact
     ["compact", "init", "review", "hello"],
   );
 });
+
+it.effect("names the settings file OpenCode 2 leaves out because it is no valid JSON", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const folder = yield* fs.makeTempDirectoryScoped({ prefix: "opencode-config-" });
+    const file = `${folder}/opencode.json`;
+    const ready = {
+      status: "ready",
+      message: "OpenCode 2.6.0 lists 3 models.",
+    } as ServerProviderDraft;
+    const check = (text: string, provider = ready) =>
+      fs
+        .writeFileString(file, text)
+        .pipe(Effect.andThen(nameBrokenOpenCodeConfig(provider, [`${folder}/none.json`, file])));
+    for (const text of [
+      "",
+      '\uFEFF{ "model": "a/b", } // mine',
+      '{ "port": {env:PORT}, "key": "{file:~/.key}", "url": "https://x" }',
+    ])
+      NodeAssert.equal(yield* check(text), ready, text);
+    const broken = '{ "provider": { "mine": { "key": "secret" } ';
+    NodeAssert.deepEqual(yield* check(broken), {
+      status: "warning",
+      message: `OpenCode ignores ${file} because it is not valid JSON. Fix the file, then check again.`,
+    });
+    const failed = { status: "error", message: "OpenCode is too old." } as ServerProviderDraft;
+    NodeAssert.equal(yield* check(broken, failed), failed);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

@@ -1,3 +1,5 @@
+import { usePrivateComputers } from "~/hooks/usePrivacyMode";
+import { lazyChunk } from "~/lib/lazyWithPreload";
 import { parseChangeRequestUrl } from "@t3tools/shared/changeRequestUrl";
 import { useAtomValue } from "@effect/atom-react";
 import { usePullRequestStack } from "~/state/usePullRequestStack";
@@ -74,8 +76,15 @@ import {
   type ShortcutMatchContext,
 } from "~/keybindings";
 import { primaryServerKeybindingsAtom } from "~/state/server";
-import { usePullRequestDefaultMergeMethodResolver } from "./usePullRequestActions";
-import { OFF_HEAD_PULL_REQUEST_CHECKOUT_TOAST } from "./pullRequestCheckoutToast";
+import {
+  ACTION_FAILURE_HINTS,
+  ACTION_FAILURE_LABELS,
+  usePullRequestDefaultMergeMethodResolver,
+} from "./usePullRequestActions";
+import {
+  OFF_HEAD_PULL_REQUEST_CHECKOUT_TOAST,
+  pullRequestCheckoutFailedToast,
+} from "./pullRequestCheckoutToast";
 import { changeRequestRepositoryUrl, gitHubPullRequestBrowserUrl } from "~/lib/openPullRequestLink";
 import { usePreparePullRequestThreadAction } from "~/lib/sourceControlActions";
 import { cn } from "~/lib/utils";
@@ -159,6 +168,7 @@ import {
   pullRequestHandoffLabels,
   PULL_REQUEST_MERGE_METHOD_LABELS,
   readableFailure,
+  refusedPostToast,
   readPullRequestDetailSnapshot,
   resolvePullRequestReferenceHost,
   resolveDisplayedPullRequestDetail,
@@ -173,6 +183,12 @@ import {
   writePullRequestDetailSnapshot,
 } from "./pullRequestDetail.logic";
 import { canEditPullRequestChangeRequest } from "./pullRequestEditing.logic";
+import {
+  dropPullRequestEdit,
+  keepPullRequestEdit,
+  pullRequestEditKey,
+  usePullRequestEdits,
+} from "./pullRequestEdits";
 import {
   resolvePickableEnvironments,
   type PickableEnvironment,
@@ -197,48 +213,6 @@ import { useInlineActionConfirm } from "./useInlineActionConfirm";
 
 type DetailTab = "summary" | "guide" | "timeline" | "code";
 
-/** Said as the thing that did not happen, rather than as the operation that returned an error. */
-const ACTION_FAILURE_LABELS: Record<PullRequestAction, string> = {
-  merge: "Could not merge this pull request",
-  ready: "Could not mark this ready for review",
-  draft: "Could not convert this to a draft",
-  close: "Could not close this pull request",
-  reopen: "Could not reopen this pull request",
-  "update-branch": "Could not update this branch",
-  "enable-auto-merge": "Could not turn on auto-merge",
-  "disable-auto-merge": "Could not turn off auto-merge",
-  revert: "Could not open a revert pull request",
-  "delete-branch": "Could not delete this branch",
-  "approve-workflows": "Could not approve workflows",
-};
-
-/** What to try, for the times the host says only that it refused. */
-const ACTION_FAILURE_HINTS: Record<PullRequestAction, string> = {
-  merge:
-    "The host refused the merge. Check that you have write access, that the checks it requires have passed, and that the branch is not conflicting.",
-  ready: "The host refused it. Check that you have write access to this repository.",
-  draft: "The host refused it. Check that you have write access to this repository.",
-  close: "The host refused it. Check that you have write access, or that you opened it.",
-  reopen:
-    "The host refused it. Check that you have write access, and that the branch still exists.",
-  // Said for the merge commit, which is what an update is unless a rebase was asked for. The
-  // rebase has its own reasons to fail and its own sentence below.
-  "update-branch":
-    "The host refused it. Check that you have write access to the branch — one from a fork also needs its author to allow edits from maintainers — and that it does not conflict with the base.",
-  // The one refusal that is usually a repository setting rather than anything about this branch:
-  // GitHub will not arm an auto-merge at all unless the repository has the feature switched on.
-  "enable-auto-merge":
-    "The host refused it. Check that this repository allows auto-merge, that you have write access, and that there is something left for it to wait on.",
-  "disable-auto-merge":
-    "The host refused it. Check that you have write access, and that the merge has not already happened.",
-  revert:
-    "The host refused it. Check that you have write access and that this pull request was merged on the host.",
-  "delete-branch":
-    "The host refused it. Check that you have write access to the source repository and that the branch has not moved since this page loaded.",
-  "approve-workflows":
-    "The host refused it. Check that you have Actions write access and that these workflow runs are still awaiting approval.",
-};
-
 /**
  * Said instead of the update hint when the reader asked for a rebase: it is the one that fails on
  * its own merits, because GitHub replays the commits and stops at the first that does not apply.
@@ -257,7 +231,7 @@ const TABS: ReadonlyArray<{ value: DetailTab; label: string }> = [
 // The diff viewer pulls in its worker pool, so load it only when the reader approaches Code.
 // Start the download on tab hover or focus, before the click, without loading it for every PR.
 const loadCodeTab = () => import("./PullRequestCodeTab");
-const PullRequestCodeTab = lazy(loadCodeTab);
+const PullRequestCodeTab = lazyChunk(loadCodeTab);
 
 /**
  * What the last hand-off wrote into each draft, kept outside React because the panel that wrote it
@@ -265,6 +239,12 @@ const PullRequestCodeTab = lazy(loadCodeTab);
  * apart from the one they were handed: only the sentence still exactly as written may be replaced.
  */
 const lastHandoffPromptByDraft = new Map<string, string>();
+
+/** What each pull request beside a chat last showed, for when its tab is opened again. Session-only. */
+const lastShownBesideChat = new Map<
+  string,
+  { readonly tab: DetailTab; readonly commitOid: string | null }
+>();
 
 const composerTargetKey = (target: ScopedThreadRef | DraftId): string =>
   typeof target === "string" ? target : scopedThreadKey(target);
@@ -512,14 +492,24 @@ export function PullRequestDetailPanel({
   const [threadPickerOpen, setThreadPickerOpen] = useState(false);
   // Counted up by the guide's last stop to open the composer on the review.
   const [openReviewRequest, setOpenReviewRequest] = useState(0);
-  const [tab, setTab] = useState<DetailTab>("summary");
+  const besideChatKey = threadRef
+    ? `${scopedThreadKey(threadRef)}:${environmentId}:${pullRequestKey}`
+    : null;
+  const [lastShown] = useState(() =>
+    besideChatKey === null ? undefined : lastShownBesideChat.get(besideChatKey),
+  );
+  const [tab, setTab] = useState<DetailTab>(lastShown?.tab ?? "summary");
   const [timelineOrder, setTimelineOrder] = useState<"newest" | "oldest">("newest");
   const [codeCommitScope, setCodeCommitScope] = useState<{
     readonly pullRequestKey: string;
     readonly oid: string | null;
-  }>(() => ({ pullRequestKey, oid: null }));
+  }>(() => ({ pullRequestKey, oid: lastShown?.commitOid ?? null }));
   const selectedCodeCommitOid =
     codeCommitScope.pullRequestKey === pullRequestKey ? codeCommitScope.oid : null;
+  useEffect(() => {
+    if (besideChatKey !== null)
+      lastShownBesideChat.set(besideChatKey, { tab, commitOid: selectedCodeCommitOid });
+  }, [besideChatKey, selectedCodeCommitOid, tab]);
   const selectCodeCommit = (oid: string | null) => {
     setCodeCommitScope({ pullRequestKey, oid });
   };
@@ -596,6 +586,11 @@ export function PullRequestDetailPanel({
     scroller: HTMLElement;
     delta: number;
   } | null>(null);
+  // The code's place counts from under the folded header, so the fold it causes refunds nothing.
+  const placeRestoredRef = useRef(false);
+  const onPlaceRestored = useCallback(() => {
+    placeRestoredRef.current = true;
+  }, []);
   useLayoutEffect(() => {
     const compensation = compensationRef.current;
     if (compensation === null) return;
@@ -783,7 +778,7 @@ export function PullRequestDetailPanel({
     onError: (error, label) =>
       toastManager.add({
         type: "error",
-        title: `Failed to copy ${label}`,
+        title: `Could not copy ${label}`,
         description: error.message,
       }),
   });
@@ -805,15 +800,17 @@ export function PullRequestDetailPanel({
   useEffect(() => {
     if (detail?.autoMergeMethod !== undefined) setMergeMethod(detail.autoMergeMethod);
   }, [detail?.autoMergeMethod, pullRequestKey]);
-  const repositoryUrl = detail === null ? null : changeRequestRepositoryUrl(detail.url);
+  const detailUrl = detail?.url ?? null;
+  const repositoryUrl = detailUrl === null ? null : changeRequestRepositoryUrl(detailUrl);
   const hostClient = sourceControlClients.get(detail?.provider);
   const markdownContext = useMemo(
     () => ({
+      url: detailUrl,
       repositoryUrl:
         repositoryUrl === null ? null : hostClient.referenceAutolinkRepositoryUrl(repositoryUrl),
       threadRef,
     }),
-    [hostClient, repositoryUrl, threadRef],
+    [hostClient, repositoryUrl, detailUrl, threadRef],
   );
   const authorProfileUrl =
     detail?.author && repositoryUrl !== null
@@ -906,6 +903,11 @@ export function PullRequestDetailPanel({
   useLiveRefresh(
     () => {
       detailQuery.refresh();
+      // Azure DevOps keeps no date of the last change, so nothing ever reports a new revision.
+      if (coreDetail?.provider === "azure-devops") {
+        activityQuery.refresh();
+        setRefreshToken((token) => token + 1);
+      }
     },
     { key: `pull-request:${environmentId}:${pullRequestKey}` },
   );
@@ -952,10 +954,25 @@ export function PullRequestDetailPanel({
     readonly pullRequestKey: string;
     readonly text: string;
   } | null>(null);
-  const titleDraft = titleScope?.pullRequestKey === pullRequestKey ? titleScope.text : null;
+  const titleEditKey = pullRequestEditKey(environmentId, reference, "title");
+  const halfWrittenTitle = usePullRequestEdits((edits) => {
+    const edit = edits[titleEditKey];
+    return edit?.from === detail?.title ? edit?.text : undefined;
+  });
+  const isTitleOpened = titleScope?.pullRequestKey === pullRequestKey;
+  const titleDraft = isTitleOpened ? titleScope.text : (halfWrittenTitle ?? null);
+  const writeTitle = (from: string, text: string) => {
+    setTitleScope({ pullRequestKey, text });
+    if (text === from) dropPullRequestEdit(titleEditKey);
+    else keepPullRequestEdit(titleEditKey, { from, text });
+  };
+  const closeTitle = () => {
+    setTitleScope(null);
+    dropPullRequestEdit(titleEditKey);
+  };
   const [titleSaving, setTitleSaving] = useState(false);
   const newThread = useNewThreadHandler();
-  const { environments } = useEnvironments();
+  const environments = usePrivateComputers(useEnvironments().environments);
   const unavailableGitHubUrl = useMemo(() => {
     const identity = projects.find(
       (project) => project.id === reference.projectId && project.environmentId === environmentId,
@@ -1012,15 +1029,27 @@ export function PullRequestDetailPanel({
     updateMethod?: PullRequestUpdateMethod,
   ) => {
     onActed?.(action, "sent");
-    const result = await runAction({
-      environmentId,
-      input: {
-        ...reference,
-        action,
-        ...(method ? { mergeMethod: method } : {}),
-        ...(updateMethod ? { updateMethod } : {}),
-      },
-    });
+    const isMerge = action === "merge" || action === "enable-auto-merge";
+    const send = (clientRequestId?: string) =>
+      runAction({
+        environmentId,
+        input: {
+          ...reference,
+          action,
+          ...(clientRequestId === undefined ? {} : { clientRequestId }),
+          ...(method ? { mergeMethod: method } : {}),
+          // A fork can push after the reader looked, and approving runs whatever is there.
+          ...((isMerge || action === "approve-workflows") && detail?.headSha
+            ? { expectedHeadSha: detail.headSha }
+            : {}),
+          ...(updateMethod ? { updateMethod } : {}),
+        },
+      });
+    // Every other action leaves the pull request as asked however often it arrives. A revert
+    // opens another pull request each time, so one tried again after a lost answer is the same.
+    const result = await (action === "revert"
+      ? sendOnce([environmentId, reference, action], send)
+      : send());
     setPendingAction(null);
     if (result._tag === "Failure") {
       // The host's own sentence, because it is the only thing that says why. A merge strategy a
@@ -1039,6 +1068,9 @@ export function PullRequestDetailPanel({
         title: ACTION_FAILURE_LABELS[action],
         description: readableFailure(failure, hint),
       });
+      // A refused merge usually means the pull request is no longer what this page shows. Its
+      // stack is left alone: where the host cannot be reached, a failed lookup hides "Merge".
+      if (isMerge || action === "approve-workflows") detailQuery.refresh();
       onActed?.(action, "failed");
       return false;
     }
@@ -1059,7 +1091,9 @@ export function PullRequestDetailPanel({
     } else {
       refreshDetail();
     }
-    onActed?.(action, "done");
+    // A merge queue only took it in line, so the list asks the host instead of calling it merged.
+    if (action === "merge" && detail?.mergeQueueEnabled === true) onActed?.();
+    else onActed?.(action, "done");
     return true;
   };
 
@@ -1081,7 +1115,7 @@ export function PullRequestDetailPanel({
     );
     if (commentResult._tag === "Failure") {
       setPendingAction(null);
-      toastManager.add({ type: "error", title: "Could not post the comment" });
+      toastManager.add(refusedPostToast("Could not post the comment", commentResult));
       return { commentPosted: false };
     }
     const actionSucceeded = await finishAction(action);
@@ -1095,7 +1129,7 @@ export function PullRequestDetailPanel({
     const title = next.trim();
     if (!canWriteSourceControl || detail === null || titleSaving) return;
     if (title.length === 0 || title === detail.title) {
-      setTitleScope(null);
+      closeTitle();
       return;
     }
     setTitleSaving(true);
@@ -1114,7 +1148,7 @@ export function PullRequestDetailPanel({
       });
       return;
     }
-    setTitleScope(null);
+    closeTitle();
     refreshDetail();
   };
 
@@ -1350,15 +1384,7 @@ export function PullRequestDetailPanel({
     });
     if (prepared._tag === "Failure") {
       setHandoff(null);
-      // The server says what to do about it — that the branch is already checked out in the main
-      // repository, say — and that sentence is the only way out of the failure.
-      const detailMessage =
-        prepareThread.error instanceof Error ? prepareThread.error.message : null;
-      toastManager.update(toastId, {
-        type: "error",
-        title: "Could not prepare the pull request checkout",
-        ...(detailMessage ? { description: detailMessage } : {}),
-      });
+      toastManager.update(toastId, pullRequestCheckoutFailedToast(prepared));
       return;
     }
     // The same thread again, now that there is somewhere to point it at. A local checkout has
@@ -1987,7 +2013,7 @@ export function PullRequestDetailPanel({
             <TooltipProvider delay={150} closeDelay={150} timeout={400}>
               {!nativeStack && supportsStackActions && nativeStackQuery.error ? (
                 <Button variant="ghost" size="xs" onClick={nativeStackQuery.refresh}>
-                  Retry stack lookup
+                  Try again
                 </Button>
               ) : null}
               {nativeStack ? (
@@ -2615,6 +2641,7 @@ export function PullRequestDetailPanel({
                   <span className="ml-auto inline-flex shrink-0 items-center justify-end gap-2 text-2xs">
                     <span
                       className="inline-flex items-center gap-1 tabular-nums"
+                      role="img"
                       aria-label={`${detail.changedFiles.toLocaleString()} changed ${
                         detail.changedFiles === 1 ? "file" : "files"
                       }`}
@@ -2672,7 +2699,7 @@ export function PullRequestDetailPanel({
                       {canEditPullRequestChangeRequest(detail) ? (
                         <PullRequestEditButton
                           aria-label="Edit title"
-                          onClick={() => setTitleScope({ pullRequestKey, text: detail.title })}
+                          onClick={() => writeTitle(detail.title, detail.title)}
                         />
                       ) : null}
                     </PullRequestDetailTitleRow>
@@ -2681,21 +2708,22 @@ export function PullRequestDetailPanel({
                     // the editor the description and the remarks share.
                     <div className="space-y-2">
                       <Input
-                        autoFocus
+                        // Not when it stands there again: the reader may be typing elsewhere.
+                        autoFocus={isTitleOpened}
                         size="sm"
                         disabled={titleSaving}
                         value={titleDraft}
                         aria-label="Pull request title"
-                        onChange={(event) =>
-                          setTitleScope({ pullRequestKey, text: event.target.value })
-                        }
+                        onChange={(event) => writeTitle(detail.title, event.target.value)}
                         onKeyDown={(event) => {
+                          // Enter and Escape belong to an input method while it converts a word.
+                          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                           if (event.key === "Enter") {
                             event.preventDefault();
                             void saveTitle(titleDraft);
                           } else if (event.key === "Escape") {
                             event.preventDefault();
-                            setTitleScope(null);
+                            closeTitle();
                           }
                         }}
                       />
@@ -2704,7 +2732,7 @@ export function PullRequestDetailPanel({
                           size="xs"
                           variant="ghost"
                           disabled={titleSaving}
-                          onClick={() => setTitleScope(null)}
+                          onClick={closeTitle}
                         >
                           Cancel
                         </Button>
@@ -2905,6 +2933,7 @@ export function PullRequestDetailPanel({
                 >
                   <span
                     className="inline-flex items-center gap-1"
+                    role="img"
                     aria-label={
                       activityError
                         ? "Comments unavailable"
@@ -2922,6 +2951,7 @@ export function PullRequestDetailPanel({
                   </span>
                   <span
                     className="inline-flex items-center gap-1"
+                    role="img"
                     aria-label={
                       activityError
                         ? "Commits unavailable"
@@ -2979,6 +3009,8 @@ export function PullRequestDetailPanel({
           const scroller = scrollerByTab.current[tab];
           if (event.target !== scroller || scroller === null || scroller === undefined) return;
           const top = scroller.scrollTop;
+          const restored = placeRestoredRef.current;
+          placeRestoredRef.current = false;
           setChromeCondensed((previous) => {
             let next = previous;
             const foldHeight = foldRef.current?.scrollHeight ?? 0;
@@ -2992,7 +3024,7 @@ export function PullRequestDetailPanel({
                 next = false;
               }
             } else if (foldHeight > 0 && top > foldHeight + 32) {
-              compensationRef.current = { tab, scroller, delta: -chromeDelta };
+              if (!restored) compensationRef.current = { tab, scroller, delta: -chromeDelta };
               next = true;
             }
             chromeStateByTab.current[tab] = next;
@@ -3100,10 +3132,12 @@ export function PullRequestDetailPanel({
                     detail={detail}
                     selectedCommitOid={selectedCodeCommitOid}
                     onSelectedCommitChange={selectCodeCommit}
+                    onPlaceRestored={onPlaceRestored}
                     pendingFinding={handoff}
                     fixFindingLabel={handoffLabels.fixFinding}
                     {...(canFixFindings ? { onFixFinding: startFixFinding } : {})}
                     onRefresh={refreshDetail}
+                    onOutdated={refreshFromHost}
                     refreshToken={codeRefreshToken}
                     revealRequest={codeRevealRequest}
                   />
@@ -3132,6 +3166,7 @@ export function PullRequestDetailPanel({
             onCommentAction={performCommentAction}
             onCommented={refreshDetail}
             onReviewSubmitted={refreshDetail}
+            onReviewRefused={detailQuery.refresh}
             openReviewRequest={openReviewRequest}
           />
         </div>

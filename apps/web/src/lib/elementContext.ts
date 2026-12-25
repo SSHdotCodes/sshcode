@@ -1,7 +1,8 @@
-import type {
-  PickedElementPayload,
-  PickedElementStackFrame,
-  PreviewAnnotationPayload,
+import {
+  COMPOSER_CONTEXT_SHORT_TEXT_MAX_CHARS,
+  type PickedElementPayload,
+  type PickedElementStackFrame,
+  type PreviewAnnotationPayload,
 } from "@t3tools/contracts";
 
 const ELEMENT_CONTEXT_HTML_PREVIEW_LIMIT = 4000;
@@ -44,6 +45,11 @@ function truncateString(value: string, limit: number): string {
   return `${value.slice(0, splitsSurrogatePair(value, cut) ? cut - 1 : cut)}…`;
 }
 
+/** A page's own names and addresses, cut to what one message field takes. */
+export function clipPageText(value: string): string {
+  return truncateString(value.trim(), COMPOSER_CONTEXT_SHORT_TEXT_MAX_CHARS);
+}
+
 function normalizeText(value: string): string {
   return value.replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "");
 }
@@ -56,7 +62,7 @@ function normalizeText(value: string): string {
 export function normalizeElementContextSelection(
   raw: PickedElementPayload,
 ): ElementContextSelection | null {
-  const pageUrl = raw.pageUrl.trim();
+  const pageUrl = clipPageText(raw.pageUrl);
   const tagName = raw.tagName.trim().toLowerCase();
   if (pageUrl.length === 0 || tagName.length === 0) {
     return null;
@@ -64,15 +70,15 @@ export function normalizeElementContextSelection(
   const stackFrame = raw.source ?? raw.stack[0] ?? null;
   return {
     pageUrl,
-    pageTitle: raw.pageTitle?.trim() ?? null,
+    pageTitle: raw.pageTitle == null ? null : clipPageText(raw.pageTitle),
     tagName,
-    selector: raw.selector?.trim() || null,
+    selector: clipPageText(raw.selector ?? "") || null,
     htmlPreview: truncateString(normalizeText(raw.htmlPreview), ELEMENT_CONTEXT_HTML_PREVIEW_LIMIT),
-    componentName: raw.componentName?.trim() || null,
+    componentName: clipPageText(raw.componentName ?? "") || null,
     source: stackFrame
       ? {
-          functionName: stackFrame.functionName?.trim() || null,
-          fileName: stackFrame.fileName?.trim() || null,
+          functionName: clipPageText(stackFrame.functionName ?? "") || null,
+          fileName: clipPageText(stackFrame.fileName ?? "") || null,
           lineNumber: stackFrame.lineNumber ?? null,
           columnNumber: stackFrame.columnNumber ?? null,
         }

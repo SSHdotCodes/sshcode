@@ -96,8 +96,8 @@ export function ThreadDetailsCard({
   const measures = density !== "essential";
   useLayoutEffect(() => {
     if (!inlineOpen || cardLeft === undefined || cardRight === undefined) reportDetailsCard?.(null);
-    else if (cardBottom === undefined) reportDetailsCard?.(measures ? "measuring" : null);
-    else reportDetailsCard?.({ left: cardLeft, right: cardRight, bottom: cardBottom });
+    else if (cardBottom === undefined && !measures) reportDetailsCard?.(null);
+    else reportDetailsCard?.({ left: cardLeft, right: cardRight, bottom: cardBottom ?? null });
   }, [reportDetailsCard, inlineOpen, cardLeft, cardRight, cardBottom, measures]);
   // Gives the space back on unmount only. An <Activity> hide runs layout effect
   // cleanups too, and a kept chat that dropped the card's space would re-lay out
@@ -223,6 +223,7 @@ export function ThreadDetailsCard({
       // float over the one you opened. It stays open for the way back.
       paneHidden ? null : (
         <PopoverPopup
+          aria-label="Chat details"
           anchor={anchor}
           align="end"
           // The panel viewport pads its card by 8px; offset by 8px so the card's right edge

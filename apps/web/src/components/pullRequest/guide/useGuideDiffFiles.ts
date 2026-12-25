@@ -15,6 +15,8 @@ interface LoadedDiff {
   /** No page left to ask for. */
   readonly done: boolean;
   readonly files: ReadonlyMap<string, FileDiffMetadata>;
+  /** The head the first page was read at. After a push that is not the guide's any more. */
+  readonly readHeadSha?: string | undefined;
 }
 
 const NO_FILES: ReadonlyMap<string, FileDiffMetadata> = new Map();
@@ -29,12 +31,15 @@ export function useGuideDiffFiles({
   environmentId,
   reference,
   headSha,
+  currentHeadSha,
   wantedPaths,
 }: {
   environmentId: EnvironmentId;
   reference: PullRequestRef;
   /** The guide's head. A push writes a new guide, whose excerpts must read the new diff. */
   headSha: string;
+  /** The head the host has now, which is the one a page that arrives now is about. */
+  currentHeadSha: string | null;
   wantedPaths: ReadonlyArray<string>;
 }) {
   const key = `${environmentId}:${pullRequestReviewKey(reference)}:${headSha}`;
@@ -74,12 +79,20 @@ export function useGuideDiffFiles({
       if (parsed?.kind === "files") {
         for (const file of parsed.files) files.set(resolveFileDiffPath(file), file);
       }
-      return { key, cursor: data.nextCursor, done: data.nextCursor === null, files };
+      return {
+        key,
+        cursor: data.nextCursor,
+        done: data.nextCursor === null,
+        files,
+        readHeadSha: base.readHeadSha ?? currentHeadSha ?? headSha,
+      };
     });
-  }, [cursor, data, key]);
+  }, [currentHeadSha, cursor, data, headSha, key]);
 
   return {
     files: current.files,
+    /** What line numbers in these files count in. */
+    readHeadSha: current.readHeadSha ?? headSha,
     loading: loading && query.error === null,
     error: loading ? query.error : null,
     retry: query.refresh,

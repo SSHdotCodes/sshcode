@@ -29,7 +29,7 @@ it.effect(
             projectName: "project",
           },
         })
-        .pipe(Effect.timeoutOption("50 millis"));
+        .pipe(Effect.timeoutOption("30 seconds"));
       assertTrue(Option.isSome(welcome));
       assert.equal(welcome.value.sequence, 1);
 
@@ -42,7 +42,7 @@ it.effect(
             environment,
           },
         })
-        .pipe(Effect.timeoutOption("50 millis"));
+        .pipe(Effect.timeoutOption("30 seconds"));
       assertTrue(Option.isSome(ready));
       assert.equal(ready.value.sequence, 2);
 

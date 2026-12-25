@@ -21,6 +21,7 @@ import type {
   TurnItemId,
 } from "@t3tools/contracts";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
+import { titleFromText } from "@t3tools/shared/secretText";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { isOrchestrationV2WorkActive } from "@t3tools/contracts";
@@ -44,8 +45,8 @@ export function subagentThreadTitle(input: {
   if (detail === undefined) {
     return `${input.parentTitle} subagent${input.ordinal === undefined ? "" : ` ${input.ordinal}`}`;
   }
-  const clipped = detail.length > 72 ? `${detail.slice(0, 69)}...` : detail;
-  return clipped;
+  const title = titleFromText(detail, 73);
+  return title.length > 72 ? `${title.slice(0, 69)}...` : title;
 }
 
 export function makeSubagentChildThread(input: {
@@ -190,6 +191,12 @@ export function subagentResultForRun(
   readonly turnItemId: OrchestrationV2TurnItem["id"] | null;
   readonly priorReport?: { readonly itemId: OrchestrationV2TurnItem["id"]; readonly text: string };
 } {
+  // Messages that ended in the same millisecond, such as all of them when their turn ends,
+  // are told apart by their place in the chat.
+  const placeOf = (message: OrchestrationV2ConversationMessage) =>
+    projection.turnItems.find(
+      (item) => item.type === "assistant_message" && item.messageId === message.id,
+    )?.ordinal ?? 0;
   const message =
     projection.messages
       .filter(
@@ -200,7 +207,8 @@ export function subagentResultForRun(
       )
       .sort(
         (left, right) =>
-          DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt),
+          DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt) ||
+          placeOf(right) - placeOf(left),
       )[0] ?? null;
   const turnItem =
     projection.turnItems
@@ -276,8 +284,46 @@ export const EARLIER_REPLY_SEPARATOR = "\n\nEarlier reply in this task:\n\n";
 export interface DelegatedTaskResultContext {
   readonly runs: ReadonlyArray<OrchestrationV2Run>;
   readonly messages: ReadonlyArray<
-    Pick<OrchestrationV2ConversationMessage, "id" | "notification" | "delegatedCompletion">
+    Pick<OrchestrationV2ConversationMessage, "id" | "notification" | "delegatedCompletion"> &
+      Partial<Pick<OrchestrationV2ConversationMessage, "runId">>
   >;
+}
+
+/** A reply this long is a report, and one shorter may only answer the news that came after it. */
+const REPORT_CHARS = 300;
+
+/**
+ * The report that a short last reply came after in the same turn: news can arrive while the
+ * agent writes its report, and it then answers that news before the turn ends.
+ */
+function reportBeforeNews(
+  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems">,
+  run: OrchestrationV2Run,
+  context: DelegatedTaskResultContext,
+): ReturnType<typeof subagentResultForRun> | undefined {
+  const readNews = context.messages.some(
+    (message) =>
+      message.runId === run.id &&
+      message.id !== run.userMessageId &&
+      (message.notification !== undefined || message.delegatedCompletion !== undefined),
+  );
+  if (run.status !== "completed" || !readNews) return undefined;
+  const [last, before] = projection.turnItems
+    .flatMap((item) =>
+      item.runId === run.id && item.type === "assistant_message" && item.text.trim().length > 0
+        ? [item]
+        : [],
+    )
+    .toSorted((left, right) => right.ordinal - left.ordinal);
+  if (
+    last === undefined ||
+    before === undefined ||
+    last.text.length >= REPORT_CHARS ||
+    before.text.length < REPORT_CHARS
+  )
+    return undefined;
+  const text = projection.messages.find((message) => message.id === before.messageId)?.text;
+  return { text: text ?? before.text, messageId: before.messageId, turnItemId: before.id };
 }
 
 /**
@@ -308,8 +354,8 @@ export function delegatedTaskResultRunIds(
 }
 
 /**
- * A delegated task's result. A wake reply never replaces an earlier, longer
- * report: the result then carries both, the wake reply first, and
+ * A delegated task's result. A reply to news never replaces an earlier, longer
+ * report: the result then carries both, the later reply first, and
  * `earlierReply` names the report it attached. A wake run that wrote nothing
  * delivers the report alone. `projection` holds the result run's assistant
  * and error records plus the earlier runs' assistant records.
@@ -326,7 +372,6 @@ export function delegatedTaskResult(
   };
 } {
   const earlierRuns = delegatedTaskEarlierRuns(run, context);
-  if (earlierRuns.length === 0) return subagentResultForRun(projection, run);
   const records = new Map<
     RunId,
     {
@@ -339,7 +384,7 @@ export function delegatedTaskResult(
   for (const item of projection.turnItems)
     if (item.runId !== null) records.get(item.runId)?.turnItems.push(item);
   const result = subagentResultForRun(records.get(run.id)!, run);
-  let earlier: ReturnType<typeof subagentResultForRun> | undefined;
+  let earlier = reportBeforeNews(records.get(run.id)!, run, context);
   for (const candidate of earlierRuns) {
     const reply = subagentResultForRun(records.get(candidate.id)!, candidate);
     if (reply.turnItemId === null && reply.messageId === null) continue;

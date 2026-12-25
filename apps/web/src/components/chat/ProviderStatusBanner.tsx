@@ -3,7 +3,11 @@ import {
   type ProviderInstanceId,
   type ServerProvider,
 } from "@t3tools/contracts";
-import { formatOutOfCredit, formatProviderResetTime } from "@t3tools/client-runtime/providerHealth";
+import {
+  formatOutOfCredit,
+  formatProviderResetTime,
+  signedOutByRun,
+} from "@t3tools/client-runtime/providerHealth";
 import { memo } from "react";
 import { InfoIcon, XIcon } from "lucide-react";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
@@ -33,10 +37,20 @@ function getUsageLimitHit(
   model?: string,
 ) {
   if (status.status !== "ready") return null;
-  if (status.recentFailure?.outOfCredit) return status.recentFailure;
-  if (!showRecentFailure) return null;
   const failure = activeProviderFailure(status, now, model);
+  if (failure?.outOfCredit) return failure;
+  if (!showRecentFailure) return null;
   return failure?.kind === "usage_limit" ? failure : null;
+}
+
+/**
+ * A sign-out the program's own check has not noticed. A chat that shows it as its own failure
+ * gets this too when there is a page to sign in on: its row has no way there.
+ */
+function getSignedOut(status: ServerProvider, showRecentFailure: boolean) {
+  return status.status === "ready" && (showRecentFailure || hasProviderSetup(status))
+    ? signedOutByRun(status)
+    : null;
 }
 
 export function getProviderStatusBannerKey(
@@ -66,6 +80,8 @@ export function getProviderStatusBannerKey(
   if (limitHit) {
     return [status.instanceId, "usage_limit", limitHit.occurredAt].join("\u0000");
   }
+  const signedOut = getSignedOut(status, options.showRecentFailure ?? false);
+  if (signedOut) return [status.instanceId, "signed_out", signedOut.occurredAt].join("\u0000");
   if (status.status === "ready") return null;
   // Antigravity checks saved credentials when a session starts. Its local
   // health check leaves auth unknown after a restart, which is not a failure.
@@ -113,7 +129,6 @@ export function getProviderStatusMessage(status: ServerProvider): string {
     return status.compatibilityAdvisory.message;
   }
   if (status.message) return status.message;
-  const providerName = status.displayName?.trim() || formatProviderDriverKindLabel(status.driver);
   if (!status.installed && hasProviderSetup(status)) {
     return `Open provider setup to install ${formatProviderDriverKindLabel(status.driver)} on this computer.`;
   }
@@ -123,13 +138,13 @@ export function getProviderStatusMessage(status: ServerProvider): string {
         ? "Open provider setup to sign in with Google."
         : "Open provider setup to sign in.";
     }
-    return "Sign in via the CLI to authenticate again.";
+    return "Sign in with its own program in a terminal on that computer.";
   }
   return status.status === "ready"
-    ? "No models are available for this provider."
+    ? "It offers no models right now."
     : status.status === "error"
-      ? `${providerName} provider is unavailable.`
-      : `${providerName} provider has limited availability.`;
+      ? "It did not start. Check it in Settings › Providers."
+      : "It answered its last check only in part. Check it in Settings › Providers.";
 }
 
 export const ProviderStatusBanner = memo(function ProviderStatusBanner({
@@ -137,10 +152,13 @@ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
   onOpenProviderSetup,
   showRecentFailure = false,
   model,
+  setUpInWelcome = false,
   status,
 }: {
   onDismiss: () => void;
   onOpenProviderSetup?: (instanceId: ProviderInstanceId) => void;
+  /** The welcome steps install or sign in this account, so the banner links there. */
+  setUpInWelcome?: boolean;
   /** Also warn about a usage limit a run hit (see `getUsageLimitHit`). */
   showRecentFailure?: boolean;
   model?: string | undefined;
@@ -153,22 +171,35 @@ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
 
   const providerName = status.displayName?.trim() || formatProviderDriverKindLabel(status.driver);
   const isUnauthenticated = status.status === "error" && status.auth.status === "unauthenticated";
+  const setupLabel = !setUpInWelcome
+    ? "Open provider setup"
+    : status.installed
+      ? "Sign in"
+      : "Install";
   const incompatible = getIncompatibleVersion(status);
   const limitHit = incompatible ? null : getUsageLimitHit(status, showRecentFailure, now, model);
+  const signedOut = incompatible || limitHit ? null : getSignedOut(status, showRecentFailure);
   const title = limitHit?.outOfCredit
-    ? formatOutOfCredit(limitHit)
-    : isUnauthenticated
-      ? `${providerName} is unauthenticated`
+    ? formatOutOfCredit(limitHit, now)
+    : isUnauthenticated || signedOut
+      ? `${providerName} is signed out`
       : incompatible
-        ? `${providerName} ${status.version ?? ""} is ${incompatible.status === "broken" ? "known to be broken" : "unsupported"}`
+        ? `${providerName} ${status.version ?? ""} ${incompatible.status === "broken" ? "does not work with SSHCode" : "is not supported"}`
         : limitHit
           ? limitHit.resetAt
             ? `${providerName} is at its usage limit until ${formatProviderResetTime(limitHit.resetAt, now)}`
             : `${providerName} is at its usage limit`
-          : `${providerName} provider status`;
+          : !status.installed
+            ? `${providerName} is not set up yet`
+            : status.status === "warning"
+              ? `${providerName} may not work`
+              : `${providerName} is not working`;
   const message = limitHit?.outOfCredit
     ? ""
-    : (incompatible?.message ?? limitHit?.message ?? getProviderStatusMessage(status));
+    : (incompatible?.message ??
+      limitHit?.message ??
+      signedOut?.message.replace(/^Signed out\. /u, "") ??
+      getProviderStatusMessage(status));
   const isWarning =
     incompatible?.status !== "broken" &&
     (status.status === "warning" || incompatible !== null || limitHit !== null);
@@ -185,9 +216,9 @@ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
         <AlertTitle>{title}</AlertTitle>
         <AlertDescription>
           <ExpandableText text={message} className="select-text" />
-          {onOpenProviderSetup && hasProviderSetup(status) ? (
+          {onOpenProviderSetup && (setUpInWelcome || hasProviderSetup(status)) ? (
             <InlineButton onClick={() => onOpenProviderSetup(status.instanceId)}>
-              Open provider setup
+              {setupLabel}
             </InlineButton>
           ) : null}
         </AlertDescription>

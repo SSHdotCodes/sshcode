@@ -30,6 +30,12 @@ import { E2eClient } from "../e2e/client.ts";
 
 const isEnvironmentHttpCommonError = Schema.is(EnvironmentHttpCommonError);
 
+/** The computer in an address, for words a person reads: the path says nothing to them. */
+const hostOf = (requestUrl: string) => /^[a-z]+:\/\/([^/?#]+)/i.exec(requestUrl)?.[1] ?? requestUrl;
+
+const unreadableAnswer = (requestUrl: string) =>
+  `${hostOf(requestUrl)} answered, but not with something SSHCode can read.`;
+
 export class RemoteEnvironmentAuthFetchError extends Data.TaggedError(
   "RemoteEnvironmentAuthFetchError",
 )<{
@@ -53,7 +59,7 @@ export class RemoteEnvironmentAuthUndeclaredStatusError extends Data.TaggedError
 }> {
   constructor(requestUrl: string, status: number) {
     super({
-      message: `Remote environment endpoint ${requestUrl} returned undeclared status ${status}.`,
+      message: `${hostOf(requestUrl)} answered with error ${status}.`,
       requestUrl,
       status,
     });
@@ -69,7 +75,7 @@ export class RemoteEnvironmentAuthTimeoutError extends Data.TaggedError(
 }> {
   constructor(requestUrl: string, timeoutMs: number) {
     super({
-      message: `Remote environment endpoint ${requestUrl} timed out after ${timeoutMs}ms.`,
+      message: `${hostOf(requestUrl)} did not answer in time.`,
       requestUrl,
       timeoutMs,
     });
@@ -234,7 +240,7 @@ const failRemoteRequest = (
   if (Schema.isSchemaError(cause)) {
     return Effect.fail(
       new RemoteEnvironmentAuthInvalidJsonError({
-        message: `Remote environment endpoint returned an invalid response from ${requestUrl}.`,
+        message: unreadableAnswer(requestUrl),
         cause,
       }),
     );
@@ -248,14 +254,14 @@ const failRemoteRequest = (
     }
     return Effect.fail(
       new RemoteEnvironmentAuthInvalidJsonError({
-        message: `Remote environment endpoint returned an invalid response from ${requestUrl}.`,
+        message: unreadableAnswer(requestUrl),
         cause,
       }),
     );
   }
   return Effect.fail(
     new RemoteEnvironmentAuthFetchError({
-      message: `Failed to fetch remote environment endpoint ${requestUrl} (${String(cause)}).`,
+      message: `No answer from ${hostOf(requestUrl)}.`,
       cause,
     }),
   );

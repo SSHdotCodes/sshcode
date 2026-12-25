@@ -63,6 +63,8 @@ const serverOnly = new Set([
   "T3CODE_DEV_ALLOWED_ORIGINS",
   "T3CODE_TAILSCALE_SERVE",
   "T3CODE_TAILSCALE_SERVE_PORT",
+  // Meant for the background service's own server; another one that inherits it refuses to start.
+  "T3_SERVICE_LAUNCHER_CONTEXT",
 ]);
 
 /** Keep explicit tombstones so spawn APIs with extendEnv cannot restore server credentials. */

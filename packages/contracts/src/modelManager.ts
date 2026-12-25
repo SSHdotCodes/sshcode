@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 
-import { RunId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { ClientRequestId, RunId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 
 /** Reserved since the first Models helper shipped, including saved state.json threads. */
@@ -18,6 +18,8 @@ export function isModelManagerThreadId(threadId: string): boolean {
 export const ModelManagerRequest = Schema.Struct({
   text: TrimmedNonEmptyString.check(Schema.isMaxLength(2000)),
   instanceId: ProviderInstanceId,
+  /** Sent again under the same id, the request is queued once and gets the first one's reply. */
+  clientRequestId: ClientRequestId,
 });
 export type ModelManagerRequest = typeof ModelManagerRequest.Type;
 

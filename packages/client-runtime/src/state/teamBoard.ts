@@ -22,6 +22,7 @@ import {
   createEnvironmentRpcCommand,
   createEnvironmentRpcSubscriptionAtomFamily,
 } from "./runtime.ts";
+import { makeSendOnce } from "./sendOnce.ts";
 
 export function createTeamBoardAtoms<R, E>(runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>) {
   const subscribe = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
@@ -41,14 +42,30 @@ export function createTeamBoardAtoms<R, E>(runtime: Atom.AtomRuntime<Environment
         ),
       ),
   });
-  const post = createEnvironmentRpcCommand(runtime, {
+  const wordsOf = ({ environmentId, input }: TeamBoardPostTarget) => {
+    const { threadId, text, repo, replyTo, decision } = input;
+    return [environmentId, threadId, text, repo, replyTo, decision];
+  };
+  const command = createEnvironmentRpcCommand(runtime, {
     label: "message the team",
     tag: WS_METHODS.teamBoardPost,
-    concurrency: {
-      mode: "singleFlight",
-      key: ({ environmentId, input }) => `${environmentId}:${input.threadId}`,
-    },
+    // The same words pressed twice count once. Another message must not take the first one's answer.
+    concurrency: { mode: "singleFlight", key: (target) => JSON.stringify(wordsOf(target)) },
   });
+  // The apps name each press anew. After a lost answer the message can be on the board already, so
+  // the same words go out again under the id the server knows.
+  let pressId = "";
+  const sendOnce = makeSendOnce(() => pressId);
+  const post: typeof command = {
+    ...command,
+    run: (registry, target) => {
+      if (target.input.clientRequestId === undefined) return command.run(registry, target);
+      pressId = target.input.clientRequestId;
+      return sendOnce(wordsOf(target), (clientRequestId) =>
+        command.run(registry, { ...target, input: { ...target.input, clientRequestId } }),
+      );
+    },
+  };
   return { subscribe, post };
 }
 
@@ -213,9 +230,11 @@ export function createTeamBoardViewAtoms(options: {
     Atom.writable(
       (get) => get(seenState)[key] ?? null,
       (ctx, mark: string | TeamBoardSeenMark) => {
-        const current = ctx.get(seenState);
+        const shown = ctx.get(seenState);
+        // Another window may have marked boards since this one started.
+        const current = { ...shown, ...decodeSeen(options.seenStorage?.read() ?? null) };
         const marked = markTeamBoardSeen(current[key] ?? null, mark);
-        if (current[key] === marked) return;
+        if (shown[key] === marked) return;
         const next = rememberSeen(current, key, marked);
         ctx.set(seenState, next);
         options.seenStorage?.write(JSON.stringify(next));
@@ -241,7 +260,10 @@ export function createTeamBoardViewAtoms(options: {
       return Atom.make((get): TeamBoardSnapshot | null => {
         const own = get(options.subagentsAtom(ref)) ?? EMPTY_SUBAGENTS;
         const subagents = fixture ? fixture.members(own) : own;
+        // The pill alone asks for no board in an ordinary chat. Somebody who opens one gets an
+        // answer, also when the chat no longer lists its team.
         if (
+          (kind === "summary" || kind === "presence") &&
           !known.has(scoped) &&
           !canHaveTeamBoard(subagents) &&
           get(seenFamily(scoped)) === null
@@ -311,9 +333,8 @@ export function createTeamBoardViewAtoms(options: {
       (get) =>
         teamBoardHistoryList(
           get(snapshotFamily(requestKey(scoped, SUMMARY))),
-          get(historyCursorsFamily(scoped)).map((before) =>
-            get(snapshotFamily(requestKey(scoped, { kind: "history", before }))),
-          ),
+          get(historyCursorsFamily(scoped)),
+          (before) => get(snapshotFamily(requestKey(scoped, { kind: "history", before }))),
         ),
       (ctx, before: string) => {
         const cursors = ctx.get(historyCursorsFamily(scoped));
@@ -546,34 +567,33 @@ export interface TeamBoardHistoryList {
   readonly loading: boolean;
 }
 
-/** The summary's newest page followed by the older pages asked for, in order. */
+/**
+ * The summary's newest page followed by the older pages asked for, in order. A push that ends
+ * meanwhile moves the newest page on, so what then lies between it and them is read as well.
+ */
 export function teamBoardHistoryList(
   summary: TeamBoardSnapshot | null,
-  older: ReadonlyArray<TeamBoardSnapshot | null>,
+  asked: ReadonlyArray<string>,
+  pageBefore: (cursor: string) => TeamBoardSnapshot | null,
 ): TeamBoardHistoryList {
-  const seen = new Set<string>();
-  const pushes: TeamBoardPush[] = [];
-  let olderCursor: string | null = null;
-  for (const page of [summary, ...older]) {
-    if (page === null) return { pushes, olderCursor: null, loading: true };
-    const sorted = newestFirst(page.history ?? []);
-    for (const push of sorted) {
-      if (seen.has(push.id)) continue;
-      seen.add(push.id);
-      pushes.push(push);
-    }
-    olderCursor = page.historyHasMore === true ? (sorted[sorted.length - 1]?.id ?? null) : null;
+  const pushes = new Map<string, TeamBoardPush>();
+  let loading = false;
+  /** Adds a page, and says from where the next older one starts. */
+  const add = (page: TeamBoardSnapshot | null) => {
+    if (page === null) loading = true;
+    const sorted = newestFirst(page?.history ?? []);
+    for (const push of sorted) if (!pushes.has(push.id)) pushes.set(push.id, push);
+    return page?.historyHasMore === true ? (sorted.at(-1)?.id ?? null) : null;
+  };
+  let olderCursor = add(summary);
+  for (const cursor of asked) {
+    while (!pushes.has(cursor) && olderCursor !== null) olderCursor = add(pageBefore(olderCursor));
+    olderCursor = add(pageBefore(cursor));
   }
-  return { pushes, olderCursor, loading: false };
-}
-
-export function teamBoardPillLabel(pill: Pick<TeamBoardPill, "postCount" | "overlapCount">) {
   return {
-    posts: `${pill.postCount} ${pill.postCount === 1 ? "post" : "posts"}`,
-    overlaps:
-      pill.overlapCount === 0
-        ? null
-        : `${pill.overlapCount} ${pill.overlapCount === 1 ? "overlap" : "overlaps"}`,
+    pushes: [...pushes.values()],
+    olderCursor: loading ? null : olderCursor,
+    loading,
   };
 }
 

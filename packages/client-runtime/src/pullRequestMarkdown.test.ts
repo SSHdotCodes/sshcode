@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { splitPullRequestBody } from "./pullRequestMarkdown.ts";
+import { startCpuTimer } from "@t3tools/shared/testing/cpuTime";
+import { splitPullRequestBody, withUploadAddresses } from "./pullRequestMarkdown.ts";
 
 describe("pull request body segmentation", () => {
   it("rejects an invalid fence with a long marker run without rescanning it", () => {
@@ -161,9 +162,9 @@ describe("pull request body segmentation", () => {
       { length: 4_000 },
       () => '<video src="https://example.com/a.mp4">',
     ).join("\n");
-    const startedAt = performance.now();
+    const spent = startCpuTimer();
     expect(splitPullRequestBody(body)).toHaveLength(1);
-    expect(performance.now() - startedAt).toBeLessThan(1_000);
+    expect(spent()).toBeLessThan(1_000);
   });
 
   it("refuses a non-http source rather than making a link out of it", () => {
@@ -191,5 +192,60 @@ describe("media on custom hosts", () => {
     expect(splitPullRequestBody(body)).toEqual([
       { id: "markdown:0", kind: "markdown", text: body },
     ]);
+  });
+
+  // Text typed into GitHub's own editor comes back with Windows line endings.
+  it("reads code blocks in a body with Windows line endings", () => {
+    const code = "```md\r\nhttps://drop.example.com/a.png\r\n```";
+    const parts = splitPullRequestBody(`${code}\r\n\r\nhttps://drop.example.com/b.png\r\n`);
+    expect(parts).toEqual([
+      expect.objectContaining({
+        kind: "markdown",
+        text: "```md\nhttps://drop.example.com/a.png\n```",
+      }),
+      expect.objectContaining({ kind: "attachment", url: "https://drop.example.com/b.png" }),
+    ]);
+  });
+});
+
+describe("uploads in a change request's text", () => {
+  const secret = "66dbcd21ec5d24ed6ea225176098d52b";
+  const uuid = "0f6a3c1e-9d55-4a0c-8a53-0d1f2b6c7e90";
+
+  it("gives an upload on GitLab the address of its project", () => {
+    expect(
+      withUploadAddresses(
+        [
+          `![shot](/uploads/${secret}/shot.png){width=900 height=422}`,
+          `[build.log](/uploads/${secret}/build.log)`,
+          `<img src="/uploads/${secret}/small.png" width="40">`,
+          "[docs](/docs/setup.md) and ![other](https://example.com/uploads/a.png)",
+        ].join("\n"),
+        "https://git.example.com/group/sub/web/-/merge_requests/7",
+      ),
+    ).toBe(
+      [
+        `![shot](https://git.example.com/group/sub/web/uploads/${secret}/shot.png){width=900 height=422}`,
+        `[build.log](https://git.example.com/group/sub/web/uploads/${secret}/build.log)`,
+        `<img src="https://git.example.com/group/sub/web/uploads/${secret}/small.png" width="40">`,
+        "[docs](/docs/setup.md) and ![other](https://example.com/uploads/a.png)",
+      ].join("\n"),
+    );
+  });
+
+  it("gives an attachment on Forgejo and Gitea the address of its repository", () => {
+    const url = "https://example.com/git/acme/web/pulls/3";
+    const address = `https://example.com/git/acme/web/attachments/${uuid}`;
+    expect(withUploadAddresses(`![shot](/attachments/${uuid})`, url)).toBe(`![shot](${address})`);
+    // Newer versions of Gitea leave the first slash out.
+    expect(withUploadAddresses(`<video src="attachments/${uuid}" controls></video>`, url)).toBe(
+      `<video src="${address}" controls></video>`,
+    );
+  });
+
+  it("leaves a text alone without the address of its change request", () => {
+    const body = `![shot](/uploads/${secret}/shot.png)`;
+    expect(withUploadAddresses(body, null)).toBe(body);
+    expect(withUploadAddresses(body, "https://example.com/somewhere")).toBe(body);
   });
 });

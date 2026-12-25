@@ -27,6 +27,8 @@ export interface CaptureCheckpointInput {
   readonly checkpointRef: CheckpointRef;
   /** More refs for the same snapshot. They are written together with the first: all or none. */
   readonly additionalRefs?: ReadonlyArray<CheckpointRef>;
+  /** Leaves out files it cannot read instead of failing. A restore would delete those files. */
+  readonly skipUnreadable?: boolean;
 }
 
 export interface MissingCheckpointRefsInput {
@@ -89,6 +91,14 @@ export class CheckpointStore extends Context.Service<
     ) => Effect.Effect<ReadonlyArray<CheckpointRef>, CheckpointStoreError>;
 
     /**
+     * Whether a checkpoint was taken in another folder than `cwd`: a chat can move to another
+     * worktree between two turns. False for one that is missing or too old to say.
+     */
+    readonly fromAnotherFolder: (
+      input: Omit<RestoreCheckpointInput, "fallbackToHead">,
+    ) => Effect.Effect<boolean, CheckpointStoreError>;
+
+    /**
      * Restore workspace and staging state to a checkpoint.
      *
      * Optionally falls back to current `HEAD` when the checkpoint ref is missing.
@@ -144,7 +154,7 @@ export const make = Effect.gen(function* () {
       return yield* new VcsUnsupportedOperationError({
         operation,
         kind: handle.kind,
-        detail: `${handle.kind} driver does not implement checkpoint operations.`,
+        detail: "Earlier states cannot be restored in this kind of repository.",
       });
     }
     return handle.driver.checkpoints satisfies VcsCheckpointOps;
@@ -167,6 +177,13 @@ export const make = Effect.gen(function* () {
   )(function* (input) {
     const checkpoints = yield* resolveCheckpoints("CheckpointStore.hasCheckpointRef", input.cwd);
     return yield* checkpoints.hasCheckpointRef(input);
+  });
+
+  const fromAnotherFolder: CheckpointStore["Service"]["fromAnotherFolder"] = Effect.fn(
+    "fromAnotherFolder",
+  )(function* (input) {
+    const checkpoints = yield* resolveCheckpoints("CheckpointStore.fromAnotherFolder", input.cwd);
+    return yield* checkpoints.fromAnotherFolder(input);
   });
 
   const missingCheckpointRefs: CheckpointStore["Service"]["missingCheckpointRefs"] = Effect.fn(
@@ -215,6 +232,7 @@ export const make = Effect.gen(function* () {
     captureCheckpoint,
     hasCheckpointRef,
     missingCheckpointRefs,
+    fromAnotherFolder,
     restoreCheckpoint,
     diffCheckpoints,
     listAuthoredPaths,

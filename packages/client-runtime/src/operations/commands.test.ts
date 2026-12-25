@@ -56,6 +56,7 @@ import {
   cancelQueuedRun,
   createProject,
   dismissThreadUserInput,
+  keepThreadUserInputOpen,
   editQueuedRun,
   forkThreadFromRun,
   interruptThreadTurn,
@@ -1519,6 +1520,7 @@ describe("V2 environment commands", () => {
         } else {
           const error = yield* rollback.pipe(Effect.flip);
           expect(error._tag).toBe("OrchestrationV2CheckpointUnavailableError");
+          expect(error.message).not.toMatch(/ordinal|thread/iu);
           expect(commands).toEqual([]);
         }
         expect(projectionRequests).toEqual([v2ThreadId]);
@@ -1592,6 +1594,28 @@ describe("V2 environment commands", () => {
         {
           type: "thread.user-input.dismiss",
           commandId: "dismiss-command",
+          threadId: v2ThreadId,
+          requestId: "request-1",
+        },
+      ]);
+    }).pipe(Effect.provide(layerTestCrypto)),
+  );
+
+  it.effect("keeps a question the user works on open", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({ commands, projects: [] });
+
+      yield* keepThreadUserInputOpen({
+        commandId: CommandId.make("keep-open-command"),
+        threadId: v2ThreadId,
+        requestId: RuntimeRequestId.make("request-1"),
+      }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+
+      expect(commands).toEqual([
+        {
+          type: "thread.user-input.keep-open",
+          commandId: "keep-open-command",
           threadId: v2ThreadId,
           requestId: "request-1",
         },
@@ -1695,7 +1719,7 @@ describe("V2 environment commands", () => {
     }).pipe(Effect.provide(layerTestCrypto)),
   );
 
-  it.effect.each(["answer", "edit", "rewind"] as const)(
+  it.effect.each(["answer", "dismissal", "edit", "rewind"] as const)(
     "replays a lost %s receipt once with exactly the same payload",
     (kind) =>
       Effect.gen(function* () {
@@ -1747,6 +1771,11 @@ describe("V2 environment commands", () => {
               answers: { question: "yes" },
               resendAfterSocketLoss: true,
             });
+          else if (kind === "dismissal")
+            yield* dismissThreadUserInput({
+              threadId: v2ThreadId,
+              requestId: RuntimeRequestId.make("request"),
+            });
           else if (kind === "rewind")
             yield* revertThreadCheckpoint({ threadId: v2ThreadId, turnCount: 0 });
           else
@@ -1790,6 +1819,45 @@ describe("V2 environment commands", () => {
 
       expect(commands).toHaveLength(2);
       expect(commands[1]).toEqual(commands[0]);
+    }).pipe(Effect.provide(layerTestCrypto)),
+  );
+
+  it.effect("sends a Stop again after its connection drops, and refuses one without any", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({ commands, projects: [] });
+      const healthy = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+      yield* SubscriptionRef.set(
+        supervisor.session,
+        Option.some({
+          ...healthy,
+          client: {
+            ...healthy.client,
+            [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command) =>
+              Effect.gen(function* () {
+                commands.push(command as OrchestrationV2Command);
+                yield* SubscriptionRef.set(supervisor.session, Option.some(healthy));
+                return yield* socketClosed();
+              }),
+          },
+        }),
+      );
+      const stop = interruptThreadTurn({
+        threadId: v2ThreadId,
+        runId: RunId.make("active-run"),
+      }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+
+      yield* stop;
+      expect(commands).toHaveLength(2);
+      expect(commands[1]).toEqual(commands[0]);
+
+      yield* SubscriptionRef.set(supervisor.session, Option.none());
+      yield* SubscriptionRef.set(supervisor.state, {
+        ...CONNECTED_STATE,
+        phase: "backoff" as const,
+      });
+      expect((yield* Effect.flip(stop))._tag).toBe("EnvironmentRpcUnavailableError");
+      expect(commands).toHaveLength(2);
     }).pipe(Effect.provide(layerTestCrypto)),
   );
 

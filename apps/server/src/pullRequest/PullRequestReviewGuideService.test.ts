@@ -202,11 +202,12 @@ const makeLayer = (input: {
     ),
     Layer.provide(
       Layer.succeed(ProjectService.ProjectService, {
-        getShell: () =>
+        // As after a quiet minute: the repository is known only to a caller that waits for it.
+        getShell: (_projectId: ProjectId, read?: { readonly awaitRepositoryIdentity?: boolean }) =>
           Effect.succeedSome({
             id: projectId,
             workspaceRoot: input.workspace,
-            repositoryIdentity: input.identity ?? ACME_APP,
+            repositoryIdentity: read?.awaitRepositoryIdentity ? (input.identity ?? ACME_APP) : null,
           }),
       } as unknown as ProjectService.ProjectService["Service"]),
     ),
@@ -694,6 +695,12 @@ it.layer(layerBase, { excludeTestServices: true })("PullRequestReviewGuideServic
       const repositories = yield* makeRepositories;
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
+      // This checkout is only read: the project's hook would install things there, or stop it.
+      yield* fs.writeFileString(
+        `${repositories.workspace}/.git/hooks/post-checkout`,
+        "#!/bin/sh\nexit 2\n",
+        { mode: 0o755 },
+      );
       // Not created yet: the run makes it, as a thread worktree would.
       const worktreesDirectory = path.join(repositories.root, "external-drive", "worktrees");
       const checkout = yield* Deferred.make<string>();
@@ -703,7 +710,7 @@ it.layer(layerBase, { excludeTestServices: true })("PullRequestReviewGuideServic
           ...repositories,
           stored,
           worktreesDirectory,
-          generate: (input) => Deferred.succeed(checkout, input.cwd).pipe(Effect.as({ stops: [] })),
+          generate: ({ cwd }) => Deferred.succeed(checkout, cwd).pipe(Effect.as({ stops: [] })),
         }),
       );
       const service = Context.get(

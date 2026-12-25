@@ -785,7 +785,13 @@ const launchAndUnref = Effect.fn("externalLauncher.launchAndUnref")(function* (
   onError: (cause: unknown) => ExternalLauncherError,
 ): Effect.fn.Return<void, ExternalLauncherError, ChildProcessSpawner.ChildProcessSpawner> {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const command = ChildProcess.make(launch.command, launch.args, launch.options);
+  const command = ChildProcess.make(launch.command, launch.args, {
+    ...launch.options,
+    // The Mac app runs this server as Electron with this mark. An editor that inherits it hands it
+    // to its terminals, where every Electron program would then run as plain Node.
+    env: { ELECTRON_RUN_AS_NODE: undefined },
+    extendEnv: true,
+  });
 
   yield* spawner.spawn(command).pipe(
     Effect.flatMap((handle) => handle.unref),

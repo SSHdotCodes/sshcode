@@ -42,7 +42,10 @@ const makePage = (onClose: () => void) => {
   };
 };
 
-const makeContext = (initialState: SealedProfileState = { cookies: [], origins: [] }) => {
+const makeContext = (
+  initialState: SealedProfileState = { cookies: [], origins: [] },
+  isConnected = () => true,
+) => {
   const events = new NodeEvents.EventEmitter();
   const openPages = new Set<ReturnType<typeof makePage>>();
   let closed = false;
@@ -60,6 +63,7 @@ const makeContext = (initialState: SealedProfileState = { cookies: [], origins: 
     on: vi.fn((event: string, listener: (...args: unknown[]) => void) =>
       events.on(event, listener),
     ),
+    browser: () => ({ isConnected }),
     pages: vi.fn(() => [...openPages]),
     cookies: vi.fn(async () => [...state.cookies]),
     addCookies: vi.fn(async () => undefined),
@@ -85,16 +89,18 @@ const makeContext = (initialState: SealedProfileState = { cookies: [], origins: 
 const makeBrowser = () => {
   const events = new NodeEvents.EventEmitter();
   const contexts: ReturnType<typeof makeContext>[] = [];
+  let connected = true;
   return {
     contexts,
     on: vi.fn((event: string, listener: () => void) => events.on(event, listener)),
     newContext: vi.fn(async (opts?: { storageState?: SealedProfileState }) => {
-      const context = makeContext(opts?.storageState);
+      const context = makeContext(opts?.storageState, () => connected);
       contexts.push(context);
       return context as unknown as BrowserContext;
     }),
     close: vi.fn(async () => {
       for (const context of contexts) await context.close();
+      connected = false;
       events.emit("disconnected");
     }),
   };
@@ -357,6 +363,12 @@ describe("ServerBrowserContexts", () => {
       await attachedPort!.flush!();
       expect(sealedProfiles.saveCookies).toHaveBeenCalledWith("owner", [syncedCookie], 1);
       expect(mockOwner.storageState).not.toHaveBeenCalled();
+
+      // Local website sign-out (without calling port.apply) must also flush to disk when peer.flush() runs.
+      sealedProfiles.saveCookies.mockClear();
+      mockOwner.setState({ cookies: [], origins: [] });
+      await attachedPort!.flush!();
+      expect(sealedProfiles.saveCookies).toHaveBeenCalledWith("owner", [], 2);
 
       // Modify state further and verify idle close flushes full snapshot BEFORE closing context.
       const eventsOrder: string[] = [];
@@ -671,6 +683,36 @@ describe("ServerBrowserContexts", () => {
     await pool.close();
   });
 
+  it("tells a Chrome that died from one that was closed", async () => {
+    const browsers = [makeBrowser(), makeBrowser()];
+    for (const browser of browsers)
+      launches.launch.mockResolvedValueOnce(browser as unknown as Browser);
+    const contexts = new ServerBrowserContexts(options());
+    const [first, other] = await Promise.all([
+      contexts.contextFor(INCOGNITO_BROWSER_PROFILE_ID, "one"),
+      contexts.contextFor(INCOGNITO_BROWSER_PROFILE_ID, "two"),
+    ]);
+    await first.close();
+    expect(contexts.browserDied(first)).toBe(false);
+    // Nobody here asked this one to go.
+    await browsers[0]!.close();
+    expect(contexts.browserDied(other)).toBe(true);
+    // The next tab gets a new one.
+    const next = await contexts.contextFor(INCOGNITO_BROWSER_PROFILE_ID, "two");
+    expect(launches.launch).toHaveBeenCalledTimes(2);
+    expect(contexts.browserDied(next)).toBe(false);
+    // Clearing a profile that has its own folder closes its Chrome as well.
+    let running = true;
+    const human = makeContext(undefined, () => running);
+    launches.persistent.mockResolvedValue(human as unknown as BrowserContext);
+    const profile = await contexts.contextFor("work/team");
+    await contexts.clearProfile("work/team");
+    running = false;
+    expect(contexts.browserDied(profile)).toBe(false);
+    await contexts.close();
+    expect(contexts.browserDied(next)).toBe(false);
+  });
+
   it("evicts a closed context without closing other agents or relaunching chromium", async () => {
     const browser = makeBrowser();
     launches.launch.mockResolvedValue(browser as unknown as Browser);
@@ -808,4 +850,42 @@ describe("ServerBrowserContexts", () => {
       vi.useRealTimers();
     }
   });
+
+  it.each(["closing on its own", "being cleared already"])(
+    "clears a profile that is %s while a tab opens in it",
+    async (situation) => {
+      vi.useFakeTimers();
+      try {
+        const closeGate = Promise.withResolvers<void>();
+        const first = makeContext();
+        const closeFirst = first.close.getMockImplementation()!;
+        first.close.mockImplementation(async () => {
+          await closeGate.promise;
+          await closeFirst();
+        });
+        const second = makeContext();
+        launches.persistent
+          .mockResolvedValueOnce(first as unknown as BrowserContext)
+          .mockResolvedValueOnce(second as unknown as BrowserContext);
+        const pool = new ServerBrowserContexts({ ...options(), idleTimeoutMs: 60_000 });
+        await pool.contextFor("default");
+        const clears: Array<Promise<void>> = [];
+        if (situation === "closing on its own") await vi.advanceTimersByTimeAsync(60_000);
+        else clears.push(pool.clearProfile("default"));
+
+        clears.push(pool.clearProfile("default"));
+        const opening = pool.contextFor("default");
+        closeGate.resolve();
+        const done = vi.fn();
+        void Promise.all([...clears, opening]).then(done);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(done).toHaveBeenCalled();
+        expect(await opening).toBe(second);
+        expect(second.close).not.toHaveBeenCalled();
+        await pool.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 });

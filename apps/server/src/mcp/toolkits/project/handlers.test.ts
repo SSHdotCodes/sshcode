@@ -250,6 +250,8 @@ it.effect("starts a project from just a title when workspaceRoot is omitted", ()
             registered.push(input.workspaceRoot);
             return { ...createdProject, id: input.projectId, workspaceRoot: input.workspaceRoot };
           }),
+        update: ({ projectId, defaultModelSelection = null }) =>
+          Effect.succeed({ ...createdProject, id: projectId, defaultModelSelection }),
         getById: (projectId) =>
           Effect.succeed(
             projectId === createdProjectId ? Option.some(createdProject) : Option.none(),
@@ -296,6 +298,15 @@ it.effect("starts a project from just a title when workspaceRoot is omitted", ()
     // A path still registers that folder, and never makes a named project.
     yield* handle({ title: "Existing", workspaceRoot: "/work/existing" });
     expect(registered).toEqual(["/work/existing"]);
+
+    // Creating records no model, so the one the agent named is set right after.
+    const defaultModelSelection = { instanceId: providerInstanceId, model: "gpt-5" };
+    const chosen = yield* handle({
+      title: "Chosen",
+      workspaceRoot: "/work/chosen",
+      defaultModelSelection,
+    });
+    expect(chosen.at(-1)?.result).toMatchObject({ defaultModelSelection });
 
     // Fields this mode cannot apply are rejected, not dropped.
     for (const extra of [

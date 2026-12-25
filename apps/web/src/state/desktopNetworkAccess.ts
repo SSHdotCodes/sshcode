@@ -26,7 +26,7 @@ class DesktopNetworkAccessUnavailableError extends Schema.TaggedError<DesktopNet
   {},
 ) {
   override get message(): string {
-    return "Desktop network access is unavailable.";
+    return "Network access can only be changed in the SSHCode desktop app.";
   }
 }
 
@@ -35,7 +35,7 @@ class DesktopServerExposureStateLoadError extends Schema.TaggedError<DesktopServ
   { cause: Schema.Defect() },
 ) {
   override get message(): string {
-    return "Failed to load desktop server exposure state.";
+    return "The network settings of this computer could not be read. Try again.";
   }
 }
 
@@ -44,7 +44,7 @@ class DesktopAdvertisedEndpointsLoadError extends Schema.TaggedError<DesktopAdve
   { cause: Schema.Defect() },
 ) {
   override get message(): string {
-    return "Failed to load advertised desktop endpoints.";
+    return "The addresses of this computer could not be read. Try again.";
   }
 }
 

@@ -39,6 +39,21 @@ export function laneDetailsCard(
     : detailsCard;
 }
 
+/** The mascot and its margin in the bottom right corner (`MascotCompanion.module.css`). */
+const MASCOT_CORNER = { width: 76, height: 80 };
+
+/** Whether the workspace card reaches the mascot, which would show its feet below the card. */
+export function detailsCardMeetsMascot(
+  detailsCard: PreviewMiniPlayerObstacles["detailsCard"],
+  container: { readonly width: number; readonly height: number },
+): boolean {
+  return (
+    detailsCard !== null &&
+    detailsCard.right > container.width - MASCOT_CORNER.width &&
+    detailsCard.bottom > container.height - MASCOT_CORNER.height
+  );
+}
+
 /** Pure geometry shared by the conversation, composer, workspace card, and floating preview. */
 export function resolveChatCanvasLayout({
   container,

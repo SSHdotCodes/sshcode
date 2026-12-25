@@ -1,4 +1,5 @@
 import { TextGenerationError } from "@t3tools/contracts";
+import { sanitizeDiagnosticText } from "@t3tools/shared/secretText";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -69,7 +70,8 @@ export function sanitizeThreadTitle(raw: string): string {
     if (inner === unwrapped) break;
     unwrapped = inner;
   }
-  const normalized = unwrapped.replace(/\s+/g, " ");
+  // The model may repeat a key or password from the message it names the chat after.
+  const normalized = sanitizeDiagnosticText(unwrapped.replace(/\s+/g, " "));
 
   if (!normalized || /^['"`\s]+$/.test(normalized)) {
     return "New thread";

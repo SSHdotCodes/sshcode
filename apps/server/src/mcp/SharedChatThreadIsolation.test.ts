@@ -60,6 +60,7 @@ import {
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
+import type { SaidSearch } from "../orchestration-v2/ThreadSearchIndex.ts";
 import { taskReference } from "../orchestration-v2/taskReference.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import { makeMemoryRemoteLinkTransport } from "../orchestration-v2/testkit/RemoteLinkTransport.testkit.ts";
@@ -329,6 +330,8 @@ const makeHarness = Effect.fnUntraced(function* (providers = catalog) {
   const transport = yield* makeMemoryRemoteLinkTransport;
   const scheduledTasks = new Map<ScheduledTaskId, ScheduledTask>();
   const scheduledRunNows: ScheduledTaskId[] = [];
+  const searchable: ThreadId[] = [];
+  const searches: Array<SaidSearch> = [];
   let nextTaskCounter = 0;
 
   const baseToolkits = Layer.mergeAll(
@@ -399,34 +402,27 @@ const makeHarness = Effect.fnUntraced(function* (providers = catalog) {
     ),
     Layer.provide(
       Layer.mock(ThreadSearch.ThreadSearch)({
-        search: () =>
-          Effect.succeed({
-            matches: [
-              {
-                threadId: sharedRootId,
-                projectId: projectA,
+        // Every chat has the word, so what a caller finds is only what it may read.
+        said: (input) =>
+          Effect.sync(() => {
+            searches.push(input);
+            return {
+              matches: searchable.map((id) => ({
+                threadId: id,
+                projectId:
+                  id === otherProjectChatId
+                    ? projectB
+                    : id === botChatId
+                      ? scratchProject
+                      : projectA,
                 source: "user" as const,
-                title: "Shared root",
+                by: "user" as const,
+                title: `Title of ${id}`,
                 snippet: "secret",
+                messageId: MessageId.make(`message:${id}`),
                 messageCreatedAt: timestamp,
-              },
-              {
-                threadId: privateSameProjectId,
-                projectId: projectA,
-                source: "user" as const,
-                title: "Private A",
-                snippet: "secret",
-                messageCreatedAt: timestamp,
-              },
-              {
-                threadId: botChatId,
-                projectId: scratchProject,
-                source: "user" as const,
-                title: "Bot home",
-                snippet: "secret",
-                messageCreatedAt: timestamp,
-              },
-            ],
+              })),
+            };
           }),
       }),
     ),
@@ -521,8 +517,47 @@ const makeHarness = Effect.fnUntraced(function* (providers = catalog) {
     transport,
     scheduledTasks,
     scheduledRunNows,
+    searchable,
+    searches,
     layerToolkits,
   };
+});
+
+/**
+ * Every chat in `chats` has the word: `caller` finds those t3_thread_read opens for it, no others,
+ * and the search itself is told so (a page is not filled with hits that are then thrown away).
+ */
+const searchReach = Effect.fnUntraced(function* <E, R>(
+  harness: Pick<Effect.Success<ReturnType<typeof makeHarness>>, "searchable" | "searches">,
+  invoke: (
+    caller: ThreadId,
+    name: string,
+    args: Record<string, unknown>,
+  ) => Effect.Effect<McpSchema.CallToolResult, E, R>,
+  caller: ThreadId,
+  chats: ReadonlyArray<ThreadId>,
+) {
+  const readable: ThreadId[] = [];
+  for (const threadId of chats) {
+    const read = yield* invoke(caller, "t3_thread_read", { threadId });
+    if (declaredFailure(read) === undefined) readable.push(threadId);
+  }
+  harness.searchable.splice(0, Number.POSITIVE_INFINITY, ...chats);
+  const found = yield* invoke(caller, "t3_thread_search", { query: "secret", limit: 50 });
+  const { matches } = found.structuredContent as {
+    matches: ReadonlyArray<{ threadId: ThreadId; thisChat?: true }>;
+  };
+  expect(
+    matches.map(({ threadId }) => threadId),
+    `${caller} finds what it reads`,
+  ).toEqual(readable);
+  expect(matches.filter(({ thisChat }) => thisChat).map(({ threadId }) => threadId)).toEqual([
+    caller,
+  ]);
+  const asked = harness.searches.at(-1);
+  if (asked?.threadIds !== undefined)
+    expect(chats.filter((id) => asked.threadIds?.includes(id))).toEqual(readable);
+  return { found: readable, narrowed: asked?.threadIds !== undefined };
 });
 
 function scopeFor(threadId: ThreadId): McpInvocationContext.McpInvocationScope {
@@ -944,7 +979,9 @@ describe("SEC-14: linked chats stay inside their own thread tree", () => {
             yield* waitRunning(linkedSubId);
 
             // Locally linked chat lists itself, its subagent, and its link peer — NOT outsiders or bots.
-            const leftList = listIds(yield* invoke(linkedLeftId, "t3_thread_list", {}));
+            const leftList = listIds(
+              yield* invoke(linkedLeftId, "t3_thread_list", { includeDetails: true }),
+            );
             expect(leftList).toContain(linkedLeftId);
             expect(leftList).toContain(linkedSubId);
             expect(leftList).toContain(linkedRightId);
@@ -997,7 +1034,9 @@ describe("SEC-14: linked chats stay inside their own thread tree", () => {
             ]);
 
             // Remotely linked chat hides outsiders from listing.
-            const remoteList = listIds(yield* invoke(remoteLinkedId, "t3_thread_list", {}));
+            const remoteList = listIds(
+              yield* invoke(remoteLinkedId, "t3_thread_list", { includeDetails: true }),
+            );
             expect(remoteList).toEqual([remoteLinkedId]);
 
             // Linked chats (local and remote) and their subagents cannot read/send to outsiders, bots, or other projects.
@@ -1018,6 +1057,26 @@ describe("SEC-14: linked chats stay inside their own thread tree", () => {
                 ).toMatchObject({ code: "capability_denied" });
               }
             }
+
+            // t3_thread_search finds exactly the chats t3_thread_read opens for a linked chat.
+            const everyChat = [
+              linkedLeftId,
+              linkedRightId,
+              linkedSubId,
+              remoteLinkedId,
+              privateSameProjectId,
+              otherProjectChatId,
+              botChatId,
+            ];
+            for (const [caller, found] of [
+              [linkedLeftId, [linkedLeftId, linkedRightId, linkedSubId]],
+              [linkedSubId, [linkedLeftId, linkedSubId]],
+              [remoteLinkedId, [remoteLinkedId]],
+            ] as const)
+              expect(yield* searchReach(harness, invoke, caller, everyChat)).toEqual({
+                found,
+                narrowed: true,
+              });
 
             // Linked subagent can still reach its own lead, not outsiders or peer.
             expect(
@@ -1248,7 +1307,9 @@ describe("SEC-14: linked chats stay inside their own thread tree", () => {
             // Unshared chat passes the tree gate and reaches orchestrator fork validation.
             expect(declaredFailure(ownForked)).toMatchObject({
               code: "orchestration_error",
-              message: expect.stringContaining("No stable source run"),
+              message: expect.stringContaining(
+                "There is no finished answer in this chat to fork from.",
+              ),
             });
           }).pipe(Effect.provide(harness.layerToolkits));
         }),
@@ -2344,8 +2405,8 @@ describe("a linked chat sends to a chat its owner attached", () => {
 
           const sent = yield* send(remoteLinkedId, attachedId);
           expect(declaredFailure(sent)).toBeUndefined();
-          expect(sent.structuredContent).toMatchObject({
-            threadId: attachedId,
+          expect(sent.structuredContent).toEqual({
+            status: null,
             delivery: "queued",
             notice: LINK_ATTACHED_SEND_NOTICE,
           });
@@ -2516,6 +2577,75 @@ describe("a linked chat sends to a chat its owner attached", () => {
           yield* owner.drain();
           expect(yield* told(ownUnsharedId)).toHaveLength(1);
           expect(yield* told(remoteLinkedId)).toHaveLength(0);
+        }),
+      ),
+    30000,
+  );
+
+  it.live(
+    "a wait cut short while the other chat's turn is between tries still wakes at its end",
+    () =>
+      withLinkedOwner((owner) =>
+        Effect.gen(function* () {
+          yield* owner.create(attachedId, "Bug list");
+          yield* owner.say(attachedId, { text: "Start." });
+          yield* owner.running(attachedId);
+          const run = (yield* owner.orchestrator.getThreadProjection(attachedId)).runs[0]!;
+          const failed = (retry: "scheduled" | "cancelled") =>
+            Effect.gen(function* () {
+              const now = yield* DateTime.now;
+              yield* owner.links.write({
+                events: [
+                  {
+                    id: EventId.make(`retry:${retry}`),
+                    type: "run.updated",
+                    threadId: attachedId,
+                    runId: run.id,
+                    occurredAt: now,
+                    payload: {
+                      ...run,
+                      status: "failed",
+                      completedAt: now,
+                      automaticProviderRetry: {
+                        attempt: 1,
+                        status: retry,
+                        scheduledAt:
+                          retry === "cancelled"
+                            ? null
+                            : DateTime.formatIso(DateTime.add(now, { minutes: 5 })),
+                      },
+                    },
+                  },
+                ],
+              });
+            });
+          yield* failed("scheduled");
+          yield* owner.create(ownUnsharedId, "Waiting");
+          yield* owner.say(ownUnsharedId, { text: "Start." });
+          yield* owner.running(ownUnsharedId);
+          const waiting = yield* owner
+            .invoke(ownUnsharedId, "t3_thread_wait", { threadId: attachedId, timeoutMs: 20_000 })
+            .pipe(Effect.forkChild);
+          yield* Effect.sleep("100 millis");
+          yield* owner.say(ownUnsharedId, { text: "Something else first." }, true);
+          const cutShort = (yield* Fiber.join(waiting)).structuredContent;
+          expect(cutShort).toMatchObject({ status: "waiting" });
+          expect(cutShort).not.toHaveProperty("timedOut");
+          yield* failed("cancelled");
+          yield* owner.orchestrator
+            .streamStoredEventsFrom({
+              threadId: ownUnsharedId,
+              afterSequence: 0,
+              eventType: "message.updated",
+            })
+            .pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "message.updated" && event.payload.text.includes(attachedId),
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+            );
         }),
       ),
     30000,
@@ -2881,7 +3011,6 @@ describe("a linked chat sends to a chat its owner attached", () => {
           expect(first).toEqual([
             undefined,
             {
-              threadId: attachedId,
               status: null,
               delivery: "queued",
               notice: LINK_ATTACHED_SEND_NOTICE,

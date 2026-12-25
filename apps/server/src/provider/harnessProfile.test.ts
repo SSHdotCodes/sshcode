@@ -12,28 +12,30 @@ it("distinguishes inherited compaction from invalid native settings", () => {
     expect(configuredCompactLimit(v)).toBeUndefined();
 });
 
-it.effect("compares user instructions without exposing text or counting appended remote notes", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const home = yield* fs.makeTempDirectoryScoped();
-    expect(yield* homeInstructions(home, "codex")).toBeNull();
-    const agents = path.join(home, "AGENTS.md");
-    const user = "Private instruction";
-    yield* fs.writeFileString(agents, user);
-    const local = yield* homeInstructions(home, "codex");
-    expect(local?.signature).toMatch(/^[0-9a-f]{64}$/);
-    expect(Object.values(local ?? {}).join(" ")).not.toContain(user);
-    const note =
-      "\n\n## Running on a remote host\n\nYou are an SSHCode agent on a remote host.\n- Before GPU work, check in.";
-    yield* fs.writeFileString(agents, user + note);
-    expect(yield* homeInstructions(home, "codex")).toEqual({ ...local, machineNote: true });
-    yield* fs.writeFileString(agents, user + note + "\n\n## More work\nUser change");
-    expect((yield* homeInstructions(home, "codex"))?.signature).not.toEqual(local?.signature);
-    yield* fs.writeFileString(path.join(home, "AGENTS.override.md"), "Override");
-    expect((yield* homeInstructions(home, "codex"))?.name).toBe("AGENTS.override.md");
-    expect(yield* homeInstructions(home, "claudeAgent")).toBeNull();
-    yield* fs.writeFileString(path.join(home, "CLAUDE.md"), "x".repeat(300_000));
-    expect(yield* homeInstructions(home, "claudeAgent")).toBeUndefined();
-  }).pipe(Effect.provide(NodeServices.layer)),
+it.effect(
+  "compares user instructions without exposing text or counting appended remote notes",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped();
+      expect(yield* homeInstructions(home, "codex")).toBeNull();
+      const agents = path.join(home, "AGENTS.md");
+      const user = "Private instruction";
+      yield* fs.writeFileString(agents, user);
+      const local = yield* homeInstructions(home, "codex");
+      expect(local?.signature).toMatch(/^[0-9a-f]{64}$/);
+      expect(Object.values(local ?? {}).join(" ")).not.toContain(user);
+      const note =
+        "\n\n## Running on a remote host\n\nYou are an SSHCode agent on a remote host.\n- Before GPU work, check in.";
+      yield* fs.writeFileString(agents, user + note);
+      expect(yield* homeInstructions(home, "codex")).toEqual({ ...local, machineNote: true });
+      yield* fs.writeFileString(agents, user + note + "\n\n## More work\nUser change");
+      expect((yield* homeInstructions(home, "codex"))?.signature).not.toEqual(local?.signature);
+      yield* fs.writeFileString(path.join(home, "AGENTS.override.md"), "Override");
+      expect((yield* homeInstructions(home, "codex"))?.name).toBe("AGENTS.override.md");
+      expect(yield* homeInstructions(home, "claudeAgent")).toBeNull();
+      yield* fs.writeFileString(path.join(home, "CLAUDE.md"), "x".repeat(300_000));
+      expect(yield* homeInstructions(home, "claudeAgent")).toBeUndefined();
+    }).pipe(Effect.provide(NodeServices.layer)),
 );

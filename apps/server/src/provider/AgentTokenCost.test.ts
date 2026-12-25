@@ -195,15 +195,15 @@ describe("AgentTokenCost", () => {
     assert.strictEqual(vibe?.detail, "tools looked up when needed");
 
     const hermes = AgentTokenCost.agentFixedText(acpInput("hermes", "acpRegistry_hermes"));
-    assert.strictEqual(hermes?.toolsLoadOnLookup, false);
+    assert.strictEqual(hermes?.toolsLoadOnLookup, true);
     assert.strictEqual(hermes?.rulesBytes, vibe?.rulesBytes);
     assert.isTrue((hermes?.toolBytes ?? 0) > 0);
 
-    // Qwen Code lists the core tools and looks the rest up through t3_tool.
+    // Qwen Code shows every tool's name and looks the rest up itself.
     const qwen = AgentTokenCost.agentFixedText(acpInput("qwenCode", MODELSCOPE_QWEN_INSTANCE_ID));
     assert.strictEqual(qwen?.toolsLoadOnLookup, true);
     assert.strictEqual(qwen?.rulesBytes, vibe?.rulesBytes);
-    assert.strictEqual(qwen?.toolBytes, bytes(JSON.stringify(deferMcpCatalog([tool] as never))));
+    assert.strictEqual(qwen?.toolBytes, bytes(`- "mcp__t3-code__${tool.name}"\n`));
   });
 
   it("measures OpenCode's exact v1 system field and v2 session instructions entry", () => {

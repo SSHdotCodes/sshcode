@@ -30,7 +30,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import { GrokSettings } from "../settings.ts";
-import { makeGrokAdapterV2 } from "./adapter.ts";
+import { makeGrokAdapterV2, registerGrokAskUserQuestionExtensions } from "./adapter.ts";
 
 const layerTest = Layer.mergeAll(
   NodeServices.layer,
@@ -342,3 +342,48 @@ describe("Grok Fast mode", () => {
     }),
   );
 });
+
+it.effect("shows a Grok question that takes several answers as one, and returns them all", () =>
+  Effect.gen(function* () {
+    type Register = Parameters<typeof registerGrokAskUserQuestionExtensions>[0];
+    const handlers = new Map<
+      string,
+      (params: unknown, context: unknown) => Effect.Effect<unknown>
+    >();
+    const shown: Array<Parameters<Register["requestUserInput"]>[0]> = [];
+    yield* registerGrokAskUserQuestionExtensions({
+      runtime: {
+        handleExtRequest: (method: string, _schema: unknown, handler: never) =>
+          Effect.sync(() => void handlers.set(method, handler)),
+      } as unknown as Register["runtime"],
+      requestUserInput: (request) => {
+        shown.push(request);
+        return Effect.succeed({
+          acknowledgeNativeResponse: Effect.void,
+          answers: { checks: ["Tests", "Docs"] },
+        });
+      },
+    });
+    const response = yield* handlers.get("x.ai/ask_user_question")!(
+      {
+        sessionId: "session-1",
+        toolCallId: "tool-1",
+        mode: "default",
+        questions: [
+          {
+            id: "checks",
+            question: "Which checks?",
+            multiSelect: true,
+            options: [{ label: "Tests" }, { label: "Docs" }, { label: "Types" }],
+          },
+        ],
+      },
+      {},
+    );
+    assert.isTrue(shown[0]?.questions[0]?.multiSelect);
+    assert.deepEqual(response, {
+      outcome: "accepted",
+      answers: { "Which checks?": ["Tests", "Docs"] },
+    });
+  }),
+);

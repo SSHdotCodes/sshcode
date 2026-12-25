@@ -1,7 +1,10 @@
 import * as NodePath from "@effect/platform-node/NodePath";
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeOS from "node:os";
+import * as NodeUtil from "node:util";
+import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -160,6 +163,25 @@ const logInSpanThrough = (overrides: Partial<ServerConfig.ServerConfig["Service"
   });
 
 describe("ServerLoggerLive", () => {
+  it.effect("a full disk under the service's log does not end the server", () =>
+    Effect.gen(function* () {
+      const others = process.stdout.listeners("error") as Array<(error: Error) => void>;
+      yield* Effect.acquireRelease(
+        Effect.sync(() => process.stdout.removeAllListeners("error")),
+        () =>
+          Effect.sync(() => {
+            process.stdout.removeAllListeners("error");
+            for (const listener of others) process.stdout.on("error", listener);
+          }),
+      );
+      // How Node reports a write to the log's file that failed. Unheard, it throws.
+      const full = Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+      assert.throws(() => process.stdout.emit("error", full), "no space left");
+      yield* logThrough({});
+      assert.doesNotThrow(() => process.stdout.emit("error", full));
+    }),
+  );
+
   it.effect("exports log records to the configured logs endpoint", () =>
     Effect.gen(function* () {
       const requests = yield* logThrough({
@@ -271,6 +293,53 @@ describe("ServerLoggerLive", () => {
         trace.records.map((record) => [record.type, record.name]),
         [["log", "orphan warning under test"]],
       );
+    }),
+  );
+
+  it.effect("prints errors without the keys and passwords they quote", () =>
+    Effect.gen(function* () {
+      const secret = "madeUp0123456789abcdefABCDEF";
+      const printed: Array<string> = [];
+      const print = (...args: ReadonlyArray<unknown>) => {
+        printed.push(
+          args.map((arg) => (typeof arg === "string" ? arg : NodeUtil.inspect(arg))).join(" "),
+        );
+      };
+      const console: Console.Console = Object.create(globalThis.console, {
+        log: { value: print },
+        error: { value: print },
+        group: { value: () => {} },
+        groupEnd: { value: () => {} },
+      });
+      yield* Effect.logWarning(
+        `Command failed: docker login -u me -p ${secret} registry`,
+        { stderr: `could not connect to postgres://me:${secret}@db/app` },
+        Cause.die(new Error(`git: the server refused ghp_${secret}`)),
+      ).pipe(
+        Effect.annotateLogs({
+          header: `Authorization: Bearer ${secret}`,
+          pairingUrl: "/pair#token=abc",
+        }),
+        Effect.andThen(
+          Effect.logWarning(`invalid pairingUrl: could not parse Authorization: Bearer ${secret}`),
+        ),
+        Effect.provide(
+          ServerLogger.layer(noopTraceSink).pipe(
+            Layer.provide(layerConfig({})),
+            Layer.provide(layerCollector([])),
+          ),
+        ),
+        Effect.provideService(Console.Console, console),
+      );
+
+      const text = printed.join("\n");
+      assert.notInclude(text, secret);
+      assert.include(text, "docker login -u me -p [REDACTED] registry");
+      assert.include(text, "postgres://me:[REDACTED]@db/app");
+      assert.include(text, "git: the server refused [REDACTED]");
+      assert.include(text, "Authorization: Bearer [REDACTED]");
+      // The link is printed to be opened.
+      assert.include(text, "/pair#token=abc");
     }),
   );
 });

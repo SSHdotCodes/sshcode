@@ -10,6 +10,7 @@ import {
   resolveSplitLayout,
   restoreSplitChat,
   splitHeaderOverlap,
+  splitNeighbor,
   splitPaneIndex,
   SPLIT_CHAT_STORAGE_KEY,
 } from "./splitChatStore";
@@ -105,6 +106,14 @@ describe("split chat state", () => {
     expect(splitPaneIndex(store.getState().split, third)).toBe(-1);
     expect(splitPaneIndex(store.getState().split, null)).toBe(-1);
     expect(splitPaneIndex(null, first)).toBe(-1);
+  });
+
+  it("knows the chat beside a chat, and none for a chat outside the split", () => {
+    const { store } = setup();
+    expect(splitNeighbor(store.getState().split, first)).toEqual(second);
+    expect(splitNeighbor(store.getState().split, second)).toEqual(first);
+    expect(splitNeighbor(store.getState().split, third)).toBeNull();
+    expect(splitNeighbor(null, first)).toBeNull();
   });
 
   it("does not duplicate a chat or replace the split when focusing its other pane", () => {

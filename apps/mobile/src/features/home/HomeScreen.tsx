@@ -19,7 +19,10 @@ import { CLAUDE_RC_TAB } from "@t3tools/contracts";
 import { ThreadSearchResultRow } from "../threads/ThreadSearchResultRow";
 import { ThreadSearchMoreButton } from "../threads/thread-search-match";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
-import { pendingThreadSearchJumpAtom } from "@t3tools/client-runtime/state/thread-search";
+import {
+  pendingThreadSearchJumpAtom,
+  threadSearchNotice,
+} from "@t3tools/client-runtime/state/thread-search";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { groupComparisonThreads } from "@t3tools/client-runtime/state/model-comparison";
 import { sessionBoxFaceThreads } from "@t3tools/client-runtime/state/session-boxes";
@@ -86,7 +89,11 @@ import { discordHomeList } from "../discord/discordHomeList";
 import { cn } from "../../lib/cn";
 import { EmptyState } from "../../components/EmptyState";
 import { MaterialFloatingActionButton } from "../../components/MaterialFloatingActionButton";
-import type { WorkspaceEnvironment, WorkspaceState } from "../../state/workspaceModel";
+import {
+  searchedComputer,
+  type WorkspaceEnvironment,
+  type WorkspaceState,
+} from "../../state/workspaceModel";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { NativePrimaryColumnContext } from "../../native/v5-workspace-context";
 import { nativeHeaderScrollEdgeEffects } from "../../native/scrollEdgeEffects";
@@ -1676,7 +1683,12 @@ function HomeScreenContent(allProps: HomeScreenProps) {
   const v2ListEmpty =
     hasSearchQuery && threadSearch.isPending ? undefined : hasSearchQuery ? (
       <EmptyState
-        title={threadSearch.failed ? "Search failed" : "No matching chats"}
+        title={
+          threadSearch.failed
+            ? "Search failed"
+            : (threadSearchNotice(threadSearch, props.environments.map(searchedComputer)) ??
+              "No matching chats")
+        }
         detail={
           threadSearch.failed
             ? `Couldn't search messages for "${props.searchQuery}". Change the search to try again.`

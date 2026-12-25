@@ -123,15 +123,18 @@ it("ranks literal message matches ahead of workspace and meaning matches", () =>
   const threads = [
     { ...item("workspace", "Recent work", "thread"), searchAboutTerms: ["blur"] },
     item("meaning", "Image effects", "thread"),
+    item("closest", "Hiding faces", "thread"),
     item("message", "Build Prompt Based Image Redaction App", "thread"),
   ];
   const matches = new Map([
-    ["meaning", { literal: false, matchStrength: 0 }],
+    ["meaning", { literal: false, matchStrength: 0, closeness: 36 }],
+    ["closest", { literal: false, matchStrength: 0, closeness: 40 }],
     ["message", { literal: true, matchStrength: 1 }],
   ]);
   expect(filterCommandPaletteItems(threads, "blur", matches).map(({ key }) => key)).toEqual([
     "message",
     "workspace",
+    "closest",
     "meaning",
   ]);
 });

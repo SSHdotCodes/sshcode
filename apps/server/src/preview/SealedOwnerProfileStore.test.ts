@@ -66,6 +66,7 @@ import {
   sealedCookieDeltaFilePath,
   sealedProfileFilePath,
   type OwnerProfileKeyring,
+  type SealedProfileIndexedDBStore,
   type SealedProfileState,
 } from "./SealedOwnerProfileStore.ts";
 
@@ -310,6 +311,64 @@ it.layer(NodeServices.layer)("SealedOwnerProfileStore", (it) => {
         expect(loaded.state.origins).toEqual(state.origins);
         reopened.dispose();
       }).pipe(Effect.scoped),
+  );
+
+  it.effect("saves more cookies than a delta holds, next to the saved site storage", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "sealed-large-jar-" });
+      const profilesDir = path.join(tempDir, "profiles");
+      const store = createSealedOwnerProfileStore({
+        profilesDir,
+        keyring: makeMemoryKeyring(),
+        now: () => 1_800_000_000_000,
+      });
+      yield* Effect.promise(() => store.save("default", sampleState(), 1));
+      yield* Effect.promise(() => store.saveCookies("default", [], 2));
+      // Chrome keeps up to 3,300 cookies of up to 4 KB each.
+      const jar = Array.from({ length: 1_000 }, (_, index) => ({
+        ...sampleState().cookies[0]!,
+        name: `sid_${index}`,
+        value: "v".repeat(2_000),
+      }));
+      yield* Effect.promise(() => store.saveCookies("default", jar, 3));
+
+      const loaded = yield* Effect.promise(() => store.load("default"));
+      expect(loaded.seq).toBe(3);
+      expect(loaded.state.cookies).toHaveLength(1_000);
+      expect(loaded.state.origins).toEqual(sampleState().origins);
+      store.dispose();
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("a stale large cookie jar does not overwrite a newer snapshot or sign-out", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "sealed-stale-large-jar-" });
+      const profilesDir = path.join(tempDir, "profiles");
+      const store = createSealedOwnerProfileStore({
+        profilesDir,
+        keyring: makeMemoryKeyring(),
+        now: () => 1_800_000_000_000,
+      });
+      yield* Effect.promise(() => store.save("default", sampleState(), 1));
+      yield* Effect.promise(() => store.saveCookies("default", [], 5));
+      const jar = Array.from({ length: 1_000 }, (_, index) => ({
+        ...sampleState().cookies[0]!,
+        name: `sid_${index}`,
+        value: "v".repeat(2_000),
+      }));
+      yield* Effect.promise(() => store.saveCookies("default", jar, 4));
+      yield* Effect.promise(() => store.saveCookies("default", jar, 5));
+
+      const loaded = yield* Effect.promise(() => store.load("default"));
+      expect(loaded.seq).toBe(5);
+      expect(loaded.state.cookies).toEqual([]);
+      expect(loaded.state.origins).toEqual(sampleState().origins);
+      store.dispose();
+    }).pipe(Effect.scoped),
   );
 
   it.effect(
@@ -560,6 +619,43 @@ it.layer(NodeServices.layer)("SealedOwnerProfileStore", (it) => {
     expect(sanitized.state.origins[0]?.indexedDB?.map((db) => db.name)).toEqual(["plain_clean_db"]);
   });
 
+  it("omits databases with a record whose key Playwright dropped, which no browser can restore", () => {
+    const database = (
+      name: string,
+      store: Partial<SealedProfileIndexedDBStore> & Pick<SealedProfileIndexedDBStore, "records">,
+    ) => ({
+      name,
+      version: 1,
+      stores: [{ name: "s", autoIncrement: false, indexes: [], ...store }],
+    });
+    const sanitized = sanitizeSealedProfileStateWithReport(
+      {
+        cookies: [],
+        origins: [
+          {
+            origin: "https://app.example.test",
+            localStorage: [],
+            // As storageState() of Chrome returns them.
+            indexedDB: [
+              database("key 0", { records: [{ value: { a: 1 } }] }),
+              database("value 0 as its own key", { keyPath: "", records: [{}] }),
+              database("keys", {
+                records: [{ key: "x", value: { a: 1 } }, { key: "false or null" }],
+              }),
+              database("keys inside", { keyPath: "id", records: [{ value: { id: 0 } }] }),
+            ],
+          },
+        ],
+      },
+      1_800_000_000_000,
+    );
+    expect(sanitized.omittedLossyIndexedDbCount).toBe(2);
+    expect(sanitized.state.origins[0]?.indexedDB?.map((db) => db.name)).toEqual([
+      "keys",
+      "keys inside",
+    ]);
+  });
+
   it.effect(
     "prevents reserved profile ID collisions such as '.sealed' from touching internal sealed storage",
     () =>
@@ -709,7 +805,7 @@ it.layer(NodeServices.layer)("SealedOwnerProfileStore", (it) => {
         yield* Effect.promise(() =>
           expect(freshStore.load("default")).rejects.toMatchObject({
             code: "missing_key",
-            message: expect.stringContaining("Settings > Browser Profiles"),
+            message: expect.stringContaining("Settings > Browser & devices"),
           }),
         );
         expect(yield* fs.exists(sealedProfileFilePath(profilesDir, "default"))).toBe(true);

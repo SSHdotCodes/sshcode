@@ -73,14 +73,16 @@ describe("project RPC errors", () => {
       cause,
     });
 
-    expect(searchError.message).toBe("Failed to search workspace entries in '/workspace'.");
+    expect(searchError.message).toBe("The files in /workspace could not be searched. Try again.");
     expect(searchError.message).not.toContain(cause.message);
     expect(searchError.normalizedCwd).toBe("/workspace");
     expect(searchError.queryLength).toBe("authorization: Bearer secret-token".length);
     expect(searchError).not.toHaveProperty("query");
     expect(searchError.message).not.toMatch(/Bearer|secret-token/);
     expect(searchError.cause).toBe(cause);
-    expect(readError.message).toBe("Failed to read workspace file 'src/index.ts' in '/workspace'.");
+    expect(readError.message).toBe(
+      "This file could not be read. It may be gone, or SSHCode is not allowed to read it.",
+    );
     expect(readError.message).not.toContain(cause.message);
     expect(readError.cause).toBe(cause);
 
@@ -91,7 +93,9 @@ describe("project RPC errors", () => {
       failure: "search_index_search_failed",
       cause,
     });
-    expect(contentSearchError.message).toBe("Failed to search workspace contents in '/workspace'.");
+    expect(contentSearchError.message).toBe(
+      "The files in /workspace could not be searched. Try again.",
+    );
     expect(contentSearchError.message).not.toContain(cause.message);
     expect(contentSearchError).not.toHaveProperty("query");
     expect(contentSearchError.cause).toBe(cause);

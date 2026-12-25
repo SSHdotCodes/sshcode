@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
+import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
 import * as FileSystem from "effect/FileSystem";
 import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
@@ -336,6 +337,36 @@ it.layer(NodeServices.layer)("casual voice service", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("keeps a rewrite that came too late for the first look, and pays for it once", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "voice-late-" });
+      const asked = yield* Queue.unbounded<void>();
+      const service = yield* acquire(dir, () =>
+        Queue.offer(asked, undefined).pipe(Effect.andThen(Effect.delay(lower(), "6 seconds"))),
+      );
+      yield* service.request({ action: "configure", threadId, backend });
+      const look = (id: MessageId) =>
+        service.request({ action: "rewrite", threadId, messageId: id });
+      const late = MessageId.make("reply-three");
+      const first = yield* Effect.forEach([messageId, MessageId.make("reply-two"), late], (id) =>
+        Effect.forkChild(look(id)),
+      );
+      yield* Queue.takeN(asked, 2);
+      yield* TestClock.adjust("6 seconds");
+      expect(yield* Fiber.join(first[0]!)).toHaveProperty("display");
+      expect(yield* Fiber.join(first[1]!)).toHaveProperty("display");
+      yield* Queue.take(asked);
+      // Nobody waits for a message longer than ten seconds: the third is shown as written.
+      yield* TestClock.adjust("5 seconds");
+      expect(yield* Fiber.join(first[2]!)).not.toHaveProperty("display");
+      const again = yield* Effect.forkChild(look(late));
+      yield* TestClock.adjust("1 second");
+      expect(yield* Fiber.join(again)).toHaveProperty("display");
+      expect(yield* Queue.size(asked)).toBe(0);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect(
     "defaults on, asks for a live model, persists per-chat overrides and caches across restarts",
     () =>
@@ -413,6 +444,32 @@ it.layer(NodeServices.layer)("casual voice service", (it) => {
         })
         .pipe(Effect.flip);
       expect(invalid._tag).toBe("CasualVoiceError");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("asks a model ever less often for a message it cannot rewrite", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "voice-refused-" });
+      let calls = 0;
+      const refuse = () => {
+        calls++;
+        return Effect.succeed({ output: "I can't help with that." });
+      };
+      let service = yield* acquire(dir, refuse);
+      yield* service.request({ action: "configure", threadId, backend });
+      yield* service.request({ action: "rewrite", threadId, messageId });
+      yield* TestClock.adjust("2 minutes");
+      yield* service.request({ action: "rewrite", threadId, messageId });
+      // A model that was only down for a moment is asked again soon.
+      expect(calls).toBe(2);
+      // Shown every five minutes for a day, over a restart too.
+      for (let shown = 0; shown < 288; shown++) {
+        if (shown === 100) service = yield* acquire(dir, refuse);
+        yield* TestClock.adjust("5 minutes");
+        yield* service.request({ action: "rewrite", threadId, messageId });
+      }
+      expect(calls).toBeLessThan(8);
     }).pipe(Effect.scoped),
   );
 });
@@ -517,6 +574,18 @@ it.effect("uses an OpenAI-compatible endpoint against a fake server only", () =>
 );
 
 describe("bounded durable cache", () => {
+  it("keeps the file short enough to be read again, in Japanese too", () => {
+    const entries = Array.from({ length: 256 }, (_, index) => ({
+      key: `${index}`.padStart(64, "0"),
+      messageId: `message-${index}`,
+      threadId: "thread",
+      text: "語".repeat(4_000),
+      at: 1_000 + index,
+    }));
+    const kept = CasualVoice.boundedEntries(entries, 2_000);
+    expect(kept.length).toBeGreaterThan(100);
+    expect(Buffer.byteLength(JSON.stringify(kept))).toBeLessThan(CasualVoice.CACHE_BYTES);
+  });
   it("dedupes, expires old entries and bounds count and bytes", () => {
     const now = 5_000_000_000;
     const items = Array.from({ length: 400 }, (_, i) => ({

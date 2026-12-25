@@ -3,7 +3,11 @@ import * as NodeAssert from "node:assert/strict";
 import { describe, it } from "vite-plus/test";
 import type * as EffectCodexSchema from "effect-codex-app-server/schema";
 
-import { describeMcpElicitation, toMcpElicitationResponse } from "./CodexMcpElicitation.ts";
+import {
+  describeMcpElicitation,
+  mcpElicitationAsksForValues,
+  toMcpElicitationResponse,
+} from "./CodexMcpElicitation.ts";
 
 describe("Codex MCP elicitation approvals", () => {
   const request = {
@@ -49,6 +53,53 @@ describe("Codex MCP elicitation approvals", () => {
     const { _meta, ...requestWithoutMetadata } = request;
 
     NodeAssert.equal(describeMcpElicitation(requestWithoutMetadata).appName, "Safari");
+  });
+
+  it("tells a form that asks for values from a prompt to approve", () => {
+    const form = (properties: object, _meta?: object, required?: ReadonlyArray<string>) =>
+      mcpElicitationAsksForValues({
+        ...request,
+        _meta,
+        requestedSchema: {
+          type: "object",
+          properties,
+          ...(required === undefined ? {} : { required }),
+        },
+      } as EffectCodexSchema.McpServerElicitationRequestParams);
+    NodeAssert.equal(form({ confirm: { type: "boolean", default: false } }), true);
+    NodeAssert.equal(form({ note: { type: "string" } }), true);
+    NodeAssert.equal(form({}), false);
+    NodeAssert.equal(form(request.requestedSchema.properties), false);
+    NodeAssert.equal(form({ always: { type: "boolean" } }), false);
+    // Any value field must be asked even alongside a persistence field or persistence metadata.
+    NodeAssert.equal(form({ always: { type: "boolean" }, note: { type: "string" } }), true);
+    NodeAssert.equal(
+      form({ always: { type: "boolean" }, confirm: { type: "boolean", default: true } }),
+      true,
+    );
+    NodeAssert.equal(form({ note: { type: "string" } }, { persist: ["always"] }), true);
+    NodeAssert.equal(
+      form({ confirm: { type: "boolean", default: true } }, { allowPersistentApproval: true }),
+      true,
+    );
+    // A non-approval enum that happens to include "once" is still a value field.
+    NodeAssert.equal(
+      form({ frequency: { type: "string", enum: ["once", "daily", "weekly"] } }),
+      true,
+    );
+    // Unparsed form schemas (e.g. non-string enums) fail closed instead of silently accepting.
+    const numericEnumRequest = {
+      ...request,
+      requestedSchema: {
+        type: "object",
+        properties: { count: { type: "integer", enum: [1, 2, 3] } },
+        required: ["count"],
+      },
+    } as unknown as EffectCodexSchema.McpServerElicitationRequestParams;
+    NodeAssert.equal(mcpElicitationAsksForValues(numericEnumRequest), true);
+    NodeAssert.deepStrictEqual(toMcpElicitationResponse(numericEnumRequest, "accept"), {
+      action: "cancel",
+    });
   });
 
   it("returns the accepted form option to Codex", () => {

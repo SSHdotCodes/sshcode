@@ -29,6 +29,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
 import { readEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { alertSettingsNotSaved } from "../settings/settingsNotSavedAlert";
 import {
   activeBotEntries,
   botThreadKeys,
@@ -168,7 +169,6 @@ export function useBotsEnabled(): {
   const configs = useAtomValue(environmentServerConfigsAtom);
   const save = useAtomCommand(serverEnvironment.updateSettings, {
     label: "bots switch update",
-    reportFailure: true,
   });
   const targets = useMemo(
     () =>
@@ -193,13 +193,17 @@ export function useBotsEnabled(): {
       setPending(entry);
       const writes = targets
         .filter((environmentId) => readEnvironmentScope(environmentId, AuthSettingsWriteScope))
-        .map((environmentId) => save({ environmentId, input: { patch: botsEnabledPatch(value) } }));
-      void Promise.all(writes).then((results) => {
-        if (results.every((result) => result._tag === "Failure"))
+        .map(async (environmentId) => ({
+          label: configs.get(environmentId)?.environment.label ?? "This computer",
+          result: await save({ environmentId, input: { patch: botsEnabledPatch(value) } }),
+        }));
+      void Promise.all(writes).then((saves) => {
+        if (saves.some(({ result }) => result._tag === "Failure"))
           setPending((current) => (current === entry ? null : current));
+        alertSettingsNotSaved(saves);
       });
     },
-    [save, synced, targets],
+    [configs, save, synced, targets],
   );
   return {
     enabled: pending?.value ?? synced,

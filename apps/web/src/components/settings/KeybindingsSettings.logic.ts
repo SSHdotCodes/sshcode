@@ -82,6 +82,14 @@ export const DEFAULT_WHEN_VARIABLE =
   ) ?? "terminalFocus";
 const KNOWN_WHEN_VARIABLES = new Set(DEFAULT_WHEN_VARIABLES);
 
+/**
+ * What "Condition" adds before a variable is picked: it changes nothing, whatever it joins. A real
+ * variable there would quietly narrow the shortcut, or switch it off beside its own opposite.
+ */
+export function newWhenCondition(operator: "and" | "or" = "and"): KeybindingWhenNode {
+  return { type: "identifier", name: operator === "and" ? "true" : "false" };
+}
+
 export function shortcutToKeybindingInput(shortcut: KeybindingShortcut): string {
   const parts: string[] = [];
   if (shortcut.modKey) parts.push("mod");
@@ -142,36 +150,40 @@ function sourceForBinding(binding: ResolvedKeybindingRule): KeybindingSource {
     return "Project";
   }
 
-  const bindingKey = shortcutToKeybindingInput(binding.shortcut);
-  const bindingWhen = whenAstToExpression(binding.whenAst);
-  const isDefault = DEFAULT_RESOLVED_KEYBINDINGS.some(
-    (entry) =>
-      entry.command === binding.command &&
-      shortcutToKeybindingInput(entry.shortcut) === bindingKey &&
-      whenAstToExpression(entry.whenAst) === bindingWhen,
-  );
+  const isDefault = DEFAULT_RESOLVED_KEYBINDINGS.some((entry) => isSameBinding(entry, binding));
 
   return isDefault ? "Default" : "Custom";
 }
 
+function isSameBinding(left: ResolvedKeybindingRule, right: ResolvedKeybindingRule): boolean {
+  return (
+    left.command === right.command &&
+    shortcutToKeybindingInput(left.shortcut) === shortcutToKeybindingInput(right.shortcut) &&
+    whenAstToExpression(left.whenAst) === whenAstToExpression(right.whenAst)
+  );
+}
+
+/**
+ * The default a binding goes back to. A command can have several: one that is still in the list
+ * is not what this binding was changed from, and resetting to it would only drop the binding.
+ */
 function defaultBindingForBinding(
   binding: ResolvedKeybindingRule,
+  keybindings: ResolvedKeybindingsConfig,
 ): ResolvedKeybindingRule | undefined {
-  const bindingKey = shortcutToKeybindingInput(binding.shortcut);
-  const bindingWhen = whenAstToExpression(binding.whenAst);
+  const defaults = DEFAULT_RESOLVED_KEYBINDINGS.filter(
+    (entry) => entry.command === binding.command,
+  );
+  const unchanged = defaults.find((entry) => isSameBinding(entry, binding));
+  if (unchanged || defaults.length < 2) return unchanged ?? defaults[0];
 
+  const missing = defaults.filter(
+    (entry) => !keybindings.some((other) => isSameBinding(other, entry)),
+  );
+  const candidates = missing.length > 0 ? missing : defaults;
+  const bindingWhen = whenAstToExpression(binding.whenAst);
   return (
-    DEFAULT_RESOLVED_KEYBINDINGS.find(
-      (entry) =>
-        entry.command === binding.command &&
-        shortcutToKeybindingInput(entry.shortcut) === bindingKey &&
-        whenAstToExpression(entry.whenAst) === bindingWhen,
-    ) ??
-    DEFAULT_RESOLVED_KEYBINDINGS.find(
-      (entry) =>
-        entry.command === binding.command && whenAstToExpression(entry.whenAst) === bindingWhen,
-    ) ??
-    DEFAULT_RESOLVED_KEYBINDINGS.find((entry) => entry.command === binding.command)
+    candidates.find((entry) => whenAstToExpression(entry.whenAst) === bindingWhen) ?? candidates[0]
   );
 }
 
@@ -258,17 +270,70 @@ export function groupKeybindingRows(
   });
 }
 
+const MODIFIER_NAMES: ReadonlyMap<string, string> = new Map([
+  ["⌘", "cmd"],
+  ["command", "cmd"],
+  ["cmd", "cmd"],
+  ["meta", "cmd"],
+  ["⌃", "ctrl"],
+  ["control", "ctrl"],
+  ["ctrl", "ctrl"],
+  ["⌥", "alt"],
+  ["option", "alt"],
+  ["opt", "alt"],
+  ["alt", "alt"],
+  ["⇧", "shift"],
+  ["shift", "shift"],
+]);
+
+/** Finds a shortcut by its keys as people write them: "⌘K", "cmd+k" or "ctrl shift p". */
+export function shortcutHasKeys(
+  shortcut: KeybindingShortcut,
+  query: string,
+  platform: string,
+): boolean {
+  const words = query
+    .replace(/[⌘⌃⌥⇧]/g, " $& ")
+    .split(/[\s+]+/)
+    .filter(Boolean);
+  // Without a modifier these are ordinary words, not keys.
+  if (!words.some((word) => MODIFIER_NAMES.has(word))) return false;
+  const keys = new Set([
+    shortcutToKeybindingInput({ ...NO_MODIFIERS, key: shortcut.key }),
+    ...shortcutKeycaps(shortcut, platform).map((cap) => {
+      const name = cap.toLowerCase();
+      return MODIFIER_NAMES.get(name) ?? name;
+    }),
+  ]);
+  return words.every((word) => keys.has(MODIFIER_NAMES.get(word) ?? word));
+}
+
+const NO_MODIFIERS = {
+  modKey: false,
+  metaKey: false,
+  ctrlKey: false,
+  altKey: false,
+  shiftKey: false,
+} as const;
+
 export function buildKeybindingRows(
   keybindings: ResolvedKeybindingsConfig,
   query: string,
+  platform = navigator.platform,
 ): ReadonlyArray<KeybindingRow> {
   const normalizedQuery = query.trim().toLowerCase();
-  const rows = keybindings.map((binding, index) => {
-    const defaultBinding = defaultBindingForBinding(binding);
+  // Counted per binding, not by place in the list: saving one binding moves the
+  // others, and a row whose id changes loses the shortcut being edited in it.
+  const seen = new Map<string, number>();
+  const rows = keybindings.map((binding) => {
+    const defaultBinding = defaultBindingForBinding(binding, keybindings);
     const key = shortcutToKeybindingInput(binding.shortcut);
     const when = whenAstToExpression(binding.whenAst);
+    const rowId = keybindingRowId(binding.command, key, when);
+    const occurrence = seen.get(rowId) ?? 0;
+    seen.set(rowId, occurrence + 1);
     return {
-      id: `${keybindingRowId(binding.command, key, when)}\u0000${index}`,
+      id: `${rowId}\u0000${occurrence}`,
       command: binding.command,
       key,
       when,
@@ -311,6 +376,7 @@ export function buildKeybindingRows(
         .replaceAll("chat", "thread")
         .includes(normalizedQuery) ||
       row.key.toLowerCase().includes(normalizedQuery) ||
+      shortcutHasKeys(row.binding.shortcut, normalizedQuery, platform) ||
       row.when.toLowerCase().includes(normalizedQuery) ||
       row.source.toLowerCase().includes(normalizedQuery)
     );

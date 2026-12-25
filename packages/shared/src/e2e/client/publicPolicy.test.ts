@@ -202,7 +202,11 @@ describe("E17 public build client choice (§13.3, A-E17)", () => {
   it("never writes plaintext choice from server or relay input (§13.3/§18)", async () => {
     const { trust, items } = makeMemoryTrust();
     // Attack: server descriptor or relay list attempts to set plaintext choice.
-    for (const trigger of ["server-descriptor", "relay-list", "auto"] as unknown as Array<"user-tap">) {
+    for (const trigger of [
+      "server-descriptor",
+      "relay-list",
+      "auto",
+    ] as unknown as Array<"user-tap">) {
       await expect(
         acceptPlaintextChoice({
           buildPolicy: "public",
@@ -233,7 +237,8 @@ describe("E17 public build client choice (§13.3, A-E17)", () => {
       kind: "insecure-same-origin",
       host: "192.168.1.20:3773",
       hostPort: "192.168.1.20:3773",
-      message: "192.168.1.20:3773 can't make an encrypted connection from this page. Connect without encryption?",
+      message:
+        "192.168.1.20:3773 can't make an encrypted connection from this page. Connect without encryption?",
       actionLabel: "Connect without encryption",
     });
 
@@ -270,7 +275,9 @@ describe("E17 public build client choice (§13.3, A-E17)", () => {
         outcome: { state: "blocked", reason: "insecure-context" },
       }),
     ).toBeNull();
-    expect(isSameOriginAddress("http://192.168.1.20:3773", "https://192.168.1.20:3773")).toBe(false);
+    expect(isSameOriginAddress("http://192.168.1.20:3773", "https://192.168.1.20:3773")).toBe(
+      false,
+    );
   });
 
   it("binds stored plaintext choice to exact host and port and ignores it on a T3 Connect tunnel route of the same environment (A-E17.2)", async () => {

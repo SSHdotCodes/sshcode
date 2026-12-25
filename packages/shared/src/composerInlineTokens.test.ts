@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { collectComposerInlineTokens } from "./composerInlineTokens.ts";
 import { serializeComposerFileLink } from "./composerTrigger.ts";
 import { resolveMarkdownFileLinkTarget } from "./markdownLinks.ts";
+import { startCpuTimer } from "./testing/cpuTime.ts";
 
 describe("collectComposerInlineTokens", () => {
   it.each([
@@ -226,9 +227,9 @@ describe("collectComposerInlineTokens", () => {
   it("stays fast on unterminated bracket runs", () => {
     // Unbounded, the label body rescanned the rest of the text from every
     // whitespace: this input took seconds.
-    const started = performance.now();
+    const spent = startCpuTimer();
     expect(collectComposerInlineTokens(" [[".repeat(40_000))).toEqual([]);
-    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(spent()).toBeLessThan(1_000);
   });
 
   it("does not treat protocol-relative links as file mentions", () => {

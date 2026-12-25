@@ -192,7 +192,10 @@ export function applyPreviewServerEvent(ref: ScopedThreadRef, event: PreviewEven
               ? current.recentlySeenUrls
               : dedupeRecentUrls(current.recentlySeenUrls, snapshot.navStatus.url);
           const sessions = { ...current.sessions, [snapshot.tabId]: snapshot };
-          const activeTabId = event.type === "opened" ? snapshot.tabId : current.activeTabId;
+          // An agent's quiet tab leaves the person's own tab the one their next toggle opens.
+          const quiet = snapshot.reveal === false && current.activeTabId !== null;
+          const activeTabId =
+            event.type === "opened" && !quiet ? snapshot.tabId : current.activeTabId;
           const activeSnapshot = sessions[activeTabId ?? snapshot.tabId] ?? snapshot;
           return {
             ...current,

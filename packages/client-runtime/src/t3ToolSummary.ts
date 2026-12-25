@@ -1,4 +1,5 @@
 import { delegatedTaskHandle } from "@t3tools/shared/delegatedTaskHandle";
+import { memoizeText } from "@t3tools/shared/memoizeText";
 import type { T3McpToolSummaryAction } from "@t3tools/shared/t3McpToolPresentation";
 
 export interface T3ToolSummaryCall {
@@ -67,16 +68,7 @@ function readInput(value: unknown): Record<string, unknown> | undefined {
 
 /** MCP errors can be returned as data even when the provider completed the tool call. */
 export function t3ToolResultIndicatesFailure(output: unknown): boolean {
-  if (typeof output === "string") {
-    const known = stringResultFailureMemo.get(output);
-    if (known !== undefined) return known;
-    const failed = readResult(output).failed;
-    if (stringResultFailureMemo.size >= RESULT_FAILURE_MEMO_SIZE) {
-      stringResultFailureMemo.delete(stringResultFailureMemo.keys().next().value!);
-    }
-    stringResultFailureMemo.set(output, failed);
-    return failed;
-  }
+  if (typeof output === "string") return stringResultIndicatesFailure(output);
   if (output === null || typeof output !== "object") return readResult(output).failed;
   const known = objectResultFailureMemo.get(output);
   if (known !== undefined) return known;
@@ -89,9 +81,12 @@ export function t3ToolResultIndicatesFailure(output: unknown): boolean {
  * Outputs are immutable once recorded, and reading one JSON-parses it; the
  * timeline asks for every row on every chat switch, several times a row.
  */
-const stringResultFailureMemo = new Map<string, boolean>();
+const stringResultIndicatesFailure = memoizeText(
+  (output) => readResult(output).failed,
+  2_000,
+  4_000_000,
+);
 const objectResultFailureMemo = new WeakMap<object, boolean>();
-const RESULT_FAILURE_MEMO_SIZE = 2_000;
 
 function countEntities(ids: ReadonlyArray<string | undefined>): number {
   return (

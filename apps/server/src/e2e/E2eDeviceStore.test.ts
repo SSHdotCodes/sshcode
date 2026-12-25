@@ -241,6 +241,157 @@ it.effect.each(lossCases)(
     }).pipe(Effect.provide(layer)),
 );
 
+// A Mac with a full disk refused every phone until it was restarted, because one new login could
+// not be saved, and told its owner to reset the keys.
+it.effect("a full disk refuses a new login or device and leaves the others connected", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    let full: "no" | "at once" | "after the first file" = "no";
+    let renamed = 0;
+    const noSpace = (file: string) =>
+      Effect.fail(
+        PlatformError.systemError({
+          _tag: "Unknown",
+          module: "FileSystem",
+          method: "open",
+          description: "ENOSPC: no space left on device",
+          pathOrDescriptor: file,
+        }),
+      );
+    const disk: FileSystem.FileSystem = {
+      ...fs,
+      open: (file, options) =>
+        file.endsWith(".tmp") &&
+        (full === "at once" || (full === "after the first file" && renamed > 0))
+          ? noSpace(file)
+          : fs.open(file, options),
+      rename: (from, to) =>
+        Effect.andThen(
+          fs.rename(from, to),
+          Effect.sync(() => void renamed++),
+        ),
+    };
+    const login = (id: string) => ({ ...fixtureSession, id });
+    yield* withStore(
+      Effect.gen(function* () {
+        const store = yield* Devices.E2eDeviceStore;
+        const key = publicKey();
+        const device = yield* add(key);
+        yield* store.updatePolicy(() => ({ require: true, requireOnAt: switched }));
+        yield* store.setPlainSession("kept", login("kept"));
+        const socket = yield* Effect.forkChild(store.awaitInvalidation(device.id), {
+          startImmediately: true,
+        });
+
+        full = "at once";
+        expect((yield* Effect.flip(store.setPlainSession("new", login("new")))).reason).toBe(
+          "persist",
+        );
+        expect((yield* Effect.flip(add())).reason).toBe("persist");
+        expect(yield* store.requireState).toBe("on");
+        expect((yield* store.findDevice(key))?.id).toBe(device.id);
+        expect(yield* store.state).toMatchObject({
+          document: { plainSessions: [{ id: "kept" }], devices: [{ id: device.id }] },
+        });
+        expect(socket.pollUnsafe()).toBeUndefined();
+
+        full = "no";
+        yield* store.setPlainSession("new", login("new"));
+
+        // A removal that can't be saved still shuts everyone out.
+        full = "at once";
+        expect((yield* Effect.flip(store.removeDevice(device.id))).reason).toBe("persist");
+        expect(yield* store.requireState).toBe("locked");
+        expect(yield* Fiber.join(socket)).toBe("server-error");
+        // The saved settings are fine, and a reset would forget every phone.
+        expect((yield* Effect.flip(store.removeDevice(device.id))).message).toContain(
+          "Restart SSHCode; if that doesn't help, reset",
+        );
+      }),
+    ).pipe(Effect.provideService(FileSystem.FileSystem, disk));
+
+    // So does a write that got as far as replacing the settings but not their backup.
+    full = "no";
+    yield* withStore(
+      Effect.gen(function* () {
+        const store = yield* Devices.E2eDeviceStore;
+        expect(yield* store.requireState).toBe("on");
+        renamed = 0;
+        full = "after the first file";
+        yield* Effect.flip(add());
+        expect(yield* store.requireState).toBe("locked");
+      }),
+    ).pipe(Effect.provideService(FileSystem.FileSystem, disk));
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "locks on a failed write that replaces an existing plain entry or finds a different file at the same generation",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const p = yield* paths;
+      let full = false;
+      const noSpace = (file: string) =>
+        Effect.fail(
+          PlatformError.systemError({
+            _tag: "Unknown",
+            module: "FileSystem",
+            method: "open",
+            description: "ENOSPC: no space left on device",
+            pathOrDescriptor: file,
+          }),
+        );
+      const disk: FileSystem.FileSystem = {
+        ...fs,
+        open: (file, options) =>
+          full && file.endsWith(".tmp") ? noSpace(file) : fs.open(file, options),
+      };
+
+      // Case 1: replacing an existing plain session (e.g. shortening its expiry) is not purely adding.
+      yield* withStore(
+        Effect.gen(function* () {
+          const store = yield* Devices.E2eDeviceStore;
+          yield* add();
+          yield* store.updatePolicy(() => ({ require: true, requireOnAt: switched }));
+          yield* store.setPlainSession("kept", {
+            ...fixtureSession,
+            id: "kept",
+            expiresAt: "2099-01-01T00:00:00.000Z",
+          });
+          full = true;
+          expect(
+            (yield* Effect.flip(
+              store.setPlainSession("kept", {
+                ...fixtureSession,
+                id: "kept",
+                expiresAt: "2026-01-01T00:00:00.000Z",
+              }),
+            )).reason,
+          ).toBe("persist");
+          expect(yield* store.requireState).toBe("locked");
+        }),
+      ).pipe(Effect.provideService(FileSystem.FileSystem, disk));
+
+      // Case 2: a failed add must still lock if the file on disk differs from memory at the same generation.
+      full = false;
+      yield* withStore(
+        Effect.gen(function* () {
+          const store = yield* Devices.E2eDeviceStore;
+          const onDisk = JSON.parse(yield* fs.readFileString(p.current)) as {
+            devices: unknown[];
+          };
+          const altered = JSON.stringify({ ...onDisk, devices: [] });
+          yield* fs.writeFileString(p.current, altered);
+          yield* fs.chmod(p.current, 0o600);
+          full = true;
+          expect((yield* Effect.flip(add())).reason).toBe("persist");
+          expect(yield* store.requireState).toBe("locked");
+        }),
+      ).pipe(Effect.provideService(FileSystem.FileSystem, disk));
+    }).pipe(Effect.provide(layer)),
+);
+
 /** `knows`: a copy that can still be read says whether require mode was on. */
 const damageCases = [
   { condition: "missing", previous: true, expected: "degraded", knows: true },

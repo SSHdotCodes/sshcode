@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { ThreadId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { processEnds } from "@t3tools/shared/testing/processEnds";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -49,7 +50,7 @@ describe("monitor process groups", () => {
       expect(pid).toBeGreaterThan(1);
       expect(yield* service.stop(threadId, monitorId)).toBe(true);
       // This PID came from the child we spawned, never from matching other processes.
-      expect(() => process.kill(pid, 0)).toThrow();
+      expect(yield* Effect.promise(() => processEnds(pid))).toBe(true);
     }).pipe(
       Effect.scoped,
       Effect.provide(MonitorService.layer.pipe(Layer.provide(NodeServices.layer))),
@@ -76,6 +77,59 @@ describe("monitor process groups", () => {
         "one\ntwo\nStderr tail:\nproblem",
       ]);
       expect(events.at(-1)?.notification.summary).toBe("Exit test: exited with code 4");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(MonitorService.layer.pipe(Layer.provide(NodeServices.layer))),
+    ),
+  );
+
+  it.live("reports the line a progress bar ends as, not each time it was redrawn", () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const service = yield* MonitorService.MonitorService;
+      const bar = `i=0; while [ $i -lt 200 ]; do printf '\\r%3d/200 [##########          ] 12.3 it/s, training' $i; i=$((i+1)); done`;
+      yield* service.start({
+        threadId,
+        cwd: process.cwd(),
+        requestNamespace: "test",
+        command: `${bar}; echo ' step 100 loss 0.31'; ${bar}`,
+        description: "Bar test",
+      });
+      const events = yield* service.events.pipe(
+        Stream.takeUntil((event) => event.notification.outcome === "completed"),
+        Stream.runCollect,
+      );
+      expect(events.map((event) => event.notification.detail).join("\n")).toBe(
+        [
+          "199/200 [##########          ] 12.3 it/s, training step 100 loss 0.31",
+          "199/200 [##########          ] 12.3 it/s, training",
+        ].join("\n"),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(MonitorService.layer.pipe(Layer.provide(NodeServices.layer))),
+    ),
+  );
+
+  it.live("shows the text behind the zero bytes of a log that was emptied", () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const service = yield* MonitorService.MonitorService;
+      yield* service.start({
+        threadId,
+        cwd: process.cwd(),
+        requestNamespace: "test",
+        command:
+          "head -c 9000 /dev/zero; echo step 5; head -c 9000 /dev/zero >&2; echo oops >&2; exit 4",
+        description: "Emptied log test",
+      });
+      const events = yield* service.events.pipe(
+        Stream.takeUntil((event) => event.notification.outcome === "failed"),
+        Stream.runCollect,
+      );
+      expect(events.map((event) => event.notification.detail).join("\n")).toBe(
+        "step 5\nStderr tail:\noops\n",
+      );
     }).pipe(
       Effect.scoped,
       Effect.provide(MonitorService.layer.pipe(Layer.provide(NodeServices.layer))),

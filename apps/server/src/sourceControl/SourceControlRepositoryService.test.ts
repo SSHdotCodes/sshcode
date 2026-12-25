@@ -156,10 +156,7 @@ it.effect("preserves provider failures without deriving the repository message f
     assert.strictEqual(error.provider, "github");
     assert.strictEqual(error.operation, "lookupRepository");
     assert.strictEqual(error.detail, "The source control operation could not be completed.");
-    assert.strictEqual(
-      error.message,
-      "Source control repository operation lookupRepository failed for github: The source control operation could not be completed.",
-    );
+    assert.strictEqual(error.message, error.detail);
     assert.strictEqual(error.cause, providerCause);
   }).pipe(Effect.provide(layer({ provider })));
 });
@@ -463,6 +460,45 @@ it.effect("says that a clone ran out of time instead of only that it failed", ()
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("says that Git is missing instead of only that the clone failed", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-source-control-no-git-" });
+    const error = yield* Effect.gen(function* () {
+      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+      return yield* Effect.flip(
+        service.cloneRepository({
+          remoteUrl: CLONE_URLS.sshUrl,
+          destinationPath: path.join(parent, "t3code"),
+        }),
+      );
+    }).pipe(
+      Effect.provide(
+        layer({
+          git: {
+            execute: (input) =>
+              Effect.fail(
+                new GitCommandError({
+                  operation: input.operation,
+                  command: "git",
+                  cwd: input.cwd,
+                  detail: "Failed to spawn Git process.",
+                  cause: PlatformError.systemError({
+                    _tag: "NotFound",
+                    module: "ChildProcess",
+                    method: "spawn",
+                  }),
+                }),
+              ),
+          },
+        }),
+      ),
+    );
+    assert.include(error.detail, "Git is not installed on this computer.");
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("strips embedded credentials from the remote URL it reports", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -515,9 +551,9 @@ it.effect("discards only a directory git wrote to", () =>
       const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
       yield* service.discardClone(partial);
       const error = yield* Effect.flip(service.discardClone(foreign));
-      assert.include(error.detail, "not from the clone");
+      assert.include(error.detail, "other files");
       const replacedError = yield* Effect.flip(service.discardClone(replaced));
-      assert.include(replacedError.detail, "could not be inspected");
+      assert.include(replacedError.detail, "could not be read");
       // A destination that never got created is nothing to discard.
       yield* service.discardClone(path.join(parent, "missing"));
     }).pipe(Effect.provide(layer({})));
@@ -683,6 +719,97 @@ it.effect("publishes by creating the repository, adding a remote, and pushing up
     ),
   );
 });
+
+it.effect("says why a repository could not be created or pushed", () => {
+  const github = SourceControlProviderKind.make("github");
+  const input = { cwd: "/workspace", provider: github, repository: "octocat/t3code" } as const;
+  const publish = (parts: Parameters<typeof layer>[0]) =>
+    SourceControlRepositoryService.SourceControlRepositoryService.pipe(
+      Effect.flatMap((service) => service.publishRepository({ ...input, visibility: "private" })),
+      Effect.flip,
+      Effect.map((error) => error.detail),
+      Effect.provide(layer(parts)),
+    );
+
+  return Effect.gen(function* () {
+    const taken = makeProvider({
+      createRepository: () =>
+        Effect.fail(
+          new SourceControlProviderError({
+            provider: github,
+            operation: "createRepository",
+            cwd: "/workspace",
+            detail: "GitHub returned an error: name already exists on this account",
+          }),
+        ),
+    });
+    assert.strictEqual(
+      yield* publish({ provider: taken }),
+      "GitHub returned an error: name already exists on this account",
+    );
+    assert.strictEqual(
+      yield* publish({
+        git: {
+          pushCurrentBranch: () =>
+            Effect.fail(
+              new GitCommandError({
+                operation: "GitVcsDriver.pushCurrentBranch.pushWithRequestedRemote",
+                command: "git",
+                cwd: "/workspace",
+                detail: "The repository's pre-push hook stopped the push.",
+              }),
+            ),
+        },
+      }),
+      "octocat/t3code was created and added as origin, but not pushed yet: The repository's pre-push hook stopped the push.",
+    );
+  });
+});
+
+it.effect("a publish that is left halfway still adds the repository it created", () =>
+  Effect.gen(function* () {
+    const creating = yield* Deferred.make<void>();
+    const created = yield* Deferred.make<void>();
+    const remotes: Array<string> = [];
+    const provider = makeProvider({
+      createRepository: () =>
+        Deferred.succeed(creating, undefined).pipe(
+          Effect.andThen(Deferred.await(created)),
+          Effect.as(CLONE_URLS),
+        ),
+    });
+    yield* Effect.gen(function* () {
+      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+      const publishing = yield* service
+        .publishRepository({
+          cwd: "/workspace",
+          provider: SourceControlProviderKind.make("github"),
+          repository: "octocat/t3code",
+          visibility: "private",
+        })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(creating);
+      const leaving = yield* Fiber.interrupt(publishing).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.succeed(created, undefined);
+      yield* Fiber.join(leaving);
+    }).pipe(
+      Effect.provide(
+        layer({
+          provider,
+          git: {
+            ensureRemote: ({ url }) => {
+              remotes.push(url);
+              return Effect.succeed("origin");
+            },
+          },
+        }),
+      ),
+    );
+    assert.deepStrictEqual(remotes, [CLONE_URLS.sshUrl]);
+  }),
+);
 
 it.effect("publishes to the remote name returned by ensureRemote", () => {
   const pushCalls: Array<{ cwd: string; remoteName: string | null | undefined }> = [];

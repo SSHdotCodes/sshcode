@@ -3,6 +3,7 @@ import {
   deriveThreadQueueWorkflowState,
   queueHoldExplanation,
 } from "@t3tools/client-runtime/state/thread-workflows";
+import { typedMessageText } from "@t3tools/client-runtime/user-message";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import type {
   ChatAttachment as ContractChatAttachment,
@@ -28,6 +29,7 @@ import { threadEnvironment } from "../../state/threads";
 import { useThreadProjection } from "../../state/entities";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { isImageAttachment, type ChatImageAttachment, type ChatMessage } from "../../types";
+import { ignoreSecondClick } from "~/lib/secondClick";
 import { cn } from "~/lib/utils";
 import { ComposerBanner } from "./ComposerBanner";
 import { buildExpandedImagePreview, type ExpandedImagePreview } from "./ExpandedImagePreview";
@@ -166,7 +168,7 @@ export function QueuedRunsControl({
         runId: run.id,
         messageId: run.userMessageId,
         serverIndex,
-        text: local?.text ?? text,
+        text: typedMessageText(local?.text ?? text, local?.attachments ?? attachments),
         attachments,
         thumbnails: local
           ? (local.attachments ?? []).filter(isImageAttachment)
@@ -188,7 +190,7 @@ export function QueuedRunsControl({
       runId: null,
       messageId: null,
       serverIndex: null,
-      text: message.text,
+      text: typedMessageText(message.text, message.attachments),
       attachments: [] as ReadonlyArray<ContractChatAttachment>,
       thumbnails: (message.attachments ?? []).filter(isImageAttachment),
       steerWhenLive: false,
@@ -270,7 +272,7 @@ export function QueuedRunsControl({
         props.onEditQueuedRun({
           runId: latest.run.id,
           messageId: latest.run.userMessageId,
-          text: latest.text,
+          text: typedMessageText(latest.text, latest.attachments),
           attachments: latest.attachments,
         });
       }
@@ -359,11 +361,16 @@ export function QueuedRunsControl({
           </ComposerBanner.Row>
         ) : null}
         <ComposerBanner.Scroll className={cn("max-h-32", !expanded && "hidden")}>
-          <ComposerBanner.Children render={<ol />} id={queueListId}>
+          <ComposerBanner.Children
+            render={<ol />}
+            id={queueListId}
+            onClickCapture={ignoreSecondClick}
+          >
             {items.map((item) => {
-              const previewText = replaceComposerContextReferences(item.text, (reference) =>
-                reference.kind === "image" && item.thumbnails.length > 0 ? "" : reference.label,
-              ).trim();
+              const previewText =
+                replaceComposerContextReferences(item.text, (reference) =>
+                  reference.kind === "image" && item.thumbnails.length > 0 ? "" : reference.label,
+                ).trim() || "Attachments";
               const rowRunId = item.runId;
               const rowServerIndex = item.serverIndex;
               const isEditing = rowRunId !== null && rowRunId === props.editingRunId;
@@ -486,6 +493,7 @@ export function QueuedRunsControl({
                               />
                             ) : (
                               <span
+                                role="img"
                                 aria-label={thumbnail.name}
                                 className="block size-full bg-muted/60"
                               />

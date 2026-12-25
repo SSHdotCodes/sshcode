@@ -311,8 +311,8 @@ describe("toActivity", () => {
     assert.deepStrictEqual(
       result.comments.map((comment) => [comment.id, comment.kind, comment.reviewState]),
       [
-        ["r1", "review", "approved"],
-        ["r2", "review", "dismissed"],
+        ["r1", "review", "APPROVED"],
+        ["r2", "review", "DISMISSED"],
       ],
     );
     assert.deepStrictEqual(

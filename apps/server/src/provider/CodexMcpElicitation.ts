@@ -4,6 +4,8 @@ import type * as EffectCodexSchema from "effect-codex-app-server/schema";
 
 const NullableMcpElicitationString = Schema.NullOr(Schema.String);
 const McpElicitationMetadata = Schema.Struct({
+  /** Codex's own question whether a tool may run, such as "mcp_tool_call". */
+  codex_approval_kind: Schema.optionalKey(NullableMcpElicitationString),
   app: Schema.optionalKey(NullableMcpElicitationString),
   app_name: Schema.optionalKey(NullableMcpElicitationString),
   appName: Schema.optionalKey(NullableMcpElicitationString),
@@ -55,6 +57,9 @@ const McpElicitationForm = Schema.Struct({
 const isMcpElicitationMetadata = Schema.is(McpElicitationMetadata);
 const isMcpElicitationForm = Schema.is(McpElicitationForm);
 
+const MCP_APPROVAL_CHOICE = /once|accept|approve|allow/i;
+const MCP_REFUSAL_CHOICE = /decline|deny|reject|cancel|never/i;
+
 type McpElicitationPersistenceDecision = Extract<
   ProviderApprovalDecision,
   "acceptForSession" | "acceptAlways"
@@ -105,6 +110,69 @@ function isMcpElicitationPersistenceField(
   );
 }
 
+function hasUnparsedFormSchema(
+  payload: EffectCodexSchema.McpServerElicitationRequestParams,
+): boolean {
+  return (
+    payload.mode !== "url" &&
+    typeof payload.requestedSchema === "object" &&
+    payload.requestedSchema !== null &&
+    !isMcpElicitationForm(payload.requestedSchema)
+  );
+}
+
+function isMcpApprovalOption(value: string): boolean {
+  return (
+    MCP_APPROVAL_CHOICE.test(value) ||
+    mcpElicitationPersistenceDecision(value) !== null ||
+    MCP_REFUSAL_CHOICE.test(value)
+  );
+}
+
+function isMcpApprovalOrPersistenceField(
+  key: string,
+  field: typeof McpElicitationFormField.Type,
+): boolean {
+  if (field.type === "boolean" && isMcpElicitationPersistenceField(key, field)) return true;
+  const options = mcpElicitationFieldOptions(field);
+  return options.length > 0 && options.every(({ value }) => isMcpApprovalOption(value));
+}
+
+/** Whether a form asks for values, which an approval would answer with their defaults, unseen. */
+export function mcpElicitationAsksForValues(
+  payload: EffectCodexSchema.McpServerElicitationRequestParams,
+): boolean {
+  if (hasUnparsedFormSchema(payload)) return true;
+  const fields = Object.entries(mcpElicitationFormFields(payload)?.properties ?? {});
+  return fields.some(([key, field]) => !isMcpApprovalOrPersistenceField(key, field));
+}
+
+const CHATGPT_APP_ACCESS = /^Allow ChatGPT to use (.+?)\?$/i;
+
+/**
+ * Whether Codex or one of its apps asks for permission, which full access has given already.
+ * Anything else is a question of the MCP server itself, such as whether to delete something, and
+ * only the user can answer it.
+ */
+export function isMcpAccessApproval(
+  payload: EffectCodexSchema.McpServerElicitationRequestParams,
+): boolean {
+  if (payload.mode === "url") return false;
+  const metadata = isMcpElicitationMetadata(payload._meta) ? payload._meta : {};
+  const known: ReadonlyArray<string> = Object.keys(McpElicitationMetadata.fields);
+  return (
+    Object.entries(metadata).some(([key, value]) => value != null && known.includes(key)) ||
+    CHATGPT_APP_ACCESS.test(payload.message) ||
+    Object.entries(mcpElicitationFormFields(payload)?.properties ?? {}).some(
+      ([key, field]) =>
+        (field.type === "boolean" && isMcpElicitationPersistenceField(key, field)) ||
+        mcpElicitationFieldOptions(field).some(
+          ({ value }) => mcpElicitationPersistenceDecision(value) !== null,
+        ),
+    )
+  );
+}
+
 /** Returns the app and approval choices advertised by an MCP elicitation. */
 export function describeMcpElicitation(
   payload: EffectCodexSchema.McpServerElicitationRequestParams,
@@ -118,7 +186,7 @@ export function describeMcpElicitation(
     metadata?.target?.name ??
     metadata?.tool_params?.app_name ??
     metadata?.tool_params?.app ??
-    payload.message.match(/^Allow ChatGPT to use (.+?)\?$/i)?.[1] ??
+    payload.message.match(CHATGPT_APP_ACCESS)?.[1] ??
     metadata?.connector_name ??
     metadata?.connectorName ??
     payload.serverName;
@@ -182,7 +250,7 @@ export function toMcpElicitationResponse(
 
   // T3 cannot answer these itself. `decline` reads as the user's refusal, and Codex's browser
   // plugin saves it as a thread-wide site denial; `cancel` leaves no saved decision.
-  if (payload.mode === "url") {
+  if (payload.mode === "url" || hasUnparsedFormSchema(payload)) {
     return { action: "cancel" };
   }
 
@@ -200,7 +268,7 @@ export function toMcpElicitationResponse(
     const chosenOption = options.find((option) =>
       persist
         ? mcpElicitationPersistenceDecision(option.value) === decision
-        : /once|accept|approve|allow/i.test(option.value) &&
+        : MCP_APPROVAL_CHOICE.test(option.value) &&
           mcpElicitationPersistenceDecision(option.value) === null,
     );
     if (chosenOption) {

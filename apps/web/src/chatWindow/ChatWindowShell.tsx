@@ -3,16 +3,12 @@ import type { ScopedThreadRef } from "@t3tools/contracts";
 import { useParams, useRouteContext, useRouter } from "@tanstack/react-router";
 import { type CSSProperties, useEffect } from "react";
 
+import { AppDialogHosts } from "../components/AppDialogHosts";
 import { AppearanceSync } from "../components/AppearanceSync";
 import { CommandPalette } from "../components/CommandPaletteHost";
-import { ConfirmDialogHost } from "../components/ConfirmDialogHost";
-import {
-  BotDialogsHost,
-  CustomSnoozeDialogHost,
-  UseInAnotherAppDialogHost,
-} from "../components/LazyRootDialogs";
 import { NavigationHistoryShortcuts } from "../components/NavigationHistoryShortcuts";
 import { ReopenClosedViewShortcut } from "../components/ReopenClosedViewShortcut";
+import { ScreenReaderAnnouncer } from "../components/ScreenReaderAnnouncer";
 import { ThreadRouteView } from "../components/ThreadRouteView";
 import { Button } from "../components/ui/button";
 import { SidebarProvider } from "../components/ui/sidebar";
@@ -25,7 +21,7 @@ import { useEnvironmentThemeSync } from "../hooks/useEnvironmentTheme";
 import { usePrivacyLabel } from "../hooks/usePrivacyMode";
 import { undoLatestThreadAction } from "../hooks/showThreadUndoNotice";
 import { useWindowControlsInset } from "../hooks/useWindowControlsInset";
-import { resolveWindowShortcutCommand } from "../keybindings";
+import { isShortcutTaken, resolveWindowShortcutCommand } from "../keybindings";
 import { isCommandPaletteOpen } from "../commandPaletteBus";
 import { installDesktopPasteAsText } from "../lib/desktopPasteAsText";
 import { isEditableFocused } from "../lib/editableFocus";
@@ -39,9 +35,10 @@ import { environmentPresentations } from "../state/presentation";
 import { startHostEnvironmentLookup } from "../state/primaryEnvironment";
 import { primaryServerConfigAtom, primaryServerKeybindingsAtom } from "../state/server";
 import { resolveThreadRouteTarget } from "../threadRoutes";
-import { openInMainWindow, savePopupBounds } from "./chatWindows";
+import { openInMainWindow } from "./chatWindows";
 import { KeepOnTopToggle } from "./KeepOnTopToggle";
-import { onWindowMessage, postToOtherWindows } from "./windowMessages";
+import { tellPopupPresence } from "./popupPresence";
+import { onWindowMessage } from "./windowMessages";
 
 /**
  * The whole page of a window that shows one chat. What the app does once, however many windows
@@ -112,10 +109,8 @@ function ChatWindow({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
         <ActiveEnvironmentSync threadRef={threadRef} />
         <ConnectionChanges threadRef={threadRef} />
         {isElectron ? null : <PopupPresence threadRef={threadRef} />}
-        <ConfirmDialogHost />
-        <CustomSnoozeDialogHost />
-        <BotDialogsHost />
-        <UseInAnotherAppDialogHost />
+        <ScreenReaderAnnouncer />
+        <AppDialogHosts />
         <ReopenClosedViewShortcut />
         <ChatWindowShortcuts />
         <CommandPalette>
@@ -180,41 +175,7 @@ function ConnectionChanges({ threadRef }: { readonly threadRef: ScopedThreadRef 
 /** Tells the main tab which chat this popup shows, as the desktop app knows by itself. */
 function PopupPresence({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
   const { environmentId, threadId } = threadRef;
-  useEffect(() => {
-    const { name } = window;
-    const say = () =>
-      postToOtherWindows({
-        type: "chat-popup",
-        name,
-        environmentId,
-        threadId,
-        focused: document.hasFocus(),
-      });
-    const leave = () => {
-      savePopupBounds();
-      postToOtherWindows({ type: "chat-popup-gone", name });
-    };
-    // Kept from the moment it opens, and as it was left: the next popup goes beside this one.
-    const settle = () => {
-      savePopupBounds();
-      say();
-    };
-    settle();
-    window.addEventListener("focus", say);
-    window.addEventListener("blur", settle);
-    window.addEventListener("pageshow", say);
-    window.addEventListener("pagehide", leave);
-    const unsubscribe = onWindowMessage((message) => {
-      if (message.type === "chat-popup-who") say();
-    });
-    return () => {
-      window.removeEventListener("focus", say);
-      window.removeEventListener("blur", settle);
-      window.removeEventListener("pageshow", say);
-      window.removeEventListener("pagehide", leave);
-      unsubscribe();
-    };
-  }, [environmentId, threadId]);
+  useEffect(() => tellPopupPresence({ environmentId, threadId }), [environmentId, threadId]);
   return null;
 }
 
@@ -223,7 +184,7 @@ function ChatWindowShortcuts() {
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || isCommandPaletteOpen()) return;
+      if (isShortcutTaken(event) || isCommandPaletteOpen()) return;
       const command = resolveWindowShortcutCommand(event, keybindings, {
         readContext: () => ({
           terminalFocus: isTerminalFocused(),

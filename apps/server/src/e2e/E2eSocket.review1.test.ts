@@ -39,6 +39,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as AgentTokenCost from "../provider/AgentTokenCost.ts";
 import * as ProviderMaintenanceRunner from "../provider/providerMaintenanceRunner.ts";
 import * as ThreadUsageService from "../usage/ThreadUsageService.ts";
+import { mainSocketOptions } from "../wsImmediateCompression.ts";
 import * as Devices from "./E2eDeviceStore.ts";
 import * as Enrollment from "./E2eEnrollment.ts";
 import {
@@ -284,7 +285,7 @@ const startServer = (
           NodeHttpServer.layer(() => NodeHttp.createServer(), {
             port: 0,
             host: "127.0.0.1",
-            websocket: { perMessageDeflate: true },
+            websocket: mainSocketOptions,
           }),
         ),
         Layer.provideMerge(

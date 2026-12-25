@@ -20,7 +20,11 @@ const UndoGrouping = Extension.create<
   name: "test-undo-grouping",
   addStorage: () => ({ previous: null }),
   dispatchTransaction({ transaction, next }) {
-    this.storage.previous = groupUndoByChangeKind(transaction, this.storage.previous);
+    this.storage.previous = groupUndoByChangeKind(
+      transaction,
+      this.storage.previous,
+      this.editor.state.selection,
+    );
     next(transaction);
   },
 });
@@ -182,6 +186,35 @@ describe("ComposerAutocorrectExtension", () => {
     expect(editor.getText()).toBe("i switched it back ");
   });
 
+  it.each(["paragraph", "list item"])("fixes the last word of a line: a %s", async (kind) => {
+    mount(fakeCorrector({ swtich: "switch", thsi: "this" }));
+    if (kind === "list item") editor.commands.toggleBulletList();
+    type("we swtich");
+    if (kind === "list item") editor.commands.splitListItem("listItem");
+    else editor.commands.splitBlock();
+    await settle();
+    const lines = () => editor.getText({ blockSeparator: "|" }).split("|").filter(Boolean);
+    expect(lines()).toEqual(["we switch"]);
+    // Splitting a line in its middle finishes the word before the caret all the same.
+    type("thsi one");
+    editor.commands.setTextSelection(editor.state.selection.head - 4);
+    editor.commands.splitBlock();
+    await settle();
+    expect(lines()).toEqual(["we switch", "this", " one"]);
+  });
+
+  it("leaves code in a typed fence alone where the fence stays plain text", async () => {
+    mount(fakeCorrector({ cosnt: "const", swtich: "switch" }));
+    // As in the composer's plain mode, which has no code blocks.
+    for (const [index, line] of ["```js", "cosnt x = 1 ", "```", "swtich back"].entries()) {
+      if (index > 0) editor.commands.splitBlock();
+      editor.view.dispatch(editor.state.tr.insertText(line.slice(0, 2)));
+      type(line.slice(2));
+    }
+    await settle();
+    expect(editor.getText({ blockSeparator: "|" })).toBe("```js|cosnt x = 1 |```|switch back");
+  });
+
   it("decides a short word only once the next word is known", async () => {
     const corrector = fakeCorrector({}, { ot: "it" });
     mount(corrector);
@@ -193,6 +226,48 @@ describe("ComposerAutocorrectExtension", () => {
     await settle();
     await settle();
     expect(editor.getText()).toBe("i it back ");
+  });
+
+  it("also looks at a word that only short words follow, once each", async () => {
+    const corrector = fakeCorrector({}, { ot: "to", wierdd: "weird" });
+    mount(corrector);
+    for (const word of [
+      "i ",
+      "want ",
+      "ot ",
+      "do ",
+      "it ",
+      "now ",
+      "wierdd ",
+      "as ",
+      "it ",
+      "is ",
+    ]) {
+      type(word);
+      await settle();
+    }
+    await settle();
+    expect(editor.getText()).toBe("i want to do it now weird as it is ");
+    const looks = corrector.calls.map(({ text, wordStart, wordEnd }) =>
+      text.slice(wordStart, wordEnd),
+    );
+    expect(looks.filter((word) => word === "ot")).toHaveLength(1);
+    expect(looks.filter((word) => word === "wierdd")).toHaveLength(2);
+  });
+
+  it("looks at every waiting word when typing is faster than the answers", async () => {
+    const corrector = fakeCorrector({}, { ot: "to", wierdd: "weird", tge: "the" });
+    mount({
+      learnWord: corrector.learnWord,
+      correct: async (request) => {
+        await settle();
+        return corrector.correct(request);
+      },
+    });
+    type("i want ot do wierdd as it is in tge end of it now ");
+    await vi.waitFor(() =>
+      expect(editor.getText()).toBe("i want to do weird as it is in the end of it now "),
+    );
   });
 
   it("never sends words in inline code", async () => {
@@ -276,6 +351,17 @@ describe("ComposerAutocorrectExtension", () => {
     expect(editor.getText()).toBe("txhsi ");
   });
 
+  it("waits with a fix while an accent, a Japanese word or live dictation is being composed", async () => {
+    mount(fakeCorrector({ thsi: "this" }));
+    type("thsi ");
+    editor.view.dom.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    await settle();
+    // Redrawing the line now would make the browser start the composed text over, twice in the box.
+    expect(editor.getText()).toBe("thsi ");
+    editor.view.dom.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    await vi.waitFor(() => expect(editor.getText()).toBe("this "));
+  });
+
   it("Backspace right after a fix changes it back and remembers the word", async () => {
     const corrector = fakeCorrector({ agyy: "any" });
     mount(corrector);
@@ -290,6 +376,32 @@ describe("ComposerAutocorrectExtension", () => {
     type("agyy ");
     await settle();
     expect(editor.getText()).toBe("use agyy agyy ");
+  });
+
+  it("puts the typed word back when it turns out to be part of a name", async () => {
+    const corrector = fakeCorrector({ minio: "mini", postgrs: "postgres" });
+    mount(corrector);
+    type("open minio.");
+    await settle();
+    expect(editor.getText()).toBe("open mini.");
+    type("local");
+    expect(editor.getText()).toBe("open minio.local");
+    type(" and postgrs:");
+    await settle();
+    type("16");
+    expect(editor.getText()).toBe("open minio.local and postgrs:16");
+    // It was a name, not a fix the user turned down.
+    expect(corrector.learned).toEqual([]);
+  });
+
+  it("does not fix a word that became a name while it was checked", async () => {
+    mount(fakeCorrector({ minio: "mini", thsi: "this" }));
+    type("open minio.lo");
+    await settle();
+    expect(editor.getText()).toBe("open minio.lo");
+    type(" thsi. Then");
+    await settle();
+    expect(editor.getText()).toBe("open minio.lo this. Then");
   });
 
   it("Backspace after more typing deletes normally", async () => {
@@ -308,7 +420,66 @@ describe("ComposerAutocorrectExtension", () => {
     expect(editor.getText()).toBe("on kudos ");
     undo(editor.state, editor.view.dispatch);
     expect(editor.getText()).toBe("on kubo ");
+    // Going on with it is what says the word is right.
+    type("n");
     expect(corrector.learned).toEqual(["kubo"]);
+    expect(wordsLearned).toEqual(["kubo"]);
+  });
+
+  it("remembers a word taken back with Cmd+Z when the message goes out with it", async () => {
+    const corrector = fakeCorrector({ kubo: "cubic" });
+    mount(corrector);
+    type("on kubo.");
+    await settle();
+    undo(editor.state, editor.view.dispatch);
+    editor.commands.clearContent();
+    expect(corrector.learned).toEqual(["kubo"]);
+  });
+
+  it("learns no typo from undoing on past its fix, or from deleting it afterwards", async () => {
+    const corrector = fakeCorrector({ wrod: "word", swtich: "switch" });
+    mount(corrector);
+    type("a wrod ");
+    await settle();
+    type("more swtich ");
+    await settle();
+    expect(editor.getText()).toBe("a word more switch ");
+    while (undo(editor.state, editor.view.dispatch));
+    expect(editor.getText()).toBe("");
+    type("a wrod ");
+    await settle();
+    expect(editor.getText()).toBe("a word ");
+
+    undo(editor.state, editor.view.dispatch);
+    expect(editor.getText()).toBe("a wrod ");
+    const end = editor.state.selection.head;
+    editor.view.dispatch(editor.state.tr.delete(end - 1, end));
+    editor.view.dispatch(editor.state.tr.delete(end - 4, end - 1));
+    type("ord ");
+    await settle();
+    expect(editor.getText()).toBe("a word ");
+    expect(corrector.learned).toEqual([]);
+  });
+
+  it("learns no typo the user then mends by hand, or that another draft replaces", async () => {
+    const corrector = fakeCorrector({ loked: "locked" });
+    mount(corrector);
+    type("i loked ");
+    await settle();
+    undo(editor.state, editor.view.dispatch);
+    expect(editor.getText()).toBe("i loked ");
+    // "locked" was the wrong fix: "looked" was meant.
+    editor.view.dispatch(editor.state.tr.insertText("o", 5));
+    expect(editor.getText()).toBe("i looked ");
+    expect(corrector.learned).toEqual([]);
+
+    editor.commands.setContent("<p></p>");
+    editor.commands.focus("end");
+    type("i loked ");
+    await settle();
+    undo(editor.state, editor.view.dispatch);
+    editor.commands.setContent("<p>an older message, longer than this one</p>");
+    expect(corrector.learned).toEqual([]);
   });
 
   it("clicking a fixed word offers the original back", async () => {

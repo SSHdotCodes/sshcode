@@ -206,7 +206,7 @@ describe("DesktopSettings", () => {
         assert.exists(error.cause);
         assert.equal(
           error.message,
-          `Desktop settings write failed during replace-settings-file at ${environment.desktopSettingsPath}.`,
+          "The settings of this app could not be saved. Check that the disk is not full, then try again.",
         );
       }),
     ),

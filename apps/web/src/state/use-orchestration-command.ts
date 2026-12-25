@@ -12,7 +12,7 @@ import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { useCallback } from "react";
 
-import { readEnvironmentScope } from "./session";
+import { readEnvironmentScope, readOperateRefusal } from "./session";
 import { useAtomCommand } from "./use-atom-command";
 
 export const ORCHESTRATION_OPERATE_DENIED_MESSAGE =
@@ -31,7 +31,10 @@ export function useOrchestrationCommand<W extends { readonly environmentId: Envi
           Cause.fail(
             new EnvironmentAuthorizationError({
               requiredScope: AuthOrchestrationOperateScope,
-              message: ORCHESTRATION_OPERATE_DENIED_MESSAGE,
+              message: readOperateRefusal(
+                value.environmentId,
+                ORCHESTRATION_OPERATE_DENIED_MESSAGE,
+              ),
             }),
           ),
         );

@@ -113,7 +113,7 @@ const MAX_PNG_BYTES = 32 * 1024 * 1024;
 
 export function resizeLinuxCapture(png: Buffer): Buffer {
   if (png.length > MAX_PNG_BYTES || !png.subarray(0, 8).equals(PNG_HEADER)) {
-    throw new Error("Invalid or oversized window screenshot.");
+    throw new Error("The screenshot could not be read, or it is too large. Try again.");
   }
   const image = nativeImage.createFromBuffer(png);
   if (image.isEmpty()) throw new Error("The window screenshot is empty.");
@@ -135,7 +135,8 @@ export async function readPortalPng(uri: string): Promise<Buffer> {
   const file = await NodeFSP.open(NodeURL.fileURLToPath(uri), "r");
   try {
     const stat = await file.stat();
-    if (!stat.isFile() || stat.size > MAX_PNG_BYTES) throw new Error("Invalid screenshot file.");
+    if (!stat.isFile() || stat.size > MAX_PNG_BYTES)
+      throw new Error("The screenshot could not be read. Try again.");
     const buffer = Buffer.alloc(stat.size);
     let offset = 0;
     while (offset < buffer.length) {

@@ -456,7 +456,12 @@ function createFixture(empty: boolean): FixtureApi {
     start: async ({ workflowId, task, chatThreadId }) => {
       const definition = workflows.find((entry) => entry.id === workflowId);
       if (!definition) {
-        return { ok: false, message: "Workflow not found.", issues: [], interrupted: false };
+        return {
+          ok: false,
+          message: "This workflow is gone. It may have been deleted.",
+          issues: [],
+          interrupted: false,
+        };
       }
       const issues = validateWorkflow(definition);
       if (issues.length > 0) {

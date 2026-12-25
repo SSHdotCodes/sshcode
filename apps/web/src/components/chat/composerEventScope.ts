@@ -27,6 +27,17 @@ export function useComposerMenuProps() {
   };
 }
 
+/** For a dialog opened from the message box: closing it puts you back there, not on the Add button. */
+export function useComposerDialogFinalFocus() {
+  const composerRef = useComposerHandleContext();
+  return composerRef
+    ? () => {
+        composerRef.current?.focusAtEnd();
+        return false;
+      }
+    : undefined;
+}
+
 export function isInsideComposerFloatingLayer(target: EventTarget | null): boolean {
   return target instanceof Element && target.closest(COMPOSER_FLOATING_LAYER_SELECTOR) !== null;
 }

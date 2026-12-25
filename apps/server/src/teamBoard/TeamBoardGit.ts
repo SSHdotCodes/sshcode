@@ -213,7 +213,7 @@ const make = Effect.gen(function* () {
   // A delegated worktree's first checkout records its exact base, even when
   // workspace preparation originally used HEAD or another moving ref.
   const worktreeBase = (cwd: string) =>
-    output(cwd, ["reflog", "show", "--format=%H", "HEAD"]).pipe(
+    output(cwd, ["reflog", "show", "--no-show-signature", "--format=%H", "HEAD"]).pipe(
       Effect.map((text) => {
         const id = text?.trim().split("\n").at(-1);
         return id !== undefined && SHA.test(id) ? id : undefined;
@@ -225,7 +225,13 @@ const make = Effect.gen(function* () {
     );
   const ownCommittedPaths = Effect.fnUntraced(function* (cwd: string, base: string, head: string) {
     const range = `${base}..${head}`;
-    const reflog = yield* output(cwd, ["reflog", "show", "--format=%H%x09%gs", "HEAD"]);
+    const reflog = yield* output(cwd, [
+      "reflog",
+      "show",
+      "--no-show-signature",
+      "--format=%H%x09%gs",
+      "HEAD",
+    ]);
     const history = (reflog?.trim().split("\n") ?? []).map((line) => {
       const tab = line.indexOf("\t");
       return { hash: line.slice(0, tab), action: line.slice(tab + 1) };
@@ -241,11 +247,23 @@ const make = Effect.gen(function* () {
       const before = history[i + 1]?.hash;
       return before === undefined ? [] : [{ before, after: hash }];
     });
-    const logArgs = ["log", "--diff-merges=off", "--format=", "--name-only", "--no-renames", "-z"];
+    const logArgs = [
+      "log",
+      "--no-show-signature",
+      "--diff-merges=off",
+      "--format=",
+      "--name-only",
+      "--no-relative",
+      "--no-renames",
+      "-z",
+    ];
     if (moves.length === 0) return yield* output(cwd, [...logArgs, "--first-parent", range, "--"]);
     // A fast-forward, checkout, reset or rebase start has no merge commit, so the inherited
     // commits are first-parent too; the reflog is what tells them apart.
-    const commits = (yield* output(cwd, ["rev-list", "--first-parent", range]))?.trim().split("\n");
+    // None after a reset to before the base.
+    const commits = (yield* output(cwd, ["rev-list", "--first-parent", range]))
+      ?.split("\n")
+      .filter(Boolean);
     if (commits === undefined || commits.some((commit) => !SHA.test(commit))) return undefined;
     const positions = new Map(commits.map((commit, index) => [commit, index]));
     const inherited = new Set<string>();
@@ -259,6 +277,14 @@ const make = Effect.gen(function* () {
     return local.length === 0
       ? ""
       : yield* output(cwd, [...logArgs, "--no-walk=unsorted", ...local, "--"]);
+  });
+  const rootOf = Effect.fnUntraced(function* (cwd: string) {
+    const root = roots.get(cwd) ?? (yield* output(cwd, ["rev-parse", "--show-toplevel"]))?.trim();
+    if (root !== undefined && !roots.has(cwd)) {
+      if (roots.size >= 128) roots.clear();
+      roots.set(cwd, root);
+    }
+    return root;
   });
   const readEdits = Effect.fnUntraced(function* (
     cwd: string,
@@ -276,14 +302,7 @@ const make = Effect.gen(function* () {
     const dirty = dirtyPaths(status)
       .filter((name) => !ignored?.has(name))
       .slice(0, MAX_FILES);
-    const root =
-      dirty.length === 0
-        ? undefined
-        : (roots.get(cwd) ?? (yield* output(cwd, ["rev-parse", "--show-toplevel"]))?.trim());
-    if (root !== undefined && !roots.has(cwd)) {
-      if (roots.size >= 128) roots.clear();
-      roots.set(cwd, root);
-    }
+    const root = dirty.length === 0 ? undefined : yield* rootOf(cwd);
     const stamps =
       root === undefined
         ? []
@@ -308,7 +327,16 @@ const make = Effect.gen(function* () {
       const names =
         base === head
           ? ""
-          : yield* output(cwd, ["diff", "--name-only", "--no-renames", "-z", base, head, "--"]);
+          : yield* output(cwd, [
+              "diff",
+              "--name-only",
+              "--no-relative",
+              "--no-renames",
+              "-z",
+              base,
+              head,
+              "--",
+            ]);
       if (names === undefined) return undefined;
       // Only attribute paths touched by commits on this worktree's first-parent
       // branch. A merge can import many sibling edits without editing them here.
@@ -336,7 +364,9 @@ const make = Effect.gen(function* () {
       base,
       "--",
     ];
-    const diff = paths.length === 0 ? undefined : yield* execute(cwd, [...diffArgs, ...paths]);
+    // Git lists paths from the repository's top but reads them from the folder it runs in.
+    const top = paths.length === 0 ? cwd : ((yield* rootOf(cwd)) ?? cwd);
+    const diff = paths.length === 0 ? undefined : yield* execute(top, [...diffArgs, ...paths]);
     if (paths.length > 0 && diff?.exitCode !== 0) return undefined;
     const parsed = new Map(
       diff === undefined || diff.stdoutTruncated
@@ -351,7 +381,7 @@ const make = Effect.gen(function* () {
           const file = parsed.get(name);
           if (file !== undefined) return file;
           // A truncated aggregate or a Git-quoted path requires an isolated diff.
-          const isolated = yield* execute(cwd, [...diffArgs, name]);
+          const isolated = yield* execute(top, [...diffArgs, name]);
           if (isolated?.exitCode !== 0) return undefined;
           return {
             path: name,

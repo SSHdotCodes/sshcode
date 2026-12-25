@@ -21,7 +21,12 @@ import {
   ThreadDetailsShowMore,
 } from "./ThreadDetailsSection";
 import { cn } from "../../lib/utils";
-import { relativeLabel, scheduleLabel } from "../settings/scheduledTasksSettings.logic";
+import {
+  missedRunLabel,
+  pastLabel,
+  relativeLabel,
+  scheduleLabel,
+} from "../settings/scheduledTasksSettings.logic";
 import { CollapsibleSectionHeader } from "../ui/collapsible-section-header";
 import { groupThreadAutomations, threadAutomationStatus } from "./threadAutomations.logic";
 import { useThreadDetailsFold } from "./threadDetailsFolds";
@@ -29,6 +34,7 @@ import { useNowMinute } from "../../hooks/useNowMinute";
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
+import { runScheduleOnce } from "../../state/sendOnce";
 import { useAtomCommand } from "../../state/use-atom-command";
 
 import { readEnvironmentScope } from "../../state/session";
@@ -126,10 +132,9 @@ export function ThreadAutomationsPanel(props: {
     )
       return;
     setBusyTaskId(task.id);
-    const result = await runTaskNow({
-      environmentId: props.environmentId,
-      input: { id: task.id },
-    });
+    const result = await runScheduleOnce(props.environmentId, task.id, (input) =>
+      runTaskNow({ environmentId: props.environmentId, input }),
+    );
     setBusyTaskId(null);
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       reportFailure("Could not run automation", squashAtomCommandFailure(result));
@@ -138,7 +143,8 @@ export function ThreadAutomationsPanel(props: {
 
   const row = (task: ScheduledTask) => {
     const status = threadAutomationStatus(task, nowMs);
-    const schedule = scheduleLabel(task.schedule, timestampFormat);
+    const schedule = scheduleLabel(task.schedule, timestampFormat, task.nextRunAt);
+    const missed = missedRunLabel(task, timestampFormat, nowMs);
     return (
       <li
         key={task.id}
@@ -185,9 +191,10 @@ export function ThreadAutomationsPanel(props: {
                 <span className="text-muted-foreground">
                   {task.lastRunStatus === "running"
                     ? "Running now"
-                    : `Last run ${task.lastRunStatus}${task.lastRunAt ? ` · ${relativeLabel(task.lastRunAt, nowMs)}` : ""}`}
+                    : `Last run ${task.lastRunStatus}${task.lastRunAt ? ` · ${pastLabel(task.lastRunAt, nowMs)}` : ""}`}
                 </span>
               )}
+              {missed ? <span className="text-warning-foreground">{missed}</span> : null}
               {task.enabled && task.pauseQuestion && !task.pauseQuestion.keepsRunning ? (
                 <span className="text-muted-foreground">{SCHEDULE_PAUSE_QUESTION}</span>
               ) : null}

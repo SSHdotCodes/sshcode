@@ -44,7 +44,8 @@ export interface SqliteClientConfig {
    * Run transactions marked with `readOnly` on read-only connections in worker
    * threads, so long reads block neither the event loop, writes, nor other
    * concurrent reads. Ignored for in-memory databases, which a second
-   * connection cannot share.
+   * connection cannot share. With `readonly` the workers do all reads and the
+   * main thread never opens the file, for databases that belong to others.
    */
   readonly readerWorker?: boolean | undefined;
   /**
@@ -79,6 +80,72 @@ const ReadOnly = Context.Reference<boolean>("@t3tools/shared/nodeSqliteClient/Re
  */
 export const readOnly = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
   Effect.provideService(effect, ReadOnly, true);
+
+/**
+ * Runs reads that need nothing from each other. A reader worker is asked all of them at once and
+ * answers in order, so on a busy server they wait for the event loop once instead of once each.
+ * The writer answers in place and would gain nothing, so there they run one after the other.
+ */
+export const readTogether = <
+  const Reads extends
+    | ReadonlyArray<Effect.Effect<any, any, any>>
+    | Readonly<Record<string, Effect.Effect<any, any, any>>>,
+>(
+  reads: Reads,
+): Effect.All.Return<Reads, { readonly concurrency: "unbounded" }> =>
+  Effect.withFiber((fiber) =>
+    Effect.all(reads as ReadonlyArray<Effect.Effect<unknown>>, {
+      concurrency: Context.get(fiber.context, ReadOnly) ? "unbounded" : 1,
+    }),
+  ) as unknown as Effect.All.Return<Reads, { readonly concurrency: "unbounded" }>;
+
+/** The ids an earlier read found, where a statement's parameter stands. */
+class IdsOf {
+  readonly read: Kept;
+  readonly column: string;
+  constructor(read: Kept, column: string) {
+    this.read = read;
+    this.column = column;
+  }
+}
+
+/** Set by `keepRows`. The writer notes the rows here; a reader worker keeps them itself. */
+interface Kept {
+  readonly id: number;
+  rows?: ReadonlyArray<Readonly<Record<string, unknown>>>;
+}
+const KeepRows = Context.Reference<Kept | undefined>("@t3tools/shared/nodeSqliteClient/KeepRows", {
+  defaultValue: () => undefined,
+});
+let nextKeptId = 0;
+
+/**
+ * Lets reads of one `readTogether` build on each other. `ids(column)` is a parameter for
+ * `json_each(?)` with what `read` found in that column, each value once and in order, without
+ * NULLs. The reader worker fills it in itself, so what needs the ids does not wait for an answer
+ * with them first. Pass `read`, one statement, in front of what uses its ids, in one transaction.
+ */
+export const keepRows = <A, E, R>(read: Effect.Effect<A, E, R>) => {
+  const kept: Kept = { id: nextKeptId++ };
+  return {
+    read: Effect.provideService(read, KeepRows, kept),
+    // Statements take plain values only as far as the types know.
+    ids: (column: string) => new IdsOf(kept, column) as unknown as string,
+  };
+};
+
+const NO_KEPT_ROWS = "The read these ids come from has not run in this transaction";
+
+const withIds = (params: ReadonlyArray<unknown>): ReadonlyArray<unknown> =>
+  params.some((param) => param instanceof IdsOf)
+    ? params.map((param) => {
+        if (!(param instanceof IdsOf)) return param;
+        if (param.read.rows === undefined) throw new Error(NO_KEPT_ROWS);
+        const ids = new Set(param.read.rows.map((row) => row[param.column]));
+        ids.delete(null);
+        return JSON.stringify([...ids]);
+      })
+    : params;
 
 /** Set by `backgroundRead`. */
 const BackgroundRead = Context.Reference<boolean>(
@@ -364,7 +431,7 @@ try {
   next.exec("PRAGMA busy_timeout = 5000;");
   // Without WAL a reader's shared lock blocks the writer's commits, so refuse.
   const mode = String(next.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase();
-  if (mode !== "wal") throw new Error("database uses journal_mode " + mode + ", not wal");
+  if (mode !== "wal" && !workerData.anyJournalMode) throw new Error("database uses journal_mode " + mode + ", not wal");
   db = next;
   parentPort.postMessage({ type: "ready" });
 } catch (error) {
@@ -379,10 +446,43 @@ const prepare = (sql, cached) => {
   statements.set(sql, entry);
   return entry;
 };
-parentPort.on("message", ({ id, sql, params, cached, values, raw, safeIntegers, canceled }) => {
+// Why the BEGIN nobody waited for was refused. What follows it must not run outside a snapshot.
+let refused;
+// The rows of reads that later ones of the same transaction build on.
+const kept = new Map();
+const idsOf = ({ read, column }) => {
+  const rows = kept.get(read.id);
+  if (rows === undefined) throw new Error(${JSON.stringify(NO_KEPT_ROWS)});
+  const ids = new Set(rows.map((row) => row[column]));
+  ids.delete(null);
+  return JSON.stringify([...ids]);
+};
+parentPort.on("message", ({ id, sql, params, idsAt, keep, cached, values, raw, safeIntegers, canceled, unanswered, endsTransaction }) => {
+  if (unanswered) {
+    refused = undefined;
+    kept.clear();
+    try {
+      db.exec(sql);
+    } catch (error) {
+      if (!endsTransaction) refused = error;
+      else try { db.exec("ROLLBACK"); } catch {}
+    }
+    return;
+  }
+  // A savepoint's rollback would be inside the transaction, which goes on.
+  const rollsBack = endsTransaction && /^\\s*ROLLBACK\\s*$/i.test(sql);
+  if (rollsBack) kept.clear();
   let operation = "open";
   try {
     if (db === undefined) throw new Error("database reader is unavailable");
+    if (refused !== undefined) {
+      operation = "execute";
+      if (!endsTransaction) throw refused;
+      // The transaction that never began is over.
+      if (rollsBack) refused = undefined;
+      parentPort.postMessage({ id, rows: [] });
+      return;
+    }
     operation = "prepare";
     const entry = prepare(sql, cached);
     const { statement } = entry;
@@ -396,7 +496,14 @@ parentPort.on("message", ({ id, sql, params, cached, values, raw, safeIntegers, 
         return;
       }
       statement.setReturnArrays(values);
-      parentPort.postMessage({ id, rows: statement.all(...params) });
+      for (const at of idsAt) {
+        params[at] = idsOf(params[at]);
+        // A statement holds on to its last parameters, however large.
+        if (params[at].length > ${LARGE_BINDING_SIZE}) statements.delete(sql);
+      }
+      const rows = statement.all(...params);
+      if (keep !== undefined) kept.set(keep, rows);
+      parentPort.postMessage({ id, rows });
     } else {
       const result = statement.run(...params);
       parentPort.postMessage({ id, rows: raw ? result : [] });
@@ -586,6 +693,7 @@ const makeReaderPool = Effect.fnUntraced(function* (options: SqliteClientConfig)
   const runFork = Effect.runForkWith(context);
   const clock = Context.get(context, Clock.Clock);
   let unavailable = false;
+  let unavailableReason = "";
   let closed = false;
   let verifiedReady = false;
   // After an extra worker fails to start, contention does not respawn one at once.
@@ -629,13 +737,17 @@ const makeReaderPool = Effect.fnUntraced(function* (options: SqliteClientConfig)
   const turnOff = (reason: string) => {
     if (unavailable || closed) return;
     unavailable = true;
+    unavailableReason = reason;
     verifiedReady = false;
     // Before the waiters resume, so the warning precedes their reads on the writer.
-    runFork(
-      Effect.logWarning("SQLite reader worker unavailable; reads use the main connection", {
-        reason,
-      }),
-    );
+    // A read-only client has no writer: its reads fail with the reason instead.
+    if (options.readonly !== true) {
+      runFork(
+        Effect.logWarning("SQLite reader worker unavailable; reads use the main connection", {
+          reason,
+        }),
+      );
+    }
     // Held workers finish their transaction first; release retires them.
     for (const slot of slots) {
       if (!slot.held && slot.instance !== undefined) retire(slot, slot.instance);
@@ -703,6 +815,7 @@ const makeReaderPool = Effect.fnUntraced(function* (options: SqliteClientConfig)
         filename: options.filename,
         allowExtension: options.allowExtension ?? false,
         prepareCacheSize: options.prepareCacheSize ?? 200,
+        anyJournalMode: options.readonly === true,
       },
     });
     let announce: (startup: ReaderStartup) => void = () => {};
@@ -751,6 +864,24 @@ const makeReaderPool = Effect.fnUntraced(function* (options: SqliteClientConfig)
     worker.on("error", (cause) => stop(`Database reader failed: ${cause.message}`));
     worker.on("exit", (code) => stop(`Database reader exited with code ${code}`));
 
+    /**
+     * Asks for nothing back. Every answer of a reader waits for the event loop, 20 to 40 ms on a
+     * busy server, and a read transaction's BEGIN and COMMIT say nothing its statements don't:
+     * those run after a BEGIN in the same worker, and fail when it was refused.
+     */
+    const tell = (sql: "BEGIN" | "COMMIT") =>
+      Effect.suspend(() => {
+        const endsTransaction = sql === "COMMIT";
+        if (stoppedMessage !== undefined && !endsTransaction) {
+          return Effect.fail(
+            failed(new Error(stoppedMessage), readerFailureMessages.execute, "execute"),
+          );
+        }
+        // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
+        worker.postMessage({ sql, unanswered: true, endsTransaction });
+        return Effect.succeed([]);
+      });
+
     const request = (input: ReaderRequest) =>
       Effect.withFiber<ReadonlyArray<any>, SqlError>((fiber) => {
         const endsTransaction = endsReadTransaction(input.sql);
@@ -784,11 +915,14 @@ const makeReaderPool = Effect.fnUntraced(function* (options: SqliteClientConfig)
             },
           });
           if (pending.size === 1) worker.ref();
+          const idsAt = input.params.flatMap((param, at) => (param instanceof IdsOf ? [at] : []));
           // The worker's statement cache would pin large parameters the same way.
           const cached = input.cached && !hasLargeBinding(input.params);
           const canceled = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+          const keep = Context.get(fiber.context, KeepRows)?.id;
+          const message = { id, safeIntegers, ...input, idsAt, keep, cached, canceled };
           // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
-          worker.postMessage({ id, safeIntegers, ...input, cached, canceled });
+          worker.postMessage({ ...message, endsTransaction });
           return Effect.sync(() => {
             Atomics.store(canceled, 0, 1);
           });
@@ -812,9 +946,11 @@ const makeReaderPool = Effect.fnUntraced(function* (options: SqliteClientConfig)
       executeUnprepared(sql, params, rowTransform) {
         // A read-only connection rejects BEGIN IMMEDIATE and BEGIN EXCLUSIVE,
         // and a deferred BEGIN is all a read snapshot needs.
-        const statement = /^\s*BEGIN\b/i.test(sql) ? "BEGIN" : sql;
+        if (/^\s*BEGIN\b/i.test(sql)) return tell("BEGIN");
+        if (/^\s*COMMIT\s*$/i.test(sql)) return tell("COMMIT");
+        // A ROLLBACK waits: after a cancelled read the worker can still be in that statement.
         const effect = request({
-          sql: statement,
+          sql,
           params: params ?? [],
           cached: false,
           values: false,
@@ -981,6 +1117,7 @@ const makeReaderPool = Effect.fnUntraced(function* (options: SqliteClientConfig)
 
   return {
     ensureAvailable,
+    unavailableReason: () => unavailableReason,
     takeSlotIfAvailable,
     takeSlot,
   };
@@ -1158,7 +1295,13 @@ const startCheckpointWorker = Effect.fnUntraced(function* (
       lock.take(restore),
       Effect.callback<void>((resume) => {
         if (stopped) return resume(Effect.void);
-        finishRestart = () => resume(Effect.void);
+        finishRestart = () => {
+          worker.unref();
+          resume(Effect.void);
+        };
+        // The writer waits for this answer. With nothing else open, as in a script, Node would end
+        // the process instead, in the middle of its writes.
+        worker.ref();
         // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
         worker.postMessage("restart");
       }).pipe(
@@ -1338,17 +1481,36 @@ const make = Effect.fn("makeWithDatabase")(function* (
     const statementFor = (sql: string, params: ReadonlyArray<unknown>) =>
       hasLargeBinding(params) ? prepare(sql) : Cache.get(prepareCache, sql);
 
+    /**
+     * Runs a statement of its own that found somebody else's transaction open. Inside it, the
+     * statement would be undone together with that transaction, after its caller was told it worked.
+     */
+    const afterTransaction = <A>(run: Effect.Effect<A, SqlError>): Effect.Effect<A, SqlError> =>
+      Effect.uninterruptibleMask((restore) =>
+        Effect.andThen(writerLock.take(restore), Effect.ensuring(run, writerLock.release)),
+      );
+
+    /**
+     * `alone`: the statement is no part of a transaction. It got this connection while none was
+     * open, but its fiber may have let another go first since, so it looks again as it runs.
+     */
     const runStatement = (
       statement: NodeSqlite.StatementSync,
       params: ReadonlyArray<unknown>,
       raw: boolean,
-    ) =>
+      alone: boolean,
+    ): Effect.Effect<ReadonlyArray<any>, SqlError> =>
       Effect.withFiber<ReadonlyArray<any>, SqlError>((fiber) => {
+        if (alone && db.isTransaction) {
+          return afterTransaction(runStatement(statement, params, raw, false));
+        }
         const startedAt = performance.now();
         try {
           statement.setReadBigInts(Boolean(Context.get(fiber.context, Client.SafeIntegers)));
           if (hasRows(statement)) {
-            const rows = statement.all(...(params as any));
+            const rows = statement.all(...(withIds(params) as any));
+            const kept = Context.get(fiber.context, KeepRows);
+            if (kept !== undefined) kept.rows = rows as NonNullable<Kept["rows"]>;
             if (!db.isTransaction && mayWrite(statement)) checkpoint?.();
             return Effect.succeed(rows);
           }
@@ -1408,188 +1570,191 @@ const make = Effect.fn("makeWithDatabase")(function* (
         }),
     };
 
-    const run = (sql: string, params: ReadonlyArray<unknown>, raw = false) =>
-      Effect.flatMap(statementFor(sql, params), (s) => runStatement(s, params, raw));
-
     const runStatementValues = (
       statement: NodeSqlite.StatementSync,
       params: ReadonlyArray<unknown>,
-    ) =>
-      Effect.acquireUseRelease(
-        Effect.succeed(statement),
-        (statement) =>
-          Effect.try({
-            try: () => {
-              statement.setReadBigInts(
-                Boolean(Context.get(Fiber.getCurrent()!.context, Client.SafeIntegers)),
-              );
-              const startedAt = performance.now();
-              try {
-                if (hasRows(statement)) {
-                  statement.setReturnArrays(true);
-                  // Safe to cast to array after we've setReturnArrays(true)
-                  const rows = statement.all(...(params as any)) as unknown as ReadonlyArray<
-                    ReadonlyArray<unknown>
-                  >;
-                  if (!db.isTransaction && mayWrite(statement)) checkpoint?.();
-                  return rows;
-                }
-                statement.run(...(params as any));
-                if (!db.isTransaction) checkpoint?.();
-                return [];
-              } finally {
-                noteStatementTime(statement, performance.now() - startedAt);
-              }
-            },
-            catch: (cause) =>
-              new SqlError({
-                reason: classifyError(cause, "Failed to execute statement", "execute"),
-              }),
-          }),
-        (statement) =>
-          Effect.try({
-            try: () => {
-              if (hasRows(statement)) {
-                statement.setReturnArrays(false);
-              }
-            },
-            catch: (cause) =>
-              new SqlError({
-                reason: classifyError(
-                  cause,
-                  "Failed to reset statement result mode",
-                  "resetResultMode",
-                ),
-              }),
-          }).pipe(Effect.orDie),
-      );
-
-    const runValues = (sql: string, params: ReadonlyArray<unknown>) =>
-      Effect.flatMap(statementFor(sql, params), (statement) =>
-        runStatementValues(statement, params),
-      );
-
-    return identity<DirectConnection>({
-      direct,
-      execute(sql, params, rowTransform) {
-        return rowTransform ? Effect.map(run(sql, params), rowTransform) : run(sql, params);
-      },
-      executeRaw(sql, params) {
-        return run(sql, params, true);
-      },
-      executeValues(sql, params) {
-        return runValues(sql, params);
-      },
-      executeValuesUnprepared(sql, params) {
-        return Effect.flatMap(prepare(sql), (statement) =>
-          runStatementValues(statement, params ?? []),
-        );
-      },
-      executeUnprepared(sql, params, rowTransform) {
-        const effect = Effect.suspend(() => {
-          // SQLITE_FULL can roll back the transaction itself. Effect still
-          // runs its rollback finalizer; a second ROLLBACK would replace the
-          // original storage error with a defect and prevent safe retries.
-          // `=== false`, not falsy: a runtime without `isTransaction` must still roll back.
-          if (/^\s*ROLLBACK\b/i.test(sql) && db.isTransaction === false) {
+      alone: boolean,
+    ): Effect.Effect<ReadonlyArray<ReadonlyArray<unknown>>, SqlError> =>
+      Effect.withFiber<ReadonlyArray<ReadonlyArray<unknown>>, SqlError>((fiber) => {
+        if (alone && db.isTransaction) {
+          return afterTransaction(runStatementValues(statement, params, false));
+        }
+        const startedAt = performance.now();
+        try {
+          statement.setReadBigInts(Boolean(Context.get(fiber.context, Client.SafeIntegers)));
+          if (!hasRows(statement)) {
+            statement.run(...(params as any));
+            if (!db.isTransaction) checkpoint?.();
             return Effect.succeed([]);
           }
-          return prepare(sql).pipe(
-            Effect.flatMap((statement) => runStatement(statement, params ?? [], false)),
-            Effect.catchTags({
-              SqlError: (error) =>
-                // A failed COMMIT can leave the transaction open. Clean it up
-                // while this connection is still exclusively owned, before a
-                // caller retries or the next writer acquires it.
-                // The COMMIT's own error is the one to report, whatever the cleanup does.
-                /^\s*COMMIT\b/i.test(sql) && db.isTransaction === true
-                  ? run("ROLLBACK", []).pipe(Effect.ignore, Effect.andThen(Effect.fail(error)))
-                  : Effect.fail(error),
+          statement.setReturnArrays(true);
+          try {
+            // Safe to cast to array after we've setReturnArrays(true)
+            const rows = statement.all(...(params as any)) as unknown as ReadonlyArray<
+              ReadonlyArray<unknown>
+            >;
+            if (!db.isTransaction && mayWrite(statement)) checkpoint?.();
+            return Effect.succeed(rows);
+          } finally {
+            // In the same step: another fiber may read this cached statement as rows next.
+            statement.setReturnArrays(false);
+          }
+        } catch (cause) {
+          return Effect.fail(
+            new SqlError({
+              reason: classifyError(cause, "Failed to execute statement", "execute"),
             }),
           );
-        });
-        return rowTransform ? Effect.map(effect, rowTransform) : effect;
-      },
-      executeStream(_sql, _params) {
-        return Stream.die(new UnsupportedNodeSqliteOperationError());
-      },
-    });
+        } finally {
+          noteStatementTime(statement, performance.now() - startedAt);
+        }
+      });
+
+    const connectionFor = (alone: boolean) => {
+      const run = (sql: string, params: ReadonlyArray<unknown>, raw = false) =>
+        Effect.flatMap(statementFor(sql, params), (s) => runStatement(s, params, raw, alone));
+
+      return identity<DirectConnection>({
+        direct,
+        execute(sql, params, rowTransform) {
+          return rowTransform ? Effect.map(run(sql, params), rowTransform) : run(sql, params);
+        },
+        executeRaw(sql, params) {
+          return run(sql, params, true);
+        },
+        executeValues(sql, params) {
+          return Effect.flatMap(statementFor(sql, params), (statement) =>
+            runStatementValues(statement, params, alone),
+          );
+        },
+        executeValuesUnprepared(sql, params) {
+          return Effect.flatMap(prepare(sql), (statement) =>
+            runStatementValues(statement, params ?? [], alone),
+          );
+        },
+        executeUnprepared(sql, params, rowTransform) {
+          const effect = Effect.suspend(() => {
+            // SQLITE_FULL can roll back the transaction itself. Effect still
+            // runs its rollback finalizer; a second ROLLBACK would replace the
+            // original storage error with a defect and prevent safe retries.
+            // `=== false`, not falsy: a runtime without `isTransaction` must still roll back.
+            if (/^\s*ROLLBACK\b/i.test(sql) && db.isTransaction === false) {
+              return Effect.succeed([]);
+            }
+            return prepare(sql).pipe(
+              Effect.flatMap((statement) => runStatement(statement, params ?? [], false, alone)),
+              Effect.catchTags({
+                SqlError: (error) =>
+                  // A failed COMMIT can leave the transaction open. Clean it up
+                  // while this connection is still exclusively owned, before a
+                  // caller retries or the next writer acquires it.
+                  // The COMMIT's own error is the one to report, whatever the cleanup does.
+                  /^\s*COMMIT\b/i.test(sql) && db.isTransaction === true
+                    ? run("ROLLBACK", []).pipe(Effect.ignore, Effect.andThen(Effect.fail(error)))
+                    : Effect.fail(error),
+              }),
+            );
+          });
+          return rowTransform ? Effect.map(effect, rowTransform) : effect;
+        },
+        executeStream(_sql, _params) {
+          return Stream.die(new UnsupportedNodeSqliteOperationError());
+        },
+      });
+    };
+    return { transaction: connectionFor(false), statement: connectionFor(true) };
   });
 
-  const connection = yield* makeConnection;
+  const readersOnly = options.readonly === true && options.readerWorker === true && isFileDatabase;
+  // Opening a file waits for its disk, even when no statement ever runs on this connection.
+  const connections = readersOnly ? undefined : yield* makeConnection;
   const readerPool =
     options.readerWorker && isFileDatabase ? yield* makeReaderPool(options) : undefined;
 
-  const writer = { name: "writer" as const, lock: writerLock, connection };
+  const writer =
+    connections === undefined
+      ? undefined
+      : { name: "writer" as const, lock: writerLock, ...connections };
+  const noWriter = Effect.suspend(() =>
+    Effect.fail(
+      failed(new Error(readerPool?.unavailableReason()), readerFailureMessages.open, "open"),
+    ),
+  );
 
   const acquired = (name: Acquired["connection"], clock: Clock.Clock, start: bigint): Acquired => ({
     connection: name,
     lockWaitMs: Number((clock.monotonicTimeNanosUnsafe() - start) / 1000n) / 1000,
   });
 
-  const acquireWriterStatement = Effect.withFiber<Connection>((fiber) => {
-    if (!fiber.getRef(References.TracerEnabled)) {
-      return Effect.uninterruptibleMask((restore) =>
-        Effect.as(
-          Effect.andThen(writer.lock.take(restore), writer.lock.release),
-          writer.connection,
-        ),
-      );
-    }
-    const clock = fiber.getRef(Clock.Clock);
-    const start = clock.monotonicTimeNanosUnsafe();
-    const span = fiber.getRef(Statement.SpanPropagationEnabled)
-      ? Context.getOrUndefined(fiber.context, Tracer.ParentSpan)
-      : undefined;
-    const use = Effect.sync(() => {
-      annotateAcquired(span, acquired(writer.name, clock, start));
-      return writer.connection;
-    });
-    return Effect.uninterruptibleMask((restore) =>
-      Effect.suspend(() =>
-        writer.lock.takeIfAvailable()
-          ? Effect.void
-          : writer.lock.take(restore).pipe(
-              Effect.withSpan("sqlite.statement.wait", {
-                attributes: { "db.connection": writer.name },
-              }),
-            ),
-      ).pipe(Effect.andThen(Effect.ensuring(use, writer.lock.release))),
-    );
-  });
+  const acquireWriterStatement =
+    writer === undefined
+      ? noWriter
+      : Effect.withFiber<Connection>((fiber) => {
+          if (!fiber.getRef(References.TracerEnabled)) {
+            return Effect.uninterruptibleMask((restore) =>
+              Effect.as(
+                Effect.andThen(writer.lock.take(restore), writer.lock.release),
+                writer.statement,
+              ),
+            );
+          }
+          const clock = fiber.getRef(Clock.Clock);
+          const start = clock.monotonicTimeNanosUnsafe();
+          const span = fiber.getRef(Statement.SpanPropagationEnabled)
+            ? Context.getOrUndefined(fiber.context, Tracer.ParentSpan)
+            : undefined;
+          const use = Effect.sync(() => {
+            annotateAcquired(span, acquired(writer.name, clock, start));
+            return writer.statement;
+          });
+          return Effect.uninterruptibleMask((restore) =>
+            Effect.suspend(() =>
+              writer.lock.takeIfAvailable()
+                ? Effect.void
+                : writer.lock.take(restore).pipe(
+                    Effect.withSpan("sqlite.statement.wait", {
+                      attributes: { "db.connection": writer.name },
+                    }),
+                  ),
+            ).pipe(Effect.andThen(Effect.ensuring(use, writer.lock.release))),
+          );
+        });
 
-  const acquireWriterTransaction = Effect.uninterruptibleMask((restore) => {
-    const fiber = Fiber.getCurrent()!;
-    const scope = Context.getUnsafe(fiber.context, Scope.Scope);
-    const clock = fiber.getRef(Clock.Clock);
-    const start = clock.monotonicTimeNanosUnsafe();
-    const wait = fiber.getRef(WriterWait) ?? restore;
-    const acquire = Effect.suspend(() =>
-      writer.lock.takeIfAvailable()
-        ? Effect.void
-        : writer.lock.take(wait).pipe(
-            Effect.withSpan("sqlite.transaction.wait", {
-              attributes: { "db.connection": writer.name },
+  const acquireWriterTransaction =
+    writer === undefined
+      ? noWriter
+      : Effect.uninterruptibleMask((restore) => {
+          const fiber = Fiber.getCurrent()!;
+          const scope = Context.getUnsafe(fiber.context, Scope.Scope);
+          const clock = fiber.getRef(Clock.Clock);
+          const start = clock.monotonicTimeNanosUnsafe();
+          const wait = fiber.getRef(WriterWait) ?? restore;
+          const acquire = Effect.suspend(() =>
+            writer.lock.takeIfAvailable()
+              ? Effect.void
+              : writer.lock.take(wait).pipe(
+                  Effect.withSpan("sqlite.transaction.wait", {
+                    attributes: { "db.connection": writer.name },
+                  }),
+                ),
+          );
+          return Effect.as(
+            Effect.tap(acquire, () => {
+              const pending = fiber.getRef(TransactionAcquire);
+              if (pending !== undefined) pending.acquired = acquired(writer.name, clock, start);
+              return Effect.andThen(
+                Scope.addFinalizer(scope, Effect.ensuring(rollBackLeftover, writer.lock.release)),
+                rollBackLeftover,
+              );
             }),
-          ),
-    );
-    return Effect.as(
-      Effect.tap(acquire, () => {
-        const pending = fiber.getRef(TransactionAcquire);
-        if (pending !== undefined) pending.acquired = acquired(writer.name, clock, start);
-        return Effect.andThen(
-          Scope.addFinalizer(scope, Effect.ensuring(rollBackLeftover, writer.lock.release)),
-          rollBackLeftover,
-        );
-      }),
-      writer.connection,
-    );
-  });
+            writer.transaction,
+          );
+        });
 
   // A statement holds a slot only while it waits out open transactions. An
   // undefined connection from the reader means it turned off: use the writer.
-  const acquirer = Effect.withFiber<Connection>((fiber) => {
-    if (readerPool === undefined || !Context.get(fiber.context, ReadOnly)) {
+  const acquirer = Effect.withFiber<Connection, SqlError>((fiber) => {
+    if (readerPool === undefined || !(readersOnly || Context.get(fiber.context, ReadOnly))) {
       return acquireWriterStatement;
     }
     return Effect.flatMap(readerPool.ensureAvailable, (available) => {
@@ -1639,8 +1804,8 @@ const make = Effect.fn("makeWithDatabase")(function* (
     });
   });
 
-  const transactionAcquirer = Effect.withFiber<Connection, never, Scope.Scope>((fiber) => {
-    if (readerPool === undefined || !Context.get(fiber.context, ReadOnly)) {
+  const transactionAcquirer = Effect.withFiber<Connection, SqlError, Scope.Scope>((fiber) => {
+    if (readerPool === undefined || !(readersOnly || Context.get(fiber.context, ReadOnly))) {
       return acquireWriterTransaction;
     }
     return Effect.flatMap(readerPool.ensureAvailable, (available) => {

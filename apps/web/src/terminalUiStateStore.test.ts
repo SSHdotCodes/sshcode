@@ -228,6 +228,21 @@ describe("terminalUiStateStore actions", () => {
     ).toEqual([]);
   });
 
+  it("keeps the height the drawer was dragged to after its last terminal closes", () => {
+    const store = useTerminalUiStateStore.getState();
+    store.newTerminal(THREAD_REF, "term-1");
+    store.setTerminalHeight(THREAD_REF, 520);
+    store.closeTerminal(THREAD_REF, "term-1");
+    store.newTerminal(THREAD_REF, "term-2");
+
+    expect(
+      selectThreadTerminalUiState(
+        useTerminalUiStateStore.getState().terminalUiStateByThreadKey,
+        THREAD_REF,
+      ),
+    ).toMatchObject({ terminalOpen: true, terminalIds: ["term-2"], terminalHeight: 520 });
+  });
+
   it("keeps a valid active terminal after closing an active split terminal", () => {
     const store = useTerminalUiStateStore.getState();
     store.splitTerminal(THREAD_REF, "terminal-2");
@@ -245,6 +260,30 @@ describe("terminalUiStateStore actions", () => {
     ]);
   });
 
+  it.each([
+    ["here", () => useTerminalUiStateStore.getState().closeTerminal(THREAD_REF, "right")],
+    [
+      "in another window",
+      () =>
+        useTerminalUiStateStore.getState().reconcileTerminalIds(THREAD_REF, ["other-tab", "left"]),
+    ],
+  ])("stays on the split when its focused pane is closed %s", (_where, closeRight) => {
+    const store = useTerminalUiStateStore.getState();
+    store.newTerminal(THREAD_REF, "left");
+    store.splitTerminal(THREAD_REF, "right");
+    store.newTerminal(THREAD_REF, "other-tab");
+    store.setActiveTerminal(THREAD_REF, "right");
+
+    closeRight();
+
+    const terminalUiState = selectThreadTerminalUiState(
+      useTerminalUiStateStore.getState().terminalUiStateByThreadKey,
+      THREAD_REF,
+    );
+    expect(terminalUiState.activeTerminalId).toBe("left");
+    expect(terminalUiState.activeTerminalGroupId).toBe("group-left");
+  });
+
   it("reconciles terminal ids from an external ordered list", () => {
     const store = useTerminalUiStateStore.getState();
     store.setTerminalOpen(THREAD_REF, true);
@@ -260,6 +299,22 @@ describe("terminalUiStateStore actions", () => {
       { id: "group-term-a", terminalIds: ["term-a"] },
       { id: "group-term-b", terminalIds: ["term-b"] },
     ]);
+  });
+
+  it("stays in the split when one of its terminals is closed", () => {
+    const store = useTerminalUiStateStore.getState();
+    store.newTerminal(THREAD_REF, "tab-a");
+    store.newTerminal(THREAD_REF, "tab-b");
+    store.setActiveTerminal(THREAD_REF, "tab-a");
+    store.splitTerminal(THREAD_REF, "tab-a-right");
+    store.closeTerminal(THREAD_REF, "tab-a-right");
+
+    const terminalUiState = selectThreadTerminalUiState(
+      useTerminalUiStateStore.getState().terminalUiStateByThreadKey,
+      THREAD_REF,
+    );
+    expect(terminalUiState.activeTerminalId).toBe("tab-a");
+    expect(terminalUiState.activeTerminalGroupId).toBe("group-tab-a");
   });
 
   it("keeps the other tabs when one is closed after a server restart", () => {

@@ -25,7 +25,9 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import { vi } from "vite-plus/test";
 import * as ThreadFindText from "@t3tools/shared/threadFindText";
 
@@ -512,6 +514,41 @@ describe("V2 thread find", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("a second word in a chat of thousands of messages works out no message again", () =>
+    Effect.gen(function* () {
+      const projection = yield* setup;
+      const items = Array.from({ length: 2_000 }, (_, i) =>
+        item(`message:${i}`, i + 1, `needle number ${i}`),
+      );
+      yield* putItems(items);
+      const parse = vi.spyOn(ThreadFindText, "searchableMessageSegments");
+      try {
+        yield* projection.searchThread({ threadId, query: "needle" });
+        assert.equal(parse.mock.calls.length, 2_000);
+        parse.mockClear();
+        const next = yield* projection.searchThread({ threadId, query: "needle number 19" });
+        assert.equal(next.totalMatches, 111);
+        assert.equal(parse.mock.calls.length, 0);
+        // An agent writes while the search is open: only what it wrote is read.
+        yield* putItems(
+          [
+            item("message:7", 8, "needle number 19 and 19"),
+            item("message:new", 3_000, "needle number 19"),
+          ],
+          "written-meanwhile",
+        );
+        const later = yield* projection.searchThread({ threadId, query: "needle number 19" });
+        assert.equal(later.totalMatches, 113);
+        assert.deepEqual(
+          parse.mock.calls.map(([message]) => message.text),
+          ["needle number 19 and 19", "needle number 19"],
+        );
+      } finally {
+        parse.mockRestore();
+      }
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("searches visible rendered messages and plans in canonical item order", () =>
     Effect.gen(function* () {
       const projection = yield* setup;
@@ -984,6 +1021,164 @@ describe("V2 history materialization", () => {
           "another-thread-message",
         );
         assert.deepEqual(absent, ordinary);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "a page on the way to a far message is what the whole chat gives, without reading it",
+    () =>
+      Effect.gen(function* () {
+        const projection = yield* setup;
+        const sql = yield* SqlClient.SqlClient;
+        let seed = 7;
+        const random = (below: number) => {
+          seed = (Math.imul(seed, 1_103_515_245) + 12_345) & 0x7fffffff;
+          return Math.floor((seed / 0x80000000) * below);
+        };
+        const iso = DateTime.formatIso(at(1));
+        const rows: Array<Record<string, unknown>> = [];
+        const messages: Array<Record<string, unknown>> = [];
+        const add = (runId: string, type: string, fields: object = {}, hasMessage = false) => {
+          const ordinal = rows.length;
+          const id = `row:${ordinal}`;
+          const messageId = hasMessage ? `message:${ordinal}` : undefined;
+          rows.push({
+            turn_item_id: id,
+            thread_id: threadId,
+            run_id: runId,
+            node_id: null,
+            ordinal,
+            type,
+            status: "completed",
+            updated_at: iso,
+            payload_json: JSON.stringify({
+              id,
+              threadId,
+              runId,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal,
+              status: "completed",
+              title: null,
+              startedAt: iso,
+              completedAt: iso,
+              updatedAt: iso,
+              type,
+              ...(messageId === undefined ? {} : { messageId }),
+              ...fields,
+            }),
+          });
+          if (messageId === undefined) return;
+          messages.push({
+            message_id: messageId,
+            thread_id: threadId,
+            run_id: runId,
+            role: type === "user_message" ? "user" : "assistant",
+            streaming: 0,
+            created_at: iso,
+            updated_at: iso,
+            payload_json: JSON.stringify({
+              createdBy: "agent",
+              creationSource: "provider",
+              id: messageId,
+              threadId,
+              runId,
+              nodeId: null,
+              role: type === "user_message" ? "user" : "assistant",
+              text: "Said",
+              attachments: [],
+              streaming: false,
+              createdAt: iso,
+              updatedAt: iso,
+            }),
+          });
+        };
+        // Short turns, long ones, one longer than any page, and a stretch no person wrote in.
+        for (let turn = 2; rows.length < 3_600; turn += 1) {
+          const id = `run:${turn}`;
+          const agentsOnly = rows.length > 200 && rows.length < 1_500;
+          const status =
+            random(12) === 0 ? "rolled_back" : random(12) === 0 ? "cancelled" : "completed";
+          yield* projection.apply(run(threadId, RunId.make(id), turn, status));
+          if (random(5) === 0)
+            add(id, "notification", {
+              source: { kind: "monitor" },
+              outcome: "completed",
+              summary: "Woke up",
+            });
+          else {
+            add(
+              id,
+              "user_message",
+              {
+                text: "Do this",
+                attachments: [],
+                inputIntent: status === "cancelled" ? "queued_turn" : "turn_start",
+                createdBy: agentsOnly || random(6) === 0 ? "agent" : "user",
+                creationSource: "web",
+              },
+              true,
+            );
+          }
+          const stopped = random(4) === 0;
+          if (stopped) add(id, "run_interrupt_request", { message: "Stop" });
+          const size =
+            rows.length > 2_300 && rows.length < 2_400 ? 1_100 : random(3) === 0 ? 60 : 4;
+          for (let step = 0; step < size; step += 1) {
+            if (step % 9 === 3)
+              add(id, "assistant_message", { text: "Said", streaming: false }, true);
+            else add(id, "command_execution", { input: "pwd", output: "/work", exitCode: 0 });
+          }
+          if (stopped) add(id, "run_interrupt_result", { message: "Stopped" });
+        }
+        for (let from = 0; from < rows.length; from += 500)
+          yield* sql`INSERT INTO orchestration_v2_projection_turn_items ${sql.insert(rows.slice(from, from + 500))}`;
+        for (let from = 0; from < messages.length; from += 500)
+          yield* sql`INSERT INTO orchestration_v2_projection_messages ${sql.insert(messages.slice(from, from + 500))}`;
+
+        const { visibleTurnItems: shown } = (yield* projection.getThreadSnapshot(threadId))
+          .projection;
+        assert.isBelow(shown.length, rows.length);
+        let wholeReads = 0;
+        const tracer = Tracer.make({
+          span: (options) =>
+            Object.assign(new Tracer.NativeSpan(options), {
+              attribute: (key: string, value: unknown) => {
+                if (key === "db.query.text" && String(value).includes("WITH identities"))
+                  wholeReads += 1;
+              },
+            }),
+        });
+        for (let probe = 0; probe < 60; probe += 1) {
+          const from = 1 + random(shown.length - 1);
+          const target = random(3) === 0 ? random(from) : Math.max(0, from - 1 - random(900));
+          const { item: wanted } = shown[target]!;
+          const entryId =
+            probe % 5 === 0 ? undefined : "messageId" in wanted ? wanted.messageId : wanted.id;
+          const conversationOnly = probe % 2 === 0;
+          const read = (sourceItemId: string, position: number) =>
+            projection.getThreadHistoryPage(
+              threadId,
+              encodeThreadHistoryCursor({
+                snapshotSequence: 0,
+                sourceThreadId: threadId,
+                sourceItemId,
+                position,
+              }),
+              entryId,
+              conversationOnly,
+            );
+          const page = yield* read(shown[from]!.sourceItemId, 0).pipe(
+            Effect.withTracer(tracer),
+            Effect.provideService(Statement.SpanPropagationEnabled, true),
+          );
+          // A row that is gone leaves only its position, so this reads the whole chat.
+          assert.deepEqual(page, yield* read("gone", from), `from ${from} to ${target}`);
+        }
+        assert.equal(wholeReads, 0);
       }).pipe(Effect.provide(layerTest)),
   );
 

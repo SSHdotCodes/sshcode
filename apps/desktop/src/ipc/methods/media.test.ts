@@ -11,6 +11,7 @@ import { isTrustedMediaSender, mediaIpcMethods, startDesktopMediaDrag } from "./
 import {
   DesktopMediaStore,
   MAX_DESKTOP_MEDIA_BYTES,
+  MAX_TEMP_MEDIA_FILES,
   validateDesktopMediaInput,
 } from "./mediaStore.ts";
 
@@ -84,6 +85,50 @@ describe("desktop media ipc", () => {
         bytes: new Uint8Array(MAX_DESKTOP_MEDIA_BYTES + 1),
       }),
     ).toBe(false);
+  });
+  it("keeps an iPhone photo's own extension", async () => {
+    const store = await DesktopMediaStore.create();
+    stores.push(store);
+    const name = async (input: { name: string; mimeType: string }) =>
+      NodePath.basename(
+        store.get(await store.prepare({ ...input, bytes: new Uint8Array([1]) })) ?? "",
+      );
+    expect(await name({ name: "IMG_0001.HEIC", mimeType: "image/heic" })).toBe("IMG_0001.HEIC");
+    expect(await name({ name: "photo", mimeType: "image/heic" })).toBe("photo.heic");
+    expect(await name({ name: "notes.txt", mimeType: "image/png" })).toBe("notes.txt.png");
+  });
+  // macOS empties its temp folder of what was not used for three days, while the app runs on.
+  it("still prepares a picture after the system removed its folder", async () => {
+    const store = await DesktopMediaStore.create();
+    stores.push(store);
+    const prepare = () =>
+      store.prepare({ name: "a.png", mimeType: "image/png", bytes: new Uint8Array([1]) });
+    const first = store.get(await prepare())!;
+    await NodeFSP.rm(NodePath.dirname(NodePath.dirname(first)), { recursive: true });
+    const second = store.get(await prepare())!;
+    expect((await NodeFSP.readFile(second)).byteLength).toBe(1);
+  });
+  // Every hovered picture is prepared for dragging, so sweeping over a gallery fills the store.
+  it("makes room for the next picture instead of refusing it", async () => {
+    const store = await DesktopMediaStore.create();
+    stores.push(store);
+    const prepare = (index: number) =>
+      store.prepare({
+        name: `${index}.png`,
+        mimeType: "image/png",
+        bytes: new Uint8Array([index % 256]),
+      });
+    const previewed = await prepare(0);
+    store.pinPreview(previewed);
+    const second = await prepare(1);
+    const secondFile = store.get(second)!;
+    let last = second;
+    for (let index = 2; index <= MAX_TEMP_MEDIA_FILES; index += 1) last = await prepare(index);
+    expect(NodePath.basename(store.get(last)!)).toBe(`${MAX_TEMP_MEDIA_FILES}.png`);
+    // The oldest goes, but never the one Quick Look shows.
+    expect(store.get(previewed)).not.toBeNull();
+    expect(store.get(second)).toBeNull();
+    await expect(NodeFSP.stat(secondFile)).rejects.toThrow();
   });
   it.effect("materializes supplied bytes only for the main frame, using opaque tokens", () =>
     Effect.gen(function* () {

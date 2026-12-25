@@ -13,6 +13,8 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -21,6 +23,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import * as NativeTelemetryClient from "./NativeTelemetryClient.ts";
@@ -155,6 +158,153 @@ describe("NativeTelemetryClient", () => {
         ).pipe(Layer.provideMerge(NodeServices.layer)),
       ),
     ),
+  );
+});
+
+describe("NativeTelemetryClient with a dying sidecar", () => {
+  it.effect(
+    "keeps a subscriber that joins while the sidecar dies, and stops sampling after it",
+    () =>
+      Effect.gen(function* () {
+        const commands = yield* Queue.unbounded<ResourceMonitorCommand>();
+        const firstDied = yield* Deferred.make<void>();
+        const writeFailed = yield* Deferred.make<void>();
+        let starts = 0;
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.sync(() => {
+            const first = ++starts === 1;
+            return ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(hello.sidecarPid),
+              exitCode: first
+                ? Deferred.await(firstDied).pipe(Effect.as(ChildProcessSpawner.ExitCode(1)))
+                : Effect.never,
+              isRunning: Effect.succeed(true),
+              kill: () => Effect.void,
+              unref: Effect.succeed(Effect.void),
+              stdin: Sink.forEach((chunk: Uint8Array) =>
+                Effect.forEach(
+                  new TextDecoder().decode(chunk).split("\n").filter(Boolean),
+                  (line) => {
+                    const command = decodeCommandLine(line);
+                    // The pipe is already closed; the exit is noticed a moment later.
+                    return first && command.type === "setSampleInterval"
+                      ? Deferred.succeed(writeFailed, undefined).pipe(
+                          Effect.andThen(
+                            Effect.fail(
+                              PlatformError.systemError({
+                                _tag: "Unknown",
+                                module: "ChildProcess",
+                                method: "stdin",
+                                description: "write EPIPE",
+                              }),
+                            ),
+                          ),
+                        )
+                      : Queue.offer(commands, command);
+                  },
+                ),
+              ),
+              stdout: Stream.encodeText(Stream.make(`${JSON.stringify(hello)}\n`)).pipe(
+                Stream.concat(Stream.never),
+              ),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+            });
+          }),
+        );
+        const client = yield* NativeTelemetryClient.make().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provideService(ResourceMonitorBinary.ResourceMonitorBinary, {
+            resolve: Effect.succeed("/test/t3-resource-monitor"),
+          }),
+        );
+        yield* Queue.take(commands);
+        yield* Queue.take(commands);
+
+        const live = yield* Scope.make();
+        const watching = yield* client.snapshots.pipe(Stream.runDrain, Effect.forkIn(live));
+        yield* Deferred.await(writeFailed);
+        yield* Deferred.succeed(firstDied, undefined);
+        yield* TestClock.adjust("1 second");
+
+        // The sidecar that takes its place serves the same subscriber.
+        expect(yield* Queue.take(commands)).toMatchObject({
+          type: "configure",
+          sampleIntervalMs: 1_000,
+        });
+        expect(watching.pollUnsafe()).toBeUndefined();
+
+        yield* Scope.close(live, Exit.void);
+        expect((yield* client.health).sampleIntervalMs).toBe(0);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-native-telemetry-test-" }),
+            NodeCrypto.layer,
+          ).pipe(Layer.provideMerge(NodeServices.layer)),
+        ),
+      ),
+  );
+});
+
+describe("NativeTelemetryClient with a sidecar that cannot start", () => {
+  const lastErrorOf = (stdout: string, exitCode: number | null) =>
+    Effect.gen(function* () {
+      const spawner = ChildProcessSpawner.make(() =>
+        Effect.succeed(
+          ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(hello.sidecarPid),
+            exitCode:
+              exitCode === null
+                ? Effect.never
+                : Effect.succeed(ChildProcessSpawner.ExitCode(exitCode)),
+            isRunning: Effect.succeed(exitCode === null),
+            kill: () => Effect.void,
+            unref: Effect.succeed(Effect.void),
+            stdin: Sink.drain,
+            stdout: Stream.encodeText(Stream.make(stdout)).pipe(
+              Stream.concat(exitCode === null ? Stream.never : Stream.empty),
+            ),
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+          }),
+        ),
+      );
+      const client = yield* NativeTelemetryClient.make().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(ResourceMonitorBinary.ResourceMonitorBinary, {
+          resolve: Effect.succeed("/test/t3-resource-monitor"),
+        }),
+      );
+      yield* TestClock.adjust("5 seconds");
+      return Option.getOrUndefined((yield* client.health).lastError);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-native-telemetry-test-" }),
+          NodeCrypto.layer,
+        ).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    );
+
+  it.effect("names the exit code of one that dies at once", () =>
+    Effect.gen(function* () {
+      expect(yield* lastErrorOf("", 127)).toBe("Resource monitor exited with code 127.");
+    }),
+  );
+
+  it.effect("names the protocol of one from another version", () =>
+    Effect.gen(function* () {
+      const other = RESOURCE_MONITOR_PROTOCOL_VERSION + 1;
+      expect(yield* lastErrorOf(`${JSON.stringify({ ...hello, version: other })}\n`, null)).toBe(
+        `Resource monitor protocol ${other} is incompatible with expected protocol ${RESOURCE_MONITOR_PROTOCOL_VERSION}.`,
+      );
+    }),
   );
 });
 

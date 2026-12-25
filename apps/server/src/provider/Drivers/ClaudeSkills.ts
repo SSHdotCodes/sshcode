@@ -323,12 +323,14 @@ export const resolveClaudeConfigDirPath = Effect.fn("resolveClaudeConfigDirPath"
  * name wins, matching Claude Code: verified against the CLI with the same
  * skill name in both scopes, the user copy is the one that runs. Reporting the
  * project copy instead would attach its invocation metadata to a command
- * Claude Code resolves elsewhere.
+ * Claude Code resolves elsewhere. `granted` are the additional directories of a
+ * running Claude, which reads skills there too.
  */
 export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* (
   config: Pick<ClaudeSettings, "homePath">,
   cwd?: string,
   environment?: NodeJS.ProcessEnv,
+  granted: ReadonlyArray<string> = [],
 ): Effect.fn.Return<ReadonlyArray<ServerProviderSkill>, never, FileSystem.FileSystem | Path.Path> {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -347,6 +349,10 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
       : []),
     { directory: path.join(configDirPath, "skills"), scope: "user" },
     ...(cwd ? [{ directory: path.join(cwd, ".claude", "skills"), scope: "project" as const }] : []),
+    ...granted.map((directory) => ({
+      directory: path.join(directory, ".claude", "skills"),
+      scope: "project" as const,
+    })),
   ];
 
   const skillsByName = new Map<string, ServerProviderSkill>();

@@ -40,11 +40,12 @@ export function ThreadSearchMatchExcerpt(props: {
     readonly messageId?: string | null;
     readonly matchedModel?: string;
     readonly matchedHarness?: string;
+    readonly titleCorrection?: string;
   };
   /** A sidebar row has room for a few words, so the match comes first. */
   readonly compact?: boolean;
 }) {
-  const { matchedModel, matchedHarness, query, snippet, source } = props.match;
+  const { matchedModel, matchedHarness, query, snippet, source, titleCorrection } = props.match;
   if (!threadSearchMatchHasExcerpt(props.match)) return null;
   const context = [matchedHarness, matchedModel].filter(Boolean).join(" · ");
   return (
@@ -64,11 +65,12 @@ export function ThreadSearchMatchExcerpt(props: {
           focusThreadSearchSnippet(
             // A heading's marks say nothing in one line of plain text.
             snippet.replace(/(^|\s)#{1,6}\s+/gu, "$1"),
-            query,
+            titleCorrection ?? query,
             props.compact ? 6 : undefined,
           )
         }
         query={query}
+        correction={titleCorrection}
       />
     </span>
   );
@@ -101,7 +103,7 @@ export function ThreadSearchMoreButton(props: {
         {pagination.isLoading
           ? "Searching more…"
           : pagination.failed
-            ? "Retry more results"
+            ? "Could not load more. Try again"
             : "More results"}
       </span>
     </button>

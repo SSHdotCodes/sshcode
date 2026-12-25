@@ -532,6 +532,40 @@ describe("environment RPC", () => {
     }),
   );
 
+  it.effect("starts a subscription again after its stream was cut off from the other side", () =>
+    Effect.gen(function* () {
+      let subscriptions = 0;
+      const events = [INSTALL_CHECKING, INSTALL_DOWNLOADING];
+      const observed = yield* Queue.unbounded<unknown>();
+      const client = {
+        [WS_METHODS.subscribeTerminalEvents]: () =>
+          Stream.suspend(() => {
+            subscriptions += 1;
+            const event = Stream.succeed(events[subscriptions - 1]);
+            // What a stream ended by a server that is closing its feed fails with.
+            return subscriptions === 1
+              ? event.pipe(Stream.concat(Stream.failCause(Cause.interrupt(5))))
+              : event.pipe(Stream.concat(Stream.never));
+          }),
+      } as unknown as WsRpcProtocolClient;
+      const { activeSession, supervisor } = yield* makeHarness();
+      yield* SubscriptionRef.set(activeSession, Option.some(session(client)));
+      const fiber = yield* subscribe(WS_METHODS.subscribeTerminalEvents, {}).pipe(
+        Stream.runForEach((event) => Queue.offer(observed, event)),
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.forkChild({ startImmediately: true }),
+      );
+      expect(yield* Queue.take(observed)).toEqual(INSTALL_CHECKING);
+      yield* TestClock.adjust("249 millis");
+      expect(subscriptions).toBe(1);
+      yield* TestClock.adjust("1 millis");
+      expect(yield* Queue.take(observed)).toEqual(INSTALL_DOWNLOADING);
+      yield* Fiber.interrupt(fiber);
+      yield* TestClock.adjust("1 minute");
+      expect(subscriptions).toBe(2);
+    }),
+  );
+
   it.effect("surfaces domain subscription failures without reconnecting", () =>
     Effect.gen(function* () {
       const domainError = new Error("terminal subscription rejected");

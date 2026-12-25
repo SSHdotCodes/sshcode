@@ -1,14 +1,18 @@
-import type {
-  ModelSelection,
-  OrchestrationV2Subagent,
-  OrchestrationV2UsageLimitPause,
-  OrchestrationV2TurnItemStatus,
-  OrchestrationV2ThreadShell,
-  OrchestrationProjectShell,
-  ServerProvider,
-  ServerProviderModel,
+import {
+  type ModelSelection,
+  type OrchestrationV2Subagent,
+  type OrchestrationV2UsageLimitPause,
+  type OrchestrationV2TurnItemStatus,
+  type OrchestrationV2ThreadShell,
+  type OrchestrationProjectShell,
+  SECRET_REQUEST_TURN_ITEM_ID_PREFIX,
+  type ServerProvider,
+  type ServerProviderModel,
 } from "@t3tools/contracts";
+import { subagentWaitsOn } from "@t3tools/shared/agentAwareness";
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
+import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { shownRunStatus } from "@t3tools/shared/orchestrationV2ThreadError";
 import { fileBasename } from "@t3tools/shared/path";
 import { composerModelName, effortChoiceLabel } from "../composerModelDisplay.ts";
 import { reportedStepText } from "./sessionBoxes.ts";
@@ -439,6 +443,29 @@ export function subagentActivityLine(
   return shell?.currentStep ? reportedStepText(shell.currentStep) : null;
 }
 
+/** What a subagent needs from the owner, and the words for it. */
+export const SUBAGENT_NEEDS = {
+  approval: "Needs your approval",
+  key: "Needs a key",
+  input: "Needs your answer",
+} as const;
+export type SubagentNeed = keyof typeof SUBAGENT_NEEDS;
+
+/** By its own chat, and by whether its lead's chat lists it (or one under it) as asking. */
+export function subagentNeedsYou(
+  chat: OrchestrationV2ThreadShell | null | undefined,
+  listed: { readonly approval?: boolean; readonly any?: boolean } = {},
+): SubagentNeed | null {
+  const waitsOn = chat ? subagentWaitsOn(chat) : null;
+  if (waitsOn === "approval" || listed.approval) return "approval";
+  if (waitsOn !== "user_input" && !listed.any) return null;
+  // A request for a key is listed as a question whose id is the key card's.
+  return waitsOn === "user_input" &&
+    chat?.pendingRuntimeRequest?.id.startsWith(SECRET_REQUEST_TURN_ITEM_ID_PREFIX)
+    ? "key"
+    : "input";
+}
+
 /** What a subagent's one-line row says after its name, in every state. */
 export interface SubagentLine {
   /** A state worth its own word before the detail; plain work and success need none. */
@@ -453,7 +480,7 @@ export interface SubagentLine {
  */
 export function subagentLine(input: {
   readonly status: OrchestrationV2TurnItemStatus;
-  readonly needsYou?: "approval" | "input" | null | undefined;
+  readonly needsYou?: SubagentNeed | null | undefined;
   readonly usageLimitPause?: OrchestrationV2UsageLimitPause | undefined;
   /** What it waits on after its turn ended ("Waiting on 2 subagents"). */
   readonly waitLabel?: string | null | undefined;
@@ -471,8 +498,7 @@ export function subagentLine(input: {
     };
   }
   if (input.needsYou) {
-    const lead = input.needsYou === "approval" ? "Needs your approval" : "Needs your answer";
-    return { lead, tone: "needs-you", detail: null };
+    return { lead: SUBAGENT_NEEDS[input.needsYou], tone: "needs-you", detail: null };
   }
   const came = subagentResultLine(input.result) ?? subagentCardDetail(input.progress);
   switch (input.status) {
@@ -519,7 +545,11 @@ export interface ResearchSource {
   readonly site: string;
 }
 
-const REPORT_LINK = /https?:\/\/[^\s<>()[\]"'`]+/giu;
+// A link may hold a pair of brackets of its own: ".../wiki/Swift_(bird)".
+const REPORT_LINK = /https?:\/\/(?:[^\s<>()[\]"'`]|\([^\s<>()[\]"'`]*\))+/giu;
+// Code spans keep their text; a single `_` or `*` is emphasis only at the edge of a word.
+const REPORT_MARKS =
+  /`([^`]*)`|\*{2,}|(?<![\p{L}\d_*])[*_]+(?=[^\s*_])|(?<=[^\s*_])[*_]+(?![\p{L}\d_*])/gu;
 
 /**
  * The web pages a research report links to: each site once, in the order the report
@@ -546,6 +576,14 @@ export function researchSources(report: string | null | undefined): {
   return { sites: [...sites.values()], pages: pages.size };
 }
 
+/** The report a research card shows: also while the subagent rests and could go on. */
+export function researchReport(
+  status: OrchestrationV2TurnItemStatus,
+  result: string | null | undefined,
+): string | null {
+  return isActiveSubagentStatus(status) || status === "failed" ? null : (result ?? null);
+}
+
 /** The opening of a research report as one plain paragraph: no headings, bullets, links or tables. */
 export function researchReportPreview(
   report: string | null | undefined,
@@ -562,7 +600,8 @@ export function researchReportPreview(
         (match, label: string, destination?: string) => (destination === undefined ? match : label),
       )
       .replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>\s*)/u, "")
-      .replace(/[`*_]|^\|.*\|$|^-{3,}$/gu, "")
+      .replace(REPORT_MARKS, "$1")
+      .replace(/`|^\|.*\|$|^-{3,}$/gu, "")
       .replace(REPORT_LINK, "")
       .replace(/\s+/gu, " ")
       .trim();
@@ -585,21 +624,28 @@ export function createdChatPresentation(
   thread: OrchestrationV2ThreadShell | null | undefined,
 ) {
   const deleted = thread === null || (thread !== undefined && thread.deletedAt !== null);
-  const state = thread?.activityRunStatus ?? thread?.status ?? "starting";
-  const needsYou = thread?.pendingRuntimeRequest != null || state === "waiting";
+  const state = thread == null ? "starting" : shownRunStatus(thread);
+  const needsYou = thread?.pendingRuntimeRequest != null;
+  // Work it started will wake it, also after a Stop, as its row in the chat list says.
+  const held =
+    thread?.status !== "failed" &&
+    backgroundWorkHoldsCompletion(thread?.pendingBackgroundTasks ?? []);
   const status: OrchestrationV2TurnItemStatus = deleted
     ? "cancelled"
     : needsYou
       ? "waiting"
-      : state === "completed"
-        ? "completed"
-        : state === "failed"
-          ? "failed"
-          : state === "cancelled" || state === "interrupted" || state === "rolled_back"
-            ? "cancelled"
-            : state === "running"
-              ? "running"
-              : "pending";
+      : held
+        ? "running"
+        : state === "completed"
+          ? "completed"
+          : state === "failed"
+            ? "failed"
+            : state === "cancelled" || state === "interrupted" || state === "rolled_back"
+              ? "cancelled"
+              : // A finished turn is "waiting" while its files are saved.
+                state === "running" || state === "waiting"
+                ? "running"
+                : "pending";
   const statusLabel = deleted
     ? "Chat deleted"
     : needsYou
@@ -610,9 +656,11 @@ export function createdChatPresentation(
           ? "Failed"
           : status === "cancelled"
             ? "Stopped"
-            : status === "running"
-              ? "Working"
-              : "Starting";
+            : held
+              ? "Waiting"
+              : status === "running"
+                ? "Working"
+                : "Starting";
   const preview =
     thread?.createdChatPreview ??
     (thread?.latestVisibleMessage?.role === "assistant"

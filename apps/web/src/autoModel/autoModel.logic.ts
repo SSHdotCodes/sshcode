@@ -4,13 +4,8 @@ import type {
   AutoModelCandidate,
   AutoModelRecommendation,
 } from "@t3tools/shared/autoModel/recommendAutoModel";
-import {
-  benchmarkFor,
-  limitWindowApplies,
-  normalizeModelId,
-  type ModelPicks,
-} from "@t3tools/shared/modelPicks";
-import { canRunWork, limitsFromProviders } from "@t3tools/shared/modelPickEvidence";
+import { benchmarkFor, normalizeModelId, type ModelPicks } from "@t3tools/shared/modelPicks";
+import { canRunWork, modelRoomReader } from "@t3tools/shared/modelPickEvidence";
 import type { ModelBenchmarkTable } from "@t3tools/shared/modelBenchmarks";
 import { modelFamilySupersessions, modelRankingSelectionKey } from "@t3tools/shared/modelRankings";
 import type { ModelEsque } from "../components/chat/providerIconUtils";
@@ -154,7 +149,7 @@ export function autoModelCandidates(input: {
   now: number;
 }): AutoModelCandidate[] {
   const superseded = modelFamilySupersessions(input.providers);
-  const limits = limitsFromProviders(input.providers);
+  const room = modelRoomReader(input.providers, input.now);
   const scores = new Map(
     input.picks.candidates.map((candidate) => [candidate.key, candidate.quality]),
   );
@@ -170,16 +165,6 @@ export function autoModelCandidates(input: {
       const benchmark = benchmarkFor(model.slug, input.table);
       const quality = scores.get(normalizeModelId(benchmark?.id ?? model.slug));
       if (quality === undefined) return [];
-      const windows = limits.filter(
-        (window) =>
-          window.instanceId === provider.instanceId &&
-          (window.resetsAtMs === undefined || window.resetsAtMs > input.now) &&
-          limitWindowApplies(window.id, model.slug, window),
-      );
-      const remainingPercent = Math.min(
-        100,
-        ...windows.map((window) => (window.limited ? 0 : 100 - window.usedPercent)),
-      );
       const selection = { instanceId: provider.instanceId, model: model.slug };
       return [
         {
@@ -192,7 +177,7 @@ export function autoModelCandidates(input: {
           legacy: model.isLegacy === true,
           superseded:
             Boolean(model.supersededBy) || superseded.has(modelRankingSelectionKey(selection)),
-          remainingPercent,
+          remainingPercent: room(provider.instanceId, model.slug),
         },
       ];
     });

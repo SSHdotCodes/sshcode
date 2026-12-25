@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { readImageDimensions } from "./imageDimensions.ts";
+import { isStoredTurned, readImageDimensions } from "./imageDimensions.ts";
 
 function bytes(...parts: ReadonlyArray<number | string | ReadonlyArray<number>>): Uint8Array {
   const out: number[] = [];
@@ -65,6 +65,7 @@ describe("readImageDimensions", () => {
       width: 3024,
       height: 4032,
     });
+    expect(isStoredTurned(bytes([0xff, 0xd8], [...app1], [...sof0]))).toBe(true);
     // Orientation 1 leaves the frame size alone.
     const upright = [...tiff];
     upright[19] = 0x01;
@@ -73,6 +74,14 @@ describe("readImageDimensions", () => {
       width: 4032,
       height: 3024,
     });
+    expect(isStoredTurned(bytes([0xff, 0xd8], [...app1Upright], [...sof0]))).toBe(false);
+    // Upside down keeps its size, but a model would still see it wrong.
+    const flipped = [...tiff];
+    flipped[19] = 0x03;
+    const app1Flipped = bytes([0xff, 0xe1], u16(2 + 6 + flipped.length), "Exif\0\0", flipped);
+    const upsideDown = bytes([0xff, 0xd8], [...app1Flipped], [...sof0]);
+    expect(readImageDimensions(upsideDown)).toEqual({ width: 4032, height: 3024 });
+    expect(isStoredTurned(upsideDown)).toBe(true);
   });
 
   it("steps over standalone TEM and restart markers", () => {

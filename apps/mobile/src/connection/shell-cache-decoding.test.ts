@@ -1,5 +1,12 @@
 import { describe, expect, it } from "@effect/vitest";
-import { EnvironmentId, ThreadId, RuntimeRequestId, RunId, MessageId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ThreadId,
+  RuntimeRequestId,
+  RunId,
+  MessageId,
+  OrchestrationV2ThreadShellJson,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
 import {
@@ -12,6 +19,7 @@ import {
   encodeStoredShellPreview,
   decodeStoredShellPreview,
   decodeStoredShellSnapshot,
+  tryFastHydrateThreadShell,
 } from "./shell-cache-decoding";
 import {
   ORCHESTRATION_CACHE_SCHEMA_VERSION,
@@ -255,6 +263,7 @@ describe("first screen shell cache", () => {
                 id: ThreadId.make("thread-with-extras"),
                 pinnedAt: v2ThreadShell.updatedAt,
                 notificationsMuted: true,
+                providerRetryAt: "2026-07-01T00:00:05.000Z",
                 latestVisibleMessage: {
                   id: MessageId.make("msg-1"),
                   role: "assistant",
@@ -302,6 +311,7 @@ describe("first screen shell cache", () => {
         },
         providerInstanceHistory: ["invalid/provider"],
         notificationsMuted: "yes",
+        providerRetryAt: 5,
         itemCount: Number.MAX_SAFE_INTEGER + 1,
       })) {
         const json = JSON.stringify({
@@ -318,4 +328,36 @@ describe("first screen shell cache", () => {
       }
     }),
   );
+
+  it("titled chats and team subagents skip the slow check, wrong values do not", () => {
+    const encoded = JSON.parse(
+      encodeCanonical({
+        schemaVersion: ORCHESTRATION_CACHE_SCHEMA_VERSION,
+        environmentId: EnvironmentId.make("looks"),
+        snapshot: { ...v2ShellSnapshot, threads: [v2ThreadShell] },
+      }),
+    ).snapshot.threads[0];
+    const decode = Schema.decodeUnknownSync(OrchestrationV2ThreadShellJson);
+    const hydrate = (extra: object) => {
+      const row = JSON.stringify({ ...encoded, ...extra });
+      const fast = tryFastHydrateThreadShell(JSON.parse(row));
+      if (fast !== null) expect(fast).toEqual(decode(JSON.parse(row)));
+      return fast !== null;
+    };
+    const lineage = (extra: object) => ({ lineage: { ...encoded.lineage, ...extra } });
+    expect(hydrate({ appearance: { titleLook: "RA" } })).toBe(true);
+    expect(hydrate({ appearance: { titleLook: "RAT123" } })).toBe(true);
+    expect(hydrate(lineage({ teamBoard: true, reparentGeneration: 2 }))).toBe(true);
+    expect(hydrate({ appearance: { picture: { kind: "none" }, titleLook: "RA" } })).toBe(false);
+    for (const wrong of [
+      { appearance: { titleLook: "zz" } },
+      { appearance: { titleLook: 5 } },
+      { appearance: null },
+      lineage({ teamBoard: "yes" }),
+      lineage({ reparentGeneration: -1 }),
+    ]) {
+      expect(hydrate(wrong)).toBe(false);
+      expect(() => decode({ ...encoded, ...wrong })).toThrow();
+    }
+  });
 });

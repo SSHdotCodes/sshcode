@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import { createAutocorrectLoader } from "./index.ts";
 import type { AutocorrectWorkerRequest, AutocorrectWorkerResponse } from "./modelConfig.ts";
@@ -213,5 +213,89 @@ describe("apps/web/src/autocorrect loader", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe("after the model fails", () => {
+    const typed = { text: "i switched it nacl", wordStart: 14, wordEnd: 18 };
+
+    async function setup() {
+      const workers: FakeWorker[] = [];
+      const loader = createAutocorrectLoader({
+        fetchDictionary: async () => MINI_DICT,
+        createWorker: () => {
+          workers.push(new FakeWorker());
+          return workers.at(-1) as unknown as Worker;
+        },
+        origin: "t3code://app",
+        restAfterMs: 10 * 60_000,
+      });
+      const engine = await loader.getAutocorrectEngine();
+      vi.useFakeTimers();
+      onTestFinished(() => void vi.useRealTimers());
+      const lastScore = async (worker: FakeWorker) => {
+        await vi.waitFor(() => expect(worker.posted.at(-1)?.type).toBe("score"));
+        const asked = worker.posted.at(-1)!;
+        if (asked.type !== "score") throw new Error("Expected score message");
+        return asked;
+      };
+      const answer = async (worker: FakeWorker) => {
+        const { id, texts } = await lastScore(worker);
+        const scores = texts.map((text) => (text.endsWith(" back") ? -6 : -26));
+        worker.emitMessage({ type: "result", id, scores });
+      };
+      const breakDown = async (worker: FakeWorker) =>
+        worker.emitMessage({
+          type: "score-error",
+          id: (await lastScore(worker)).id,
+          message: "The GPU device was lost",
+        });
+      return { engine, workers, answer, breakDown };
+    }
+
+    it.each(["init-error", "crash"] as const)(
+      "loads it again for a word typed five minutes after an %s",
+      async (failure) => {
+        const { engine, workers, answer } = await setup();
+        if (failure === "crash") workers[0]!.emitError();
+        else workers[0]!.emitMessage({ type: "init-error", message: "Failed to fetch" });
+        expect(workers[0]!.terminate).toHaveBeenCalledOnce();
+
+        await vi.advanceTimersByTimeAsync(4 * 60_000);
+        expect(await engine.correct(typed)).toBeNull();
+        expect(workers).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(60_000);
+        // This word is still checked by the dictionary alone; it only wakes the model.
+        expect(await engine.correct(typed)).toBeNull();
+        expect(workers).toHaveLength(2);
+        workers[1]!.emitMessage({ type: "ready", device: "webgpu" });
+        const fixed = engine.correct(typed);
+        await answer(workers[1]!);
+        expect((await fixed)?.replacement).toBe("back");
+      },
+    );
+
+    it("starts a fresh one for the next word when the loaded one stops scoring", async () => {
+      const { engine, workers, answer, breakDown } = await setup();
+      workers[0]!.emitMessage({ type: "ready", device: "webgpu" });
+      const broken = engine.correct(typed);
+      const alsoWaiting = engine.correct({ ...typed, text: `${typed.text} ` });
+      await breakDown(workers[0]!);
+      expect([await broken, await alsoWaiting]).toEqual([null, null]);
+      expect(workers[0]!.terminate).toHaveBeenCalledOnce();
+
+      const next = engine.correct(typed);
+      await vi.waitFor(() => expect(workers).toHaveLength(2));
+      workers[1]!.emitMessage({ type: "ready", device: "webgpu" });
+      await answer(workers[1]!);
+      expect((await next)?.replacement).toBe("back");
+
+      // One that breaks again right away is left alone for a while.
+      const again = engine.correct(typed);
+      await breakDown(workers[1]!);
+      await again;
+      expect(await engine.correct(typed)).toBeNull();
+      expect(workers).toHaveLength(2);
+      expect(engine.getStatus().backend).toBe("dictionary-only");
+    });
   });
 });

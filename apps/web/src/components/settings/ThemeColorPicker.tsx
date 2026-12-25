@@ -315,6 +315,9 @@ export const ThemeColorField = memo(function ThemeColorField({
   const label = customLabel ?? getThemeRoleLabel(role);
   const isColorValue = isThemeColor(value);
   const swatchValue = isColorValue ? value : "#000000";
+  // What is typed stays as typed until the field is left: "#1f6" on the way to
+  // "#1f6e4a" is a color too, and showing its long form would garble the rest.
+  const [draft, setDraft] = useState<string | null>(null);
   const editorValue = value.trim().toLowerCase().startsWith("oklch(")
     ? (themeColorToHex(value) ?? value)
     : value;
@@ -357,11 +360,15 @@ export const ThemeColorField = memo(function ThemeColorField({
           font="mono"
           id={`${role}-hex`}
           nativeInput
-          onChange={(event) => onChange(role, event.currentTarget.value)}
+          onBlur={() => setDraft(null)}
+          onChange={(event) => {
+            setDraft(event.currentTarget.value);
+            onChange(role, event.currentTarget.value);
+          }}
           onFocus={() => onSelect?.(role)}
           onPointerDown={() => onSelect?.(role)}
           size="compact"
-          value={editorValue}
+          value={draft ?? editorValue}
         />
       </div>
     </div>

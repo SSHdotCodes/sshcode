@@ -26,6 +26,7 @@ const startInput = {
 };
 
 function makeHarness(options?: {
+  readonly prepare?: SourceControlRepositoryService.SourceControlRepositoryService["Service"]["prepareClone"];
   readonly clone?: SourceControlRepositoryService.SourceControlRepositoryService["Service"]["cloneRepository"];
 }) {
   const created: Array<{ projectId: ProjectId; workspaceRoot: string }> = [];
@@ -41,13 +42,15 @@ function makeHarness(options?: {
   const layer = ProjectCloneTracker.layer.pipe(
     Layer.provide(
       Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({
-        prepareClone: (input) =>
-          Effect.succeed({
-            destinationPath: input.destinationPath,
-            remoteUrl: input.remoteUrl ?? "",
-            cloneUrl: input.remoteUrl ?? "",
-            repository: null,
-          }),
+        prepareClone:
+          options?.prepare ??
+          ((input) =>
+            Effect.succeed({
+              destinationPath: input.destinationPath,
+              remoteUrl: input.remoteUrl ?? "",
+              cloneUrl: input.remoteUrl ?? "",
+              repository: null,
+            })),
         cloneRepository:
           options?.clone ??
           ((input) =>
@@ -134,13 +137,66 @@ describe("ProjectCloneTracker", () => {
       yield* Effect.yieldNow;
       const failed = yield* tracker.get(projectId);
       expect(failed).toMatchObject({ phase: "failed", error: "fatal: repository not found" });
+      // Cloning there again says what stands in the way, not that git is still at it.
+      const again = yield* Effect.flip(
+        tracker.start({ ...startInput, projectId: ProjectId.make("project-again") }, harness.hooks),
+      );
+      expect(again.message).toContain("An earlier clone into this folder did not finish");
+      expect(attempts).toBe(1);
 
       expect(yield* tracker.retry(projectId)).toBe(true);
-      // The partial checkout is cleared so git sees an empty destination.
-      expect(harness.discarded).toEqual(["/workspace/t3code"]);
       yield* Effect.yieldNow;
       expect((yield* tracker.get(projectId))?.phase).toBe("done");
       expect(attempts).toBe(2);
+      // git removes what it made itself; a retry deletes nothing.
+      expect(harness.discarded).toEqual([]);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("Retry and Remove keep what was put in a failed clone's folder", () => {
+    // Stands in for a folder that is no longer empty.
+    let filled = false;
+    const harness = makeHarness({
+      prepare: (input) =>
+        filled
+          ? Effect.fail(
+              new SourceControlRepositoryError({
+                operation: "cloneRepository",
+                provider: SourceControlProviderKind.make("unknown"),
+                detail: SourceControlRepositoryService.DESTINATION_NOT_EMPTY,
+              }),
+            )
+          : Effect.succeed({
+              destinationPath: input.destinationPath,
+              remoteUrl: input.remoteUrl ?? "",
+              cloneUrl: input.remoteUrl ?? "",
+              repository: null,
+            }),
+      clone: () =>
+        Effect.fail(
+          new SourceControlRepositoryError({
+            operation: "cloneRepository",
+            provider: SourceControlProviderKind.make("unknown"),
+            detail: "fatal: repository not found",
+          }),
+        ),
+    });
+    return Effect.gen(function* () {
+      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+      yield* tracker.start(startInput, harness.hooks);
+      yield* Effect.yieldNow;
+      // The person, or their agent, then clones into the folder by hand.
+      filled = true;
+
+      const refused = yield* Effect.flip(tracker.retry(projectId));
+      expect(refused.detail).toContain("remove this project and add the folder as a project");
+      expect(yield* tracker.get(projectId)).toMatchObject({
+        phase: "failed",
+        error: "fatal: repository not found",
+      });
+      yield* tracker.discard(projectId);
+      expect(yield* tracker.get(projectId)).toBeNull();
+      expect(harness.discarded).toEqual([]);
     }).pipe(Effect.provide(harness.layer));
   });
 

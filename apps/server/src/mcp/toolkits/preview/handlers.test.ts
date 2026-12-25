@@ -21,6 +21,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as TestClock from "effect/testing/TestClock";
 
 import {
   createPendingAttachmentId,
@@ -230,6 +231,120 @@ describe("claimPreviewRecording", () => {
       expect(result.failure._tag).toBe("PreviewAutomationRecordingDesktopUpdateRequiredError");
       expect(result.failure.message).toContain("Update the desktop app");
     }).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-preview-recording-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+  );
+});
+
+const recordingClient = McpSchema.McpServerClient.of({
+  clientId: 1,
+  protocolVersion: "2025-06-18",
+  clientCapabilities: {},
+  clientInfo: { name: "test", version: "1" },
+  initializePayload: {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    clientInfo: { name: "test", version: "1" },
+  },
+  getClient: Effect.die("unused"),
+});
+
+describe("preview_recording_stop", () => {
+  it.effect("answers while a long recording is saved, and gives its file to the next call", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:preview-recording-stop");
+      const config = yield* ServerConfig.ServerConfig;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      yield* fileSystem.makeDirectory(config.attachmentsDir, { recursive: true });
+      const recordingOf = Effect.fnUntraced(function* (text: string) {
+        const uploadedAttachmentId = createPendingAttachmentId(".webm");
+        yield* fileSystem.writeFileString(
+          path.join(config.attachmentsDir, `${uploadedAttachmentId}.webm`),
+          text,
+        );
+        return {
+          id: "desktop-recording",
+          tabId: "tab-1",
+          path: "/desktop/recording.webm",
+          mimeType: "video/webm",
+          sizeBytes: text.length,
+          createdAt: "2026-09-07T00:00:00.000Z",
+          uploadedAttachmentId,
+        };
+      });
+      const saves = [yield* Deferred.make<void>(), yield* Deferred.make<void>()];
+      const results = [yield* recordingOf("first!"), yield* recordingOf("second!!")];
+      let stops = 0;
+      const layer = McpHttpServer.toolkitRegistration(PreviewStandardToolkit, layerStandard).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: () => Effect.succeed(liveThreadShell(threadId)),
+              mayHaveThreadLink: () => Effect.succeed(false),
+            }),
+            Layer.mock(QaSandbox.QaSandbox)({ touch: () => Effect.void }),
+            Layer.mock(BrowserObservations.BrowserObservations)({}),
+            Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({
+              invoke: (request) =>
+                Effect.suspend(() => {
+                  if (request.operation === "recordingStart")
+                    return Effect.succeed({ tabId: "tab-1", recording: true, startedAt: null });
+                  if (request.operation !== "recordingStop") return Effect.succeed({});
+                  const stop = stops++;
+                  return Deferred.await(saves[stop]!).pipe(Effect.as(results[stop]));
+                }) as never,
+            }),
+          ),
+        ),
+        Layer.provideMerge(McpServer.McpServer.layer),
+      );
+      yield* Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        const call = (name: string) =>
+          server.callTool({ name, arguments: { tabId: "tab-1" } }).pipe(
+            Effect.provideService(McpInvocationContext, {
+              environmentId: EnvironmentId.make("env:preview-recording-stop"),
+              thread: {
+                threadId,
+                providerSessionId: "preview-recording-stop",
+                providerInstanceId: ProviderInstanceId.make("codex"),
+              },
+              requestNamespace: "preview-recording-stop",
+              client: undefined,
+              capabilities: new Set(["preview"] as const),
+              issuedAt: 1,
+            }),
+            Effect.provideService(McpSchema.McpServerClient, recordingClient),
+          );
+        const bytes = (result: { readonly structuredContent?: unknown }) =>
+          (result.structuredContent as { readonly sizeBytes?: number } | undefined)?.sizeBytes;
+
+        yield* call("preview_recording_start");
+        const first = yield* call("preview_recording_stop").pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* TestClock.adjust("45 seconds");
+        const answer = yield* Fiber.join(first);
+        expect(answer.isError).toBe(true);
+        expect(JSON.stringify(answer.content)).toContain(
+          "The recording is still being saved. It goes on; call preview_recording_stop again",
+        );
+        yield* Deferred.succeed(saves[0]!, undefined);
+        expect(bytes(yield* call("preview_recording_stop"))).toBe(6);
+        expect(stops).toBe(1);
+
+        // The next recording of the same tab is a new one, also when nobody asked for the last.
+        yield* call("preview_recording_start");
+        yield* Deferred.succeed(saves[1]!, undefined);
+        expect(bytes(yield* call("preview_recording_stop"))).toBe(8);
+      }).pipe(Effect.provide(layer));
+    }).pipe(
+      Effect.scoped,
       Effect.provide(
         ServerConfig.layerTest(process.cwd(), { prefix: "t3-preview-recording-" }).pipe(
           Layer.provideMerge(NodeServices.layer),
@@ -950,6 +1065,7 @@ describe("preview_* restricted caller isolation (SEC-14)", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const ops: Array<string> = [];
+          let openDialog: object | null = null;
           const threadId = ThreadId.make("thread-preview-fallback");
           const scope = {
             environmentId: EnvironmentId.make("env:preview-fallback"),
@@ -1007,6 +1123,7 @@ describe("preview_* restricted caller isolation (SEC-14)", () => {
                           url: "https://example.test/after-click",
                           title: "After Click",
                           loading: false,
+                          dialog: openDialog,
                         } as never;
                       }
                       return undefined as never;
@@ -1019,21 +1136,29 @@ describe("preview_* restricted caller isolation (SEC-14)", () => {
             ),
             Layer.provideMerge(McpServer.McpServer.layer),
           );
-          const { actRes, actOps, dialogRes, dialogOps } = yield* Effect.gen(function* () {
-            const server = yield* McpServer.McpServer;
-            const actRes = yield* server.callTool({
-              name: "preview_act",
-              arguments: { action: "click", x: 10, y: 10 },
-            });
-            const actOps = [...ops];
-            ops.length = 0;
-            const dialogRes = yield* server.callTool({
-              name: "preview_dialog",
-              arguments: { accept: true },
-            });
-            const dialogOps = [...ops];
-            return { actRes, actOps, dialogRes, dialogOps };
-          }).pipe(
+          const { actRes, actOps, dialogRes, dialogOps, askedRes } = yield* Effect.gen(
+            function* () {
+              const server = yield* McpServer.McpServer;
+              const actRes = yield* server.callTool({
+                name: "preview_act",
+                arguments: { action: "click", x: 10, y: 10 },
+              });
+              const actOps = [...ops];
+              ops.length = 0;
+              const dialogRes = yield* server.callTool({
+                name: "preview_dialog",
+                arguments: { accept: true },
+              });
+              const dialogOps = [...ops];
+              // A dialog the click opened holds the page; the agent hears of it with the click.
+              openDialog = { type: "confirm", message: "Delete row?", defaultValue: "" };
+              const askedRes = yield* server.callTool({
+                name: "preview_act",
+                arguments: { action: "click", x: 10, y: 10 },
+              });
+              return { actRes, actOps, dialogRes, dialogOps, askedRes };
+            },
+          ).pipe(
             Effect.provide(layer),
             Effect.provideService(McpInvocationContext, scope),
             Effect.provideService(McpSchema.McpServerClient, mcpClient),
@@ -1048,6 +1173,12 @@ describe("preview_* restricted caller isolation (SEC-14)", () => {
             url: "https://example.test/after-click",
           });
           expect(dialogOps).toEqual(["dialog"]);
+          expect(askedRes.structuredContent).toEqual({
+            page: {
+              url: "https://example.test/after-click",
+              dialog: { type: "confirm", message: "Delete row?", defaultValue: "" },
+            },
+          });
         }),
       ),
   );

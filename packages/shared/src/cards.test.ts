@@ -8,6 +8,7 @@ import {
   cardFromToolItem,
   cardReplyUserBubbleText,
   formatCardInputsReply,
+  formatChartNumber,
   initialCardInputValues,
   isShowCardToolCall,
   layoutChartXLabels,
@@ -221,6 +222,60 @@ describe("cards schema validation & limits", () => {
       error: "blocks[0].image.path: exceeds maximum length.",
     });
   });
+
+  it("refuses options that look the same once cut, as the answer could mean either", () => {
+    const pick = (options: ReadonlyArray<string>) =>
+      validateAndNormalizeCardInput({
+        title: "Which file?",
+        inputs: [{ id: "file", kind: "choice", label: "File", options }],
+      });
+    const folder = "apps/web/src/components/chat/Messages";
+    expect(pick([`${folder}Timeline.tsx`, `${folder}Timeline.logic.ts`])).toEqual({
+      ok: false,
+      error: "inputs[0].options[1]: must differ from the others within 40 characters.",
+    });
+    expect(pick(["MessagesTimeline.tsx", "MessagesTimeline.logic.ts"]).ok).toBe(true);
+  });
+
+  it("starts an input at its default, also when the agent wrote it in another type", () => {
+    const card = validateAndNormalizeCardInput({
+      title: "Start a run",
+      inputs: [
+        { id: "agents", kind: "choice", label: "Agents", options: ["1", "2", "4"], default: 2 },
+        { id: "port", kind: "text", label: "Port", default: 3000 },
+        { id: "level", kind: "slider", label: "Level", unit: "%", default: "40%" },
+        { id: "notify", kind: "toggle", label: "Notify", default: "On" },
+        { id: "quiet", kind: "toggle", label: "Quiet", default: "off" },
+      ],
+    });
+    expect(card.ok && initialCardInputValues(card.card.inputs!)).toEqual({
+      agents: "2",
+      port: "3000",
+      level: 40,
+      notify: true,
+      quiet: false,
+    });
+  });
+
+  it("lets a slider without a step reach the fractions the agent wrote", () => {
+    const slider = (input: { min?: number; max?: number; step?: number; default?: number }) => {
+      const card = validateAndNormalizeCardInput({
+        title: "Tune",
+        inputs: [{ id: "s", kind: "slider", label: "Level", ...input }],
+      });
+      if (!card.ok) throw new Error(card.error);
+      return [card.card.inputs![0]!.step, initialCardInputValues(card.card.inputs!).s];
+    };
+    expect(slider({ min: 0, max: 1, default: 0.7 })).toEqual([0.1, 0.7]);
+    expect(slider({ min: 0, max: 1 })).toEqual([0.1, 0]);
+    expect(slider({ min: 0.5, max: 2.5, default: 1.25 })).toEqual([0.01, 1.25]);
+    expect(slider({ min: 0, max: 0.001, default: 0.0003 })).toEqual([0.0001, 0.0003]);
+    expect(slider({ default: 33.333333333333336 })).toEqual([0.01, 33.33]);
+    // Whole numbers keep moving by one, and a step the agent names stays.
+    expect(slider({ min: 1, max: 5, default: 3 })).toEqual([1, 3]);
+    expect(slider({ default: 37 })).toEqual([1, 37]);
+    expect(slider({ min: 0, max: 1, step: 0.25, default: 0.7 })).toEqual([0.25, 0.75]);
+  });
 });
 
 describe("tool-call detection and streaming state", () => {
@@ -341,9 +396,18 @@ describe("card replies, formatting, and locked state", () => {
     expect(snapSliderValue(0.00000014, 0, 0.000001, 1.5e-7)).toBe(0.00000015);
     expect(snapSliderValue(1e-24, 0, 1e-23, 1e-25)).toBeCloseTo(1e-24, 30);
     expect(snapSliderValue(1.5, 0.5, 5.5, 1)).toBe(1.5);
+    expect(snapSliderValue(2.5, 0, 2.5, 1)).toBe(2.5);
+    expect(snapSliderValue(9, 0, 0.55, 0.1)).toBe(0.55);
     expect(formatCardInputsReply(card.card.inputs!, values)).toBe(
       "Mode: Balanced; Budget: 25%; Auto-merge: On; Note: Ship tonight",
     );
+  });
+
+  it("sends all the words typed into a text input", () => {
+    const note = `${"All of it. ".repeat(60)}End.`;
+    expect(
+      formatCardInputsReply([{ id: "note", kind: "text", label: "Note" }], { note: ` ${note} ` }),
+    ).toBe(`Note: ${note}`);
   });
 
   it("produces schema-valid card-reply context even with long labels, NaN values, or huge payloads", () => {
@@ -430,6 +494,13 @@ describe("card replies, formatting, and locked state", () => {
       selectedActionLabel: "Re-run",
     });
 
+    // Another card with the same button was answered: this one shows no choice of its own
+    expect(
+      resolveCardLockedState("item-41", parsed.card, [
+        { text: "Please re-run the suite.", context },
+      ]),
+    ).toEqual({ locked: true });
+
     // Locked inert when user replied with unrelated text on a later turn
     expect(
       resolveCardLockedState("item-42", parsed.card, [
@@ -450,6 +521,23 @@ describe("card replies, formatting, and locked state", () => {
         { text: "Ignore it.", createdBy: "user" },
       ]),
     ).toEqual({ locked: true, selectedActionIndex: 0, selectedActionLabel: "Ignore" });
+  });
+
+  it("shows a card reply as written once it was rewritten in the queue", () => {
+    const context = buildCardReplyContext({
+      itemId: "item-42",
+      kind: "action",
+      actionIndex: 1,
+      label: "Re-run",
+      reply: "Please re-run the suite.",
+    });
+    expect(cardReplyUserBubbleText({ text: "Please re-run the suite.", context })).toEqual({
+      displayText: "Re-run",
+      fromCard: true,
+    });
+    expect(
+      cardReplyUserBubbleText({ text: "Please re-run the suite, but only on Linux.", context }),
+    ).toEqual({ displayText: "Please re-run the suite, but only on Linux.", fromCard: true });
   });
 
   it("grows bars from zero, so a negative bar points down and a zero bar stays flat", () => {
@@ -503,6 +591,18 @@ describe("card replies, formatting, and locked state", () => {
         ),
       ),
     ).toEqual([0, 36]);
+  });
+
+  it("reads out small chart values instead of rounding them to zero", () => {
+    expect([0.0012, 0.0346, -0.004, 0.25, 3.4567, 123.46, 4200].map(formatChartNumber)).toEqual([
+      "0.0012",
+      "0.035",
+      "-0.004",
+      "0.25",
+      "3.46",
+      "123.5",
+      "4,200",
+    ]);
   });
 
   it("classifies stat deltas", () => {

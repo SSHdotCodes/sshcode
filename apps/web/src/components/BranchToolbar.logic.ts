@@ -329,3 +329,20 @@ export function shouldIncludeBranchPickerItem(input: {
     lowerItemValue.includes(sanitizedQuery)
   );
 }
+
+/**
+ * A pick that takes a chat to another folder asks the server before Git runs: the
+ * server refuses while background work runs there, and the checkout may be shared.
+ * Returns null when the move was refused.
+ */
+export async function checkoutForThread<Result extends { readonly _tag: string }>(input: {
+  readonly movesThread: boolean;
+  readonly moveThread: () => Promise<boolean>;
+  readonly moveBack: () => Promise<unknown>;
+  readonly checkout: () => Promise<Result>;
+}): Promise<Result | null> {
+  if (input.movesThread && !(await input.moveThread())) return null;
+  const result = await input.checkout();
+  if (input.movesThread && result._tag !== "Success") await input.moveBack();
+  return result;
+}

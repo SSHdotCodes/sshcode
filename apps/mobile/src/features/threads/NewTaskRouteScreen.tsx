@@ -85,7 +85,7 @@ function deriveMachineEmptyState(catalogState: WorkspaceState): {
 
   if (!catalogState.hasConnections) {
     return {
-      title: "No machines connected",
+      title: "No computers connected",
       detail: "Add an environment to start a chat.",
       loading: false,
     };

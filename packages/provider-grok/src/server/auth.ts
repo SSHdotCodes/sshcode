@@ -90,7 +90,7 @@ export const makeGrokAuth = Effect.fn("makeGrokAuth")(function* (options: {
         Effect.flatMap((allowed) =>
           allowed
             ? controller.start(...input)
-            : Effect.fail(problem("Grok sign-in is unavailable for this instance.")),
+            : Effect.fail(problem("You cannot sign in to Grok for this account here.")),
         ),
       ),
     logout: () => unsupportedLogout,

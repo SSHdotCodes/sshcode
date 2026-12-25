@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { resolveSnoozePresets, snoozeWakeDescription } from "./Sidebar.snooze";
 
@@ -92,5 +92,26 @@ describe("snoozeWakeDescription", () => {
     expect(snoozeWakeDescription(localDate(2026, 4, 8, 18).toISOString(), now, "24-hour")).toBe(
       "18:00",
     );
+  });
+
+  it("names the right day around midnight when the clocks change", () => {
+    vi.stubEnv("TZ", "America/New_York");
+    try {
+      // November 1, 2026 has 25 hours and March 8 has 23.
+      const lateOnTheLongDay = snoozeWakeDescription(
+        localDate(2026, 11, 1, 23).toISOString(),
+        localDate(2026, 11, 1, 10),
+        "locale",
+      );
+      const afterTheShortDay = snoozeWakeDescription(
+        localDate(2026, 3, 9, 0).toISOString(),
+        localDate(2026, 3, 7, 10),
+        "locale",
+      );
+      expect(lateOnTheLongDay).not.toContain("tomorrow");
+      expect(afterTheShortDay).toContain("Mon");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

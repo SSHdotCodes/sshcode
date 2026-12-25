@@ -1,13 +1,15 @@
 import { useSyncExternalStore } from "react";
 
+import { everySecond } from "~/lib/everySecond";
+
 /**
- * Second-quantized UI clock (epoch ms). One module-level timer feeds every
+ * Second-quantized UI clock (epoch ms). One module-level reading feeds every
  * mounted consumer through useSyncExternalStore and stops completely when
- * no consumers are mounted.
+ * no consumers are mounted or the window is hidden.
  */
 
 let nowMs = Date.now();
-let timerId: ReturnType<typeof setInterval> | null = null;
+let stopClock: (() => void) | null = null;
 const listeners = new Set<() => void>();
 
 function tick(): void {
@@ -18,14 +20,14 @@ function tick(): void {
 function subscribe(listener: () => void): () => void {
   if (listeners.size === 0) {
     nowMs = Date.now();
-    timerId = globalThis.setInterval(tick, 1_000);
+    stopClock = everySecond(tick);
   }
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
-    if (listeners.size === 0 && timerId !== null) {
-      globalThis.clearInterval(timerId);
-      timerId = null;
+    if (listeners.size === 0) {
+      stopClock?.();
+      stopClock = null;
     }
   };
 }
@@ -36,6 +38,23 @@ function getSnapshot(): number {
   // first consumer subscribes after an idle gap, subscribe() refreshes `nowMs`
   // and React's post-subscribe snapshot check reconciles immediately.
   return nowMs;
+}
+
+/**
+ * The same clock for a label that writes its own text on every tick instead of rendering.
+ * Every running time in the window counts from one clock, so the chat list and the chat
+ * never show different seconds for the same turn.
+ */
+export function subscribeNowSecond(listener: (nowMs: number) => void): () => void {
+  const notify = () => listener(nowMs);
+  const unsubscribe = subscribe(notify);
+  notify();
+  return unsubscribe;
+}
+
+/** What `subscribeNowSecond` reports first, for the text painted before it subscribes. */
+export function readNowSecond(): number {
+  return stopClock === null ? Date.now() : nowMs;
 }
 
 export function useNowSecond(enabled = true, select?: (nowMs: number) => number): number {

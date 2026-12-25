@@ -728,6 +728,24 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
     }),
   );
 
+  // Grok refuses a whole message over it: "unexpected end of hex escape".
+  it.effect("sends text that a limit cut through an emoji without the half character", () =>
+    Effect.gen(function* () {
+      const { stdio, output } = yield* makeInMemoryStdio();
+      const transport = yield* AcpProtocol.makeAcpPatchedProtocol({
+        stdio,
+        serverRequestMethods: new Set(),
+      });
+      const text = `whole \u{1F600}, typed \\ud83d, cut ${"\u{1F600}".slice(0, 1)}`;
+      const received = `whole \u{1F600}, typed \\ud83d, cut \uFFFD`;
+
+      yield* transport.request("x/test", { text }).pipe(Effect.forkScoped);
+      assert.include(yield* Queue.take(output), JSON.stringify(received));
+      yield* transport.notify("x/note", { text });
+      assert.include(yield* Queue.take(output), JSON.stringify(received));
+    }),
+  );
+
   it.effect("supports generic extension requests over the patched transport", () =>
     Effect.gen(function* () {
       const { stdio, input, output } = yield* makeInMemoryStdio();
@@ -889,6 +907,39 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
       });
       assert.equal(yield* Deferred.await(acknowledged), "peer-1");
     }),
+  );
+
+  it.effect(
+    "reads on, up to the agent's end, while an extension request waits for its answer",
+    () =>
+      Effect.gen(function* () {
+        const { stdio, input } = yield* makeInMemoryStdio();
+        const asked = yield* Deferred.make<void>();
+        const updated = yield* Deferred.make<string>();
+        const ended = yield* Deferred.make<string>();
+        yield* AcpProtocol.makeAcpPatchedProtocol({
+          stdio,
+          serverRequestMethods: new Set(),
+          onExtRequest: () => Deferred.succeed(asked, undefined).pipe(Effect.andThen(Effect.never)),
+          onNotification: ({ method }) => Deferred.succeed(updated, method).pipe(Effect.asVoid),
+          onTermination: (error) => Deferred.succeed(ended, error._tag).pipe(Effect.asVoid),
+        });
+        const send = (message: object) =>
+          Queue.offer(
+            input,
+            encoder.encode(`${encodeUnknownJsonString({ jsonrpc: "2.0", ...message })}\n`),
+          );
+        // A stopped reader leaves these waiting; fail instead of hanging.
+        const seen = <A>(event: Deferred.Deferred<A>) =>
+          TestClock.withLive(Deferred.await(event).pipe(Effect.timeout("2 seconds")));
+
+        yield* send({ id: 1, method: "x/ask_user_question", params: {} });
+        yield* seen(asked);
+        yield* send({ method: "x/update", params: {} });
+        assert.equal(yield* seen(updated), "x/update");
+        yield* Queue.end(input);
+        assert.equal(yield* seen(ended), "AcpInputStreamEndedError");
+      }),
   );
 
   it.effect("completes a batch with successful and failed extension responses", () =>
@@ -1276,6 +1327,52 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
     }),
   );
 
+  it.effect("fails a response that is still being written when the agent ends", () =>
+    Effect.gen(function* () {
+      const writeStarted = yield* Deferred.make<void>();
+      const agentEnded = yield* Deferred.make<void>();
+      const failures = yield* Queue.unbounded<string>();
+      const stdio = Stdio.make({
+        args: Effect.succeed([]),
+        stdin: Stream.never.pipe(Stream.interruptWhen(Deferred.await(agentEnded))),
+        // Node reports nothing for a write to a pipe that is already closed.
+        stdout: () =>
+          Sink.forEach(() =>
+            Deferred.succeed(writeStarted, undefined).pipe(Effect.andThen(Effect.never)),
+          ),
+        stderr: () => Sink.drain,
+      });
+      const transport = yield* AcpProtocol.makeAcpPatchedProtocol({
+        stdio,
+        serverRequestMethods: new Set(),
+        onOutgoingResponseFailure: (requestId) => Queue.offer(failures, requestId),
+      });
+      const send = (requestId: string) =>
+        transport.serverProtocol
+          .send(0, {
+            _tag: "Exit",
+            requestId,
+            exit: { _tag: "Success", value: { ok: true } },
+          })
+          .pipe(Effect.exit);
+      const current = yield* send("current").pipe(Effect.forkScoped);
+      yield* Deferred.await(writeStarted);
+      const queued = yield* send("queued").pipe(Effect.forkScoped);
+      yield* Effect.yieldNow;
+      assert.isUndefined(current.pollUnsafe());
+
+      yield* Deferred.succeed(agentEnded, undefined);
+      yield* Fiber.join(current);
+      yield* Fiber.join(queued);
+      yield* send("future");
+
+      assert.deepEqual(
+        new Set(yield* Queue.takeN(failures, 3)),
+        new Set(["current", "queued", "future"]),
+      );
+    }),
+  );
+
   it.effect(
     "atomically rejects an admitted response when the writer closes before queue offer",
     () =>
@@ -1558,6 +1655,69 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
     }),
   );
 
+  it.effect("skips stray output lines and still ends on a broken message", () =>
+    Effect.gen(function* () {
+      const { stdio, input } = yield* makeInMemoryStdio();
+      const received = yield* Ref.make<ReadonlyArray<string>>([]);
+      const ended = yield* Deferred.make<AcpError.AcpError>();
+      yield* AcpProtocol.makeAcpPatchedProtocol({
+        stdio,
+        serverRequestMethods: new Set(),
+        onNotification: (notification) =>
+          Ref.update(received, (methods) => [...methods, notification.method]),
+        onTermination: (error) => Deferred.succeed(ended, error).pipe(Effect.asVoid),
+      });
+      const line = (method: string) => `{"jsonrpc":"2.0","method":"${method}","params":{}}\n`;
+      yield* Queue.offer(
+        input,
+        encoder.encode(
+          // The last of these is an object printed over several lines.
+          `Warning: something odd\n[INFO] started\nnull\n${line("x/one")}{\n  "port": 1\n}\n${line("x/two")}{"jsonrpc":"2.0","meth\n${line("x/three")}`,
+        ),
+      );
+
+      const error = yield* Deferred.await(ended);
+      assert.equal(error._tag, "AcpProtocolParseError");
+      // Also what came right before the broken message, in the same read.
+      assert.deepEqual(yield* Ref.get(received), ["x/one", "x/two"]);
+    }),
+  );
+
+  it.effect("skips a long dump of a program that has spoken before", () =>
+    Effect.gen(function* () {
+      const { stdio, input } = yield* makeInMemoryStdio();
+      const second = yield* Deferred.make<void>();
+      yield* AcpProtocol.makeAcpPatchedProtocol({
+        stdio,
+        serverRequestMethods: new Set(),
+        onNotification: ({ method }) =>
+          method === "x/two"
+            ? Deferred.succeed(second, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+      });
+      const line = (method: string) => `{"jsonrpc":"2.0","method":"${method}","params":{}}\n`;
+      yield* Queue.offer(
+        input,
+        encoder.encode(`${line("x/one")}${"+ installed a package\n".repeat(500)}${line("x/two")}`),
+      );
+      yield* Deferred.await(second);
+    }),
+  );
+
+  it.effect("ends the session of a program that only writes stray lines", () =>
+    Effect.gen(function* () {
+      const { stdio, input } = yield* makeInMemoryStdio();
+      const ended = yield* Deferred.make<AcpError.AcpError>();
+      yield* AcpProtocol.makeAcpPatchedProtocol({
+        stdio,
+        serverRequestMethods: new Set(),
+        onTermination: (error) => Deferred.succeed(ended, error).pipe(Effect.asVoid),
+      });
+      yield* Queue.offer(input, encoder.encode("still not a message\n".repeat(101)));
+      assert.equal((yield* Deferred.await(ended))._tag, "AcpProtocolParseError");
+    }),
+  );
+
   it.effect("does not emit a second process-exit error after a decode failure", () =>
     Effect.gen(function* () {
       const handle = yield* makeHandle({
@@ -1687,7 +1847,8 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
         );
       yield* Deferred.await(writeFailed);
       if (ended) {
-        yield* Effect.yieldNow;
+        // As late as on a busy computer.
+        yield* TestClock.withLive(Effect.sleep("300 millis"));
         yield* Deferred.succeed(exit, new AcpError.AcpProcessExitedError({ code: 1 }));
       }
 

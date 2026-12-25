@@ -1,12 +1,17 @@
 import { HOSTED_APP_CHANNEL } from "~/branding";
 import { isElectron } from "~/env";
 import { isMacPlatform, isWindowsPlatform, normalizeSearchText } from "~/lib/utils";
-import { STATIC_KEYBINDING_COMMANDS, type KeybindingCommand } from "@t3tools/contracts";
+import {
+  STATIC_KEYBINDING_COMMANDS,
+  type KeybindingCommand,
+  type KeybindingShortcut,
+} from "@t3tools/contracts";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
-import { DEFAULT_KEYBINDINGS } from "@t3tools/shared/keybindings";
-import { commandLabel } from "./KeybindingsSettings.logic";
+import { DEFAULT_KEYBINDINGS, DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
+import { isOneEditApart, SEARCH_FILLER_WORDS } from "@t3tools/shared/threadSearch";
+import { commandLabel, shortcutHasKeys, shortcutKeycaps } from "./KeybindingsSettings.logic";
 import {
   validateSettingsScopeSearch,
   type ResolvedSettingsScope,
@@ -54,6 +59,8 @@ export interface SettingsSearchItem {
   readonly targetId?: string;
   /** Descriptions, option labels, and aliases people may remember instead of the title. */
   readonly searchTerms?: ReadonlyArray<string>;
+  /** Default shortcuts, found by their keys: "⌘K", "cmd+k" or "ctrl shift p". */
+  readonly shortcuts?: ReadonlyArray<KeybindingShortcut>;
   readonly scope?: SettingsSearchScope;
   // Its row only renders in the desktop app, so a browser result would land on
   // an anchor that isn't there.
@@ -74,6 +81,8 @@ export interface SettingsSearchItem {
   readonly wslAvailableOnly?: boolean;
   // Its row only renders while this environment's T3 Connect managed tunnel is on.
   readonly managedTunnelOnly?: boolean;
+  // Its section only renders while two or more computers are switched on.
+  readonly severalComputersOnly?: boolean;
   /**
    * Sorts after every other match. Keybinding commands mirror rows on other
    * surfaces, so "model" must still lead with Default model, not Model Picker.
@@ -92,6 +101,7 @@ export interface SettingsSearchAvailability {
   readonly isWslSettingsRowVisible: boolean;
   readonly hasThreadAutoSettlement: boolean;
   readonly managedTunnelActive?: boolean;
+  readonly hasSeveralComputers?: boolean;
 }
 
 /**
@@ -205,11 +215,9 @@ export function searchSettingsSections(
   query: string,
   paths: ReadonlyArray<SettingsPath>,
 ): ReadonlyArray<SettingsPath> {
-  const normalizedQuery = normalizeSearchText(query);
-  // One letter would offer half the sidebar; settings results still cover it.
-  if (normalizedQuery.length < 2) return [];
-  const queryTokens = searchWords(normalizedQuery);
-  if (queryTokens.length === 0) return [];
+  const queryTokens = searchWords(query);
+  // One letter, also of "⌘B", would offer half the sidebar; settings results still cover it.
+  if (queryTokens.join("").length < 2) return [];
   return paths.filter((path) => {
     const words = [
       ...searchWords(SETTINGS_SECTION_LABELS[path]),
@@ -228,6 +236,18 @@ export type SettingsSearchResult =
  * a listed page's own title is dropped so the page appears once.
  */
 export function searchSettingsAndSections(
+  query: string,
+  items: ReadonlyArray<SettingsSearchItem>,
+  paths: ReadonlyArray<SettingsPath>,
+): ReadonlyArray<SettingsSearchResult> {
+  const found = searchPagesAndSettings(query, items, paths);
+  // When nothing has every word, the question is taken less literally.
+  return found.length > 0
+    ? found
+    : searchPagesAndSettings(looserSettingsQuery(query, items), items, paths);
+}
+
+function searchPagesAndSettings(
   query: string,
   items: ReadonlyArray<SettingsSearchItem>,
   paths: ReadonlyArray<SettingsPath>,
@@ -256,7 +276,7 @@ export function keybindingSearchAnchorId<Command extends KeybindingCommand>(comm
 
 /**
  * One result per built-in command, alphabetical by label. The anchor is
- * the command's first row; default keys are searchable so "mod+b" lands on
+ * the command's first row; default keys are searchable so "cmd+b" lands on
  * Sidebar: Toggle. A command with no default binding may have no row, so it
  * points at the section instead.
  */
@@ -271,6 +291,9 @@ const KEYBINDING_SEARCH_ITEMS = STATIC_KEYBINDING_COMMANDS.toSorted((left, right
     title: commandLabel(command),
     to: "/settings/keybindings" as const,
     searchTerms: [command, ...defaultKeys],
+    shortcuts: DEFAULT_RESOLVED_KEYBINDINGS.filter((binding) => binding.command === command).map(
+      (binding) => binding.shortcut,
+    ),
     secondary: true,
     ...(defaultKeys.length === 0 ? { targetId: "keybindings" } : {}),
   };
@@ -309,7 +332,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "scheduled-tasks",
     title: SETTINGS_SECTION_LABELS["/settings/scheduled-tasks"],
     to: "/settings/scheduled-tasks",
-    searchTerms: ["automations", "recurring", "schedule", "webhooks"],
+    searchTerms: ["automations", "recurring", "schedule", "webhooks", "cron timer routine"],
   },
   {
     id: "api-keys",
@@ -364,7 +387,10 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Artifacts and logs",
     to: "/settings/storage",
     scope: "environment-defaults",
-    searchTerms: ["disk storage browser screenshots captures rotated logs cleanup retention"],
+    searchTerms: [
+      "disk storage browser screenshots captures rotated logs cleanup retention",
+      "delete old browser artifacts",
+    ],
   },
   {
     id: "project-defaults",
@@ -386,6 +412,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     scope: "project-defaults",
     searchTerms: [
       "new thread new chat project provider harness default model reasoning effort service tier config",
+      "thinking",
     ],
   },
   {
@@ -420,6 +447,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     scope: "project-defaults",
     searchTerms: [
       "new thread new chat default runtime mode supervised approvals auto accept edits full access",
+      "ask first approve yolo bypass sandbox",
     ],
   },
   {
@@ -485,7 +513,10 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "new-design",
     title: "New design",
     to: "/settings/appearance",
-    searchTerms: ["redesign black dark mode quieter sidebar upstream t3 code look beta"],
+    searchTerms: [
+      "redesign black dark mode quieter sidebar upstream t3 code look beta",
+      "old look classic",
+    ],
   },
   {
     id: "new-chat-dashboard",
@@ -499,6 +530,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/appearance",
     searchTerms: [
       "dither background horizon harness provider tint running active conversation board keep persist",
+      "wallpaper",
     ],
   },
   {
@@ -545,6 +577,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "panel-animations",
     title: "Panel animations",
     to: "/settings/appearance",
+    searchTerms: ["motion reduce slide speed off"],
   },
   {
     id: "environment-identification",
@@ -558,7 +591,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "interface-font",
     title: "Interface font",
     to: "/settings/appearance",
-    searchTerms: ["typography family size system sans"],
+    searchTerms: ["typography family size system sans", "text size bigger larger smaller letters"],
   },
   {
     id: "prompt-font",
@@ -666,7 +699,10 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "auto-settle-inactive-threads",
     title: "Auto-settle inactive chats",
     to: "/settings/chats",
-    searchTerms: ["sidebar inactivity days no activity automatically"],
+    searchTerms: [
+      "sidebar inactivity days no activity automatically",
+      "auto archive hide old finished",
+    ],
     requiresThreadAutoSettlement: true,
     scope: "project-defaults",
   },
@@ -688,6 +724,15 @@ export const SETTINGS_SEARCH_ITEMS = [
     scope: "project-defaults",
   },
   {
+    id: "auto-settle-keep-pull-requests",
+    title: "Keep chats with a PR",
+    to: "/settings/chats",
+    targetId: "auto-settle-inactive-threads",
+    searchTerms: ["auto-settle inactive open pull request sidebar"],
+    requiresThreadAutoSettlement: true,
+    scope: "project-defaults",
+  },
+  {
     id: "thread-notifications",
     title: "Chat notifications",
     to: "/settings/chats",
@@ -698,11 +743,15 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Menu bar status",
     to: "/settings/chats",
     searchTerms: ["mac menubar tray status item needs you working limits usage glance"],
+    desktopOnly: true,
+    macOnly: true,
   },
   {
     id: "notification-sound",
     title: "Sound for",
     to: "/settings/chats",
+    // Hidden while alerts make no sound, so a search lands on the choice that shows it.
+    targetId: "thread-notifications",
     searchTerms: ["ping sound needs you finished completion question approval play"],
   },
   {
@@ -772,7 +821,10 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "composer-autocorrect",
     title: "Fix typos as you type",
     to: "/settings/chats",
-    searchTerms: ["autocorrect auto correct spelling spell check typo mistakes keyboard"],
+    searchTerms: [
+      "autocorrect auto correct spelling spell check typo mistakes keyboard",
+      "spellcheck",
+    ],
   },
   {
     id: "composer-rich-text",
@@ -790,7 +842,10 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "send-shortcut",
     title: "Send shortcut",
     to: "/settings/chats",
-    searchTerms: ["enter return command ctrl multiline prompt new line composer"],
+    searchTerms: [
+      "enter return command ctrl multiline prompt new line composer",
+      "enter to send shift enter",
+    ],
   },
   {
     id: "follow-up-behavior",
@@ -934,13 +989,13 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/diagnostics",
     targetId: "telemetry-export",
     scope: "environment",
-    searchTerms: ["OTel OTLP telemetry export endpoints logs traces metrics Grafana"],
+    searchTerms: ["OTel OTLP telemetry export endpoints logs traces metrics Grafana", "tracing"],
   },
   {
     id: "diagnostics",
     title: "Diagnostics",
     to: "/settings/general",
-    searchTerms: ["logs traces processes resource history failures spans cpu memory"],
+    searchTerms: ["logs traces processes resource history failures spans cpu memory", "debug slow"],
   },
   {
     id: "open-source-licenses",
@@ -1017,6 +1072,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/providers",
     searchTerms: [
       "agents cli codex claude cursor grok opencode antigravity google sign in sign out install subscription instances authentication api key models configuration binary path config directory endpoint arguments environment variables display name accent color custom favorite hidden auto compact",
+      "add account second account sign out log out rename provider hide models reorder models order training uses my chats for training data codex_home shadow home path launch arguments",
     ],
   },
   {
@@ -1037,7 +1093,10 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "agents-subagents",
     title: "Subagents",
     to: "/settings/agents",
-    searchTerms: ["none off delegate other models councils second opinions"],
+    searchTerms: [
+      "none off delegate other models councils second opinions",
+      "how many subagents max parallel",
+    ],
   },
   {
     id: "agents-questions",
@@ -1055,7 +1114,16 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "agents-replies",
     title: "Replies",
     to: "/settings/agents",
-    searchTerms: ["reply length short detailed explanations"],
+    searchTerms: [
+      "reply length short detailed explanations",
+      "verbosity concise brief shorter longer answers",
+    ],
+  },
+  {
+    id: "agents-heavy-slots",
+    title: "Heavy commands at once",
+    to: "/settings/agents",
+    searchTerms: ["slots parallel tests typecheck build queue limit cpu busy computer slow"],
   },
   {
     id: "bots",
@@ -1136,6 +1204,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [
       "sleep caffeinate prevent idle awake mac laptop battery lid overnight unattended",
     ],
+    desktopOnly: true,
   },
   {
     id: "keep-server-awake-while-agents-work",
@@ -1209,6 +1278,9 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Browser profiles",
     to: "/settings/integrations",
     targetId: "browser",
+    searchTerms: [
+      "cookies website logins browser login sign in import from chrome safari clear cache",
+    ],
   },
   {
     id: "browser-default-profile",
@@ -1281,7 +1353,10 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Remove agent credits when merging",
     to: "/settings/source-control",
     scope: "project-defaults",
-    searchTerms: ["pull request github squash co-authored-by attribution claude codex generated"],
+    searchTerms: [
+      "pull request github squash co-authored-by attribution claude codex generated",
+      "coauthor co-author",
+    ],
   },
   {
     id: "pull-request-merge-method",
@@ -1334,6 +1409,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/source-control",
     searchTerms: [
       "repository conventions conventional commits custom instructions change descriptions request titles",
+      "commit message messages",
     ],
     environmentOnly: true,
   },
@@ -1399,6 +1475,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/connections",
     searchTerms: [
       "grok bot claude code mcp remote agents sign in connect approve oauth cloud agent access",
+      "use SSHCode in another app let outside agents use",
     ],
   },
   {
@@ -1474,6 +1551,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [
       "connections server backend local remote access administrative permissions scope pairing links qr code authorized clients sessions revoke endpoint",
       "pair phone iphone android mobile",
+      "encryption encrypted devices sign out device",
     ],
   },
   {
@@ -1489,6 +1567,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "load-balancing",
     title: "Load balancing",
     to: "/settings/connections",
+    severalComputersOnly: true,
     searchTerms: [
       "automatic machine environment resources cpu memory capacity preference weight shared projects computer",
     ],
@@ -1497,6 +1576,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "github-routing",
     title: "GitHub sharing",
     to: "/settings/connections",
+    severalComputersOnly: true,
     searchTerms: [
       "pull request trusted environments shared credentials permissions read actions computer",
     ],
@@ -1505,7 +1585,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "archive",
     title: "Archived chats",
     to: "/settings/archived",
-    searchTerms: ["restore reopen deleted history projects threads chats archive"],
+    searchTerms: ["restore reopen deleted history projects threads chats archive", "unarchive"],
   },
 ] as const satisfies ReadonlyArray<SettingsSearchItem>;
 
@@ -1703,8 +1783,32 @@ export function filterAvailableSettingsSearchItems(
       (!item.localEnvironmentOnly || !availability.localEnvironmentDisabled) &&
       (!item.wslAvailableOnly || availability.isWslSettingsRowVisible) &&
       (!item.requiresThreadAutoSettlement || availability.hasThreadAutoSettlement) &&
-      (!item.managedTunnelOnly || availability.managedTunnelActive === true),
+      (!item.managedTunnelOnly || availability.managedTunnelActive === true) &&
+      (!item.severalComputersOnly || availability.hasSeveralComputers === true),
   );
+}
+
+const settingFields = (item: SettingsSearchItem) => [
+  normalizeSearchText(item.title),
+  normalizeSearchText(SETTINGS_SECTION_LABELS[item.to]),
+  ...(item.searchTerms ?? []).map(normalizeSearchText),
+];
+
+const QUESTION_WORDS = new Set([...SEARCH_FILLER_WORDS, "change", "find", "make", "set", "turn"]);
+
+/** The query without the words of a question, and with mistyped words put right. */
+function looserSettingsQuery(query: string, items: ReadonlyArray<SettingsSearchItem>): string {
+  const typed = searchWords(query).filter((word) => !QUESTION_WORDS.has(word));
+  if (typed.join("").length < 2) return "";
+  const fields = items.flatMap(settingFields);
+  const known = new Set(fields.flatMap(searchWords));
+  return typed
+    .map((word) =>
+      word.length < 5 || fields.some((field) => field.includes(word))
+        ? word
+        : ([...known].find((other) => isOneEditApart(word, other)) ?? word),
+    )
+    .join(" ");
 }
 
 export function searchSettings(
@@ -1723,13 +1827,22 @@ export function searchSettings(
       if (item.macOnly && !isMacPlatform(platform)) return [];
       if (item.windowsOnly && !isWindowsPlatform(platform)) return [];
 
-      const title = normalizeSearchText(item.title);
-      const fields = [
-        title,
-        normalizeSearchText(SETTINGS_SECTION_LABELS[item.to]),
-        ...(item.searchTerms ?? []).map(normalizeSearchText),
-      ];
-      if (!queryTokens.every((token) => fields.some((field) => field.includes(token)))) return [];
+      const fields = settingFields(item);
+      const title = fields[0]!;
+      const keyCounts = (item.shortcuts ?? [])
+        .filter(
+          (shortcut) =>
+            shortcutHasKeys(shortcut, normalizedQuery, platform) &&
+            // "cmd" or "option" alone is a word, not every shortcut that has it.
+            !shortcutHasKeys({ ...shortcut, key: "" }, normalizedQuery, platform),
+        )
+        .map((shortcut) => shortcutKeycaps(shortcut, platform).length);
+      if (
+        keyCounts.length === 0 &&
+        !queryTokens.every((token) => fields.some((field) => field.includes(token)))
+      ) {
+        return [];
+      }
 
       const exactPhraseField = fields.findIndex((field) => field.includes(normalizedQuery));
       const rank =
@@ -1743,7 +1856,8 @@ export function searchSettings(
                 ? 2
                 : exactPhraseField >= 0
                   ? 1
-                  : 0;
+                  : // Of shortcuts, the one with the fewest other keys comes first (no shortcut: 0).
+                    1 / Math.min(...keyCounts);
       return [{ item, index, rank }];
     })
     .toSorted(

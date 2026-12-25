@@ -310,6 +310,7 @@ function chooseDelivery(input: {
   readonly aggregate: RelayAgentActivityAggregateState | null;
   readonly nowMs: number;
   readonly replay?: boolean;
+  readonly changed?: RelayAgentActivityAggregateState | null;
 }): ChosenDelivery | null {
   const liveActivityDelivery = chooseLiveActivityDelivery(input);
   if (liveActivityDelivery === "suppressed") {
@@ -318,7 +319,12 @@ function chooseDelivery(input: {
   if (liveActivityDelivery) {
     return liveActivityDelivery;
   }
-  const notification = input.replay ? null : notificationForAggregate(input);
+  const notification = input.replay
+    ? null
+    : notificationForAggregate({
+        ...input,
+        aggregate: input.changed === undefined ? input.aggregate : input.changed,
+      });
   return notification && input.target.push_token
     ? {
         kind: "push_notification",
@@ -524,6 +530,11 @@ export class ApnsDeliveries extends Context.Service<
       readonly aggregate: RelayAgentActivityAggregateState | null;
       readonly nowMs: number;
       readonly replay?: boolean;
+      /**
+       * Only the chat this publish is about, or null when none. A push rings for it; the first
+       * chat of `aggregate` may have rung long ago. Left out, that first chat rings.
+       */
+      readonly changed?: RelayAgentActivityAggregateState | null;
     }) => Effect.Effect<RelayDeliveryResult | null, ApnsDeliveryError>;
     readonly sendPushNotificationForTarget: (input: {
       readonly target: LiveActivities.TargetRow;
@@ -1127,6 +1138,7 @@ export const make = Effect.gen(function* () {
         aggregate: input.aggregate,
         nowMs: input.nowMs,
         replay: input.replay ?? false,
+        ...(input.changed === undefined ? {} : { changed: input.changed }),
       });
       if (!delivery) {
         return null;
@@ -1146,7 +1158,7 @@ export const make = Effect.gen(function* () {
         ? null
         : notificationForAggregate({
             target: input.target,
-            aggregate: input.aggregate,
+            aggregate: input.changed === undefined ? input.aggregate : input.changed,
             nowMs: input.nowMs,
           });
       // The end event doubles as the "task finished" moment. When a companion

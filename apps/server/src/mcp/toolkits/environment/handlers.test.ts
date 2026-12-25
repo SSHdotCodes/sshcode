@@ -99,15 +99,18 @@ it.effect("updates preferences for a thread caller through the /mcp registration
       disabledSkills: { review: true },
     } as const;
     yield* settings.updateSettings({ projectSettingsOverrides: { [projectId]: siblings } });
-    expect(
-      (yield* call("t3_mcp_server_update", {
-        name: "docs",
-        server: {
-          url: "https://fixture.invalid/mcp",
-          headers: { Authorization: "Bearer ${TOKEN}" },
-        },
-      })).isError,
-    ).toBe(false);
+    const added = yield* call("t3_mcp_server_update", {
+      name: "docs",
+      server: {
+        url: "https://fixture.invalid/mcp",
+        headers: { Authorization: "Bearer ${TOKEN}" },
+      },
+    });
+    // The agent hears that chats start without it, instead of reporting it as working.
+    expect(added.structuredContent).toMatchObject({
+      servers: { docs: { enabled: true } },
+      notLoaded: "TOKEN is not set on this computer",
+    });
     const project = yield* call("t3_mcp_server_update", {
       projectId,
       name: "docs",

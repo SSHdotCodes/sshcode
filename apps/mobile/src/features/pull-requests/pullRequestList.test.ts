@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   EnvironmentId,
+  PullRequestOperationError,
   PullRequestUnavailableError,
   SourceControlProviderKind,
   type PullRequestListEntry,
@@ -47,6 +48,16 @@ describe("Pulls list errors", () => {
         true,
       ),
     ).toMatchObject([{ environmentId: mac, message: "Connection lost" }]);
+  });
+
+  it("gives the host's reason without the name of the operation", () => {
+    const failure = new PullRequestOperationError({
+      operation: "list",
+      detail: "Could not reach GitHub at github.com.",
+    });
+    expect(
+      pullRequestListFailureMessages([{ environmentId: tower, failure }], false),
+    ).toMatchObject([{ message: "Could not reach GitHub at github.com." }]);
   });
 });
 
@@ -399,6 +410,20 @@ describe("mobile PR scan and filters", () => {
       authors: ["octocat"],
       labels: ["bug", "feature"],
     });
+    const byApp = entry(3, {
+      author: { login: "dependabot", name: null, avatarUrl: null, isBot: true },
+    });
+    const [author] = pullRequestListFacets([byApp]).authors;
+    expect(author).toBe("app/dependabot");
+    expect(
+      filterPullRequestList(
+        [...rows, byApp],
+        { ...DEFAULT_PR_LIST_CONTROLS, filters: { author } },
+        {},
+        "",
+        new Set(),
+      ).map((row) => row.number),
+    ).toEqual([3]);
     expect(pullRequestLabelColor("ffab00")).toBe("#ffab00");
     expect(pullRequestLabelColor("not-a-color")).toBeNull();
   });

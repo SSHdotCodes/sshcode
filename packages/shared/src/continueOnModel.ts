@@ -1,10 +1,19 @@
-import { type OrchestrationV2ProviderFailureClass } from "@t3tools/contracts";
+import { failureModels, type OrchestrationV2ProviderFailureClass } from "@t3tools/contracts";
 
-/** Failures another model can get past: usage limits and provider-side refusals or errors. */
+/**
+ * Failures another model or account can get past: usage limits, trouble with this one account
+ * (signed out, out of credit, a plan without the model) and provider-side errors.
+ */
 export function canContinueOnAnotherModel(
   errorClass: OrchestrationV2ProviderFailureClass | null | undefined,
 ): boolean {
-  return errorClass === "usage_limit" || errorClass === "provider_error";
+  return (
+    errorClass === "usage_limit" ||
+    errorClass === "authentication_error" ||
+    errorClass === "billing_error" ||
+    errorClass === "subscription_error" ||
+    errorClass === "provider_error"
+  );
 }
 
 // The strongest general harnesses first; others keep the order they were given in.
@@ -23,9 +32,7 @@ export function continueOnProviders<
   P extends {
     readonly instanceId: string;
     readonly driver: string;
-    readonly recentFailure?:
-      | { readonly kind: string; readonly modelIds?: ReadonlyArray<string> }
-      | undefined;
+    readonly recentFailure?: Parameters<typeof failureModels>[0] | undefined;
   },
 >(providers: ReadonlyArray<P>, failedInstanceId: string | null): P[] {
   const rank = harnessStrengthRank;
@@ -35,8 +42,7 @@ export function continueOnProviders<
       (provider) =>
         provider.instanceId !== failedInstanceId &&
         (provider.recentFailure === undefined ||
-          (provider.recentFailure.kind === "usage_limit" &&
-            provider.recentFailure.modelIds !== undefined)),
+          failureModels(provider.recentFailure) !== undefined),
     )
     .map((provider, order) => ({ provider, order }));
   ranked.sort((a, b) => rank(a.provider.driver) - rank(b.provider.driver) || a.order - b.order);

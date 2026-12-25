@@ -27,6 +27,7 @@ describe("projectThreadAwarenessV2", () => {
         | "status"
         | "pendingBackgroundTasks"
         | "pendingRuntimeRequest"
+        | "providerRetryAt"
         | "lineage"
       >
     > = {},
@@ -43,6 +44,20 @@ describe("projectThreadAwarenessV2", () => {
     pendingRuntimeRequest: null,
     updatedAt,
     ...overrides,
+  });
+
+  it("reads a failed turn that is tried again by itself as still running", () => {
+    const phase = (providerRetryAt?: string) =>
+      projectThreadAwarenessV2({
+        environmentId: "env-1" as EnvironmentId,
+        project,
+        thread: v2Thread({
+          status: "failed",
+          ...(providerRetryAt === undefined ? {} : { providerRetryAt }),
+        }),
+      })?.phase;
+    expect(phase("2026-05-22T12:00:05.000Z")).toBe("running");
+    expect(phase()).toBe("failed");
   });
 
   it.each(["running", "completed", "failed", "waiting"] as const)(

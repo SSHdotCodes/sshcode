@@ -4,7 +4,11 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { LoaderCircleIcon, MessageSquareIcon } from "lucide-react";
+import {
+  TELL_SUBAGENT_FAILED,
+  tellSubagentWords,
+} from "@t3tools/client-runtime/state/subagent-list";
+import { MessageSquareIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { useKeptText } from "~/hooks/useKeptText";
@@ -14,6 +18,7 @@ import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import { Textarea } from "../ui/textarea";
+import { Spinner } from "../ui/spinner";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 
 /** Tells one subagent something from the list, without opening its chat. */
@@ -44,6 +49,7 @@ export function TellSubagentButton(props: {
   const [error, setError] = useState<string | null>(null);
   const startTurn = useOrchestrationCommand(threadEnvironment.startTurn, { reportFailure: false });
   const text = draft.trim();
+  const words = tellSubagentWords(props.working);
   const send = async () => {
     if (text === "" || sending) return;
     setSending(true);
@@ -67,9 +73,7 @@ export function TellSubagentButton(props: {
       if (isAtomCommandInterrupted(result)) return;
       const cause = squashAtomCommandFailure(result);
       setError(
-        cause instanceof Error && cause.message.length > 0
-          ? cause.message
-          : "It could not be sent. Try again.",
+        cause instanceof Error && cause.message.length > 0 ? cause.message : TELL_SUBAGENT_FAILED,
       );
       return;
     }
@@ -106,7 +110,7 @@ export function TellSubagentButton(props: {
             size="sm"
             value={draft}
             disabled={sending}
-            placeholder={props.working ? "Tell it something" : "Give it more to do"}
+            placeholder={words.placeholder}
             aria-label={`Message to ${title}`}
             onChange={(event) => {
               edited();
@@ -123,16 +127,14 @@ export function TellSubagentButton(props: {
           />
           <div className="flex items-center justify-between gap-3">
             {error === null ? (
-              <p className="min-w-0 text-2xs text-muted-foreground">
-                {props.working ? "It reads this while it works." : "It starts on this right away."}
-              </p>
+              <p className="min-w-0 text-2xs text-muted-foreground">{words.effect}</p>
             ) : (
               <p role="alert" className="min-w-0 text-2xs text-destructive">
                 {error}
               </p>
             )}
             <Button type="submit" size="sm" className="shrink-0" disabled={text === "" || sending}>
-              {sending ? <LoaderCircleIcon aria-hidden className="size-3.5 animate-spin" /> : null}
+              {sending ? <Spinner aria-hidden size="sm" /> : null}
               Send
             </Button>
           </div>

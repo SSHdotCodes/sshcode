@@ -1,9 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import {
-  threadRouteIsHydrating,
-  threadUnavailablePresentation,
-} from "./thread-route-hydration";
+import { threadRouteIsHydrating, threadUnavailablePresentation } from "./thread-route-hydration";
 
 const settled = {
   isLoadingConnections: false,
@@ -91,7 +88,7 @@ describe("threadUnavailablePresentation", () => {
     ).toEqual({
       title: "Can't reach Mac mini. Retrying…",
       detail: "This chat opens once Mac mini is back.",
-      actionLabel: "Retry now",
+      actionLabel: "Try again",
     });
     expect(
       threadUnavailablePresentation({ environmentLabel: "Mac mini", runtime: runtime("offline") }),

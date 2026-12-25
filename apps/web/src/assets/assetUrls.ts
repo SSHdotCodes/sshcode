@@ -13,7 +13,7 @@ import { useCallback, useMemo } from "react";
 
 import { assetEnvironment } from "~/state/assets";
 import { useFilesystemReadAccess } from "~/state/filesystem";
-import { usePreparedConnection } from "~/state/session";
+import { usePreparedConnection, usePreparedHttpBaseUrl } from "~/state/session";
 import { useAtomQueryRunner } from "~/state/use-atom-query-runner";
 import { useEnvironmentObjectUrls } from "./useEnvironmentObjectUrl";
 
@@ -24,25 +24,21 @@ export function useAssetUrlState(
   resource: AssetResource | null,
 ): AssetUrlState {
   const blocked = blockedAssetUrlState(resource, useFilesystemReadAccess(environmentId));
-  const preparedConnection = usePreparedConnection(environmentId);
+  const httpBaseUrl = usePreparedHttpBaseUrl(environmentId);
   const result = useAtomValue(
     blocked !== null || environmentId === null || resource === null
       ? EMPTY_ASSET_URL_ATOM
       : assetEnvironment.createUrl({ environmentId, input: { resource } }),
   );
   if (blocked !== null) return blocked;
-  return assetUrlStateFromResult(
-    result,
-    preparedConnection._tag === "Some" ? preparedConnection.value.httpBaseUrl : null,
-  );
+  return assetUrlStateFromResult(result, httpBaseUrl);
 }
 
 export function useAssetUrlRefresh(
   environmentId: EnvironmentId | null,
   resource: AssetResource | null,
 ): () => Promise<string | null> {
-  const connection = usePreparedConnection(environmentId);
-  const httpBaseUrl = connection._tag === "Some" ? connection.value.httpBaseUrl : null;
+  const httpBaseUrl = usePreparedHttpBaseUrl(environmentId);
   const refresh = useAtomQueryRunner(assetEnvironment.createUrl, {
     reportFailure: false,
     refresh: true,

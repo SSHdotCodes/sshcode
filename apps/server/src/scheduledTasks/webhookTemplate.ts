@@ -37,7 +37,7 @@ export interface RenderedWebhookPrompt {
 
 /** Header and query parameter names that commonly carry credentials. */
 const CREDENTIAL_NAME =
-  /^(authorization|proxy-authorization|cookie|set-cookie)$|token|secret|signature|key|password|auth/i;
+  /^(authorization|proxy-authorization|cookie|set-cookie|sig|pass|pwd)$|token|secret|signature|key|passw|auth|jwt|credential/i;
 const REDACTED = "[redacted]";
 
 export function redactHeaders(headers: Readonly<Record<string, string>>): Record<string, string> {
@@ -76,17 +76,6 @@ export const WEBHOOK_UNSIGNED_VALUE_PREFIX = "[unsigned, may have been changed i
 
 /** Agent-facing header line applied to `{{headers}}`, `{{query}}`, and `{{request}}` when opted in (A-E7b.4). */
 export const WEBHOOK_UNSIGNED_BLOCK_HEADER = "Not signed; may have been changed in transit:";
-
-/** Reports whether a webhook prompt template references any unsigned request part (headers, query, or full request). */
-export function templateUsesUnsignedRequestParts(template: string): boolean {
-  for (const match of template.matchAll(PLACEHOLDER)) {
-    const root = match[1]!.trim().split(".")[0];
-    if (root === "headers" || root === "query" || root === "request") {
-      return true;
-    }
-  }
-  return false;
-}
 
 // Trim after matching so unclosed placeholders cannot backtrack over whitespace partitions.
 const PLACEHOLDER = /\{\{([^{}]*)\}\}/g;

@@ -270,7 +270,7 @@ export const make = Effect.gen(function* () {
           if (lost !== undefined) {
             return yield* new OrchestrationV2CommandOutputError({
               threadId: target.threadId,
-              message: "Lost the thread's event stream.",
+              message: "The connection to this chat was lost. Open the output again.",
               cause: Cause.squash(lost),
             });
           }
@@ -325,7 +325,7 @@ export const make = Effect.gen(function* () {
             ? cause
             : new OrchestrationV2CommandOutputError({
                 threadId: target.threadId,
-                message: "Failed to read command output.",
+                message: "The output could not be read. Try again.",
                 cause,
               }),
         ),

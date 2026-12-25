@@ -5,6 +5,7 @@ import type {
   ServerProcessSignal,
   ServerSignalProcessResult,
 } from "@t3tools/contracts";
+import { sanitizeDiagnosticText } from "@t3tools/shared/secretText";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -12,7 +13,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as ResourceTelemetry from "../resourceTelemetry/ResourceTelemetry.ts";
-import { sanitizeDiagnosticText, sanitizeProcessCommandForIdentity } from "./commandRedaction.ts";
+import { sanitizeProcessCommandForIdentity } from "./commandRedaction.ts";
 
 export class ProcessSignalFailed extends Schema.TaggedError<ProcessSignalFailed>()(
   "ProcessSignalFailed",
@@ -23,7 +24,7 @@ export class ProcessSignalFailed extends Schema.TaggedError<ProcessSignalFailed>
   },
 ) {
   override get message(): string {
-    return `Failed to signal process ${this.pid} with ${this.signal}.`;
+    return `Process ${this.pid} could not be stopped (${this.signal}). It may have ended already.`;
   }
 }
 
@@ -101,7 +102,7 @@ export const make = Effect.fn("makeProcessDiagnostics")(function* () {
           pid: input.pid,
           signal: input.signal,
           signaled: false,
-          message: Option.some("Refusing to signal the SSHCode server process."),
+          message: Option.some("This is SSHCode itself, so it is not stopped here."),
         };
       }
       const current = yield* telemetry.refresh.pipe(Effect.option);
@@ -111,7 +112,7 @@ export const make = Effect.fn("makeProcessDiagnostics")(function* () {
           signal: input.signal,
           signaled: false,
           message: Option.some(
-            `Could not refresh process ${input.pid}; refusing to signal a stale identity.`,
+            `Process ${input.pid} could not be checked, so it was not stopped. Try again.`,
           ),
         };
       }
@@ -124,9 +125,7 @@ export const make = Effect.fn("makeProcessDiagnostics")(function* () {
           pid: input.pid,
           signal: input.signal,
           signaled: false,
-          message: Option.some(
-            `Process ${input.pid} no longer matches the selected process identity.`,
-          ),
+          message: Option.some(`Process ${input.pid} has ended already.`),
         };
       }
       if (!canSignalCategory(selected.category)) {
@@ -135,7 +134,7 @@ export const make = Effect.fn("makeProcessDiagnostics")(function* () {
           signal: input.signal,
           signaled: false,
           message: Option.some(
-            `Process ${input.pid} is not a signalable SSHCode backend descendant.`,
+            `Process ${input.pid} was not started by SSHCode, so it is not stopped here.`,
           ),
         };
       }
@@ -163,7 +162,9 @@ export const make = Effect.fn("makeProcessDiagnostics")(function* () {
             signaled: false,
             message: Option.some(
               sanitizeDiagnosticText(
-                error instanceof Error ? error.message : "Failed to signal process.",
+                error instanceof Error
+                  ? error.message
+                  : "The process could not be stopped. It may have ended already.",
               ),
             ),
           }),

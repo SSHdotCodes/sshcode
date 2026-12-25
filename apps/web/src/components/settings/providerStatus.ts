@@ -1,6 +1,8 @@
 import { providerHealthNotice } from "@t3tools/client-runtime/providerHealth";
 import {
-  rememberedAccountFailure,
+  failureModels,
+  isProviderAvailable,
+  lastingFailure,
   type ServerProvider,
   type ServerProviderVersionAdvisory,
   type ServerProviderCompatibilityAdvisory,
@@ -50,20 +52,29 @@ function isAntigravitySignInUnchecked(provider: ServerProvider): boolean {
   );
 }
 
+/**
+ * No answer yet about a provider. A check that ended in an error is an answer, even when the
+ * server means to look again; the error it saved last time carries this placeholder message.
+ */
+export function isProviderCheckPending(provider: ServerProvider): boolean {
+  return (
+    provider.refreshing === true &&
+    provider.auth.status !== "unauthenticated" &&
+    !lastingFailure(provider) &&
+    (provider.status !== "error" ||
+      provider.message === undefined ||
+      provider.message === "Refreshing provider status…")
+  );
+}
+
 /** A ready provider whose last run ended on an account failure asks for attention. */
 export function providerStatusKey(provider: ServerProvider | undefined): ProviderStatusKey {
   if (!provider) return "warning";
+  if (!isProviderAvailable(provider)) return "error";
   if (!provider.enabled) return "disabled";
-  if (
-    provider.refreshing &&
-    provider.status !== "ready" &&
-    provider.auth.status !== "unauthenticated" &&
-    !rememberedAccountFailure(provider)
-  )
-    return "neutral";
-  if (isAntigravitySignInUnchecked(provider) && !rememberedAccountFailure(provider))
-    return "neutral";
-  return provider.status === "ready" && rememberedAccountFailure(provider)
+  if (provider.status !== "ready" && isProviderCheckPending(provider)) return "neutral";
+  if (isAntigravitySignInUnchecked(provider) && !lastingFailure(provider)) return "neutral";
+  return provider.status === "ready" && lastingFailure(provider)
     ? "warning"
     : (provider.status as ProviderStatusKey);
 }
@@ -83,6 +94,17 @@ export function getProviderSummary(provider: ServerProvider | undefined, now = D
       detail: "Waiting for the server to report installation and authentication details.",
     };
   }
+  // An account SSHCode could not set up arrives switched off. Only the reason tells it from one
+  // the user turned off.
+  if (!isProviderAvailable(provider)) {
+    return {
+      headline: "Unavailable",
+      detail:
+        provider.unavailableReason ??
+        provider.message ??
+        "SSHCode could not set up this account. Check its settings.",
+    };
+  }
   if (!provider.enabled || provider.status === "disabled") {
     return {
       headline: "Disabled",
@@ -90,17 +112,13 @@ export function getProviderSummary(provider: ServerProvider | undefined, now = D
         provider.message ?? "This provider is installed but disabled for new sessions in SSHCode.",
     };
   }
-  if (
-    provider.refreshing &&
-    provider.auth.status !== "unauthenticated" &&
-    !rememberedAccountFailure(provider)
-  ) {
+  if (isProviderCheckPending(provider)) {
     return { headline: "Refreshing provider status", detail: null };
   }
   if (!provider.installed) {
     return {
-      headline: "Not found",
-      detail: provider.message ?? "CLI not detected on PATH.",
+      headline: "Not installed",
+      detail: provider.message ?? "SSHCode could not find its program on this computer.",
     };
   }
   if (provider.auth.status === "unauthenticated") {
@@ -112,8 +130,9 @@ export function getProviderSummary(provider: ServerProvider | undefined, now = D
   }
   // The provider's own check passed, yet its last run ended signed out or out
   // of credit and nothing has worked since: say that instead of "Signed in".
-  const accountFailure = rememberedAccountFailure(provider)
-    ? providerHealthNotice(provider, now)
+  const lasting = lastingFailure(provider);
+  const accountFailure = lasting
+    ? providerHealthNotice(provider, now, failureModels(lasting)?.[0])
     : null;
   if (accountFailure) {
     return { headline: accountFailure.title, detail: accountFailure.message };

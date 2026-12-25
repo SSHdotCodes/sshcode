@@ -5,7 +5,7 @@ import { useMemo } from "react";
 
 import { IndexDraftLanding } from "./_chat.index";
 import { NewThreadLinkView } from "../components/promptLinks/NewThreadLinkView";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../components/ui/empty";
+import { ListState } from "../components/ui/list-state";
 import { SidebarInset } from "../components/ui/sidebar";
 
 // The query is read raw: the router's own search parsing turns `prompt=123` into a number.
@@ -22,12 +22,9 @@ function NewThreadLinkRoute() {
   if (!parsed.ok) {
     return (
       <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
-        <Empty className="flex-1">
-          <EmptyHeader className="max-w-md">
-            <EmptyTitle>Could not open the link</EmptyTitle>
-            <EmptyDescription>{parsed.error}</EmptyDescription>
-          </EmptyHeader>
-        </Empty>
+        <div className="m-auto">
+          <ListState align="center" title="Could not open the link" description={parsed.error} />
+        </div>
       </SidebarInset>
     );
   }

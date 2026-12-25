@@ -830,10 +830,14 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
     ) {
       continue;
     }
-    if (size > limit || totalBytes + size > MAX_TOTAL_ATTACHMENT_BYTES) {
+    if (size > limit) {
       return yield* EffectAcpErrors.AcpRequestError.invalidParams(
-        `Image '${attachment.name}' is too large. Antigravity accepts images up to 10 MiB and 50 MiB of native attachments per message.`,
+        `Image '${attachment.name}' is too large. Antigravity accepts images up to 10 MiB.`,
       );
+    }
+    if (totalBytes + size > MAX_TOTAL_ATTACHMENT_BYTES) {
+      useOriginal();
+      continue;
     }
     const encoder =
       image &&

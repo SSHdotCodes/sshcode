@@ -1,12 +1,13 @@
-import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId, PullRequestRef } from "@t3tools/contracts";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { pullRequestEnvironment } from "~/state/pullRequests";
 import { useEnvironmentQuery } from "~/state/query";
 import { useAtomCommand } from "~/state/use-atom-command";
 
-import { toastManager } from "../ui/toast";
+import { toastCommandFailure } from "~/state/commandFailureToast";
+import { isPullRequestTextChanged } from "./pullRequestDetail.logic";
 import {
   countViewedFiles,
   isFileViewed,
@@ -61,8 +62,16 @@ export function usePullRequestFilesViewed(options: {
   readonly enabled: boolean;
   /** The paths on screen, which is what the counter counts. */
   readonly paths: ReadonlyArray<string>;
+  /** The head commit of the diff on screen, which a press is about. */
+  readonly headSha?: string | undefined;
+  /** Asked for when presses were refused because the diff on screen is no longer the newest. */
+  readonly onOutdated?: (() => void) | undefined;
+  /** Told which presses did not take effect, for what else the page did with them. */
+  readonly onReverted?:
+    | ((files: ReadonlyArray<{ readonly path: string; readonly viewed: boolean }>) => void)
+    | undefined;
 }): PullRequestFilesViewedView {
-  const { environmentId, reference, enabled, paths } = options;
+  const { environmentId, reference, enabled, paths, headSha, onOutdated, onReverted } = options;
   const query = useEnvironmentQuery(
     enabled ? pullRequestEnvironment.filesViewed({ environmentId, input: reference }) : null,
   );
@@ -83,6 +92,13 @@ export function usePullRequestFilesViewed(options: {
   // from then on, and the earlier one stops answering for it. Both are refs rather than state:
   // nothing on screen reads them, and the flush must see the latest.
   const queued = useRef<Map<string, boolean>>(new Map());
+  const queuedHeadSha = useRef<string | undefined>(undefined);
+  const headShaRef = useRef(headSha);
+  headShaRef.current = headSha;
+  const onOutdatedRef = useRef(onOutdated);
+  onOutdatedRef.current = onOutdated;
+  const onRevertedRef = useRef(onReverted);
+  onRevertedRef.current = onReverted;
   const sentBy = useRef<Map<string, number>>(new Map());
   const requests = useRef(0);
   const flushTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -119,7 +135,15 @@ export function usePullRequestFilesViewed(options: {
     const sentFrom = scope.current;
     const request = ++requests.current;
     for (const file of batch) sentBy.current.set(file.path, request);
-    void setFilesViewed({ environmentId, input: { ...reference, files: batch } }).then((result) => {
+    const expectedHeadSha = queuedHeadSha.current;
+    void setFilesViewed({
+      environmentId,
+      input: {
+        ...reference,
+        files: batch,
+        ...(expectedHeadSha === undefined ? {} : { expectedHeadSha }),
+      },
+    }).then((result) => {
       const mine = batch
         .map((file) => file.path)
         .filter((path) => sentBy.current.get(path) === request);
@@ -132,12 +156,12 @@ export function usePullRequestFilesViewed(options: {
         // of its own, or on the next flush, and that press is the one on screen.
         const owned = new Set(mine.filter((path) => !queued.current.has(path)));
         setOverlay((current) => revertFileViewedOverlay(current, batch, owned));
+        onRevertedRef.current?.(batch.filter((file) => owned.has(file.path)));
         // Silent when nothing was still this request's to answer for, so nothing on screen went
         // back, and when the connection went away mid-flight, which the reader is already being
         // told about and which the host never refused.
-        if (owned.size > 0 && !isAtomCommandInterrupted(result)) {
-          toastManager.add({ type: "error", title: "Could not update viewed files" });
-        }
+        if (owned.size > 0) toastCommandFailure(result, "Could not update viewed files");
+        if (isPullRequestTextChanged(squashAtomCommandFailure(result))) onOutdatedRef.current?.();
         return;
       }
       // Answered for from the next read on, whatever it says. A push landing between the write
@@ -176,6 +200,9 @@ export function usePullRequestFilesViewed(options: {
 
   const setViewed = useCallback((path: string, viewed: boolean) => {
     setOverlay((current) => new Map(current).set(path, viewed));
+    // Presses gathered over an older diff go out for that one, not for the one on screen now.
+    if (queued.current.size > 0 && queuedHeadSha.current !== headShaRef.current) flushRef.current();
+    queuedHeadSha.current = headShaRef.current;
     queued.current.set(path, viewed);
     if (flushTimer.current !== null) clearTimeout(flushTimer.current);
     flushTimer.current = setTimeout(() => flushRef.current(), FLUSH_DELAY_MS);

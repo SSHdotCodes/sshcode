@@ -135,20 +135,22 @@ effectIt.layer(NodeServices.layer)("Grok account", (it) => {
     }),
   );
 
-  it.effect("caches grok whoami while auth.json stat is unchanged and re-reads on change or max age", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const home = yield* fs.makeTempDirectoryScoped();
-      const authPath = path.join(home, "auth.json");
-      const countPath = path.join(home, "whoami.count");
-      const emailPath = path.join(home, "email.txt");
-      yield* fs.writeFileString(authPath, '{"session":1}');
-      yield* fs.writeFileString(emailPath, "first@example.test");
-      const binaryPath = writeFakeCli({
-        directory: home,
-        name: "cached-grok",
-        source: `
+  it.effect(
+    "caches grok whoami while auth.json stat is unchanged and re-reads on change or max age",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped();
+        const authPath = path.join(home, "auth.json");
+        const countPath = path.join(home, "whoami.count");
+        const emailPath = path.join(home, "email.txt");
+        yield* fs.writeFileString(authPath, '{"session":1}');
+        yield* fs.writeFileString(emailPath, "first@example.test");
+        const binaryPath = writeFakeCli({
+          directory: home,
+          name: "cached-grok",
+          source: `
         import * as nodeFs from "node:fs";
         if (process.argv.slice(2).join(" ") === "whoami --format json") {
           nodeFs.appendFileSync(${JSON.stringify(countPath)}, "1\\n");
@@ -161,44 +163,44 @@ effectIt.layer(NodeServices.layer)("Grok account", (it) => {
           process.exit(0);
         }
         process.exit(4);`,
-      });
-      const env = { ...process.env, GROK_HOME: home };
-      const cache: GrokIdentityCache = {};
-      const readCount = () =>
-        fs.readFileString(countPath).pipe(
-          Effect.map((text) => text.trim().split("\n").filter(Boolean).length),
-          Effect.orElseSucceed(() => 0),
+        });
+        const env = { ...process.env, GROK_HOME: home };
+        const cache: GrokIdentityCache = {};
+        const readCount = () =>
+          fs.readFileString(countPath).pipe(
+            Effect.map((text) => text.trim().split("\n").filter(Boolean).length),
+            Effect.orElseSucceed(() => 0),
+          );
+
+        expect(yield* readGrokEmail({ binaryPath }, env, { cache })).toBe("first@example.test");
+        expect(yield* readCount()).toBe(1);
+
+        // Unchanged auth.json within max age reuses cached email with 0 spawns.
+        yield* TestClock.adjust(`${GROK_IDENTITY_CACHE_MAX_AGE_MS - 1_000} millis`);
+        expect(yield* readGrokEmail({ binaryPath }, env, { cache })).toBe("first@example.test");
+        expect(yield* readCount()).toBe(1);
+
+        // Usage-only probe never spawns whoami.
+        const limits = yield* readGrokUsageLimits({ binaryPath }, env).pipe(
+          Effect.provideService(
+            HttpClient.HttpClient,
+            HttpClient.make(() => Effect.die("unexpected legacy billing request")),
+          ),
         );
+        expect(limits.windows[0]?.usedPercent).toBe(22);
+        expect(yield* readCount()).toBe(1);
 
-      expect(yield* readGrokEmail({ binaryPath }, env, { cache })).toBe("first@example.test");
-      expect(yield* readCount()).toBe(1);
+        // Changing auth.json immediately invalidates whoami cache.
+        yield* fs.writeFileString(emailPath, "second@example.test");
+        yield* fs.writeFileString(authPath, '{"session":2,"switched":true}');
+        expect(yield* readGrokEmail({ binaryPath }, env, { cache })).toBe("second@example.test");
+        expect(yield* readCount()).toBe(2);
 
-      // Unchanged auth.json within max age reuses cached email with 0 spawns.
-      yield* TestClock.adjust(`${GROK_IDENTITY_CACHE_MAX_AGE_MS - 1_000} millis`);
-      expect(yield* readGrokEmail({ binaryPath }, env, { cache })).toBe("first@example.test");
-      expect(yield* readCount()).toBe(1);
-
-      // Usage-only probe never spawns whoami.
-      const limits = yield* readGrokUsageLimits({ binaryPath }, env).pipe(
-        Effect.provideService(
-          HttpClient.HttpClient,
-          HttpClient.make(() => Effect.die("unexpected legacy billing request")),
-        ),
-      );
-      expect(limits.windows[0]?.usedPercent).toBe(22);
-      expect(yield* readCount()).toBe(1);
-
-      // Changing auth.json immediately invalidates whoami cache.
-      yield* fs.writeFileString(emailPath, "second@example.test");
-      yield* fs.writeFileString(authPath, '{"session":2,"switched":true}');
-      expect(yield* readGrokEmail({ binaryPath }, env, { cache })).toBe("second@example.test");
-      expect(yield* readCount()).toBe(2);
-
-      // After max age with unchanged auth.json, re-verifies once.
-      yield* TestClock.adjust(`${GROK_IDENTITY_CACHE_MAX_AGE_MS} millis`);
-      expect(yield* readGrokEmail({ binaryPath }, env, { cache })).toBe("second@example.test");
-      expect(yield* readCount()).toBe(3);
-    }),
+        // After max age with unchanged auth.json, re-verifies once.
+        yield* TestClock.adjust(`${GROK_IDENTITY_CACHE_MAX_AGE_MS} millis`);
+        expect(yield* readGrokEmail({ binaryPath }, env, { cache })).toBe("second@example.test");
+        expect(yield* readCount()).toBe(3);
+      }),
   );
 });
 

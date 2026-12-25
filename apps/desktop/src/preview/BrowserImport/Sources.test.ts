@@ -801,6 +801,75 @@ describe("Firefox Snap profiles", () => {
   );
 });
 
+describe("Firefox profile groups", () => {
+  it.effect("lists every profile of a group, not only the one used last", () =>
+    run(
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const context = yield* withSourceHome();
+        const root = firefox.userDataDirectory(context)!;
+        for (const [folder, cookies] of [
+          ["aaaa.default-release", 2],
+          ["bbbb.Work", 3],
+          ["cccc.Deleted", 4],
+        ] as const) {
+          yield* fileSystem.makeDirectory(path.join(root, "Profiles", folder), { recursive: true });
+          yield* writeFirefoxCookieDatabase(
+            path.join(root, "Profiles", folder, "cookies.sqlite"),
+            cookies,
+            0,
+          );
+        }
+        // A folder outside Firefox's own must stay out, whatever the group says.
+        const outside = path.join(path.dirname(root), "elsewhere");
+        yield* fileSystem.makeDirectory(outside, { recursive: true });
+        yield* writeFirefoxCookieDatabase(path.join(outside, "cookies.sqlite"), 5, 0);
+        yield* fileSystem.writeFileString(
+          path.join(root, "profiles.ini"),
+          "[Profile0]\nName=default-release\nIsRelative=1\nPath=Profiles/aaaa.default-release\nStoreID=5cd06f6a\nShowSelector=1\n",
+        );
+        yield* fileSystem.makeDirectory(path.join(root, "Profile Groups"));
+        yield* Effect.sync(() => {
+          const database = new NodeSqlite.DatabaseSync(
+            path.join(root, "Profile Groups", "5cd06f6a.sqlite"),
+          );
+          database.exec("pragma journal_mode = wal");
+          database.exec(
+            "create table Profiles (id integer not null, path text not null unique, name text not null, primary key(id))",
+          );
+          const insert = database.prepare("insert into Profiles (path, name) values (?, ?)");
+          insert.run("Profiles/aaaa.default-release", "Personal");
+          insert.run("Profiles/bbbb.Work", "Work");
+          insert.run("Profiles/dddd.Never opened", "New");
+          insert.run("../elsewhere", "Outside");
+          insert.run(outside, "Outside too");
+          database.close();
+        });
+
+        assert.deepEqual(yield* listSourceProfiles(firefox, context), [
+          {
+            directory: path.join("Profiles", "aaaa.default-release"),
+            name: "Personal",
+            cookieCount: 2,
+          },
+          { directory: path.join("Profiles", "bbbb.Work"), name: "Work", cookieCount: 3 },
+        ]);
+
+        // Without the group's file the declared profile is still offered.
+        yield* fileSystem.remove(path.join(root, "Profile Groups"), { recursive: true });
+        assert.deepEqual(yield* listSourceProfiles(firefox, context), [
+          {
+            directory: path.join("Profiles", "aaaa.default-release"),
+            name: "default-release",
+            cookieCount: 2,
+          },
+        ]);
+      }),
+    ),
+  );
+});
+
 describe("listSourceProfiles Firefox fallback", () => {
   const cases = [
     { platform: "linux" as const, profileDirectory: "linux.default" },

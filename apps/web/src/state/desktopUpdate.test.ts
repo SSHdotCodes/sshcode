@@ -114,7 +114,7 @@ describe("desktopUpdateStateAtom", () => {
     await vi.waitFor(() => expect(reportError).toHaveBeenCalledOnce());
     expect(getUpdateState).toHaveBeenCalledTimes(3);
     const [, errorMessage, errorContext] = reportError.mock.calls[0] ?? [];
-    expect(errorMessage).toBe("Failed to read the initial desktop update state after 3 attempts.");
+    expect(errorMessage).toBe("SSHCode could not find out whether an update is ready. Try again.");
     expect(errorContext).toMatchObject({
       errorTag: "DesktopUpdateStateReadError",
       attemptCount: 3,

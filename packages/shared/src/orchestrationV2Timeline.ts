@@ -1,4 +1,7 @@
+import { isQueuedProviderThreadPlaceholder } from "@t3tools/contracts";
 import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2ProviderThread,
   OrchestrationV2ProviderTurn,
   OrchestrationV2Run,
   OrchestrationV2RunAttempt,
@@ -20,6 +23,40 @@ export function withPreviousProviderTurnUsage(
     return next;
   const tokenUsage = current?.tokenUsage;
   return tokenUsage === undefined ? next : { ...next, tokenUsage };
+}
+
+/**
+ * Whether a provider thread update makes it the chat's active one. It fills an empty pointer only:
+ * provider-native subagent threads have no app runs, so their first real provider thread is their
+ * active one. It never replaces a pointer that admission already chose.
+ */
+export function rosterSelectsProviderThread(
+  thread: Pick<OrchestrationV2AppThread, "id" | "activeProviderThreadId">,
+  providerThread: OrchestrationV2ProviderThread,
+): boolean {
+  return (
+    providerThread.appThreadId === thread.id &&
+    thread.activeProviderThreadId === null &&
+    !isQueuedProviderThreadPlaceholder(providerThread)
+  );
+}
+
+/**
+ * Whether a run update makes the run's provider thread the chat's active one. Roster and lifecycle
+ * updates never do. Admission does, including a held run that starts after a newer submission has
+ * already finished, and so does a run that another agent takes over in the middle of its turn.
+ */
+export function selectsProviderThread(
+  current: OrchestrationV2Run | undefined,
+  next: OrchestrationV2Run,
+): boolean {
+  return (
+    next.providerThreadId !== null &&
+    ["preparing", "starting", "running", "waiting"].includes(next.status) &&
+    (current === undefined ||
+      current.status === "queued" ||
+      current.providerThreadId !== next.providerThreadId)
+  );
 }
 
 type TimelineRun = Pick<OrchestrationV2Run, "id" | "status" | "retainQueuedMessage">;

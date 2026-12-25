@@ -214,7 +214,9 @@ const layerProjectCliRuntime = RuntimeLayer.layerProjectService.pipe(
   Layer.provideMerge(SqlitePersistence.layerConfig),
 );
 
-const PROJECT_CLI_LIVE_SERVER_TIMEOUT = Duration.seconds(1);
+const PROJECT_CLI_LIVE_SERVER_TIMEOUT = Duration.seconds(5);
+/** A project's chats are removed one by one, and hanging up stops the server halfway. */
+const PROJECT_CLI_LIVE_MUTATION_TIMEOUT = Duration.minutes(5);
 const withProjectCliSessionToken = <A, E, R>(
   environmentAuth: EnvironmentAuth.EnvironmentAuth["Service"],
   run: (token: string) => Effect.Effect<A, E, R>,
@@ -227,9 +229,6 @@ const withProjectCliSessionToken = <A, E, R>(
     (issued) => run(issued.token),
     (issued) => environmentAuth.revokeSession(issued.sessionId).pipe(Effect.ignore({ log: true })),
   );
-
-const withProjectCliLiveServerTimeout = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-  effect.pipe(Effect.timeout(PROJECT_CLI_LIVE_SERVER_TIMEOUT));
 
 const makeLiveServerClient = (origin: string) =>
   HttpApiClient.make(EnvironmentHttpApi, {
@@ -323,7 +322,7 @@ const fetchLiveOrchestrationSnapshot = (origin: string, bearerToken: string) =>
       headers: { authorization: `Bearer ${bearerToken}` },
     });
   }).pipe(
-    withProjectCliLiveServerTimeout,
+    Effect.timeout(PROJECT_CLI_LIVE_SERVER_TIMEOUT),
     Effect.mapError(projectCommandErrorFromLiveServerRequest),
   );
 
@@ -339,7 +338,7 @@ const dispatchLiveOrchestrationCommand = (
       payload: command,
     } as Parameters<typeof client.projects.mutate>[0]);
   }).pipe(
-    withProjectCliLiveServerTimeout,
+    Effect.timeout(PROJECT_CLI_LIVE_MUTATION_TIMEOUT),
     Effect.mapError(projectCommandErrorFromLiveServerRequest),
   );
 

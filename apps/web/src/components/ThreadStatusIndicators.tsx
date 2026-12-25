@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../hooks/usePrivacyMode";
 import {
   scopeProjectRef,
   scopedThreadKey,
@@ -481,22 +482,6 @@ export function PrStatusTooltipContent({ status }: { status: PrStatusIndicator }
   );
 }
 
-export function resolveThreadPr(input: {
-  threadBranch: string | null;
-  gitStatus: VcsStatusResult | null;
-}): ThreadPr | null {
-  const { threadBranch, gitStatus } = input;
-  if (gitStatus === null) {
-    return null;
-  }
-
-  if (threadBranch === null || gitStatus.refName !== threadBranch) {
-    return null;
-  }
-
-  return gitStatus.pr ?? null;
-}
-
 /**
  * Parent-held PR snapshot for Sidebar V2. Rows remount when settlement
  * partitions move them, so terminal PR metadata must live above the row.
@@ -955,13 +940,19 @@ export function ThreadRowLeadingStatus({
   );
   const threadProjectCwd = threadProject?.workspaceRoot ?? null;
   const gitCwd = thread.worktreePath ?? threadProjectCwd;
+  const supportsMultiplePullRequests = useSupportsMultiplePullRequests(thread.environmentId);
+  const currentLink = supportsMultiplePullRequests
+    ? resolveThreadCurrentPullRequestLink(thread.pullRequests)
+    : null;
   const linkedPullRequest = useLinkedThreadPullRequest(
     thread.environmentId,
     thread.linkedPullRequest,
     leaseLiveStatus,
+    thread.pullRequests,
   );
   const gitStatus = useEnvironmentQuery(
     leaseLiveStatus &&
+      currentLink === null &&
       thread.linkedPullRequest == null &&
       (thread.branch != null || thread.worktreePath !== null) &&
       gitCwd !== null
@@ -983,8 +974,16 @@ export function ThreadRowLeadingStatus({
     linkedPullRequest: thread.linkedPullRequest,
     linkedPullRequestStatus: linkedPullRequest,
   };
-  const pr = resolveDisplayedThreadPr(displayedPrInput);
-  const prStatus = prStatusIndicator(pr, resolveDisplayedThreadPrProvider(displayedPrInput));
+  // A linked pull request brings its own state and does not depend on the branch checked out now.
+  const pr = currentLink
+    ? (linkedPullRequest?.pr ?? null)
+    : resolveDisplayedThreadPr(displayedPrInput);
+  const prStatus = prStatusIndicator(
+    pr,
+    currentLink
+      ? linkedPullRequest?.sourceControlProvider
+      : resolveDisplayedThreadPrProvider(displayedPrInput),
+  );
   const threadStatus = resolveThreadStatusPill({
     thread: {
       ...thread,
@@ -992,11 +991,7 @@ export function ThreadRowLeadingStatus({
     },
   });
 
-  const supportsMultiplePullRequests = useSupportsMultiplePullRequests(thread.environmentId);
-  const pendingLink =
-    pr === null && supportsMultiplePullRequests
-      ? resolveThreadCurrentPullRequestLink(thread.pullRequests)
-      : null;
+  const pendingLink = pr === null ? currentLink : null;
 
   return (
     <span
@@ -1010,6 +1005,7 @@ export function ThreadRowLeadingStatus({
           <TooltipTrigger
             render={
               <span
+                role="img"
                 aria-label={prStatus.tooltip}
                 className={`inline-flex items-center justify-center ${prStatus.colorClass}`}
               />
@@ -1048,7 +1044,9 @@ export function ThreadRowTrailingStatus({ thread }: { thread: SidebarThreadSumma
   // No primary (the hosted app) means every thread is remote, and the machine
   // glyph is what tells the environments apart.
   const isRemoteThread = thread.environmentId !== primaryEnvironmentId;
-  const remoteEnvLabel = environment?.label ?? null;
+  const privateLabel = usePrivacyLabel();
+  const remoteEnvLabel =
+    environment && privateLabel("Computer", environment.environmentId, environment.label);
   const threadEnvironmentLabel = isRemoteThread ? (remoteEnvLabel ?? "Remote") : null;
   const remoteMachine = resolveEnvironmentMachineKind(environment?.serverConfig ?? null);
   const terminalStatus = terminalStatusFromRunningIds(runningTerminalIds);
@@ -1083,6 +1081,7 @@ export function ThreadRowTrailingStatus({ thread }: { thread: SidebarThreadSumma
           <TooltipTrigger
             render={
               <span
+                role="img"
                 aria-label={threadEnvironmentLabel ?? "Remote"}
                 className="inline-flex items-center justify-center"
               />

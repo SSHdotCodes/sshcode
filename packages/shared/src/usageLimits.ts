@@ -10,6 +10,7 @@ import {
   type UsageLimitsReport,
   type ProviderInstanceId,
   type ProviderConsumeResetCreditInput,
+  type ServerProviderResetCredits,
   type ServerProviderSlashCommand,
   activeProviderFailure,
   isProviderAvailable,
@@ -65,6 +66,31 @@ export const CURSOR_USAGE_WINDOWS = [
     description: "Claude, GPT, and Gemini use this pool. Grok and Composer fall back here.",
   },
 ] as const;
+
+/** The models Cursor counts against its own pool; every other maker's use the second one. */
+const CURSOR_OWN_MODEL = /(?:^|[^a-z])(?:auto|default|composer|grok)(?![a-z])/i;
+const isCursorModel = (model: string) => CURSOR_OWN_MODEL.test(model);
+const isOthersModel = (model: string) => model !== "" && !isCursorModel(model);
+export const everyModel = () => true;
+
+/**
+ * Which models a limit counts, for the ones whose id says it and whose label misleads: Cursor's
+ * two pools read like account-wide limits, and Mistral's plan ("Vibe & Studio · Weekly") like one
+ * for models of that name. Undefined for every other limit.
+ */
+export function limitPool(windowId: string): ((model: string) => boolean) | undefined {
+  switch (windowId) {
+    case "autoPercentUsed":
+      return isCursorModel;
+    case "apiPercentUsed":
+      return isOthersModel;
+    case "vibe":
+    case "vibe_week":
+      return everyModel;
+    default:
+      return undefined;
+  }
+}
 
 export function cursorUsageWindowDetails(id: string) {
   return CURSOR_USAGE_WINDOWS.find((window) => window.id === id);
@@ -193,12 +219,14 @@ function identitiesCompatible(left: ProviderIdentity, right: ProviderIdentity): 
   );
 }
 
-function isSignedOutProvider(provider: ServerProvider): boolean {
-  return (
-    rememberedAccountFailure(provider)?.kind === "authentication_error" ||
-    provider.auth.status === "unauthenticated"
-  );
+/** What a signed-out plan says: its last numbers no longer stand for anything it can run. */
+function signInNotice(provider: ServerProvider): string | null {
+  const failure = rememberedAccountFailure(provider);
+  if (failure?.kind === "authentication_error") return failure.message;
+  return provider.auth.status === "unauthenticated" ? "Sign in again to read limits." : null;
 }
+
+const isSignedOutProvider = (provider: ServerProvider): boolean => signInNotice(provider) !== null;
 
 function liveReadingWindows(provider: ServerProvider): readonly ServerProviderUsageWindow[] {
   if (isSignedOutProvider(provider)) return [];
@@ -606,6 +634,11 @@ export function collectLimitAccounts(
   const accounts = new Map<string, LimitAccount>();
   const creditSources = new Map<string, LimitAccount>();
   const hubRedeems = new Map<string, LimitAccount>();
+  /** An outage is over once a connected computer stops reporting it, whatever one away last saw. */
+  const incidents = new Map<
+    string,
+    { readonly incident: ServerProviderIncident | undefined; readonly live: boolean }
+  >();
   const merge = (key: string, next: LimitAccount) => {
     // Redeeming through a hub also clears the routing cooldown that hub holds
     // for the account. Redeeming natively against the same subscription resets
@@ -650,7 +683,8 @@ export function collectLimitAccounts(
     // Credits and their redemption target travel together. A failed credit
     // probe must not erase a successful read from another environment.
     const creditSource = creditSources.get(key);
-    const { asOf: _asOf, notice: _notice, ...known } = previous;
+    const { asOf: _asOf, notice: _notice, incident: _incident, ...known } = previous;
+    const incident = incidents.get(key)?.incident;
     accounts.set(key, {
       ...known,
       ...(winner.asOf === undefined ? {} : { asOf: winner.asOf }),
@@ -667,9 +701,7 @@ export function collectLimitAccounts(
       ...((previous.hideRing ?? next.hideRing) === undefined
         ? {}
         : { hideRing: (previous.hideRing ?? true) && (next.hideRing ?? true) }),
-      ...((previous.incident ?? next.incident) === undefined
-        ? {}
-        : { incident: previous.incident ?? next.incident }),
+      ...(incident === undefined ? {} : { incident }),
       environments,
       // A hub only names the account when no environment has it natively.
       sourceLabel: environments.length > 0 ? null : (previous.sourceLabel ?? next.sourceLabel),
@@ -716,19 +748,12 @@ export function collectLimitAccounts(
     }
     for (const provider of providersWithLimits(providers)) {
       if (!provider.usageLimits) continue;
-      // A signed-out plan says so: its last numbers no longer stand for anything it can run.
-      const signedOut = rememberedAccountFailure(provider);
-      const signInNotice =
-        signedOut?.kind === "authentication_error"
-          ? signedOut.message
-          : provider.auth.status === "unauthenticated"
-            ? "Sign in again to read limits."
-            : null;
+      const signedOut = signInNotice(provider);
       const asOf =
-        signInNotice === null
+        signedOut === null
           ? (olderReadingAt(provider.usageLimits) ?? awayAsOf(presentation, provider.usageLimits))
           : null;
-      const notice = signInNotice ?? (asOf === null ? limitsNotice(provider.usageLimits) : null);
+      const notice = signedOut ?? (asOf === null ? limitsNotice(provider.usageLimits) : null);
       // Google subscriptions keep a plan row explaining why they have no windows.
       if (
         notice !== null &&
@@ -741,9 +766,17 @@ export function collectLimitAccounts(
       }
       const source = `${environmentId}:${provider.instanceId}`;
       const mergeKey =
-        signInNotice !== null
+        signedOut !== null
           ? `${resolveKey(nativeReport(provider)) ?? source}:signed-out`
           : keyOf(source, provider);
+      const live = (presentation.connection?.phase ?? "connected") === "connected";
+      const reported = incidents.get(mergeKey);
+      if (
+        reported === undefined ||
+        (live && !reported.live) ||
+        (live === reported.live && reported.incident === undefined)
+      )
+        incidents.set(mergeKey, { incident: provider.incident, live });
       merge(mergeKey, {
         key: source,
         sourceKeys: [source],
@@ -1300,6 +1333,35 @@ function effectiveWindowStart(
     : openedAt;
 }
 
+/** When a weekly counter last started from zero: its reset, or a restart since. */
+export function weeklyWindowStart(window: ServerProviderUsageWindow): number | undefined {
+  const reset = resetMillis(window);
+  return reset === null
+    ? undefined
+    : effectiveWindowStart(window, reset, (window.windowDurationMins ?? 7 * 24 * 60) * MINUTE);
+}
+
+/**
+ * The account-wide weekly window running now, with its start and end. The reset of a limit
+ * for one model family is not an account-wide period.
+ */
+export function currentAccountWeek(
+  windows: readonly ServerProviderUsageWindow[],
+  now: number,
+):
+  | { readonly window: ServerProviderUsageWindow; readonly start: number; readonly end: number }
+  | undefined {
+  for (const window of windows) {
+    if (window.kind !== "weekly" || window.modelIds || window.providerIds || window.informational)
+      continue;
+    const end = resetMillis(window);
+    const start = weeklyWindowStart(window);
+    if (end !== null && start !== undefined && start <= now && end > now && now - start < 32 * DAY)
+      return { window, start, end };
+  }
+  return undefined;
+}
+
 /** Elapsed share of the window, 0..1, or null when its length or reset is unknown or passed. */
 export function elapsedShare(window: ServerProviderUsageWindow, now: number): number | null {
   const resetsAt = resetMillis(window);
@@ -1468,6 +1530,15 @@ export function withUsageLimitsCommands(
   });
 }
 
+/**
+ * Only the next credit has a reported expiry. Once it passes, even a larger
+ * cached balance cannot establish that another credit is still redeemable.
+ */
+export function currentResetCredits(credits: ServerProviderResetCredits | undefined, now: number) {
+  if (credits?.nextExpiresAt && Date.parse(credits.nextExpiresAt) <= now) return undefined;
+  return credits;
+}
+
 /** A point-in-time report; never refreshes or guesses which pooled account serves a turn. */
 export function collectProviderUsageLimits(
   instanceId: ProviderInstanceId,
@@ -1488,6 +1559,7 @@ export function collectProviderUsageLimits(
     native.flatMap((provider) => {
       const key = resolveKey(nativeReport(provider));
       return key &&
+        !isSignedOutProvider(provider) &&
         provider.usageLimits &&
         hasUsageReading(provider.usageLimits) &&
         !provider.usageLimits.unavailable
@@ -1499,6 +1571,7 @@ export function collectProviderUsageLimits(
   const notices: string[] = [];
   for (const provider of native) {
     if (!provider.usageLimits) continue;
+    const signedOut = signInNotice(provider);
     const key = resolveKey(nativeReport(provider));
     const hubCredits = sources
       .flatMap((source) => source.accounts.map((account) => ({ source, account })))
@@ -1544,9 +1617,17 @@ export function collectProviderUsageLimits(
       ...(provider.displayName ? { displayName: provider.displayName } : {}),
       ...(provider.accentColor ? { accentColor: provider.accentColor } : {}),
       ...(provider.auth.email ? { email: provider.auth.email } : {}),
-      limits: showHubCredits
-        ? { ...provider.usageLimits, resetCredits: hubCredits.account.usageLimits.resetCredits }
-        : provider.usageLimits,
+      limits: {
+        ...provider.usageLimits,
+        resetCredits: showHubCredits
+          ? hubCredits.account.usageLimits.resetCredits
+          : signedOut === null
+            ? provider.usageLimits.resetCredits
+            : undefined,
+        ...(signedOut === null
+          ? {}
+          : { unavailable: { reason: "probeFailed" as const, message: signedOut } }),
+      },
     });
   }
   for (const source of sources) {
@@ -1579,5 +1660,15 @@ export function collectProviderUsageLimits(
       notices.push(`${source.label}: ${source.error}`);
     }
   }
-  return { createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)), accounts, notices };
+  return {
+    createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
+    accounts: accounts.map((account) => ({
+      ...account,
+      limits: {
+        ...account.limits,
+        resetCredits: currentResetCredits(account.limits.resetCredits, now),
+      },
+    })),
+    notices,
+  };
 }

@@ -494,6 +494,32 @@ it.effect("classifies a remote non-editable target without collapsing it to exec
   );
 });
 
+it.effect("passes on what the server's own browser says about a target it cannot fill", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const broker = yield* makeBroker;
+      const clientId = SERVER_BROWSER_AUTOMATION_CLIENT_ID;
+      const requests = requestsFrom(yield* broker.connect(makeHost({ clientId })));
+      const message = "The page moved focus before typing.";
+      yield* Stream.runForEach(requests, (request) =>
+        broker.respond({
+          clientId,
+          connectionId: request.connectionId,
+          requestId: request.requestId,
+          ok: false,
+          error: { _tag: "PreviewAutomationTargetNotEditableError", message },
+        }),
+      ).pipe(Effect.forkScoped);
+      yield* Effect.yieldNow;
+      const error = yield* broker
+        .invoke<void>({ scope, operation: "type", input: { locator: "#size", text: "M" } })
+        .pipe(Effect.flip);
+      expect(error).toBeInstanceOf(PreviewAutomationTargetNotEditableError);
+      expect(error.message).toBe(message);
+    }),
+  ),
+);
+
 it.effect.each([
   "PreviewAutomationRecordingTransferError",
   "PreviewAutomationRecordingDesktopUpdateRequiredError",

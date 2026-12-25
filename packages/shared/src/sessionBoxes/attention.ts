@@ -3,7 +3,7 @@ import { hashedLinearPredict } from "./model.ts";
 import type { SessionBoxAttention } from "./taxonomy.ts";
 import { featureWords } from "./text.ts";
 
-/** Trained reply classifier, installed by `./models.ts` when present. */
+/** Trained reply classifier, installed by `./replyAttention.ts`. */
 export const sessionBoxAttentionModels: { reply: HashedLinearModel | null } = { reply: null };
 
 /** Only the end of a reply decides what it asks: that's where agents put the ask. */

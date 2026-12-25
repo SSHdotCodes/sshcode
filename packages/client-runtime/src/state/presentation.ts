@@ -19,6 +19,17 @@ import { createDelayedStatus } from "../delayedStatus.ts";
 import type { EnvironmentCatalogState } from "./connections.ts";
 import { hasRelayRoute } from "../connection/routes.ts";
 
+function sameConnection(
+  left: EnvironmentConnectionPresentation,
+  right: EnvironmentConnectionPresentation,
+): boolean {
+  const keys = Object.keys(right) as ReadonlyArray<keyof EnvironmentConnectionPresentation>;
+  return (
+    keys.length === Object.keys(left).length &&
+    keys.every((key) => Object.is(left[key], right[key]))
+  );
+}
+
 function mapsEqual<K, V>(left: ReadonlyMap<K, V>, right: ReadonlyMap<K, V>): boolean {
   if (left.size !== right.size) {
     return false;
@@ -50,12 +61,16 @@ export function createEnvironmentPresentationAtoms<E>(input: {
         () => AVAILABLE_CONNECTION_STATE,
       );
       const serverConfig = get(input.serverConfigValueAtom(environmentId));
+      const connection: EnvironmentConnectionPresentation =
+        entry.unsupportedReason === undefined
+          ? presentEnvironmentConnection(state)
+          : { phase: "unsupported", error: entry.unsupportedReason, traceId: null };
+      const before = Option.getOrNull(get.self<EnvironmentPresentation | null>())?.connection;
       return {
         entry,
+        // Kept as it was through refreshes of limits and settings, for those who read only this.
         connection:
-          entry.unsupportedReason === undefined
-            ? presentEnvironmentConnection(state)
-            : { phase: "unsupported", error: entry.unsupportedReason, traceId: null },
+          before !== undefined && sameConnection(before, connection) ? before : connection,
         ...(state.hasConnected === true ? { hasConnected: true as const } : {}),
         serverConfig,
       } satisfies EnvironmentPresentation;

@@ -579,6 +579,22 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
       /SEARCH error USING (?:COVERING )?INDEX orchestration_v2_projection_turn_items_failed_error_idx/,
     ],
   },
+  {
+    name: "recovery: getSignedOutStops by class reads only failed runs with errors",
+    allowedCandidateScan:
+      "SCAN orchestration_v2_projection_turn_items USING COVERING INDEX orchestration_v2_projection_turn_items_failed_error_idx",
+    capture: ({ store, now }) =>
+      store.getSignedOutStops({
+        since: DateTime.subtract(now, { hours: 1 }),
+        failureClass: "authentication_error",
+      }),
+    selectStatement: (q) => q.includes("AS run_payload_json"),
+    requiredPlans: [
+      /SEARCH r USING INDEX sqlite_autoindex_orchestration_v2_projection_runs_1 \(run_id=\?\)/,
+      /SEARCH t USING INDEX sqlite_autoindex_orchestration_v2_projection_threads_1 \(thread_id=\?\)/,
+      /SEARCH error USING (?:COVERING )?INDEX orchestration_v2_projection_turn_items_failed_error_idx/,
+    ],
+  },
 
   {
     name: "turn start: getRunFinalReply seeks one run's items by run_ordinal_idx",
@@ -626,6 +642,15 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
     selectStatement: (q) => q.includes("FROM orchestration_v2_projection_messages"),
     requiredPlans: [
       /SEARCH orchestration_v2_projection_messages USING INDEX orchestration_v2_projection_messages_run_idx \(run_id=\?\)/,
+    ],
+  },
+  {
+    name: "control filter: latestOwnMessageOnly seeks messages_latest_user_authored_idx",
+    capture: ({ store, busyThreadId }) =>
+      store.getThreadRecords(busyThreadId, ["messages"], { latestOwnMessageOnly: true }),
+    selectStatement: (q) => q.includes("FROM orchestration_v2_projection_messages message"),
+    requiredPlans: [
+      /SEARCH message USING INDEX orchestration_v2_projection_messages_latest_user_authored_idx \(thread_id=\?\)/,
     ],
   },
   {

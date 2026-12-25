@@ -15,7 +15,9 @@ import {
   mergeThreadSearchResults,
   threadSearchContextTerms,
   threadSearchMatchKey,
+  threadSearchNotice,
   withLoadedMoves,
+  threadSearchStatusText,
 } from "./threadSearch.ts";
 
 const envA = EnvironmentId.make("env-a");
@@ -40,18 +42,19 @@ it("keeps an archived message hit above workspace and meaning rows in the web an
     literal: false,
     matchStrength: 0,
   };
+  const closest = { ...meaning, threadId: ThreadId.make("closest"), closeness: 40 };
   const workspace = { title: "Notes", context: ["blur"], key: "notes" };
   const merged = mergeThreadSearchResults({
     query: "blur",
     threads: [workspace],
-    matches: [meaning, hit],
+    matches: [meaning, closest, hit],
     keyOf: (thread) => thread.key,
     titleOf: (thread) => thread.title,
     activityAt: () => null,
     contextTerms: (thread) => thread.context,
     fromMatch: (match) => match,
   });
-  expect(merged).toEqual([hit, workspace, meaning]);
+  expect(merged).toEqual([hit, workspace, closest, meaning]);
 });
 
 it("puts the live chat above the originals its moves left behind, and drops none", () => {
@@ -234,6 +237,63 @@ it("ignores invalid search keys", () => {
   } finally {
     registry.dispose();
   }
+});
+
+it("names the computer that could not be searched when nothing was found", () => {
+  const done = { isPending: false, failed: false };
+  const tower = { label: "Tower", phase: "connected" } as const;
+  const mac = { label: "Mac", phase: "offline" } as const;
+  expect(threadSearchNotice({ ...done, isPending: true }, [tower, mac])).toBe(
+    "Searching chat messages…",
+  );
+  expect(threadSearchNotice(done, [tower])).toBeNull();
+  expect(threadSearchNotice(done, [tower, mac])).toBe("No matching chats. Mac isn't connected.");
+  expect(threadSearchNotice(done, [mac])).toBe("Couldn't search messages. Mac isn't connected.");
+  expect(threadSearchNotice({ ...done, failed: true }, [tower])).toBe("Couldn't search messages");
+  expect(threadSearchNotice(done, [tower, mac, { label: "Pi", phase: "reconnecting" }])).toBe(
+    "No matching chats. 2 computers aren't connected.",
+  );
+  expect(threadSearchNotice(done, [tower, { label: "Mac", phase: "available" }])).toBeNull();
+});
+
+it("says how much of the chats can be searched by meaning", () => {
+  const status = {
+    indexedMessages: 900,
+    totalMessages: 950,
+    embeddedChunks: 299,
+    totalChunks: 300,
+    model: "small-model",
+    modelStatus: "ready",
+    paused: false,
+  } as const;
+  expect(threadSearchStatusText(status)).toBe(
+    "Indexed 900 of 950 messages · small-model · Meaning search 99% ready",
+  );
+  expect(threadSearchStatusText({ ...status, embeddedChunks: 300 })).toMatch(
+    /Meaning search ready$/,
+  );
+  expect(threadSearchStatusText({ ...status, modelStatus: "unavailable", paused: true })).toMatch(
+    /Keyword only · Paused$/,
+  );
+});
+
+it("says the search failed when nothing was found and a computer could not be searched", () => {
+  const found = Atom.make(AsyncResult.success<OrchestrationSearchThreadsResult>({ matches: [] }));
+  const search = createThreadSearchResultsAtomFamily<Error>({
+    getSearchAtom: (environmentId) =>
+      environmentId === envA
+        ? found
+        : Atom.make(
+            AsyncResult.failure<OrchestrationSearchThreadsResult, Error>(
+              Cause.fail(new Error("too slow")),
+            ),
+          ),
+    labelPrefix: "test:thread-search-failed",
+  });
+  const registry = AtomRegistry.make();
+  expect(registry.get(search(makeThreadSearchKey([envA], "needle"))).failed).toBe(false);
+  expect(registry.get(search(makeThreadSearchKey([envA, envB], "needle"))).failed).toBe(true);
+  registry.dispose();
 });
 
 it("merges successful environments and silently ignores failures", () => {

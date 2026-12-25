@@ -89,6 +89,17 @@ it.effect("routes two configured instances of the same driver independently", ()
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("a provider removed in Settings is named in words a person can act on", () =>
+  Effect.gen(function* () {
+    const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+    const error = yield* registry.get(ProviderInstanceId.make("codex_removed")).pipe(Effect.flip);
+    assert.equal(
+      error.message,
+      'The provider "codex_removed" is not set up on this computer. Pick another model and send your message again.',
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
 const lifecycleDriver = ProviderDriverKind.make("lifecycle-test");
 const lifecycleInstanceId = ProviderInstanceId.make("lifecycle-test");
 const lifecycleConfigMap: ProviderInstanceConfigMap = {

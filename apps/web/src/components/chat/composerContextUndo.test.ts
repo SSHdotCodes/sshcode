@@ -5,6 +5,7 @@ import type { ComposerFileAttachment, ComposerImageAttachment } from "../../comp
 import {
   buildMessageContext,
   fileContextReference,
+  imageContextReference,
   previewAnnotationContextId,
 } from "../../lib/composerContextRecords";
 import {
@@ -49,13 +50,14 @@ const annotation = {
 } satisfies PreviewAnnotationPayload;
 
 function retention(): RetainedAttachmentContextPayloads {
-  return { files: new Map(), previewAnnotations: new Map() };
+  return { files: new Map(), images: new Map(), previewAnnotations: new Map() };
 }
 
 describe("reconcileAttachmentContextReferences", () => {
   it("restores file bytes after deleting and undoing its chip", () => {
     const retained = retention();
     const removed = reconcileAttachmentContextReferences({
+      previousContextIds: new Set(),
       referencedContextIds: new Set(),
       files: [file],
       images: [],
@@ -65,6 +67,7 @@ describe("reconcileAttachmentContextReferences", () => {
     expect(removed.filesToRemove).toEqual(["file-1"]);
 
     const restored = reconcileAttachmentContextReferences({
+      previousContextIds: new Set(),
       referencedContextIds: new Set([fileContextReference(file).contextId]),
       files: [],
       images: [],
@@ -89,9 +92,29 @@ describe("reconcileAttachmentContextReferences", () => {
     ]);
   });
 
+  it("takes a picture out with its chip, and undo brings both back", () => {
+    const retained = retention();
+    const chip = imageContextReference(image).contextId;
+    const change = (previous: string[], referenced: string[], images = [image]) =>
+      reconcileAttachmentContextReferences({
+        previousContextIds: new Set(previous),
+        referencedContextIds: new Set(referenced),
+        files: [],
+        images,
+        previewAnnotations: [],
+        retained,
+      });
+    expect(change([chip], []).imagesToRemove).toEqual([image.id]);
+    expect(change([], [chip], []).imagesToRestore).toEqual([image]);
+    // One of two chips for the same picture, or a picture that never had one, removes nothing.
+    expect(change([chip], [chip]).imagesToRemove).toEqual([]);
+    expect(change([], [])).toMatchObject({ imagesToRemove: [], imagesToRestore: [] });
+  });
+
   it("restores an annotation and its screenshot attachment after undo", () => {
     const retained = retention();
     const removed = reconcileAttachmentContextReferences({
+      previousContextIds: new Set(),
       referencedContextIds: new Set(),
       files: [],
       images: [image],
@@ -101,6 +124,7 @@ describe("reconcileAttachmentContextReferences", () => {
     expect(removed.annotationIdsToRemove).toEqual(["annotation-1"]);
 
     const restored = reconcileAttachmentContextReferences({
+      previousContextIds: new Set(),
       referencedContextIds: new Set([previewAnnotationContextId(annotation.id)]),
       files: [],
       images: [],

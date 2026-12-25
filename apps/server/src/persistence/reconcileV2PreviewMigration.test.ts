@@ -52,6 +52,7 @@ describe("V2 preview upgrade", () => {
         [69, "BigChatLookups"],
         [70, "ScheduleQuietRuns"],
         [71, "DropUnusedIndexes"],
+        [72, "LongChatIndexes"],
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(yield* sql`SELECT * FROM orchestration_v2_legacy_imports`, imports);
@@ -146,6 +147,7 @@ describe("V2 preview upgrade", () => {
         [69, "BigChatLookups"],
         [70, "ScheduleQuietRuns"],
         [71, "DropUnusedIndexes"],
+        [72, "LongChatIndexes"],
       ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );

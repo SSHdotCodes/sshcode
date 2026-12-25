@@ -51,7 +51,7 @@ export interface ConnectionRecovery {
   /** The one cause, as the notice's headline. */
   readonly title: string;
   /** Label for the surface's retry callback; null when the next step is waiting or outside the app. */
-  readonly action: "Retry now" | "Reconnect" | null;
+  readonly action: "Try again" | "Reconnect" | null;
   /** The raw failure or update guidance, for a secondary line or an existing disclosure. */
   readonly detail: string | null;
 }
@@ -86,12 +86,12 @@ export function connectionRecovery(
         : {
             kind: "reconnecting",
             title: `Can't reach ${environmentLabel}. Retrying…`,
-            action: "Retry now",
+            action: "Try again",
             detail: connection.error,
           };
     case "offline":
       // A manual retry ignores the device's offline signal, which can be wrong on VPNs.
-      return { kind: "offline", title: "You're offline", action: "Retry now", detail: null };
+      return { kind: "offline", title: "You're offline", action: "Try again", detail: null };
     case "available":
       return {
         kind: "offline",

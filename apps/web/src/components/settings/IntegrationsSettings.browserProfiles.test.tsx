@@ -1,0 +1,212 @@
+// @vitest-environment jsdom
+import { type BrowserProfile, DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
+import { act, type ReactNode, useSyncExternalStore } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+
+const h = vi.hoisted(() => ({
+  clearServer: vi.fn(),
+  clearCookies: vi.fn(),
+  clearCache: vi.fn(),
+  serverBrowsers: [] as ReadonlyArray<string>,
+  settings: {} as Record<string, unknown>,
+  settingsListeners: new Set<() => void>(),
+  toast: vi.fn(),
+  update: vi.fn(),
+}));
+vi.mock("../ui/toast", () => ({ toastManager: { add: h.toast } }));
+vi.mock("../../env", () => ({ isElectron: true }));
+vi.mock("../preview/previewBridge", () => ({
+  previewBridge: {
+    clearCookies: h.clearCookies,
+    clearCache: h.clearCache,
+    listBrowserImportSources: async () => [],
+  },
+}));
+vi.mock("../../state/environments", () => ({
+  useEnvironments: () => ({
+    environments: [
+      { environmentId: "mac", label: "MacBook" },
+      { environmentId: "tower", label: "Tower" },
+    ],
+    isReady: true,
+  }),
+  usePrimaryEnvironment: () => null,
+  usePrimaryEnvironmentId: () => null,
+}));
+vi.mock("../../state/entities", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../state/entities")>()),
+  useServerConfigs: () =>
+    new Map(
+      h.serverBrowsers.map((id) => [
+        id,
+        { environment: { capabilities: { serverBrowser: true } } },
+      ]),
+    ),
+}));
+vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => h.clearServer }));
+vi.mock("../../hooks/useSettings", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../hooks/useSettings")>()),
+  getClientSettings: () => h.settings,
+  useClientSettings: (selector?: (settings: unknown) => unknown) => {
+    const settings = useSyncExternalStore(
+      (listener) => {
+        h.settingsListeners.add(listener);
+        return () => h.settingsListeners.delete(listener);
+      },
+      () => h.settings,
+    );
+    return selector ? selector(settings) : settings;
+  },
+  useClientSettingsHydrated: () => true,
+  usePrimarySettingsAvailable: () => true,
+  useUpdatePrimarySettings: () => h.update,
+}));
+vi.mock("./settingsLayout", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./settingsLayout")>()),
+  SettingsPageContainer: ({ children }: { children: ReactNode }) => children,
+}));
+vi.mock("./ProjectDefaultsSettings", () => ({ AgentBrowserAccessRow: () => null }));
+vi.mock("./SettingsScopeContext", () => ({
+  useSettingsScope: () => ({
+    scope: { kind: "all", environmentIds: [] },
+    search: {},
+    environment: null,
+    environments: [],
+    target: null,
+    connectedEnvironments: [],
+    targets: [],
+  }),
+  useOptionalSettingsScope: () => null,
+}));
+
+import { IntegrationsSettingsPanel } from "./IntegrationsSettings";
+
+const work: BrowserProfile = { id: "profile-work", name: "Work", kind: "persistent" };
+
+let root: Root;
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  Element.prototype.getAnimations = () => [];
+  h.settings = { ...DEFAULT_CLIENT_SETTINGS, browserProfiles: [work] };
+  h.serverBrowsers = [];
+  h.clearServer.mockReset().mockResolvedValue(AsyncResult.success(undefined));
+  h.clearCookies.mockReset().mockResolvedValue(undefined);
+  h.clearCache.mockReset().mockResolvedValue(undefined);
+  h.toast.mockReset();
+  h.update.mockReset();
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+});
+afterEach(async () => {
+  await act(async () => root.unmount());
+  document.body.replaceChildren();
+  vi.unstubAllGlobals();
+});
+
+const press = (role: string, text: string) =>
+  act(async () =>
+    [...document.querySelectorAll<HTMLElement>(role)]
+      .find((element) => element.textContent === text)!
+      .click(),
+  );
+async function choose(item: string) {
+  await act(async () => root.render(<IntegrationsSettingsPanel />));
+  await act(async () =>
+    document.querySelector<HTMLElement>('[aria-label="Work options"]')!.click(),
+  );
+  await press('[role="menuitem"]', item);
+}
+const dialog = () => document.querySelector('[role="alertdialog"]')?.textContent;
+
+it("asks before it signs a profile out of its sites", async () => {
+  await choose("Clear cookies and cache");
+  expect(h.clearCookies).not.toHaveBeenCalled();
+  expect(dialog()).toContain("Clear “Work”’s cookies and cache?");
+  expect(dialog()).not.toContain("Server browser tabs");
+
+  await press("button", "Clear data");
+  expect(h.clearCookies.mock.calls).toEqual([
+    ["mac", "profile-work"],
+    ["tower", "profile-work"],
+  ]);
+});
+
+it("says that open server browser tabs close", async () => {
+  h.serverBrowsers = ["tower"];
+  await choose("Clear cookies and cache");
+  expect(dialog()).toContain(
+    "You are signed out of its sites. Server browser tabs open in this profile close now.",
+  );
+});
+
+it("names the computer whose copy could not be cleared, and why", async () => {
+  h.serverBrowsers = ["mac", "tower"];
+  h.clearServer.mockImplementation(async ({ environmentId }: { environmentId: string }) =>
+    environmentId === "tower"
+      ? AsyncResult.failure(Cause.fail(new Error("The browser did not answer.")))
+      : AsyncResult.success(undefined),
+  );
+  await choose("Clear cookies and cache");
+  await press("button", "Clear data");
+  expect(h.toast).toHaveBeenCalledWith({
+    type: "error",
+    title: "Could not clear Work's data",
+    description: "Tower: The browser did not answer.",
+  });
+});
+
+it("says which computer keeps a profile from being removed", async () => {
+  h.serverBrowsers = ["tower"];
+  h.clearServer.mockResolvedValue(
+    AsyncResult.failure(Cause.fail(new Error("Tower is not connected."))),
+  );
+  await choose("Remove profile and data");
+  await press("button", "Remove profile");
+  expect(dialog()).toContain("Profile data could not be deleted. Tower is not connected.");
+  expect(h.update).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["Clear cookies and cache", "Clear “Work”’s cookies and cache?"],
+  ["Remove profile and data", "Remove “Work”?"],
+])("keeps the profile's name while the %s question fades out", async (item, question) => {
+  await choose(item);
+  Element.prototype.getAnimations = () => [
+    { finished: new Promise<Animation>(() => undefined) } as Animation,
+  ];
+  await press("button", "Cancel");
+  expect(dialog()).toContain(question);
+});
+
+it("a default size over the limit becomes the nearest one allowed, not the old one", async () => {
+  h.settings.browserDefaultViewport = { _tag: "freeform", width: 1280, height: 2400 };
+  h.update.mockImplementation((patch: object) => {
+    h.settings = { ...h.settings, ...patch };
+    for (const listener of h.settingsListeners) listener();
+  });
+  const type = async (side: "width" | "height", text: string) => {
+    const field = document.querySelector<HTMLInputElement>(
+      `[aria-label="Default viewport ${side}"]`,
+    )!;
+    await act(async () => {
+      field.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, text);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => field.blur());
+    return field.value;
+  };
+  await act(async () => root.render(<IntegrationsSettingsPanel />));
+  // 3840 on a side and 3840 × 2160 pixels in all are the most.
+  expect(await type("width", "3840")).toBe("3456");
+  expect(h.settings.browserDefaultViewport).toEqual({
+    _tag: "freeform",
+    width: 3456,
+    height: 2400,
+  });
+  expect(await type("width", "3840")).toBe("3456");
+  expect(await type("height", "5")).toBe("240");
+  expect(await type("width", "9000")).toBe("3840");
+});

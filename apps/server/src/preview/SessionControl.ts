@@ -19,7 +19,7 @@ export class SessionControl {
   private pending: Promise<void> = Promise.resolve();
   private owner: string | null = null;
   private epoch = 0;
-  private closed = false;
+  private closed: Error | null = null;
 
   constructor(agentId: string | null, onGenerationChange: () => void = () => {}) {
     this.agentId = agentId;
@@ -53,7 +53,7 @@ export class SessionControl {
   }
 
   private assertOpen() {
-    if (this.closed) throw new BrowserControlInterrupted("This browser tab is closed.", "closed");
+    if (this.closed) throw this.closed;
   }
 
   private changeOwner(owner: string | null) {
@@ -148,9 +148,12 @@ export class SessionControl {
     if (!this.closed && this.owner === viewerId) await this.release(viewerId, afterDrain);
   }
 
-  async close() {
+  /** Everything still in line, and anything asked later, fails with the reason. */
+  async close(
+    reason: Error = new BrowserControlInterrupted("This browser tab is closed.", "closed"),
+  ) {
     if (!this.closed) {
-      this.closed = true;
+      this.closed = reason;
       this.changeOwner(null);
     }
     await this.tail;

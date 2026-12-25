@@ -4,7 +4,7 @@ import { act, useLayoutEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-const fixture = vi.hoisted(() => ({ pending: true }));
+const fixture = vi.hoisted(() => ({ pending: true, keepUserInputOpen: vi.fn() }));
 vi.mock("./pending-sends", async () => {
   const { Atom } = await import("effect/reactivity");
   return {
@@ -35,6 +35,7 @@ vi.mock("./entities", () => ({
           environment: {
             capabilities: {
               questionAttachments: true,
+              questionKeepOpen: true,
               attachmentUploads: true,
               fileAttachments: { maxUploadBytes: 20_000_000 },
             },
@@ -44,8 +45,12 @@ vi.mock("./entities", () => ({
     ]),
 }));
 vi.mock("./session", () => ({ readEnvironmentScope: () => true }));
-vi.mock("./threads", () => ({ threadEnvironment: {} }));
-vi.mock("./use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
+vi.mock("./threads", () => ({
+  threadEnvironment: { keepUserInputOpen: fixture.keepUserInputOpen },
+}));
+vi.mock("./use-atom-command", () => ({
+  useAtomCommand: (command: unknown) => command ?? vi.fn(),
+}));
 vi.mock("./use-thread-selection", () => {
   const selectedThread = { environmentId: "environment-1", id: "thread-1" };
   return { useThreadSelection: () => ({ selectedThread }) };
@@ -244,6 +249,33 @@ describe("question attachment submission readiness", () => {
     );
     expect(probe.host.textContent).toBe("Yes");
     expect(probe.requests().activePendingUserInputDrafts.second?.customAnswer).toBe("Yes");
+  });
+
+  it("keeps a waiting card open while the user works on it, at most every two minutes", () => {
+    vi.useFakeTimers({ now: Date.parse("2026-09-08T00:01:00Z"), toFake: ["Date"] });
+    try {
+      fixture.keepUserInputOpen.mockClear();
+      const probe = mountRequests();
+      const type = (text: string) =>
+        act(() =>
+          probe
+            .requests()
+            .onChangeUserInputCustomAnswer(RuntimeRequestId.make("request-1"), "first", text),
+        );
+      type("Y");
+      expect(fixture.keepUserInputOpen).not.toHaveBeenCalled();
+      vi.setSystemTime(Date.parse("2026-09-08T00:09:00Z"));
+      type("Ye");
+      type("Yes");
+      expect(fixture.keepUserInputOpen.mock.calls).toEqual([
+        [{ environmentId, input: { threadId: "thread-1", requestId: "request-1" } }],
+      ]);
+      vi.setSystemTime(Date.parse("2026-09-08T00:11:00Z"));
+      type("Yes!");
+      expect(fixture.keepUserInputOpen).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("clears a late attachment draft for a closed question only in this thread", () => {

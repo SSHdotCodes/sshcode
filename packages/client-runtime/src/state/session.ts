@@ -93,6 +93,9 @@ export function sessionLookupFailed(
   return result._tag === "Failure" && !isSessionRejection(result.cause);
 }
 
+/** Why an action is off while the host has not said what this client may do: not a refusal. */
+export const NO_SCOPE_ANSWER_MESSAGE = "No answer from this computer yet. Try again in a moment.";
+
 function isSessionRejection(cause: Cause.Cause<unknown>): boolean {
   const error = Option.getOrNull(Cause.findErrorOption(cause));
   if (error instanceof RemoteEnvironmentAuthUndeclaredStatusError) {

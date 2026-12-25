@@ -307,10 +307,31 @@ it.layer(layerTest)("CodexDriver", (it) => {
           lockKey: "codex-native",
           env: { CODEX_HOME: sharedHome },
         });
+        // Signing in without its folder would replace the first account's login instead.
+        expect(instance.signInCommand).toBe(`CODEX_HOME=${shadowHome} codex login`);
       }).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
         Effect.scoped,
       ),
+  );
+
+  it.effect("writes the same texts when signed in through SSHCode", () =>
+    Effect.gen(function* () {
+      const [existing, managed] = yield* Effect.forEach(
+        ["existing", "managed"] as const,
+        (setupMode) =>
+          CodexDriver.create({
+            instanceId: ProviderInstanceId.make(`codex-texts-${setupMode}`),
+            displayName: "Codex test",
+            enabled: false,
+            environment: [],
+            config: { ...CodexDriver.defaultConfig(), setupMode },
+          }),
+      );
+      expect(Object.keys(managed!.textGeneration).toSorted()).toEqual(
+        Object.keys(existing!.textGeneration).toSorted(),
+      );
+    }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn), Effect.scoped),
   );
 
   it.effect("stays manual-only when the configured executable does not exist", () =>
@@ -613,19 +634,19 @@ it.layer(layerTest)("CodexDriver", (it) => {
             'const fs = require("node:fs");',
             'const readline = require("node:readline");',
             `fs.appendFileSync(${JSON.stringify(countFile)}, "1\\n");`,
-            'const rl = readline.createInterface({ input: process.stdin });',
+            "const rl = readline.createInterface({ input: process.stdin });",
             'rl.on("line", (line) => {',
-            '  if (!line.trim()) return;',
-            '  const req = JSON.parse(line);',
-            '  if (req.id === undefined) return;',
-            '  let result = {};',
+            "  if (!line.trim()) return;",
+            "  const req = JSON.parse(line);",
+            "  if (req.id === undefined) return;",
+            "  let result = {};",
             '  if (req.method === "initialize") result = { userAgent: "codex/0.153.4", codexHome: process.env.CODEX_HOME || "", platformFamily: "unix", platformOs: "macos" };',
             '  else if (req.method === "account/read") result = { account: { type: "apiKey" }, requiresOpenaiAuth: false };',
             '  else if (req.method === "model/list") result = { data: [], nextCursor: null };',
             '  else if (req.method === "skills/list") result = { data: [] };',
             '  else if (req.method === "config/read") result = { config: {}, origins: {} };',
             '  process.stdout.write(JSON.stringify({ id: req.id, result }) + "\\n");',
-            '});',
+            "});",
           ].join("\n") + "\n",
         );
         yield* fs.chmod(binPath, 0o755);
@@ -680,6 +701,81 @@ it.layer(layerTest)("CodexDriver", (it) => {
         yield* instance.invalidateCaches!;
         yield* instance.snapshot.refreshBackground!;
         expect(yield* readSpawns()).toBe(afterFirst + 3);
+      }).pipe(Effect.scoped),
+    { skip: windowsHost },
+  );
+
+  it.effect(
+    "notices new settings in the folder CODEX_HOME names",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-stat-home-" });
+        const binPath = NodePath.join(tempDir, "codex");
+        const homePath = NodePath.join(tempDir, "codex-home");
+        const countFile = NodePath.join(tempDir, "spawns.log");
+        yield* fs.makeDirectory(homePath, { recursive: true });
+        yield* fs.writeFileString(
+          binPath,
+          [
+            `#!${process.execPath}`,
+            'const fs = require("node:fs");',
+            'const readline = require("node:readline");',
+            `fs.appendFileSync(${JSON.stringify(countFile)}, "1\\n");`,
+            "const rl = readline.createInterface({ input: process.stdin });",
+            'rl.on("line", (line) => {',
+            "  if (!line.trim()) return;",
+            "  const req = JSON.parse(line);",
+            "  if (req.id === undefined) return;",
+            "  let result = {};",
+            '  if (req.method === "initialize") result = { userAgent: "codex/0.153.4", codexHome: process.env.CODEX_HOME || "", platformFamily: "unix", platformOs: "macos" };',
+            '  else if (req.method === "account/read") result = { account: { type: "apiKey" }, requiresOpenaiAuth: false };',
+            '  else if (req.method === "model/list") result = { data: [], nextCursor: null };',
+            '  else if (req.method === "skills/list") result = { data: [] };',
+            '  else if (req.method === "config/read") result = { config: {}, origins: {} };',
+            '  process.stdout.write(JSON.stringify({ id: req.id, result }) + "\\n");',
+            "});",
+          ].join("\n") + "\n",
+        );
+        yield* fs.chmod(binPath, 0o755);
+        yield* fs.writeFileString(
+          NodePath.join(homePath, "auth.json"),
+          JSON.stringify({ OPENAI_API_KEY: "sk-test-1" }),
+        );
+        yield* fs.writeFileString(NodePath.join(homePath, "config.toml"), 'model = "gpt-5.4"\n');
+
+        const readSpawns = () =>
+          fs.readFileString(countFile).pipe(
+            Effect.map((text) => text.trim().split("\n").filter(Boolean).length),
+            Effect.orElseSucceed(() => 0),
+          );
+
+        const instance = yield* CodexDriver.create({
+          instanceId: ProviderInstanceId.make("codex-stat-home"),
+          displayName: "Codex stat home",
+          enabled: true,
+          environment: [{ name: "CODEX_HOME", value: homePath, sensitive: false }],
+          config: {
+            ...CodexDriver.defaultConfig(),
+            binaryPath: binPath,
+          },
+        });
+
+        // Wait for initial check to finish via refreshBackground (joins/runs once).
+        const first = yield* instance.snapshot.refreshBackground!;
+        expect(first.status).toBe("ready");
+        const afterFirst = yield* readSpawns();
+        expect(afterFirst).toBeGreaterThanOrEqual(1);
+
+        yield* instance.snapshot.refreshBackground!;
+        expect(yield* readSpawns()).toBe(afterFirst);
+
+        yield* fs.writeFileString(
+          NodePath.join(homePath, "config.toml"),
+          'model = "gpt-5.4-new"\n',
+        );
+        yield* instance.snapshot.refreshBackground!;
+        expect(yield* readSpawns()).toBe(afterFirst + 1);
       }).pipe(Effect.scoped),
     { skip: windowsHost },
   );

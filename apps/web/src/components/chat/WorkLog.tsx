@@ -69,13 +69,14 @@ function WorkLogLine({
   wrapLabel,
   hover,
   className,
+  ...lineProps
 }: RowContent & {
   /** The element whose hover brightens the label, when the row is interactive. */
   hover: "row" | "line" | null;
-  className?: string | undefined;
-}) {
+} & ComponentProps<"div">) {
   return (
     <div
+      {...lineProps}
       className={cn(
         "flex min-h-6 min-w-0 gap-1.5 text-sm leading-relaxed select-none [&_*]:select-none",
         wrapLabel ? "items-start" : "items-center",
@@ -160,6 +161,8 @@ export function WorkLogButton({
 /**
  * Div-based disclosure supports selectable detail and nested actions in an entry.
  * Hover and press paint only the line, so reading or selecting open detail stays still.
+ * The line alone is the control, too: a screen reader reads what is inside a button only as
+ * its label, so the detail stands beside it.
  */
 export function WorkLogRow({
   icon,
@@ -167,19 +170,31 @@ export function WorkLogRow({
   trailing,
   wrapLabel = false,
   children,
+  role,
+  tabIndex,
+  onClick,
+  onKeyDown,
+  "aria-label": ariaLabel,
+  "aria-expanded": ariaExpanded,
   ...rowProps
 }: RowContent & Omit<ComponentProps<"div">, "className" | "style">) {
-  const interactive = rowProps.onClick !== undefined;
+  const interactive = onClick !== undefined;
   const frameClassName = useLineFrameClassName();
   return (
-    <div {...rowProps} className={cn(rowClassName, interactive && focusClassName)}>
+    <div {...rowProps} className={rowClassName}>
       <WorkLogLine
+        role={role}
+        tabIndex={tabIndex}
+        onClick={onClick}
+        onKeyDown={onKeyDown}
+        aria-label={ariaLabel}
+        aria-expanded={ariaExpanded}
         icon={icon}
         label={label}
         trailing={trailing}
         wrapLabel={wrapLabel}
         hover={interactive ? "line" : null}
-        className={cn(frameClassName, interactive && pressClassName)}
+        className={cn(frameClassName, interactive && [focusClassName, pressClassName])}
       />
       {/* Detail keeps the row's inset, so it lines up with the label column. */}
       {Children.toArray(children).length > 0 ? <div className="px-1">{children}</div> : null}

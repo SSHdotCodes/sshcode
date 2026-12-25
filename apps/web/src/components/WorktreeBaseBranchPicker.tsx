@@ -2,6 +2,7 @@ import type { EnvironmentId } from "@t3tools/contracts";
 import { ChevronDownIcon, GitBranchIcon } from "lucide-react";
 import { useDeferredValue, useMemo, useState } from "react";
 
+import { usePrivacyLabel } from "../hooks/usePrivacyMode";
 import { usePaginatedBranches } from "../state/queries";
 import { useEnvironmentQuery } from "../state/query";
 import { vcsEnvironment } from "../state/vcs";
@@ -59,21 +60,23 @@ export function WorktreeBaseBranchPicker({
     resolvedActiveBranchIsRemote: selectedRef ? selectedRef.isRemote === true : null,
     startFromOrigin,
   });
+  const shownLabel = usePrivacyLabel()("Branch", value, label);
   const branchByName = useMemo(
     () => new Map(branches.refs.map((branch) => [branch.name, branch])),
     [branches.refs],
   );
   const items = [...branchByName.keys()];
+  const isLoading = query.trim() !== deferredQuery || (branches.isPending && !branches.data);
   const hasNextPage = branches.data?.nextCursor != null;
   const statusText =
-    branches.error ??
-    (branches.isPending && branches.data === null
+    branches.isPending && branches.data === null
       ? "Loading branches…"
       : branches.isFetchingNextPage
         ? "Loading more branches…"
-        : hasNextPage
-          ? `Showing ${branches.refs.length} of ${branches.data?.totalCount} refs`
-          : null);
+        : (branches.error ??
+          (hasNextPage
+            ? `Showing ${branches.refs.length} of ${branches.data?.totalCount} refs`
+            : null));
   const handleOpenChange = (next: boolean) => {
     setOpen(next);
     if (!next) setQuery("");
@@ -85,6 +88,7 @@ export function WorktreeBaseBranchPicker({
       value={value || null}
       query={query}
       resultsQuery={deferredQuery}
+      isLoading={isLoading}
       onQueryChange={setQuery}
       open={open && !disabled}
       onOpenChange={handleOpenChange}
@@ -120,7 +124,7 @@ export function WorktreeBaseBranchPicker({
         className="w-full justify-between "
       >
         <GitBranchIcon className="size-3.5 shrink-0 text-muted-foreground" />
-        <MiddleTruncate value={label} className="flex-1 text-left" />
+        <MiddleTruncate value={value ? shownLabel : label} className="flex-1 text-left" />
         <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
       </ComboboxTrigger>
     </BranchPicker>

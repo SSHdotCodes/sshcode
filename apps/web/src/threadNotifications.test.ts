@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("./assets/notification-completion.mp3", () => ({ default: "completion.mp3" }));
 vi.mock("./assets/notification-input.mp3", () => ({ default: "input.mp3" }));
@@ -30,5 +30,72 @@ describe("notificationSoundPlays", () => {
         expect(
           notificationSoundPlays({ notificationMode, notificationSoundEvents: "all" }, kind),
         ).toBe(false);
+  });
+});
+
+describe("playNotificationSound", () => {
+  const played: string[] = [];
+  let allowed = true;
+  let now = 0;
+
+  class FakeAudioContext {
+    state = allowed ? "running" : "suspended";
+    destination = {};
+    // A browser keeps this waiting until the first click.
+    resume = () => (allowed ? Promise.resolve() : new Promise<void>(() => {}));
+    decodeAudioData = async (url: string) => url;
+    createBufferSource = () => {
+      const source = {
+        buffer: "",
+        connect: () => {},
+        start: () => played.push(source.buffer.replace(".mp3", "")),
+      };
+      return source;
+    };
+  }
+
+  beforeEach(() => {
+    played.length = 0;
+    allowed = true;
+    now = 0;
+    vi.resetModules();
+    vi.stubGlobal("window", { desktopBridge: {} });
+    vi.stubGlobal("AudioContext", FakeAudioContext);
+    vi.stubGlobal("performance", { now: () => now });
+    vi.stubGlobal("fetch", async (url: string) => ({ arrayBuffer: async () => url }));
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("is heard in the desktop app before anybody clicked, as after a restart", async () => {
+    const { playNotificationSound } = await import("./threadNotifications");
+    await playNotificationSound("input", () => true);
+    expect(played).toEqual(["input"]);
+  });
+
+  it("stays silent in a browser until the first click", async () => {
+    vi.stubGlobal("window", {});
+    allowed = false;
+    const { playNotificationSound, unlockNotificationAudio } =
+      await import("./threadNotifications");
+    await playNotificationSound("input", () => true);
+    expect(played).toEqual([]);
+    allowed = true;
+    unlockNotificationAudio();
+    await playNotificationSound("input", () => true);
+    expect(played).toEqual(["input"]);
+  });
+
+  it("makes one sound for chats that finish together, and lets a question through", async () => {
+    const { playNotificationSound } = await import("./threadNotifications");
+    await Promise.all(
+      Array.from({ length: 40 }, () => playNotificationSound("completion", () => true)),
+    );
+    expect(played).toEqual(["completion"]);
+    await Promise.all(Array.from({ length: 5 }, () => playNotificationSound("input", () => true)));
+    await playNotificationSound("completion", () => true);
+    expect(played).toEqual(["completion", "input"]);
+    now = 1_000;
+    await playNotificationSound("completion", () => true);
+    expect(played).toEqual(["completion", "input", "completion"]);
   });
 });

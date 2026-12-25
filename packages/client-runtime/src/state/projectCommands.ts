@@ -21,11 +21,13 @@ import {
 } from "../rpc/client.ts";
 import { sendWithSocketRecovery } from "../rpc/pendingSend.ts";
 import type { EnvironmentProject } from "./models.ts";
+import { createCommandPermissions } from "./commandPermissions.ts";
 import {
   createAtomCommandScheduler,
   createEnvironmentCommand,
   createEnvironmentRpcCommand,
   createEnvironmentRpcQueryAtomFamily,
+  provideRpcPermissions,
 } from "./runtime.ts";
 import {
   type CreateProjectInput,
@@ -47,6 +49,8 @@ export type {
 
 export interface OptimisticProjectFile {
   readonly data: ProjectReadFileResult;
+  /** The file on disk that `data` was edited from, as this client last read or wrote it. */
+  readonly base?: ProjectReadFileResult | undefined;
   readonly confirmedAgainst: object | null | undefined;
 }
 
@@ -77,7 +81,7 @@ export class ScratchProjectNotLoadedError extends Schema.TaggedError<ScratchProj
   { projectId: ProjectId },
 ) {
   override get message(): string {
-    return "The folder for threads without a project has not reached this device yet. Try again.";
+    return "The folder for chats without a project has not reached this device yet. Try again.";
   }
 }
 
@@ -101,6 +105,38 @@ export function createProjectEnvironmentAtoms<R, E>(
     key: ({ environmentId, input }: { environmentId: string; input: { projectId: string } }) =>
       JSON.stringify([environmentId, input.projectId]),
   };
+  const openScratchPermissions = createCommandPermissions(
+    runtime,
+    WS_METHODS.projectsEnsureScratch,
+  );
+  const openScratchCommand = createEnvironmentCommand(runtime, {
+    label: "environment-data:projects:open-scratch",
+    execute: (
+      input: EnvironmentRpcInput<typeof WS_METHODS.projectsEnsureScratch>,
+      registry,
+      environmentId,
+    ) =>
+      openScratchPermissions.authorize(registry, environmentId, input).pipe(
+        Effect.andThen(() => requestGuarded(WS_METHODS.projectsEnsureScratch, input)),
+        provideRpcPermissions(runtime, registry),
+        Effect.flatMap(({ projectId }) =>
+          AtomRegistry.toStream(registry, options.projectAtom({ environmentId, projectId })).pipe(
+            Stream.filter(Predicate.isNotNull),
+            Stream.runHead,
+            Effect.timeoutOption("10 seconds"),
+            Effect.map(Option.flatten),
+            Effect.flatMap(
+              Option.match({
+                onSome: Effect.succeed,
+                onNone: () => Effect.fail(new ScratchProjectNotLoadedError({ projectId })),
+              }),
+            ),
+          ),
+        ),
+      ),
+    scheduler: projectScheduler,
+    concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+  });
   return {
     fileMetadata: fileMetadata.metadata,
     fileMetadataThread: fileMetadata.retainThread,
@@ -172,32 +208,11 @@ export function createProjectEnvironmentAtoms<R, E>(
     }),
     // Finds or creates the environment's Scratch project and resolves once the
     // project is in the client store, since drafts key off its stored path.
-    openScratch: createEnvironmentCommand(runtime, {
-      label: "environment-data:projects:open-scratch",
-      execute: (
-        input: EnvironmentRpcInput<typeof WS_METHODS.projectsEnsureScratch>,
-        registry,
-        environmentId,
-      ) =>
-        request(WS_METHODS.projectsEnsureScratch, input).pipe(
-          Effect.flatMap(({ projectId }) =>
-            AtomRegistry.toStream(registry, options.projectAtom({ environmentId, projectId })).pipe(
-              Stream.filter(Predicate.isNotNull),
-              Stream.runHead,
-              Effect.timeoutOption("10 seconds"),
-              Effect.map(Option.flatten),
-              Effect.flatMap(
-                Option.match({
-                  onSome: Effect.succeed,
-                  onNone: () => Effect.fail(new ScratchProjectNotLoadedError({ projectId })),
-                }),
-              ),
-            ),
-          ),
-        ),
-      scheduler: projectScheduler,
-      concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
-    }),
+    openScratch: {
+      ...openScratchCommand,
+      requiredScopes: openScratchPermissions.requiredScopes,
+      permissionAtom: openScratchPermissions.permissionAtom,
+    },
     // Makes a new folder and repository from just a name, then the project.
     createNew: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:projects:create-new",

@@ -330,7 +330,7 @@ it.layer(NodeServices.layer)("AntigravityAuth", (it) => {
         const failed = yield* phase(harness.auth, "failed");
         assert.equal(
           failed.message,
-          "Antigravity authenticated, but could not initialize a session or load models.",
+          "Antigravity is signed in, but it could not start a chat or list its models. Try again.",
         );
         assert.isNull(failed.authorizationUrl);
         assert.deepEqual(harness.catalog(), ["previous-account-model"]);

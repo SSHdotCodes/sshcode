@@ -108,6 +108,38 @@ it("lists usable families without adding contenders and labels their current rel
   );
 });
 
+it("lists a current line whose id names no version, and still hides older ones", () => {
+  const named = (models: Record<string, string>) => ({
+    models: Object.entries(models).map(([slug, name]) => ({
+      slug,
+      name,
+      isCustom: false,
+      capabilities: null,
+    })),
+  });
+  const providers = [
+    provider(
+      "antigravity",
+      [],
+      named({ "gemini-4-neon": "Gemini 4 Neon", "gemini-helium": "Gemini Helium" }),
+    ),
+    provider(
+      "claudeAgent",
+      [],
+      named({ opus: "Claude Opus 5.6", "claude-sonnet-5-6": "Claude Sonnet 5.6" }),
+    ),
+    provider("codex", [], named({ "gpt-6.3-astra": "GPT-6.3 Astra", "gpt-latest": "GPT" })),
+  ];
+  const catalog = modelRankingCatalog(settingsFor(providers), providers);
+  expect(modelRankingRows(empty, catalog, providers).map((row) => row.entry.id)).toEqual([
+    "claude:opus",
+    "claude:sonnet",
+    "gemini:helium",
+    "gemini:neon",
+    "codex:astra",
+  ]);
+});
+
 it("keeps saved unavailable families behind show all and excludes settings-disabled providers", () => {
   const providers = [provider("codex", ["gpt-6.1-sol"])];
   const settings = {

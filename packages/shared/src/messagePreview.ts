@@ -8,6 +8,14 @@ export const MESSAGE_PREVIEW_SCAN_CHARS = 400;
 /** A phone row shows about 50 characters; the rest is room for wider lists. */
 export const MESSAGE_PREVIEW_MAX_CHARS = 120;
 
+const MARKDOWN_LINK = /!?\[((?:[^[\]]|\[[^[\]]*\])*)\]\((?:(?:[^()\n]|\([^()\n]*\))*\)|\S*$)/g;
+
+/**
+ * Links and pictures as their words alone. A name may hold brackets and an address parentheses
+ * in pairs, as app/(auth)/[id]/page.tsx does. An address may also go on past the end of what was read.
+ */
+export const linksAsWords = (markdown: string): string => markdown.replace(MARKDOWN_LINK, "$1");
+
 /** One plain line from a message's opening: markdown marks, code blocks and extra space removed. */
 export function messagePreviewLine(text: string): string | null {
   return messagePreviewExcerpt(text, MESSAGE_PREVIEW_MAX_CHARS);
@@ -35,11 +43,11 @@ export function messagePreviewExcerpt(text: string, maxChars: number): string | 
           .filter((cell) => cell !== "")
           .join(" · ")
       : trimmed;
-    const plain = row
-      .replace(/^(#{1,6}|>+|[-*+]|\d+[.)])\s+/, "")
-      .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-      .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    const plain = linksAsWords(row.replace(/^(#{1,6}|>+|[-*+]|\d+[.)])\s+/, ""))
       .replace(/\*\*|__|~~|`/g, "")
+      // *Slanted* and _slanted_ words, but not 2 * 3 or snake_case.
+      .replace(/(^|[\s("'“‘—])\*([^\s*]|[^\s*][^*]*[^\s*])\*(?![\w*])/g, "$1$2")
+      .replace(/(^|[\s("'“‘—])_([^\s_]|[^\s_][^_]*[^\s_])_(?!\w)/g, "$1$2")
       .replace(/\s+/g, " ")
       .trim();
     if (plain === "") continue;

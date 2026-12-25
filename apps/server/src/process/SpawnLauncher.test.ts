@@ -2,12 +2,14 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
+import type * as NodeNet from "node:net";
 import * as NodeStreamConsumers from "node:stream/consumers";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, layer } from "@effect/vitest";
 import { supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { processEnds } from "@t3tools/shared/testing/processEnds";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -138,6 +140,17 @@ layer(launching ? layerLauncher : Layer.empty, { excludeTestServices: true })(
       },
     );
 
+    it.skipIf(!launching)("has connections ready for the next processes", async () => {
+      const streams = (child: NodeChildProcess.ChildProcess) =>
+        [child.stdin, child.stdout, child.stderr].map((stream) => stream as NodeNet.Socket);
+      const start = () => SpawnLauncher.spawn("/usr/bin/true", [], {});
+      const first = start();
+      await NodeEvents.EventEmitter.once(first, "close");
+      const next = [start(), start(), start()];
+      expect(next.flatMap(streams).filter((socket) => socket.connecting)).toEqual([]);
+      await Promise.all(next.map((child) => NodeEvents.EventEmitter.once(child, "close")));
+    });
+
     it.skipIf(!launching)(
       "kills an aborted process and says so, as a native spawn does",
       async () => {
@@ -193,7 +206,14 @@ layer(launching ? layerLauncher : Layer.empty, { excludeTestServices: true })(
           ChildProcess.make("cat", [], { cwd: "/", env: { MARK: "1" }, extendEnv: true }),
         );
         expect(parentOf(Number(handle.pid))).toBe(SpawnLauncher.launcherPid());
-        const environment = NodeFS.readFileSync(`/proc/${handle.pid}/environ`, "utf8").split("\0");
+        let environment: Array<string> = [];
+        // Empty for a moment while `env` turns into `cat`.
+        yield* Effect.promise(() =>
+          until(() => {
+            environment = NodeFS.readFileSync(`/proc/${handle.pid}/environ`, "utf8").split("\0");
+            return environment.length > 1;
+          }),
+        );
         expect(environment).toContain("MARK=1");
         expect(environment).toContain(`PATH=${process.env.PATH}`);
         yield* Stream.run(Stream.encodeText(Stream.make("through")), handle.stdin);
@@ -217,7 +237,7 @@ layer(launching ? layerLauncher : Layer.empty, { excludeTestServices: true })(
             );
           }),
         );
-        expect(() => process.kill(grandchild, 0)).toThrow("ESRCH");
+        expect(yield* Effect.promise(() => processEnds(grandchild))).toBe(true);
       }).pipe(Effect.provide(wrapped)),
     );
 

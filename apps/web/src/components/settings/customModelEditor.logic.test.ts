@@ -19,6 +19,18 @@ const draft = (overrides: Partial<CustomModelDraft>): CustomModelDraft => ({
 });
 
 describe("customModelEditor.logic", () => {
+  it("keeps the context size and input types it has no control for", () => {
+    const facts = { contextWindow: 200_000, imageInput: true };
+    const optionDescriptors = [{ id: "fastMode", label: "Fast Mode", type: "boolean" as const }];
+    const renamed = (capabilities: ModelCapabilities) =>
+      definitionFromDraft({
+        ...draftFromDefinition({ slug: "x", name: "x", capabilities }),
+        name: "Renamed",
+      }).capabilities;
+    expect(renamed({ ...facts, optionDescriptors })).toEqual({ ...facts, optionDescriptors });
+    expect(renamed(facts)).toEqual(facts);
+  });
+
   it("round-trips a definition through the draft, marking the current value as default", () => {
     const definition = definitionFromDraft(
       draft({
@@ -69,6 +81,36 @@ describe("customModelEditor.logic", () => {
       false,
       true,
     ]);
+  });
+
+  it("keeps what an option copied from another model means to the app", () => {
+    const optionDescriptors = [
+      {
+        id: "thought",
+        label: "Thought",
+        type: "select",
+        role: "reasoning",
+        options: [{ id: "deep", label: "Deep" }],
+      },
+      {
+        id: "policy",
+        label: "Mode",
+        type: "select",
+        acpSessionMode: true,
+        options: [{ id: "ask", label: "Ask" }],
+      },
+      { id: "contributor", label: "Contributor", type: "boolean", trainsOnContent: true },
+    ] satisfies ModelCapabilities["optionDescriptors"];
+    const definition = definitionFromDraft(
+      draft({
+        descriptors: descriptorsFromCapabilities(
+          { optionDescriptors },
+          ProviderDriverKind.make("acpRegistry"),
+        ),
+      }),
+    );
+    expect(definition.capabilities?.optionDescriptors).toEqual(optionDescriptors);
+    expect(definitionFromDraft(draftFromDefinition(definition))).toEqual(definition);
   });
 
   it("preserves the current choice when it differs from the built-in default", () => {

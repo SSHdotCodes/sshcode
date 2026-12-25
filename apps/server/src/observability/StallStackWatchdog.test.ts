@@ -129,6 +129,64 @@ describe("makeCaptureGate", () => {
   });
 });
 
+describe("makeLookout", () => {
+  const { beatMs, checkMs, thresholdMs, maxPerHour } = StallStackWatchdog.defaultOptions;
+
+  // Plays both threads on one made-up clock. The main thread beats every beatMs,
+  // except that a block holds back every beat due while it lasts.
+  const play = (untilMs: number, block?: { readonly from: number; readonly to: number }) => {
+    const lookout = StallStackWatchdog.makeLookout(
+      StallStackWatchdog.makeCaptureGate(thresholdMs, maxPerHour),
+      thresholdMs,
+      checkMs,
+    );
+    const lastBeat = (now: number) => {
+      const beat = Math.floor(now / beatMs) * beatMs;
+      if (block === undefined || beat <= block.from || beat > block.to + beatMs) return beat;
+      return now >= block.to ? Math.max(block.to, beat) : Math.floor(block.from / beatMs) * beatMs;
+    };
+    const captures: Array<number> = [];
+    const resumed: Array<number> = [];
+    let looks = 0;
+    for (let now = 0; now < untilMs; looks++) {
+      const look = lookout(now, lastBeat(now), false);
+      if (look.capture) captures.push(now);
+      if (look.resumedAfterMs !== undefined) resumed.push(look.resumedAfterMs);
+      now += look.nextMs;
+    }
+    return { captures, resumed, looks };
+  };
+
+  it("wakes an idle machine less than twice a second, both threads together", () => {
+    const { captures, looks } = play(60_000);
+    expect(captures).toEqual([]);
+    // It was 120 beats and 240 looks.
+    expect(60_000 / beatMs + looks).toBeLessThan(105);
+  });
+
+  it("captures every block over 2 s before it ends, wherever it falls between two beats", () => {
+    for (let phase = 0; phase < beatMs; phase += 37) {
+      const block = { from: 10_000 + phase, to: 12_001 + phase };
+      const { captures, resumed } = play(30_000, block);
+      expect(captures).toHaveLength(1);
+      expect(captures[0]).toBeGreaterThanOrEqual(block.from + thresholdMs - beatMs);
+      expect(captures[0]).toBeLessThan(block.to);
+      expect(resumed).toHaveLength(1);
+      expect(resumed[0]).toBeGreaterThanOrEqual(2_001);
+      expect(resumed[0]).toBeLessThanOrEqual(2_001 + beatMs);
+    }
+  });
+
+  it("looks often only while a block lasts", () => {
+    const block = { from: 10_000, to: 20_000 };
+    const { captures, looks } = play(60_000, block);
+    expect(captures).toHaveLength(1);
+    expect(looks).toBeLessThan(40 + 10_000 / checkMs);
+  });
+});
+
+// Needs a process of its own: the inspector first goes through every loaded script, which takes
+// longer than the block when many test files were loaded before.
 // Real worker and inspector. Blocks are 1.5 s against a 0.5 s threshold, and
 // nothing asserts exact timing, so a loaded machine still captures.
 const fast: StallStackWatchdog.WatchdogOptions = {

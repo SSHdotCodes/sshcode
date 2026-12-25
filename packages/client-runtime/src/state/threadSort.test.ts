@@ -8,6 +8,7 @@ import {
   getLatestThreadForProject,
   getThreadSortTimestamp,
   holdOrderedItems,
+  joinHeldOrder,
   pinOrderKeyBetween,
   planPinnedMove,
   planPinnedReorder,
@@ -531,6 +532,23 @@ describe("holdOrderedItems", () => {
     expect(holdOrderedItems(["b", "a"], ["a", "gone", "b"], keyOf)).toEqual(["a", "b"]);
     expect(holdOrderedItems(["b", "a"], [], keyOf)).toEqual(["b", "a"]);
     expect(holdOrderedItems(["only"], ["other"], keyOf)).toEqual(["only"]);
+  });
+});
+
+describe("joinHeldOrder", () => {
+  it("holds rows that joined behind the row shown above them, and keeps the place of one that left", () => {
+    const held = ["a", "gone", "b"];
+    expect(joinHeldOrder(held, ["top", "a", "x", "y", "b", "end"])).toEqual([
+      "top",
+      "a",
+      "x",
+      "y",
+      "gone",
+      "b",
+      "end",
+    ]);
+    expect(joinHeldOrder([], ["a", "b"])).toEqual(["a", "b"]);
+    expect(joinHeldOrder(held, ["a", "b"])).toBe(held);
   });
 });
 

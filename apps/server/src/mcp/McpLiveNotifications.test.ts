@@ -66,6 +66,7 @@ import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
+import { setWorkflowsBetaEnabled } from "../workflows/workflowsBeta.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -819,6 +820,11 @@ it.effect("tracks live and startup catalogs as linked folders change", () =>
     expect(namesOf((yield* Effect.promise(() => client.listTools())).tools)).toContain(
       "device_screenshot",
     );
+
+    // Settings' switch for workflows decides about tools too.
+    yield* Effect.addFinalizer(() => Effect.sync(() => setWorkflowsBetaEnabled(false)));
+    setWorkflowsBetaEnabled(true);
+    yield* awaitChanged;
 
     const sink = yield* EventSink.EventSinkV2;
     const files = yield* ThreadLinkFiles.ThreadLinkFiles;

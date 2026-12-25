@@ -48,6 +48,9 @@ export function reduceClaudeRcEvent(state: ClaudeRcState, event: ClaudeRcEvent):
         phase: event.phase,
         working: event.working,
         message: event.message ?? null,
+        // Every connection starts with this and names what still waits. A prompt answered in the
+        // CLI while this one was away would stay, and its buttons could only fail.
+        permissions: event.phase === "connecting" ? [] : state.permissions,
       };
     case "item": {
       const index = state.items.findIndex((item) => item.id === event.item.id);

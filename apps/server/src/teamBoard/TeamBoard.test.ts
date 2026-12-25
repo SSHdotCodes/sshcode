@@ -583,6 +583,35 @@ it.effect("posts a decision about unclaimed files without a pin and names the cl
   }).pipe(Effect.provide(layer)),
 );
 
+it.effect("posts a decision that is too long for a pin without one, and says so", () =>
+  Effect.gen(function* () {
+    const board = yield* TeamBoard.TeamBoard;
+    yield* board.updateTeam(team);
+    const refused = yield* board
+      .postUser({ threadId: leadId, text: "漢".repeat(280), decision: true })
+      .pipe(Effect.flip);
+    expect(refused.message).toBe("This decision is too long to pin. Make it shorter.");
+    yield* claim(board, sol, "new.ts");
+    const long = { kind: "decision" as const, text: "a".repeat(480), files: ["new.ts"] };
+    const posted = yield* board.access(sol.threadId, { post: long });
+    expect(posted.notice).toBe("Posted without a pin: too long.");
+    const short = yield* board.access(sol.threadId, { post: { ...long, text: "Use one error" } });
+    const pin = short.posts.find((post) => post.pinned)!;
+    expect(pin.text).toBe("Use one error");
+    // One that would take the place of a pin leaves it there.
+    yield* board.access(sol.threadId, { post: long, replyTo: pin.id });
+    // Beside a pin, what is missing is room.
+    const full = yield* board
+      .access(sol.threadId, { post: { ...long, text: "b".repeat(400) } })
+      .pipe(Effect.flip);
+    expect(full.message).toContain("Pinned decisions are full.");
+    const seen = yield* board.access(neon.threadId, {});
+    expect(seen.posts.filter((post) => post.pinned).map(({ text }) => text)).toEqual([
+      "Use one error",
+    ]);
+  }).pipe(Effect.provide(layer)),
+);
+
 it.effect(
   "pins owned decisions, suggests duplicate findings, and routes a commit to affected siblings",
   () =>
@@ -1302,6 +1331,17 @@ it.effect("writes the merge plan when the last member of this repository ends", 
   }).pipe(Effect.provide(layer)),
 );
 
+it.effect("adds no merge plan to a wake when no subagent claimed, handed over or decided", () =>
+  Effect.gen(function* () {
+    const board = yield* TeamBoard.TeamBoard;
+    yield* board.updateTeam({ ...team, members: [sol, neon] });
+    yield* board.endRun(sol);
+    yield* board.endRun(neon);
+    expect(board.completion(leadId, sol.taskId)).toBe("");
+    expect(board.completion(leadId, neon.taskId)).toBe("");
+  }).pipe(Effect.provide(layer)),
+);
+
 it.effect("retains a chat's name across follow-up tasks and sends it addressed posts", () =>
   Effect.gen(function* () {
     const board = yield* TeamBoard.TeamBoard;
@@ -1664,4 +1704,42 @@ it.effect("returns the matching completed handoff when a later claim can reuse i
     }
     expect(found).toBe(true);
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect("somebody who opens a board that cannot be shown hears why", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const open = (threadId: ThreadId, pushId?: string) =>
+      Effect.gen(function* () {
+        const board = yield* TeamBoard.TeamBoard;
+        const answer = yield* board
+          .subscribe({
+            threadId,
+            details: true,
+            delta: true,
+            ...(pushId === undefined ? {} : { pushId }),
+          })
+          .pipe(Stream.runHead);
+        return answer._tag === "Some" ? answer.value : null;
+      });
+    const noLonger = { active: false, problem: "This team board is no longer saved here." };
+    yield* Effect.gen(function* () {
+      const board = yield* TeamBoard.TeamBoard;
+      yield* board.updateTeam(team);
+      yield* claim(board, sol, "src/a.ts");
+      expect((yield* open(leadId))?.problem).toBeUndefined();
+      expect(yield* open(leadId, "a-push-from-last-year")).toMatchObject(noLonger);
+      expect(yield* open(ThreadId.make("chat-without-a-board"))).toMatchObject(noLonger);
+    }).pipe(Effect.provide(TeamBoard.layer));
+
+    // A folder in its place cannot be read as a file.
+    const file = `${stateDir}/boards/${leadId}.jsonl`;
+    yield* fs.remove(file);
+    yield* fs.makeDirectory(file);
+    expect(yield* open(leadId).pipe(Effect.provide(TeamBoard.layer))).toMatchObject({
+      active: false,
+      problem: "Could not read this team board. Open it again to retry.",
+    });
+  }).pipe(Effect.provide(fixture)),
 );

@@ -3,8 +3,6 @@ import {
   IsoDateTime,
   OrchestrationV2AppThread,
   isHelperThreadId,
-  MODEL_MANAGER_THREAD_ID_PREFIX,
-  OVERVIEW_THREAD_ID_PREFIX,
   MessageId,
   ProjectId,
   PROVIDER_DISPLAY_NAMES,
@@ -21,6 +19,7 @@ import {
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Exit from "effect/Exit";
 import * as Effect from "effect/Effect";
@@ -31,6 +30,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { isKnownBotThread } from "@t3tools/provider-core/server/orchestrationInstructions";
@@ -41,9 +41,10 @@ import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.t
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as ServerConfig from "../config.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
+import { CURSOR_FILE, parseCursor } from "./EventLogCompaction.ts";
 import * as EventSink from "./EventSink.ts";
 import { hiddenChatMessage } from "./hiddenMessages.ts";
-import { openSearchIndex } from "./ThreadSearchIndex.ts";
+import { openSearchIndex, type SaidSearch } from "./ThreadSearchIndex.ts";
 import {
   DEFAULT_EMBEDDING_CONFIG,
   EmbeddingConfig,
@@ -86,7 +87,7 @@ const ThreadRow = Schema.Struct({
   archived: Schema.Number,
   projectTitle: Schema.String,
   workspaceRoot: Schema.String,
-  context: SearchThreadContext,
+  context: Schema.String,
   model: Schema.NullOr(Schema.String),
   providerInstanceId: Schema.NullOr(Schema.String),
 });
@@ -101,9 +102,27 @@ const MessageRow = Schema.Struct({
   /** Set by the backfill scan: 1 when the chat no longer shows the message. */
   hidden: Schema.optionalKey(Schema.Number),
 });
-const decodeThreads = Schema.decodeUnknownEffect(Schema.Array(ThreadRow));
+const decodeThreadRows = Schema.decodeUnknownEffect(Schema.Array(ThreadRow));
+const decodeThreadContext = Schema.decodeUnknownOption(SearchThreadContext);
+/** A chat whose branch or pull requests this build cannot read is still found by its words. */
+const unreadContext: typeof SearchThreadContext.Type = {
+  branch: null,
+  worktreePath: null,
+  movedTo: null,
+};
+const decodeThreads = (rows: unknown) =>
+  Effect.map(decodeThreadRows(rows), (threads) =>
+    threads.map((thread) => ({
+      ...thread,
+      context: Option.getOrElse(decodeThreadContext(thread.context), () => unreadContext),
+    })),
+  );
+type SearchThreadRow = Effect.Success<ReturnType<typeof decodeThreads>>[number];
 const decodeMovedChats = Schema.decodeUnknownEffect(
   Schema.Array(Schema.Struct({ threadId: ThreadId, movedTo: Schema.fromJsonString(MovedToChat) })),
+);
+const decodeAuthors = Schema.decodeUnknownEffect(
+  Schema.Array(Schema.Struct({ id: MessageId, author: Schema.Literals(["agent", "system"]) })),
 );
 const decodeMessages = Schema.decodeUnknownEffect(Schema.Array(MessageRow));
 const decodeConfig = Schema.decodeUnknownEffect(Schema.fromJsonString(EmbeddingConfig));
@@ -136,9 +155,27 @@ export function tracksSearchEvent(type: OrchestrationV2DomainEvent["type"]) {
 export class ThreadSearch extends Context.Service<
   ThreadSearch,
   {
+    /** With a project or allowed thread set, only chats within that scope are searched. */
     readonly search: (
       input: OrchestrationSearchThreadsInput,
+      projectId?: ProjectId,
+      allowedThreadIds?: ReadonlySet<ThreadId>,
     ) => Effect.Effect<OrchestrationSearchThreadsResult, ThreadSearchError>;
+    /**
+     * The newest message with these words in each chat, and who wrote it: `source`, or what wrote
+     * in a user's role. Never asks the meaning index, and answers with what it has
+     * (`complete: false`) after half a second.
+     */
+    readonly said: (input: SaidSearch) => Effect.Effect<
+      Omit<OrchestrationSearchThreadsResult, "matches"> & {
+        readonly matches: ReadonlyArray<
+          OrchestrationThreadSearchMatch & {
+            readonly by: "user" | "assistant" | "agent" | "system";
+          }
+        >;
+      },
+      ThreadSearchError
+    >;
     readonly searchStream: (
       input: OrchestrationSearchThreadsInput,
     ) => Stream.Stream<OrchestrationSearchThreadsResult, ThreadSearchError>;
@@ -206,10 +243,40 @@ export const readSearchBackfillBatch = (sql: SqlClient.SqlClient, cursor: number
   WHERE m.rowid > ${cursor} AND m.streaming = 0 AND m.role IN ('user', 'assistant')
     AND m.message_id NOT GLOB ${boardNotePattern}
     AND t.deleted_at IS NULL AND p.deleted_at IS NULL AND ${visibleSearchThread(sql)}
-  ORDER BY m.rowid LIMIT 100
+  ORDER BY m.rowid LIMIT ${BACKFILL_ROWS}
 `;
 
+const SAID_BUDGET_MS = 500;
 const FULL_REFRESH_INTERVAL_MS = 30 * 60_000;
+const IDLE_CHECK_INTERVAL = "30 seconds";
+
+/** Messages read per pass, and the most text pieces sent to the model at once. */
+const BACKFILL_ROWS = 100;
+const MAX_EMBED_PIECES = 16;
+/** A batch this long would keep a search waiting, or the computer busy, so the next is smaller. */
+const SLOW_BATCH_MS = 1_500;
+const QUICK_BATCH_MS = 500;
+/** The words are on screen by then; a model that slept needs a moment to load. */
+const MEANING_WAIT = "5 seconds";
+/** After a search the model stays free this long, for the next letter typed. */
+const SEARCH_QUIET_MS = 3_000;
+
+/**
+ * How far the index has read, kept in the index file so a restart goes on from there instead of
+ * reading every message again. Raise `rules` when other messages belong in the index than before.
+ */
+const SearchProgress = Schema.fromJsonString(
+  Schema.Struct({
+    rules: Schema.Literal(1),
+    /** Rows of the messages table up to here are in the index. */
+    cursor: Schema.Number,
+    complete: Schema.Boolean,
+    /** Events up to here are reflected in the index. */
+    sequence: Schema.Number,
+  }),
+);
+const decodeProgress = Schema.decodeUnknownOption(SearchProgress);
+const encodeProgress = Schema.encodeSync(SearchProgress);
 
 export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -229,24 +296,63 @@ export const make = Effect.gen(function* () {
     yield* fs
       .writeFileString(configPath, encodeConfig(embeddingConfig), { mode: 0o600 })
       .pipe(Effect.ignore);
-  const index = yield* openSearchIndex(filename).pipe(Effect.orDie);
-  yield* index
-    .configure(`${embeddingConfig.url}|${embeddingConfig.model}|search-result-v1`)
-    .pipe(Effect.orDie);
+  const opened = yield* openSearchIndex(filename).pipe(Effect.orDie);
+  /** Told when the index may have something new to embed, or starts over. */
+  const work = yield* Queue.sliding<void>(1);
+  /** Told when chats have to be read again, or somebody is back to have it done for. */
+  const fill = yield* Queue.sliding<void>(1);
+  const thenWork = <E>(change: Effect.Effect<void, E>) =>
+    Effect.tap(change, () => Queue.offer(work, undefined));
+  const index: typeof opened = {
+    ...opened,
+    upsert: (documents) => thenWork(opened.upsert(documents)),
+    syncThreads: (threads) => thenWork(opened.syncThreads(threads)),
+    patchThreads: (patch) => thenWork(opened.patchThreads(patch)),
+  };
+  const configureIndex = index.configure(
+    `${embeddingConfig.url}|${embeddingConfig.model}|search-result-v1`,
+  );
   const mutex = yield* Semaphore.make(1);
   let cursor = 0;
   let backfillComplete = false;
   let repairSequence: number | undefined;
   let fullRefreshSequence: number | undefined;
   let lastFullRefreshAt: number | undefined;
-  let indexGeneration = yield* index.generation.pipe(Effect.orDie);
+  // Without an index the server runs all the same. `checkIndex` finds it once it can be opened.
+  let indexGeneration = yield* configureIndex.pipe(
+    Effect.andThen(index.generation),
+    Effect.catch((cause) =>
+      Effect.logWarning("The chat search index could not be opened", { cause }).pipe(Effect.as(0)),
+    ),
+  );
   let knownThreads = new Set<string>();
+  /**
+   * Chats a look-up left out, most of them subagents'. Every message of theirs would look again,
+   * so they stay here until their chat changes. Only saves work, so it may be forgotten.
+   */
+  const hiddenThreads = new Set<string>();
   const threadProjectIds = new Map<string, string>();
   const restoredThreads = new Set<string>();
   let modelStatus: ThreadSearchStatus["modelStatus"] = "checking";
   let retryEmbeddingsAt = 0;
+  let embedPieces = MAX_EMBED_PIECES;
+  let lastSearchAt = Number.NEGATIVE_INFINITY;
+  /** Stops the batch the model is working on. */
+  let stopEmbedding: Deferred.Deferred<void> | undefined;
+  let savedProgress = "";
   const streamingMessages = new Set<string>();
   const queryVectors = new Map<string, ReadonlyArray<number>>();
+  /** Searches the model has not answered yet, one of them with the model. */
+  const questions = new Map<
+    string,
+    { waiting: number; readonly answer: Deferred.Deferred<ReadonlyArray<number> | null> }
+  >();
+  const asking = yield* Semaphore.make(1);
+  const scope = yield* Effect.scope;
+  /** With a window in front, or on a computer that has time for it. */
+  const mayFill = Effect.flatMap(policy.shouldRunOpportunisticWork, (allowed) =>
+    allowed ? Effect.succeed(true) : policy.shouldRunUnattendedWork,
+  );
   const mapError = (cause: unknown) =>
     new ThreadSearchError({ operation: Schema.isSchemaError(cause) ? "decode" : "query", cause });
   const read = <A, E, R>(effect: Effect.Effect<A, E, R>) => effect.pipe(NodeSqliteClient.readOnly);
@@ -273,7 +379,7 @@ export const make = Effect.gen(function* () {
       Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(SearchActivityRow))),
       Effect.flatMap(([row]) => (row ? index.updateActivity(row) : Effect.void)),
     );
-  const buildSearchThreads = (rows: ReadonlyArray<typeof ThreadRow.Type>) =>
+  const buildSearchThreads = (rows: ReadonlyArray<SearchThreadRow>) =>
     Effect.gen(function* () {
       const visible = rows.filter((t) => !isExcludedSearchThreadId(t.threadId));
       const repositoryByRoot = new Map<string, string[]>();
@@ -356,7 +462,7 @@ export const make = Effect.gen(function* () {
         ${scope.kind === "all" ? sql`ORDER BY activityAt DESC` : sql``}`,
     ).pipe(Effect.flatMap(decodeThreads));
   const applyThreadPatch = (
-    visible: ReadonlyArray<typeof ThreadRow.Type>,
+    visible: ReadonlyArray<SearchThreadRow>,
     searchThreads: Parameters<typeof index.syncThreads>[0],
     removedIds: ReadonlyArray<string>,
   ) =>
@@ -373,6 +479,7 @@ export const make = Effect.gen(function* () {
         const id = String(row.threadId);
         if (repairSequence !== undefined && !knownThreads.has(id)) restoredThreads.add(id);
         knownThreads.add(id);
+        hiddenThreads.delete(id);
         threadProjectIds.set(id, String(row.projectId));
         if (row.archived && row.context.movedTo !== null) movedChats.set(id, row.context.movedTo);
         else movedChats.delete(id);
@@ -387,6 +494,8 @@ export const make = Effect.gen(function* () {
       const present = new Set(visible.map((row) => String(row.threadId)));
       const removed = targetIds.filter((id) => !present.has(id));
       yield* applyThreadPatch(visible, searchThreads, removed);
+      if (hiddenThreads.size + removed.length > 4_096) hiddenThreads.clear();
+      for (const id of removed) hiddenThreads.add(id);
     });
   const refreshProjectIds = (projectIds: ReadonlyArray<string>) =>
     Effect.gen(function* () {
@@ -419,6 +528,7 @@ export const make = Effect.gen(function* () {
     if (repairSequence !== undefined)
       for (const id of nextThreads) if (!knownThreads.has(id)) restoredThreads.add(id);
     knownThreads = nextThreads;
+    hiddenThreads.clear();
     threadProjectIds.clear();
     for (const row of visible) threadProjectIds.set(String(row.threadId), String(row.projectId));
     movedChats = new Map(
@@ -432,10 +542,22 @@ export const make = Effect.gen(function* () {
   // Only the search settings screen needs the projection count.
   const [totalMessages, invalidateCount] = yield* Effect.cachedInvalidateWithTTL(
     read(
-      sql<{
-        count: number;
-      }>`SELECT count(*) AS count FROM orchestration_v2_projection_messages m JOIN orchestration_v2_projection_threads t ON t.thread_id=m.thread_id JOIN projection_projects p ON p.project_id=t.project_id WHERE t.deleted_at IS NULL AND p.deleted_at IS NULL AND t.thread_id NOT GLOB ${`${MODEL_MANAGER_THREAD_ID_PREFIX}*`} AND t.thread_id NOT GLOB ${`${OVERVIEW_THREAD_ID_PREFIX}*`} AND t.thread_id NOT GLOB ${`${BOT_THREAD_ID_PREFIX}*`} AND m.streaming=0 AND m.role IN ('user','assistant') AND m.message_id NOT GLOB ${boardNotePattern} AND ${visibleThread}`,
-    ).pipe(Effect.map((rows) => rows[0]?.count ?? 0)),
+      sql<{ threadId: string; count: number }>`
+        SELECT t.thread_id AS "threadId", count(*) AS count FROM orchestration_v2_projection_messages m
+        JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id
+        JOIN projection_projects p ON p.project_id = t.project_id
+        WHERE t.deleted_at IS NULL AND p.deleted_at IS NULL AND ${visibleThread}
+          AND m.streaming = 0 AND m.role IN ('user', 'assistant')
+          AND m.message_id NOT GLOB ${boardNotePattern} AND NOT ${hiddenMessage}
+        GROUP BY t.thread_id`,
+    ).pipe(
+      Effect.map((rows) =>
+        rows.reduce(
+          (sum, { threadId, count }) => (isExcludedSearchThreadId(threadId) ? sum : sum + count),
+          0,
+        ),
+      ),
+    ),
     Exit.match({ onSuccess: () => Duration.infinity, onFailure: () => Duration.zero }),
   );
   // Runs every 30 seconds on the one reader. Without the partial index the OR
@@ -450,37 +572,202 @@ export const make = Effect.gen(function* () {
   const checkIndex = Effect.gen(function* () {
     const generation = yield* index.generation;
     if (generation === indexGeneration) return;
-    yield* index.configure(`${embeddingConfig.url}|${embeddingConfig.model}|search-result-v1`);
+    yield* configureIndex;
     indexGeneration = generation;
     cursor = 0;
     backfillComplete = false;
     repairSequence = undefined;
     fullRefreshSequence = undefined;
     lastFullRefreshAt = undefined;
+    savedProgress = "";
     knownThreads.clear();
+    hiddenThreads.clear();
     threadProjectIds.clear();
     movedChats = new Map();
     streamingMessages.clear();
     restoredThreads.clear();
+    yield* Queue.offer(fill, undefined);
+  });
+  /**
+   * Below this sequence events may already be deleted, so an index that stopped earlier has to be
+   * read through again. Compaction raises it in the file before it deletes anything.
+   */
+  const retainedFrom = fs.readFileString(path.join(config.stateDir, CURSOR_FILE)).pipe(
+    Effect.map((text) => parseCursor(text).retainedFrom),
+    Effect.orElseSucceed(() => 0),
+  );
+  const scanAgain = () => {
+    cursor = 0;
+    backfillComplete = false;
+    repairSequence = undefined;
+    // Looked at again too: `begin` starts from this sequence, and events after it may be gone.
+    fullRefreshSequence = undefined;
+  };
+  const saveProgress = Effect.suspend(() => {
+    if (repairSequence === undefined) return Effect.void;
+    const progress = encodeProgress({
+      rules: 1,
+      cursor,
+      complete: backfillComplete,
+      sequence: repairSequence,
+    });
+    if (progress === savedProgress) return Effect.void;
+    return index
+      .saveProgress(progress)
+      .pipe(Effect.andThen(Effect.sync(() => (savedProgress = progress))));
+  });
+  const repairNow = Effect.gen(function* () {
+    if (repairSequence === undefined) return;
+    const through = yield* latestSequence;
+    if (through !== repairSequence && repairSequence + 1 < (yield* retainedFrom)) {
+      scanAgain();
+      return;
+    }
+    const now = yield* Clock.currentTimeMillis;
+    const dueForFullRefresh =
+      lastFullRefreshAt === undefined || now - lastFullRefreshAt >= FULL_REFRESH_INTERVAL_MS;
+    if (through === repairSequence && restoredThreads.size === 0 && !dueForFullRefresh) return;
+    // Only identities are read from the log. Large unchanged projection bodies
+    // are never revisited, and timestamps need not be monotonic.
+    const events =
+      through === repairSequence
+        ? []
+        : yield* read(sql<{
+            readonly aggregate_kind: string;
+            readonly stream_id: string;
+            readonly event_type: string;
+            readonly message_id: string | null;
+            readonly run_id: string | null;
+          }>`
+                SELECT aggregate_kind, stream_id, event_type,
+                  CASE WHEN event_type = 'message.updated'
+                    THEN json_extract(payload_json, '$.id') END AS message_id,
+                  CASE WHEN event_type = 'run.updated'
+                    THEN json_extract(payload_json, '$.id') END AS run_id
+                FROM orchestration_events INDEXED BY idx_orchestration_events_application_high_water
+                WHERE (aggregate_kind = 'project'
+                    OR (application_event_version = 2 AND aggregate_kind = 'thread'))
+                  AND sequence > ${repairSequence} AND sequence <= ${through}
+              `);
+    const changedProjectIds = new Set<string>();
+    const changedThreadIds = new Set<string>();
+    const changedMessageIds = new Set<string>();
+    const changedRunIds = new Set<string>();
+    for (const event of events) {
+      if (event.aggregate_kind === "project") {
+        changedProjectIds.add(event.stream_id);
+      } else if (event.aggregate_kind === "thread") {
+        if (event.event_type === "message.updated" && event.message_id !== null)
+          changedMessageIds.add(event.message_id);
+        if (event.run_id !== null) changedRunIds.add(event.run_id);
+        if (tracksSearchEvent(event.event_type as OrchestrationV2DomainEvent["type"]))
+          changedThreadIds.add(event.stream_id);
+      }
+    }
+    if (dueForFullRefresh) {
+      yield* refreshThreads;
+    } else {
+      if (changedProjectIds.size > 0) yield* refreshProjectIds([...changedProjectIds]);
+      if (changedThreadIds.size > 0) yield* refreshThreadIds([...changedThreadIds]);
+    }
+    const restored = [...restoredThreads];
+    for (const threadId of restored) {
+      if (!knownThreads.has(threadId)) continue;
+      let createdAt = "",
+        messageId = "";
+      while (true) {
+        const rows = yield* read(sql`
+          SELECT m.rowid AS "rowId", m.message_id AS "messageId", m.thread_id AS "threadId",
+            m.role AS source, json_extract(m.payload_json, '$.text') AS text,
+            m.created_at AS "createdAt", m.updated_at AS "updatedAt"
+          FROM orchestration_v2_projection_messages m
+          WHERE m.thread_id = ${threadId} AND (m.created_at, m.message_id) > (${createdAt}, ${messageId})
+            AND m.streaming = 0 AND m.role IN ('user','assistant') AND NOT ${hiddenMessage}
+            AND m.message_id NOT GLOB ${boardNotePattern}
+          ORDER BY m.created_at, m.message_id LIMIT 100
+        `).pipe(Effect.flatMap(decodeMessages));
+        if (knownThreads.has(threadId)) yield* index.upsert(rows);
+        if (rows.length < 100) break;
+        createdAt = rows.at(-1)!.createdAt;
+        messageId = rows.at(-1)!.messageId;
+      }
+    }
+    const changes = [...changedMessageIds];
+    for (let start = 0; start < changes.length; start += 100) {
+      const ids = changes.slice(start, start + 100);
+      const rows = yield* read(sql`
+        SELECT m.rowid AS "rowId", m.message_id AS "messageId", m.thread_id AS "threadId",
+          m.role AS source, json_extract(m.payload_json, '$.text') AS text,
+          m.created_at AS "createdAt", m.updated_at AS "updatedAt"
+        FROM orchestration_v2_projection_messages m
+        JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id
+        JOIN projection_projects p ON p.project_id = t.project_id
+        WHERE m.message_id IN ${sql.in(ids)} AND m.streaming = 0
+          AND m.role IN ('user','assistant') AND t.deleted_at IS NULL
+          AND m.message_id NOT GLOB ${boardNotePattern}
+          AND p.deleted_at IS NULL AND ${visibleThread} AND NOT ${hiddenMessage}
+      `).pipe(Effect.flatMap(decodeMessages));
+      const present = new Set(
+        rows.filter((row) => knownThreads.has(row.threadId)).map((row) => row.messageId),
+      );
+      const gone = ids.filter((id) => !present.has(MessageId.make(id)));
+      if (gone.length > 0) yield* index.removeMessages(gone);
+      yield* index.upsert(rows.filter((row) => knownThreads.has(row.threadId)));
+    }
+    const runs = [...changedRunIds];
+    for (let start = 0; start < runs.length; start += 100) {
+      const hidden = yield* read(sql<{ messageId: string }>`
+            SELECT m.message_id AS "messageId"
+            FROM orchestration_v2_projection_messages m
+            WHERE m.run_id IN ${sql.in(runs.slice(start, start + 100))} AND ${hiddenMessage}
+          `);
+      for (const row of hidden) yield* index.removeMessage(row.messageId);
+    }
+    yield* invalidateCount;
+    repairSequence = through;
+    for (const id of restored) restoredThreads.delete(id);
+    yield* saveProgress;
+  });
+  const repair = mutex
+    .withPermits(1)(Effect.andThen(checkIndex, repairNow))
+    .pipe(Effect.mapError(mapError));
+  /** Goes on where the last run stopped, or starts reading from the first message. */
+  const begin = Effect.gen(function* () {
+    yield* checkIndex;
+    if (repairSequence !== undefined) return;
+    const latest = yield* latestSequence;
+    const stored = Option.getOrUndefined(decodeProgress(yield* index.progress));
+    if (fullRefreshSequence === undefined) yield* refreshThreads;
+    yield* invalidateCount;
+    const last = yield* read(
+      sql<{ rowId: number }>`SELECT COALESCE(MAX(rowid), 0) AS "rowId"
+        FROM orchestration_v2_projection_messages`,
+    );
+    // A restored database is behind what the index knows, and compacting storage renumbers rows.
+    if (
+      stored !== undefined &&
+      stored.sequence <= latest &&
+      stored.sequence + 1 >= (yield* retainedFrom) &&
+      stored.cursor <= (last[0]?.rowId ?? 0)
+    ) {
+      cursor = stored.cursor;
+      backfillComplete = stored.complete;
+      repairSequence = stored.sequence;
+      // A chat that came back while no server ran was added above without its messages.
+      for (const id of yield* index.emptyThreads) restoredThreads.add(id);
+      yield* repairNow.pipe(Effect.ignore);
+      return;
+    }
+    // Before the scan, so edits to rows already passed by the cursor are still reconciled.
+    repairSequence = Math.min(latest, fullRefreshSequence ?? latest);
+    cursor = 0;
+    backfillComplete = false;
   });
   const backfillBatch = mutex
     .withPermits(1)(
       Effect.gen(function* () {
-        if (!(yield* policy.shouldRunOpportunisticWork)) return false;
-        yield* checkIndex;
-        if (repairSequence === undefined) {
-          // Start before the scan so edits to rows already passed by the cursor
-          // are still reconciled once startup repair finishes.
-          if (fullRefreshSequence === undefined) {
-            const sequence = yield* latestSequence;
-            yield* refreshThreads;
-            yield* invalidateCount;
-            repairSequence = sequence;
-          } else {
-            yield* invalidateCount;
-            repairSequence = fullRefreshSequence;
-          }
-        }
+        if (!(yield* mayFill)) return false;
+        yield* begin;
         const rows = yield* read(readSearchBackfillBatch(sql, cursor)).pipe(
           Effect.flatMap(decodeMessages),
         );
@@ -496,187 +783,159 @@ export const make = Effect.gen(function* () {
         for (const row of rows) if (row.hidden) yield* index.removeMessage(row.messageId);
         yield* index.upsert(rows.filter((row) => !row.hidden && knownThreads.has(row.threadId)));
         cursor = rows.at(-1)?.rowId ?? cursor;
-        const completed = rows.length < 100;
+        const completed = rows.length < BACKFILL_ROWS;
         if (completed && !backfillComplete) yield* invalidateCount;
         backfillComplete = completed;
+        yield* saveProgress;
         return !backfillComplete;
       }),
     )
     .pipe(Effect.mapError(mapError));
-  const repair = mutex
-    .withPermits(1)(
-      Effect.gen(function* () {
-        yield* checkIndex;
-        if (!backfillComplete || repairSequence === undefined) return;
-        const through = yield* latestSequence;
-        const now = yield* Clock.currentTimeMillis;
-        const dueForFullRefresh =
-          lastFullRefreshAt === undefined || now - lastFullRefreshAt >= FULL_REFRESH_INTERVAL_MS;
-        if (through === repairSequence && restoredThreads.size === 0 && !dueForFullRefresh) return;
-        // Only identities are read from the log. Large unchanged projection bodies
-        // are never revisited, and timestamps need not be monotonic.
-        const events =
-          through === repairSequence
-            ? []
-            : yield* read(sql<{
-                readonly aggregate_kind: string;
-                readonly stream_id: string;
-                readonly event_type: string;
-                readonly message_id: string | null;
-              }>`
-                SELECT aggregate_kind, stream_id, event_type,
-                  CASE WHEN event_type = 'message.updated'
-                    THEN json_extract(payload_json, '$.id') END AS message_id
-                FROM orchestration_events INDEXED BY idx_orchestration_events_application_high_water
-                WHERE (aggregate_kind = 'project'
-                    OR (application_event_version = 2 AND aggregate_kind = 'thread'))
-                  AND sequence > ${repairSequence} AND sequence <= ${through}
-              `);
-        const changedProjectIds = new Set<string>();
-        const changedThreadIds = new Set<string>();
-        const changedMessageIds = new Set<string>();
-        for (const event of events) {
-          if (event.aggregate_kind === "project") {
-            changedProjectIds.add(event.stream_id);
-          } else if (event.aggregate_kind === "thread") {
-            if (event.event_type === "message.updated" && event.message_id !== null)
-              changedMessageIds.add(event.message_id);
-            if (tracksSearchEvent(event.event_type as OrchestrationV2DomainEvent["type"]))
-              changedThreadIds.add(event.stream_id);
-          }
-        }
-        if (dueForFullRefresh) {
-          yield* refreshThreads;
-        } else {
-          if (changedProjectIds.size > 0) yield* refreshProjectIds([...changedProjectIds]);
-          if (changedThreadIds.size > 0) yield* refreshThreadIds([...changedThreadIds]);
-        }
-        const restored = [...restoredThreads];
-        for (const threadId of restored) {
-          if (!knownThreads.has(threadId)) continue;
-          let createdAt = "",
-            messageId = "";
-          while (true) {
-            const rows = yield* read(sql`
-          SELECT m.rowid AS "rowId", m.message_id AS "messageId", m.thread_id AS "threadId",
-            m.role AS source, json_extract(m.payload_json, '$.text') AS text,
-            m.created_at AS "createdAt", m.updated_at AS "updatedAt"
-          FROM orchestration_v2_projection_messages m
-          WHERE m.thread_id = ${threadId} AND (m.created_at, m.message_id) > (${createdAt}, ${messageId})
-            AND m.streaming = 0 AND m.role IN ('user','assistant') AND NOT ${hiddenMessage}
-            AND m.message_id NOT GLOB ${boardNotePattern}
-          ORDER BY m.created_at, m.message_id LIMIT 100
-        `).pipe(Effect.flatMap(decodeMessages));
-            if (knownThreads.has(threadId)) yield* index.upsert(rows);
-            if (rows.length < 100) break;
-            createdAt = rows.at(-1)!.createdAt;
-            messageId = rows.at(-1)!.messageId;
-          }
-        }
-        const changes = [...changedMessageIds];
-        for (let start = 0; start < changes.length; start += 100) {
-          const ids = changes.slice(start, start + 100);
-          const rows = yield* read(sql`
-        SELECT m.rowid AS "rowId", m.message_id AS "messageId", m.thread_id AS "threadId",
-          m.role AS source, json_extract(m.payload_json, '$.text') AS text,
-          m.created_at AS "createdAt", m.updated_at AS "updatedAt"
-        FROM orchestration_v2_projection_messages m
-        JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id
-        JOIN projection_projects p ON p.project_id = t.project_id
-        WHERE m.message_id IN ${sql.in(ids)} AND m.streaming = 0
-          AND m.role IN ('user','assistant') AND t.deleted_at IS NULL
-          AND m.message_id NOT GLOB ${boardNotePattern}
-          AND p.deleted_at IS NULL AND ${visibleThread} AND NOT ${hiddenMessage}
-      `).pipe(Effect.flatMap(decodeMessages));
-          const present = new Set(
-            rows.filter((row) => knownThreads.has(row.threadId)).map((row) => row.messageId),
-          );
-          for (const id of ids)
-            if (!present.has(MessageId.make(id))) yield* index.removeMessage(id);
-          yield* index.upsert(rows.filter((row) => knownThreads.has(row.threadId)));
-        }
-        yield* invalidateCount;
-        repairSequence = through;
-        for (const id of restored) restoredThreads.delete(id);
-      }),
-    )
-    .pipe(Effect.mapError(mapError));
+  const modelIsUnavailable = Effect.gen(function* () {
+    modelStatus = "unavailable";
+    retryEmbeddingsAt = (yield* Clock.currentTimeMillis) + 60_000;
+    return false as const;
+  });
   const embedBatch = Effect.gen(function* () {
-    if (
-      !(yield* policy.shouldRunOpportunisticWork) ||
-      (yield* Clock.currentTimeMillis) < retryEmbeddingsAt
-    )
-      return false;
-    const pending = yield* index.pending(16);
+    const startedAt = yield* Clock.currentTimeMillis;
+    if (startedAt < retryEmbeddingsAt) return false;
+    if (!(yield* mayFill)) return false;
+    const pending = yield* index.pending(embedPieces);
     if (!pending.length) return false;
-    const vectors = yield* embed(
+    const stop = yield* Deferred.make<void>();
+    stopEmbedding = stop;
+    const result = yield* embed(
       embeddingConfig,
       pending.map((p) => `title: ${p.title || "none"} | text: ${p.text}`),
     ).pipe(
-      Effect.timeout("10 seconds"),
-      Effect.catch(() => Effect.succeed(null)),
+      // One piece alone is the least a slow computer can be asked for.
+      Effect.timeoutOrElse({
+        duration: pending.length === 1 ? "60 seconds" : "10 seconds",
+        orElse: () => Effect.succeed("slow" as const),
+      }),
+      Effect.catch(() => Effect.succeed("failed" as const)),
+      Effect.raceFirst(Deferred.await(stop).pipe(Effect.as("stopped" as const))),
+      Effect.ensuring(Effect.sync(() => (stopEmbedding = undefined))),
     );
-    if (vectors === null) {
-      modelStatus = "unavailable";
-      retryEmbeddingsAt = (yield* Clock.currentTimeMillis) + 60_000;
-      return false;
+    if (result === "stopped") return true;
+    if (result === "slow") {
+      if (pending.length === 1) return yield* modelIsUnavailable;
+      embedPieces = Math.ceil(pending.length / 4);
+      return true;
+    }
+    if (result === "failed") {
+      // A model that still answers refused one of these pieces: find it, and leave only that out.
+      const answers = yield* embed(embeddingConfig, ["chat"]).pipe(
+        Effect.timeout("10 seconds"),
+        Effect.isSuccess,
+      );
+      if (!answers) return yield* modelIsUnavailable;
+      if (pending.length === 1) yield* index.skipVector(pending[0]!.id);
+      else embedPieces = Math.ceil(pending.length / 4);
+      return true;
     }
     modelStatus = "ready";
-    yield* index.storeVectors(pending.map((p, i) => ({ ...p, vector: vectors[i]! })));
+    yield* index.storeVectors(pending.map((p, i) => ({ ...p, vector: result[i]! })));
+    const elapsed = (yield* Clock.currentTimeMillis) - startedAt;
+    if (elapsed > SLOW_BATCH_MS) embedPieces = Math.max(1, Math.floor(pending.length / 2));
+    else if (elapsed < QUICK_BATCH_MS) embedPieces = Math.min(MAX_EMBED_PIECES, embedPieces * 2);
     return true;
   }).pipe(Effect.mapError(mapError));
   const status = Effect.gen(function* () {
     const indexedMessages = yield* index.count;
     const stats = yield* index.stats;
+    const unfinished = !backfillComplete || stats.embeddedChunks < stats.totalChunks;
     return {
       indexedMessages,
       totalMessages: yield* totalMessages,
       ...stats,
       model: embeddingConfig.model,
       modelStatus,
-      paused: !(yield* policy.shouldRunOpportunisticWork),
+      paused: unfinished && !(yield* mayFill),
     };
   }).pipe(Effect.mapError(mapError));
-  const readKeyword = (input: OrchestrationSearchThreadsInput) =>
-    index.keyword(input.query, input.limit, input.cursor).pipe(
+  const readKeyword = (
+    input: OrchestrationSearchThreadsInput,
+    projectId?: ProjectId,
+    allowedThreadIds?: ReadonlyArray<ThreadId>,
+  ) =>
+    index.keyword(input.query, input.limit, input.cursor, projectId, allowedThreadIds).pipe(
       Effect.map((result) => ({
         ...result,
         matches: result.matches.filter((match) => !isExcludedSearchThreadId(match.threadId)),
       })),
     );
+  /**
+   * The words of a search as the model sees them, or null without an answer from the model. The
+   * question goes on when its search stops waiting: a model that first has to load would otherwise
+   * start over with every letter typed, and never be ready.
+   */
+  const askModel = (query: string) =>
+    Effect.gen(function* () {
+      const known = queryVectors.get(query);
+      if (known) return known;
+      lastSearchAt = yield* Clock.currentTimeMillis;
+      if (stopEmbedding) yield* Deferred.succeed(stopEmbedding, undefined);
+      if (lastSearchAt < retryEmbeddingsAt) return null;
+      const asked = questions.get(query);
+      const question = asked ?? {
+        waiting: 0,
+        answer: Deferred.makeUnsafe<ReadonlyArray<number> | null>(),
+      };
+      question.waiting++;
+      if (asked === undefined) {
+        questions.set(query, question);
+        yield* Effect.gen(function* () {
+          // Typed past before the model got to it.
+          if (question.waiting === 0) return null;
+          const result = yield* embed(embeddingConfig, [
+            `task: search result | query: ${query}`,
+          ]).pipe(
+            Effect.timeoutOrElse({ duration: "60 seconds", orElse: () => modelIsUnavailable }),
+            Effect.catch(() => Effect.succeed(false as const)),
+          );
+          const vector = result === false ? undefined : result[0];
+          modelStatus = vector ? "ready" : "unavailable";
+          if (!vector) return null;
+          if (queryVectors.size >= 64) queryVectors.delete(queryVectors.keys().next().value!);
+          queryVectors.set(query, vector);
+          return vector;
+        }).pipe(
+          asking.withPermits(1),
+          Effect.onExit((exit) => {
+            questions.delete(query);
+            return Deferred.succeed(question.answer, Exit.isSuccess(exit) ? exit.value : null);
+          }),
+          Effect.forkIn(scope),
+        );
+      }
+      return yield* Deferred.await(question.answer).pipe(
+        Effect.ensuring(Effect.sync(() => question.waiting--)),
+      );
+    });
   const searchWithBudget = (
     input: OrchestrationSearchThreadsInput,
-    budget: "120 millis" | "1500 millis",
+    budget: "120 millis" | "5 seconds",
     keywordResult?: OrchestrationSearchThreadsResult,
+    projectId?: ProjectId,
+    allowedThreadIds?: ReadonlyArray<ThreadId>,
   ) =>
     Effect.gen(function* () {
-      const keyword = keywordResult ?? (yield* readKeyword(input));
+      if (allowedThreadIds !== undefined && allowedThreadIds.length === 0) return { matches: [] };
+      const keyword = keywordResult ?? (yield* readKeyword(input, projectId, allowedThreadIds));
       const limit = input.limit ?? 50;
-      if (input.mode === "keyword" || input.cursor || keyword.matches.length >= limit)
-        return keyword;
-      let vector = queryVectors.get(input.query);
-      if (!vector && (yield* Clock.currentTimeMillis) >= retryEmbeddingsAt) {
-        const result = yield* embed(embeddingConfig, [
-          `task: search result | query: ${input.query}`,
-        ]).pipe(
-          Effect.timeout(budget),
-          Effect.catch(() => Effect.succeed(null)),
-        );
-        if (result) {
-          vector = result[0];
-          modelStatus = "ready";
-          if (vector) {
-            if (queryVectors.size >= 64) queryVectors.delete(queryVectors.keys().next().value!);
-            queryVectors.set(input.query, vector);
-          }
-        } else {
-          modelStatus = "unavailable";
-        }
-      }
-      const semantic = vector ? yield* index.semantic(vector, 50) : { matches: [] };
+      // Chats that only share some words don't take the place of one with the same meaning.
+      let semanticSlots =
+        limit - keyword.matches.filter(({ matchStrength }) => matchStrength !== 0).length;
+      if (input.mode === "keyword" || input.cursor || semanticSlots <= 0) return keyword;
+      const vector = yield* askModel(input.query).pipe(
+        Effect.timeoutOrElse({ duration: budget, orElse: () => Effect.succeed(null) }),
+      );
+      const semantic = vector
+        ? yield* index.semantic(vector, 50, projectId, allowedThreadIds)
+        : { matches: [] };
       const keywordById = new Map(keyword.matches.map((match) => [match.threadId, match]));
-      let semanticSlots = limit - keyword.matches.length;
-      // The worker returns the eligible semantic chats in activity order.
+      // The worker returns the closest chats first.
       const semanticMatches = semantic.matches.filter((match) => {
         const keywordMatch = keywordById.get(match.threadId);
         return (
@@ -699,6 +958,7 @@ export const make = Effect.gen(function* () {
               about: keywordMatch.about ?? false,
               literal: keywordMatch.literal ?? false,
               matchStrength: keywordMatch.matchStrength ?? 1,
+              closeness: Math.max(match.closeness ?? 0, keywordMatch.closeness ?? 0),
             }
           : match;
       });
@@ -717,10 +977,40 @@ export const make = Effect.gen(function* () {
       return movedTo === undefined ? match : { ...match, movedTo };
     }),
   });
-  const search: ThreadSearch["Service"]["search"] = (input) =>
-    searchWithBudget(input, input.mode === "hybrid" ? "1500 millis" : "120 millis").pipe(
-      Effect.map(withMoves),
-    );
+  const search: ThreadSearch["Service"]["search"] = (input, projectId, allowedThreadIds) =>
+    searchWithBudget(
+      input,
+      input.mode === "hybrid" ? MEANING_WAIT : "120 millis",
+      undefined,
+      projectId,
+      allowedThreadIds === undefined ? undefined : [...allowedThreadIds],
+    ).pipe(Effect.map(withMoves));
+  const said: ThreadSearch["Service"]["said"] = (input) =>
+    Effect.gen(function* () {
+      const found = yield* index.said({ ...input, budgetMs: SAID_BUDGET_MS });
+      const matches = found.matches.filter((match) => !isExcludedSearchThreadId(match.threadId));
+      const inUserRole = matches.flatMap(({ source, messageId }) =>
+        source === "user" && messageId ? [messageId] : [],
+      );
+      const rows =
+        inUserRole.length === 0
+          ? []
+          : yield* read(sql`SELECT message_id AS id,
+                json_extract(payload_json, '$.createdBy') AS author
+              FROM orchestration_v2_projection_messages
+              WHERE ${sql.in("message_id", inUserRole)}
+                AND json_extract(payload_json, '$.createdBy') IN ('agent', 'system')`).pipe(
+              Effect.flatMap(decodeAuthors),
+            );
+      const authors = new Map(rows.map(({ id, author }) => [id, author]));
+      return {
+        ...found,
+        matches: matches.map((match) => ({
+          ...match,
+          by: (match.messageId ? authors.get(match.messageId) : undefined) ?? match.source,
+        })),
+      };
+    }).pipe(Effect.mapError(mapError));
   const searchStream: ThreadSearch["Service"]["searchStream"] = (input) =>
     Stream.concat(
       input.cursor
@@ -745,7 +1035,7 @@ export const make = Effect.gen(function* () {
               input.mode === "keyword" || input.cursor
                 ? Stream.empty
                 : Stream.fromEffect(
-                    searchWithBudget(input, "1500 millis", keyword).pipe(
+                    searchWithBudget(input, MEANING_WAIT, keyword).pipe(
                       Effect.map((result) => ({ ...result, complete: true })),
                     ),
                   ),
@@ -767,7 +1057,7 @@ export const make = Effect.gen(function* () {
             }
             if (m.streaming || (m.role !== "user" && m.role !== "assistant")) {
               if (!streamingMessages.has(m.id)) {
-                yield* index.removeMessage(m.id);
+                if (!hiddenThreads.has(m.threadId)) yield* index.removeMessage(m.id);
                 // Only saves work, so a reply that never ended may be forgotten.
                 if (streamingMessages.size >= 4_096) streamingMessages.clear();
                 streamingMessages.add(m.id);
@@ -777,6 +1067,7 @@ export const make = Effect.gen(function* () {
               return;
             }
             streamingMessages.delete(m.id);
+            if (hiddenThreads.has(m.threadId)) return;
             if (!knownThreads.has(m.threadId)) yield* refreshThreadIds([m.threadId]);
             if (!knownThreads.has(m.threadId)) return;
             yield* index.upsert([
@@ -816,13 +1107,17 @@ export const make = Effect.gen(function* () {
         fullRefreshSequence = undefined;
         lastFullRefreshAt = 0;
         knownThreads.clear();
+        hiddenThreads.clear();
         threadProjectIds.clear();
         movedChats = new Map();
         streamingMessages.clear();
         restoredThreads.clear();
         queryVectors.clear();
         retryEmbeddingsAt = 0;
+        savedProgress = "";
         modelStatus = "checking";
+        yield* Queue.offer(fill, undefined);
+        yield* Queue.offer(work, undefined);
       }),
     )
     .pipe(Effect.mapError(mapError));
@@ -862,13 +1157,44 @@ export const make = Effect.gen(function* () {
           Effect.forkScoped,
         );
       }
-      if (fullRefreshSequence === undefined) {
-        yield* mutex.withPermits(1)(refreshThreads).pipe(Effect.ignore, Effect.forkScoped);
-      }
+      yield* mutex.withPermits(1)(begin).pipe(Effect.ignore, Effect.forkScoped);
+      yield* policy.streamChanges.pipe(
+        Stream.map((snapshot) => snapshot.shouldRunOpportunisticWork),
+        Stream.changes,
+        Stream.runForEach((mayWork) =>
+          mayWork
+            ? Effect.andThen(Queue.offer(fill, undefined), Queue.offer(work, undefined))
+            : Effect.void,
+        ),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      // Without more to do, both loops wait for work or for somebody to be back, and look now and
+      // then: nothing tells when the processor has time again, or what a failed batch left behind.
+      const rest = (signal: Queue.Dequeue<void>) =>
+        Queue.take(signal).pipe(Effect.timeoutOption(IDLE_CHECK_INTERVAL));
+      yield* Effect.forever(
+        backfillBatch.pipe(
+          Effect.orElseSucceed(() => false),
+          Effect.flatMap((more) => (more ? Effect.sleep("250 millis") : rest(fill))),
+        ),
+      ).pipe(Effect.forkScoped);
+      // Rests as long as each batch took, so the model never has more than half of its computer.
       yield* Effect.forever(
         Effect.gen(function* () {
-          yield* backfillBatch.pipe(Effect.ignore);
-          yield* embedBatch.pipe(Effect.ignore);
+          if ((yield* Clock.currentTimeMillis) - lastSearchAt >= SEARCH_QUIET_MS) {
+            const [took, more] = yield* embedBatch.pipe(
+              Effect.orElseSucceed(() => false),
+              Effect.timed,
+            );
+            if (more)
+              return yield* Effect.sleep(
+                Duration.clamp(took, {
+                  minimum: Duration.millis(250),
+                  maximum: Duration.seconds(5),
+                }),
+              );
+            yield* rest(work);
+          }
           yield* Effect.sleep("1 second");
         }),
       ).pipe(Effect.forkScoped);
@@ -880,6 +1206,7 @@ export const make = Effect.gen(function* () {
     });
   return ThreadSearch.of({
     search,
+    said,
     searchStream,
     status,
     rebuild,

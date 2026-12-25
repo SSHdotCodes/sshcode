@@ -25,6 +25,7 @@ import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
+import * as HttpClientError from "effect/http/HttpClientError";
 
 import {
   type ProviderChangeRequestWatchFingerprint,
@@ -43,6 +44,11 @@ import { evaluatePullRequestWatch, pullRequestWatchMessage } from "./pullRequest
 const SWEEP_MINUTES = 2;
 /** Reads in a row that failed for a reason other than a rate limit before the watch ends. */
 const READ_FAILURE_LIMIT = 8;
+/**
+ * What a read the host never answered adds to that count: a day of them ends the watch. Mostly
+ * this computer is offline, which says nothing about the pull request.
+ */
+const UNANSWERED_READ_WEIGHT = (READ_FAILURE_LIMIT * SWEEP_MINUTES) / (24 * 60);
 /**
  * Without a host fingerprint, a pull request with nothing in flight is read again only when its
  * sync snapshot moves, or after this long, for news the snapshot cannot show, such as a bot
@@ -66,6 +72,16 @@ const isRateLimited = (cause: Cause.Cause<PullRequestService.PullRequestError>) 
       isProviderError(error.cause) &&
       error.cause.reason === "rate-limited",
   });
+
+const isUnanswered = (cause: Cause.Cause<PullRequestService.PullRequestError>) => {
+  let error: unknown = Cause.squash(cause);
+  while (error instanceof Error) {
+    if (HttpClientError.isHttpClientError(error)) return error.reason._tag === "TransportError";
+    if (Cause.isTimeoutError(error)) return true;
+    error = error.cause;
+  }
+  return false;
+};
 
 const logFailure =
   (message: string, fields: Record<string, unknown>) =>
@@ -327,7 +343,7 @@ export const make = Effect.gen(function* () {
   // "Watching" while it learns nothing.
   const giveUp = (target: WatchTarget) =>
     record(target, null, {
-      text: `SSHCode stopped watching pull request #${target.link.number} (${target.link.url}) because it failed to read it from the host ${READ_FAILURE_LIMIT} times in a row. Check it yourself, and call watch_pull_request to watch it again.`,
+      text: `SSHCode stopped watching pull request #${target.link.number} (${target.link.url}) because it kept failing to read it from the host. Check it yourself, and call watch_pull_request to watch it again.`,
       notification: {
         source: { kind: "monitor" },
         outcome: "failed",
@@ -496,7 +512,9 @@ export const make = Effect.gen(function* () {
       lastReads.delete(group.key);
       // The host's pause refuses later reads without a request, so waiting it out is free.
       if (isRateLimited(read.cause)) return;
-      const failures = (readFailures.get(group.key) ?? 0) + 1;
+      const failures =
+        (readFailures.get(group.key) ?? 0) +
+        (isUnanswered(read.cause) ? UNANSWERED_READ_WEIGHT : 1);
       readFailures.set(group.key, failures);
       // The count stays until every stop lands, so a failed stop is tried again on the next
       // failed read, and a watch started after the stops begins from zero.

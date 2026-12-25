@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -18,10 +19,12 @@ import {
 } from "./ChromiumKeys.ts";
 import { LinuxBrowserSecretPath } from "./LinuxBrowserSecret.ts";
 
-const { getPassword } = vi.hoisted(() => ({ getPassword: vi.fn<() => string | null>() }));
+const { getPassword } = vi.hoisted(() => ({
+  getPassword: vi.fn<() => Promise<string | undefined>>(),
+}));
 
 vi.mock("@napi-rs/keyring", () => ({
-  Entry: class {
+  AsyncEntry: class {
     getPassword = getPassword;
   },
 }));
@@ -90,15 +93,31 @@ describe("macOS Chromium secrets", () => {
 
   it.effect("derives the cookie key from the keychain secret", () =>
     Effect.gen(function* () {
-      getPassword.mockReturnValue("macos-secret");
+      getPassword.mockResolvedValue("macos-secret");
       const keys = yield* resolveChromiumKeys(request);
       expect(keys.cbcV10?.toString("hex")).toBe("3df7306fb1eac353289565a2f6b64f74");
     }).pipe(Effect.provide(layerNoProcesses)),
   );
 
+  it.effect("lets the app go on while the keychain prompt waits for an answer", () =>
+    Effect.gen(function* () {
+      const asked = yield* Deferred.make<void>();
+      const answer = Promise.withResolvers<string>();
+      getPassword.mockImplementation(() => {
+        Deferred.doneUnsafe(asked, Effect.void);
+        return answer.promise;
+      });
+      const reading = yield* Effect.forkChild(resolveChromiumKeys(request));
+      yield* Deferred.await(asked);
+      expect(reading.pollUnsafe()).toBeUndefined();
+      answer.resolve("macos-secret");
+      expect((yield* Fiber.join(reading)).cbcV10).toBeDefined();
+    }).pipe(Effect.provide(layerNoProcesses)),
+  );
+
   it.effect("reports a missing keychain entry", () =>
     Effect.gen(function* () {
-      getPassword.mockReturnValue(null);
+      getPassword.mockResolvedValue(undefined);
       const error = yield* resolveChromiumKeys(request).pipe(Effect.flip);
       expect(error.reason).toBe("keychainItemMissing");
     }).pipe(Effect.provide(layerNoProcesses)),
@@ -107,9 +126,7 @@ describe("macOS Chromium secrets", () => {
   it.effect("preserves a denied keychain approval", () =>
     Effect.gen(function* () {
       const denied = new Error("User denied access");
-      getPassword.mockImplementation(() => {
-        throw denied;
-      });
+      getPassword.mockRejectedValue(denied);
       const error = yield* resolveChromiumKeys(request).pipe(Effect.flip);
       expect(error.reason).toBe("needsKeychainApproval");
       expect(error.cause).toBe(denied);

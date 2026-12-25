@@ -97,7 +97,7 @@ export class AgentSessionImportProjectNotFoundError extends Schema.TaggedError<A
   { projectId: ProjectId },
 ) {
   override get message(): string {
-    return `Project '${this.projectId}' does not exist.`;
+    return "This project is gone. It may have been removed in another window.";
   }
 }
 
@@ -106,7 +106,7 @@ export class AgentSessionImportProjectChangedError extends Schema.TaggedError<Ag
   { projectId: ProjectId },
 ) {
   override get message(): string {
-    return `Project '${this.projectId}' changed directories. Scan for projects again before importing history.`;
+    return "This project uses another folder now. Look for projects again, then import its history.";
   }
 }
 
@@ -124,7 +124,7 @@ export class AgentSessionScanError extends Schema.TaggedError<AgentSessionScanEr
   },
 ) {
   override get message(): string {
-    return `Failed to scan agent sessions during ${this.operation}.`;
+    return "The earlier sessions on this computer could not be read. Try again.";
   }
 }
 

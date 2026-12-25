@@ -13,6 +13,7 @@ import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContex
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
 import { describe } from "vite-plus/test";
 
@@ -229,6 +230,47 @@ describe("Auto for a new chat", () => {
       });
       expect(yield* start([claude(), listens, antigravity()])).toBe(ASTRA);
       expect(yield* start([claude(), codex(), antigravity(limited)])).toBe(OPUS);
+    }),
+  );
+
+  it.effect("asks for fresh limits, and keeps a plan an hours-old reading calls used up", () =>
+    Effect.gen(function* () {
+      const checkedAt = "2026-12-22T15:30:00.000Z";
+      const google = antigravity({
+        usageLimits: {
+          checkedAt,
+          windows: [
+            {
+              id: "gemini-weekly",
+              label: "Gemini · Weekly",
+              kind: "weekly",
+              usedPercent: 100,
+              limited: true,
+              resetsAt: "2026-12-28T00:00:00.000Z",
+            },
+          ],
+        },
+      });
+      const refreshes = yield* Ref.make(0);
+      const { asked, hook } = rankingHook([NEON]);
+      const start = pick({
+        providers: [google],
+        hook: { ...hook, refreshLimits: Ref.update(refreshes, (count) => count + 1) },
+      }).pipe(Effect.map(({ modelSelection }) => modelSelection.model));
+
+      yield* TestClock.setTime(Date.parse(checkedAt) + 30 * 60_000);
+      expect(yield* start).toBe(fallback.model);
+      expect(asked).toEqual([]);
+      expect(yield* Ref.get(refreshes)).toBe(1);
+
+      yield* TestClock.setTime(Date.parse(checkedAt) + 3 * 60 * 60_000);
+      expect(yield* start).toBe(NEON);
+      // To the router it is nearly used up, so any plan with room comes first.
+      expect(asked[0]?.providers[0]?.usageLimits?.windows[0]).toMatchObject({
+        usedPercent: 99,
+        limited: false,
+      });
+      expect(yield* Ref.get(refreshes)).toBe(2);
     }),
   );
 
@@ -635,6 +677,8 @@ describe('a subagent on model "auto"', () => {
       readonly role?: "implementation" | "design" | "test" | "general" | "review";
       readonly parentModel?: string;
       readonly without?: ReadonlySet<string>;
+      readonly lead?: string;
+      readonly balanceAccounts?: boolean;
     } = {},
   ) => {
     const tried: Array<OrchestratorMcpTarget | undefined> = [];
@@ -648,9 +692,10 @@ describe('a subagent on model "auto"', () => {
         without: over.without,
         imageCount: over.imageCount ?? 0,
         hearing: over.hearing,
-        inheritedInstanceId: ProviderInstanceId.make("codex"),
+        inheritedInstanceId: ProviderInstanceId.make(over.lead ?? "codex"),
         providers: over.providers ?? [codex(), claude()],
         settings: {
+          balanceAccounts: over.balanceAccounts ?? true,
           providerInstances: Object.fromEntries(
             (over.providers ?? []).map(({ instanceId, driver }) => [
               instanceId,
@@ -695,6 +740,35 @@ describe('a subagent on model "auto"', () => {
     }),
   );
 
+  it.effect("stays on the lead's account with balancing off, while that can take it", () =>
+    Effect.gen(function* () {
+      const second = provider("claude_2", "claudeAgent", [OPUS], {
+        continuation: { groupKey: "claude" },
+      });
+      const hook: ModelRoutingHook.ModelRoutingHookShape = {
+        ...rankingHook([]).hook,
+        suggest: () =>
+          Effect.succeed({
+            routerPick: "",
+            routes: [{ instanceId: "claude_2", model: OPUS }],
+            domain: "coding",
+            latencyMs: 1,
+          }),
+      };
+      const accountOf = (lead: string, balanceAccounts: boolean, first = claude()) =>
+        resolveWith(
+          hook,
+          { model: "auto" },
+          { providers: [codex(), first, second], lead, balanceAccounts },
+        ).pipe(Effect.map(({ resolved }) => resolved?.providerInstanceId));
+      expect(yield* accountOf("claudeAgent", true)).toBe("claude_2");
+      expect(yield* accountOf("claudeAgent", false)).toBe("claudeAgent");
+      expect(yield* accountOf("claudeAgent", false, claude(limited))).toBe("claude_2");
+      // A lead on another harness has no account of this one to stay on.
+      expect(yield* accountOf("codex", false)).toBe("claude_2");
+    }),
+  );
+
   it.effect("hands over the reasons to keep, and drops the one a backup does not have", () =>
     Effect.gen(function* () {
       const why = {
@@ -730,9 +804,10 @@ describe('a subagent on model "auto"', () => {
                 )
               : Effect.succeed(reasons),
         );
-      expect(yield* reasonsFor({ model: "auto" })).toEqual(why);
+      expect(yield* reasonsFor({ model: "auto" })).toEqual({ ...why, domain: "coding" });
       expect(yield* reasonsFor({ model: "auto" }, OPUS)).toEqual({
         work: "coding",
+        domain: "coding",
         runnerUps: [{ instanceId: "antigravity", model: NEON }],
       });
       expect(yield* reasonsFor({ model: ASTRA })).toBeUndefined();
@@ -854,7 +929,10 @@ describe('a subagent on model "auto"', () => {
         Effect.forkChild({ startImmediately: true }),
       );
       yield* TestClock.adjust("5 seconds");
-      expect((yield* Fiber.join(stuck)).tried).toEqual([]);
+      expect(yield* Fiber.join(stuck)).toEqual({
+        message: "Auto took too long. Try again, or name a model.",
+        tried: [],
+      });
     }),
   );
 

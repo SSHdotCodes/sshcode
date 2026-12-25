@@ -1,8 +1,11 @@
+import { usePrivacyLabel, usePrivateComputers } from "../../hooks/usePrivacyMode";
 import { DeviceHostUpdates } from "../device/DeviceHostUpdates";
 import { DeviceToolVersions } from "../device/DeviceToolVersions";
 import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
 import { ScopedSwitch } from "./ScopedSwitch";
 import { DeviceHostsSettings } from "./DeviceHostsSettings";
+import { failedComputers } from "./deviceHostsSettings.logic";
+import { toastCommandFailure } from "../../state/commandFailureToast";
 /**
  * Integrations settings - preferences for surfaces SSHCode embeds rather than
  * owns. Browser is the first section: the defaults a preview tab opens at,
@@ -52,6 +55,7 @@ import { useEnvironments, usePrimaryEnvironment } from "~/state/environments";
 import { deviceEnvironment, useDeviceState } from "~/state/device";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
+import { useKeptWhileClosing } from "~/hooks/useKeptWhileClosing";
 import { previewEnvironment } from "~/state/preview";
 import { useServerConfigs } from "~/state/entities";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
@@ -134,6 +138,15 @@ type BrowserProfileDataBridge = Pick<
 export interface ServerProfileData {
   readonly environmentIds: ReadonlyArray<EnvironmentId>;
   readonly clear: (environmentId: EnvironmentId, profileId: string) => Promise<void>;
+}
+
+/** Names the computer that kept its copy, since the others may already be cleared. */
+class ServerProfileClearError extends Error {
+  constructor(label: string, cause: unknown) {
+    const reason = cause instanceof Error && cause.message ? cause.message : "Clearing it failed.";
+    super(reason.includes(label) ? reason : `${label}: ${reason}`, { cause });
+    this.name = "ServerProfileClearError";
+  }
 }
 
 export async function clearBrowserProfileData(
@@ -226,10 +239,9 @@ const viewportSelectLabel = (viewport: PreviewViewportSetting): string => {
   return PREVIEW_VIEWPORT_PRESETS.find((preset) => preset.id === value)?.label ?? "Responsive";
 };
 
-const isValidDimension = (value: number) =>
-  Number.isInteger(value) &&
-  value >= PREVIEW_VIEWPORT_MIN_DIMENSION &&
-  value <= PREVIEW_VIEWPORT_MAX_DIMENSION;
+/** The most pixels one side can have beside the other. */
+const maxDimensionBeside = (other: number) =>
+  Math.min(PREVIEW_VIEWPORT_MAX_DIMENSION, Math.floor(PREVIEW_VIEWPORT_MAX_AREA / other));
 
 /**
  * A sized viewport with width and height swapped. Presets keep their identity
@@ -286,9 +298,19 @@ function BrowserViewportSetting({ disabled }: { readonly disabled: boolean }) {
   // "256", which is a legal dimension, so an onValueChange handler would
   // persist that intermediate size and churn the settings file on every key.
   const commitDimension = (axis: "width" | "height", value: number | null) => {
-    if (value === null || !isValidDimension(value)) return;
-    const next = { ...presentedSize, [axis]: value };
-    if (next.width * next.height > PREVIEW_VIEWPORT_MAX_AREA) return;
+    if (value === null) return;
+    // The field hands on what was typed. Refusing a size over the limit would put the old one
+    // back without a word, so take the nearest one that is allowed.
+    const next = {
+      ...presentedSize,
+      [axis]: Math.max(
+        PREVIEW_VIEWPORT_MIN_DIMENSION,
+        Math.min(
+          Math.round(value),
+          maxDimensionBeside(axis === "width" ? presentedSize.height : presentedSize.width),
+        ),
+      ),
+    };
     if (sized && next.width === sized.width && next.height === sized.height) return;
     // Typing a size means the preset no longer describes it.
     updateSettings({ browserDefaultViewport: { _tag: "freeform", ...next } });
@@ -344,7 +366,7 @@ function BrowserViewportSetting({ disabled }: { readonly disabled: boolean }) {
               <NumberField
                 value={presentedSize.width}
                 min={PREVIEW_VIEWPORT_MIN_DIMENSION}
-                max={PREVIEW_VIEWPORT_MAX_DIMENSION}
+                max={maxDimensionBeside(presentedSize.height)}
                 disabled={disabled}
                 // Pixel counts read as raw numbers; grouping would show "1,024".
                 format={NO_GROUPING}
@@ -360,7 +382,7 @@ function BrowserViewportSetting({ disabled }: { readonly disabled: boolean }) {
               <NumberField
                 value={presentedSize.height}
                 min={PREVIEW_VIEWPORT_MIN_DIMENSION}
-                max={PREVIEW_VIEWPORT_MAX_DIMENSION}
+                max={maxDimensionBeside(presentedSize.width)}
                 disabled={disabled}
                 format={NO_GROUPING}
                 size="sm"
@@ -680,7 +702,8 @@ function DeviceIntegrationControls({
 }) {
   const canConfigure = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
   const { state, loaded } = useDeviceState(environmentId);
-  const { scope, environments, connectedEnvironments } = useSettingsScope();
+  const { scope, environments, ...settingsScope } = useSettingsScope();
+  const connectedEnvironments = usePrivateComputers(settingsScope.connectedEnvironments);
   const updateSettings = useUpdateScopedSettings();
   const projectScope = scope.kind === "project" || scope.kind === "checkout";
   const anyHubEnabled = connectedEnvironments.some(
@@ -728,15 +751,12 @@ function DeviceIntegrationControls({
           });
         }),
       );
-      const failed = environments.filter((_, index) => {
-        const result = results[index];
-        return result?.status !== "fulfilled" || result.value._tag === "Failure";
-      });
+      const failed = failedComputers(environments, results);
       if (failed.length > 0) {
         toastManager.add({
           type: "error",
           title: "Device settings not saved on all computers",
-          description: `Could not update ${failed.map((environment) => environment.label).join(", ")}.`,
+          description: failed.join("\n"),
         });
       }
     } finally {
@@ -768,7 +788,7 @@ function DeviceIntegrationControls({
                       setUpdateError({
                         tool,
                         message:
-                          "Update failed. Check this host's network connection and try again.",
+                          "Update failed. Check this computer's internet connection, then try again.",
                       });
                   })
                   .finally(() => setPending(null));
@@ -785,9 +805,9 @@ function DeviceIntegrationControls({
               onClick={() => {
                 if (!environmentId) return;
                 setPending("check");
-                void list({ environmentId, input: { inspectOnly: true } }).finally(() =>
-                  setPending(null),
-                );
+                void list({ environmentId, input: { inspectOnly: true } })
+                  .then((result) => toastCommandFailure(result, "Could not check versions"))
+                  .finally(() => setPending(null));
               }}
             >
               {pending === "check" ? "Checking…" : "Check versions"}
@@ -867,7 +887,9 @@ function DeviceIntegrationControls({
                 onClick={() => {
                   if (!environmentId) return;
                   setPending("check");
-                  void list({ environmentId, input: {} }).finally(() => setPending(null));
+                  void list({ environmentId, input: {} })
+                    .then((result) => toastCommandFailure(result, "Could not check devices"))
+                    .finally(() => setPending(null));
                 }}
               >
                 {pending === "check" ? "Checking…" : "Refresh"}
@@ -974,7 +996,9 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
   const defaultProfileId = useClientSettings((settings) => settings.browserDefaultProfileId);
   const settingsHydrated = useClientSettingsHydrated();
   const updateSettings = useUpdatePrimarySettings();
-  const { environments, isReady: environmentsReady } = useEnvironments();
+  const { environments: catalog, isReady: environmentsReady } = useEnvironments();
+  const environments = usePrivateComputers(catalog);
+  const privateLabel = usePrivacyLabel();
   const primaryEnvironment = usePrimaryEnvironment();
   const [sources, setSources] = useState<ReadonlyArray<BrowserImportSource> | null>(null);
   const [importSession, setImportSession] = useState<{
@@ -984,6 +1008,11 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
   } | null>(null);
   const [profilePendingRemoval, setProfilePendingRemoval] = useState<BrowserProfile | null>(null);
   const [profilePendingClear, setProfilePendingClear] = useState<BrowserProfile | null>(null);
+  const removalName = useKeptWhileClosing(
+    profilePendingRemoval !== null,
+    profilePendingRemoval?.name,
+  );
+  const clearName = useKeptWhileClosing(profilePendingClear !== null, profilePendingClear?.name);
   const [profileRemovalError, setProfileRemovalError] = useState<string | null>(null);
   const [profileRemovalInFlight, setProfileRemovalInFlight] = useState(false);
   const serverConfigs = useServerConfigs();
@@ -999,7 +1028,12 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
       ),
     clear: async (environmentId, profileId) => {
       const result = await runClearServerProfile({ environmentId, input: { profileId } });
-      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+      if (result._tag === "Failure") {
+        const label =
+          environments.find((environment) => environment.environmentId === environmentId)?.label ??
+          environmentId;
+        throw new ServerProfileClearError(label, squashAtomCommandFailure(result));
+      }
     },
   };
   const removalAvailable = browserProfileRemovalAvailable(
@@ -1054,7 +1088,7 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
       toastManager.add({
         type: "error",
         title: `Could not clear ${name}'s data`,
-        description: "You're not connected to a server yet.",
+        description: "Connect to a computer first.",
       });
       return;
     }
@@ -1067,8 +1101,12 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
       .then(() => {
         toastManager.add({ type: "success", title: `Cleared ${name}'s cookies and cache` });
       })
-      .catch(() => {
-        toastManager.add({ type: "error", title: `Could not clear ${name}'s data` });
+      .catch((error: unknown) => {
+        toastManager.add({
+          type: "error",
+          title: `Could not clear ${name}'s data`,
+          ...(error instanceof ServerProfileClearError ? { description: error.message } : {}),
+        });
       });
   };
 
@@ -1089,8 +1127,12 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
         id,
         serverProfileData,
       );
-    } catch {
-      setProfileRemovalError("Profile data could not be deleted. Try again.");
+    } catch (error) {
+      setProfileRemovalError(
+        error instanceof ServerProfileClearError
+          ? `Profile data could not be deleted. ${error.message}`
+          : "Profile data could not be deleted. Try again.",
+      );
       setProfileRemovalInFlight(false);
       return;
     }
@@ -1398,10 +1440,7 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
                   <MenuItem
                     disabled={!settingsHydrated || !removalAvailable}
                     onClick={() => {
-                      // Clearing a server copy closes its open tabs, so it asks first.
-                      if (serverProfileData.environmentIds.length > 0) {
-                        setProfilePendingClear(profile);
-                      } else clearProfileData(profile.id, profile.name);
+                      if (settingsHydrated) setProfilePendingClear(profile);
                     }}
                   >
                     Clear cookies and cache
@@ -1444,7 +1483,7 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
       >
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>Remove “{profilePendingRemoval?.name}”?</AlertDialogTitle>
+            <AlertDialogTitle>Remove “{removalName}”?</AlertDialogTitle>
             <AlertDialogDescription>
               Its cookies and logins are deleted. Desktop tabs already open in this profile stay
               open until you close them; server browser tabs close now.
@@ -1489,11 +1528,12 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
       >
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>
-              Clear “{profilePendingClear?.name}”’s cookies and cache?
-            </AlertDialogTitle>
+            <AlertDialogTitle>Clear “{clearName}”’s cookies and cache?</AlertDialogTitle>
             <AlertDialogDescription>
-              You are signed out of its sites. Server browser tabs open in this profile close now.
+              You are signed out of its sites.
+              {serverProfileData.environmentIds.length > 0
+                ? " Server browser tabs open in this profile close now."
+                : null}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -1514,7 +1554,11 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
       {importSession ? (
         <BrowserImportWizard
           source={importSession.source}
-          destinationEnvironmentName={importSession.environmentName}
+          destinationEnvironmentName={privateLabel(
+            "Computer",
+            importSession.environmentId,
+            importSession.environmentName,
+          )}
           targetProfiles={listedProfiles.map((profile) => ({ id: profile.id, name: profile.name }))}
           canCreateProfile={settingsHydrated && !atProfileLimit}
           onImport={(input) =>

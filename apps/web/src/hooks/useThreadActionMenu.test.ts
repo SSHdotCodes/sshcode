@@ -22,8 +22,10 @@ const OWN_CHAT = { rootThreadId: "thread", parentThreadId: null, relationshipToP
 const state = vi.hoisted(() => ({
   granted: new Set<string>(),
   lineage: {} as object,
+  subagents: 0,
   metadata: vi.fn(),
   effects: [] as string[],
+  copied: null as string | null,
   completed: deferred<void>(),
   show: vi.fn<
     (
@@ -53,7 +55,10 @@ vi.mock("react", async (importOriginal) => ({
   useMemo: (factory: () => unknown) => factory(),
 }));
 vi.mock("@tanstack/react-router", () => ({
-  useRouter: () => ({ navigate: async () => recordEffect("project-settings") }),
+  useRouter: () => ({
+    navigate: async (to: { to: string }) =>
+      recordEffect(to.to.startsWith("/team/") ? "team-page" : "project-settings"),
+  }),
 }));
 vi.mock("./useTheme", () => ({
   useUiMode: () => ["default", () => undefined],
@@ -61,6 +66,7 @@ vi.mock("./useTheme", () => ({
 vi.mock("../state/session", () => ({
   readEnvironmentScope: (environmentId: string, scope: string) =>
     scope === AuthOrchestrationOperateScope && state.granted.has(environmentId),
+  readOperateRefusal: () => "This connection cannot change chats.",
 }));
 vi.mock("../state/entities", () => ({
   readEnvironmentSupportsAutoSettleOptOut: () => true,
@@ -69,6 +75,7 @@ vi.mock("../state/entities", () => ({
   readEnvironmentSupportsSettlement: () => true,
   readEnvironmentSupportsSnooze: () => true,
   readEnvironmentSupportsTitleRegeneration: () => true,
+  readSubagentCount: () => state.subagents,
   readThreadShell: () => ({
     id: "thread",
     environmentId: "secondary",
@@ -83,7 +90,9 @@ vi.mock("../state/entities", () => ({
     deletedAt: null,
     source: {},
   }),
-  useProjects: () => [{ id: "project", environmentId: "secondary" }],
+  useProjects: () => [
+    { id: "project", environmentId: "secondary", workspaceRoot: "/worktrees/app-made" },
+  ],
   useServerConfigs: () => new Map(),
 }));
 vi.mock("../state/environments", () => ({ usePrimaryEnvironmentId: () => "primary" }));
@@ -145,7 +154,12 @@ vi.mock("../components/Sidebar.snooze", () => ({
   snoozeWakeDescription: () => "later",
 }));
 vi.mock("./useCopyToClipboard", () => ({
-  useCopyToClipboard: () => ({ copyToClipboard: () => recordEffect("copy") }),
+  useCopyToClipboard: () => ({
+    copyToClipboard: (text: string) => {
+      state.copied = text;
+      recordEffect("copy");
+    },
+  }),
 }));
 vi.mock("./useHandleNewThread", () => ({
   useNewThreadHandler: () => async () => recordEffect("draft"),
@@ -192,7 +206,6 @@ const position = { x: 10, y: 20 };
 const createMenu = () =>
   useThreadActionMenu({
     threadRef: target,
-    projectCwd: "/project",
     onStartRename: () => recordEffect("rename"),
   });
 
@@ -200,6 +213,7 @@ beforeEach(() => {
   state.granted = new Set(["primary"]);
   state.effects = [];
   state.lineage = OWN_CHAT;
+  state.subagents = 0;
   state.metadata.mockReset();
   state.completed = deferred<void>();
   state.show.mockReset().mockResolvedValue(null);
@@ -266,6 +280,25 @@ describe("thread menu permissions", () => {
     });
   });
 
+  it("names the page with all subagents once the chat has two", () => {
+    const labels = () => state.show.mock.calls.at(-1)![0].map((item) => item.label);
+    state.subagents = 1;
+    createMenu().openMenu(position);
+    expect(labels().join()).not.toContain("on one page");
+    state.subagents = 18;
+    createMenu().openMenu(position);
+    expect(labels()).toContain("All 18 subagents on one page");
+  });
+
+  it("copies the path of a chat's project, also one that the header does not name", async () => {
+    // Bug covered: a chat in a folder the app made said it had no path to copy, though the
+    // sidebar's menu copied it.
+    state.show.mockResolvedValue("copy-path");
+    createMenu().openMenu(position);
+    await state.completed.promise;
+    expect(state.copied).toBe("/worktrees/app-made");
+  });
+
   it("offers no muting on a subagent, whose alerts are its lead chat's", () => {
     state.lineage = {
       rootThreadId: "lead",
@@ -281,6 +314,7 @@ describe("thread menu permissions", () => {
     ["copy-thread-id", "copy"],
     ["mark-unread", "mark-unread"],
     ["project-settings", "project-settings"],
+    ["all-subagents", "team-page"],
   ] as const)("keeps %s available without task permission", async (action, effect) => {
     state.show.mockResolvedValue(action);
     createMenu().openMenu(position);

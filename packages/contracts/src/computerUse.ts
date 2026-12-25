@@ -101,9 +101,12 @@ export class ComputerUseError extends Schema.TaggedError<ComputerUseError>()("Co
     "driver_failure",
     "cancelled",
   ]),
+  /** What went wrong and what to do next, where the reason alone would mislead. */
+  detail: Schema.optionalKey(Schema.String),
   cause: Schema.optionalKey(Schema.Defect()),
 }) {
   override get message(): string {
+    if (this.detail !== undefined) return this.detail;
     switch (this.reason) {
       case "disabled":
         return "Computer use is off. Enable it in Settings > Computer use.";
@@ -112,7 +115,7 @@ export class ComputerUseError extends Schema.TaggedError<ComputerUseError>()("Co
       case "blocked_app":
         return "This app is blocked in Computer use settings.";
       case "busy":
-        return "Computer control is busy. Check status and retry when control is available.";
+        return "Computer control is busy. Try again when it is free.";
       case "invalid_lease":
         return "Computer control expired or was released. Open the app again.";
       case "permission_required":

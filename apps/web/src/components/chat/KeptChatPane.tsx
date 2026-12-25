@@ -1,5 +1,6 @@
 import { RegistryContext } from "@effect/atom-react";
-import type { AtomRegistry } from "effect/reactivity";
+import { atomWhileHidden } from "@t3tools/client-runtime/state/runtime";
+import type { Atom, AtomRegistry } from "effect/reactivity";
 import { Activity, use, useEffect, useLayoutEffect, useState, type ReactNode } from "react";
 
 import { KeptViewHiddenContext, useKeptViewHidden } from "../../lib/keptViewHidden";
@@ -13,6 +14,7 @@ export const useKeptChatPaneHidden = useKeptViewHidden;
  * a revealed view would read rebuilt values and render again, or fall back to
  * loading. The pane holds those subscriptions while hidden, dropping their
  * notifications, so a revealed view re-renders only for data that really changed.
+ * Where an atom has a quieter one for hidden views, it holds that instead.
  */
 export function KeptChatPane(props: { hidden: boolean; children: ReactNode }) {
   // The chat area around a shown chat can itself be hidden, behind Settings for example.
@@ -45,13 +47,21 @@ export function KeptChatPane(props: { hidden: boolean; children: ReactNode }) {
 export function createPaneRegistry(base: AtomRegistry.AtomRegistry) {
   let hidden = false;
   const held = new Set<() => void>();
-  const hold = (release: () => void) => () => {
-    if (hidden) held.add(release);
-    else release();
+  const hold = (atom: Atom.Atom<unknown>, release: () => void) => () => {
+    if (!hidden) return release();
+    const quiet = atomWhileHidden(atom);
+    if (quiet === atom) {
+      held.add(release);
+      return;
+    }
+    // Before the release, so that what both share stays.
+    held.add(base.mount(quiet));
+    release();
   };
   const subscribe: AtomRegistry.AtomRegistry["subscribe"] = (atom, f, options) => {
     let open = true;
     const release = hold(
+      atom,
       base.subscribe(
         atom,
         (value) => {
@@ -65,7 +75,7 @@ export function createPaneRegistry(base: AtomRegistry.AtomRegistry) {
       release();
     };
   };
-  const mount: AtomRegistry.AtomRegistry["mount"] = (atom) => hold(base.mount(atom));
+  const mount: AtomRegistry.AtomRegistry["mount"] = (atom) => hold(atom, base.mount(atom));
   const registry = new Proxy(base, {
     get(target, key) {
       if (key === "subscribe") return subscribe;

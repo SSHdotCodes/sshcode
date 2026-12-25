@@ -67,6 +67,20 @@ describe("parseClaudeLine", () => {
     expect(text?.totals).toEqual(toolUse?.totals);
   });
 
+  it("tells hour-long cache writes from five-minute ones", () => {
+    const line = (lifetimes: unknown) => {
+      const row = JSON.parse(claudeLine({ messageId: "msg_1", contentType: "text" }));
+      row.message.usage.cache_creation = lifetimes;
+      return parseClaudeLine(JSON.stringify(row));
+    };
+    const main = line({ ephemeral_1h_input_tokens: 66818, ephemeral_5m_input_tokens: 0 });
+    expect(main?.hourCacheCreationTokens).toBe(66818);
+    expect(main?.totals.cacheCreationTokens).toBe(66818);
+    // Subagents and API keys write five-minute entries; older logs do not say.
+    for (const other of [{ ephemeral_1h_input_tokens: 0 }, null, undefined])
+      expect(line(other)).not.toHaveProperty("hourCacheCreationTokens");
+  });
+
   it("ignores records that are not assistant messages", () => {
     expect(parseClaudeLine(JSON.stringify({ type: "user", message: {} }))).toBeNull();
     expect(parseClaudeLine("not json")).toBeNull();

@@ -1,0 +1,157 @@
+// @vitest-environment jsdom
+import { LegendList, type LegendListRef } from "@legendapp/list/react";
+import { Activity, act, createRef } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+
+// The real list, in a page whose animation frames, sizes and scroll events the test hands out.
+const ROWS = 20;
+const ROW_HEIGHT = 200;
+let viewport = 600;
+// A chat that is off screen neither scrolls nor hears of it.
+let onScreen = true;
+let frames = new Map<number, FrameRequestCallback>();
+let nextFrame = 0;
+let observers: Array<{ element: Element; notify: () => void }> = [];
+let root: Root;
+let host: HTMLElement;
+const list = createRef<LegendListRef>();
+
+const heightOf = (element: Element) =>
+  element.classList.contains("h-full")
+    ? viewport
+    : element.querySelectorAll("[data-row]").length * ROW_HEIGHT;
+
+/** Runs every waiting frame `count` times over and says how many callbacks that were. */
+async function runFrames(count: number) {
+  let ran = 0;
+  for (let index = 0; index < count; index++) {
+    const batch = [...frames.values()];
+    frames.clear();
+    ran += batch.length;
+    await act(async () => {
+      for (const frame of batch) frame(performance.now());
+    });
+  }
+  return ran;
+}
+
+async function show(mode: "visible" | "hidden") {
+  await act(async () =>
+    root.render(
+      <Activity mode={mode}>
+        <LegendList
+          ref={list}
+          className="h-full"
+          data={Array.from({ length: ROWS }, (_, index) => `row ${index}`)}
+          keyExtractor={(item) => item}
+          renderItem={({ item }) => <div data-row>{item}</div>}
+          estimatedItemSize={90}
+          recycleItems={false}
+          initialScrollAtEnd
+        />
+      </Activity>,
+    ),
+  );
+}
+
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  viewport = 600;
+  frames = new Map();
+  observers = [];
+  vi.stubGlobal("requestAnimationFrame", (frame: FrameRequestCallback) => {
+    frames.set(++nextFrame, frame);
+    return nextFrame;
+  });
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(private readonly callback: ResizeObserverCallback) {}
+      observe(element: Element) {
+        observers.push({
+          element,
+          notify: () =>
+            this.callback(
+              [
+                {
+                  target: element,
+                  contentRect: element.getBoundingClientRect(),
+                } as unknown as ResizeObserverEntry,
+              ],
+              this as unknown as ResizeObserver,
+            ),
+        });
+      }
+      unobserve(element: Element) {
+        observers = observers.filter((observer) => observer.element !== element);
+      }
+      disconnect() {}
+    },
+  );
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    return new DOMRect(0, 0, 400, heightOf(this));
+  });
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(() => viewport);
+  vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(() => ROWS * ROW_HEIGHT);
+  onScreen = true;
+  const scrollTo = (element: Element, top: number) => {
+    if (!onScreen) return;
+    element.scrollTop = top;
+    element.dispatchEvent(new Event("scroll"));
+  };
+  Object.assign(Element.prototype, {
+    scrollTo(this: Element, options: ScrollToOptions) {
+      scrollTo(this, options.top ?? 0);
+    },
+    scrollBy(this: Element, options: ScrollToOptions) {
+      scrollTo(this, this.scrollTop + (options.top ?? 0));
+    },
+  });
+  host = document.body.appendChild(document.createElement("div"));
+  root = createRoot(host);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  host.remove();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+/** Opens a chat at its end and makes it lower, so that the list waits to reach the new end. */
+async function openAndResize() {
+  await show("visible");
+  await runFrames(20);
+  expect(frames.size).toBe(0);
+  const scroller = host.querySelector(".h-full")!;
+  expect(scroller.scrollTop).toBeGreaterThan(0);
+  onScreen = false;
+  viewport = 500;
+  await act(async () => {
+    for (const observer of observers) observer.notify();
+  });
+  await runFrames(5);
+  expect(frames.size).toBe(1);
+  return scroller;
+}
+
+it("asks for no more frames once its chat is closed", async () => {
+  await openAndResize();
+  await act(async () => root.render(null));
+  expect(await runFrames(60)).toBe(0);
+});
+
+it("rests while its chat is hidden and carries on when it is shown again", async () => {
+  const scroller = await openAndResize();
+  await show("hidden");
+  expect(await runFrames(60)).toBe(0);
+  const before = scroller.scrollTop;
+  await show("visible");
+  onScreen = true;
+  await act(async () => scroller.dispatchEvent(new Event("scroll")));
+  await runFrames(10);
+  expect(scroller.scrollTop).toBe(before + 100);
+  expect(frames.size).toBe(0);
+});

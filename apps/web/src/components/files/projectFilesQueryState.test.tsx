@@ -24,10 +24,8 @@ vi.mock("~/state/session", () => ({
 }));
 
 vi.mock("~/state/presentation", () => ({
-  useEnvironmentPresentation: () => ({
-    isReady: true,
-    presentation: { connection: { phase: authorizationMocks.phase, error: null } },
-  }),
+  useEnvironmentPresentationValue: (_id: unknown, select: (presentation: unknown) => unknown) =>
+    select({ connection: { phase: authorizationMocks.phase, error: null } }),
 }));
 
 const projectMocks = vi.hoisted(() => ({

@@ -80,6 +80,26 @@ describe("macOS modifier pair poller", () => {
     expect(onFailure).toHaveBeenCalledOnce();
   });
 
+  // The app's start waits for this: without a limit, a stuck helper keeps the server from starting.
+  it("gives up on a poller that never gets ready", async () => {
+    vi.useFakeTimers();
+    try {
+      spawnedPollers.length = 0;
+      const started = startMacModifierPairShortcutProcess(
+        "shift",
+        () => undefined,
+        () => undefined,
+      );
+      const outcome = vi.fn();
+      void started.catch(outcome);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(outcome).toHaveBeenCalledOnce();
+      expect(spawnedPollers[0]!.kill).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("rejects when the poller dies before it is ready", async () => {
     spawnedPollers.length = 0;
     const started = startMacModifierPairShortcutProcess(
@@ -88,6 +108,6 @@ describe("macOS modifier pair poller", () => {
       () => undefined,
     );
     spawnedPollers[0]!.emitExit(1);
-    await expect(started).rejects.toThrow(/exited with code 1/);
+    await expect(started).rejects.toThrow(/stopped \(code 1\)/);
   });
 });

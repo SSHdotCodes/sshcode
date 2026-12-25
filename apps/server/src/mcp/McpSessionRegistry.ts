@@ -360,12 +360,6 @@ export const clearActiveMcpRun = (threadId: ThreadId, runId: RunId): Effect.Effe
     ? activeMcpSessionRegistry.clearRun(threadId, runId)
     : Effect.void;
 
-const revokeActiveMcpThread = (threadId: ThreadId): Effect.Effect<void> =>
-  activeMcpSessionRegistry ? activeMcpSessionRegistry.revokeThread(threadId) : Effect.void;
-
-const revokeAllActiveMcpCredentials = (): Effect.Effect<void> =>
-  activeMcpSessionRegistry ? activeMcpSessionRegistry.revokeAll : Effect.void;
-
 /** Exposed for tests. */
 export const __testing = {
   make: makeWithOptions,

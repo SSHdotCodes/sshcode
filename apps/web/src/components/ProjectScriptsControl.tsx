@@ -46,6 +46,7 @@ import {
   MenuSubPopup,
 } from "./ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
+import { ignoreSecondClick } from "~/lib/secondClick";
 import { cn } from "~/lib/utils";
 import {
   THREAD_DETAILS_PANEL_CHEVRON_CLASS,
@@ -162,7 +163,7 @@ export default function ProjectScriptsControl({
       setEditorRequest({
         scriptId: null,
         initial: payload,
-        error: error instanceof Error ? error.message : "Failed to import action.",
+        error: error instanceof Error ? error.message : "Could not import action.",
       });
     }
   };
@@ -312,6 +313,8 @@ export default function ProjectScriptsControl({
                   // toolbar styling needs its own hook.
                   data-toolbar-control=""
                   aria-disabled={!onRunScript || undefined}
+                  // The terminal is not busy yet, so a second run would be typed into the first.
+                  onClickCapture={ignoreSecondClick}
                   onClick={() => onRunScript?.(primaryScript)}
                 />
               }

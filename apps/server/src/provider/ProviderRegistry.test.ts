@@ -5,11 +5,13 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, it, assert, expect } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
@@ -289,11 +291,12 @@ function layerFailingSpawner(description: string) {
   );
 }
 
-function layerHangingScopedSpawner(killCalls: Ref.Ref<number>) {
+function layerHangingScopedSpawner(killCalls: Ref.Ref<number>, started?: Deferred.Deferred<void>) {
   return Layer.succeed(
     ChildProcessSpawner.ChildProcessSpawner,
     ChildProcessSpawner.make(() =>
       Effect.gen(function* () {
+        if (started) yield* Deferred.succeed(started, undefined);
         const handle = ChildProcessSpawner.makeHandle({
           pid: ChildProcessSpawner.ProcessId(1),
           exitCode: Effect.never,
@@ -531,7 +534,24 @@ it.layer(
         assert.strictEqual(status.auth.status, "unauthenticated");
         assert.strictEqual(
           status.message,
-          "Codex CLI is not authenticated. Run `codex login` and try again.",
+          "Codex is signed out. In a terminal on this computer, run `codex login`, then refresh.",
+        );
+      }),
+    );
+
+    it.effect("names the folder of a second signed-out Codex account in its sign-in command", () =>
+      Effect.gen(function* () {
+        const status = yield* checkCodexProviderStatus(
+          { ...defaultCodexSettings, homePath: "/home/me/.codex work" },
+          () =>
+            Effect.succeed(
+              makeCodexProbeSnapshot({ account: { account: null, requiresOpenaiAuth: true } }),
+            ),
+        ).pipe(Effect.provideService(HostProcess.Platform, "linux"));
+
+        assert.strictEqual(
+          status.message,
+          "Codex is signed out. In a terminal on this computer, run `CODEX_HOME='/home/me/.codex work' codex login`, then refresh.",
         );
       }),
     );
@@ -630,9 +650,9 @@ it.layer(
           ["compact", "side", "goal", "feedback"],
         );
         assert.include(status.message, binaryPath);
-        assert.include(status.message, "Settings › Providers › Codex › Binary path on the server");
+        assert.include(status.message, "Settings › Providers › Codex › Binary path");
         assert.strictEqual(
-          status.message?.includes("Installing ChatGPT or Codex desktop"),
+          status.message?.includes("the ChatGPT app alone is not enough"),
           binaryPath === "codex",
         );
         assert.strictEqual(settings.binaryPath, binaryPath);
@@ -676,7 +696,7 @@ it.layer(
         assert.strictEqual(status.refreshing, true);
         assert.strictEqual(
           status.message,
-          "Timed out while checking Codex app-server provider status.",
+          "Codex took too long to answer. SSHCode checks it again by itself.",
         );
         assert.strictEqual(yield* Ref.get(killCalls), 1);
       }),
@@ -1271,7 +1291,7 @@ it.layer(
         checkedAt: "2026-07-17T00:01:00.000Z",
         version: null,
         models: [],
-        message: "OpenCode provider status has not been checked in this session yet.",
+        message: "OpenCode has not been checked yet.",
       } satisfies ServerProvider;
       const loggedOutProvider = {
         ...previousProvider,
@@ -3396,6 +3416,36 @@ it.layer(
           yield* registry.refreshInstance(codexInstanceId);
           assert.deepStrictEqual((yield* registry.getProviders)[0]?.recentFailure, failure);
 
+          // Nor does a busy provider say that the limit is over, or a model the plan lacks that
+          // the others may run again.
+          const busy = {
+            kind: "provider_error",
+            message: "Overloaded.",
+            occurredAt: "2026-04-29T10:06:00.000Z",
+            resetAt: "2999-01-01T00:00:00.000Z",
+          } as const;
+          yield* registry.setProviderRecentFailure({ instanceId: codexInstanceId, failure: busy });
+          assert.deepStrictEqual((yield* registry.getProviders)[0]?.recentFailure, failure);
+          const { modelIds, ...wholeAccount } = failure;
+          yield* registry.setProviderRecentFailure({
+            instanceId: codexInstanceId,
+            failure: wholeAccount,
+          });
+          yield* registry.setProviderRecentFailure({
+            instanceId: codexInstanceId,
+            failure: { ...busy, kind: "subscription_error", onlyModels: modelIds },
+          });
+          assert.deepStrictEqual((yield* registry.getProviders)[0]?.recentFailure, wholeAccount);
+
+          // An account that answers with a limit is signed in.
+          yield* registry.setProviderRecentFailure({ instanceId: codexInstanceId, failure: null });
+          yield* registry.setProviderRecentFailure({
+            instanceId: codexInstanceId,
+            failure: { ...busy, kind: "authentication_error" },
+          });
+          yield* registry.setProviderRecentFailure({ instanceId: codexInstanceId, failure });
+          assert.deepStrictEqual((yield* registry.getProviders)[0]?.recentFailure, failure);
+
           yield* registry.setProviderRecentFailure({ instanceId: codexInstanceId, failure: null });
           assert.strictEqual((yield* registry.getProviders)[0]?.recentFailure, undefined);
 
@@ -3736,8 +3786,135 @@ it.layer(
             yield* Fiber.join(disproved);
             assert.isUndefined((yield* registry.getProviders)[0]?.recentFailure);
             assert.strictEqual(yield* Ref.get(invalidations), 4);
+
+            // Another key helps a refused one: the sign-in command would not.
+            const refused = {
+              ...failure,
+              keyRefused: true,
+              message: "API key refused. Replace it.",
+              occurredAt: "2026-11-22T21:10:00.000Z",
+            };
+            yield* registry.setProviderRecentFailure({ instanceId: workAccount, failure: refused });
+            assert.strictEqual(
+              (yield* registry.getProviders)[0]?.recentFailure?.message,
+              refused.message,
+            );
           }).pipe(Effect.provide(runtimeServices));
         }),
+    );
+
+    it.effect("drops a failure once another account or a new sign-in takes its place", () =>
+      Effect.gen(function* () {
+        const driver = ProviderDriverKind.make("cursor");
+        const instanceId = ProviderInstanceId.make("cursor");
+        const signedIn = (email: string, minute: string) =>
+          ({
+            instanceId,
+            driver,
+            status: "ready",
+            enabled: true,
+            installed: true,
+            auth: { status: "authenticated", email },
+            checkedAt: `2026-11-22T10:${minute}:00.000Z`,
+            version: "1.0.0",
+            models: [],
+            slashCommands: [],
+            skills: [],
+          }) as const satisfies ServerProvider;
+        const signedOut = (minute: string) =>
+          ({
+            ...signedIn("", minute),
+            status: "error",
+            auth: { status: "unauthenticated" },
+          }) as const satisfies ServerProvider;
+        const liveSnapshot = yield* Ref.make<ServerProvider>(signedIn("first@example.com", "00"));
+        const instance = {
+          instanceId,
+          driverKind: driver,
+          continuationIdentity: { driverKind: driver, continuationKey: "cursor:instance:cursor" },
+          displayName: undefined,
+          enabled: true,
+          snapshot: {
+            resolveMaintenance: () =>
+              Effect.succeed(
+                makeManualOnlyProviderMaintenanceCapabilities({
+                  provider: driver,
+                  packageName: null,
+                }),
+              ),
+            getSnapshot: Ref.get(liveSnapshot),
+            refresh: Ref.get(liveSnapshot),
+            streamChanges: Stream.empty,
+            applyUsageLimits: () => Effect.void,
+          },
+          orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+          textGeneration: {} as ProviderInstance["textGeneration"],
+        } satisfies ProviderInstance;
+        const layerInstanceRegistry = Layer.succeed(
+          ProviderInstanceRegistry.ProviderInstanceRegistry,
+          {
+            getInstance: (id) => Effect.succeed(id === instanceId ? instance : undefined),
+            listInstances: Effect.succeed([instance]),
+            listUnavailable: Effect.succeed([]),
+            streamChanges: Stream.empty,
+            subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), (pubsub) =>
+              PubSub.subscribe(pubsub),
+            ),
+          },
+        );
+        const scope = yield* Scope.make();
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
+        const runtimeServices = yield* Layer.build(
+          ProviderRegistry.layer.pipe(
+            Layer.provideMerge(layerInstanceRegistry),
+            Layer.provideMerge(
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-provider-registry-account-" }),
+            ),
+            Layer.provideMerge(layerBackgroundPolicyAlwaysRun),
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ).pipe(Scope.provide(scope));
+
+        yield* Effect.gen(function* () {
+          const registry = yield* ProviderRegistry.ProviderRegistry;
+          const failureNow = registry.getProviders.pipe(
+            Effect.map((providers) => providers[0]?.recentFailure),
+          );
+          const check = (snapshot: ServerProvider) =>
+            Ref.set(liveSnapshot, snapshot).pipe(
+              Effect.andThen(registry.refreshInstance(instanceId)),
+              Effect.andThen(failureNow),
+            );
+          const limit = {
+            kind: "usage_limit",
+            message: "You've hit your limit.",
+            occurredAt: "2026-11-22T10:05:00.000Z",
+            resetAt: "2999-01-01T00:00:00.000Z",
+          } as const;
+
+          // The same account keeps its limit, also through a sign-out and back.
+          yield* registry.refreshInstance(instanceId);
+          yield* registry.setProviderRecentFailure({ instanceId, failure: limit });
+          assert.deepEqual(yield* check(signedIn("first@example.com", "10")), limit);
+          assert.deepEqual(yield* check(signedOut("11")), limit);
+          assert.deepEqual(yield* check(signedIn("first@example.com", "12")), limit);
+          // Another account signed in on the same card: the old one's limit is not its own.
+          assert.deepEqual(yield* check(signedOut("13")), limit);
+          assert.isUndefined(yield* check(signedIn("second@example.com", "14")));
+
+          // A program without a limits reading: a check that finds nobody, then somebody again.
+          const authentication = {
+            kind: "authentication_error",
+            message: "Signed out. Sign in again.",
+            occurredAt: "2026-11-22T10:20:00.000Z",
+            resetAt: "2026-11-22T11:20:00.000Z",
+          } as const;
+          yield* registry.setProviderRecentFailure({ instanceId, failure: authentication });
+          assert.deepEqual(yield* check(signedIn("second@example.com", "21")), authentication);
+          assert.deepEqual(yield* check(signedOut("22")), authentication);
+          assert.isUndefined(yield* check(signedIn("second@example.com", "23")));
+        }).pipe(Effect.provide(runtimeServices));
+      }),
     );
 
     it.effect(
@@ -3995,6 +4172,101 @@ it.layer(
       }),
     );
 
+    it.effect("an account added again under a removed one's name starts without its failure", () =>
+      Effect.gen(function* () {
+        const driver = ProviderDriverKind.make("grok");
+        const work = ProviderInstanceId.make("grok_work");
+        const provider = {
+          instanceId: work,
+          driver,
+          status: "ready",
+          enabled: true,
+          installed: true,
+          auth: { status: "authenticated" },
+          checkedAt: "2026-04-29T10:00:00.000Z",
+          version: "1.0.0",
+          models: [],
+          slashCommands: [],
+          skills: [],
+        } as const satisfies ServerProvider;
+        const makeInstance = (): ProviderInstance => ({
+          instanceId: work,
+          driverKind: driver,
+          continuationIdentity: { driverKind: driver, continuationKey: "grok:instance:grok_work" },
+          displayName: "Work",
+          enabled: true,
+          snapshot: {
+            resolveMaintenance: () =>
+              Effect.succeed(
+                makeManualOnlyProviderMaintenanceCapabilities({
+                  provider: driver,
+                  packageName: null,
+                }),
+              ),
+            getSnapshot: Effect.succeed(provider),
+            refresh: Effect.succeed(provider),
+            streamChanges: Stream.empty,
+            applyUsageLimits: () => Effect.void,
+          },
+          orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+          textGeneration: {} as ProviderInstance["textGeneration"],
+        });
+        const changes = yield* PubSub.unbounded<void>();
+        const instances = yield* Ref.make<ReadonlyArray<ProviderInstance>>([makeInstance()]);
+        const layerInstanceRegistry = Layer.succeed(
+          ProviderInstanceRegistry.ProviderInstanceRegistry,
+          {
+            getInstance: (instanceId) =>
+              Ref.get(instances).pipe(
+                Effect.map((current) => current.find((entry) => entry.instanceId === instanceId)),
+              ),
+            listInstances: Ref.get(instances),
+            listUnavailable: Effect.succeed([]),
+            streamChanges: Stream.fromPubSub(changes),
+            subscribeChanges: PubSub.subscribe(changes),
+          },
+        );
+        const scope = yield* Scope.make();
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
+        const runtimeServices = yield* Layer.build(
+          ProviderRegistry.layer.pipe(
+            Layer.provideMerge(layerInstanceRegistry),
+            Layer.provideMerge(
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-provider-registry-re-added-" }),
+            ),
+            Layer.provideMerge(layerBackgroundPolicyAlwaysRun),
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ).pipe(Scope.provide(scope));
+        yield* Effect.gen(function* () {
+          const registry = yield* ProviderRegistry.ProviderRegistry;
+          const listedAfter = (next: ReadonlyArray<ProviderInstance>) =>
+            Effect.gen(function* () {
+              const seen = yield* registry.streamChanges.pipe(
+                Stream.filter((providers) => providers.length === next.length),
+                Stream.runHead,
+                Effect.forkChild({ startImmediately: true }),
+              );
+              yield* Ref.set(instances, next);
+              yield* PubSub.publish(changes, undefined);
+              return Option.getOrThrow(yield* Fiber.join(seen));
+            });
+          const spent = {
+            kind: "billing_error",
+            outOfCredit: true,
+            message: "Budget exhausted.",
+            occurredAt: "2026-04-29T10:05:00.000Z",
+          } as const;
+          yield* registry.setProviderRecentFailure({ instanceId: work, failure: spent });
+          assert.deepEqual((yield* registry.getProviders)[0]?.recentFailure, spent);
+          yield* listedAfter([]);
+          const [added] = yield* listedAfter([makeInstance()]);
+          assert.equal(added?.instanceId, work);
+          assert.isUndefined(added?.recentFailure);
+        }).pipe(Effect.provide(runtimeServices));
+      }),
+    );
+
     // This test intentionally avoids `mockCommandSpawnerLayer` so the real
     // `probeCodexAppServerProvider` path runs — including the full
     // `codex app-server` RPC handshake via `CodexClient.layerChildProcess`.
@@ -4084,12 +4356,13 @@ it.layer(
           let providers = yield* registry.getProviders;
           for (
             let attempts = 0;
-            attempts < 50 &&
+            attempts < 500 &&
             providers.find((provider) => provider.instanceId === "codex_personal")?.status !==
               "error";
             attempts += 1
           ) {
-            yield* Effect.yieldNow;
+            // A real process fails to start here, which takes real time.
+            yield* TestClock.withLive(Effect.sleep("10 millis"));
             providers = yield* registry.getProviders;
           }
           const codexPersonal = providers.find(
@@ -4496,6 +4769,18 @@ it.layer(
         );
         assert.strictEqual(status.status, "error");
         assert.strictEqual(status.auth.status, "unauthenticated");
+        assert.include(status.message, "`claude auth login`");
+
+        // The plain command would sign in the main account again, not this one.
+        const second = yield* checkClaudeProviderStatus(
+          { ...defaultClaudeSettings, homePath: "/tmp/claude-second" },
+          claudeCapabilities({
+            tokenSource: "none",
+            apiKeySource: "none",
+            apiProvider: "firstParty",
+          }),
+        );
+        assert.include(second.message, "`CLAUDE_CONFIG_DIR=/tmp/claude-second claude auth login`");
       }).pipe(
         Effect.provide(
           layerMockSpawner((args) => {
@@ -4878,6 +5163,28 @@ it.layer(
       ),
     );
 
+    // What Claude Code 2.1 reports for a key in the environment, with and without a plan
+    // login beside it, for `apiKeyHelper` and for a Console sign-in. Without the type, the
+    // model choice counts the account as covered by a plan.
+    it.effect.each([
+      { tokenSource: "none", apiKeySource: "ANTHROPIC_API_KEY" },
+      { tokenSource: "claude.ai", apiKeySource: "ANTHROPIC_API_KEY" },
+      { tokenSource: "apiKeyHelper", apiKeySource: "apiKeyHelper" },
+      { tokenSource: "none", apiKeySource: "/login managed key" },
+    ])("a claude account billed by $apiKeySource beside $tokenSource is an api key", (account) =>
+      Effect.gen(function* () {
+        const status = yield* checkClaudeProviderStatus(
+          defaultClaudeSettings,
+          claudeCapabilities({ ...account, apiProvider: "firstParty" }),
+        );
+        assert.strictEqual(status.auth.status, "authenticated");
+        assert.strictEqual(status.auth.type, "apiKey");
+        assert.strictEqual(status.auth.label, "Claude API Key");
+      }).pipe(
+        Effect.provide(layerMockSpawner(() => ({ stdout: "2.1.358\n", stderr: "", code: 0 }))),
+      ),
+    );
+
     it.effect("returns an api key label for claude api key auth", () =>
       Effect.gen(function* () {
         const status = yield* checkClaudeProviderStatus(
@@ -4916,8 +5223,35 @@ it.layer(
         assert.strictEqual(status.status, "error");
         assert.strictEqual(status.installed, false);
         assert.strictEqual(status.auth.status, "unknown");
-        assert.strictEqual(status.message, "Claude Agent CLI (`claude`) was not found on PATH.");
+        // The words name the way out, not the program's file or PATH.
+        assert.include(status.message, "Claude Code is not installed on this computer.");
+        assert.include(status.message, "https://claude.ai/install.sh");
+
+        const moved = yield* checkClaudeProviderStatus(
+          { ...defaultClaudeSettings, binaryPath: "/opt/gone/claude" },
+          claudeCapabilities(),
+        );
+        assert.include(moved.message, "Could not find Claude Code at `/opt/gone/claude`.");
       }).pipe(Effect.provide(layerFailingSpawner("spawn claude ENOENT"))),
+    );
+
+    it.effect("waits for a first start that is slow, and says when it never answers", () =>
+      Effect.gen(function* () {
+        const killCalls = yield* Ref.make(0);
+        const started = yield* Deferred.make<void>();
+        const check = yield* checkClaudeProviderStatus(
+          defaultClaudeSettings,
+          claudeCapabilities(),
+        ).pipe(Effect.provide(layerHangingScopedSpawner(killCalls, started)), Effect.forkChild);
+        yield* Deferred.await(started);
+        yield* TestClock.adjust("10 seconds");
+        assert.strictEqual(yield* Ref.get(killCalls), 0);
+        yield* TestClock.adjust("10 seconds");
+        const status = yield* Fiber.join(check);
+        assert.strictEqual(yield* Ref.get(killCalls), 1);
+        assert.strictEqual(status.status, "error");
+        assert.include(status.message, "did not answer in time");
+      }),
     );
 
     it.effect("returns error when version check fails with non-zero exit code", () => {
@@ -4929,7 +5263,10 @@ it.layer(
         );
         assert.strictEqual(status.status, "error");
         assert.strictEqual(status.installed, true);
-        assert.strictEqual(status.message, "Claude Agent CLI is installed but failed to run.");
+        assert.strictEqual(
+          status.message,
+          "Claude is installed, but it did not start. Run it in a terminal to see why.",
+        );
         assert.ok(!(status.message ?? "").includes(secretStderr));
       }).pipe(
         Effect.provide(
@@ -4965,7 +5302,7 @@ it.layer(
         Effect.provide(
           layerMockSpawner((args) => {
             const joined = args.join(" ");
-            if (joined === "--version") return { stdout: "1.0.0\n", stderr: "", code: 0 };
+            if (joined === "--version") return { stdout: "2.1.330\n", stderr: "", code: 0 };
             if (joined === "auth status")
               return {
                 stdout: '{"loggedIn":false}\n',

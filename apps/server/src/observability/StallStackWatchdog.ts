@@ -4,13 +4,14 @@ import * as NodeWorkerThreads from "node:worker_threads";
 import * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 
-// The main thread bumps a shared counter every BEAT_MS. The worker checks every
-// CHECK_MS and captures once the counter has not moved for THRESHOLD_MS, which
-// lands 1 to 1.75 s into a block, so every stall the monitor reports (over 2 s)
-// gets a stack.
-const BEAT_MS = 500;
+// The main thread notes the time every BEAT_MS. The worker sleeps until the last
+// note would be THRESHOLD_MS old and captures if no newer one came, which lands
+// 1 to 1.9 s into a block, so every stall the monitor reports (over 2 s) gets a
+// stack. It looks every CHECK_MS only while a block lasts. Both run all day on an
+// idle machine: with two beats per threshold they wake it less than twice a second.
+const BEAT_MS = 900;
 const CHECK_MS = 250;
-const THRESHOLD_MS = 1500;
+const THRESHOLD_MS = 1900;
 const MAX_CAPTURES_PER_HOUR = 20;
 // The main thread only pauses once it runs JavaScript again, so a long native
 // block keeps the request pending. A pause still pending after this is dropped.
@@ -63,6 +64,28 @@ export function makeCaptureGate(thresholdMs: number, maxPerHour: number) {
   };
 }
 
+/**
+ * One look at the main thread's last beat: whether to capture now, how long a
+ * captured stall lasted once a newer beat came, and when to look again. All
+ * times are ms on one clock. Injected into the worker as source, like the gate.
+ */
+export function makeLookout(
+  gate: ReturnType<typeof makeCaptureGate>,
+  thresholdMs: number,
+  checkMs: number,
+) {
+  return (now: number, beatAt: number, inspectorOpen: boolean) => {
+    // A new beat counts from when it was made, not from when it was seen.
+    const beat = gate(beatAt, beatAt, inspectorOpen);
+    const capture = gate(now, beatAt, inspectorOpen) === "capture";
+    return {
+      resumedAfterMs: typeof beat === "object" ? beat.resumedAfterMs : undefined,
+      capture,
+      nextMs: Math.max(checkMs, Math.ceil(beatAt + thresholdMs - now)),
+    };
+  };
+}
+
 // Source for an eval worker, like the server's other workers, so the npm bundle,
 // the desktop app and the single executable need no extra file. It avoids
 // `require`, which a process started with --input-type=module lacks.
@@ -71,8 +94,10 @@ export function makeCaptureGate(thresholdMs: number, maxPerHour: number) {
 const workerSource = `
 const { parentPort, workerData } = process.getBuiltinModule("node:worker_threads");
 const inspector = process.getBuiltinModule("node:inspector");
-const state = new Int32Array(workerData.state);
+const beat = new BigInt64Array(workerData.beat);
+const inspectorOpen = new Int32Array(workerData.inspectorOpen);
 const gate = (${makeCaptureGate.toString()})(workerData.thresholdMs, workerData.maxPerHour);
+const lookout = (${makeLookout.toString()})(gate, workerData.thresholdMs, workerData.checkMs);
 let pending;
 const flush = () => {
   if (pending === undefined || pending.frames === undefined || pending.blockedMs === undefined) return;
@@ -84,7 +109,7 @@ const capture = () => {
   try {
     session.connectToMainThread();
   } catch (error) {
-    clearInterval(timer);
+    clearTimeout(timer);
     parentPort.postMessage({ type: "unavailable", reason: String(error && error.message) });
     return;
   }
@@ -116,14 +141,21 @@ const capture = () => {
   session.post("Debugger.enable");
   session.post("Debugger.pause");
 };
-const timer = setInterval(() => {
-  const result = gate(Date.now(), Atomics.load(state, 0), Atomics.load(state, 1) === 1);
-  if (result === "capture") capture();
-  else if (result !== undefined && pending !== undefined) {
-    pending.blockedMs = result.resumedAfterMs;
+const look = () => {
+  // The monotonic clock, which both threads share.
+  const { resumedAfterMs, capture: due, nextMs } = lookout(
+    Number(process.hrtime.bigint()) / 1e6,
+    Number(Atomics.load(beat, 0)) / 1e6,
+    Atomics.load(inspectorOpen, 0) === 1,
+  );
+  timer = setTimeout(look, nextMs);
+  if (resumedAfterMs !== undefined && pending !== undefined) {
+    pending.blockedMs = resumedAfterMs;
     flush();
   }
-}, workerData.checkMs);
+  if (due) capture();
+};
+let timer = setTimeout(look, workerData.checkMs);
 // Connecting needs no domain, so this probe costs the main thread nothing.
 try {
   const probe = new inspector.Session();
@@ -131,7 +163,7 @@ try {
   probe.disconnect();
   parentPort.postMessage({ type: "ready" });
 } catch (error) {
-  clearInterval(timer);
+  clearTimeout(timer);
   parentPort.postMessage({ type: "unavailable", reason: String(error && error.message) });
 }
 `;
@@ -237,8 +269,9 @@ export const start = (
       stacks.length = 0;
       return longest;
     };
-    // [beat counter, 1 while an inspector is open]
-    const state = new Int32Array(new SharedArrayBuffer(8));
+    const beat = new BigInt64Array(new SharedArrayBuffer(8));
+    const inspectorOpen = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.store(beat, 0, process.hrtime.bigint());
     let inspectorUrl: () => string | undefined;
     let worker: NodeWorkerThreads.Worker;
     try {
@@ -246,7 +279,7 @@ export const start = (
       inspectorUrl = process.getBuiltinModule("node:inspector").url;
       worker = new NodeWorkerThreads.Worker(workerSource, {
         eval: true,
-        workerData: { state: state.buffer, ...options },
+        workerData: { beat: beat.buffer, inspectorOpen: inspectorOpen.buffer, ...options },
         resourceLimits: { maxOldGenerationSizeMb: 16, stackSizeMb: 1 },
       });
     } catch (cause) {
@@ -258,16 +291,16 @@ export const start = (
     let stopped = false;
     // A plain timer, not a fiber: the beat must cost nothing and never keep the process alive.
     // @effect-diagnostics-next-line globalTimersInEffect:off
-    const beat = setInterval(() => {
-      Atomics.add(state, 0, 1);
+    const beatTimer = setInterval(() => {
+      Atomics.store(beat, 0, process.hrtime.bigint());
       // Someone debugging could be paused at a breakpoint the watchdog would resume.
-      Atomics.store(state, 1, inspectorUrl() === undefined ? 0 : 1);
+      Atomics.store(inspectorOpen, 0, inspectorUrl() === undefined ? 0 : 1);
     }, options.beatMs);
-    beat.unref();
+    beatTimer.unref();
     const stop = (reason: string | undefined) => {
       if (stopped) return;
       stopped = true;
-      clearInterval(beat);
+      clearInterval(beatTimer);
       if (reason !== undefined) runFork(warn(reason));
     };
     worker.on("message", (message: unknown) => {

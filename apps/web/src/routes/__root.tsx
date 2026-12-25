@@ -13,13 +13,13 @@ import {
 } from "@tanstack/react-router";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
-import { APP_BASE_NAME, APP_DISPLAY_NAME, APP_STAGE_LABEL } from "../branding";
-import { resolveServerBackedAppDisplayName } from "../branding.logic";
+import { APP_DISPLAY_NAME } from "../branding";
+import { DocumentTitleSync } from "../components/DocumentTitleSync";
+import { AppDialogHosts } from "../components/AppDialogHosts";
 import { AppearanceSync } from "../components/AppearanceSync";
 import { AppSidebarLayout } from "../components/AppSidebarLayout";
 import {
   BotDialogsHost,
-  BroadcastDialogHost,
   ConnectOnboardingDialog,
   CustomSnoozeDialogHost,
   RelayClientInstallDialog,
@@ -28,7 +28,6 @@ import {
 } from "../components/LazyRootDialogs";
 import { ChatSurfaceHost } from "../components/chat/ChatSurfaceHost";
 import { CommandPalette } from "../components/CommandPaletteHost";
-import { ConfirmDialogHost } from "../components/ConfirmDialogHost";
 import { KeybindingsConfigWarning } from "../components/KeybindingsConfigWarning";
 import { FirstRunGate } from "../components/onboarding/FirstRunGate";
 import { RootRouteErrorView } from "../components/RootRouteErrorView";
@@ -50,8 +49,10 @@ import { LegacyThreadMigrationToast } from "../components/LegacyThreadMigrationT
 import { KeepAwakeCoordinator } from "../components/KeepAwakeCoordinator";
 import { MenuBarStatusCoordinator } from "../components/MenuBarStatusCoordinator";
 import { AutoModelSwitchSeed } from "../autoModel/AutoModelSwitchSeed";
+import { ScreenReaderAnnouncer } from "../components/ScreenReaderAnnouncer";
 import { SharedChoicesSync } from "../components/SharedChoicesSync";
 import { ThreadNotificationCoordinator } from "../components/ThreadNotificationCoordinator";
+import { EndedSignInCoordinator } from "../components/EndedSignInCoordinator";
 import { ReopenClosedViewShortcut } from "../components/ReopenClosedViewShortcut";
 import { ProjectCloneToastCoordinator } from "../components/ProjectCloneToastCoordinator";
 import { PullRequestGuideRunCoordinator } from "../components/pullRequest/guide/PullRequestGuideRunCoordinator";
@@ -208,7 +209,7 @@ function RootRouteView() {
   if (pathname === "/pair" || pathname === "/connect" || pathname === "/connect-agent") {
     return (
       <>
-        <DocumentTitleSync />
+        <DocumentTitleSync readPrimaryServerConfig={primaryEnvironmentAuthenticated} />
         <Outlet />
       </>
     );
@@ -219,7 +220,7 @@ function RootRouteView() {
   if (hostedPromptLinkLanding !== null) {
     return (
       <>
-        <DocumentTitleSync />
+        <DocumentTitleSync readPrimaryServerConfig={primaryEnvironmentAuthenticated} />
         {hostedPromptLinkLanding}
       </>
     );
@@ -231,7 +232,7 @@ function RootRouteView() {
     return (
       <ToastProvider>
         <AnchoredToastProvider>
-          <DocumentTitleSync />
+          <DocumentTitleSync readPrimaryServerConfig={primaryEnvironmentAuthenticated} />
           <AppearanceSync />
           <EnvironmentThemeSync />
           {isElectron ? <ServerTroubleNotice /> : null}
@@ -254,7 +255,7 @@ function RootRouteView() {
   if (authGateState.status !== "authenticated" && authGateState.status !== "hosted-static") {
     return (
       <>
-        <DocumentTitleSync />
+        <DocumentTitleSync readPrimaryServerConfig={primaryEnvironmentAuthenticated} />
         <Outlet />
       </>
     );
@@ -276,7 +277,7 @@ function RootRouteView() {
   return (
     <ToastProvider>
       <AnchoredToastProvider>
-        <DocumentTitleSync />
+        <DocumentTitleSync readPrimaryServerConfig={primaryEnvironmentAuthenticated} />
         <AppearanceSync />
         <EnvironmentThemeSync />
         {isElectron ? <ServerTroubleNotice /> : null}
@@ -291,11 +292,13 @@ function RootRouteView() {
           {primaryEnvironmentAuthenticated ? <DesktopWebLinkCoordinator /> : null}
           {isElectron ? <RunningThreadKeepAlive /> : null}
           {isElectron && primaryEnvironmentAuthenticated ? <DesktopEarlyLaunchReconnect /> : null}
+          {!isElectron && primaryEnvironmentAuthenticated ? <EndedSignInCoordinator /> : null}
           <OutsideAgentPrompt />
           <RelayClientInstallDialog />
           <ConnectOnboardingDialog />
           <SshPasswordPromptDialog />
           <SnapShotCoordinator />
+          <ScreenReaderAnnouncer />
           <ThreadNotificationCoordinator />
           <ChatWindowsCoordinator />
           <AutoModelSwitchSeed />
@@ -304,11 +307,8 @@ function RootRouteView() {
           <MenuBarStatusCoordinator />
           <KeepAwakeCoordinator />
           <ReopenClosedViewShortcut />
-          <ConfirmDialogHost />
-          <CustomSnoozeDialogHost />
-          <BotDialogsHost />
-          <BroadcastDialogHost />
-          <UseInAnotherAppDialogHost />
+          <AppDialogHosts />
+          <RemoteLinkInviteDialogHost />
           <IntroductionConflictNotice />
           <SlowRpcRequestToastCoordinator />
           <PermissionUpdateNotice />
@@ -341,23 +341,6 @@ function EnvironmentThemeSync() {
   // Ordered after the palette sync so a first-run client adopting the
   // environment's own theme finds it already in the library.
   useDefaultThemeAdoption();
-  return null;
-}
-
-function DocumentTitleSync() {
-  const primaryServerVersion =
-    useAtomValue(primaryServerConfigAtom)?.environment.serverVersion ?? null;
-  const title = resolveServerBackedAppDisplayName({
-    baseName: APP_BASE_NAME,
-    fallbackDisplayName: APP_DISPLAY_NAME,
-    fallbackStageLabel: APP_STAGE_LABEL,
-    primaryServerVersion,
-  });
-
-  useEffect(() => {
-    document.title = title;
-  }, [title]);
-
   return null;
 }
 
@@ -481,7 +464,7 @@ function EventRouter({
     toastManager.add(
       stackedThreadToast({
         type: "warning",
-        title: "Invalid keybindings configuration",
+        title: "Some keybindings could not be read",
         description: (
           <KeybindingsConfigWarning
             message={decision.message}

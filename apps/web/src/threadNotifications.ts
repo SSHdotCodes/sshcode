@@ -82,6 +82,9 @@ export function setNotificationBadge(count: number) {
 
 let audioContext: AudioContext | undefined;
 const buffers = new Map<string, Promise<AudioBuffer>>();
+/** Chats that finish or ask together make one sound: forty on top of each other are only loud. */
+const SOUND_GAP_MS = 1_000;
+let lastSound: { readonly kind: "completion" | "input"; readonly at: number } | undefined;
 
 /** Called from a gesture so browsers allow later background playback. */
 export function unlockNotificationAudio() {
@@ -93,7 +96,21 @@ export async function playNotificationSound(
   kind: "completion" | "input",
   shouldPlay: () => boolean,
 ) {
+  // The desktop app may play without a gesture. It restarts for updates while nobody is there to
+  // click, and must be heard after that too.
+  if (window.desktopBridge) {
+    audioContext ??= new AudioContext();
+    await audioContext.resume().catch(() => undefined);
+  }
   if (!audioContext || audioContext.state !== "running") return;
+  const at = performance.now();
+  if (
+    lastSound !== undefined &&
+    at - lastSound.at < SOUND_GAP_MS &&
+    (lastSound.kind === kind || kind === "completion")
+  )
+    return;
+  lastSound = { kind, at };
   const context = audioContext;
   const url = kind === "completion" ? completionUrl : inputUrl;
   try {

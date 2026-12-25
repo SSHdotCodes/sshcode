@@ -9,6 +9,16 @@ describe("parsePullRequestReference", () => {
     );
   });
 
+  it("accepts pull request URLs of a GitHub Enterprise server", () => {
+    for (const url of [
+      "https://github.acme.test/platform/api/pull/7",
+      "https://code.github.acme.test:8443/platform/api/pull/7/files",
+    ]) {
+      expect(parsePullRequestReference(url)).toBe(url);
+    }
+    expect(parsePullRequestReference("https://blog.acme.test/2026/updates/pull/3")).toBeNull();
+  });
+
   it("accepts Azure DevOps pull request URLs", () => {
     expect(
       parsePullRequestReference("https://dev.azure.com/acme/project/_git/t3code/pullrequest/42"),

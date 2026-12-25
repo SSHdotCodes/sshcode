@@ -1,9 +1,22 @@
 // @effect-diagnostics nodeBuiltinImport:off - Exercises the real inherited descriptor lifecycle in a subprocess.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
+import * as NodeReadline from "node:readline";
 import * as NodeURL from "node:url";
 
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
 import { expect, it } from "vite-plus/test";
 
+import * as ServerConfig from "../config.ts";
+import * as DesktopBrowserChannel from "./DesktopBrowserChannel.ts";
 import { relayPathMatches } from "./DesktopBrowserChannel.ts";
 
 it("opens the CDP relay only for its exact secret path", () => {
@@ -79,3 +92,63 @@ it("receives desktop messages and exits while the parent keeps both input pipes 
     for (const stream of child.stdio) stream?.destroy();
   }
 });
+
+it("does not release a tab's new connection when its old one closes late", () =>
+  Effect.gen(function* () {
+    // Windows has no named pipes to stand in for the desktop's descriptors.
+    if ((yield* HostProcess.Platform) === "win32") return;
+    const fs = yield* FileSystem.FileSystem;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-desktop-channel-" });
+    const { O_NONBLOCK, O_RDWR } = NodeFS.constants;
+    const pipe = (name: string) => {
+      const path = `${directory}/${name}`;
+      NodeChildProcess.execFileSync("mkfifo", [path]);
+      return () => NodeFS.openSync(path, O_RDWR | O_NONBLOCK);
+    };
+    const [events, commands] = [pipe("events"), pipe("commands")];
+    const [eventFd, commandFd] = [events(), commands()];
+    const lines = yield* Effect.acquireRelease(
+      Effect.sync(() => new NodeNet.Socket({ fd: commands(), readable: true, writable: false })),
+      (socket) =>
+        Effect.sync(() => {
+          socket.destroy();
+          NodeFS.closeSync(eventFd);
+          NodeFS.closeSync(commandFd);
+        }),
+    ).pipe(Effect.map((input) => NodeReadline.createInterface({ input })[Symbol.asyncIterator]()));
+    const nextCommand = Effect.promise(async () => {
+      const { value: line = "{}" } = await lines.next();
+      const { type, message } = JSON.parse(line) as Record<string, string>;
+      return message ?? type;
+    });
+    const base = yield* ServerConfig.ServerConfig.pipe(
+      Effect.provide(ServerConfig.layerTest(directory, directory)),
+    );
+    const channel = yield* Layer.build(
+      DesktopBrowserChannel.layer.pipe(
+        Layer.provide(
+          Layer.succeed(ServerConfig.ServerConfig, {
+            ...base,
+            desktopBrowserFd: events(),
+            desktopBrowserControlFd: commandFd,
+          }),
+        ),
+      ),
+    ).pipe(Effect.map((built) => Context.get(built, DesktopBrowserChannel.DesktopBrowserChannel)));
+    const key = { threadId: "thread-1", tabId: "tab-1" };
+    NodeFS.writeSync(eventFd, `${JSON.stringify({ type: "attached", ...key })}\n`);
+    expect(yield* channel.awaitAttached(key, "5 seconds")).toBe(true);
+
+    const oldScope = yield* Scope.make();
+    yield* channel.endpoint(key).pipe(Scope.provide(oldScope));
+    const socket = new WebSocket(yield* channel.endpoint(key));
+    yield* Effect.promise(() => new Promise((resolve) => socket.addEventListener("open", resolve)));
+    socket.send("first");
+    const seen = [yield* nextCommand];
+    if (seen[0] === "release") seen.push(yield* nextCommand);
+    yield* Scope.close(oldScope, Exit.void);
+    socket.send("second");
+    seen.push(yield* nextCommand);
+    socket.close();
+    expect(seen).toEqual(["release", "first", "second"]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.runPromise));

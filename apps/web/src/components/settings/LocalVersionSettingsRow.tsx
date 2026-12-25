@@ -1,3 +1,4 @@
+import { usePrivacyMode } from "../../hooks/usePrivacyMode";
 import type { EnvironmentId, ServerConfig } from "@t3tools/contracts";
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
 
@@ -25,6 +26,7 @@ export function LocalVersionSettingsRow({
   readonly displayUrl: string | null;
   readonly serverUpdateState: ServerUpdateState;
 }) {
+  const hideNames = usePrivacyMode();
   const versionMismatch = resolveServerConfigVersionMismatch(serverConfig);
   const desktopUpdateState = useDesktopUpdateState();
   const desktopManaged = typeof window !== "undefined" && window.desktopBridge !== undefined;
@@ -47,7 +49,7 @@ export function LocalVersionSettingsRow({
         targetVersion={versionMismatch.clientVersion}
         label={
           serverUpdateState.status === "failed"
-            ? "Retry update"
+            ? "Try again"
             : `Update to ${versionMismatch.clientVersion}`
         }
       />
@@ -62,7 +64,7 @@ export function LocalVersionSettingsRow({
         serverUpdateState.status !== "idle" ? (
           <ServerUpdateProgress state={serverUpdateState} />
         ) : (
-          [serverConfig?.environment.serverVersion ?? null, displayUrl]
+          [serverConfig?.environment.serverVersion ?? null, hideNames ? null : displayUrl]
             .filter((value): value is string => value !== null)
             .join(" · ") || "Loading…"
         )

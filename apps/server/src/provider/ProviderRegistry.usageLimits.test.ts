@@ -441,6 +441,64 @@ it.effect("only refreshes the requested enabled instance and also rechecks expir
   }),
 );
 
+it.effect("starts a check for a choice without waiting, and whoever asks next joins it", () =>
+  Effect.gen(function* () {
+    const calls = yield* Ref.make(0);
+    const release = yield* Deferred.make<void>();
+    const fresh = provider("codex", "1970-01-01T03:00:00.000Z");
+    yield* TestClock.setTime(3 * 60 * 60_000);
+    yield* withRegistry(
+      [
+        {
+          provider: provider("codex"),
+          refresh: Ref.update(calls, (n) => n + 1).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.as(fresh),
+          ),
+        },
+      ],
+      Effect.gen(function* () {
+        const registry = yield* ProviderRegistry.ProviderRegistry;
+        yield* registry.refreshStaleUsageLimits([ProviderInstanceId.make("codex_work")]);
+        expect(yield* Ref.get(calls)).toBe(0);
+        // The clock stands still, so these two return without the check's answer.
+        yield* registry.refreshStaleUsageLimits([fresh.instanceId]);
+        yield* registry.refreshStaleUsageLimits();
+        const asked = yield* registry
+          .getProvidersForUsageLimits()
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.succeed(release, undefined);
+        expect((yield* Fiber.join(asked))[0]?.usageLimits?.checkedAt).toBe(
+          fresh.usageLimits!.checkedAt,
+        );
+        expect(yield* Ref.get(calls)).toBe(1);
+      }),
+    );
+  }),
+);
+
+it.effect("a check that hangs holds up nobody once its three seconds are over", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(11 * 60_000);
+    yield* withRegistry(
+      [{ provider: provider("codex"), refresh: Effect.never }],
+      Effect.gen(function* () {
+        const registry = yield* ProviderRegistry.ProviderRegistry;
+        yield* registry.refreshStaleUsageLimits();
+        yield* TestClock.adjust("2 seconds");
+        const start = yield* Clock.currentTimeMillis;
+        const asked = yield* registry
+          .getProvidersForUsageLimits()
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("1 second");
+        yield* Fiber.join(asked);
+        yield* registry.getProvidersForUsageLimits();
+        expect((yield* Clock.currentTimeMillis) - start).toBe(1000);
+      }),
+    );
+  }),
+);
+
 it.effect("starts at most one probe a minute for a reading that stays stale", () =>
   Effect.gen(function* () {
     const calls = yield* Ref.make(0);
@@ -906,4 +964,202 @@ it.effect("uses lightweight refreshUsageLimits instead of full refresh when supp
       ),
     );
   }),
+);
+
+it.effect("a limits check that never ends holds up neither the others nor the next refresh", () =>
+  Effect.gen(function* () {
+    const at = (minutes: number) => DateTime.formatIso(DateTime.makeUnsafe(minutes * 60_000));
+    const stuck = { ...provider("stuck"), driver: ProviderDriverKind.make("antigravity") };
+    const healthy = provider("codex");
+    const attempts = yield* Ref.make(0);
+    const thaw = yield* Deferred.make<void>();
+    const checkedAt = (rows: ReadonlyArray<ServerProvider>, id: string) =>
+      rows.find((row) => row.instanceId === id)?.usageLimits?.checkedAt;
+    const instance = (row: ServerProvider, refreshUsageLimits: Effect.Effect<ServerProvider>) =>
+      ({
+        instanceId: row.instanceId,
+        driverKind: row.driver,
+        continuationIdentity: { driverKind: row.driver, continuationKey: row.instanceId },
+        displayName: undefined,
+        enabled: true,
+        snapshot: {
+          getSnapshot: Effect.succeed(row),
+          refresh: Effect.succeed(row),
+          refreshUsageLimits,
+          // The refresh button asks for this one first.
+          ...(row === stuck
+            ? { refreshUsage: Deferred.await(thaw).pipe(Effect.uninterruptible) }
+            : {}),
+          streamChanges: Stream.empty,
+          applyUsageLimits: () => Effect.void,
+          resolveMaintenance: () => Effect.die("unused"),
+        },
+        orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+        textGeneration: {} as ProviderInstance["textGeneration"],
+      }) satisfies ProviderInstance;
+    const instances: ProviderInstance[] = [
+      instance(
+        stuck,
+        // The first check ignores being stopped, as one waiting on a frozen process does.
+        Ref.updateAndGet(attempts, (count) => count + 1).pipe(
+          Effect.flatMap((count) =>
+            count === 1
+              ? Deferred.await(thaw).pipe(Effect.as(stuck), Effect.uninterruptible)
+              : Effect.succeed({ ...stuck, usageLimits: provider("stuck", at(20)).usageLimits! }),
+          ),
+        ),
+      ),
+      instance(healthy, Effect.succeed(provider("codex", at(11)))),
+    ];
+    yield* TestClock.setTime(11 * 60_000);
+    yield* Effect.gen(function* () {
+      const registry = yield* ProviderRegistry.ProviderRegistry;
+      const refresh = registry.refresh(undefined, { limitsOnly: true });
+      const first = yield* registry
+        .refresh(undefined, { limitsOnly: true, freshUsage: true })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("3 minutes");
+      yield* TestClock.adjust("3 minutes");
+      const rows = yield* Fiber.join(first);
+      expect(checkedAt(rows, "codex")).toBe(at(11));
+      expect(checkedAt(rows, "stuck")).toBe(at(0));
+      expect(checkedAt(yield* refresh, "stuck")).toBe(at(20));
+      expect(yield* Ref.get(attempts)).toBe(2);
+    }).pipe(
+      Effect.ensuring(Deferred.succeed(thaw, undefined)),
+      Effect.provide(
+        ProviderRegistry.layer.pipe(
+          Layer.provide(
+            Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+              listInstances: Effect.succeed(instances),
+              listUnavailable: Effect.succeed([]),
+              getInstance: (id) =>
+                Effect.succeed(instances.find((candidate) => candidate.instanceId === id)),
+              streamChanges: Stream.empty,
+              subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+            }),
+          ),
+          Layer.provide(ModelManifest.layerTest),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-stuck-usage-" })),
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    );
+  }),
+);
+
+it.effect("the limits of one maker's plan say nothing about another maker's refused key", () =>
+  Effect.gen(function* () {
+    const at = (minutes: number) => DateTime.formatIso(DateTime.makeUnsafe(minutes * 60_000));
+    const instanceId = ProviderInstanceId.make("opencode");
+    const model = (slug: string) => ({ slug, name: slug, isCustom: false, capabilities: null });
+    const opencode = (minutes: number, limits: Partial<ServerProvider["usageLimits"]>) => ({
+      ...provider("opencode", at(minutes)),
+      driver: ProviderDriverKind.make("opencode"),
+      models: [model("opencode-go/glm-5.4"), model("openai/gpt-6-sol")],
+      usageLimits: { checkedAt: at(minutes), windows: [], ...limits },
+    });
+    const goPlan = {
+      windows: [
+        {
+          id: "go_weekly",
+          kind: "weekly",
+          label: "Go · Weekly",
+          usedPercent: 20,
+          resetsAt: "1970-01-08T00:00:00.000Z",
+        } as const,
+      ],
+    };
+    const live = yield* Ref.make<ServerProvider>(opencode(0, goPlan));
+    yield* withRegistry(
+      [{ provider: yield* Ref.get(live), refresh: Ref.get(live) }],
+      Effect.gen(function* () {
+        const registry = yield* ProviderRegistry.ProviderRegistry;
+        const afterReading = (next: ServerProvider) =>
+          Ref.set(live, next).pipe(
+            Effect.andThen(registry.refreshInstance(instanceId)),
+            Effect.map((rows) => rows[0]?.recentFailure),
+          );
+        const refused = (minutes: number, slug: string) =>
+          ({
+            kind: "authentication_error",
+            keyRefused: true,
+            message: "API key refused. Replace it.",
+            occurredAt: at(minutes),
+            resetAt: at(minutes + 60),
+            onlyModels: [slug],
+          }) as const;
+        const empty = (minutes: number, slug: string) =>
+          ({
+            kind: "billing_error",
+            outOfCredit: true,
+            message: "Payment required.",
+            occurredAt: at(minutes),
+            onlyModels: [slug],
+          }) as const;
+
+        // Go answers, also when it cannot: OpenAI's key stays refused, until its next try.
+        const openAi = refused(1, "openai/gpt-6-sol");
+        yield* registry.setProviderRecentFailure({ instanceId, failure: openAi });
+        expect(yield* afterReading(opencode(2, goPlan))).toEqual(openAi);
+        expect(
+          yield* afterReading(opencode(3, { unavailable: { reason: "probeFailed" } })),
+        ).toEqual(openAi);
+        const openAiEmpty = empty(4, "openai/gpt-6-sol");
+        yield* registry.setProviderRecentFailure({ instanceId, failure: openAiEmpty });
+        expect(yield* afterReading(opencode(5, goPlan))).toEqual(openAiEmpty);
+        yield* registry.setProviderRecentFailure({ instanceId, failure: null });
+
+        // Its own plan answers for its own models.
+        yield* registry.setProviderRecentFailure({
+          instanceId,
+          failure: refused(6, "opencode-go/glm-5.4"),
+        });
+        expect(yield* afterReading(opencode(7, goPlan))).toBeUndefined();
+        yield* registry.setProviderRecentFailure({
+          instanceId,
+          failure: empty(8, "opencode-go/glm-5.4"),
+        });
+        expect(yield* afterReading(opencode(9, goPlan))).toBeUndefined();
+      }),
+    );
+  }),
+);
+
+it.effect(
+  "a status check that never ends does not hold up every later refresh of all accounts",
+  () =>
+    Effect.gen(function* () {
+      const thaw = yield* Deferred.make<void>();
+      const checks = yield* Ref.make(0);
+      const healthy = provider("codex");
+      const stuck = provider("stuck");
+      yield* withRegistry(
+        [
+          {
+            provider: stuck,
+            refresh: Deferred.await(thaw).pipe(Effect.as(stuck), Effect.uninterruptible),
+          },
+          {
+            provider: healthy,
+            refresh: Ref.updateAndGet(checks, (count) => count + 1).pipe(
+              Effect.map((count) => ({ ...healthy, version: `${count}` })),
+            ),
+          },
+        ],
+        Effect.gen(function* () {
+          const registry = yield* ProviderRegistry.ProviderRegistry;
+          const refreshAll = Effect.gen(function* () {
+            const pass = yield* registry
+              .refresh()
+              .pipe(Effect.forkChild({ startImmediately: true }));
+            yield* TestClock.adjust("3 minutes");
+            return (yield* Fiber.join(pass)).find(({ instanceId }) => instanceId === "codex")
+              ?.version;
+          });
+          expect(yield* refreshAll).toBe("1");
+          expect(yield* refreshAll).toBe("2");
+        }).pipe(Effect.ensuring(Deferred.succeed(thaw, undefined))),
+      );
+    }),
 );

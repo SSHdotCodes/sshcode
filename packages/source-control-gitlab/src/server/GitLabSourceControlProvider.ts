@@ -163,8 +163,39 @@ export const make = Effect.gen(function* () {
     return { title: subject.title, body: subject.description };
   });
 
+  /**
+   * GitLab answers for a renamed or moved project under its new path, while the checkout's remote
+   * keeps the old one, and that is what a branch and its project are recognised by. So the
+   * checkout's own project keeps the path it is known by; GitLab redirects its address.
+   */
+  const namedAsAsked = Effect.fn("GitLabSourceControlProvider.namedAsAsked")(function* (
+    input: {
+      readonly cwd: string;
+      readonly context?: SourceControlProvider.SourceControlProviderContext;
+    },
+    summaries: ReadonlyArray<GitLabCli.GitLabMergeRequestSummary>,
+  ) {
+    const asked = SourceControlProvider.repositoryPathFromRemoteUrl(
+      input.context?.remoteUrl ?? null,
+    );
+    const underAskedPath = `/${asked}/-/merge_requests/`.toLowerCase();
+    if (asked === null || summaries.every(({ url }) => url.toLowerCase().includes(underAskedPath)))
+      return summaries;
+    const present = yield* gitlab.getProjectPath({ cwd: input.cwd, repository: asked });
+    // In a clone of a fork the merge requests belong to another project, which keeps its name.
+    if (present === null || present.toLowerCase() === asked.toLowerCase()) return summaries;
+    return summaries.map((summary) => ({
+      ...summary,
+      url: summary.url.replace(`/${present}/-/merge_requests/`, `/${asked}/-/merge_requests/`),
+      ...(summary.headRepositoryNameWithOwner?.toLowerCase() === present.toLowerCase()
+        ? { headRepositoryNameWithOwner: asked, headRepositoryOwnerLogin: asked.split("/")[0]! }
+        : {}),
+    }));
+  });
+
   return SourceControlProvider.SourceControlProvider.of({
     kind: SourceControlProviderKind.make("gitlab"),
+    headBranchProbe: SourceControlProvider.probeBranchName,
     resolveLink: (input) => {
       // Automatic enrichment must not send ambient CLI credentials to a host from message text.
       if (input.url.host !== "gitlab.com") return undefined;
@@ -189,6 +220,7 @@ export const make = Effect.gen(function* () {
           ...(input.limit !== undefined ? { limit: input.limit } : {}),
         })
         .pipe(
+          Effect.flatMap((items) => namedAsAsked(input, items)),
           Effect.map((items) => items.map(toChangeRequest)),
           Effect.mapError(
             (error) =>
@@ -208,7 +240,8 @@ export const make = Effect.gen(function* () {
     },
     getChangeRequest: (input) =>
       gitlab.getMergeRequest(input).pipe(
-        Effect.map(toChangeRequest),
+        Effect.flatMap((item) => namedAsAsked(input, [item])),
+        Effect.map(([item]) => toChangeRequest(item!)),
         Effect.mapError(
           (error) =>
             new SourceControlProviderError({

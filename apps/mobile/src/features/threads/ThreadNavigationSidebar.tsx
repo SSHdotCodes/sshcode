@@ -5,7 +5,10 @@ import { useBesideChat } from "./useBesideChat";
 import { BesideChat } from "./BesideChat";
 import { ThreadSearchResultRow } from "./ThreadSearchResultRow";
 import { ThreadSearchMoreButton } from "./thread-search-match";
-import { pendingThreadSearchJumpAtom } from "@t3tools/client-runtime/state/thread-search";
+import {
+  pendingThreadSearchJumpAtom,
+  threadSearchNotice,
+} from "@t3tools/client-runtime/state/thread-search";
 import { groupComparisonThreads } from "@t3tools/client-runtime/state/model-comparison";
 import { sessionBoxFaceThreads } from "@t3tools/client-runtime/state/session-boxes";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -53,6 +56,7 @@ import { shownPhasesAtom, threadListEnvironmentsAtom } from "../../state/present
 import { usePendingNewTasks } from "../../state/use-pending-new-tasks";
 import { useQueuedThreadKeys } from "../../state/use-thread-outbox";
 import { useWorkspaceState } from "../../state/workspace";
+import { searchedComputer } from "../../state/workspaceModel";
 import { useHardwareKeyboardCommand } from "../keyboard/hardwareKeyboardCommands";
 import { useThreadJumpShortcuts } from "../keyboard/threadKeyboardShortcuts";
 import { SwipeableScrollGateProvider, useSwipeableScrollGate } from "../home/thread-swipe-actions";
@@ -666,11 +670,8 @@ function ThreadNavigationSidebarPane(
           : Platform.OS === "android" && !catalogState.hasConnections
             ? "No environments connected"
             : props.searchQuery.trim().length > 0
-              ? threadSearch.isPending
-                ? "Searching chat messages…"
-                : threadSearch.failed
-                  ? "Couldn't search messages"
-                  : "No matching chats"
+              ? (threadSearchNotice(threadSearch, workspaceEnvironments.map(searchedComputer)) ??
+                "No matching chats")
               : "No chats yet"}
       </Text>
     </View>

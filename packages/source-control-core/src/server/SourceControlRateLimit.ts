@@ -54,7 +54,7 @@ export class SourceControlRateLimitPausedError extends Schema.TaggedError<Source
   },
 ) {
   get detail(): string {
-    return `${this.provider} requests to ${this.host} are paused until the rate limit resets.`;
+    return `Requests to ${this.host} are paused until its rate limit resets.`;
   }
 
   override get message(): string {

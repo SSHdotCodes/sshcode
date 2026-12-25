@@ -6,6 +6,7 @@ import {
   CommandId,
   ThreadId,
   EnvironmentId,
+  MessageId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -62,9 +63,10 @@ it.live.each([
   { stopFirst: false, withOptions: false },
   { stopFirst: true, withOptions: false },
   { stopFirst: false, withOptions: true },
+  { stopFirst: false, withOptions: false, stopRun: true },
 ])(
-  "runs and retries a workflow through real delegation (stop first: $stopFirst, effort: $withOptions)",
-  ({ stopFirst, withOptions }) =>
+  "runs and retries a workflow through real delegation (stop first: $stopFirst, effort: $withOptions, stop run: $stopRun)",
+  ({ stopFirst, withOptions, stopRun = false }) =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace("workflows-e2e");
       const captured = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
@@ -101,6 +103,7 @@ it.live.each([
           capturedTurns: captured,
           holdFirstTurn: leadStarted,
           releaseFirstTurn: releaseLead,
+          ...(stopRun ? { interruptedRunOrdinals: new Set([1]) } : {}),
         }),
         makeTestAdapter({
           instanceId: childSelection.instanceId,
@@ -136,7 +139,12 @@ it.live.each([
           },
         },
         registry,
-        { databaseLayer: database, serverSettingsLayer: settings.pipe(Layer.orDie) },
+        {
+          databaseLayer: database,
+          serverSettingsLayer: settings.pipe(Layer.orDie),
+          // Wakes the lead for a subagent's result, as the server does.
+          runContinuationWorker: true,
+        },
       );
       const receipts = Receipts.layer.pipe(Layer.provide(database));
       const threads = Threads.layer.pipe(Layer.provide(Layer.mergeAll(replay, settings, receipts)));
@@ -280,10 +288,60 @@ it.live.each([
           task: "Work",
           title: "worker",
           target: { providerInstanceId: childSelection.instanceId, model: childSelection.model },
-          mode: stopFirst ? "async" : "wait",
+          mode: stopFirst || stopRun ? "async" : "wait",
           clientRequestId: "worker",
         });
         yield* fs.remove(clip);
+        if (stopRun) {
+          // The worker is done, and its result waits for the lead's turn to end.
+          yield* orchestrator
+            .streamStoredEventsFrom({ threadId: lead.thread.id, eventType: "subagent.updated" })
+            .pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "subagent.updated" && event.payload.status === "completed",
+              ),
+              Stream.runHead,
+            );
+          yield* worker.drain();
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("queued-behind-the-lead"),
+            threadId: lead.thread.id,
+            messageId: MessageId.make("queued-behind-the-lead"),
+            text: "And then this.",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+            dispatchMode: { type: "queue_after_active" },
+          });
+          yield* service.mutate({ type: "cancelRun", runId: started.runId });
+          yield* Deferred.succeed(releaseLead, undefined);
+          yield* orchestrator
+            .streamStoredEventsFrom({ threadId: lead.thread.id, eventType: "run.updated" })
+            .pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "run.updated" && event.payload.status === "interrupted",
+              ),
+              Stream.runHead,
+            );
+          yield* worker.drain();
+          yield* service.refresh;
+          const stopped = yield* service
+            .subscribe()
+            .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+          expect(stopped.runs[0]).toMatchObject({ id: started.runId, status: "cancelled" });
+          const { runs } = yield* orchestrator.getThreadRecords(lead.thread.id, ["runs"]);
+          expect(runs.filter((run) => run.startedAt !== null).map((run) => run.status)).toEqual([
+            "interrupted",
+          ]);
+          // Like the Stop button, it does not set the chat to work on what waits in its queue.
+          expect(runs.find((run) => run.userMessageId === "queued-behind-the-lead")?.status).toBe(
+            "queued",
+          );
+          return;
+        }
         if (stopFirst) {
           yield* Deferred.await(childStarted);
           yield* service.mutate({
@@ -376,10 +434,12 @@ it.live.each([
             Stream.runHead,
           );
         yield* worker.drain();
-        yield* service.refresh;
-        const state = yield* service
-          .subscribe()
-          .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+        // The run ends once the lead had its turn on the retry's result.
+        const state = yield* service.subscribe().pipe(
+          Stream.filter((s) => s.runs[0]?.status === "completed"),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
         expect(state.runs[0]).toMatchObject({
           id: started.runId,
           status: "completed",

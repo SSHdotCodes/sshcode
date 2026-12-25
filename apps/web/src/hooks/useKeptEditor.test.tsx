@@ -17,6 +17,7 @@ function Composer(props: { label: string }) {
   const editor = useKeptEditor({
     extensions: [StarterKit],
     content: "<p></p>",
+    editorProps: { attributes: { "aria-label": "Message" } },
     onUpdate: ({ editor: updated }) => updates.push(`${props.label}:${updated.getText()}`),
   });
   editors.push(editor);

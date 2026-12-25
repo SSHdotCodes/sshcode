@@ -198,6 +198,30 @@ describe("PiProvider", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("names the extension that keeps Pi from starting", () =>
+    Effect.gen(function* () {
+      const spawner = ChildProcessSpawner.make((command) =>
+        Effect.succeed(
+          ChildProcess.isStandardCommand(command) && command.args.includes("--version")
+            ? processHandle({ stdout: "pi 0.84.3\n" })
+            : processHandle({
+                exitCode: 1,
+                stderr:
+                  'Error: Failed to load extension "/home/me/.pi/agent/extensions/mine.ts": Failed to load extension: Cannot find module \'no-such-module\'\nRequire stack:\n- /home/me/.pi/agent/extensions/mine.ts\nHint: Start without extensions using "pi -ne".\n',
+              }),
+        ),
+      );
+      const snapshot = yield* checkPiProviderStatus(settings).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      );
+      assert.equal(snapshot.status, "warning");
+      assert.equal(
+        snapshot.message,
+        "Pi cannot start: its extension “mine” did not load: Cannot find module 'no-such-module'.",
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("reports only the models returned by successful Pi discovery", () =>
     Effect.gen(function* () {
       const spawner = yield* piDiscoverySpawner({
@@ -250,7 +274,7 @@ describe("PiProvider", () => {
       versionDelay: "Infinity",
       status: "error",
       version: null,
-      message: "Pi CLI is installed but timed out while running `pi --version`.",
+      message: "Pi is installed, but `pi --version` took too long to answer.",
       probesAfterVersion: false,
     },
   ] as const)("gives `pi --version` 10 s when it $label", (row) =>

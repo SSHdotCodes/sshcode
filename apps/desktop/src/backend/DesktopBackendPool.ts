@@ -244,8 +244,8 @@ export const layer = Layer.effect(
 
     const showHomeUnavailable = electronDialog
       .showErrorBox(
-        "This SSHCode home is unavailable",
-        "Another SSHCode server, such as the background service, is using this data directory. Stop that server and reopen SSHCode, or set a separate T3CODE_HOME and pair with the running server.",
+        "SSHCode's data is in use",
+        "Another server on this computer, such as the background service, is already running your chats. Stop it, then open SSHCode again.",
       )
       .pipe(Effect.andThen(electronApp.quit));
 
@@ -262,8 +262,8 @@ export const layer = Layer.effect(
             { reason },
           );
           yield* electronDialog.showErrorBox(
-            "WSL backend is still unavailable",
-            `${reason}\n\nSSHCode will use the Windows backend for this launch and retry WSL the next time the app starts.`,
+            "WSL is still not available",
+            `${reason}\n\nSSHCode runs in Windows this time, and tries WSL again the next time it starts.`,
           );
           yield* appSettings.applyWslWindowsFallbackInMemory;
           return true;
@@ -273,8 +273,8 @@ export const layer = Layer.effect(
           reason,
         });
         yield* electronDialog.showErrorBox(
-          "WSL backend couldn't start",
-          `${reason}\n\nFalling back to the Windows backend so SSHCode can open. Re-enable the WSL backend from Settings > Connections once the WSL distro is fixed.`,
+          "SSHCode couldn't start in WSL",
+          `${reason}\n\nSSHCode runs in Windows instead. Once this is fixed, turn WSL on again in Settings › Connections.`,
         );
         // Fully disable the WSL backend — both flags, matching the "Switch to
         // Windows" recovery path — so the manager's next restart re-resolves the

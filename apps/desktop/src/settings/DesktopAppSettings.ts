@@ -177,7 +177,7 @@ export class DesktopSettingsWriteError extends Schema.TaggedError<DesktopSetting
   },
 ) {
   override get message(): string {
-    return `Desktop settings write failed during ${this.operation} at ${this.path}.`;
+    return "The settings of this app could not be saved. Check that the disk is not full, then try again.";
   }
 }
 

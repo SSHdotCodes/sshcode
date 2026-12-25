@@ -5,9 +5,11 @@ import {
   EnvironmentId,
   RunId,
   ThreadId,
-  type OrchestrationV2SearchThreadInput,
+  OrchestrationV2SearchThreadInput,
   type OrchestrationV2SearchThreadResult,
 } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
+import { SplitChatPaneContext } from "./SplitChatPaneContext";
 import { useThreadFind } from "./useThreadFind";
 import { orchestrationEnvironment } from "~/state/orchestration";
 import { requestThreadFindOpen } from "./threadFindActionBus";
@@ -44,22 +46,26 @@ let find: ReturnType<typeof useThreadFind>;
 const a = EnvironmentId.make("environment:a");
 const b = EnvironmentId.make("environment:b");
 const threadId = ThreadId.make("shared-thread");
+const isSearchThreadInput = Schema.is(OrchestrationV2SearchThreadInput);
 const runId = RunId.make("run:plan");
 function Probe({
   environmentId,
   enabled = true,
   progressive = false,
+  skills,
   content,
 }: {
   environmentId: EnvironmentId;
   enabled?: boolean;
   progressive?: boolean;
+  skills?: NonNullable<Parameters<typeof useThreadFind>[0]["skills"]>;
   content?: Parameters<typeof useThreadFind>[0]["content"];
 }) {
   const state = useThreadFind({
     thread: { environmentId, threadId },
     enabled,
     progressive,
+    ...(skills ? { skills } : {}),
     content,
   });
   useLayoutEffect(() => {
@@ -90,6 +96,22 @@ describe("V2 find state", () => {
       match: { entryId: `message:${index + 2}`, runId, occurrence: 0 },
     };
   }
+
+  // The computer refuses a search with more, or longer, skill names than its limits.
+  it("still searches a chat whose agent has very many skills", async () => {
+    const skills = [
+      { name: "long", displayName: "x".repeat(201) },
+      ...Array.from({ length: 1_200 }, (_, index) => ({ name: `skill-${index}` })),
+    ];
+    await act(async () => {
+      renderer = create(<Probe environmentId={a} skills={skills} />);
+    });
+    await act(async () => find.open());
+    await act(async () => find.barProps.onQueryChange("needle"));
+    const { input } = vi.mocked(orchestrationEnvironment.threadFind).mock.lastCall![0];
+    expect(isSearchThreadInput(input)).toBe(true);
+    expect(input.skills?.[0]).toEqual({ name: "skill-0" });
+  });
 
   it("reveals an early match and updates its count without requesting another jump", async () => {
     await act(async () => {
@@ -623,6 +645,46 @@ describe("V2 find state", () => {
     await act(async () => renderer?.update(<Probe environmentId={a} content={chunk()} />));
     expect(find.barProps.onNext).toBe(onNext);
     expect(find.barProps.onPrevious).toBe(onPrevious);
+  });
+  it("opens in the chat in use only, in split view", async () => {
+    const open: string[] = [];
+    function Half({ name }: { name: string }) {
+      const { isOpen } = useThreadFind({
+        thread: { environmentId: a, threadId: ThreadId.make(name) },
+        enabled: true,
+        content: undefined,
+      });
+      useLayoutEffect(() => {
+        if (isOpen) open.push(name);
+      }, [isOpen, name]);
+      return null;
+    }
+    const half = (name: string, focused: boolean) => (
+      <SplitChatPaneContext value={{ focused, splitShown: true, dock: null, controls: null }}>
+        <Half name={name} />
+      </SplitChatPaneContext>
+    );
+    await act(async () => {
+      renderer = create(
+        <>
+          {half("left", false)}
+          {half("right", true)}
+        </>,
+      );
+    });
+    await act(async () => requestThreadFindOpen());
+    expect(open).toEqual(["right"]);
+    // The other one answers once it is in use.
+    await act(async () =>
+      renderer?.update(
+        <>
+          {half("left", true)}
+          {half("right", false)}
+        </>,
+      ),
+    );
+    await act(async () => requestThreadFindOpen());
+    expect(open).toEqual(["right", "left"]);
   });
   it("keeps search unavailable when the server does not support it", async () => {
     await act(async () => {

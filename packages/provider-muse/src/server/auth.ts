@@ -165,7 +165,7 @@ export const makeMuseAuth = Effect.fn("makeMuseAuth")(function* (options: {
         Effect.flatMap((allowed) =>
           allowed
             ? controller.start(...input)
-            : Effect.fail(problem("Muse sign-in is unavailable for this instance.")),
+            : Effect.fail(problem("You cannot sign in to Muse Code for this account here.")),
         ),
       ),
     logout: () => unsupportedLogout,

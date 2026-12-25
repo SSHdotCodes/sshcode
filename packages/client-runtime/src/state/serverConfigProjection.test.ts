@@ -444,3 +444,39 @@ describe("applyServerConfigProjection storage", () => {
     expect(rehydrated.config.providers).toBe(hydrated.config.providers);
   });
 });
+
+describe("a new connection's snapshot", () => {
+  const decoded = () => decodeSettings({ defaultThreadEnvMode: "local" });
+  const known = {
+    config: { ...config, settings: decoded() },
+    latestEvent: { version: 1 as const, type: "snapshot" as const, config },
+    source: "cache" as const,
+  };
+  const arrive = (next: ServerConfig) =>
+    Option.getOrThrow(
+      applyServerConfigProjection(Option.some(known), {
+        version: 1,
+        type: "snapshot",
+        config: next,
+      } as never),
+    );
+
+  it("is the same object when it repeats what is known, so nothing is drawn again for it", () => {
+    const again = { ...structuredClone({ ...config, settings: null }), settings: decoded() };
+    const projection = arrive(again as unknown as ServerConfig);
+    expect(projection.config).toBe(known.config);
+    expect(projection.source).toBe("live");
+  });
+
+  it("brings what is new and keeps the rest", () => {
+    const next = { ...structuredClone({ ...config, settings: null }), settings: decoded() };
+    const projection = arrive({
+      ...next,
+      providers: [{ ...next.providers[0]!, status: "error" }],
+      cwd: "/other",
+    } as unknown as ServerConfig);
+    expect(projection.config).toMatchObject({ cwd: "/other", providers: [{ status: "error" }] });
+    expect(projection.config.settings).toBe(known.config.settings);
+    expect(projection.config.providers[0]!.skills).toBe(config.providers[0]!.skills);
+  });
+});

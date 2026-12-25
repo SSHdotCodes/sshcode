@@ -133,6 +133,28 @@ describe("Auto model catalog evidence", () => {
       available: true,
     });
   });
+  it("counts an account's limit for every instance signed in to it", () => {
+    const signedIn = (id: string, checkedAt: string, usedPercent: number): ServerProvider => ({
+      ...provider,
+      instanceId: ProviderInstanceId.make(id),
+      auth: { status: "authenticated", email: "owner@example.com" },
+      models: [model],
+      usageLimits: {
+        checkedAt,
+        windows: [{ id: "secondary", label: "Weekly", kind: "weekly", usedPercent }],
+      },
+    });
+    const providers = [
+      signedIn("codex", "2026-11-12T11:00:00Z", 90),
+      signedIn("codex_plain", "2026-11-12T11:55:00Z", 100),
+    ];
+    const candidates = autoModelCandidates({
+      ...input,
+      providers,
+      models: new Map(providers.map(({ instanceId }) => [instanceId, [model]])),
+    });
+    expect(candidates.map(({ remainingPercent }) => remainingPercent)).toEqual([0, 0]);
+  });
   it("excludes unmeasured models and preserves unavailable and legacy flags for the recommender", () => {
     expect(autoModelCandidates({ ...input, picks: { ...picks, candidates: [] } })).toEqual([]);
     expect(

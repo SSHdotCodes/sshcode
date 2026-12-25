@@ -36,7 +36,7 @@ export class ProviderCredentialReplaceError extends Schema.TaggedError<ProviderC
       case "save":
         return "Could not save the API key. Try again.";
       case "refresh":
-        return "The key was saved, but some provider sessions could not restart. Save again to retry.";
+        return "The key was saved, but some provider sessions could not restart. Save it again.";
     }
   }
 }

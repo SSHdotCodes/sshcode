@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { ClerkProvider, useAuth } from "@clerk/expo";
 
 import { clearEncryptedFileCache } from "../../lib/environmentFileCache";
+import { whenProtectedDataAvailable } from "../../lib/protectedData";
 import { runtime } from "../../lib/runtime";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -47,6 +48,10 @@ vi.mock("../../lib/environmentFileCache", () => ({
   clearEncryptedFileCache: vi.fn(async () => undefined),
 }));
 
+vi.mock("../../lib/protectedData", () => ({
+  whenProtectedDataAvailable: vi.fn(async () => undefined),
+}));
+
 vi.mock("../../lib/runtime", () => ({
   runtime: {
     runPromiseExit: vi.fn(async () => ({ _tag: "Success", value: undefined })),
@@ -63,6 +68,7 @@ vi.mock("../../state/use-atom-command", () => ({
   useAtomCommand: vi.fn(() => vi.fn(async () => ({ _tag: "Success", value: undefined }))),
 }));
 
+vi.mock("./ClerkLoadRetry", () => ({ ClerkLoadRetry: () => null }));
 vi.mock("./cloud-drafts", () => ({ removeCloudEnvironments: {} }));
 vi.mock("../../state/use-composer-drafts", () => ({
   getComposerCloudAccountId: vi.fn(async () => null),
@@ -178,12 +184,32 @@ describe("CloudAuthProvider relay account isolation", () => {
     expect(await cache.getToken("clerk_jwt")).toBe("synthetic-session-token");
     expect(getItemAsync).toHaveBeenCalledWith("clerk_jwt", { keychainAccessible: 4 });
 
-    getItemAsync.mockRejectedValueOnce(new Error("Protected data unavailable"));
+    getItemAsync
+      .mockRejectedValueOnce(new Error("Protected data unavailable"))
+      .mockRejectedValueOnce(new Error("Protected data unavailable"));
     expect(await cache.getToken("clerk_jwt")).toBeNull();
     expect(deleteItemAsync).not.toHaveBeenCalled();
 
     await cache.clearToken?.("clerk_jwt");
     expect(deleteItemAsync).toHaveBeenCalledWith("clerk_jwt", { keychainAccessible: 4 });
+  });
+
+  it("reads the sign-in again after the phone's first unlock instead of signing the user out", async () => {
+    const unlocked = Promise.withResolvers<void>();
+    vi.mocked(whenProtectedDataAvailable).mockReturnValueOnce(unlocked.promise);
+    const getItemAsync = vi
+      .fn(async () => "synthetic-session-token" as string | null)
+      .mockRejectedValueOnce(new Error("Protected data unavailable"));
+    const cache = createDeviceOnlyClerkTokenCache({
+      getItemAsync,
+      setItemAsync: async () => undefined,
+      deleteItemAsync: async () => undefined,
+    });
+
+    const token = cache.getToken("clerk_jwt");
+    unlocked.resolve();
+    expect(await token).toBe("synthetic-session-token");
+    expect(getItemAsync).toHaveBeenCalledTimes(2);
   });
 
   it("preserves cold-start direct/Tailscale link invites when cloud config is absent or user is signed out", async () => {

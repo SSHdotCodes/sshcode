@@ -40,15 +40,14 @@ export function ghosttyTextRunEnd(
   start: number,
   sameStyle: (cell: GhosttyCell) => boolean,
 ): number {
+  const isWide = (index: number) => cells[index + 1]?.wide === GHOSTTY_CELL_WIDE.spacerTail;
+  // No font draws a Chinese character or an emoji exactly two cells wide, so each one is placed on
+  // its own. In a run with other text it would push everything after it off the grid.
+  if (isWide(start)) return start + 2;
   let end = start + 1;
   while (end < cells.length) {
     const next = cells[end];
-    if (!next) break;
-    if (next.wide === GHOSTTY_CELL_WIDE.spacerTail) {
-      end += 1;
-      continue;
-    }
-    if (next.text.length === 0 || !sameStyle(next)) break;
+    if (!next || next.text.length === 0 || isWide(end) || !sameStyle(next)) break;
     end += 1;
   }
   return end;

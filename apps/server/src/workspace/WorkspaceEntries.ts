@@ -1,7 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFSP from "node:fs/promises";
 
+import * as Cache from "effect/Cache";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -23,6 +26,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isExplicitRelativePath, isWindowsAbsolutePath } from "@t3tools/shared/path";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import * as NetworkDrives from "../process/NetworkDrives.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import * as WorkspaceSearchIndex from "./WorkspaceSearchIndex.ts";
@@ -162,11 +166,146 @@ export const make = Effect.gen(function* () {
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
   const workspaceSearchIndexes = yield* WorkspaceSearchIndex.WorkspaceSearchIndexMap;
   const vcsProcess = yield* VcsProcess.VcsProcess;
+  const driveOf = yield* NetworkDrives.driveFor;
+
+  /** Whether a link leads to a folder. One to a drive that does not answer soon counts as no. */
+  const linksToFolder = (link: string) =>
+    Effect.gen(function* () {
+      const target = path.resolve(
+        path.dirname(link),
+        yield* Effect.tryPromise(() => NodeFSP.readlink(link)),
+      );
+      const stat = Effect.tryPromise(() => NodeFSP.stat(target));
+      const drive = driveOf(target);
+      return (yield* drive === undefined ? stat : NetworkDrives.onDrive(drive, stat)).isDirectory();
+    }).pipe(
+      Effect.timeout("1 second"),
+      Effect.orElseSucceed(() => false),
+    );
+
+  /** The path from the workspace to a real path inside it, or null for one outside or in `.git`. */
+  const pathInWorkspace = (realRoot: string, realPath: string) => {
+    const relative = path.relative(realRoot, realPath);
+    return relative === ".." ||
+      relative.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relative) ||
+      relative.split(path.sep).includes(".git")
+      ? null
+      : relative;
+  };
+
+  /**
+   * Whether a link leads to a file of the workspace. One that leads out is not followed: the drive
+   * it names may never answer.
+   */
+  const linksToFileHere = async (cwd: string, realRoot: string, link: string) => {
+    const leadsTo = path.resolve(path.dirname(link), await NodeFSP.readlink(link));
+    if (pathInWorkspace(realRoot, leadsTo) === null && pathInWorkspace(cwd, leadsTo) === null)
+      return false;
+    const real = await NodeFSP.realpath(leadsTo);
+    return pathInWorkspace(realRoot, real) !== null && (await NodeFSP.stat(real)).isFile();
+  };
+
+  /** The links Git tracks. The search library leaves every link out. */
+  const trackedLinks = yield* Cache.make({
+    capacity: 32,
+    timeToLive: "1 minute",
+    lookup: (cwd: string) =>
+      vcsProcess
+        .run({
+          operation: "WorkspaceEntries.trackedLinks",
+          command: "git",
+          args: ["-c", "core.fsmonitor=false", "ls-files", "--stage", "-z"],
+          cwd,
+          allowNonZeroExit: true,
+          timeoutMs: 5_000,
+          maxOutputBytes: 32 * 1024 * 1024,
+        })
+        .pipe(
+          Effect.map(({ stdout }) =>
+            Array.from(stdout.matchAll(/(?:^|\0)120000 \w+ \d\t([^\0]+)/g), ([, link]) => link!),
+          ),
+          Effect.orElseSucceed((): string[] => []),
+        ),
+  });
+
+  /** Adds the linked files that fit a search of plain words to what the library found. */
+  const withLinkedFiles = Effect.fnUntraced(function* (
+    found: ProjectSearchEntriesResult,
+    input: { readonly cwd: string; readonly query: string; readonly limit: number },
+  ) {
+    if (input.query === "" || /[!*?{]/.test(input.query)) return found;
+    const words = input.query.replace(/(?::\d+){1,2}$/, "").split(/\s+/);
+    const name = words.at(-1)!.split("/").at(-1)!;
+    const nameOf = (file: string) => file.slice(file.lastIndexOf("/") + 1).toLowerCase();
+    const shown = new Set(found.entries.map((entry) => entry.path));
+    const fitting = (yield* Cache.get(trackedLinks, input.cwd)).filter((link) => {
+      const text = link.toLowerCase().replace(/[[{]/g, "");
+      return !shown.has(link) && words.every((word) => text.includes(word));
+    });
+    if (fitting.length === 0) return found;
+    const links = (yield* Effect.promise(async () => {
+      const root = await NodeFSP.realpath(input.cwd).catch(() => input.cwd);
+      return Promise.all(
+        fitting.slice(0, input.limit + 1).map(async (link) => {
+          const here = linksToFileHere(input.cwd, root, path.join(input.cwd, link));
+          return (await here.catch(() => false)) ? [{ path: link, kind: "file" as const }] : [];
+        }),
+      );
+    })).flat();
+    const isNamed = (entry: ProjectEntry) => nameOf(entry.path).startsWith(name);
+    const other = found.entries.findIndex((entry) => !isNamed(entry));
+    const at = other === -1 ? found.entries.length : other;
+    const entries = [
+      ...found.entries.slice(0, at),
+      ...links.filter(isNamed),
+      ...found.entries.slice(at),
+      ...links.filter((link) => !isNamed(link)),
+    ];
+    return {
+      entries: entries.slice(0, input.limit),
+      truncated: found.truncated || entries.length > input.limit,
+    };
+  });
 
   const normalizeWorkspaceRoot = Effect.fn("WorkspaceEntries.normalizeWorkspaceRoot")(function* (
     cwd: string,
   ): Effect.fn.Return<string, WorkspaceEntriesError> {
     return yield* workspacePaths.normalizeWorkspaceRoot(cwd);
+  });
+
+  /** The index key of the folder that is at `cwd` now. */
+  const currentIndexKey = (
+    cwd: string,
+    variant: WorkspaceSearchIndex.WorkspaceSearchIndexVariant,
+  ) =>
+    Effect.promise(() =>
+      NodeFSP.stat(cwd, { bigint: true }).then(
+        // A deleted folder's number can go to the one made in its place, so its age counts too.
+        ({ dev, ino, birthtimeNs }) =>
+          WorkspaceSearchIndex.workspaceSearchIndexKey(
+            cwd,
+            `${dev}:${ino}:${birthtimeNs}`,
+            variant,
+          ),
+        () => WorkspaceSearchIndex.workspaceSearchIndexKey(cwd, "missing", variant),
+      ),
+    );
+
+  // A refresh takes the index out of the map as a search does, which restarts its idle time there.
+  const lastUsedAt = new Map<string, number>();
+  const indexIdleMs = Duration.toMillis(WorkspaceSearchIndex.WORKSPACE_INDEX_IDLE_TTL);
+
+  /** The key for a search or list. Counts as a use of the index. */
+  const usedIndexKey = Effect.fnUntraced(function* (
+    cwd: string,
+    variant: WorkspaceSearchIndex.WorkspaceSearchIndexVariant,
+  ) {
+    const indexKey = yield* currentIndexKey(cwd, variant);
+    const now = yield* Clock.currentTimeMillis;
+    for (const [key, usedAt] of lastUsedAt) if (now - usedAt >= indexIdleMs) lastUsedAt.delete(key);
+    lastUsedAt.set(indexKey, now);
+    return indexKey;
   });
 
   const refresh: WorkspaceEntries["Service"]["refresh"] = Effect.fn("WorkspaceEntries.refresh")(
@@ -175,8 +314,13 @@ export const make = Effect.gen(function* () {
         Effect.orElseSucceed(() => cwd),
       );
       for (const variant of WorkspaceSearchIndex.WORKSPACE_SEARCH_INDEX_VARIANTS) {
-        const indexKey = WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, variant);
+        const indexKey = yield* currentIndexKey(normalizedCwd, variant);
         if (!(yield* RcMap.has(workspaceSearchIndexes.rcMap, indexKey))) {
+          continue;
+        }
+        const usedAt = lastUsedAt.get(indexKey) ?? -Infinity;
+        if ((yield* Clock.currentTimeMillis) - usedAt >= indexIdleMs) {
+          yield* workspaceSearchIndexes.invalidate(indexKey);
           continue;
         }
         const recoverRefreshFailure = (
@@ -245,19 +389,25 @@ export const make = Effect.gen(function* () {
 
       const showHidden = endsWithSeparator || prefix.startsWith(".");
       const lowerPrefix = prefix.toLowerCase();
-      const entries: Array<{ readonly name: string; readonly fullPath: string }> = [];
-      for (const dirent of dirents) {
-        if (
-          dirent.isDirectory() &&
+      const candidates = dirents.filter(
+        (dirent) =>
+          (dirent.isDirectory() || (dirent.isSymbolicLink() && resolvedParentPath === undefined)) &&
+          dirent.name.trim() !== "" &&
           dirent.name.toLowerCase().startsWith(lowerPrefix) &&
-          (showHidden || !dirent.name.startsWith("."))
-        ) {
-          entries.push({
-            name: dirent.name,
-            fullPath: path.join(parentPath, dirent.name),
-          });
-        }
-      }
+          (showHidden || !dirent.name.startsWith(".")),
+      );
+      const folders = yield* Effect.filter(
+        candidates,
+        (dirent) =>
+          dirent.isDirectory()
+            ? Effect.succeed(true)
+            : linksToFolder(path.join(parentPath, dirent.name)),
+        { concurrency: 16 },
+      );
+      const entries = folders.map((dirent) => ({
+        name: dirent.name,
+        fullPath: path.join(parentPath, dirent.name),
+      }));
 
       return {
         parentPath,
@@ -269,20 +419,33 @@ export const make = Effect.gen(function* () {
   const search: WorkspaceEntries["Service"]["search"] = Effect.fn("WorkspaceEntries.search")(
     function* (input) {
       const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
-      // fff uses smart case for fuzzy words and exact case for path globs.
-      const normalizedQuery = input.query
-        .trim()
-        .replace(/^[@./]+/, "")
-        .replace(/\S+/g, (word) => (/[*?]|\{[^}]*,/.test(word) ? word : word.toLowerCase()));
+      // fff uses smart case for fuzzy words and exact case for path globs. A bracket alone also
+      // makes a glob, which never finds `app/[id]/page.tsx`, so a word without a wildcard drops it.
+      const typed = input.query.trim();
+      const wholePath = typed.startsWith(`${normalizedCwd}${path.sep}`);
+      const normalizedQuery = (wholePath ? typed.slice(normalizedCwd.length) : typed)
+        // A dot is only a prefix as "./" or "../". It is part of the name in ".env".
+        .replace(/^(?:[@/]|\.{1,2}(?=\/|$))+/, "")
+        .replace(/\S+/g, (word) =>
+          /[*?]|\{[^}]*,/.test(word) ? word : word.toLowerCase().replace(/[[{]/g, ""),
+        );
       return yield* Effect.gen(function* () {
         const searchIndex = yield* WorkspaceSearchIndex.WorkspaceSearchIndex;
-        return yield* searchIndex.search(normalizedQuery, input.limit, input.kind, input.imageOnly);
+        const found = yield* searchIndex.search(
+          normalizedQuery,
+          input.limit,
+          input.kind,
+          input.imageOnly,
+        );
+        return input.kind === "directory" || input.imageOnly
+          ? found
+          : yield* withLinkedFiles(found, {
+              cwd: normalizedCwd,
+              query: normalizedQuery,
+              limit: input.limit,
+            });
       }).pipe(
-        Effect.provide(
-          workspaceSearchIndexes.get(
-            WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, "paths"),
-          ),
-        ),
+        Effect.provide(workspaceSearchIndexes.get(yield* usedIndexKey(normalizedCwd, "paths"))),
       );
     },
   );
@@ -295,11 +458,7 @@ export const make = Effect.gen(function* () {
       const searchIndex = yield* WorkspaceSearchIndex.WorkspaceSearchIndex;
       return yield* searchIndex.searchContents(input);
     }).pipe(
-      Effect.provide(
-        workspaceSearchIndexes.get(
-          WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, "content"),
-        ),
-      ),
+      Effect.provide(workspaceSearchIndexes.get(yield* usedIndexKey(normalizedCwd, "content"))),
     );
   });
 
@@ -328,24 +487,37 @@ export const make = Effect.gen(function* () {
           try: async () => {
             const root = await NodeFSP.realpath(normalizedCwd);
             const directory = await NodeFSP.realpath(target.absolutePath);
-            const relative = path.relative(root, directory);
-            if (
-              relative === ".." ||
-              relative.startsWith(`..${path.sep}`) ||
-              path.isAbsolute(relative) ||
-              relative.split(path.sep).includes(".git") ||
-              target.relativePath.split("/").includes(".git")
-            ) {
+            const relative = pathInWorkspace(root, directory);
+            if (relative === null || target.relativePath.split("/").includes(".git")) {
               throw new Error("Directory must be inside the workspace and outside .git.");
             }
             const children = await NodeFSP.readdir(directory, { withFileTypes: true });
+            // A link to a file here shows as a file. One that leads out stays hidden. Nor does one
+            // to a folder show: "Expand all folders" would go round in it.
+            const linkedFiles = new Set<string>();
+            const readLink = async (name: string) => {
+              if (await linksToFileHere(normalizedCwd, root, path.join(directory, name)))
+                linkedFiles.add(name);
+            };
+            await Promise.all(
+              children.flatMap((child) =>
+                child.isSymbolicLink() ? [readLink(child.name).catch(() => undefined)] : [],
+              ),
+            );
             return {
               entries: children.flatMap((child): ProjectEntry[] => {
-                if (child.name === ".git" || (!child.isDirectory() && !child.isFile())) return [];
+                const kind = child.isDirectory()
+                  ? "directory"
+                  : child.isFile() || linkedFiles.has(child.name)
+                    ? "file"
+                    : undefined;
+                if (child.name === ".git" || kind === undefined) return [];
+                // A name of nothing but spaces cannot be sent: it would cost the whole answer.
+                if (child.name.trim() === "") return [];
                 return [
                   {
                     path: target.relativePath ? `${target.relativePath}/${child.name}` : child.name,
-                    kind: child.isDirectory() ? "directory" : "file",
+                    kind,
                   },
                 ];
               }),
@@ -411,11 +583,7 @@ export const make = Effect.gen(function* () {
         const searchIndex = yield* WorkspaceSearchIndex.WorkspaceSearchIndex;
         return yield* searchIndex.list();
       }).pipe(
-        Effect.provide(
-          workspaceSearchIndexes.get(
-            WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, "paths"),
-          ),
-        ),
+        Effect.provide(workspaceSearchIndexes.get(yield* usedIndexKey(normalizedCwd, "paths"))),
       );
     },
   );

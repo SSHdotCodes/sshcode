@@ -17,15 +17,11 @@ describe("sideChatPromptAbout", () => {
   });
 
   it("quotes a single line under the lead", () => {
-    expect(sideChatPromptAbout("hello", "question?")).toBe(
-      `${LEAD}\n> hello\n\nquestion?`,
-    );
+    expect(sideChatPromptAbout("hello", "question?")).toBe(`${LEAD}\n> hello\n\nquestion?`);
   });
 
   it("trims the quote before quoting it", () => {
-    expect(sideChatPromptAbout("  hello  ", "question?")).toBe(
-      `${LEAD}\n> hello\n\nquestion?`,
-    );
+    expect(sideChatPromptAbout("  hello  ", "question?")).toBe(`${LEAD}\n> hello\n\nquestion?`);
   });
 
   it("prefixes every line of a multi-line quote", () => {
@@ -35,21 +31,15 @@ describe("sideChatPromptAbout", () => {
   });
 
   it("keeps blank lines inside the quote as quote lines", () => {
-    expect(sideChatPromptAbout("a\n\nb", "question?")).toBe(
-      `${LEAD}\n> a\n> \n> b\n\nquestion?`,
-    );
+    expect(sideChatPromptAbout("a\n\nb", "question?")).toBe(`${LEAD}\n> a\n> \n> b\n\nquestion?`);
   });
 
   it("adds a second quote marker to a quote that already starts with one", () => {
-    expect(sideChatPromptAbout("> nested", "question?")).toBe(
-      `${LEAD}\n> > nested\n\nquestion?`,
-    );
+    expect(sideChatPromptAbout("> nested", "question?")).toBe(`${LEAD}\n> > nested\n\nquestion?`);
   });
 
   it("does not treat a question starting with a quote marker as part of the quote", () => {
-    expect(sideChatPromptAbout("hello", "> not quote")).toBe(
-      `${LEAD}\n> hello\n\n> not quote`,
-    );
+    expect(sideChatPromptAbout("hello", "> not quote")).toBe(`${LEAD}\n> hello\n\n> not quote`);
   });
 
   it("keeps a quote of exactly the maximum length uncut", () => {
@@ -66,9 +56,7 @@ describe("sideChatPromptAbout", () => {
 
   it("cuts a long multi-line quote mid-quote and keeps the line structure", () => {
     const quote = `${"a".repeat(1999)}\n${"b".repeat(10)}`;
-    expect(sideChatPromptAbout(quote, "q")).toBe(
-      `${LEAD}\n> ${"a".repeat(1999)}\n> …\n\nq`,
-    );
+    expect(sideChatPromptAbout(quote, "q")).toBe(`${LEAD}\n> ${"a".repeat(1999)}\n> …\n\nq`);
   });
 
   it("keeps short unicode quotes whole", () => {

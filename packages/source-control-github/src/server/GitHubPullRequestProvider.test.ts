@@ -64,6 +64,49 @@ it.effect("maps credential verification failures without relabeling operation fa
   }),
 );
 
+it.effect("takes back a tick on a version of the file that the reader has not seen", () =>
+  Effect.gen(function* () {
+    // GitHub marks the newest version, and names it in its answer.
+    const marks = new Set(["read-before.ts"]);
+    const provider = yield* make.pipe(
+      Effect.provide(
+        Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
+          setPullRequestFilesViewed: ({ files }) =>
+            Effect.sync(() => {
+              for (const file of files) {
+                if (file.viewed) marks.add(file.path);
+                else marks.delete(file.path);
+              }
+              return "new-head";
+            }),
+        }),
+      ),
+    );
+    const set = provider.setFilesViewed;
+    if (set === undefined) return yield* Effect.die("viewed files missing");
+    const press = (path: string, viewed: boolean, expectedHeadSha?: string) =>
+      set({
+        cwd: "/w",
+        repository: "acme/web",
+        host: "github.com",
+        number: 7,
+        files: [{ path, viewed }],
+        expectedHeadSha,
+      });
+
+    const refused = yield* Effect.flip(press("a.ts", true, "old-head"));
+    expect(refused.reason).toBe("changed");
+    expect(refused.detail).toContain("New commits were pushed");
+    expect([...marks]).toEqual(["read-before.ts"]);
+
+    // Taking a tick away says nothing about what was read, and an older client names no commit.
+    yield* press("read-before.ts", false, "old-head");
+    yield* press("a.ts", true, "new-head");
+    yield* press("b.ts", true);
+    expect([...marks]).toEqual(["a.ts", "b.ts"]);
+  }),
+);
+
 it.effect("advertises standalone branch deletion for source repository writers", () =>
   Effect.gen(function* () {
     let action: string | undefined;
@@ -916,6 +959,7 @@ describe("getChangeRequest commits", () => {
         Effect.succeed({
           author: baseDetail.author,
           comments: baseDetail.comments,
+          unreadCount: 0,
           commits: [
             {
               oid: "view-oldest",
@@ -949,6 +993,47 @@ describe("getChangeRequest commits", () => {
             authors: [],
           },
         ]),
+      ),
+    ),
+  );
+
+  it.effect("says when older comments were left on GitHub, and counts them", () =>
+    Effect.gen(function* () {
+      const provider = yield* make;
+      const activity = yield* provider.getChangeRequestActivity({
+        cwd: "/w",
+        repository: "acme/web",
+        host: "github.com",
+        number: 7,
+      });
+
+      expect(activity.commentsTruncated).toBe(true);
+      expect(activity.reviewThreadsTruncated).toBe(false);
+      expect(activity.commentCount).toBe(241);
+    }).pipe(
+      Effect.provide(
+        Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
+          revalidateChecks: (_input, read) => read,
+          getPullRequestActivity: () =>
+            Effect.succeed({
+              author: null,
+              comments: [
+                {
+                  id: "IC_newest",
+                  kind: "issue-comment" as const,
+                  author: null,
+                  body: "Newest",
+                  createdAt: "2026-07-03T00:00:00Z",
+                  url: null,
+                  path: null,
+                  reviewState: null,
+                },
+              ],
+              unreadCount: 240,
+              commits: [],
+            }),
+          listReviewThreadComments: () => Effect.succeed({ ...baseThreadComments, commits: [] }),
+        }),
       ),
     ),
   );
@@ -1000,7 +1085,12 @@ describe("getChangeRequestActivity dismissed reviews", () => {
     Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
       revalidateChecks: (_input, read) => read,
       getPullRequestActivity: () =>
-        Effect.succeed({ author: null, comments: [dismissedReview(body)], commits: [] }),
+        Effect.succeed({
+          author: null,
+          comments: [dismissedReview(body)],
+          unreadCount: 0,
+          commits: [],
+        }),
       listReviewThreadComments: () => Effect.succeed(threadComments),
     });
   const readActivity = Effect.gen(function* () {

@@ -297,7 +297,14 @@ export const make = Effect.gen(function* PreviewManagerMake() {
       Effect.fn("PreviewManager.reportSessionStatus")(function* (session) {
         if (session.snapshot.runtime === "server" && !input.serverControlled)
           return yield* new PreviewControlRequiredError({ tabId: input.tabId });
-        const updatedAt = yield* currentIsoTimestamp;
+        const before = session.snapshot.navStatus;
+        // Clients open on the tab updated last. A page that only counts in its title is not that.
+        const updatedAt =
+          input.navStatus._tag === "Success" &&
+          before._tag === "Success" &&
+          before.url === input.navStatus.url
+            ? session.snapshot.updatedAt
+            : yield* currentIsoTimestamp;
         const snapshot: PreviewSessionSnapshot = {
           ...session.snapshot,
           navStatus: input.navStatus,

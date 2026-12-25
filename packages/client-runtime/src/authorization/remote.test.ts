@@ -394,9 +394,7 @@ describe("remote environment authorization", () => {
       const error = yield* Fiber.join(errorFiber);
 
       expect(error).toBeInstanceOf(RemoteEnvironmentAuthTimeoutError);
-      expect(error.message).toBe(
-        "Remote environment endpoint http://remote.example.com/.well-known/t3/environment timed out after 25ms.",
-      );
+      expect(error.message).toBe("remote.example.com did not answer in time.");
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
@@ -450,7 +448,7 @@ describe("remote environment authorization", () => {
 
       expect(error).toBeInstanceOf(RemoteEnvironmentAuthInvalidJsonError);
       expect(error.message).toBe(
-        "Remote environment endpoint returned an invalid response from https://remote.example.com/oauth/token.",
+        "remote.example.com answered, but not with something SSHCode can read.",
       );
     }),
   );

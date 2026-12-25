@@ -10,7 +10,10 @@ import {
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import { chatNeedsYou, resolveChatStatus } from "./chatOrder.ts";
 import {
+  comparisonMemberStatus,
+  comparisonRowRef,
   comparisonSelectionError,
   comparisonThreadInput,
   groupComparisonThreads,
@@ -192,6 +195,19 @@ it("keeps settled members reachable and returns normal rows when membership ends
   expect(groupComparisonThreads(ended)).toEqual(ended);
 });
 
+it("finds the row of a compared chat: the comparison's, or its own once settled", () => {
+  const rows = groupComparisonThreads([
+    shell(ids[0]!, { settledAt: DateTime.makeUnsafe(now), settledOverride: "settled" }),
+    shell(ids[1]!),
+    shell(ids[2]!),
+  ]);
+  const at = (threadId: ThreadId, environment = "mac") =>
+    comparisonRowRef(rows, { environmentId: EnvironmentId.make(environment), threadId }).threadId;
+  expect(rows.map((thread) => thread.id)).toEqual(["a", "b"]);
+  expect([at(ids[0]!), at(ids[1]!), at(ids[2]!)]).toEqual(["a", "b", "b"]);
+  expect(at(ids[2]!, "tower")).toBe("c");
+});
+
 it("sends a follow-up to every member once and retains individual failures for a safe retry", async () => {
   const sent: string[] = [];
   const results = await sendComparisonFollowUp(["a", "b", "c"], async (id) => {
@@ -217,4 +233,80 @@ it("surfaces a failed member even after its runtime parks at idle", () => {
   const failed = shell(ids[1]!, { latestRunId: RunId.make("failed-run"), status: "failed" });
   const grouped = groupComparisonThreads([shell(ids[0]!), { ...failed, runtime: null }]);
   expect(grouped[0]?.latestRun?.status).toBe("failed");
+});
+
+it("shows a comparison as waiting while a later member waits for its subagents", () => {
+  const done = shell(ids[0]!, { latestRunId: RunId.make("done-run"), status: "completed" });
+  const waiting = shell(ids[1]!, {
+    latestRunId: RunId.make("waiting-run"),
+    status: "completed",
+    pendingBackgroundTasks: [{ taskId: "subagent", kind: "subagent" }],
+  });
+  expect(resolveChatStatus(waiting)).toBe("waiting");
+  expect(comparisonMemberStatus(waiting)).toBe("Waiting");
+  expect(resolveChatStatus(groupComparisonThreads([done, waiting])[0]!)).toBe("waiting");
+  const failed = shell(ids[2]!, { latestRunId: RunId.make("failed-run"), status: "failed" });
+  expect(resolveChatStatus(groupComparisonThreads([done, waiting, failed])[0]!)).toBe("failed");
+});
+
+it("asks for the user about a failed member only until that chat was opened", () => {
+  const at = (minutes: number) =>
+    DateTime.makeUnsafe(Date.parse(now) + minutes * 60_000) as DateTime.Utc;
+  const ended = (index: number, status: "completed" | "failed", completed: number, seen: number) =>
+    shell(ids[index]!, {
+      latestRunId: RunId.make(`run-${index}`),
+      status,
+      latestRunRequestedAt: at(0),
+      latestRunCompletedAt: at(completed),
+      updatedAt: at(completed),
+      lastVisitedAt: at(seen),
+    });
+  const needsYou = (...members: Parameters<typeof groupComparisonThreads>[0]) =>
+    chatNeedsYou(groupComparisonThreads(members)[0]!, undefined, Date.parse(now) + 20 * 60_000);
+  // Opening a comparison marks each chat as seen up to its own last change.
+  expect(needsYou(ended(0, "completed", 1, 1), ended(1, "failed", 5, 5))).toBe(false);
+  expect(needsYou(ended(0, "completed", 1, 9), ended(1, "failed", 5, 2))).toBe(true);
+  // A failure already seen does not hide one that nobody has seen.
+  expect(needsYou(ended(0, "failed", 1, 1), ended(1, "failed", 5, 2))).toBe(true);
+});
+
+it("keeps a comparison's row while only other chats change", () => {
+  const first = shell(ids[0]!);
+  const second = shell(ids[1]!);
+  const other = shell(ids[0]!, { comparison: null }, "other-mac");
+  const [row] = groupComparisonThreads([first, second, other]);
+  expect(groupComparisonThreads([{ ...other }, first, second])[1]).toBe(row);
+  // A change in any member still arrives.
+  const asking = { ...second, hasPendingApprovals: true };
+  expect(groupComparisonThreads([first, asking, other])[0]?.hasPendingApprovals).toBe(true);
+  expect(groupComparisonThreads([first, second, other])[0]?.hasPendingApprovals).toBe(false);
+});
+
+it("says in a word what each compared chat is doing", () => {
+  const member = shell(ids[0]!);
+  const runtime = { status: "running", activeRunId: null } as unknown as NonNullable<
+    typeof member.runtime
+  >;
+  const run = { status: "completed" } as NonNullable<typeof member.latestRun>;
+  const word = (overrides: Partial<typeof member>) =>
+    comparisonMemberStatus({ ...member, runtime: null, latestRun: null, ...overrides });
+  expect(word({})).toBe("Ready");
+  expect(word({ runtime })).toBe("Working");
+  // Its files are being saved: every turn ends through this state, and the chat list says Working.
+  const saving = { ...runtime, status: "waiting" } as typeof runtime;
+  expect(word({ runtime: saving })).toBe("Working");
+  expect(word({ runtime, hasPendingApprovals: true })).toBe("Needs you");
+  expect(word({ runtime: { ...runtime, status: "completed" }, latestRun: run })).toBe("Done");
+  // Its reply ended, but subagents or other background work will wake it.
+  expect(word({ runtime: { ...runtime, status: "idle" }, latestRun: run })).toBe("Waiting");
+  expect(
+    word({
+      runtime: { ...runtime, status: "idle", waitingOnBackgroundWork: true },
+      latestRun: run,
+    }),
+  ).toBe("Waiting");
+  expect(word({ latestRun: { ...run, status: "interrupted" } })).toBe("Stopped");
+  const failed = { ...runtime, status: "failed" } as typeof runtime;
+  expect(word({ runtime: failed })).toBe("Failed");
+  expect(word({ runtime: { ...failed, retryAt: "2026-12-24T20:00:00.000Z" } })).toBe("Working");
 });

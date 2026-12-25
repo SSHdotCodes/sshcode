@@ -4,12 +4,15 @@ import type { ModelCapabilities } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -42,6 +45,18 @@ const OPENCODE_CUSTOM_MODEL_CAPABILITIES: ModelCapabilities = createModelCapabil
 });
 
 describe("providerModelsFromSettings", () => {
+  it("adds what an entry says about its model to the driver's own options", () => {
+    const [model] = providerModelsFromSettings(
+      [],
+      [{ slug: "mine", capabilities: { contextWindow: 200_000 } }],
+      { ...OPENCODE_CUSTOM_MODEL_CAPABILITIES, imageInput: true },
+    );
+    expect(model?.capabilities).toEqual({
+      contextWindow: 200_000,
+      ...OPENCODE_CUSTOM_MODEL_CAPABILITIES,
+    });
+  });
+
   it("applies the provided capabilities to custom models", () => {
     const models = providerModelsFromSettings(
       [],
@@ -206,6 +221,26 @@ describe("ProviderCommandNotFoundError", () => {
 });
 
 const windowsHost = HostProcess.Platform.defaultValue() === "win32";
+
+it.effect.skipIf(windowsHost)(
+  "spawnAndCollect ends a program that ignores the request to stop",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-stuck-program-" });
+      const started = `${directory}/started`;
+      yield* spawner.exitCode(ChildProcess.make("mkfifo", [started]));
+      const program = `trap '' TERM; echo $$ > '${started}'; while :; do sleep 0.1; done`;
+      const check = yield* spawnAndCollect("sh", ChildProcess.make("sh", ["-c", program])).pipe(
+        Effect.timeoutOption("4 seconds"),
+        Effect.forkChild,
+      );
+      yield* fs.readFileString(started);
+      yield* TestClock.adjust("4 seconds");
+      expect(Option.isNone(yield* Fiber.join(check))).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
 describe("stat fingerprints", () => {
   // npm tarballs pin every file to this mtime (1985-10-26), in epoch seconds.

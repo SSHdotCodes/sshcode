@@ -2,8 +2,10 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -146,15 +148,19 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
   const timeouts = new Map<string, unknown>();
   const control: {
     failCommand: string | undefined;
+    onStop?: Effect.Effect<void>;
     stateAfterStop?: string;
     linger: string;
     enabled: boolean;
     active: boolean;
+    /** The service crashed until systemd gave up on it. */
+    startLimitHit: boolean;
   } = {
     failCommand: undefined,
     linger: "yes",
     enabled: true,
     active: true,
+    startLimitHit: false,
   };
   const runner = ProcessRunner.ProcessRunner.of({
     run: Effect.fn("test.run_boot_service_command")(function* (
@@ -163,7 +169,10 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
       const command = `${input.command} ${input.args.join(" ")}`;
       commands.push(command);
       timeouts.set(command, input.timeout);
-      const failed = command === control.failCommand;
+      if (command === "systemctl --user reset-failed t3code.service") control.startLimitHit = false;
+      const failed =
+        command === control.failCommand ||
+        (control.startLimitHit && command === "systemctl --user restart t3code.service");
       if (!failed && command === "loginctl enable-linger --no-ask-password 501")
         control.linger = "yes";
       if (
@@ -182,9 +191,11 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
       }
       if (
         command === "systemctl --user stop sshcode-shared.service" ||
+        command === "systemctl --user disable --now sshcode-shared.service" ||
         command.startsWith("launchctl bootout --wait ")
       ) {
         control.active = false;
+        yield* control.onStop ?? Effect.void;
       }
       if (
         control.stateAfterStop !== undefined &&
@@ -604,9 +615,88 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         "systemctl --user stop sshcode-shared.service",
         "systemctl --user daemon-reload",
         "systemctl --user enable sshcode-shared.service",
+        "systemctl --user reset-failed sshcode-shared.service",
         "systemctl --user restart sshcode-shared.service",
       ]);
     }),
+  );
+
+  // systemd refuses every start for five minutes after five crashes, also one a person asks for.
+  it.effect.each(["install", "restart"] as const)(
+    "%s starts a service again that systemd gave up on",
+    (action) =>
+      Effect.gen(function* () {
+        const { service, control } = yield* makeHarness();
+        yield* service.install();
+        control.active = false;
+        control.startLimitHit = true;
+
+        yield* action === "install" ? service.install() : service.restart;
+
+        expect(control.active).toBe(true);
+      }),
+  );
+
+  it.effect.each([
+    { platform: "linux", action: "install" },
+    { platform: "linux", action: "restart" },
+    { platform: "darwin", action: "install" },
+    { platform: "darwin", action: "restart" },
+  ] as const)(
+    "starts the service again when its terminal closes and the command is interrupted halfway ($action, $platform)",
+    ({ platform, action }) =>
+      Effect.gen(function* () {
+        const { service, commands, control } = yield* makeHarness(platform);
+        yield* service.install();
+        const run = action === "install" ? service.install() : service.restart;
+        const stopping = yield* Deferred.make<void>();
+        const stopped = yield* Deferred.make<void>();
+        control.onStop = Deferred.succeed(stopping, undefined).pipe(
+          Effect.andThen(Deferred.await(stopped)),
+        );
+        const hangUpListeners = process.listenerCount("SIGHUP");
+
+        const command = yield* run.pipe(Effect.forkChild);
+        yield* Deferred.await(stopping);
+        // Without a listener the hang-up of its terminal ends the process here.
+        expect(process.listenerCount("SIGHUP")).toBe(hangUpListeners + 1);
+        const interrupted = yield* Fiber.interrupt(command).pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(stopped, undefined);
+        yield* Fiber.join(interrupted);
+
+        expect(control.active).toBe(true);
+        expect(commands.at(-1)).toMatch(/ restart sshcode-shared\.service$|^launchctl bootstrap /);
+        expect(process.listenerCount("SIGHUP")).toBe(hangUpListeners);
+      }),
+  );
+
+  // Left behind, the launch agent would start the service again at the next login.
+  it.effect.each(["linux", "darwin"] as const)(
+    "removes the service when its terminal closes and the command is interrupted halfway (%s)",
+    (platform) =>
+      Effect.gen(function* () {
+        const { service, fs, control } = yield* makeHarness(platform);
+        const { unitPath } = yield* service.install();
+        const stopping = yield* Deferred.make<void>();
+        const stopped = yield* Deferred.make<void>();
+        control.onStop = Deferred.succeed(stopping, undefined).pipe(
+          Effect.andThen(Deferred.await(stopped)),
+        );
+        const hangUpListeners = process.listenerCount("SIGHUP");
+
+        const command = yield* service.uninstall.pipe(Effect.forkChild);
+        yield* Deferred.await(stopping);
+        // Without a listener the hang-up of its terminal ends the process here.
+        expect(process.listenerCount("SIGHUP")).toBe(hangUpListeners + 1);
+        const interrupted = yield* Fiber.interrupt(command).pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(stopped, undefined);
+        yield* Fiber.join(interrupted);
+
+        expect(yield* fs.exists(unitPath)).toBe(false);
+        expect(process.listenerCount("SIGHUP")).toBe(hangUpListeners);
+      }),
   );
 
   it.effect("restart leaves a service that serves another SSHCode home alone", () =>
@@ -706,6 +796,18 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
       expect((yield* service.install().pipe(Effect.flip))._tag).toBe("BootServiceUnsupportedError");
     }),
   );
+
+  it("does not send a Mac user to a command only Linux has", () => {
+    // The two problems that `sshcode service status` reports on both.
+    for (const problem of ["service-disabled", "service-stopped"] as const) {
+      const withoutLinuxHints = BootService.formatBootServiceProblem(problem).replace(
+        /\(on Linux[^)]*\)/,
+        "",
+      );
+      expect(withoutLinuxHints).not.toContain("systemctl");
+      expect(withoutLinuxHints).toContain("`sshcode service install`");
+    }
+  });
 
   it.effect("installs, reports current state, and uninstalls on macOS", () =>
     Effect.gen(function* () {

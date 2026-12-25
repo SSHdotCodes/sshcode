@@ -1,4 +1,4 @@
-import { useContext, useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   createHarnessMascotPlayer,
   harnessMascotVariants,
@@ -9,6 +9,44 @@ import {
 import { HarnessMascotTurnDuration } from "./HarnessMascot";
 import { appHasAttention, subscribeAppAttention } from "../appAttention";
 import { useResolvedTheme } from "../hooks/useTheme";
+
+type MascotFrame = ReturnType<typeof resolveHarnessMascotPosterFrame>;
+
+const clockTime = ({ elapsed, since }: { elapsed: number; since: number | null }) =>
+  elapsed + (since === null ? 0 : performance.now() - since);
+
+/** Where the decoded sheet stands to show one of its frames. */
+const sheetPlace = (columns: number, index: number, spriteSize: number) =>
+  `translate3d(${-(index % columns) * spriteSize}px, ${-Math.floor(index / columns) * spriteSize}px, 0)`;
+
+/**
+ * Plays an animation's frames, each held until the next, from `playedMs` on. The compositor moves
+ * the sheet by itself: placed by a timer, every frame of a mascot made the main thread draw the
+ * whole window again, twelve times a second for as long as the mascot was in view.
+ */
+function playSheet(sheet: HTMLElement, frame: MascotFrame, spriteSize: number, playedMs: number) {
+  const { columns, durations } = frame;
+  const total = durations.reduce((sum, ms) => sum + ms, 0);
+  let before = 0;
+  const keyframes: Keyframe[] = durations.map((ms, index) => {
+    const offset = before / total;
+    before += ms;
+    return {
+      offset,
+      easing: "steps(1, end)",
+      transform: sheetPlace(columns, index, spriteSize),
+    };
+  });
+  keyframes.push({ offset: 1, transform: sheetPlace(columns, durations.length - 1, spriteSize) });
+  const animation = sheet.animate(keyframes, {
+    duration: total,
+    iterations: frame.repeats ?? Infinity,
+    // The last frame stays until the next animation is there.
+    fill: "forwards",
+  });
+  animation.currentTime = playedMs;
+  return animation;
+}
 
 export function MascotSprite({
   id,
@@ -27,11 +65,18 @@ export function MascotSprite({
   // A flat pet has a second sheet in light ink for dark themes.
   const dark = useResolvedTheme() === "dark";
   const host = useRef<HTMLSpanElement>(null);
-  const elapsed = useRef(0);
+  const sheet = useRef<HTMLSpanElement>(null);
   const [player] = useState(() => createHarnessMascotPlayer(id));
-  const [frame, setFrame] = useState(() =>
-    still ? resolveHarnessMascotPosterFrame(id, state) : player.frame(state, 0, completedTurnMs),
-  );
+  /** The time the mascot has been in view: how much of it is over, and since when it runs. */
+  const clock = useRef({ elapsed: 0, since: null as number | null });
+  const playing = useRef<Animation | null>(null);
+  /** The animation shown, by the frame it was at when it came, and that moment on the clock. */
+  const [shown, setShown] = useState(() => ({
+    frame: still
+      ? resolveHarnessMascotPosterFrame(id, state)
+      : player.frame(state, 0, completedTurnMs),
+    playsSince: null as number | null,
+  }));
   useEffect(() => {
     if (still) return;
     for (const animation of [
@@ -47,28 +92,24 @@ export function MascotSprite({
     const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
     let visible = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let started: number | null = null;
     const pause = () => {
       clearTimeout(timer);
-      if (started !== null) elapsed.current += performance.now() - started;
-      started = null;
+      clock.current = { elapsed: clockTime(clock.current), since: null };
+      playing.current?.pause();
     };
-    const tick = () => {
-      const next = player.frame(
-        state,
-        elapsed.current + performance.now() - (started ?? 0),
-        completedTurnMs,
-      );
-      setFrame(next);
-      timer = setTimeout(tick, next.nextMs);
+    const play = () => {
+      const now = clockTime(clock.current);
+      const frame = player.frame(state, now, completedTurnMs);
+      setShown({ frame, playsSince: now });
+      if (frame.playingMs < Infinity) timer = setTimeout(play, frame.playingMs);
     };
     const sync = () => {
       pause();
       if (motion.matches) {
-        setFrame(resolveHarnessMascotPosterFrame(id, state));
+        setShown({ frame: resolveHarnessMascotPosterFrame(id, state), playsSince: null });
       } else if (visible && appHasAttention()) {
-        started = performance.now();
-        tick();
+        clock.current.since = performance.now();
+        play();
       }
     };
     const observer = new IntersectionObserver(([entry]) => {
@@ -85,7 +126,7 @@ export function MascotSprite({
       motion.removeEventListener("change", sync);
     };
   }, [id, state, still, player, completedTurnMs]);
-  const displayed = still ? resolveHarnessMascotPosterFrame(id, state) : frame;
+  const displayed = still ? resolveHarnessMascotPosterFrame(id, state) : shown.frame;
   const density = window.devicePixelRatio || 1;
   const spriteSize =
     pixelArt && displayed.pixelSize
@@ -93,6 +134,19 @@ export function MascotSprite({
         density
       : size;
   const inset = Math.round(((size - spriteSize) / 2) * density) / density;
+  useLayoutEffect(() => {
+    const { frame, playsSince } = shown;
+    if (still || playsSince === null || sheet.current === null) return;
+    const animation = playSheet(
+      sheet.current,
+      frame,
+      spriteSize,
+      frame.playedMs + clockTime(clock.current) - playsSince,
+    );
+    if (clock.current.since === null) animation.pause();
+    playing.current = animation;
+    return () => animation.cancel();
+  }, [shown, spriteSize, still]);
   return (
     <span
       ref={host}
@@ -121,6 +175,7 @@ export function MascotSprite({
         }}
       >
         <span
+          ref={sheet}
           data-harness-mascot-sheet=""
           style={{
             position: "absolute",
@@ -128,12 +183,11 @@ export function MascotSprite({
             top: 0,
             width: displayed.columns * spriteSize,
             height: displayed.rows * spriteSize,
+            transform: sheetPlace(displayed.columns, displayed.index, spriteSize),
             backgroundImage: `url(/mascots/${(dark && displayed.darkFile) || displayed.file})`,
             backgroundSize: "100% 100%",
             backgroundRepeat: "no-repeat",
             imageRendering: pixelArt ? "pixelated" : "auto",
-            // Shift the decoded sheet on the compositor instead of repainting background-position every frame.
-            transform: `translate3d(${-displayed.column * spriteSize}px, ${-displayed.row * spriteSize}px, 0)`,
             willChange: still ? "auto" : "transform",
           }}
         />

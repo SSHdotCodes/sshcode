@@ -40,6 +40,9 @@ export function onlyDropsArguments(
   return kept === next.length;
 }
 
+/** What the stage throws when a release does not pass a check, as opposed to a failed download. */
+export const UNVERIFIED_NPM_RELEASE = "Unverified ACP npm release";
+
 export function verifiedNpmStage(verify = npmTrustScript) {
   return String.raw`
 import fs from "node:fs/promises";
@@ -47,7 +50,7 @@ import child from "node:child_process";
 import path from "node:path";
 const [npm,name,bin,version,previous,priorRoot,destination]=process.argv.slice(1);
 const runtime=${JSON.stringify(npmRuntimes)}[name];
-function requireTrue(value) { if (!value) throw Error("Unverified ACP npm release"); }
+function requireTrue(value) { if (!value) throw Error(${JSON.stringify(UNVERIFIED_NPM_RELEASE)}); }
 const base = process.cwd(), root = path.join(base, "release"), dir = path.join(root, "lib");
 const env={PATH:process.env.PATH,HOME:base,TMPDIR:base,npm_config_cache:path.join(base,"cache"),
   npm_config_userconfig:"/dev/null",npm_config_globalconfig:path.join(base,"empty.npmrc"),

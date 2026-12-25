@@ -1,11 +1,14 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 
 import {
   managedTunnelStartupAction,
+  retryDesiredLinkReconcile,
   retryManagedTunnelRegistration,
 } from "./managedTunnelStartup.ts";
 
@@ -128,5 +131,86 @@ describe("retryManagedTunnelRegistration", () => {
       expect(activations).toBe(1);
       expect(reconciliations).toBe(0);
     }),
+  );
+});
+
+describe("retryDesiredLinkReconcile", () => {
+  const linkOnceUp = (upAfter: Duration.Input, failure: "offline" | "refused") =>
+    Effect.gen(function* () {
+      let up = false;
+      let attempts = 0;
+      const fiber = yield* Effect.forkChild(
+        Effect.exit(
+          retryDesiredLinkReconcile(
+            Effect.suspend(() => {
+              attempts += 1;
+              return up ? Effect.succeed("managed" as const) : Effect.fail(failure);
+            }),
+            () => true,
+            (error) => error === "offline",
+          ),
+        ),
+        { startImmediately: true },
+      );
+      yield* TestClock.adjust(upAfter);
+      up = true;
+      const before = attempts;
+      yield* TestClock.adjust("1 minute");
+      return { exit: yield* Fiber.join(fiber), before, attempts };
+    });
+
+  it.effect("links a computer that got its internet hours after its start", () =>
+    Effect.gen(function* () {
+      const { exit, before } = yield* linkOnceUp("6 hours", "offline");
+      expect(exit).toEqual(Exit.succeed("managed"));
+      // Two tries a minute at most, as for a stored tunnel.
+      expect(before).toBeLessThan(6 * 60 * 3);
+    }),
+  );
+
+  it.effect("stops asking after the window when the answer was a refusal", () =>
+    Effect.gen(function* () {
+      const { exit, before, attempts } = yield* linkOnceUp("1 hour", "refused");
+      expect(exit).toEqual(Exit.fail("refused"));
+      expect(before).toBeLessThan(60);
+      expect(attempts).toBe(before);
+    }),
+  );
+
+  it.effect(
+    "stops immediately on a refusal after being offline past the initial window, without bursting",
+    () =>
+      Effect.gen(function* () {
+        let failure: "offline" | "refused" = "offline";
+        let attempts = 0;
+        let refusedAttempts = 0;
+        const fiber = yield* Effect.forkChild(
+          Effect.exit(
+            retryDesiredLinkReconcile(
+              Effect.suspend(() => {
+                attempts += 1;
+                if (failure === "refused") refusedAttempts += 1;
+                return Effect.fail(failure);
+              }),
+              () => true,
+              (error) => error === "offline",
+            ),
+          ),
+          { startImmediately: true },
+        );
+        // After the 10-minute initial window, retries must stay at the 30s cadence instead of
+        // resetting to 1s bursts every 10 minutes.
+        yield* TestClock.adjust("10 minutes");
+        const afterWindow = attempts;
+        yield* TestClock.adjust("1 minute");
+        expect(attempts - afterWindow).toBeLessThanOrEqual(3);
+
+        // Once the network returns with a refusal, stop on that first refusal instead of retrying
+        // for another 10 minutes.
+        failure = "refused";
+        yield* TestClock.adjust("10 minutes");
+        expect(yield* Fiber.join(fiber)).toEqual(Exit.fail("refused"));
+        expect(refusedAttempts).toBe(1);
+      }),
   );
 });

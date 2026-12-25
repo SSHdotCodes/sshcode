@@ -3,8 +3,6 @@ import {
   AgentQueueResult,
   ScheduledTaskId,
   ScheduledTask,
-  OrchestrationSearchThreadsInput,
-  OrchestrationSearchThreadsResult,
   OrchestrationV2ThreadForkSourcePoint,
   OrchestrationV2ContextTransfer,
   TrimmedNonEmptyString,
@@ -17,9 +15,10 @@ import {
   OrchestratorMcpFailure,
   OrchestrationV2DispatchCommandResult,
   OrchestratorMcpThreadReference,
+  OrchestratorMcpThreadSearchInput,
+  OrchestratorMcpThreadSearchResult,
   ThreadId,
   NonNegativeInt,
-  ProjectId,
 } from "@t3tools/contracts";
 import * as Crypto from "effect/Crypto";
 import * as Schema from "effect/Schema";
@@ -175,21 +174,20 @@ const ThreadTransferTool = Tool.make("t3_thread_transfer", {
   ]),
 }).annotate(Tool.Destructive, true);
 
-// The cursor pages the app's own search lists; agents get one ranked page.
-const { cursor: _searchCursor, ...threadSearchInputFields } =
-  OrchestrationSearchThreadsInput.fields;
-
 const ThreadSearchTool = Tool.make("t3_thread_search", {
-  ...commandTool,
   description:
-    "Search this environment's chat titles and finished messages by keyword and meaning, including archived chats. Results include snippets and message IDs. Use mode keyword to skip the local model; hybrid waits briefly for meaning results. Matches are limited to one project (projectId, else the calling thread's project) out of the global top matches, so this may return fewer than limit. A caller outside a SSHCode thread that omits projectId searches every project. No pagination or exhaustive-result guarantee.",
-  parameters: Schema.Struct({
-    ...threadSearchInputFields,
-    projectId: Schema.optional(ProjectId),
-  }),
-  success: OrchestrationSearchThreadsResult,
-  dependencies: [...commandTool.dependencies, ThreadSearch.ThreadSearch],
+    "Search what was said in any of the user's chats, archived too, one hit per chat. All words must occur in the chat, so use few. Open a hit with t3_thread_read(threadId, itemId). projectId narrows.",
+  parameters: OrchestratorMcpThreadSearchInput,
+  success: OrchestratorMcpThreadSearchResult,
+  failure: commandTool.failure,
+  failureMode: commandTool.failureMode,
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    ThreadSearch.ThreadSearch,
+  ],
 })
+  .annotate(Tool.Title, "Search chats")
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false);
 
@@ -210,6 +208,9 @@ const ScheduledTaskRunTool = Tool.make("run_scheduled_task_now", {
 })
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
+
+/** Finds a chat by what was said in it, for agents. */
+export const ThreadSearchToolkit = Toolkit.make(ThreadSearchTool);
 
 /**
  * Lets a parent answer its delegated subagents' questions. The rest of the

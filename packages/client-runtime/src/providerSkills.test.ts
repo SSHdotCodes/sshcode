@@ -322,11 +322,12 @@ describe("shared skill picker", () => {
       driver: ProviderDriverKind.make("acpRegistry"),
       instanceId: ProviderInstanceId.make("mock-agent"),
     } satisfies ServerProvider;
+    const kimi: ServerProvider = { ...generic, badgeLabel: "Kimi" };
     expect(
       resolveProviderSkillsForCwd(generic, null, { catalog: sharedCatalog, agentId: "mock-agent" }),
     ).toEqual(generic.skills);
     expect(
-      resolveProviderSkillsForCwd({ ...generic, badgeLabel: "Kimi" }, null, {
+      resolveProviderSkillsForCwd(kimi, null, {
         catalog: sharedCatalog,
       }).map((skill) => skill.name),
     ).toEqual(["review", "local"]);

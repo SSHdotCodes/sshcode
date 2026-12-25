@@ -268,20 +268,16 @@ export const loadShellSnapshotParts = <E1, E2, E3, E4>(input: {
 }) =>
   Effect.gen(function* () {
     // Read on the reader worker, off the event loop and the writer.
-    const read = yield* input.sql
+    const [decodeThreads, projects, snapshotSequence] = yield* input.sql
       .withTransaction(
-        Effect.all({
-          decodeThreads: input.readThreads,
-          projects: input.listProjects,
-          snapshotSequence: input.latestSequence,
-        }),
+        NodeSqliteClient.readTogether([
+          input.readThreads,
+          input.listProjects,
+          input.latestSequence,
+        ]),
       )
       .pipe(NodeSqliteClient.readOnly);
-    return {
-      projects: read.projects,
-      threads: yield* read.decodeThreads,
-      snapshotSequence: read.snapshotSequence,
-    };
+    return { projects, threads: yield* decodeThreads, snapshotSequence };
   });
 
 export type ShellApplicationEvent =
@@ -756,12 +752,16 @@ export function rereadOlderThreadRows<E, R, E2, R2>(
         case "snapshot": {
           if (item.resolvedRepositoryIdentityRoots === undefined) return newestSnapshot(item);
           const { snapshot } = item;
-          // A row the client already has a later read of has nothing to add.
-          const threads = snapshot.threads.filter(showOther);
-          return Effect.succeed(
-            threads.length === snapshot.threads.length
-              ? item
-              : { ...item, snapshot: { ...snapshot, threads } },
+          if (snapshot.threads.length === 0) return Effect.succeed(item);
+          // The read the client has can have overlapped this one, and miss what this one saw.
+          return Effect.map(
+            Effect.forEach(snapshot.threads, (row) =>
+              showOther(row) ? Effect.succeed(row) : readAgain(row.id),
+            ),
+            (rows) => {
+              const threads = rows.flatMap((row) => (row?.archivedAt === null ? [row] : []));
+              return { ...item, snapshot: { ...snapshot, threads } };
+            },
           );
         }
         case "thread.updated": {
@@ -876,12 +876,22 @@ export function makeLiveShellBacklog<E>(options: {
 
 export type LiveShellBacklog<E> = ReturnType<typeof makeLiveShellBacklog<E>>;
 
-/** Keep only the newest stored event per thread within a coalescing window. */
+/** An unarchive or a delete, which alone say that a chat left the archive. */
+const mayLeaveArchive = ({ event }: OrchestrationV2StoredEvent) =>
+  event.type === "thread.unarchived" || event.type === "thread.deleted";
+
+/**
+ * Keep one stored event per thread within a coalescing window: the newest, or the newest that can
+ * take the chat out of the archive. A message to an archived chat saves its run right after the
+ * unarchive, and that run says nothing about the archive.
+ */
 export function coalesceStoredThreadEvents(
   events: ReadonlyArray<OrchestrationV2StoredEvent>,
 ): ReadonlyArray<OrchestrationV2StoredEvent> {
   const latestByThreadId = new Map<string, OrchestrationV2StoredEvent>();
   for (const stored of events) {
+    const kept = latestByThreadId.get(stored.event.threadId);
+    if (kept !== undefined && mayLeaveArchive(kept) && !mayLeaveArchive(stored)) continue;
     latestByThreadId.set(stored.event.threadId, stored);
   }
   return Array.from(latestByThreadId.values()).sort(
@@ -919,8 +929,60 @@ export function shellStreamItemFromThreadShell(input: {
     sequence: input.stored.sequence,
     location: "active",
     threadId: input.stored.event.threadId,
+    deleted: true,
   };
 }
+
+/** Newest first: a client away for months hears of this many. */
+const DELETED_WHILE_AWAY_MAX = 1_000;
+
+/**
+ * The chats deleted after a client's own list, for one that gets a whole new list instead of the
+ * events in between. A chat missing from that list could as well be archived, so without these
+ * the client keeps what it saved about the deleted ones for good. They go before the list: the
+ * client passes over what its list already covers.
+ */
+export const readDeletedWhileAway = (input: {
+  readonly sql: SqlClient.SqlClient;
+  readonly afterSequence: number;
+  readonly throughSequence: number;
+}) =>
+  input.sql<{ readonly thread_id: ThreadId; readonly sequence: number }>`
+    SELECT thread_id, sequence FROM (
+      SELECT thread.thread_id, (
+        -- Retention keeps the newest event of every chat, a deleted one's too.
+        SELECT event.sequence FROM orchestration_events AS event
+          INDEXED BY idx_orchestration_events_agent_stream_sequence
+        WHERE event.application_event_version = 2
+          AND event.aggregate_kind = 'thread'
+          AND event.stream_id = thread.thread_id
+        ORDER BY event.sequence DESC
+        LIMIT 1
+      ) AS sequence
+      FROM orchestration_v2_projection_threads AS thread
+      WHERE thread.deleted_at IS NOT NULL
+    )
+    WHERE sequence > ${input.afterSequence} AND sequence <= ${input.throughSequence}
+    ORDER BY sequence DESC
+    LIMIT ${DELETED_WHILE_AWAY_MAX}
+  `.pipe(
+    NodeSqliteClient.readOnly,
+    Effect.map((rows) =>
+      rows.toReversed().map((row): LiveShellDelta => ({
+        kind: "thread.removed",
+        sequence: row.sequence,
+        location: "active",
+        threadId: row.thread_id,
+        deleted: true,
+      })),
+    ),
+    // The list matters more than what is left of deleted chats.
+    Effect.catch((error) =>
+      Effect.logWarning("Could not read which chats were deleted while a client was away.", {
+        error,
+      }).pipe(Effect.as<ReadonlyArray<LiveShellDelta>>([])),
+    ),
+  );
 
 /** Converts a committed event into an archive-only delta when it changes archive membership. */
 export function archivedShellStreamItemFromThreadShell(input: {

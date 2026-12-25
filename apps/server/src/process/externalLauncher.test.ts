@@ -18,6 +18,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { vi } from "vite-plus/test";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
@@ -1845,6 +1846,42 @@ it.effect.skipIf(windowsHost)("passes line breaks through to editors started wit
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.live.skipIf(windowsHost)("keeps the Mac app's own Electron mark out of editors", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const binDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-editors-" });
+    const zed = path.join(binDir, "zed");
+    const seen = path.join(binDir, "seen");
+    yield* fileSystem.writeFileString(
+      zed,
+      `#!/bin/sh\nprintf '%s' "mark=$ELECTRON_RUN_AS_NODE home=$HOME" > '${seen}.part'\n/bin/mv '${seen}.part' '${seen}'\n`,
+    );
+    yield* fileSystem.chmod(zed, 0o755);
+    vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
+    vi.stubEnv("HOME", "/users/me");
+    vi.stubEnv("PATH", binDir);
+    yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+    const written = yield* fileSystem.watch(binDir).pipe(
+      Stream.filterEffect(() => fileSystem.exists(seen)),
+      Stream.runHead,
+      Effect.forkScoped({ startImmediately: true }),
+    );
+    yield* Effect.gen(function* () {
+      const launcher = yield* ExternalLauncher.ExternalLauncher;
+      yield* launcher.launchEditor({ editor: "zed", cwd: binDir });
+    }).pipe(
+      Effect.provide(ExternalLauncher.layer),
+      Effect.provideService(HostProcess.Platform, "linux"),
+      Effect.provide(
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { PATH: binDir, HOME: binDir } })),
+      ),
+    );
+    yield* Fiber.join(written);
+    assert.equal(yield* fileSystem.readFileString(seen), "mark= home=/users/me");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("rejects unknown editors through the service API", () =>
   Effect.gen(function* () {
     const launcher = yield* ExternalLauncher.ExternalLauncher;
@@ -1853,7 +1890,7 @@ it.effect("rejects unknown editors through the service API", () =>
       .pipe(Effect.flip);
     assert.instanceOf(error, ExternalLauncher.ExternalLauncherUnknownEditorError);
     assert.equal(error.editor, "missing-editor");
-    assert.equal(error.message, "Unknown editor: missing-editor");
+    assert.include(error.message, "missing-editor");
   }).pipe(Effect.provide(layerTest({ platform: "linux", env: { PATH: "" } }))),
 );
 

@@ -243,7 +243,7 @@ function FirstRunRecovery({
           }}
         >
           <RefreshIcon refreshing={retrying} />
-          {settingsReadFailed ? "Retry" : "Reload"}
+          {settingsReadFailed ? "Try again" : "Reload"}
         </Button>
       </div>
     </main>

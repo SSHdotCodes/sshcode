@@ -138,6 +138,14 @@ describe("isLimitRingShown", () => {
     expect(isLimitRingShown(ring("grok", [account(false)]), { grok: false })).toBe(false);
     expect(isLimitRingShown(ring("grok", [account(false)]), { other: false })).toBe(true);
   });
+
+  it("keeps a choice when the plan is left with the provider's own key", () => {
+    // Its key was "grok:account" beside a main account, which has signed out since.
+    const off = { "grok:account": false };
+    expect(isLimitRingShown(ring("grok", [account(false)]), off)).toBe(false);
+    expect(isLimitRingShown(ring("grok", [account(false)]), { ...off, grok: true })).toBe(true);
+    expect(isLimitRingShown(ring("grok", [account(false), account(false)]), off)).toBe(true);
+  });
 });
 
 describe("statusRowRings", () => {

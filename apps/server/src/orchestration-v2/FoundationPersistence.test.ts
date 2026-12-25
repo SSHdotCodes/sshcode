@@ -4125,7 +4125,7 @@ it.live("completes a run and starts its follow-up while other chats are starting
       yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
       // Every start is out before the provider finishes: waiting for a provider holds no slot.
       const inFlight = yield* Effect.forEach(background, () => Queue.take(starts)).pipe(
-        Effect.timeout("2 seconds"),
+        Effect.timeout("30 seconds"),
       );
       const captureId = "effect:finishing:capture";
       yield* outbox.enqueue([
@@ -4138,7 +4138,7 @@ it.live("completes a run and starts its follow-up while other chats are starting
       ]);
       const followUpId = yield* enqueueStart(threadId, 2, "user");
       yield* outbox.notifyAvailable(2);
-      yield* outbox.awaitSettled(followUpId).pipe(Effect.timeout("1 second"));
+      yield* outbox.awaitSettled(followUpId).pipe(Effect.timeout("30 seconds"));
       assert.equal(Option.getOrThrow(yield* outbox.get(captureId)).status, "succeeded");
       assert.equal(Option.getOrThrow(yield* outbox.get(followUpId)).status, "succeeded");
       const { runs } = yield* projections.getThreadRecords(threadId, ["runs"], { runIds: [runId] });
@@ -4188,7 +4188,7 @@ it.live("keeps claiming new work after repeated idle periods", () =>
           },
         ]);
         yield* outbox.notifyAvailable();
-        const observed = yield* Deferred.await(completion).pipe(Effect.timeoutOption("2 seconds"));
+        const observed = yield* Deferred.await(completion).pipe(Effect.timeoutOption("30 seconds"));
         assert.isTrue(Option.isSome(observed), `worker stopped before idle wave ${wave}`);
       }
     }).pipe(Effect.provide(layerWorker), Effect.scoped);

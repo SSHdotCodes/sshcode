@@ -1,4 +1,4 @@
-import { parseMarkdownFileLink } from "./markdownLinks.ts";
+import { parsePlainFileLink } from "./markdownLinks.ts";
 
 export type ComposerTriggerKind =
   | "path"
@@ -14,6 +14,11 @@ export interface ComposerTrigger {
   query: string;
   rangeStart: number;
   rangeEnd: number;
+}
+
+/** What the word at the caret can start; `/model` with its search words is the phone's alone. */
+export interface ComposerTokenTrigger extends ComposerTrigger {
+  kind: Exclude<ComposerTriggerKind, "slash-model">;
 }
 
 function composerFileLinkBasename(path: string): string {
@@ -49,7 +54,7 @@ function needsDotSlashPrefix(path: string, encoded: string): boolean {
   return (
     path.length > 0 &&
     !DRIVE_OR_ROOTED_PATH_PATTERN.test(path) &&
-    (URI_SCHEME_PREFIX_PATTERN.test(path) || !parseMarkdownFileLink(encoded))
+    (URI_SCHEME_PREFIX_PATTERN.test(path) || !parsePlainFileLink(encoded))
   );
 }
 
@@ -80,19 +85,13 @@ const CHAT_MENTION_MAX_LENGTH = 200;
  * not, so picking a chat replaces all of it, and it stays active with the caret just past the
  * closing bracket, which is where typing the description out in full ends.
  */
-export function detectChatMentionTrigger(
-  text: string,
-  cursorInput: number,
-  isWhitespaceChar?: (char: string) => boolean,
-): ComposerTrigger | null {
-  const cursor = clampCursor(text, cursorInput);
-  const boundary = isWhitespaceChar ?? isComposerWhitespace;
+function detectChatMentionTrigger(text: string, cursor: number): ComposerTokenTrigger | null {
   const lineStart = text.lastIndexOf("\n", Math.max(0, cursor - 1)) + 1;
   const inside = cursor > 0 && text[cursor - 1] === "]" ? cursor - 1 : cursor;
   if (inside < 2) return null;
   const open = text.lastIndexOf("@[", inside - 2);
   if (open < lineStart) return null;
-  if (open > 0 && !boundary(text[open - 1] ?? "")) return null;
+  if (open > 0 && !isComposerWhitespace(text[open - 1] ?? "")) return null;
   if (text.slice(open + 2, inside).includes("]")) return null;
   // A closing bracket further along the line ends this one, unless another opens first.
   let close = -1;
@@ -114,62 +113,17 @@ export function detectChatMentionTrigger(
   };
 }
 
-/**
- * Detect an active trigger (@path, @[chat], $skill, /command) at the cursor position.
- *
- * Accepts an optional `isWhitespaceChar` override so callers with inline
- * placeholder characters (e.g. terminal context chips on web) can treat
- * those as token boundaries.
- */
-export function detectComposerTrigger(
+/** Detect an active trigger (@path, @[chat], #pull request, $skill, /command) at the caret. */
+export function detectComposerTokenTrigger(
   text: string,
   cursorInput: number,
-  isWhitespaceChar?: (char: string) => boolean,
-): ComposerTrigger | null {
+): ComposerTokenTrigger | null {
   const cursor = clampCursor(text, cursorInput);
-  const chat = detectChatMentionTrigger(text, cursor, isWhitespaceChar);
+  // `@[words with spaces]` describes a chat; its brackets outrank the word-sized tokens below.
+  const chat = detectChatMentionTrigger(text, cursor);
   if (chat) return chat;
-  const lineStart = text.lastIndexOf("\n", Math.max(0, cursor - 1)) + 1;
-  const linePrefix = text.slice(lineStart, cursor);
-
-  if (linePrefix.startsWith("/")) {
-    const commandMatch = /^\/(\S*)$/.exec(linePrefix);
-    if (commandMatch) {
-      const commandQuery = commandMatch[1] ?? "";
-      if (commandQuery.toLowerCase() === "model") {
-        return {
-          kind: "slash-model",
-          query: "",
-          rangeStart: lineStart,
-          rangeEnd: cursor,
-        };
-      }
-      return {
-        kind: "slash-command",
-        query: commandQuery,
-        rangeStart: lineStart,
-        rangeEnd: cursor,
-      };
-    }
-
-    const modelMatch = /^\/model(?:\s+(.*))?$/i.exec(linePrefix);
-    if (modelMatch) {
-      return {
-        kind: "slash-model",
-        query: (modelMatch[1] ?? "").trim(),
-        rangeStart: lineStart,
-        rangeEnd: cursor,
-      };
-    }
-  }
-
-  const wsCheck = isWhitespaceChar ?? isComposerWhitespace;
-  let tokenIdx = cursor - 1;
-  while (tokenIdx >= 0 && !wsCheck(text[tokenIdx] ?? "")) {
-    tokenIdx -= 1;
-  }
-  const tokenStart = tokenIdx + 1;
-
+  let tokenStart = cursor;
+  while (tokenStart > 0 && !isComposerWhitespace(text[tokenStart - 1] ?? "")) tokenStart -= 1;
   const token = text.slice(tokenStart, cursor);
   if (token.startsWith("/")) {
     return {
@@ -208,6 +162,22 @@ export function detectComposerTrigger(
   };
 }
 
+/** The same, and a line that starts with `/model` searches models by the words after it. */
+export function detectComposerTrigger(text: string, cursorInput: number): ComposerTrigger | null {
+  const cursor = clampCursor(text, cursorInput);
+  const trigger = detectComposerTokenTrigger(text, cursor);
+  if (trigger?.kind === "chat") return trigger;
+  const lineStart = text.lastIndexOf("\n", Math.max(0, cursor - 1)) + 1;
+  const model = /^\/model(?:\s+(.*))?$/i.exec(text.slice(lineStart, cursor));
+  if (!model) return trigger;
+  return {
+    kind: "slash-model",
+    query: (model[1] ?? "").trim(),
+    rangeStart: lineStart,
+    rangeEnd: cursor,
+  };
+}
+
 /** Sending trims the message, so a trigger after only whitespace still starts it. */
 export function isTriggerAtPromptStart(
   text: string,
@@ -218,6 +188,17 @@ export function isTriggerAtPromptStart(
 
 export function isForkComposerCommand(text: string): boolean {
   return text.trim().toLowerCase() === "/fork";
+}
+
+/** A plan mode command sent on its own switches the chat; with more after it, it is a message. */
+export function parseStandaloneComposerSlashCommand(text: string): "plan" | "default" | null {
+  const match = /^\/(plan|default)\s*$/i.exec(text.trim());
+  if (!match) {
+    return null;
+  }
+  const command = match[1]?.toLowerCase();
+  if (command === "plan") return "plan";
+  return "default";
 }
 
 export function replaceTextRange(
@@ -253,7 +234,8 @@ export function detectComposerEmojiTrigger(
   let fence: { character: string; length: number } | null = null;
   let inlineTicks = 0;
   for (const line of prefix.split("\n")) {
-    const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    // "```npm i```" on one line is inline code: a backtick fence has no backticks after its run.
+    const delimiter = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)$/.exec(line);
     if (delimiter) {
       const run = delimiter[1]!;
       if (!fence) {
@@ -269,6 +251,8 @@ export function detectComposerEmojiTrigger(
       continue;
     }
     if (fence) continue;
+    // Inline code ends with its paragraph, so a stray backtick counts no further.
+    if (!line.trim()) inlineTicks = 0;
     for (const tick of line.matchAll(/(?<!\\)`+/g)) {
       if (!inlineTicks) inlineTicks = tick[0].length;
       else if (inlineTicks === tick[0].length) inlineTicks = 0;

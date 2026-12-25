@@ -1,4 +1,7 @@
-import { splitPullRequestBody } from "@t3tools/client-runtime/pull-request-markdown";
+import {
+  splitPullRequestBody,
+  withUploadAddresses,
+} from "@t3tools/client-runtime/pull-request-markdown";
 import type { ReactNode } from "react";
 import { View } from "react-native";
 import { useProject } from "../../state/entities";
@@ -27,9 +30,18 @@ import { ThreadMarkdownImageView } from "../threads/ThreadMarkdownImage";
 import type { MarkdownImageRenderer } from "../../native/SelectableMarkdownText";
 
 const RepositoryContext = createContext<string | null>(null);
+const UploadsContext = createContext<string | null>(null);
+
+/** The text of a pull request with uploads that open from the phone. */
+export function usePullRequestText(markdown: string) {
+  const url = useContext(UploadsContext);
+  return useMemo(() => withUploadAddresses(markdown, url), [markdown, url]);
+}
 
 export function PullRequestMarkdownRepository(props: {
   readonly value: string | null;
+  /** The pull request's own page, on any host. */
+  readonly url?: string | undefined;
   readonly params: PullRequestParams;
   readonly children: ReactNode;
 }) {
@@ -46,7 +58,9 @@ export function PullRequestMarkdownRepository(props: {
   );
   return (
     <RepositoryContext value={props.value}>
-      <PullRequestMediaContext value={media}>{props.children}</PullRequestMediaContext>
+      <UploadsContext value={props.url ?? null}>
+        <PullRequestMediaContext value={media}>{props.children}</PullRequestMediaContext>
+      </UploadsContext>
     </RepositoryContext>
   );
 }
@@ -82,7 +96,9 @@ export function PullRequestMarkdown(props: {
   readonly markdown: string;
   readonly imageGroupMarkdown?: string;
 }) {
-  const segments = useMemo(() => splitPullRequestBody(props.markdown), [props.markdown]);
+  const markdown = usePullRequestText(props.markdown);
+  const imageGroupMarkdown = usePullRequestText(props.imageGroupMarkdown ?? props.markdown);
+  const segments = useMemo(() => splitPullRequestBody(markdown), [markdown]);
   return (
     <View style={{ gap: 12 }}>
       {segments.map((segment) =>
@@ -90,7 +106,7 @@ export function PullRequestMarkdown(props: {
           <PullRequestMarkdownContent
             key={segment.id}
             markdown={segment.text}
-            imageGroupMarkdown={props.imageGroupMarkdown ?? props.markdown}
+            imageGroupMarkdown={imageGroupMarkdown}
           />
         ) : (
           <PullRequestMedia key={segment.id} url={segment.url} kind={segment.media} />

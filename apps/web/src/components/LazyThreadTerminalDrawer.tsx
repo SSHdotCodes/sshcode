@@ -5,8 +5,13 @@ import { lazyWithPreload } from "../lib/lazyWithPreload";
 import { cn } from "../lib/utils";
 import { useEnvironmentScope } from "../state/session";
 
-import type { ThreadTerminalDrawerProps as Props } from "./ThreadTerminalDrawer";
+import type { ThreadTerminalDrawerProps } from "./ThreadTerminalDrawer";
 import { Spinner } from "./ui/spinner";
+
+interface Props extends ThreadTerminalDrawerProps {
+  /** The computer has not said yet which terminals this chat has, so "none" would be a guess. */
+  readonly sessionsPending?: boolean;
+}
 
 function TerminalLoadingShell({ mode, height, threadRef, visible = true, focusRequestId }: Props) {
   const shell = useRef<HTMLElement>(null);
@@ -56,5 +61,8 @@ export default function LazyThreadTerminalDrawer(props: Props) {
   const [activated, setActivated] = useState(needed);
   if (needed && !activated) setActivated(true);
   if (!needed && !activated) return null;
+  if (props.sessionsPending && props.terminalIds.length === 0) {
+    return <TerminalLoadingShell {...props} />;
+  }
   return <TerminalDrawer {...props} />;
 }

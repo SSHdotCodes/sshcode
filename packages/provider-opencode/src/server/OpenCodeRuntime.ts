@@ -1,8 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Random server password for a spawned OpenCode 1.x server.
 import * as NodeCrypto from "node:crypto";
 import * as NodeURL from "node:url";
+import * as NodeUtil from "node:util";
 
-import type { ChatAttachment, ProviderApprovalDecision, RuntimeMode } from "@t3tools/contracts";
+import type { ChatAttachment, ProviderApprovalDecision } from "@t3tools/contracts";
 import {
   createOpencodeClient,
   type Agent,
@@ -10,7 +11,6 @@ import {
   type FilePartInput,
   type Model,
   type OpencodeClient,
-  type PermissionRuleset,
   type ProviderListResponse,
   type QuestionAnswer,
   type QuestionRequest,
@@ -24,6 +24,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import type * as PlatformError from "effect/PlatformError";
 import * as P from "effect/Predicate";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
@@ -93,19 +94,26 @@ const OPENCODE_SERVER_EXIT_POLL_MS = 25;
 const OPENCODE_SERVER_EXIT_DRAIN_TIMEOUT = "500 millis";
 const OPENCODE_SERVER_STARTUP_MAX_OUTPUT_CHARS = 64 * 1024;
 const OPENCODE_SKILL_DISCOVERY_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+/** The spawner reports a crash or a kill as a failure that names the signal. */
+const exitSignal = (error: PlatformError.PlatformError) =>
+  /'(SIG[A-Z0-9]+)'/.exec(String(error.reason.cause))?.[1];
+
+/** The exit code of the server, the signal that ended it, or `null` when neither is known. */
+export type OpenCodeServerExit = number | string | null;
+
 export interface OpenCodeServerProcess {
   readonly url: string;
   readonly serverPassword?: string;
   readonly version: string;
   readonly isRunning: Effect.Effect<boolean>;
-  readonly exitCode: Effect.Effect<number, never>;
+  readonly exitCode: Effect.Effect<OpenCodeServerExit>;
 }
 
 export interface OpenCodeServerConnection {
   readonly url: string;
   readonly serverPassword?: string;
   readonly version: string;
-  readonly exitCode: Effect.Effect<number, never> | null;
+  readonly exitCode: Effect.Effect<OpenCodeServerExit> | null;
   readonly external: boolean;
 }
 
@@ -129,6 +137,395 @@ function encodeJsonStringForDiagnostics(input: unknown): string | undefined {
   return Exit.isSuccess(result) ? result.value : undefined;
 }
 
+const JSONC_INPUT_MARKER = "--- JSONC Input ---";
+const JSONC_ERRORS_MARKER = "--- Errors ---";
+const JSONC_END_MARKER = "--- End ---";
+const JSONC_ERROR_LOCATION_LINE = /^[A-Za-z][A-Za-z0-9 _-]{0,80} at line \d+, column \d+$/u;
+
+type JsoncFilterState = "normal" | "input" | "errors";
+
+function createJsoncOutputFilter() {
+  let state: JsoncFilterState = "normal";
+
+  const step = (
+    rawLine: string,
+  ):
+    | { readonly _tag: "keep"; readonly line: string }
+    | { readonly _tag: "trim-tail" }
+    | { readonly _tag: "clear" }
+    | { readonly _tag: "skip" } => {
+    const line = NodeUtil.stripVTControlCharacters(rawLine).replace(/\r$/u, "");
+    const trimmed = line.trim();
+    if (trimmed === JSONC_INPUT_MARKER) {
+      state = "input";
+      return { _tag: "trim-tail" };
+    }
+    if (trimmed === JSONC_ERRORS_MARKER) {
+      // Output cut off at the start loses `--- JSONC Input ---`; discard the trailing file lines.
+      const wasNormal = state === "normal";
+      state = "errors";
+      return wasNormal ? { _tag: "clear" } : { _tag: "skip" };
+    }
+    if (trimmed === JSONC_END_MARKER) {
+      // Output cut off past `--- Errors ---` leaves only echoed file lines before `--- End ---`.
+      const wasNormal = state === "normal";
+      state = "normal";
+      return wasNormal ? { _tag: "clear" } : { _tag: "skip" };
+    }
+    if (state === "normal") {
+      return { _tag: "keep", line };
+    }
+    if (state === "errors" && JSONC_ERROR_LOCATION_LINE.test(trimmed)) {
+      return { _tag: "keep", line: trimmed };
+    }
+    return { _tag: "skip" };
+  };
+
+  return {
+    step,
+    inRedactedSection: () => state !== "normal",
+  };
+}
+
+function applyJsoncAction(
+  lines: Array<string>,
+  action: ReturnType<ReturnType<typeof createJsoncOutputFilter>["step"]>,
+) {
+  switch (action._tag) {
+    case "keep":
+      lines.push(action.line);
+      return;
+    case "trim-tail":
+      while (lines.length > 0 && lines.at(-1)!.trim().length === 0) lines.pop();
+      if (lines.length > 0) lines[lines.length - 1] = lines.at(-1)!.trimEnd();
+      return;
+    case "clear":
+      lines.length = 0;
+      return;
+    case "skip":
+      return;
+  }
+}
+
+/**
+ * Buffers bounded startup output while dropping OpenCode's JSONC file dumps as lines arrive,
+ * so a large invalid `opencode.json` never pushes the markers out of the tail window.
+ */
+function createStartupOutputBuffer(maxChars: number) {
+  const filter = createJsoncOutputFilter();
+  const lines: Array<string> = [];
+  let charCount = 0;
+  let pending = "";
+  let pendingInlineRedacted = false;
+  let pendingInlineTail = "";
+  let trailingNewline = false;
+  const inlineTailKeep = JSONC_END_MARKER.length + 8;
+
+  const trimToMax = () => {
+    while (charCount > maxChars && lines.length > 1) {
+      const removed = lines.shift()!;
+      charCount -= removed.length + 1;
+    }
+    if (charCount > maxChars && lines.length === 1) {
+      lines[0] = lines[0]!.slice(-maxChars);
+      charCount = lines[0]!.length;
+    }
+  };
+
+  const pushLine = (rawLine: string, terminated: boolean) => {
+    const action = filter.step(rawLine);
+    if (action._tag === "skip") return;
+    if (action._tag === "clear") {
+      lines.length = 0;
+      charCount = 0;
+      trailingNewline = false;
+      return;
+    }
+    if (action._tag === "trim-tail") {
+      while (lines.length > 0 && lines.at(-1)!.trim().length === 0) {
+        const removed = lines.pop()!;
+        charCount -= removed.length + (lines.length > 0 ? 1 : 0);
+      }
+      if (lines.length > 0) {
+        const last = lines.at(-1)!;
+        const trimmed = last.trimEnd();
+        charCount -= last.length - trimmed.length;
+        lines[lines.length - 1] = trimmed;
+      }
+      trailingNewline = false;
+      return;
+    }
+    let line = action.line;
+    if (
+      line.includes(JSONC_INPUT_MARKER) ||
+      line.includes(JSONC_ERRORS_MARKER) ||
+      line.includes(JSONC_END_MARKER)
+    ) {
+      const inputIdx = line.indexOf(JSONC_INPUT_MARKER);
+      const errorsIdx = line.indexOf(JSONC_ERRORS_MARKER);
+      const endIdx = line.indexOf(JSONC_END_MARKER);
+      const cutAtStart =
+        (errorsIdx !== -1 && (inputIdx === -1 || errorsIdx < inputIdx)) ||
+        (endIdx !== -1 && (inputIdx === -1 || endIdx < inputIdx));
+      if (cutAtStart) {
+        lines.length = 0;
+        charCount = 0;
+      }
+      line = withoutInlineDump(line);
+    }
+    charCount += line.length + (lines.length > 0 ? 1 : 0);
+    lines.push(line);
+    trailingNewline = terminated;
+    trimToMax();
+  };
+
+  const absorbPendingChunk = (fragment: string) => {
+    if (pendingInlineRedacted) {
+      const combined = `${pendingInlineTail}${fragment}`;
+      const endIdx = combined.indexOf(JSONC_END_MARKER);
+      if (endIdx === -1) {
+        pendingInlineTail = combined.slice(-inlineTailKeep);
+        return;
+      }
+      pendingInlineRedacted = false;
+      pendingInlineTail = "";
+      pending = `${pending}${combined.slice(endIdx + JSONC_END_MARKER.length)}`;
+    } else {
+      pending = `${pending}${fragment}`;
+    }
+
+    if (filter.inRedactedSection()) {
+      if (pending.length > 4_096) pending = "";
+      return;
+    }
+    if (pending.length <= maxChars) return;
+
+    // Redact inline dumps before slicing an oversized line so `--- JSONC Input ---` is never lost.
+    const clean = NodeUtil.stripVTControlCharacters(pending);
+    const inputIdx = clean.indexOf(JSONC_INPUT_MARKER);
+    const errorsIdx = clean.indexOf(JSONC_ERRORS_MARKER);
+    const endIdx = clean.indexOf(JSONC_END_MARKER);
+    if (inputIdx !== -1 || errorsIdx !== -1 || endIdx !== -1) {
+      const lastOpen = Math.max(
+        clean.lastIndexOf(JSONC_INPUT_MARKER),
+        clean.lastIndexOf(JSONC_ERRORS_MARKER),
+      );
+      const lastEnd = clean.lastIndexOf(JSONC_END_MARKER);
+      if (lastOpen > lastEnd) {
+        const cutAtStart =
+          (errorsIdx !== -1 && (inputIdx === -1 || errorsIdx < inputIdx)) ||
+          (endIdx !== -1 && (inputIdx === -1 || endIdx < inputIdx));
+        if (cutAtStart) {
+          lines.length = 0;
+          charCount = 0;
+        }
+        pending = withoutInlineDump(clean).slice(-maxChars);
+        pendingInlineRedacted = true;
+        pendingInlineTail = clean.slice(-inlineTailKeep);
+        return;
+      }
+      pending = withoutInlineDump(clean);
+    }
+    if (pending.length > maxChars) pending = pending.slice(-maxChars);
+  };
+
+  return {
+    push(chunk: string) {
+      const parts = chunk.split("\n");
+      if (parts.length === 1) {
+        absorbPendingChunk(parts[0]!);
+        return;
+      }
+      absorbPendingChunk(parts[0]!);
+      const finishedLine = pending;
+      pending = "";
+      pendingInlineRedacted = false;
+      pendingInlineTail = "";
+      pushLine(finishedLine, true);
+      for (let i = 1; i < parts.length - 1; i += 1) {
+        pushLine(parts[i]!, true);
+      }
+      const tail = parts[parts.length - 1]!;
+      if (tail.length > 0) absorbPendingChunk(tail);
+    },
+    finish(): string {
+      if (pending.length > 0) {
+        const finishedLine = pending;
+        pending = "";
+        pendingInlineRedacted = false;
+        pendingInlineTail = "";
+        pushLine(finishedLine, false);
+      } else {
+        pendingInlineRedacted = false;
+        pendingInlineTail = "";
+      }
+      if (lines.length === 0) return "";
+      const joined = withoutInlineDump(lines.join("\n"));
+      return trailingNewline ? `${joined}\n` : joined;
+    },
+    discard() {
+      lines.length = 0;
+      charCount = 0;
+      pending = "";
+      pendingInlineRedacted = false;
+      pendingInlineTail = "";
+      trailingNewline = false;
+    },
+  };
+}
+
+/**
+ * What OpenCode printed, for a person: without its colors, and without the settings file it prints in
+ * full when it cannot parse it. That file can hold API keys; the places of the mistakes stay.
+ */
+function readableOutput(text: string): string {
+  const stripped = NodeUtil.stripVTControlCharacters(text);
+  if (
+    !stripped.includes(JSONC_INPUT_MARKER) &&
+    !stripped.includes(JSONC_ERRORS_MARKER) &&
+    !stripped.includes(JSONC_END_MARKER)
+  ) {
+    return stripped;
+  }
+  const filter = createJsoncOutputFilter();
+  const lines: Array<string> = [];
+  for (const line of stripped.split("\n")) {
+    applyJsoncAction(lines, filter.step(line));
+  }
+  return withoutInlineDump(lines.join("\n"));
+}
+
+const HIDDEN_SETTINGS = "[settings file left out]";
+
+function inlineErrorLocations(section: string): string {
+  const found: Array<string> = [];
+  for (const part of section.split(/\\+r(?:\\+n)?|\\+n|\r?\n/u)) {
+    const trimmed = part.trim();
+    if (JSONC_ERROR_LOCATION_LINE.test(trimmed)) found.push(trimmed);
+  }
+  return found.length > 0 ? ` (${found.join("; ")})` : "";
+}
+
+/** Inside an encoded error the line breaks are written as `\\n`, so the whole dump is one line. */
+function withoutInlineDump(text: string): string {
+  let cursor = 0;
+  let out = "";
+  while (cursor < text.length) {
+    const input = text.indexOf(JSONC_INPUT_MARKER, cursor);
+    const errors = text.indexOf(JSONC_ERRORS_MARKER, cursor);
+    const end = text.indexOf(JSONC_END_MARKER, cursor);
+    const earliest = [input, errors, end].reduce(
+      (best, index) => (index !== -1 && (best === -1 || index < best) ? index : best),
+      -1,
+    );
+    if (earliest === -1) {
+      out += text.slice(cursor);
+      break;
+    }
+    if (earliest === input) {
+      out += text.slice(cursor, input);
+      const afterInput = input + JSONC_INPUT_MARKER.length;
+      const nextEnd = text.indexOf(JSONC_END_MARKER, afterInput);
+      const nextInput = text.indexOf(JSONC_INPUT_MARKER, afterInput);
+      const hasClosingEnd = nextEnd !== -1 && (nextInput === -1 || nextEnd < nextInput);
+      const blockEnd = hasClosingEnd
+        ? nextEnd + JSONC_END_MARKER.length
+        : nextInput !== -1
+          ? nextInput
+          : text.length;
+      const sectionErrors = text.indexOf(JSONC_ERRORS_MARKER, afterInput);
+      const locations =
+        sectionErrors !== -1 && sectionErrors < blockEnd
+          ? inlineErrorLocations(
+              text.slice(
+                sectionErrors + JSONC_ERRORS_MARKER.length,
+                hasClosingEnd ? nextEnd : blockEnd,
+              ),
+            )
+          : "";
+      out += `${HIDDEN_SETTINGS}${locations}`;
+      cursor = blockEnd;
+    } else if (earliest === errors) {
+      // Cut off at the start: everything before `--- Errors ---` can be the file.
+      const afterErrors = errors + JSONC_ERRORS_MARKER.length;
+      const nextEnd = text.indexOf(JSONC_END_MARKER, afterErrors);
+      const nextInput = text.indexOf(JSONC_INPUT_MARKER, afterErrors);
+      const hasClosingEnd = nextEnd !== -1 && (nextInput === -1 || nextEnd < nextInput);
+      const blockEnd = hasClosingEnd
+        ? nextEnd + JSONC_END_MARKER.length
+        : nextInput !== -1
+          ? nextInput
+          : text.length;
+      const locations = inlineErrorLocations(
+        text.slice(afterErrors, hasClosingEnd ? nextEnd : blockEnd),
+      );
+      out = `${HIDDEN_SETTINGS}${locations}`;
+      cursor = blockEnd;
+    } else {
+      // Cut off past `--- Errors ---`: everything before `--- End ---` can be echoed file lines.
+      out = HIDDEN_SETTINGS;
+      cursor = end + JSONC_END_MARKER.length;
+    }
+  }
+  return out;
+}
+
+/** How OpenCode 1.x refuses every request in a folder whose settings it cannot read. */
+const ConfigProblemBodySchema = Schema.Struct({
+  name: Schema.Literals(["ConfigInvalidError", "ConfigJsonError"]),
+  data: Schema.Struct({
+    path: Schema.String,
+    message: Schema.optional(Schema.String),
+    issues: Schema.optional(
+      Schema.Array(
+        Schema.Struct({
+          path: Schema.optional(Schema.Array(Schema.Union([Schema.String, Schema.Number]))),
+          message: Schema.String,
+        }),
+      ),
+    ),
+  }),
+});
+const decodeConfigProblemBody = Schema.decodeUnknownOption(ConfigProblemBodySchema);
+function configProblemDetail(cause: unknown): string | undefined {
+  const candidates: Array<unknown> = [cause];
+  if (cause && typeof cause === "object") {
+    const obj = cause as Record<string, unknown>;
+    candidates.push(obj.body, obj.error, obj.data);
+  }
+  let problem: (typeof ConfigProblemBodySchema.Type)["data"] | undefined;
+  for (const candidate of candidates) {
+    const decoded = Option.getOrUndefined(decodeConfigProblemBody(candidate));
+    if (decoded !== undefined) {
+      problem = decoded.data;
+      break;
+    }
+  }
+  if (problem === undefined) return undefined;
+  const reasons = [
+    ...(problem.message ? [readableOutput(problem.message).trim()] : []),
+    ...(problem.issues ?? []).map(({ path, message }) =>
+      path?.length ? `${path.join(".")}: ${message}` : message,
+    ),
+  ].filter((reason) => reason.length > 0);
+  return `OpenCode cannot read its settings in ${problem.path}${reasons.length > 0 ? `: ${reasons.join("; ")}` : "."}`;
+}
+
+const REDACTED_DIAGNOSTIC_KEYS = new Set(["request", "response", "headers", "authorization"]);
+function stripDiagnosticSecrets(value: unknown, seen = new Set<unknown>()): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return undefined;
+  seen.add(value);
+  if (Array.isArray(value)) return value.map((entry) => stripDiagnosticSecrets(entry, seen));
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (REDACTED_DIAGNOSTIC_KEYS.has(key.toLowerCase())) continue;
+    const cleaned = stripDiagnosticSecrets(entry, seen);
+    if (cleaned !== undefined) out[key] = cleaned;
+  }
+  return out;
+}
+
 /**
  * Formats OpenCode SDK and runtime failures, including errors with missing or
  * non-string messages.
@@ -138,23 +535,71 @@ export function openCodeRuntimeErrorDetail(cause: unknown): string {
   // Effect's TimeoutError can be constructed without a message, so `message`
   // is not guaranteed to be a string on every Error that reaches here.
   if (cause instanceof Error) {
+    const configProblem = configProblemDetail(cause.cause) ?? configProblemDetail(cause);
+    if (configProblem !== undefined) return configProblem;
     const message = cause.message;
     if (typeof message === "string") {
-      const trimmedMessage = message.trim();
+      const trimmedMessage = readableOutput(message).trim();
       if (trimmedMessage.length > 0) return trimmedMessage;
     }
   }
   if (cause && typeof cause === "object") {
+    const configProblem = configProblemDetail(cause);
+    if (configProblem !== undefined) return configProblem;
     // SDK v2 throws { response, request, error? } shapes — extract what's useful
     const anyCause = cause as Record<string, unknown>;
     const status = (anyCause.response as { status?: number } | undefined)?.status;
     const body = anyCause.error ?? anyCause.data ?? anyCause.body;
-    const encodedBody = encodeJsonStringForDiagnostics(body ?? cause);
+    // Strip requests, responses and headers at any nesting depth so passwords never enter logs.
+    const encodedBody = encodeJsonStringForDiagnostics(stripDiagnosticSecrets(body ?? anyCause));
     if (encodedBody) {
-      return `status=${status ?? "?"} body=${encodedBody}`;
+      return `status=${status ?? "?"} body=${readableOutput(encodedBody)}`;
     }
   }
-  return String(cause);
+  return readableOutput(String(cause));
+}
+
+const SHORT_ERROR_WORD = /^[\w.-]{1,80}$/u;
+const shortErrorWord = (value: unknown) =>
+  typeof value === "string" && SHORT_ERROR_WORD.test(value) ? value : undefined;
+
+/**
+ * What callers get to know of a failed SDK call: its cleaned text, HTTP status, error code and
+ * name. The original can hold the request with its headers, or the text of a settings file OpenCode
+ * could not read. Both can contain keys, and an attached cause ends up in logs.
+ */
+function sdkFailureCause(cause: unknown, detail: string): Error {
+  if (isOpenCodeRuntimeError(cause)) return cause;
+  let status: number | undefined;
+  let code: string | undefined;
+  let name: string | undefined;
+  const seen = new Set<unknown>();
+  const queue: Array<unknown> = [cause];
+  while (queue.length > 0 && seen.size < 32) {
+    const node = queue.shift();
+    if (node === null || typeof node !== "object" || seen.has(node)) continue;
+    seen.add(node);
+    const record = node as Record<string, unknown>;
+    const response = record.response as { readonly status?: unknown } | null | undefined;
+    status ??= [record.status, record.statusCode, response?.status].find(
+      (value) => typeof value === "number",
+    );
+    code ??= shortErrorWord(record.code);
+    if (!(node instanceof Error)) name ??= shortErrorWord(record.name);
+    queue.push(record.cause, record.body, record.error, record.data);
+  }
+  // Why the connection failed ("connect ECONNREFUSED 127.0.0.1:4096") is said one level down.
+  const reason = cause instanceof Error && cause.cause instanceof Error ? cause.cause : undefined;
+  const failure = new Error(detail, {
+    cause: {
+      ...(name === undefined ? {} : { name }),
+      ...(status === undefined ? {} : { status }),
+      ...(code === undefined ? {} : { code }),
+      ...(reason === undefined ? {} : { message: readableOutput(reason.message) }),
+    },
+  });
+  if (cause instanceof Error) failure.name = shortErrorWord(cause.name) ?? "Error";
+  return failure;
 }
 
 export const runOpenCodeSdk = <A>(
@@ -163,8 +608,14 @@ export const runOpenCodeSdk = <A>(
 ): Effect.Effect<A, OpenCodeRuntimeError> =>
   Effect.tryPromise({
     try: fn,
-    catch: (cause) =>
-      new OpenCodeRuntimeError({ operation, detail: openCodeRuntimeErrorDetail(cause), cause }),
+    catch: (cause) => {
+      const detail = openCodeRuntimeErrorDetail(cause);
+      return new OpenCodeRuntimeError({
+        operation,
+        detail,
+        cause: sdkFailureCause(cause, detail),
+      });
+    },
   }).pipe(Effect.withSpan(`opencode.${operation}`));
 
 export const verifyOpenCodeServerVersion = Effect.fn("verifyOpenCodeServerVersion")(function* (
@@ -176,7 +627,7 @@ export const verifyOpenCodeServerVersion = Effect.fn("verifyOpenCodeServerVersio
   if (Option.isNone(healthOption)) {
     return yield* new OpenCodeRuntimeError({
       operation: "global.health",
-      detail: "Timed out while checking the OpenCode server version.",
+      detail: "OpenCode took too long to say its version. Try again.",
     });
   }
 
@@ -185,7 +636,7 @@ export const verifyOpenCodeServerVersion = Effect.fn("verifyOpenCodeServerVersio
       (cause) =>
         new OpenCodeRuntimeError({
           operation: "global.health",
-          detail: `OpenCode server returned an invalid health response. SSHCode requires OpenCode v${MINIMUM_OPENCODE_VERSION} or newer.`,
+          detail: `OpenCode did not answer as expected. SSHCode needs OpenCode v${MINIMUM_OPENCODE_VERSION} or newer.`,
           cause,
         }),
     ),
@@ -193,7 +644,7 @@ export const verifyOpenCodeServerVersion = Effect.fn("verifyOpenCodeServerVersio
   if (parseSemver(health.version) === null) {
     return yield* new OpenCodeRuntimeError({
       operation: "global.health",
-      detail: `OpenCode server returned an invalid version. SSHCode requires OpenCode v${MINIMUM_OPENCODE_VERSION} or newer.`,
+      detail: `OpenCode did not say its version. SSHCode needs OpenCode v${MINIMUM_OPENCODE_VERSION} or newer.`,
     });
   }
   if (compareSemverVersions(health.version, MINIMUM_OPENCODE_VERSION) < 0) {
@@ -541,44 +992,6 @@ export function toOpenCodeFileParts(input: {
   return parts;
 }
 
-export function buildOpenCodePermissionRules(runtimeMode: RuntimeMode): PermissionRuleset {
-  if (runtimeMode === "full-access") {
-    return [
-      { permission: "*", pattern: "*", action: "allow" },
-      { permission: "external_directory", pattern: "*", action: "allow" },
-    ];
-  }
-
-  // "Auto-accept edits" is documented as "auto-approve edits, ask before other
-  // actions", so prompting for every edit ignores the mode the user picked.
-  // "auto" is left asking on purpose: the docs say providers without an AI
-  // reviewer, OpenCode among them, fall back to Supervised for that mode.
-  const editAction = runtimeMode === "auto-accept-edits" ? "allow" : "ask";
-
-  // Session rules override OpenCode's agent defaults. Allow reads and task
-  // updates, but keep its default approval rules for environment files.
-  return [
-    { permission: "*", pattern: "*", action: "ask" },
-    { permission: "read", pattern: "*", action: "allow" },
-    { permission: "read", pattern: "*.env", action: "ask" },
-    { permission: "read", pattern: "*.env.*", action: "ask" },
-    { permission: "read", pattern: "*.env.example", action: "allow" },
-    { permission: "glob", pattern: "*", action: "allow" },
-    { permission: "grep", pattern: "*", action: "allow" },
-    { permission: "lsp", pattern: "*", action: "allow" },
-    { permission: "skill", pattern: "*", action: "allow" },
-    { permission: "todowrite", pattern: "*", action: "allow" },
-    { permission: "bash", pattern: "*", action: "ask" },
-    { permission: "edit", pattern: "*", action: editAction },
-    { permission: "webfetch", pattern: "*", action: "ask" },
-    { permission: "websearch", pattern: "*", action: "ask" },
-    { permission: "codesearch", pattern: "*", action: "ask" },
-    { permission: "external_directory", pattern: "*", action: "ask" },
-    { permission: "doom_loop", pattern: "*", action: "ask" },
-    { permission: "question", pattern: "*", action: "allow" },
-  ];
-}
-
 export function toOpenCodePermissionReply(
   decision: ProviderApprovalDecision,
 ): "once" | "always" | "reject" {
@@ -718,7 +1131,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
             (cause) =>
               new OpenCodeRuntimeError({
                 operation: "startOpenCodeServerProcess",
-                detail: `Failed to find available port: ${openCodeRuntimeErrorDetail(cause)}`,
+                detail: `OpenCode could not be started, because no network port was free: ${openCodeRuntimeErrorDetail(cause)}`,
                 cause,
               }),
           ),
@@ -755,6 +1168,9 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
             env: {
               ...input.environment,
               OPENCODE_SERVER_PASSWORD: serverPassword,
+              // The name the client signs in with. A person can have set another one for
+              // their own server, and this one would then refuse every request.
+              OPENCODE_SERVER_USERNAME: "opencode",
               // Respect an OPENCODE_CONFIG_CONTENT provided by the caller or
               // the inherited process environment, only falling back to the
               // empty config when neither is set. Setting it unconditionally
@@ -773,7 +1189,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
             (cause) =>
               new OpenCodeRuntimeError({
                 operation: "startOpenCodeServerProcess",
-                detail: `Failed to spawn OpenCode server process: ${openCodeRuntimeErrorDetail(cause)}`,
+                detail: `OpenCode could not be started: ${openCodeRuntimeErrorDetail(cause)}`,
                 cause,
               }),
           ),
@@ -825,24 +1241,29 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
       yield* Scope.addFinalizer(ledgerScope, forgetServer);
 
       const stdoutRef = yield* Ref.make<string | null>("");
-      const stderrRef = yield* Ref.make<string | null>("");
+      const stdoutBuffer = createStartupOutputBuffer(OPENCODE_SERVER_STARTUP_MAX_OUTPUT_CHARS);
+      const stderrBuffer = createStartupOutputBuffer(OPENCODE_SERVER_STARTUP_MAX_OUTPUT_CHARS);
+      let captureStartupOutput = true;
       const readyDeferred = yield* Deferred.make<string, OpenCodeRuntimeError>();
 
       const setReadyFromStdoutChunk = (chunk: string) =>
-        Ref.modify(stdoutRef, (stdout) => {
-          if (stdout === null) {
-            return [null, null] as const;
-          }
-          const nextStdout = `${stdout}${chunk}`;
-          return [
-            parseServerUrlFromOutput(nextStdout),
-            nextStdout.slice(-OPENCODE_SERVER_STARTUP_MAX_OUTPUT_CHARS),
-          ] as const;
-        }).pipe(
-          Effect.flatMap((parsed) =>
-            parsed ? Deferred.succeed(readyDeferred, parsed).pipe(Effect.ignore) : Effect.void,
-          ),
-        );
+        Effect.suspend(() => {
+          if (captureStartupOutput) stdoutBuffer.push(chunk);
+          return Ref.modify(stdoutRef, (stdout) => {
+            if (stdout === null) {
+              return [null, null] as const;
+            }
+            const nextStdout = `${stdout}${chunk}`;
+            return [
+              parseServerUrlFromOutput(nextStdout),
+              nextStdout.slice(-OPENCODE_SERVER_STARTUP_MAX_OUTPUT_CHARS),
+            ] as const;
+          }).pipe(
+            Effect.flatMap((parsed) =>
+              parsed ? Deferred.succeed(readyDeferred, parsed).pipe(Effect.ignore) : Effect.void,
+            ),
+          );
+        });
 
       const stdoutFiber = yield* child.stdout.pipe(
         Stream.decodeText(),
@@ -853,11 +1274,9 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
       const stderrFiber = yield* child.stderr.pipe(
         Stream.decodeText(),
         Stream.runForEach((chunk) =>
-          Ref.update(stderrRef, (stderr) =>
-            stderr === null
-              ? null
-              : `${stderr}${chunk}`.slice(-OPENCODE_SERVER_STARTUP_MAX_OUTPUT_CHARS),
-          ),
+          Effect.sync(() => {
+            if (captureStartupOutput) stderrBuffer.push(chunk);
+          }),
         ),
         Effect.ignore,
         Effect.forkIn(runtimeScope),
@@ -873,14 +1292,14 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
               Effect.timeoutOption(OPENCODE_SERVER_EXIT_DRAIN_TIMEOUT),
             );
             if (Option.isNone(drained)) yield* Fiber.interruptAll([stdoutFiber, stderrFiber]);
-            const stdout = (yield* Ref.get(stdoutRef)) ?? "";
-            const stderr = (yield* Ref.get(stderrRef)) ?? "";
+            const stdout = stdoutBuffer.finish();
+            const stderr = stderrBuffer.finish();
             // A crash or a kill leaves a signal instead of an exit code.
             const exitCode = ended._tag === "Success" ? Number(ended.success) : null;
             const how =
               ended._tag === "Success"
                 ? `code: ${String(exitCode)}`
-                : `killed by ${/'(SIG[A-Z0-9]+)'/.exec(String(ended.failure.reason.cause))?.[1] ?? "a signal"}`;
+                : `killed by ${exitSignal(ended.failure) ?? "a signal"}`;
             yield* Deferred.fail(
               readyDeferred,
               new OpenCodeRuntimeError({
@@ -925,15 +1344,17 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
       if (Option.isNone(readyOption)) {
         return yield* new OpenCodeRuntimeError({
           operation: "startOpenCodeServerProcess",
-          detail: `Timed out waiting for OpenCode server start after ${timeoutMs}ms.`,
+          detail: "OpenCode took too long to start. Try again.",
         });
       }
 
       // Keep draining both pipes until the process scope closes. Stopping the
       // readers can block OpenCode when its output buffers fill. Startup output
       // is no longer needed, so discard later output instead of retaining it.
+      captureStartupOutput = false;
+      stdoutBuffer.discard();
+      stderrBuffer.discard();
       yield* Ref.set(stdoutRef, null);
-      yield* Ref.set(stderrRef, null);
 
       const url = readyOption.value;
       const version = yield* (
@@ -953,8 +1374,8 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
         version,
         isRunning: child.isRunning.pipe(Effect.orElseSucceed(() => false)),
         exitCode: child.exitCode.pipe(
-          Effect.map(Number),
-          Effect.orElseSucceed(() => 0),
+          Effect.map((code): OpenCodeServerExit => Number(code)),
+          Effect.catch((error) => Effect.succeed(exitSignal(error) ?? null)),
         ),
       } satisfies OpenCodeServerProcess;
     });
@@ -1037,7 +1458,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
             : Result.fail(
                 new OpenCodeRuntimeError({
                   operation: "provider.list",
-                  detail: "OpenCode provider list was empty.",
+                  detail: "OpenCode listed no providers. Connect one in OpenCode first.",
                 }),
               ),
         (result) => result,
@@ -1141,14 +1562,14 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
         const cause = Cause.squash(modelsResult.cause);
         return yield* ensureRuntimeError(
           "loadInventoryFromCli",
-          `Failed to load OpenCode models: ${openCodeRuntimeErrorDetail(cause)}`,
+          `The OpenCode models could not be read: ${openCodeRuntimeErrorDetail(cause)}`,
           cause,
         );
       }
       if (modelsResult.value.code !== 0) {
         return yield* new OpenCodeRuntimeError({
           operation: "loadInventoryFromCli",
-          detail: `OpenCode models command exited with code ${modelsResult.value.code}.`,
+          detail: `OpenCode could not list its models (code ${modelsResult.value.code}). Run \`opencode models\` in a terminal to see why.`,
         });
       }
 
@@ -1197,7 +1618,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
           : Effect.fail(
               new OpenCodeRuntimeError({
                 operation: "loadSkillsFromCli",
-                detail: `OpenCode skills command exited with code ${result.code}.`,
+                detail: `OpenCode could not list its skills (code ${result.code}).`,
               }),
             ),
       ),

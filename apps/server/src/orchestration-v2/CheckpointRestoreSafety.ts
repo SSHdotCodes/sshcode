@@ -58,25 +58,51 @@ export const isCheckpointRestoreIsolated = Effect.fn("orchestrationV2.isCheckpoi
       const worktreeCwd = yield* resolve(worktreePath);
       shared = cwd !== worktreeCwd;
       if (!shared) {
-        const shell = yield* projections.getShellSnapshot();
-        const threads = [...shell.threads, ...shell.archivedThreads];
-        const threadsById = new Map(threads.map((candidate) => [candidate.id, candidate]));
+        // After years nearly every chat worked somewhere else. Only those with a folder at, above
+        // or below this one are looked at. A folder that cannot be read counts as one of them.
+        const nearby = new Set<OrchestrationV2AppThread["id"]>();
+        for (const used of yield* projections.getChatFolders()) {
+          if (used.threadIds.every((id) => id === thread.id)) continue;
+          let folder = used.folder;
+          if (folder === null) {
+            const project = yield* projects.get(used.projectId, { includeDeleted: true });
+            if (Option.isNone(project)) return false;
+            folder = project.value.workspaceRoot;
+          }
+          const near = yield* fileSystem.realPath(folder).pipe(
+            Effect.map((usedCwd) => contains(cwd, usedCwd) || contains(usedCwd, cwd)),
+            Effect.catch((error) => Effect.succeed(error.reason._tag !== "NotFound")),
+          );
+          if (near) for (const id of used.threadIds) nearby.add(id);
+        }
+        nearby.delete(thread.id);
+        const shells = new Map<OrchestrationV2AppThread["id"], OrchestrationV2ThreadShell | null>();
+        const shellOf = Effect.fnUntraced(function* (id: OrchestrationV2AppThread["id"]) {
+          let shell = shells.get(id);
+          if (shell === undefined) {
+            shell = yield* projections.getThreadShell(id);
+            shells.set(id, shell);
+          }
+          return shell;
+        });
         // The subagent chain from a thread up to the one restoring, or undefined if it is not one.
-        const subagentAncestors = (candidate: OrchestrationV2ThreadShell) => {
+        const subagentAncestors = Effect.fnUntraced(function* (
+          candidate: OrchestrationV2ThreadShell,
+        ) {
           const ancestors: OrchestrationV2AppThread["id"][] = [];
           const seen = new Set<string>();
-          let current: OrchestrationV2ThreadShell | undefined = candidate;
-          while (current !== undefined && !seen.has(current.id)) {
+          let current: OrchestrationV2ThreadShell | null = candidate;
+          while (current !== null && !seen.has(current.id)) {
             seen.add(current.id);
             if (current.lineage.relationshipToParent !== "subagent") return undefined;
             const parentId: OrchestrationV2AppThread["id"] | null = current.lineage.parentThreadId;
             if (parentId === null) return undefined;
             ancestors.push(parentId);
             if (parentId === thread.id) return ancestors;
-            current = threadsById.get(parentId);
+            current = yield* shellOf(parentId);
           }
           return undefined;
-        };
+        });
         const parentTasks = new Map<
           OrchestrationV2AppThread["id"],
           ReadonlyArray<OrchestrationV2Subagent>
@@ -86,11 +112,12 @@ export const isCheckpointRestoreIsolated = Effect.fn("orchestrationV2.isCheckpoi
           ReadonlyArray<OrchestrationV2ProviderThread>
         >();
         const checkedPaths = new Set<string>();
-        for (const otherThread of threads) {
-          if (otherThread.id === thread.id || otherThread.deletedAt !== null) continue;
+        for (const otherId of nearby) {
+          const otherThread = yield* shellOf(otherId);
+          if (otherThread === null) continue;
           const other = yield* projections.getCheckpointContext(otherThread.id);
           const nativeSubagent = isProviderNativeSubagentThread(otherThread);
-          const ancestors = subagentAncestors(otherThread);
+          const ancestors = yield* subagentAncestors(otherThread);
           // A finished subagent of the restoring thread left its work in this checkout's history.
           // Native children can be runless; their completion lives on the parent's task record.
           if (

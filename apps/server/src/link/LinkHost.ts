@@ -11,6 +11,7 @@ import {
   type ThreadLinkRemoteEndedReason,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { hideSecretsFromReaders } from "@t3tools/shared/secretText";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -171,7 +172,7 @@ export const makeLinkHostRedactor = (input: {
     .map((term) => new RegExp(`(?<![\\w-])${escapeRegex(term)}(?![\\w-])`, "giu"));
 
   return (text: string): string => {
-    let out = text;
+    let out = hideSecretsFromReaders(text);
     if (homePattern) out = out.replace(homePattern, "~");
     out = out
       .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/giu, "[email]")
@@ -292,6 +293,8 @@ export const makeLinkHost = (
     /** The file still lets in a link that has ended. */
     let fileOutlivesLink = false;
     let lastSaveFailureAt: number | null = null;
+    /** Ends asked for while the file could not be read; they hold once it is read again. */
+    let owedEnds: ReadonlyArray<Effect.Effect<void>> = [];
 
     const readStamp = fs
       .stat(statePath)
@@ -300,6 +303,16 @@ export const makeLinkHost = (
           (info) =>
             `${info.size}:${Option.getOrNull(info.mtime)?.getTime()}:${Option.getOrNull(info.ino)}`,
         ),
+      );
+
+    /**
+     * The saved state, or the stamp to lock down with: this file's when its content is no use, so
+     * only another file is tried again. One that could not be read may be fine a moment later.
+     */
+    const readState = (stamp: string) =>
+      fs.readFileString(statePath).pipe(
+        Effect.flatMap((raw) => decodeState(raw).pipe(Effect.orElseSucceed(() => stamp))),
+        Effect.orElseSucceed(() => "unreadable"),
       );
 
     const reconcileReloadedStateLocked = (next: LinkHostState, nextStamp: string) =>
@@ -356,39 +369,80 @@ export const makeLinkHost = (
         }
       });
 
+    const drainOwedEndsLocked = Effect.gen(function* () {
+      if (owedEnds.length === 0) return;
+      const owed = owedEnds;
+      owedEnds = [];
+      for (const end of owed) yield* end;
+    }).pipe(Effect.uninterruptible);
+
     const tryReloadFromDiskLocked = (currentStamp: string) =>
       Effect.gen(function* () {
-        const loaded = yield* fs.readFileString(statePath).pipe(
-          Effect.flatMap((raw) => decodeState(raw)),
-          Effect.result,
-        );
-        if (loaded._tag === "Success") {
-          yield* reconcileReloadedStateLocked(loaded.success, currentStamp);
+        const loaded = yield* readState(currentStamp);
+        if (typeof loaded !== "string") {
+          yield* reconcileReloadedStateLocked(loaded, currentStamp);
+          yield* drainOwedEndsLocked;
           return true;
         }
-        yield* lockDownLocked(currentStamp);
+        // A real file was observed on disk; if it vanishes while unreadable, stay fail-closed.
+        policyStamp ??= currentStamp;
+        yield* lockDownLocked(loaded);
         return false;
       });
 
+    /** The file's stamp now, `null` when absent (`NotFound`), or `"unreadable"` on I/O error. */
+    const currentStamp: Effect.Effect<string | null | "unreadable"> = readStamp.pipe(
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.succeed(null),
+      ),
+      Effect.orElseSucceed(() => "unreadable" as const),
+    );
+
     const checkFileLocked = Effect.gen(function* () {
       if (saving) return healthy;
-      const current = yield* readStamp.pipe(Effect.option);
+      const current = yield* currentStamp;
       if (!healthy) {
         // Recover automatically once the owner restores or repairs a valid link-host.json.
-        if (Option.isNone(current)) return false;
-        if (failedStamp !== null && current.value === failedStamp) return false;
-        return yield* tryReloadFromDiskLocked(current.value);
+        if (current === "unreadable") return false;
+        if (current === null) {
+          // It could not be looked for, and no file was ever read: now it is clear there is none.
+          if (policyStamp !== null || failedStamp !== "unreadable") return false;
+          healthy = true;
+          failedStamp = null;
+          yield* drainOwedEndsLocked;
+          return true;
+        }
+        if (failedStamp !== null && current === failedStamp) return false;
+        // If our in-memory state already ended a link that this exact file still grants,
+        // never reload the stale file and resurrect that link; persist the ended state instead.
+        if (fileOutlivesLink && policyStamp !== null && current === policyStamp) {
+          if ((yield* writeState) !== "saved") return false;
+          healthy = true;
+          failedStamp = null;
+          yield* drainOwedEndsLocked;
+          return true;
+        }
+        return yield* tryReloadFromDiskLocked(current);
       }
       if (policyStamp === null) {
-        if (Option.isNone(current)) return true;
-        return yield* tryReloadFromDiskLocked(current.value);
+        if (current === null) return true;
+        if (current === "unreadable") {
+          yield* lockDownLocked("unreadable");
+          return false;
+        }
+        return yield* tryReloadFromDiskLocked(current);
       }
-      if (Option.isNone(current)) {
+      if (current === null) {
         yield* lockDownLocked("missing");
         return false;
       }
-      if (current.value !== policyStamp) {
-        return yield* tryReloadFromDiskLocked(current.value);
+      if (current === "unreadable") {
+        yield* lockDownLocked("unreadable");
+        return false;
+      }
+      if (current !== policyStamp) {
+        return yield* tryReloadFromDiskLocked(current);
       }
       return true;
     });
@@ -465,19 +519,21 @@ export const makeLinkHost = (
     });
 
     // Load persisted state; a corrupt/unreadable file locks down fail-closed until repaired.
-    const exists = yield* fs.exists(statePath).pipe(Effect.orElseSucceed(() => false));
-    if (exists) {
-      const bootStamp = yield* readStamp.pipe(Effect.orElseSucceed(() => "unreadable"));
-      const loaded = yield* fs.readFileString(statePath).pipe(
-        Effect.flatMap((raw) => decodeState(raw)),
-        Effect.result,
-      );
-      if (loaded._tag === "Success") {
-        data = loaded.success;
-        policyStamp = bootStamp === "unreadable" ? null : bootStamp;
+    // Not knowing counts as unreadable: nothing reads or overwrites saved links until stat works.
+    const bootStamp = yield* currentStamp;
+    if (bootStamp === "unreadable") {
+      healthy = false;
+      failedStamp = "unreadable";
+    } else if (bootStamp !== null) {
+      const loaded = yield* readState(bootStamp);
+      if (typeof loaded !== "string") {
+        data = loaded;
+        policyStamp = bootStamp;
       } else {
+        // A real file was already there; deleting it while unreadable must stay fail-closed.
+        policyStamp = bootStamp;
         healthy = false;
-        failedStamp = bootStamp;
+        failedStamp = loaded;
       }
     }
 
@@ -534,11 +590,25 @@ export const makeLinkHost = (
         yield* PubSub.publish(stateChangesPub, undefined);
       }).pipe(Effect.uninterruptible);
 
+    /** The owner ends one share. */
+    const endByOwnerLocked = (linkId: string, reason: "declined" | "unlinked") =>
+      Effect.gen(function* () {
+        const share = data.shares.find((entry) => entry.id === linkId);
+        if (!share) return;
+        yield* endShareLocked(
+          share,
+          share.device ? reason : "unlinked",
+          yield* Clock.currentTimeMillis,
+          { recordEnded: true, unlinkLocally: false },
+        );
+      });
+
     const endAllLocked = (
       reason: LinkHostEndReason,
       opts: { readonly recordEnded: boolean; readonly clearEndedHistory?: boolean },
-    ) =>
+    ): Effect.Effect<void> =>
       Effect.gen(function* () {
+        if (!healthy) owedEnds = [...owedEnds, endAllLocked(reason, opts)];
         const nowMs = yield* Clock.currentTimeMillis;
         const shares = [...data.shares];
         if (shares.length === 0 && (!opts.clearEndedHistory || data.ended.length === 0)) return;
@@ -637,6 +707,10 @@ export const makeLinkHost = (
       message:
         "Link host state file is unreadable or corrupt. Restore or repair link-host.json to recover.",
     });
+    const notEndedError = new ThreadLinkError({
+      message:
+        "This computer can’t read its saved links right now (link-host.json), so nobody can connect. Try again in a moment to be sure this one is over.",
+    });
     const notSavedError = new ThreadLinkError({
       message: "This link couldn’t be saved. Check that this computer’s disk isn’t full.",
     });
@@ -711,14 +785,10 @@ export const makeLinkHost = (
       revokeInvite: ({ linkId }) =>
         mutex.withPermit(
           Effect.gen(function* () {
-            if (!(yield* checkHealthyLocked)) return;
-            const share = data.shares.find((entry) => entry.id === linkId);
-            if (!share) return;
-            const nowMs = yield* Clock.currentTimeMillis;
-            yield* endShareLocked(share, "unlinked", nowMs, {
-              recordEnded: true,
-              unlinkLocally: false,
-            });
+            const end = endByOwnerLocked(linkId, "unlinked");
+            if (yield* checkHealthyLocked) return yield* end;
+            owedEnds = [...owedEnds, end];
+            return yield* notEndedError;
           }),
         ),
       approve: ({ linkId }) =>
@@ -770,14 +840,10 @@ export const makeLinkHost = (
       decline: ({ linkId }) =>
         mutex.withPermit(
           Effect.gen(function* () {
-            if (!(yield* checkHealthyLocked)) return;
-            const share = data.shares.find((entry) => entry.id === linkId);
-            if (!share) return;
-            const nowMs = yield* Clock.currentTimeMillis;
-            yield* endShareLocked(share, share.device ? "declined" : "unlinked", nowMs, {
-              recordEnded: true,
-              unlinkLocally: false,
-            });
+            const end = endByOwnerLocked(linkId, "declined");
+            if (yield* checkHealthyLocked) return yield* end;
+            owedEnds = [...owedEnds, end];
+            return yield* notEndedError;
           }),
         ),
       end: ({ linkId, reason }) =>
@@ -785,14 +851,9 @@ export const makeLinkHost = (
           ? Effect.void
           : mutex.withPermit(
               Effect.gen(function* () {
-                if (!(yield* checkHealthyLocked)) return;
-                const share = data.shares.find((entry) => entry.id === linkId);
-                if (!share) return;
-                const nowMs = yield* Clock.currentTimeMillis;
-                yield* endShareLocked(share, "unlinked", nowMs, {
-                  recordEnded: true,
-                  unlinkLocally: false,
-                });
+                const end = endByOwnerLocked(linkId, "unlinked");
+                if (yield* checkHealthyLocked) return yield* end;
+                owedEnds = [...owedEnds, end];
               }),
             ),
     };

@@ -11,6 +11,8 @@ import * as PlatformError from "effect/PlatformError";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import * as NetworkDrives from "./NetworkDrives.ts";
+import * as PathsAtHand from "./PathsAtHand.ts";
 import * as SpawnLauncher from "./SpawnLauncher.ts";
 
 // libuv's _PATH_DEFPATH, searched when the child environment has no PATH.
@@ -41,9 +43,40 @@ const access = async (path: string, mode: number) => {
 };
 
 /** The errno error of `access(path, mode)`, or undefined when it passes. */
-const check = (directory: string, path: string, mode: number) => {
+const check = Effect.fnUntraced(function* (directory: string, path: string, mode: number) {
+  const linux = (yield* HostProcess.Platform) === "linux";
+  // A drive has its own slots, so two that hang do not hold up every program on local folders.
+  const drive = (yield* NetworkDrives.driveFor)(path);
+  if (drive === undefined) {
+    if (linux && PathsAtHand.has(path)) return lookNow(path, mode);
+    const error = yield* checkLocal(directory, path, mode);
+    if (linux) PathsAtHand.lookedUp(path);
+    return error;
+  }
+  return yield* NetworkDrives.onDrive(
+    drive,
+    Effect.promise(() =>
+      NodeFSP.access(path, mode).then(
+        () => undefined,
+        (error: NodeJS.ErrnoException) => error,
+      ),
+    ),
+  );
+});
+
+const lookNow = (path: string, mode: number) => {
+  try {
+    NodeFS.accessSync(path, mode);
+    return undefined;
+  } catch (error) {
+    return error as NodeJS.ErrnoException;
+  }
+};
+
+const checkLocal = (directory: string, path: string, mode: number) => {
   const result = (directoryTails.get(directory) ?? Promise.resolve()).then(() =>
-    access(path, mode),
+    // Those in front may have shown by now that this place answers at once.
+    PathsAtHand.has(path) ? lookNow(path, mode) : access(path, mode),
   );
   directoryTails.set(directory, result);
   void result.then(() => {
@@ -104,10 +137,16 @@ const cwdFailure = (cwd: string, cause: NodeJS.ErrnoException) =>
     cause,
   });
 
+// Where each command was last found. Every check waits for the event loop, 10 to 40 ms on a busy
+// server, and a PATH can hold a dozen folders in front of git's.
+const FOUND_MAX = 256;
+const lastFound = new Map<string, string>();
+
 /**
  * Fails as a native spawn does when the command is missing or not executable: callers read
  * that error to tell a CLI that is not installed from one that failed. execvp reports EACCES
- * when a candidate exists but cannot be run, and ENOENT otherwise.
+ * when a candidate exists but cannot be run, and ENOENT otherwise. It never picks the file: the
+ * child searches the PATH itself, so any candidate that can run is a yes.
  */
 const findExecutable = Effect.fnUntraced(function* (
   command: ChildProcess.StandardCommand,
@@ -121,18 +160,67 @@ const findExecutable = Effect.fnUntraced(function* (
     : (childPath(command.options) ?? DEFAULT_PATH)
         .split(":")
         .map((entry) => `${fromCwd(entry || ".")}/${command.command}`);
+  const runnable = (candidate: string) =>
+    check(candidate.slice(0, candidate.lastIndexOf("/")) || "/", candidate, NodeFS.constants.X_OK);
+  const key = candidates.length === 1 ? undefined : candidates.join(":");
+  const known = key === undefined ? undefined : lastFound.get(key);
+  if (known !== undefined && (yield* runnable(known)) === undefined) return;
   let denied = false;
   for (const candidate of candidates) {
-    const error = yield* check(
-      candidate.slice(0, candidate.lastIndexOf("/")) || "/",
-      candidate,
-      NodeFS.constants.X_OK,
-    );
+    const error = yield* runnable(candidate);
+    if (error === undefined && key !== undefined) {
+      lastFound.delete(key);
+      if (lastFound.size >= FOUND_MAX) lastFound.delete(lastFound.keys().next().value!);
+      lastFound.set(key, candidate);
+    }
     // Any other errno is left for `env` to report through its exit code.
     if (error === undefined || (error.code !== "ENOENT" && error.code !== "EACCES")) return;
     denied ||= error.code === "EACCES";
   }
   return yield* spawnFailure(command, denied ? "EACCES" : "ENOENT");
+});
+
+// Where `xcode-select` looks for Apple's developer tools. Without any of them, `/usr/bin/git`
+// only opens Apple's install dialog and fails, every time it runs.
+const APPLE_TOOLS = [
+  "/var/db/xcode_select_link",
+  "/Library/Developer/CommandLineTools",
+  "/Applications/Xcode.app",
+];
+
+// Only the answer yes is kept, so git works as soon as the tools are installed.
+let appleToolsFound = false;
+const hasAppleTools = Effect.fnUntraced(function* (options: ChildProcess.CommandOptions) {
+  if (options.env?.DEVELOPER_DIR || process.env.DEVELOPER_DIR) return true;
+  for (const path of appleToolsFound ? [] : APPLE_TOOLS) {
+    const error = yield* check("/", path, NodeFS.constants.F_OK);
+    if (error?.code !== "ENOENT") appleToolsFound = true;
+    if (appleToolsFound) break;
+  }
+  return appleToolsFound;
+});
+
+/** On a Mac without developer tools, fails a git command as if git were not there: it is not. */
+const refuseGitStandIn: (
+  command: ChildProcess.Command,
+) => Effect.Effect<void, PlatformError.PlatformError> = Effect.fnUntraced(function* (command) {
+  if (command._tag !== "StandardCommand") {
+    yield* refuseGitStandIn(command.left);
+    return yield* refuseGitStandIn(command.right);
+  }
+  // Background git runs as `nice -n 15 git ...`.
+  const program = command.command === "nice" ? command.args[2] : command.command;
+  if (program !== "git" && program !== "/usr/bin/git") return;
+  if (yield* hasAppleTools(command.options)) return;
+  // Another git, such as Homebrew's, that comes first on the PATH is fine.
+  if (program === "git") {
+    for (const entry of (childPath(command.options) ?? DEFAULT_PATH).split(":")) {
+      if (entry === "/usr/bin") break;
+      const error = yield* check(entry, `${entry}/git`, NodeFS.constants.X_OK);
+      if (error === undefined) return;
+    }
+  }
+  return yield* spawnFailure(command, "ENOENT");
 });
 
 // The same command with its environment written out, so the launcher can start it.
@@ -165,11 +253,20 @@ const make = Effect.gen(function* () {
     const cwd = givenCwd === undefined ? undefined : path.resolve(givenCwd);
     const trampoline = envTrampoline(command.command, command.args, cwd);
     if (trampoline === undefined) return input;
-    if (givenCwd !== undefined && cwd !== undefined) {
-      const error = yield* check(cwd, givenCwd, NodeFS.constants.F_OK);
-      if (error !== undefined) return yield* cwdFailure(givenCwd, error);
+    // Both at once, though a missing folder is the error to report when both fail.
+    const [cwdError, found] = yield* Effect.all(
+      [
+        givenCwd === undefined || cwd === undefined
+          ? Effect.undefined
+          : check(cwd, givenCwd, NodeFS.constants.F_OK),
+        Effect.exit(findExecutable(ChildProcess.make(command.command, command.args, options), cwd)),
+      ],
+      { concurrency: 2 },
+    );
+    if (givenCwd !== undefined && cwdError !== undefined) {
+      return yield* cwdFailure(givenCwd, cwdError);
     }
-    yield* findExecutable(ChildProcess.make(command.command, command.args, options), cwd);
+    yield* found;
     return ChildProcess.make(trampoline.command, trampoline.args, options);
   });
 
@@ -204,5 +301,15 @@ const make = Effect.gen(function* () {
  * provided `ChildProcessSpawner` with one that never hands libuv a cwd or a PATH search, so a
  * hung network mount stalls only the child. Elsewhere it passes the provided one through.
  * While a `SpawnLauncher` runs, commands start from it instead of forking the server.
+ * On a Mac without developer tools, git commands fail as "not found".
  */
-export const layer = Layer.effect(ChildProcessSpawner.ChildProcessSpawner, make);
+export const layer = Layer.effect(
+  ChildProcessSpawner.ChildProcessSpawner,
+  Effect.gen(function* () {
+    const spawner = yield* make;
+    if ((yield* HostProcess.Platform) !== "darwin") return spawner;
+    return ChildProcessSpawner.make((command) =>
+      Effect.andThen(refuseGitStandIn(command), spawner.spawn(command)),
+    );
+  }),
+);

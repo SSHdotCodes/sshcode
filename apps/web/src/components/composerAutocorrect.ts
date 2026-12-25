@@ -9,7 +9,8 @@ import { Decoration, DecorationSet, type EditorView } from "@tiptap/pm/view";
  * the word before it goes to an on-device corrector; a confident fix replaces
  * the letters only (never case, punctuation or spacing), gets a faint
  * underline, and can be undone with Backspace right away, a click on the word,
- * or Cmd+Z. An undone fix teaches the corrector to leave that word alone.
+ * or Cmd+Z. An undone fix teaches the corrector to leave that word alone; with Cmd+Z only
+ * once the user goes on with the word, as undoing on past the fix removes the typo itself.
  */
 
 export interface ComposerAutocorrectRequest {
@@ -59,7 +60,10 @@ interface PendingCheck {
   readonly abort: AbortController;
 }
 
-/** A finished word the corrector kept, checked again once the next word gives it context. */
+/**
+ * A word standing as typed: one the corrector kept, checked again once the next word gives it
+ * context, or one whose fix was undone.
+ */
 interface UnfixedWord {
   readonly id: number;
   readonly from: number;
@@ -76,19 +80,18 @@ interface AutocorrectState {
   readonly open: number | null;
   /** The last two words kept as typed, newest last. */
   readonly unfixed: readonly UnfixedWord[];
+  /** Words Cmd+Z put back as typed, learned when the user goes on with them. */
+  readonly takenBack: readonly UnfixedWord[];
 }
 
 type AutocorrectMeta =
-  | { readonly type: "pending"; readonly check: PendingCheck }
-  | {
-      readonly type: "settled";
-      readonly id: number;
-      readonly unfixed: UnfixedWord | null;
-      readonly recheckedId: number | null;
-    }
+  /** `recheckOf` is the kept word this look is for: it has no other coming. */
+  | { readonly type: "pending"; readonly check: PendingCheck; readonly recheckOf: number | null }
+  | { readonly type: "settled"; readonly id: number; readonly unfixed: UnfixedWord | null }
   | { readonly type: "fixed"; readonly fix: TrackedFix; readonly undoable: boolean }
   | { readonly type: "reverted"; readonly id: number }
-  | { readonly type: "open"; readonly id: number | null };
+  | { readonly type: "open"; readonly id: number | null }
+  | { readonly type: "kept" };
 
 export interface ComposerAutocorrectStorage {
   /** Set by the composer from the setting; read at every finished word. */
@@ -111,17 +114,31 @@ export function setComposerAutocorrectEnabled(
 
 export const composerAutocorrectKey = new PluginKey<AutocorrectState>("composer-autocorrect");
 
+/** Ends every look still under way: the words so far stay as they stand. */
+export function keepComposerWordsAsTyped(view: EditorView): void {
+  const state = composerAutocorrectKey.getState(view.state);
+  if (!state || (state.pending.length === 0 && state.unfixed.length === 0)) return;
+  view.dispatch(
+    view.state.tr
+      .setMeta(composerAutocorrectKey, { type: "kept" } satisfies AutocorrectMeta)
+      .setMeta("addToHistory", false),
+  );
+}
+
 const EMPTY_STATE: AutocorrectState = {
   fixes: [],
   pending: [],
   undoable: null,
   open: null,
   unfixed: [],
+  takenBack: [],
 };
 
 /** Characters that finish a word. Apostrophes and hyphens stay inside words. */
 const WORD_BOUNDARY = /^[\s.,!?;:)\]}"]$/;
 const WORD_BEFORE_CARET = /[A-Za-z][A-Za-z']*$/;
+/** What follows a word that turned out to be part of a name: `config.json`, `redis:7`. */
+const NAME_GOES_ON = /^(?:[.:]?[A-Za-z0-9_/]|[\\@=-])/;
 const CONTEXT_BEFORE = 320;
 const CONTEXT_AFTER = 80;
 /** Words this short wait for the next word before their only look. */
@@ -181,6 +198,20 @@ function hasCodeMark(doc: ProseMirrorNode, from: number, to: number): boolean {
   return code;
 }
 
+/** A line that opens or closes a code fence. "```one line```" is neither. */
+const CODE_FENCE = /^\s*(?:```[^`]*$|~~~)/;
+
+/** Whether the block at `pos` is a line of code between typed fences, as in plain mode. */
+function isInTypedFence(doc: ProseMirrorNode, pos: number): boolean {
+  let inside = false;
+  const last = doc.resolve(pos).index(0);
+  for (let index = 0; index < last; index++) {
+    const block = doc.child(index);
+    if (block.type.name === "paragraph" && CODE_FENCE.test(block.textContent)) inside = !inside;
+  }
+  return inside;
+}
+
 /** The finished word that ends at `end` inside its text block, if any. */
 export function findWordBefore(
   state: EditorState,
@@ -196,7 +227,7 @@ export function findWordBefore(
   if (word.length < 2) return null;
   const from = end - match[0].length;
   const to = from + word.length;
-  if (hasCodeMark(state.doc, from, to)) return null;
+  if (hasCodeMark(state.doc, from, to) || isInTypedFence(state.doc, from)) return null;
   return { from, to, word };
 }
 
@@ -233,6 +264,35 @@ function textAt(doc: ProseMirrorNode, from: number, to: number): string | null {
   return doc.textBetween(from, to, undefined, LEAF_TEXT);
 }
 
+/**
+ * A dot or colon finishes a word at once, but `minio.` can still become
+ * `minio.local`: an address or file name, whose words are never typos.
+ */
+function isPartOfName(doc: ProseMirrorNode, to: number): boolean {
+  const $to = doc.resolve(to);
+  const after = $to.parent.textBetween(
+    $to.parentOffset,
+    Math.min($to.parent.content.size, $to.parentOffset + 2),
+    undefined,
+    LEAF_TEXT,
+  );
+  return NAME_GOES_ON.test(after);
+}
+
+/** Those of `words` the change left standing, where they are now. */
+function keptWords(
+  tr: Transaction,
+  doc: ProseMirrorNode,
+  words: readonly UnfixedWord[],
+): readonly UnfixedWord[] {
+  return words.flatMap((word) => {
+    const mapped = mapRange(tr, word.from, word.to);
+    return mapped && textAt(doc, mapped.from, mapped.to) === word.word
+      ? [{ ...word, ...mapped }]
+      : [];
+  });
+}
+
 function applyState(
   tr: Transaction,
   value: AutocorrectState,
@@ -240,11 +300,21 @@ function applyState(
   learned: (word: string) => void,
 ): AutocorrectState {
   const meta = tr.getMeta(composerAutocorrectKey) as AutocorrectMeta | undefined;
-  let { fixes, pending, undoable, open, unfixed } = value;
+  let { fixes, pending, undoable, open, unfixed, takenBack } = value;
 
   if (tr.docChanged) {
     const doc = newState.doc;
     const undoing = isHistoryTransaction(tr);
+    if (takenBack.length > 0) {
+      // Typing on, or a message sent and gone: not undoing further, deleting, or a fix elsewhere.
+      const grew = doc.content.size > tr.before.content.size;
+      const sent = doc.textContent === "";
+      const goesOn = !undoing && !meta && (grew || sent);
+      // Going on by mending the word itself, or with another draft, says nothing for it.
+      const standing = sent ? takenBack : keptWords(tr, doc, takenBack);
+      if (goesOn) for (const word of standing) learned(word.word);
+      takenBack = goesOn ? [] : standing;
+    }
     const keptFixes: TrackedFix[] = [];
     for (const fix of fixes) {
       const mapped = mapRange(tr, fix.from, fix.to);
@@ -255,7 +325,9 @@ function applyState(
       // Cmd+Z put the typed word back: treat it like any other undo of a fix.
       if (undoing) {
         const start = tr.mapping.map(fix.from, -1);
-        if (textAt(doc, start, start + fix.original.length) === fix.original) learned(fix.original);
+        const to = start + fix.original.length;
+        if (textAt(doc, start, to) === fix.original)
+          takenBack = [...takenBack, { id: fix.id, from: start, to, word: fix.original }];
       }
     }
     fixes = keptFixes;
@@ -269,16 +341,7 @@ function applyState(
       }
     }
     pending = keptPending;
-    if (unfixed.length > 0) {
-      const keptUnfixed: UnfixedWord[] = [];
-      for (const word of unfixed) {
-        const mapped = mapRange(tr, word.from, word.to);
-        if (mapped && textAt(doc, mapped.from, mapped.to) === word.word) {
-          keptUnfixed.push({ ...word, ...mapped });
-        }
-      }
-      unfixed = keptUnfixed;
-    }
+    if (unfixed.length > 0) unfixed = keptWords(tr, doc, unfixed);
     if (meta?.type !== "fixed") undoable = null;
     if (meta?.type !== "open") open = null;
   }
@@ -286,14 +349,12 @@ function applyState(
   switch (meta?.type) {
     case "pending":
       pending = [...pending, meta.check];
+      if (meta.recheckOf !== null) unfixed = unfixed.filter((word) => word.id !== meta.recheckOf);
       break;
     case "settled":
       pending = pending.filter((check) => check.id !== meta.id);
-      if (meta.recheckedId !== null || meta.unfixed) {
-        unfixed = [
-          ...unfixed.filter((word) => word.id !== meta.recheckedId),
-          ...(meta.unfixed ? [meta.unfixed] : []),
-        ].slice(-2);
+      if (meta.unfixed) {
+        unfixed = [...unfixed, meta.unfixed].sort((a, b) => a.from - b.from).slice(-2);
       }
       break;
     case "fixed":
@@ -307,6 +368,11 @@ function applyState(
       break;
     case "open":
       open = meta.id;
+      break;
+    case "kept":
+      for (const check of pending) check.abort.abort();
+      pending = [];
+      unfixed = [];
       break;
   }
 
@@ -322,11 +388,12 @@ function applyState(
     pending === value.pending &&
     undoable === value.undoable &&
     open === value.open &&
-    unfixed === value.unfixed
+    unfixed === value.unfixed &&
+    takenBack === value.takenBack
   ) {
     return value;
   }
-  return { fixes, pending, undoable, open, unfixed };
+  return { fixes, pending, undoable, open, unfixed, takenBack };
 }
 
 function revertFix(view: EditorView, fix: TrackedFix, learned: (word: string) => void): void {
@@ -343,19 +410,13 @@ interface CheckContext {
   queue: Promise<void>;
 }
 
-function settle(
-  view: EditorView,
-  id: number,
-  unfixed: UnfixedWord | null,
-  recheckedId: number | null,
-): void {
+function settle(view: EditorView, id: number, unfixed: UnfixedWord | null): void {
   view.dispatch(
     view.state.tr
       .setMeta(composerAutocorrectKey, {
         type: "settled",
         id,
         unfixed,
-        recheckedId,
       } satisfies AutocorrectMeta)
       .setMeta("addToHistory", false),
   );
@@ -378,12 +439,74 @@ function check(
       .setMeta(composerAutocorrectKey, {
         type: "pending",
         check: pending,
+        recheckOf,
       } satisfies AutocorrectMeta)
       .setMeta("addToHistory", false),
   );
   context.queue = context.queue
     .then(() => runCheck(view, pending.id, context, recheckOf))
     .catch(() => {});
+}
+
+/** The editor takes in the composed text up to 20 ms after the browser says it is finished. */
+const COMPOSITION_SETTLES_MS = 50;
+
+/**
+ * Resolves once no accent, Japanese word or live dictation is being composed. Changing its line
+ * makes the browser start the composition over beside what it had already put in the text.
+ */
+async function compositionEnded(view: EditorView): Promise<void> {
+  while (view.composing && !view.isDestroyed) {
+    await new Promise<void>((resolve) => {
+      const settled = () => setTimeout(resolve, COMPOSITION_SETTLES_MS);
+      view.dom.addEventListener("compositionend", settled, { once: true });
+    });
+  }
+}
+
+/** Queues the second look of the kept words before `pos`: the word there is their right side. */
+function lookAgainBefore(view: EditorView, pos: number, context: CheckContext): void {
+  const kept = composerAutocorrectKey.getState(view.state)?.unfixed ?? [];
+  for (const word of kept) if (word.to <= pos) check(view, word, context, word.id);
+}
+
+/** Looks at a word the user has just finished, once what finished it is in the document. */
+function wordFinished(
+  view: EditorView,
+  word: { from: number; to: number; word: string },
+  context: CheckContext,
+): void {
+  queueMicrotask(() => {
+    if (view.isDestroyed) return;
+    if (textAt(view.state.doc, word.from, word.to) !== word.word) return;
+    // "ot" could be "it", "to" or "of": a short word waits for the
+    // word after it and is looked at once, with both sides known.
+    if (word.word.length <= SHORT_WORD_LENGTH) {
+      lookAgainBefore(view, word.from, context);
+      view.dispatch(
+        view.state.tr
+          .setMeta(composerAutocorrectKey, {
+            type: "settled",
+            id: -1,
+            unfixed: { id: nextId++, ...word },
+          } satisfies AutocorrectMeta)
+          .setMeta("addToHistory", false),
+      );
+      return;
+    }
+    check(view, word, context, null);
+  });
+}
+
+/** Where the caret was when a new line took it: a line is two positions, in a list four. */
+function lineBrokenAt(before: EditorState, after: EditorState): number | null {
+  const grown = after.doc.content.size - before.doc.content.size;
+  if ((grown !== 2 && grown !== 4) || !before.selection.empty || !after.selection.empty)
+    return null;
+  const { head, $head } = after.selection;
+  return $head.parentOffset === 0 && head - grown === before.selection.head
+    ? before.selection.head
+    : null;
 }
 
 async function runCheck(
@@ -400,14 +523,9 @@ async function runCheck(
   const corrector = context.options.getCorrector();
   const request = requestFor(view.state.doc, job.from, job.to);
   if (!corrector || !request) {
-    settle(view, id, null, recheckOf);
+    settle(view, id, null);
     return;
   }
-  const previousId = isFollowUp
-    ? null
-    : (composerAutocorrectKey
-        .getState(view.state)
-        ?.unfixed.findLast((candidate) => candidate.to <= job.from)?.id ?? null);
   let timeout: ReturnType<typeof setTimeout> | undefined;
   const answer = await Promise.race([
     corrector.correct(request, job.abort.signal).catch(() => null),
@@ -421,6 +539,7 @@ async function runCheck(
     if (timeout !== undefined) clearTimeout(timeout);
   });
   const result = answer === "skipped" ? null : answer;
+  if (result) await compositionEnded(view);
   if (view.isDestroyed) return;
   const current = composerAutocorrectKey
     .getState(view.state)
@@ -432,6 +551,7 @@ async function runCheck(
     result.end === request.wordEnd &&
     result.original === current.word &&
     isLettersOnlyFix(current.word, result.replacement) &&
+    !isPartOfName(view.state.doc, current.to) &&
     context.isEnabled();
   const { head, empty } = view.state.selection;
   const caretInWord = head >= current.from && head <= current.to;
@@ -442,7 +562,6 @@ async function runCheck(
       view,
       id,
       keepForRecheck ? { id, from: current.from, to: current.to, word: current.word } : null,
-      recheckOf,
     );
   } else {
     const fix: TrackedFix = {
@@ -466,7 +585,7 @@ async function runCheck(
     } satisfies AutocorrectMeta);
     view.dispatch(tr);
     fixedTo = fix.to;
-    settle(view, id, null, recheckOf);
+    settle(view, id, null);
   }
   const settled = composerAutocorrectKey.getState(view.state);
   // A fix changes the left side of the next kept word ("switched ot nacl"
@@ -476,11 +595,8 @@ async function runCheck(
     const later = settled?.unfixed.find((candidate) => candidate.from > after);
     if (later) check(view, later, context, later.id);
   }
-  // The kept word before this one now has its right side ("ot nacl").
-  if (previousId !== null) {
-    const previous = settled?.unfixed.find((candidate) => candidate.id === previousId);
-    if (previous) check(view, previous, context, previous.id);
-  }
+  // The kept words before this one now have their right side ("ot nacl").
+  if (!isFollowUp) lookAgainBefore(view, current.from, context);
 }
 
 function fixDecorations(state: AutocorrectState, doc: ProseMirrorNode): DecorationSet {
@@ -591,6 +707,21 @@ export const ComposerAutocorrectExtension = Extension.create<
           init: () => EMPTY_STATE,
           apply: (tr, value, _old, newState) => applyState(tr, value, newState, learned),
         },
+        // The fix came right after the dot, and the next key made it a name: the typed word returns.
+        appendTransaction(transactions, oldState, newState) {
+          const undoable = composerAutocorrectKey.getState(oldState)?.undoable ?? null;
+          if (undoable === null || !transactions.some((tr) => tr.docChanged)) return null;
+          const fix = composerAutocorrectKey
+            .getState(newState)
+            ?.fixes.find((candidate) => candidate.id === undoable);
+          if (!fix || !isPartOfName(newState.doc, fix.to)) return null;
+          return newState.tr
+            .insertText(fix.original, fix.from, fix.to)
+            .setMeta(composerAutocorrectKey, {
+              type: "reverted",
+              id: fix.id,
+            } satisfies AutocorrectMeta);
+        },
         props: {
           decorations(state) {
             const value = composerAutocorrectKey.getState(state);
@@ -601,27 +732,7 @@ export const ComposerAutocorrectExtension = Extension.create<
             if (!storage.enabled) return false;
             const word = findWordBefore(view.state, from);
             if (!word) return false;
-            // Runs once the typed character is in the document.
-            queueMicrotask(() => {
-              if (view.isDestroyed) return;
-              if (textAt(view.state.doc, word.from, word.to) !== word.word) return;
-              // "ot" could be "it", "to" or "of": a short word waits for the
-              // word after it and is looked at once, with both sides known.
-              if (word.word.length <= SHORT_WORD_LENGTH) {
-                view.dispatch(
-                  view.state.tr
-                    .setMeta(composerAutocorrectKey, {
-                      type: "settled",
-                      id: -1,
-                      unfixed: { id: nextId++, ...word },
-                      recheckedId: null,
-                    } satisfies AutocorrectMeta)
-                    .setMeta("addToHistory", false),
-                );
-                return;
-              }
-              check(view, word, context, null);
-            });
+            wordFinished(view, word, context);
             return false;
           },
           handleKeyDown(view, event) {
@@ -680,7 +791,13 @@ export const ComposerAutocorrectExtension = Extension.create<
           const onScroll = () => bubble.hide();
           view.dom.addEventListener("scroll", onScroll, { passive: true });
           return {
-            update: () => bubble.update(),
+            update: (view, before) => {
+              bubble.update();
+              if (!storage.enabled || view.composing || before.doc === view.state.doc) return;
+              const at = lineBrokenAt(before, view.state);
+              const word = at === null ? null : findWordBefore(view.state, at);
+              if (word) wordFinished(view, word, context);
+            },
             destroy: () => {
               view.dom.removeEventListener("scroll", onScroll);
               for (const check of composerAutocorrectKey.getState(view.state)?.pending ?? []) {

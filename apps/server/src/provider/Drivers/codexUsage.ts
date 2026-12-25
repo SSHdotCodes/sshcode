@@ -279,7 +279,7 @@ function parseCodexRecord(parsed: unknown, state: CodexScanState): UsageRecord |
  * no tier was requested, which bills as standard, as do `default` and
  * `standard`. `fast` is accepted as an alias of `priority`.
  */
-function codexSpeed(serviceTier: unknown): UsageSpeed {
+export function codexSpeed(serviceTier: unknown): UsageSpeed {
   if (serviceTier === "priority" || serviceTier === "fast") return "fast";
   if (serviceTier === "ultrafast") return "ultrafast";
   return "standard";

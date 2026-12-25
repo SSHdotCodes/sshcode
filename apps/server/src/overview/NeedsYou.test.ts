@@ -99,15 +99,24 @@ const secretItem = (id: string, secretStatus: "pending" | "saved"): Orchestratio
   secretStatus,
 });
 
-const insertThread = (sql: SqlClient.SqlClient, id: string, payload: object = {}) =>
+const insertThread = (
+  sql: SqlClient.SqlClient,
+  id: string,
+  payload: object = {},
+  archivedAt: string | null = null,
+) =>
   sql`INSERT INTO orchestration_v2_projection_threads
-    (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
-    VALUES (${id}, 'project-a', 'Chat', 'codex', 'full-access', 'default', '2026-11-28T00:00:00.000Z', '2026-11-28T00:00:00.000Z', ${JSON.stringify(payload)})`;
+    (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, archived_at, payload_json)
+    VALUES (${id}, 'project-a', 'Chat', 'codex', 'full-access', 'default', '2026-11-28T00:00:00.000Z', '2026-11-28T00:00:00.000Z', ${archivedAt}, ${JSON.stringify(payload)})`;
 
-const insertRequest = (sql: SqlClient.SqlClient, value: OrchestrationV2RuntimeRequest) =>
+const insertRequest = (
+  sql: SqlClient.SqlClient,
+  value: OrchestrationV2RuntimeRequest,
+  thread: string = threadId,
+) =>
   sql`INSERT INTO orchestration_v2_projection_runtime_requests
     (runtime_request_id, thread_id, node_id, provider_turn_id, kind, status, created_at, payload_json)
-    VALUES (${value.id}, ${threadId}, ${value.nodeId}, NULL, ${value.kind}, ${value.status}, ${DateTime.formatIso(value.createdAt)}, ${encodeRequest(value)})`;
+    VALUES (${value.id}, ${thread}, ${value.nodeId}, NULL, ${value.kind}, ${value.status}, ${DateTime.formatIso(value.createdAt)}, ${encodeRequest(value)})`;
 
 const insertItem = (sql: SqlClient.SqlClient, item: OrchestrationV2TurnItem) =>
   sql`INSERT INTO orchestration_v2_projection_turn_items
@@ -200,6 +209,29 @@ it.layer(SqlitePersistence.layerMemory)("NeedsYou", (it) => {
       );
       assert.strictEqual(byKind.secret?.text, "Stripe key");
       assert.strictEqual(byKind.plan?.text, "Move to SQLite");
+    }),
+  );
+
+  it.effect("lists a new question however many old ones were never answered", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const ask = (id: string, thread: string, createdAt: DateTime.Utc) =>
+        insertRequest(sql, { ...request(id, "command"), createdAt }, thread);
+      yield* insertThread(sql, "chat-0-old");
+      for (let day = 0; day < 210; day += 1)
+        yield* ask(`old-${day}`, "chat-0-old", DateTime.subtract(at, { days: day + 1 }));
+      yield* insertThread(sql, "chat-1-put-away", {}, "2026-11-28T00:00:00.000Z");
+      yield* ask("put-away", "chat-1-put-away", at);
+      yield* insertThread(sql, "chat-2-new");
+      yield* ask("new", "chat-2-new", at);
+
+      const { items } = yield* (yield* NeedsYou.make)
+        .list({})
+        .pipe(Effect.provideService(NeedsYouTracker, makeNeedsYouTracker()));
+      const listed = items.map((item) => item.id);
+      assert.include(listed, "request:new");
+      assert.include(listed, "request:old-0");
+      assert.notInclude(listed, "request:put-away");
     }),
   );
 
@@ -314,9 +346,7 @@ it("keeps a question card's pictures, so Overview never offers blind answers", (
   };
   const row = NeedsYou.requestRow(threadId, request("pics", "user_input"), item);
   // The row crosses the wire as a snapshot; pictures must survive its schema.
-  const wire = decodeNeedsYouSnapshot(
-    encodeNeedsYouSnapshot({ items: row === null ? [] : [row] }),
-  );
+  const wire = decodeNeedsYouSnapshot(encodeNeedsYouSnapshot({ items: row === null ? [] : [row] }));
   const [listed] = wire.items[0]?.questions ?? [];
   assert.strictEqual(listed?.image?.name, "context.png");
   assert.deepStrictEqual(

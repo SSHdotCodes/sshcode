@@ -357,6 +357,31 @@ describe("decodeCommitsJson", () => {
     expect(commits.map((commit) => commit.oid)).toEqual(["aaa"]);
   });
 
+  it("reads the times of a server in another time zone as UTC", () => {
+    const item = expectSuccess(
+      decodeMergeRequestListJson(
+        listJson([
+          {
+            created_at: "2026-07-01T01:00:00.000+02:00",
+            updated_at: "2026-07-01T01:30:00.000+02:00",
+          },
+        ]),
+      ),
+    ).items[0];
+    expect(item).toMatchObject({
+      createdAt: "2026-06-30T23:00:00.000Z",
+      updatedAt: "2026-06-30T23:30:00.000Z",
+    });
+    const { comments } = expectSuccess(
+      decodeNotesJson(
+        JSON.stringify([
+          { id: 1, body: "Looks good", created_at: "2026-06-30T20:00:00.000-05:00" },
+        ]),
+      ),
+    );
+    expect(comments[0]?.createdAt).toBe("2026-07-01T01:00:00.000Z");
+  });
+
   it("falls back to the creation timestamp when there is no commit date", () => {
     const commits = expectSuccess(
       decodeCommitsJson(
@@ -373,7 +398,7 @@ describe("decodeCommitsJson", () => {
 
     expect(commits[0]).toMatchObject({
       oid: "aaa",
-      committedDate: "2026-07-01T00:00:00+08:00",
+      committedDate: "2026-06-30T16:00:00.000Z",
       authors: [{ login: "Ada Lovelace", name: "Ada Lovelace", avatarUrl: null }],
     });
   });
@@ -679,13 +704,13 @@ describe("decodeOwnAwardIdJson", () => {
   it("finds the reader's own award of that name, which is the one a removal deletes", () => {
     expect(
       expectSuccess(decodeOwnAwardIdJson(awards, { content: "thumbs-up", viewer: "bilal" })),
-    ).toBe(102);
+    ).toEqual({ id: 102, rawCount: 2 });
   });
 
   it("returns nothing where the reader has no award of that name", () => {
     expect(
       expectSuccess(decodeOwnAwardIdJson(awards, { content: "heart", viewer: "bilal" })),
-    ).toBeNull();
+    ).toEqual({ id: null, rawCount: 2 });
   });
 });
 

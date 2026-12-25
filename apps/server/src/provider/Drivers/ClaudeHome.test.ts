@@ -1,6 +1,7 @@
 import * as NodeOS from "node:os";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { isRefusedKey } from "@t3tools/shared/refusedKey";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -9,6 +10,7 @@ import * as Path from "effect/Path";
 import {
   claudeSignInCommand,
   claudeSignedOutMessage,
+  isClaudeSignedOutMessage,
   linkClaudeHomeToMain,
   makeClaudeCapabilitiesCacheKey,
   makeClaudeContinuationGroupKey,
@@ -97,6 +99,18 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
       expect(message).toContain(`CLAUDE_CONFIG_DIR set to "${configDir}"`);
       expect(message).not.toContain("CLAUDE_CONFIG_DIR=");
       expect(message).toContain("then send your message again");
+    });
+
+    it("asks for another key, not a login, on an account that runs on a key", () => {
+      const message = claudeSignedOutMessage({
+        configDir: "/synthetic/work",
+        cwd: "/synthetic",
+        usesKey: true,
+      });
+      expect(message).not.toContain("claude auth login");
+      expect(isRefusedKey(message)).toBe(true);
+      // Its chats still count as stopped by the sign-in.
+      expect(isClaudeSignedOutMessage(message)).toBe(true);
     });
 
     it("names the command that signs the instance's own Claude folder in again", () => {

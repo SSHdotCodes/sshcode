@@ -1,4 +1,5 @@
 import { retainedTerminalHistory } from "@t3tools/contracts";
+import { terminalModesAfter } from "@t3tools/shared/terminalModes";
 
 export interface TerminalOutputChunk {
   /** UTF-16 string offset within this generation and reset. */
@@ -9,6 +10,8 @@ export interface TerminalOutputChunk {
 
 export interface TerminalOutputState {
   readonly generation: number;
+  /** Sets the modes the program had switched on in the output ahead of `chunks`. */
+  readonly modes: string;
   readonly chunks: ReadonlyArray<TerminalOutputChunk>;
   readonly retainedBytes: number;
   readonly resetVersion: number;
@@ -52,6 +55,7 @@ const textDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 export const EMPTY_TERMINAL_OUTPUT_STATE = Object.freeze<TerminalOutputState>({
   generation: 0,
+  modes: "",
   chunks: Object.freeze([]),
   retainedBytes: 0,
   resetVersion: 0,
@@ -186,6 +190,7 @@ function appendOutput(
   if (maxBufferBytes <= 0) {
     return {
       generation: current.generation,
+      modes: terminalModesAfter(data, current.modes),
       chunks: [],
       retainedBytes: 0,
       resetVersion: current.resetVersion + 1,
@@ -198,6 +203,7 @@ function appendOutput(
     Math.min(DEFAULT_TERMINAL_CHUNK_BYTES, Math.max(1, maxBufferBytes)),
   );
 
+  let modes = current.modes;
   const chunks = [...current.chunks, ...appended.chunks];
   let retainedBytes = current.retainedBytes + appended.byteLength;
   let firstRetainedIndex = 0;
@@ -206,6 +212,10 @@ function appendOutput(
     const bytesToDrop = retainedBytes - maxBufferBytes;
     if (bytesToDrop < first.byteLength) {
       const trimmed = trimOutputChunkStart(first, bytesToDrop);
+      modes = terminalModesAfter(
+        first.data.slice(0, trimmed.startOffset - first.startOffset),
+        modes,
+      );
       retainedBytes -= first.byteLength - trimmed.byteLength;
       if (trimmed.byteLength > 0) {
         chunks[firstRetainedIndex] = trimmed;
@@ -214,6 +224,7 @@ function appendOutput(
       }
       break;
     }
+    modes = terminalModesAfter(first.data, modes);
     retainedBytes -= first.byteLength;
     firstRetainedIndex += 1;
   }
@@ -224,6 +235,7 @@ function appendOutput(
     const excessChunks = retainedChunks.length - MAX_TERMINAL_OUTPUT_CHUNKS;
     if (excessChunks > 0) {
       for (const chunk of retainedChunks.slice(0, excessChunks)) {
+        modes = terminalModesAfter(chunk.data, modes);
         retainedBytes -= chunk.byteLength;
       }
       retainedChunks = retainedChunks.slice(excessChunks);
@@ -232,6 +244,7 @@ function appendOutput(
 
   return {
     generation: current.generation,
+    modes,
     chunks: retainedChunks,
     retainedBytes,
     resetVersion: current.resetVersion,
@@ -252,6 +265,7 @@ function resetOutput(
   );
   return {
     generation: current.generation,
+    modes: terminalModesAfter(data.slice(0, data.length - retained.length)),
     chunks: reset.chunks,
     retainedBytes: reset.byteLength,
     resetVersion: current.resetVersion + 1,
@@ -259,8 +273,25 @@ function resetOutput(
   };
 }
 
+/** Drops what is shown. The program that printed it goes on, in the modes it has set. */
+function clearOutput(current: TerminalOutputState): TerminalOutputState {
+  return {
+    ...EMPTY_TERMINAL_OUTPUT_STATE,
+    generation: current.generation,
+    modes: terminalModesAfter(terminalOutputText(current)),
+    resetVersion: current.resetVersion + 1,
+  };
+}
+
+const LEAVE_FULL_SCREEN = "\u001b[?1049l";
+
+/**
+ * What draws the terminal anew. A full-screen program scrolls within the height the terminal had, which
+ * outlives it: without a word of its end, a taller terminal would show new output in so many rows only.
+ */
 export function terminalOutputText(output: TerminalOutputState): string {
-  return output.chunks.map((chunk) => chunk.data).join("");
+  const text = output.modes + output.chunks.map((chunk) => chunk.data).join("");
+  return text.replaceAll(LEAVE_FULL_SCREEN, `\u001b[r${LEAVE_FULL_SCREEN}`);
 }
 
 export function readTerminalOutputUpdate(
@@ -301,4 +332,4 @@ export function readTerminalOutputUpdate(
   };
 }
 
-export { appendOutput, resetOutput };
+export { appendOutput, clearOutput, resetOutput };

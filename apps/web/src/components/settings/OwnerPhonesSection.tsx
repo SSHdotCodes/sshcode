@@ -1,3 +1,4 @@
+import { usePrivateComputers } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import {
   AuthAccessReadScope,
@@ -7,6 +8,7 @@ import {
   type EnvironmentId,
   type OwnerPhoneRecord,
 } from "@t3tools/contracts";
+import { ENCRYPTED_ONLY_LABEL, encryptedOnlyDescription } from "@t3tools/client-runtime/connection";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -50,7 +52,10 @@ export function OwnerPhonesSections({
   readonly primaryEnvironment: OwnerPhonesEnvironment | null;
   readonly savedEnvironments: ReadonlyArray<OwnerPhonesEnvironment>;
 }) {
-  const environments = [...(primaryEnvironment ? [primaryEnvironment] : []), ...savedEnvironments];
+  const environments = usePrivateComputers([
+    ...(primaryEnvironment ? [primaryEnvironment] : []),
+    ...savedEnvironments,
+  ]);
   return environments
     .filter((environment) => environment.connection.phase === "connected")
     .map((environment) => (
@@ -229,17 +234,6 @@ export function OwnerPhonesSection({
   if (lacksAccess || (query.data === null && !hasLoadError)) return null;
 
   const impactItems = encryptedOnly ? formatEncryptedOnlyImpactItems(encryptedOnly.impact) : [];
-  const encryptedOnlyDescription =
-    encryptedOnly === null
-      ? ""
-      : encryptedOnly.state === "locked"
-        ? "This computer can't read its encryption keys, so it refuses connections from away."
-        : encryptedOnly.state === "on"
-          ? "On. Your phone keeps working. Unencrypted connections through T3's relay are refused."
-          : encryptedOnly.canEnable
-            ? "Turn on to refuse anyone who reaches this computer through T3's relay without your phone's encryption."
-            : "Open this computer on your phone once, then you can turn this on.";
-
   return (
     <>
       <SettingsSection title={`Your phones · ${label}`}>
@@ -330,10 +324,10 @@ export function OwnerPhonesSection({
               <div className={ITEM_ROW_CLASSNAME}>
                 <div className={ITEM_ROW_INNER_CLASSNAME}>
                   <div className="min-w-0 flex-1 space-y-1">
-                    <h3 className="text-sm font-medium text-foreground">
-                      Only allow encrypted connections from away
-                    </h3>
-                    <p className="text-xs text-muted-foreground">{encryptedOnlyDescription}</p>
+                    <h3 className="text-sm font-medium text-foreground">{ENCRYPTED_ONLY_LABEL}</h3>
+                    <p className="text-xs text-muted-foreground">
+                      {encryptedOnlyDescription(encryptedOnly)}
+                    </p>
                   </div>
                   <div className="flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end">
                     {encryptedOnly.state === "locked" ? (
@@ -347,7 +341,7 @@ export function OwnerPhonesSection({
                       </Button>
                     ) : (
                       <Switch
-                        aria-label="Only allow encrypted connections from away"
+                        aria-label={ENCRYPTED_ONLY_LABEL}
                         checked={encryptedOnly.state === "on"}
                         disabled={
                           !canChangeEncryptedOnly ||

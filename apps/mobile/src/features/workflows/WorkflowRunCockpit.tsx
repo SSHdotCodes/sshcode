@@ -15,7 +15,6 @@ import {
 import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_RUNTIME_MODE,
-  MessageId,
   type EnvironmentId,
   type ThreadId,
   type WorkflowRun,
@@ -28,8 +27,8 @@ import { KeyboardStickyView } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text, AppTextInput } from "../../components/AppText";
-import { uuidv4 } from "../../lib/uuid";
 import { useEnvironmentServerConfig } from "../../state/entities";
+import { sentMessageIds, useSendOnce } from "../../state/sendOnce";
 import { environmentThreadShells, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { STATUS_COLORS } from "./WorkflowCanvas";
@@ -261,26 +260,26 @@ function SteerField({
   );
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
+  const { sendOnce, edited } = useSendOnce();
   const submit = () => {
     const message = text.trim();
     if (!message || sending || disabled) return;
     setSending(true);
     onError(null);
-    void send({
-      environmentId,
-      input: {
-        threadId: agent.threadId,
-        message: {
-          messageId: MessageId.make(uuidv4()),
-          role: "user",
-          text: message,
-          attachments: [],
+    void sendOnce([environmentId, agent.threadId, message], (id) => {
+      const { commandId, messageId } = sentMessageIds(id);
+      return send({
+        environmentId,
+        input: {
+          commandId,
+          threadId: agent.threadId,
+          message: { messageId, role: "user", text: message, attachments: [] },
+          // Only a new thread reads these; a steer goes to the turn already running.
+          runtimeMode: shell?.runtimeMode ?? DEFAULT_RUNTIME_MODE,
+          interactionMode: shell?.interactionMode ?? DEFAULT_PROVIDER_INTERACTION_MODE,
+          dispatchMode: "steer",
         },
-        // Only a new thread reads these; a steer goes to the turn already running.
-        runtimeMode: shell?.runtimeMode ?? DEFAULT_RUNTIME_MODE,
-        interactionMode: shell?.interactionMode ?? DEFAULT_PROVIDER_INTERACTION_MODE,
-        dispatchMode: "steer",
-      },
+      });
     }).then((result) => {
       setSending(false);
       const failure = failureText(result, "The chat didn't take it.");
@@ -294,7 +293,10 @@ function SteerField({
         accessibilityLabel={`Steer ${agent.title}`}
         placeholder="Steer this agent…"
         value={text}
-        onChangeText={setText}
+        onChangeText={(next) => {
+          edited();
+          setText(next);
+        }}
         maxLength={4_000}
         editable={!disabled}
         returnKeyType="send"

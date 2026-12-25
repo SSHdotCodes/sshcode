@@ -4,6 +4,7 @@ import { useState } from "react";
 
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { serverEnvironment } from "../../state/server";
+import { toastCommandFailure } from "../../state/commandFailureToast";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -74,6 +75,7 @@ export function GitHubAccountSettings({
         },
       });
       if (result._tag === "Success") onSaved();
+      toastCommandFailure(result, "Could not save the GitHub account choice");
     } finally {
       setSaving(false);
     }

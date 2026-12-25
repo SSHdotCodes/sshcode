@@ -219,6 +219,6 @@ describe("mixed source control instructions", () => {
     // Template preferences still differ, but that is the templates row's
     // concern: the instructions editor is no longer a bulk draft.
     expect(button("Write custom instructions for all")).toBeUndefined();
-    expect(renderer!.root.findByType("textarea").props.defaultValue).toBe("Shared instructions");
+    expect(renderer!.root.findByType("textarea").props.value).toBe("Shared instructions");
   });
 });

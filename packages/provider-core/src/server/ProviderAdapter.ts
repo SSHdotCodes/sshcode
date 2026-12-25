@@ -581,6 +581,8 @@ export interface ProviderAdapterV2InterruptInput {
   readonly providerTurnId: ProviderTurnId;
   /** When true, the next `startTurn` may respawn the provider runtime (Grok Stop recovery). */
   readonly requestRuntimeRestart?: boolean;
+  /** The Stop also cancelled the runs that waited to show what the provider did on its own. */
+  readonly cancelsWakes?: boolean;
 }
 
 export interface ProviderAdapterV2RuntimeRequestResponseInput {
@@ -626,6 +628,11 @@ export interface ProviderAdapterV2RollbackThreadInput {
   readonly providerThread: OrchestrationV2ProviderThread;
   readonly target: ProviderAdapterV2RollbackTarget;
   readonly providerThreadTurns: ReadonlyArray<OrchestrationV2ProviderTurn>;
+  /**
+   * `injectHistory` wrote other agents' messages into the session for a discarded turn. They lie
+   * before that turn and go too: the next message brings along what still counts.
+   */
+  readonly dropsInjectedHistory?: boolean;
 }
 
 export interface ProviderAdapterV2ForkThreadInput {
@@ -829,6 +836,11 @@ export interface ProviderAdapterV2SessionRuntime {
    * resume the conversation, and SSHCode sees the background work it started.
    */
   readonly releaseOnNetworkChange?: Effect.Effect<boolean>;
+  /**
+   * Whether the program this process runs was deleted or replaced from outside. Set it only for a
+   * program that loads helpers from its own folder while it runs, and can resume a conversation.
+   */
+  readonly programReplaced?: Effect.Effect<boolean>;
   /** Confirm a tracked job's own process or CLI-owned schedule. Host liveness alone is insufficient. */
   readonly hasLiveBackgroundProcess?: Effect.Effect<boolean>;
   /** Idle diagnostics only. Keep job names and command text out of logs. */
@@ -848,10 +860,11 @@ export interface ProviderAdapterV2SessionRuntime {
    * Compaction thresholds are still discarded. Unknown transitions invalidate usage.
    */
   readonly canReuseContextUsage?: (previous: ModelSelection, next: ModelSelection) => boolean;
+  /** "unanswered": the agent said nothing in time and may still be in the mode before. */
   readonly setRuntimeMode?: (input: {
     readonly providerThreadId: ProviderThreadId;
     readonly runtimeMode: RuntimeMode;
-  }) => Effect.Effect<void, ProviderAdapterV2Error>;
+  }) => Effect.Effect<void | "unanswered", ProviderAdapterV2Error>;
   readonly ensureThread: (
     input: ProviderAdapterV2EnsureThreadInput,
   ) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterV2Error>;
@@ -862,6 +875,8 @@ export interface ProviderAdapterV2SessionRuntime {
     readonly threadId?: ThreadId;
     readonly modelSelection?: ModelSelection;
     readonly runtimePolicy?: ProviderAdapterV2RuntimePolicy;
+    /** While another program holds the session, go on in a full copy of it, under a new id. */
+    readonly copyWhenHeld?: boolean;
   }) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterV2Error>;
   /** Lowercase slash command names advertised for this native session. */
   readonly advertisedCommandNames?: (nativeThreadId: string) => ReadonlySet<string> | undefined;
@@ -994,6 +1009,11 @@ export interface ProviderAdapterV2SessionRuntime {
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly question: string;
     readonly history: ReadonlyArray<ProviderAdapterV2SideQuestionExchange>;
+    /** The provider's servers refused this question for now and the harness asks again. */
+    readonly onRetry?: (retry: {
+      readonly attempt: number;
+      readonly maxAttempts: number;
+    }) => Effect.Effect<void>;
   }) => Effect.Effect<Option.Option<ProviderAdapterV2SideQuestionAnswer>, ProviderAdapterV2Error>;
 }
 

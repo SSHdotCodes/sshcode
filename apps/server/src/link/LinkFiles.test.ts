@@ -417,7 +417,9 @@ describe("LinkFiles asking-side validation, formatting, clipping & error sentenc
     for (const code of ["denied", "not_found", "policy", "conflict"] as const) {
       expect(linkFileErrorMessage(code)).toBe("That file cannot be read over this link.");
     }
-    expect(linkFileErrorMessage("offline")).toBe("The other computer is offline.");
+    expect(linkFileErrorMessage("offline")).toBe(
+      "The other computer is offline. A message to its chat arrives when it is back.",
+    );
     expect(linkFileErrorMessage("binary")).toContain("binary");
     expect(linkFileErrorMessage("too_large")).toContain("too large");
     expect(linkFileErrorMessage("rate_limited")).toContain("Too many");

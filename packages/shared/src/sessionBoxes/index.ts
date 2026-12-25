@@ -12,7 +12,6 @@ export {
   type SessionBoxName,
 } from "./label.ts";
 export { sessionBoxActivity, commandActivity, type SessionBoxActivityInput } from "./activity.ts";
-export { sessionBoxAttention, replyTail } from "./attention.ts";
 export {
   needsYouScore,
   needsYouReason,

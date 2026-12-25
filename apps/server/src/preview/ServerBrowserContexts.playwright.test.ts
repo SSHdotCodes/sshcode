@@ -933,7 +933,7 @@ it.layer(NodeServices.layer)("ServerBrowserContexts sealed owner profiles (Playw
         yield* Effect.addFinalizer(() => Effect.promise(() => missingKeyPool.close()));
         yield* Effect.promise(() =>
           expect(missingKeyPool.contextFor("legacy-owner")).rejects.toThrow(
-            /Settings > Browser Profiles/,
+            /Settings > Browser & devices/,
           ),
         );
         expect(yield* fs.exists(sealedPath)).toBe(true);
@@ -944,3 +944,37 @@ it.layer(NodeServices.layer)("ServerBrowserContexts sealed owner profiles (Playw
     30_000,
   );
 });
+
+it.effect("a page opens a window for a click, not by itself", (ctx) =>
+  Effect.gen(function* () {
+    const executablePath = yield* requireChromiumExecutable(ctx);
+    if (!executablePath) return;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const temp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pw-popups-" });
+    const contexts = new ServerBrowserContexts({
+      profilesDir: path.join(temp, "profiles"),
+      executable: async () => executablePath,
+      env: testEnv,
+    });
+    yield* Effect.addFinalizer(() => Effect.promise(() => contexts.close()));
+    yield* Effect.promise(async () => {
+      const context = await contexts.contextFor(INCOGNITO_BROWSER_PROFILE_ID, "tab");
+      const page = await context.newPage();
+      await page.route("**/*", (route) =>
+        route.fulfill({
+          contentType: "text/html",
+          body: `<script>console.log([1, 2, 3].filter(() => open("about:blank")).length)</script>`,
+        }),
+      );
+      const opened = page.waitForEvent("console");
+      await page.goto("https://popups.example.test/");
+      expect((await opened).text()).toBe("0");
+      await page.setContent(`<button onclick="window.open('about:blank')">Open</button>`);
+      const popup = page.waitForEvent("popup");
+      await page.click("button");
+      await popup;
+      expect(context.pages()).toHaveLength(2);
+    });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

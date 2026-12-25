@@ -86,19 +86,25 @@ const fixture = Effect.fn("fixture")(function* (
   inspectError = false,
   installTool?: Parameters<typeof DeviceService.makeWithHosts>[3],
   onShutdown: Effect.Effect<void> = Effect.void,
+  onStart: Effect.Effect<void> = Effect.void,
 ) {
   const settings = yield* Ref.make(DEFAULT_SERVER_SETTINGS);
   const starts: string[] = [];
   const agentStarts: string[] = [];
   const agentStops: string[] = [];
   const requests: string[] = [];
+  const commands: string[] = [];
   let booted = false;
   let shutDown = false;
   const ready: DeviceHost.DeviceHostReady = {
     nodePath: process.execPath,
     hub: { origin: "http://device.test", token: Redacted.make("hub-token") },
     helpers: { serveSimAxSettings: null, serveSimCli: null },
-    run: () => Effect.succeed({ code: 0, stdout: "Pixel_API_35\n", stderr: "" }),
+    run: (command, args) =>
+      Effect.sync(() => {
+        commands.push([command, ...args].join(" "));
+        return { code: 0, stdout: "Pixel_API_35\n", stderr: "" };
+      }),
   };
   const host: DeviceHost.DeviceHost["Service"] = {
     ...(inspectError
@@ -128,6 +134,7 @@ const fixture = Effect.fn("fixture")(function* (
           return yield* runtimeFailure;
         starts.push("start");
         yield* onPhase("installing", "Updating device hub from 0.9.0 to 0.10.1…");
+        yield* onStart;
         return ready;
       }),
     ensureAgentReady: (onPhase) =>
@@ -234,7 +241,7 @@ const fixture = Effect.fn("fixture")(function* (
       ),
     ),
   );
-  return { service, starts, agentStarts, agentStops, requests, settings };
+  return { service, starts, agentStarts, agentStops, requests, commands, settings };
 });
 
 describe("device setup consent", () => {
@@ -354,6 +361,21 @@ describe("device setup consent", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("a running emulator is still used and closed by the name it was opened with", () =>
+    Effect.gen(function* () {
+      const { service, requests, commands } = yield* fixture();
+      yield* service.configure({ enabled: true });
+      const threadId = ThreadId.make("thread-1");
+      const deviceId = DeviceId.make("Pixel_API_35");
+      yield* service.open({ threadId, deviceId, platform: "android" });
+      yield* service.action({ type: "setAppearance", deviceId, value: "dark" });
+      expect(commands).toContain("adb -s emulator-5554 shell cmd uimode night yes");
+      yield* service.close({ threadId, deviceId, shutdown: true });
+      expect(requests.filter((url) => url.endsWith("/shutdown"))).toHaveLength(1);
+      expect((yield* service.state).sessions).toEqual([]);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("installs agent support only after the separate agent permission", () =>
     Effect.gen(function* () {
       const { service, agentStarts, agentStops, settings } = yield* fixture();
@@ -449,6 +471,96 @@ it.effect("publishes boot progress and does not restore sessions after support i
   }).pipe(Effect.scoped),
 );
 
+it.effect("device support can be turned off while a start hangs", () =>
+  Effect.gen(function* () {
+    const starting = yield* Deferred.make<void>();
+    const hang = Deferred.succeed(starting, undefined).pipe(Effect.andThen(Effect.never));
+    const { service, starts } = yield* fixture(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      hang,
+    );
+    const turningOn = yield* service.configure({ enabled: true }).pipe(Effect.forkChild);
+    yield* Deferred.await(starting);
+    const state = yield* service.configure({ enabled: false });
+    expect(state.hostStatus).toBe("disabled");
+    expect(starts.at(-1)).toBe("stop");
+    // The start that ended says nothing about a host that is off.
+    yield* Fiber.join(turningOn);
+    expect((yield* service.state).hostStatus).toBe("disabled");
+    expect((yield* service.state).hostStatuses).toEqual({});
+  }).pipe(Effect.scoped),
+);
+
+it.effect("turning device support off, given up while it waited, leaves it working", () =>
+  Effect.gen(function* () {
+    const starting = yield* Deferred.make<void>();
+    const finish = yield* Deferred.make<void>();
+    const { service } = yield* fixture(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      // Ending it takes a while.
+      Deferred.succeed(starting, undefined).pipe(
+        Effect.andThen(Deferred.await(finish)),
+        Effect.uninterruptible,
+        // A start never finishes in one step.
+        Effect.andThen(Effect.yieldNow),
+      ),
+    );
+    const turningOn = yield* service.configure({ enabled: true }).pipe(Effect.forkChild);
+    yield* Deferred.await(starting);
+    // The window that asked closes before its turn comes.
+    const turningOff = yield* service
+      .configure({ enabled: false })
+      .pipe(Effect.forkChild({ startImmediately: true }));
+    yield* Fiber.interrupt(turningOff);
+    yield* Deferred.succeed(finish, undefined);
+    yield* Fiber.join(turningOn);
+    // The start ended for it, so nothing is installing any more.
+    expect((yield* service.state).hostStatus).toBe("idle");
+    expect((yield* service.configure({ enabled: true })).hostStatus).toBe("ready");
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a change that waited behind turning device support off does not show it as on", () =>
+  Effect.gen(function* () {
+    const starting = yield* Deferred.make<void>();
+    const finish = yield* Deferred.make<void>();
+    const { service } = yield* fixture(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      Deferred.succeed(starting, undefined).pipe(Effect.andThen(Deferred.await(finish))),
+    );
+    const turningOn = yield* service.configure({ enabled: true }).pipe(Effect.forkChild);
+    yield* Deferred.await(starting);
+    const changes = yield* Effect.all(
+      [service.configure({ enabled: false }), service.configure({ onboardingCompleted: true })],
+      { concurrency: 2 },
+    ).pipe(Effect.forkChild({ startImmediately: true }));
+    yield* Deferred.succeed(finish, undefined);
+    yield* Fiber.join(changes);
+    yield* Fiber.join(turningOn);
+    const state = yield* service.state;
+    expect(state.hostStatus).toBe("disabled");
+    expect(state.onboardingCompleted).toBe(true);
+  }).pipe(Effect.scoped),
+);
+
 describe("device discovery after server restart", () => {
   it.effect("captures an explicit device before any client lists devices", () =>
     Effect.gen(function* () {
@@ -472,12 +584,12 @@ it.effect.each([
   {
     diagnostic: "Timed out spawning /private/user/command",
     reason: "timeout",
-    message: "did not become ready in time",
+    message: "was not ready in time",
   },
   {
     diagnostic: "Unexpected failure: secret-token",
     reason: "launch_failed",
-    message: "could not start",
+    message: "did not start",
   },
 ] as const)("normalizes boot failure: $reason", ({ diagnostic, message }) =>
   Effect.gen(function* () {
@@ -722,6 +834,76 @@ it.effect.each([
         ).toBe(true);
       }
     }).pipe(Effect.provide(ServerSettings.layerTest({ enableDeviceSupport: true })), Effect.scoped),
+);
+
+it.effect("a broken Android emulator tool does not hide the iPhones", () =>
+  Effect.gen(function* () {
+    let avds = { code: 0, stdout: "Pixel_API_35\n", stderr: "" };
+    const ready: DeviceHost.DeviceHostReady = {
+      nodePath: process.execPath,
+      hub: { origin: "http://device.test", token: Redacted.make("hub-token") },
+      helpers: { serveSimAxSettings: null, serveSimCli: null },
+      run: (command) =>
+        Effect.succeed(command === "emulator" ? avds : { code: 1, stdout: "", stderr: "" }),
+    };
+    const host: DeviceHost.DeviceHost["Service"] = {
+      id: LOCAL_DEVICE_HOST_ID,
+      summary: Effect.succeed({
+        id: LOCAL_DEVICE_HOST_ID,
+        kind: "local",
+        label: "Mac",
+        platforms: [
+          { platform: "ios", available: true },
+          { platform: "android", available: true },
+        ],
+        hubInstalled: true,
+        agentDeviceInstalled: false,
+      }),
+      platformAvailability: (platform) => Effect.succeed({ platform, available: true }),
+      ensureReady: () => Effect.succeed(ready),
+      ensureAgentReady: () => Effect.die("Agent access is not used in this test"),
+      current: Effect.succeed(ready),
+      stopAgent: Effect.void,
+      stop: Effect.void,
+    };
+    const iPhone = {
+      id: "UDID-1",
+      name: "iPhone",
+      platform: "ios",
+      version: "26",
+      booted: true,
+      physical: false,
+    };
+    const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]])).pipe(
+      Effect.provide(NodeCrypto.layer),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              Response.json({ simulators: [iPhone], emulators: [] }),
+            ),
+          ),
+        ),
+      ),
+    );
+    avds = { code: 134, stdout: "", stderr: "dyld: Library not loaded" };
+    const first = yield* service.list;
+    expect(first.devices.map((device) => device.name)).toEqual(["iPhone"]);
+    expect(first.hostStatusDetail).toContain("could not be listed (exit code 134)");
+    avds = { code: 0, stdout: "Pixel_API_35\n", stderr: "" };
+    const repaired = yield* service.list;
+    expect(repaired.devices.map((device) => device.name)).toEqual(["iPhone", "Pixel_API_35"]);
+    expect(repaired.hostStatusDetail).toBeUndefined();
+    // An emulator that is known stays usable while the tool is broken again.
+    avds = { code: 134, stdout: "", stderr: "dyld: Library not loaded" };
+    const again = yield* service.list;
+    expect(again.devices.map((device) => device.name).toSorted()).toEqual([
+      "Pixel_API_35",
+      "iPhone",
+    ]);
+  }).pipe(Effect.provide(ServerSettings.layerTest({ enableDeviceSupport: true })), Effect.scoped),
 );
 
 it.effect("retry keeps device and agent consent unchanged", () =>

@@ -66,6 +66,15 @@ function parseClaudeRecord(parsed: unknown): UsageRecord | null {
     messageId === null && requestId === null ? null : `${messageId ?? ""}:${requestId ?? ""}`;
 
   const cost = record["costUSD"];
+  const cacheCreationTokens = tokenCount(usageRecord["cache_creation_input_tokens"]);
+  const lifetimes = usageRecord["cache_creation"];
+  const hourCacheCreationTokens =
+    typeof lifetimes === "object" && lifetimes !== null
+      ? Math.min(
+          cacheCreationTokens,
+          tokenCount((lifetimes as Record<string, unknown>)["ephemeral_1h_input_tokens"]),
+        )
+      : 0;
 
   return {
     provider: "claude",
@@ -75,11 +84,13 @@ function parseClaudeRecord(parsed: unknown): UsageRecord | null {
     totals: {
       uncachedInputTokens: tokenCount(usageRecord["input_tokens"]),
       cachedInputTokens: tokenCount(usageRecord["cache_read_input_tokens"]),
-      cacheCreationTokens: tokenCount(usageRecord["cache_creation_input_tokens"]),
+      cacheCreationTokens,
       outputTokens: tokenCount(usageRecord["output_tokens"]),
       // Anthropic folds thinking tokens into output and does not break them out.
       reasoningTokens: 0,
     },
+    // On a subscription Claude Code caches for an hour, which lists above the five-minute price.
+    ...(hourCacheCreationTokens === 0 ? {} : { hourCacheCreationTokens }),
     reportedCostUsd: typeof cost === "number" && Number.isFinite(cost) ? cost : null,
     speed: usageRecord["speed"] === "fast" ? "fast" : "standard",
     dedupeKey,

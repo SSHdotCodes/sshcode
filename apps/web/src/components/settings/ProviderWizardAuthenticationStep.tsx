@@ -60,10 +60,10 @@ export function ProviderWizardAuthenticationStep({
               title="Account"
               description={
                 isDiscovering
-                  ? "Discovering sign-in methods…"
+                  ? "Looking up how to sign in…"
                   : (query.error ??
                     auth?.message ??
-                    "No in-app sign-in advertised. Follow the provider's docs to finish setup.")
+                    "You can't sign in from here. Follow the provider's docs to finish setup.")
               }
               control={
                 isDiscovering ? (

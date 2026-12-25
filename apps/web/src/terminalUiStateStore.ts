@@ -6,7 +6,9 @@
  */
 
 import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { KnownTerminalSession } from "@t3tools/client-runtime/state/terminal";
 import { type ScopedThreadRef } from "@t3tools/contracts";
+import { useEffect, useRef } from "react";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { windowLayoutStorage } from "./lib/storage";
@@ -402,6 +404,21 @@ function setThreadActiveTerminal(
   };
 }
 
+/** The pane beside a closed one, so the split in view stays in view. */
+function paneBesideClosed(
+  terminalGroups: ThreadTerminalGroup[],
+  closedTerminalId: string,
+  openTerminalIds: readonly string[],
+): string | undefined {
+  const paneIds =
+    terminalGroups.find((group) => group.terminalIds.includes(closedTerminalId))?.terminalIds ?? [];
+  const closedIndex = paneIds.indexOf(closedTerminalId);
+  const isOpen = (terminalId: string) => openTerminalIds.includes(terminalId);
+  return (
+    paneIds.slice(closedIndex + 1).find(isOpen) ?? paneIds.slice(0, closedIndex).findLast(isOpen)
+  );
+}
+
 function closeThreadTerminal(
   state: ThreadTerminalUiState,
   terminalId: string,
@@ -413,13 +430,17 @@ function closeThreadTerminal(
 
   const remainingTerminalIds = normalized.terminalIds.filter((id) => id !== terminalId);
   if (remainingTerminalIds.length === 0) {
-    return createDefaultThreadTerminalUiState();
+    return {
+      ...createDefaultThreadTerminalUiState(),
+      terminalHeight: normalized.terminalHeight,
+    };
   }
 
   const closedTerminalIndex = normalized.terminalIds.indexOf(terminalId);
   const nextActiveTerminalId =
     normalized.activeTerminalId === terminalId
-      ? (remainingTerminalIds[Math.min(closedTerminalIndex, remainingTerminalIds.length - 1)] ??
+      ? (paneBesideClosed(normalized.terminalGroups, terminalId, remainingTerminalIds) ??
+        remainingTerminalIds[Math.min(closedTerminalIndex, remainingTerminalIds.length - 1)] ??
         remainingTerminalIds[0] ??
         "")
       : normalized.activeTerminalId;
@@ -458,7 +479,9 @@ function reconcileThreadTerminalSessionIds(
 
   const nextActiveTerminalId = nextIds.includes(normalized.activeTerminalId)
     ? normalized.activeTerminalId
-    : (nextIds[0] ?? "");
+    : (paneBesideClosed(normalized.terminalGroups, normalized.activeTerminalId, nextIds) ??
+      nextIds[0] ??
+      "");
 
   const terminalGroups = normalizeTerminalGroups(normalized.terminalGroups, nextIds);
   const activeGroupIdFromTerminal =
@@ -558,7 +581,7 @@ function removeRecordEntry<T>(record: Record<string, T>, key: string): Record<st
 
 interface TerminalUiStateStoreState {
   terminalUiStateByThreadKey: Record<string, ThreadTerminalUiState>;
-  /** Closed ids hidden from stale server metadata until that id is explicitly opened again. */
+  /** Closed ids hidden from stale server metadata until the server has dropped them too. */
   suppressedTerminalIdsByThreadKey: Record<string, string[]>;
   setTerminalOpen: (threadRef: ScopedThreadRef, open: boolean) => void;
   setTerminalHeight: (threadRef: ScopedThreadRef, height: number) => void;
@@ -573,9 +596,8 @@ interface TerminalUiStateStoreState {
   setActiveTerminal: (threadRef: ScopedThreadRef, terminalId: string) => void;
   closeTerminal: (threadRef: ScopedThreadRef, terminalId: string) => void;
   reconcileTerminalIds: (threadRef: ScopedThreadRef, nextIds: string[]) => void;
+  forgetClosedTerminalIds: (threadRef: ScopedThreadRef, endedIds: readonly string[]) => void;
   clearTerminalUiState: (threadRef: ScopedThreadRef) => void;
-  removeTerminalUiState: (threadRef: ScopedThreadRef) => void;
-  removeOrphanedTerminalUiStates: (activeThreadKeys: Set<string>) => void;
 }
 
 export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
@@ -700,6 +722,17 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
             }
             return reconcileThreadTerminalSessionIds(state, openIds);
           }),
+        forgetClosedTerminalIds: (threadRef, endedIds) =>
+          set((state) => {
+            const suppressedTerminalIdsByThreadKey = endedIds.reduce(
+              (suppressed, terminalId) =>
+                updateSuppressedTerminalId(suppressed, threadRef, terminalId, false),
+              state.suppressedTerminalIdsByThreadKey,
+            );
+            return suppressedTerminalIdsByThreadKey === state.suppressedTerminalIdsByThreadKey
+              ? state
+              : { suppressedTerminalIdsByThreadKey };
+          }),
         clearTerminalUiState: (threadRef) =>
           set((state) => {
             const threadKey = terminalThreadKey(threadRef);
@@ -724,50 +757,6 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
               ),
             };
           }),
-        removeTerminalUiState: (threadRef) =>
-          set((state) => {
-            const threadKey = terminalThreadKey(threadRef);
-            const hadTerminalUiState = state.terminalUiStateByThreadKey[threadKey] !== undefined;
-            const hadSuppressedTerminalIds =
-              state.suppressedTerminalIdsByThreadKey[threadKey] !== undefined;
-            if (!hadTerminalUiState && !hadSuppressedTerminalIds) {
-              return state;
-            }
-            return {
-              terminalUiStateByThreadKey: removeRecordEntry(
-                state.terminalUiStateByThreadKey,
-                threadKey,
-              ),
-              suppressedTerminalIdsByThreadKey: removeRecordEntry(
-                state.suppressedTerminalIdsByThreadKey,
-                threadKey,
-              ),
-            };
-          }),
-        removeOrphanedTerminalUiStates: (activeThreadKeys) =>
-          set((state) => {
-            const orphanedIds = new Set(
-              [
-                ...Object.keys(state.terminalUiStateByThreadKey),
-                ...Object.keys(state.suppressedTerminalIdsByThreadKey),
-              ].filter((key) => !activeThreadKeys.has(key)),
-            );
-            if (orphanedIds.size === 0) {
-              return state;
-            }
-            const nextTerminalUiStateByThreadKey = { ...state.terminalUiStateByThreadKey };
-            const nextSuppressedTerminalIdsByThreadKey = {
-              ...state.suppressedTerminalIdsByThreadKey,
-            };
-            for (const id of orphanedIds) {
-              delete nextTerminalUiStateByThreadKey[id];
-              delete nextSuppressedTerminalIdsByThreadKey[id];
-            }
-            return {
-              terminalUiStateByThreadKey: nextTerminalUiStateByThreadKey,
-              suppressedTerminalIdsByThreadKey: nextSuppressedTerminalIdsByThreadKey,
-            };
-          }),
       };
     },
     {
@@ -781,3 +770,104 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
     },
   ),
 );
+
+/**
+ * Lets a terminal opened on another device show here when it got the number of one closed here.
+ * Pass every terminal the server lists for the chat, or null while that is not known.
+ */
+export function useForgetClosedTerminalIds(
+  threadRef: ScopedThreadRef | null,
+  listedIds: readonly string[] | null,
+): void {
+  const forgetClosedTerminalIds = useTerminalUiStateStore((state) => state.forgetClosedTerminalIds);
+  const previousRef = useRef<{ threadKey: string; listedIds: readonly string[] } | null>(null);
+  useEffect(() => {
+    if (threadRef === null || listedIds === null) return;
+    const threadKey = terminalThreadKey(threadRef);
+    const previous = previousRef.current;
+    previousRef.current = { threadKey, listedIds };
+    // Only an id that was listed and is gone has ended. One closed right after it was opened
+    // is not listed yet and still arrives from the older state.
+    if (previous?.threadKey !== threadKey) return;
+    const endedIds = previous.listedIds.filter((terminalId) => !listedIds.includes(terminalId));
+    if (endedIds.length > 0) forgetClosedTerminalIds(threadRef, endedIds);
+  }, [forgetClosedTerminalIds, listedIds, threadRef]);
+}
+
+/** Same terminal ids (order ignored) — avoids reconcile when only server session ordering differs. */
+function terminalIdListsEqual(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) {
+    return false;
+  }
+  if (left.length === 0) {
+    return true;
+  }
+  const sortedLeft = left.toSorted((a, b) => a.localeCompare(b));
+  const sortedRight = right.toSorted((a, b) => a.localeCompare(b));
+  for (let index = 0; index < sortedLeft.length; index += 1) {
+    if (sortedLeft[index] !== sortedRight[index]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Server knows about fewer sessions than the client, but every server id still exists locally.
+ * Typical right after `terminal.open`: known-session list lags; reconciling would drop the new id
+ * and later re-add it as a separate group (no split layout).
+ */
+function serverTerminalIdsStrictSubsetOfClient(
+  serverIds: readonly string[],
+  clientIds: readonly string[],
+): boolean {
+  if (serverIds.length >= clientIds.length || clientIds.length === 0) {
+    return false;
+  }
+  const clientSet = new Set(clientIds);
+  for (const id of serverIds) {
+    if (!clientSet.has(id)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Takes over the terminals the server lists for the chat, `sessions`, as tabs. After a restart the
+ * server lists only what was opened since, by this window or another device, so a tab here goes
+ * only once the server was seen to end its terminal, or when the side panel shows it.
+ */
+export function useReconcileTerminalIds(
+  threadRef: ScopedThreadRef,
+  sessions: ReadonlyArray<KnownTerminalSession>,
+  tabIds: readonly string[],
+  panelIds: ReadonlySet<string>,
+): void {
+  const reconcileTerminalIds = useTerminalUiStateStore((state) => state.reconcileTerminalIds);
+  const threadKey = terminalThreadKey(threadRef);
+  const seenRef = useRef({ threadKey, sessions, endedIds: new Set<string>() });
+  useEffect(() => {
+    if (seenRef.current.threadKey !== threadKey)
+      seenRef.current = { threadKey, sessions, endedIds: new Set() };
+    const seen = seenRef.current;
+    const listed = new Map(sessions.map((session) => [session.target.terminalId, session]));
+    // Taking one off the list leaves the others as they were; a restarted server sends all anew.
+    const sameServer = seen.sessions.some(
+      (session) => listed.get(session.target.terminalId)?.state.summary === session.state.summary,
+    );
+    for (const { target } of seen.sessions) {
+      if (sameServer && !listed.has(target.terminalId)) seen.endedIds.add(target.terminalId);
+    }
+    for (const id of listed.keys()) seen.endedIds.delete(id);
+    seen.sessions = sessions;
+
+    const serverIds = [...listed.keys()];
+    if (terminalIdListsEqual(serverIds, tabIds)) return;
+    if (serverTerminalIdsStrictSubsetOfClient(serverIds, tabIds)) return;
+    reconcileTerminalIds(threadRef, [
+      ...serverIds,
+      ...tabIds.filter((id) => !listed.has(id) && !seen.endedIds.has(id) && !panelIds.has(id)),
+    ]);
+  }, [panelIds, reconcileTerminalIds, sessions, tabIds, threadKey, threadRef]);
+}

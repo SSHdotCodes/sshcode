@@ -3,6 +3,7 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   type EnvironmentId as EnvironmentIdType,
   type OrchestrationV2ThreadDetailSnapshot,
+  type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadStreamItem,
   type ThreadId as ThreadIdType,
@@ -31,6 +32,7 @@ import * as EnvironmentRegistry from "../connection/registry.ts";
 import { connectionProjectionPhase, type PreparedConnection } from "../connection/model.ts";
 import { addressAuthenticatesByTlsDnsName } from "../connection/routes.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import { failureMessage } from "../errors/plainFailure.ts";
 import * as ConnectionWakeups from "../connection/wakeups.ts";
 import * as Persistence from "../platform/persistence.ts";
 import { runCachePersistence } from "./cachePersistence.ts";
@@ -87,17 +89,11 @@ function statusWithoutLiveData(
 }
 
 function formatThreadError(cause: Cause.Cause<unknown>): string {
-  const error = Cause.squash(cause);
-  return error instanceof Error && error.message.trim().length > 0
-    ? error.message
-    : "Could not synchronize the thread.";
+  return failureMessage(Cause.squash(cause), "Could not load the chat.");
 }
 
 function formatHistoryError(error: unknown): string {
-  if (error instanceof Error && error.message.trim().length > 0) {
-    return error.message;
-  }
-  return "Could not load earlier activity.";
+  return failureMessage(error, "Could not load earlier activity.");
 }
 
 function historyMetaFromCachedSnapshot(
@@ -296,6 +292,8 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
               Effect.as(Option.none<OrchestrationV2ThreadDetailSnapshot>()),
             ),
           ),
+          // Earlier versions kept a deleted chat when its server sent it whole.
+          Effect.map(Option.filter(({ projection }) => projection.thread.deletedAt === null)),
         )
       : Option.none<OrchestrationV2ThreadDetailSnapshot>();
   if (retained === undefined) {
@@ -362,6 +360,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     snapshot: OrchestrationV2ThreadDetailSnapshot,
   ) {
     if (resumeCache !== undefined && resumeCache.owner !== owner) return;
+    if (supervisor.isRemoved?.() === true) return;
     // A deletion can arrive while an older snapshot waits in the persistence queue.
     if (committed.state.status === "deleted") return;
     if (
@@ -534,6 +533,8 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       history: patch(current.history),
     }));
 
+  // A server sends the delete event only for two days. Later it answers with the
+  // whole chat, whose `deletedAt` says the same.
   const setDeleted = Effect.fn("EnvironmentThreadState.setDeleted")(function* (
     cause: "event" | "miss",
   ) {
@@ -568,6 +569,31 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     OrchestrationV2ThreadStreamItem,
     { kind: "event" | "unknown-event" }
   >;
+  // Updates left out because their rows are above the loaded part, kept while a page of those
+  // rows is on its way: it can have been read before them.
+  let missedByPage: Map<string, EventItem> | undefined;
+  let pagesLoading = 0;
+  const mergePage = (
+    current: OrchestrationV2ThreadProjection,
+    history: ThreadHistoryMeta,
+    page: OrchestrationV2ThreadHistoryPage,
+  ) => {
+    const merged = mergeOlderHistoryIntoProjection(current, page.items, page.checkpoints);
+    if (missedByPage === undefined || missedByPage.size === 0) return merged;
+    // A row that was here before the page has had its updates.
+    const known = new Set<string>(current.turnItems.map((item) => item.id));
+    let next = merged;
+    for (const [itemId, { sequence, event }] of missedByPage) {
+      if (sequence <= page.snapshotSequence || known.has(itemId)) continue;
+      next =
+        applyOrchestrationV2ProjectionEvent(next, event, {
+          partialTimeline: true,
+          latestLocalTurnOrdinal: history.latestLocalTurnOrdinal,
+        }) ?? next;
+    }
+    return next === merged ? merged : { ...next, updatedAt: merged.updatedAt };
+  };
+
   const applyEventsLocked = Effect.fn("EnvironmentThreadState.applyEventsLocked")(function* (
     items: ReadonlyArray<SequencedItem>,
   ) {
@@ -640,6 +666,9 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       // reference (e.g. dropped old partial-timeline turn-item). Do not clear
       // stream error/status or enqueue persistence.
       if (next === null || next === current.data.value) {
+        if (item.event.type === "turn-item.updated") {
+          missedByPage?.set(item.event.payload.id, item);
+        }
         return [{ _tag: "noop" }, current];
       }
       if (loadMarksEnabled() && item.event.type === "message.updated") {
@@ -755,6 +784,10 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     }
 
     if (item.kind === "snapshot") {
+      if (item.projection.thread.deletedAt !== null) {
+        yield* setDeleted("event");
+        return;
+      }
       yield* SubscriptionRef.set(lastSequence, item.snapshotSequence);
       const hasProgressiveHistory =
         item.historyCursor !== undefined ||
@@ -850,6 +883,8 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     // Capture the cursor that initiated this request. Completions/failures must
     // no-op if a socket or new bounded snapshot replaced progressive meta mid-flight.
     const requestCursor = current.history.historyCursor;
+    missedByPage ??= new Map();
+    pagesLoading += 1;
     yield* patchHistoryMeta((history) =>
       isActiveHistoryRequestCursor(requestCursor, history)
         ? { ...history, loading: true, error: null }
@@ -897,7 +932,6 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           return yield* failLoad(formatHistoryError(pageResult.failure));
         const page = pageResult.success;
         const complete = view === undefined;
-        const waiting = yield* Ref.get(awaitingCompletion);
         // Both stages merge against live state under the same lock. Only the
         // complete page advances the cursor and releases the loading indicator.
         const result = yield* applyLock.withPermits(1)(
@@ -917,8 +951,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
                 { _tag: "loaded" },
                 {
                   ...latest,
-                  data: Option.some(mergeOlderHistoryIntoProjection(latest.data.value, page.items)),
-                  status: complete && waiting ? "synchronizing" : latest.status,
+                  data: Option.some(mergePage(latest.data.value, latest.history, page)),
                   history: complete
                     ? applyHistoryPageMeta(latest.history, page)
                     : { ...latest.history, expanded: true },
@@ -941,6 +974,13 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           ...latest,
           history: clearActiveHistoryLoading(requestCursor, latest.history),
         })),
+      ),
+      Effect.ensuring(
+        Effect.sync(() => {
+          // A page asked for before the chat was reset can end while a newer one still loads.
+          pagesLoading -= 1;
+          if (pagesLoading === 0) missedByPage = undefined;
+        }),
       ),
     );
   });
@@ -1017,10 +1057,27 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     // Clear its diagnostic only when this subscription actually tries again.
     yield* SubscriptionRef.update(state, (current) =>
       current.status === "deleted"
-        ? current
+        ? // A chat the server did not have is asked for again: its last failure is no longer true.
+          Option.isNone(current.error)
+          ? current
+          : { ...current, error: Option.none() }
         : { ...current, status: "synchronizing" as const, error: Option.none() },
     );
   });
+
+  // A replacement connection is asked while the old one is still in use, so the
+  // old one's failure can come after that. It is no longer true once this one answers.
+  const dropOldFailure = SubscriptionRef.get(state).pipe(
+    Effect.flatMap(({ error }) =>
+      Option.isNone(error)
+        ? Effect.void
+        : SubscriptionRef.update(state, (current) => ({
+            ...current,
+            status: current.status === "deleted" ? current.status : ("synchronizing" as const),
+            error: Option.none(),
+          })),
+    ),
+  );
 
   yield* markSynchronizing;
   markLoad("thread.session.wait", markDetail());
@@ -1106,15 +1163,21 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           }
           const supportsCompletionMarker =
             configResult.success.threadResumeCompletionMarker === true;
+          // The live session may have loaded the chat in the meantime: then resume from there.
+          current = yield* SubscriptionRef.get(state);
+          const canResume =
+            Option.isSome(current.data) && !hasPendingUserInputWithoutItem(current.data.value);
+          const sequence = yield* SubscriptionRef.get(lastSequence);
           const acceptBoundedSnapshot = yield* Ref.get(acceptsBoundedSocketSnapshots);
           markLoad("thread.subscribe", {
             ...attemptDetail,
-            resume: false,
-            sequence: yield* SubscriptionRef.get(lastSequence),
+            resume: canResume,
+            sequence,
             completionMarker: supportsCompletionMarker,
           });
           return {
             threadId,
+            ...(canResume ? { afterSequence: sequence } : {}),
             ...(supportsCompletionMarker ? { requestCompletionMarker: true as const } : {}),
             ...(acceptBoundedSnapshot
               ? {
@@ -1288,6 +1351,10 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
               if (!(yield* isSessionStillActive)) {
                 return yield* Effect.never;
               }
+              if (httpResult.snapshot.projection.thread.deletedAt !== null) {
+                yield* applyLock.withPermits(1)(setDeleted("event"));
+                return yield* Effect.never;
+              }
               if (canLoadHistory && httpResult.history !== undefined) {
                 yield* Ref.set(acceptsBoundedSocketSnapshots, true);
               }
@@ -1366,10 +1433,11 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           acceptTextAppends: true as const,
         };
       }),
-      (_session, stream) => restoreThreadTextAppends(stream),
+      (_session, stream) =>
+        restoreThreadTextAppends(stream).pipe(Stream.onFirst(() => dropOldFailure)),
       {
         onSubscribe: () => markLoad("thread.stream.start", markDetail()),
-        onDefect: () => setStreamError("Could not synchronize the thread."),
+        onDefect: () => setStreamError("Could not load the chat."),
         onExpectedFailure: (cause) => setStreamError(formatThreadError(cause)),
         retryExpectedFailureAfter: THREAD_SUBSCRIPTION_RETRY_DELAY,
         resubscribe: foregroundResubscriptions,
@@ -1392,7 +1460,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
               environmentId,
               threadId,
             }).pipe(
-              Effect.andThen(setStreamError("Could not synchronize the thread.")),
+              Effect.andThen(setStreamError("Could not load the chat.")),
               Effect.andThen(Clock.currentTimeMillis),
               Effect.flatMap((now) => {
                 // Only a quiet spell resets the backoff. A snapshot that applies and

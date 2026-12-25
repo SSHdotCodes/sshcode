@@ -1,6 +1,8 @@
+import { shouldShowPlanFollowUpPrompt } from "@t3tools/client-runtime/state/proposed-plan";
 import { replaceVisibleTurnItem } from "@t3tools/client-runtime/state/orchestration-v2-projection";
 import {
   deriveTimelineWorking,
+  isOnlySending,
   findRecordedWorktreeSetup,
   resolveVisibleWorktreeSetup,
 } from "./ChatView.logic";
@@ -9,6 +11,7 @@ import {
   recallCheckoutIsRepo,
   rememberCheckoutIsRepo,
   threadShellHasStarted,
+  threadStatusLineKind,
 } from "./ChatView.logic";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
@@ -33,8 +36,9 @@ import {
 } from "@t3tools/contracts";
 import type { CodexArtifactTemplate } from "@t3tools/shared/codexArtifactTemplates";
 import * as DateTime from "effect/DateTime";
+import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
-import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { Atom, AsyncResult } from "effect/reactivity";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentThreadDetails } from "../state/threads";
@@ -100,7 +104,6 @@ import {
   resolveSendEnvMode,
   startNewThreadForProject,
   shouldShowBranchMismatchBanner,
-  shouldShowPlanFollowUpPrompt,
   shouldWriteThreadErrorToCurrentServerThread,
   completeQueuedEditSave,
   waitForRevertedMessage,
@@ -161,6 +164,24 @@ const readySession = {
   lastError: null,
   updatedAt: "2026-03-29T00:00:10.000Z",
 };
+
+describe("isOnlySending", () => {
+  const sending = {
+    phase: "ready" as const,
+    isSendBusy: true,
+    isCompacting: false,
+    runlessWorkStartedAt: null,
+  };
+
+  it("tells a message that has not arrived from an agent at work", () => {
+    expect(isOnlySending(sending)).toBe(true);
+    // Confirmed: the agent has it.
+    expect(isOnlySending({ ...sending, isSendBusy: false })).toBe(false);
+    // Sent into a running turn: the agent works on, whatever happens to this message.
+    expect(isOnlySending({ ...sending, phase: "running" })).toBe(false);
+    expect(isOnlySending({ ...sending, runlessWorkStartedAt: "2026-12-24T10:00:00Z" })).toBe(false);
+  });
+});
 
 describe("deriveTimelineWorking", () => {
   it.each(["preparing", "starting", "queued"] as const)(
@@ -667,6 +688,27 @@ describe("hasServerAcknowledgedLocalDispatch", () => {
     );
   });
 
+  it("lets a send go once the server took it and the chat list names its run", () => {
+    const messageId = MessageId.make("mine");
+    const localDispatch = createLocalDispatchSnapshot(makeThread({ latestRun: completedTurn }), {
+      messageId,
+    });
+    const acknowledged = (accepted: boolean, runId: string) =>
+      hasServerAcknowledgedLocalDispatch({
+        localDispatch: accepted ? { ...localDispatch, accepted: true } : localDispatch,
+        phase: "ready",
+        latestRun: { ...completedTurn, runId: RunId.make(runId) },
+        runtime: null,
+        hasPendingApproval: false,
+        hasPendingUserInput: false,
+        threadError: null,
+      });
+    expect(acknowledged(true, completedTurn.runId)).toBe(false);
+    expect(acknowledged(true, "turn-2")).toBe(true);
+    // Before the server took it, another run says nothing about this message.
+    expect(acknowledged(false, "turn-2")).toBe(false);
+  });
+
   it("does not acknowledge unchanged server state", () => {
     const localDispatch = createLocalDispatchSnapshot(
       makeThread({ latestRun: completedTurn, runtime: readySession }),
@@ -1124,7 +1166,7 @@ describe("deriveServerAcknowledgedUserMessageIds", () => {
     expect(
       deriveServerAcknowledgedUserMessageIds({
         visibleTurnItems: [],
-        runs: [{ status, userMessageId: messageId }],
+        runs: [{ id: runId, ordinal: 1, status, userMessageId: messageId }],
         messages: [{ id: messageId, role: "user" }],
       }).has(messageId),
     ).toBe(false);
@@ -2517,11 +2559,22 @@ describe("worktree setup visibility", () => {
       runStatus: NonNullable<Thread["latestRun"]>["status"] | undefined,
       latest: WorktreeSetupSnapshot | null,
       held: WorktreeSetupSnapshot | null = null,
-    ) => resolveWorktreeSetupProgress({ threadId, localPreparing, runStatus, latest, held });
+      hasWorktree = true,
+    ) =>
+      resolveWorktreeSetupProgress({
+        threadId,
+        localPreparing,
+        runStatus,
+        hasWorktree,
+        latest,
+        held,
+      });
 
     // The local send, its durable acknowledgement, and the stream arrive separately.
     expect(progress(true, undefined, null).isPreparingWorktree).toBe(true);
     expect(progress(false, "preparing", null).isPreparingWorktree).toBe(true);
+    // A chat without a worktree is preparing for a moment too, and sets none up.
+    expect(progress(false, "preparing", null, null, false).isPreparingWorktree).toBe(false);
     expect(progress(false, "preparing", base).snapshot).toBe(base);
     // Releasing the prepared run precedes the tracker marking the agent started.
     expect(progress(false, "starting", base).isPreparingWorktree).toBe(true);
@@ -2610,6 +2663,7 @@ describe("worktree setup visibility", () => {
         threadId,
         localPreparing: false,
         runStatus: "running",
+        hasWorktree: true,
         latest: retry,
         held: failed,
       }).snapshot,
@@ -2623,6 +2677,7 @@ describe("worktree setup visibility", () => {
         threadId,
         localPreparing: false,
         runStatus: "running",
+        hasWorktree: true,
         latest,
         held,
       });
@@ -2641,6 +2696,7 @@ describe("worktree setup visibility", () => {
           threadId,
           localPreparing: false,
           runStatus: "failed",
+          hasWorktree: true,
           latest: snapshot,
           held: base,
         }),
@@ -2781,6 +2837,17 @@ describe("waitForRevertedMessage", () => {
   const threadRef = { environmentId: EnvironmentId.make("env-1"), threadId: ThreadId.make("t") };
   const messageId = MessageId.make("message-2");
   const requestId = CommandId.make("rollback-1");
+  const accepted = async () => AsyncResult.success({ sequence: 1 });
+  const late = vi.fn();
+
+  /** The computer took the message out of the chat. */
+  const takeBack = ({ state, projection }: ReturnType<typeof projectionAtom>) =>
+    appAtomRegistry.set(state, {
+      data: Option.some({
+        ...projection,
+        runs: [{ id: RunId.make("run-2"), ordinal: 2, status: "rolled_back" }] as never,
+      }),
+    });
 
   function projectionAtom() {
     const base = makeThreadProjectionFixture();
@@ -2806,11 +2873,82 @@ describe("waitForRevertedMessage", () => {
     return { state, projection };
   }
 
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => {
+    vi.restoreAllMocks();
+    late.mockClear();
+  });
+
+  it("resolves when only the answer was lost and the message is gone", async () => {
+    const chat = projectionAtom();
+    const waiting = waitForRevertedMessage(
+      threadRef,
+      messageId,
+      1,
+      requestId,
+      async () => {
+        takeBack(chat);
+        return AsyncResult.failure(Cause.interrupt());
+      },
+      late,
+    );
+    await expect(waiting).resolves.toBeUndefined();
+    expect(late).not.toHaveBeenCalled();
+  });
+
+  it("tells when the message goes after the answer was lost, once, also after a second try", async () => {
+    const chat = projectionAtom();
+    const lost = async () => AsyncResult.failure(Cause.interrupt());
+    const first = vi.fn();
+    await expect(
+      waitForRevertedMessage(threadRef, messageId, 1, requestId, lost, first),
+    ).rejects.toThrow("The connection dropped. Try again.");
+    await expect(
+      waitForRevertedMessage(
+        threadRef,
+        messageId,
+        1,
+        CommandId.make("rollback-2"),
+        async () => AsyncResult.failure(Cause.fail(new Error("The chat is going back already."))),
+        late,
+      ),
+    ).rejects.toThrow("The chat is going back already.");
+    takeBack(chat);
+    takeBack(chat);
+    expect(first).not.toHaveBeenCalled();
+    expect(late).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells when the message goes after the wait ran out", async () => {
+    vi.useFakeTimers();
+    const chat = projectionAtom();
+    const waiting = waitForRevertedMessage(threadRef, messageId, 1, requestId, accepted, late, 50);
+    const settled = expect(waiting).rejects.toThrow("Timed out waiting for the chat to rewind.");
+    await vi.advanceTimersByTimeAsync(50);
+    await settled;
+    vi.useRealTimers();
+    takeBack(chat);
+    expect(late).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets go of a rewind the computer refused", async () => {
+    const chat = projectionAtom();
+    await expect(
+      waitForRevertedMessage(
+        threadRef,
+        messageId,
+        1,
+        requestId,
+        async () => AsyncResult.failure(Cause.fail(new Error("No checkpoint"))),
+        late,
+      ),
+    ).rejects.toThrow("No checkpoint");
+    takeBack(chat);
+    expect(late).not.toHaveBeenCalled();
+  });
 
   it("rejects with the projected reason when the rollback fails for good", async () => {
     const { state, projection } = projectionAtom();
-    const waiting = waitForRevertedMessage(threadRef, messageId, 1, requestId, async () => {});
+    const waiting = waitForRevertedMessage(threadRef, messageId, 1, requestId, accepted, late);
     await Promise.resolve();
     appAtomRegistry.set(state, {
       data: Option.some({
@@ -2828,7 +2966,7 @@ describe("waitForRevertedMessage", () => {
   it("ignores a failure recorded for an earlier rollback", async () => {
     vi.useFakeTimers();
     const { state, projection } = projectionAtom();
-    const waiting = waitForRevertedMessage(threadRef, messageId, 1, requestId, async () => {}, 50);
+    const waiting = waitForRevertedMessage(threadRef, messageId, 1, requestId, accepted, late, 50);
     const settled = expect(waiting).rejects.toThrow("Timed out waiting for the chat to rewind.");
     appAtomRegistry.set(state, {
       data: Option.some({
@@ -2963,5 +3101,84 @@ describe("completeQueuedEditSave", () => {
     expect(resetCursor).not.toHaveBeenCalled();
     expect(clearEditing).not.toHaveBeenCalled();
     expect(focusComposer).not.toHaveBeenCalled();
+  });
+});
+
+describe("threadStatusLineKind", () => {
+  const thread = { archivedAt: null, snoozed: false, settled: false, wokeVisible: false };
+
+  it("says a chat is archived before anything else, so it can be brought back from the chat", () => {
+    const archivedAt = "2026-12-24T21:00:00.000Z";
+    expect(threadStatusLineKind({ ...thread, archivedAt })).toBe("archived");
+    expect(threadStatusLineKind({ ...thread, archivedAt, snoozed: true, settled: true })).toBe(
+      "archived",
+    );
+  });
+
+  it("names one state at a time and nothing for a chat in the list", () => {
+    expect(threadStatusLineKind({ ...thread, snoozed: true, settled: true })).toBe("snoozed");
+    expect(threadStatusLineKind({ ...thread, settled: true, wokeVisible: true })).toBe("settled");
+    expect(threadStatusLineKind({ ...thread, wokeVisible: true })).toBe("woke");
+    expect(threadStatusLineKind(thread)).toBe(null);
+  });
+});
+
+describe("prepareRevertedMessageAttachments", () => {
+  const file = {
+    type: "file" as const,
+    id: "attachment-1",
+    name: "recording.zip",
+    mimeType: "application/zip",
+    sizeBytes: 50_000_000,
+  };
+  const restore = () =>
+    prepareRevertedMessageAttachments({
+      message: { attachments: [file] },
+      environmentId,
+      httpBaseUrl: "http://computer.test",
+      createAssetUrl: async () =>
+        AsyncResult.success({ relativeUrl: "/file", expiresAt: 0 }) as never,
+    });
+  /** Answers with one letter every 20 seconds, and with silence after the last. */
+  const serve = (letters: string, ends: boolean) =>
+    vi.stubGlobal("fetch", async (_url: string, { signal }: RequestInit) => {
+      const encoder = new TextEncoder();
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            signal?.addEventListener("abort", () => controller.error(signal.reason));
+            [...letters].forEach((letter, index) =>
+              setTimeout(
+                () => {
+                  if (signal?.aborted) return;
+                  controller.enqueue(encoder.encode(letter));
+                  if (ends && index === letters.length - 1) controller.close();
+                },
+                (index + 1) * 20_000,
+              ),
+            );
+          },
+        }),
+      );
+    });
+
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("waits for a big file on a slow line while it keeps coming", async () => {
+    serve("abcdef", true);
+    const files = restore();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await expect((await files)[0]!.text()).resolves.toBe("abcdef");
+  });
+
+  it("gives up once nothing comes any more, and names the file", async () => {
+    serve("ab", false);
+    const files = expect(restore()).rejects.toThrow("Could not restore attachment: recording.zip");
+    await vi.advanceTimersByTimeAsync(80_000);
+    await files;
   });
 });

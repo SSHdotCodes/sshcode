@@ -91,6 +91,7 @@ const makeApp = (options: {
     const settings = yield* DesktopAppSettings.DesktopAppSettings;
     const main = new FakeWindow({ ...SCREEN });
     let mainOpen = true;
+    let quitting = true;
     const opened: Array<{ request: ChatWindowRequest; window: FakeWindow }> = [];
     const revealed: FakeWindow[] = [];
     const chatWindows = yield* makeDesktopChatWindows({
@@ -112,6 +113,7 @@ const makeApp = (options: {
         return main.asElectron;
       }),
       settings,
+      quitting: () => quitting,
       screens: () => options.screens ?? [SCREEN],
       screenOf: () => SCREEN,
     });
@@ -121,6 +123,7 @@ const makeApp = (options: {
       revealed,
       main,
       closeMain: () => void (mainOpen = false),
+      stayOpen: () => void (quitting = false),
       saved: Effect.map(settings.get, (current) => current.chatWindows),
       settle: TestClock.adjust("1 second"),
     };
@@ -234,6 +237,21 @@ describe("chat windows", () => {
         (yield* app.saved).map(({ threadId }) => threadId),
         ["two"],
       );
+    }),
+  );
+
+  it.effect("remembers what is closed and moved after an update failed to install", () =>
+    Effect.gen(function* () {
+      const app = yield* makeApp({});
+      yield* app.chatWindows.open(chat("one"));
+      yield* app.chatWindows.open(chat("two"));
+      yield* app.chatWindows.flush;
+      app.stayOpen();
+      const place = { x: 300, y: 200, width: 500, height: 600 };
+      app.opened[0]!.window.close();
+      app.opened[1]!.window.moveTo(place);
+      yield* app.settle;
+      assert.deepStrictEqual(yield* app.saved, [saved("two", place)]);
     }),
   );
 
@@ -370,6 +388,11 @@ describe("chat windows", () => {
       app.revealed.length = 0;
       assert.isTrue(yield* app.chatWindows.revealLastUsed);
       assert.deepStrictEqual(app.revealed, [one!]);
+      // The Dock icon is the way back to a main window the user closed.
+      app.chatWindows.mainPutAway(true);
+      assert.isFalse(yield* app.chatWindows.revealLastUsed);
+      app.chatWindows.mainPutAway(false);
+      assert.isTrue(yield* app.chatWindows.revealLastUsed);
       one!.minimized = true;
       assert.isFalse(yield* app.chatWindows.revealLastUsed);
       one!.close();

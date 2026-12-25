@@ -273,6 +273,19 @@ export const resolveCookieDatabase = Effect.fnUntraced(function* (
   return undefined;
 });
 
+/** A relative directory from browser metadata, unless it leads out of `root`. */
+const directoryInsideRoot = (
+  candidate: string,
+  path: Path.Path,
+  root: string,
+): string | undefined => {
+  if (candidate.includes("\u0000") || path.isAbsolute(candidate)) return undefined;
+  const relative = path.relative(root, path.resolve(root, candidate));
+  const escapesRoot =
+    relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+  return escapesRoot ? undefined : path.normalize(candidate);
+};
+
 /**
  * Firefox records its profiles in `profiles.ini`. `Install*` sections point at
  * a default profile but do not describe one, so only `[ProfileN]` blocks
@@ -291,25 +304,15 @@ export function parseFirefoxProfiles(
       const candidate = current.path;
       const isRelative = current.isRelative === undefined || current.isRelative === "1";
       const validIsRelative = current.isRelative === undefined || /^[01]$/.test(current.isRelative);
-      if (!validIsRelative || candidate.includes("\u0000")) {
-        current = null;
-        return;
-      }
-
-      let directory: string | undefined;
-      if (isRelative) {
-        if (!path.isAbsolute(candidate)) {
-          const resolved = path.resolve(root, candidate);
-          const relative = path.relative(root, resolved);
-          const escapesRoot =
-            relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
-          if (!escapesRoot) directory = path.normalize(candidate);
-        }
-      } else if (path.isAbsolute(candidate)) {
-        // Firefox supports profiles on arbitrary custom roots when
-        // IsRelative=0. Do not constrain them to the standard Firefox root.
-        directory = path.normalize(candidate);
-      }
+      // Firefox supports profiles on arbitrary custom roots when IsRelative=0.
+      // Do not constrain them to the standard Firefox root.
+      const directory = !validIsRelative
+        ? undefined
+        : isRelative
+          ? directoryInsideRoot(candidate, path, root)
+          : path.isAbsolute(candidate) && !candidate.includes("\u0000")
+            ? path.normalize(candidate)
+            : undefined;
 
       if (directory !== undefined) {
         profiles.push({ directory, name: current.name?.trim() || directory });
@@ -477,6 +480,46 @@ const listSafariProfiles = Effect.fnUntraced(function* (
   return profiles;
 });
 
+const FirefoxGroupProfileRows = Schema.Array(
+  Schema.Struct({ path: Schema.String, name: Schema.String }),
+);
+const decodeFirefoxGroupProfiles = Schema.decodeUnknownEffect(FirefoxGroupProfileRows);
+
+/**
+ * Profiles made in Firefox's own profile menu. They form a group of which
+ * `profiles.ini` names only the one used last; all of them, with the names the
+ * user gave them, are in `Profile Groups/<StoreID>.sqlite`.
+ */
+const listFirefoxGroupProfiles = Effect.fnUntraced(function* (
+  context: BrowserImportPathContext,
+  root: string,
+  ini: string,
+) {
+  const storeIds = new Set(
+    [...ini.matchAll(/^[ \t]*StoreID[ \t]*=[ \t]*([\w-]+)[ \t]*\r?$/gim)].map((match) => match[1]!),
+  );
+  const groups = yield* Effect.forEach(storeIds, (storeId) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* decodeFirefoxGroupProfiles(
+        yield* sql`select path, name from Profiles order by id`,
+      );
+    }).pipe(
+      Effect.provide(
+        NodeSqliteClient.layer({
+          filename: context.path.join(root, "Profile Groups", `${storeId}.sqlite`),
+          readonly: true,
+        }),
+      ),
+      Effect.orElseSucceed(() => []),
+    ),
+  );
+  return groups.flat().flatMap((profile): Array<BrowserImportSourceProfile> => {
+    const directory = directoryInsideRoot(profile.path, context.path, root);
+    return directory === undefined ? [] : [{ directory, name: profile.name.trim() || directory }];
+  });
+});
+
 /**
  * Profiles the source browser knows about.
  *
@@ -499,10 +542,24 @@ const listSourceProfilesInDirectory = Effect.fnUntraced(function* (
   }
 
   if (definition.engine === "firefox") {
-    const declared = yield* fileSystem.readFileString(context.path.join(root, "profiles.ini")).pipe(
-      Effect.map((ini) => parseFirefoxProfiles(ini, context.path, root)),
-      Effect.orElseSucceed(() => [] as ReadonlyArray<BrowserImportSourceProfile>),
+    const ini = yield* fileSystem
+      .readFileString(context.path.join(root, "profiles.ini"))
+      .pipe(Effect.orElseSucceed(() => ""));
+    // The group's name for a profile is the one Firefox shows, so it wins over
+    // the one in `profiles.ini`.
+    const grouped = new Map(
+      (yield* listFirefoxGroupProfiles(context, root, ini)).map((profile) => [
+        context.path.resolve(root, profile.directory),
+        profile,
+      ]),
     );
+    const declared: Array<BrowserImportSourceProfile> = [];
+    for (const profile of parseFirefoxProfiles(ini, context.path, root)) {
+      const absolute = context.path.resolve(root, profile.directory);
+      declared.push({ ...profile, name: grouped.get(absolute)?.name ?? profile.name });
+      grouped.delete(absolute);
+    }
+    declared.push(...grouped.values());
     // `profiles.ini` also lists profiles the installer created but the user
     // never launched, which hold no cookie database and nothing to import.
     // Only keep the ones a database proves exist, like the directory scans

@@ -86,16 +86,38 @@ const search = (
 
 it("turns an X search into an API request", () => {
   const url = new URL(
-    XSearch.xApiSearchUrl('from:xai  "grok 5" since:2026-11-08 until:2026-11-10'),
+    XSearch.xApiSearchUrl(
+      'from:xai  "grok 5" since:2026-11-08 until:2026-11-10',
+      DateTime.makeUnsafe("2026-11-12T15:00:00Z"),
+    ),
   );
   expect(url.origin + url.pathname).toBe("https://api.x.com/2/tweets/search/recent");
   expect(url.searchParams.get("query")).toBe('from:xai "grok 5" -is:retweet');
   expect(url.searchParams.get("start_time")).toBe("2026-11-08T00:00:00Z");
   expect(url.searchParams.get("end_time")).toBe("2026-11-10T00:00:00Z");
   expect(url.searchParams.get("max_results")).toBe("10");
-  expect(new URL(XSearch.xApiSearchUrl("grok is:retweet")).searchParams.get("query")).toBe(
+  expect(new URL(XSearch.xApiSearchUrl("grok is:retweet", NOW)).searchParams.get("query")).toBe(
     "grok is:retweet",
   );
+});
+
+it("leaves a bound X would refuse to its default: exactly a week ago, or a day still to come", () => {
+  const bounds = (query: string, archive = false) => {
+    const { searchParams } = new URL(
+      XSearch.xApiSearchUrl(query, DateTime.makeUnsafe("2026-11-12T15:00:00Z"), archive),
+    );
+    return [searchParams.get("start_time"), searchParams.get("end_time")];
+  };
+  // Midnight of 11-05 is more than seven days before 3 PM on 11-12.
+  expect(bounds("grok since:2026-11-05 until:2026-11-13")).toEqual([null, null]);
+  expect(bounds("grok since:2026-11-06 until:2026-11-12")).toEqual([
+    "2026-11-06T00:00:00Z",
+    "2026-11-12T00:00:00Z",
+  ]);
+  expect(bounds("grok since:2026-11-05 until:2026-11-13", true)).toEqual([
+    "2026-11-05T00:00:00Z",
+    null,
+  ]);
 });
 
 it("renders API posts with author, time, counts, full text and link", () => {
@@ -298,10 +320,10 @@ it.effect("reports the cause when no provider can answer", () =>
 const NOW = DateTime.makeUnsafe("2026-11-26T19:00:00Z");
 
 it("sends history searches to the archive from X's first post unless since: says otherwise", () => {
-  const all = new URL(XSearch.xApiSearchUrl("from:aitrackerbot nemotron", true));
+  const all = new URL(XSearch.xApiSearchUrl("from:aitrackerbot nemotron", NOW, true));
   expect(all.origin + all.pathname).toBe("https://api.x.com/2/tweets/search/all");
   expect(all.searchParams.get("start_time")).toBe("2006-03-21T00:00:00Z");
-  const bounded = new URL(XSearch.xApiSearchUrl("nemotron since:2026-11-01", true));
+  const bounded = new URL(XSearch.xApiSearchUrl("nemotron since:2026-11-01", NOW, true));
   expect(bounded.searchParams.get("start_time")).toBe("2026-11-01T00:00:00Z");
   expect(XSearch.isXHistorySearch("nemotron", NOW, true)).toBe(true);
   expect(XSearch.isXHistorySearch("nemotron since:2026-11-01", NOW)).toBe(true);

@@ -1,11 +1,19 @@
 import { expect, it } from "@effect/vitest";
-import { OrchestrationV2ShellSnapshotJson, type ThreadPullRequestLink } from "@t3tools/contracts";
+import {
+  OrchestrationV2ShellSnapshotJson,
+  ThreadId,
+  type ThreadPullRequestLink,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { v2ShellSnapshot, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
-import { decodeShellSnapshotDeferringPullRequests } from "./shellPullRequests.ts";
+import {
+  decodeShellSnapshotDeferringPullRequests,
+  deferPullRequests,
+  detachPullRequests,
+} from "./shellPullRequests.ts";
 import { reuseUnchangedThreadShells } from "./shellReducer.ts";
 
 const wire = Schema.encodeSync(OrchestrationV2ShellSnapshotJson)({
@@ -13,6 +21,7 @@ const wire = Schema.encodeSync(OrchestrationV2ShellSnapshotJson)({
   threads: [v2ThreadShell],
 });
 const row = wire.threads[0]!;
+const kept = { ...v2ThreadShell, id: ThreadId.make("kept") };
 const link: ThreadPullRequestLink = {
   host: "github.com",
   repository: "example/project",
@@ -61,4 +70,21 @@ it.effect(
       expect(fill.has(omitted!.id)).toBe(false);
       expect(fill.has(invalid!.id)).toBe(false);
     }),
+);
+
+it.effect("keeps each chat's pull requests when a chat before it could not be read", () =>
+  Effect.gen(function* () {
+    const json = {
+      ...wire,
+      threads: [
+        { ...row, id: "left-out", pullRequests: [{ ...link, number: 1 }] },
+        { ...row, id: "kept", pullRequests: [link] },
+      ],
+    };
+    const links = detachPullRequests(json);
+    const snapshot = deferPullRequests({ ...v2ShellSnapshot, threads: [kept] }, links);
+    const pending = yield* Effect.forkChild(snapshot.loadPullRequests!);
+    yield* TestClock.adjust("1 millis");
+    expect((yield* Fiber.join(pending)).get(kept.id)).toEqual([link]);
+  }),
 );

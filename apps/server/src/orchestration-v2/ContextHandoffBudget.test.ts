@@ -4,16 +4,20 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   ContextHandoffId,
   MessageId,
+  NodeId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
   RunId,
   ThreadId,
   TurnItemId,
   OrchestrationV2ContextHandoff,
   type OrchestrationV2HistoricalMessage,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2Run,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -208,6 +212,33 @@ describe("handoff budget", () => {
     );
     assert.equal(renderHistory(hundred, "coverage").match(/Historical source:/g)?.length, 1);
     assert.isBelow(renderHistory(hundred, "coverage").length, 7_000);
+  });
+
+  it("names the chat once and each run by its number, so a long chat's history is not ids", () => {
+    const elsewhere = ThreadId.make("thread:forked-from");
+    const at = (thread: ThreadId, ordinal: number) => ({
+      ...message(`item:${thread}:${ordinal}`, "user", "words"),
+      threadId: thread,
+      runId: RunId.make(`run:${thread}:ordinal:${ordinal}`),
+      status: "completed" as const,
+      runStatus: "completed",
+    });
+    const candidates = [
+      at(elsewhere, 7),
+      ...[1, 2, 3].map((ordinal) => at(threadId, ordinal)),
+      { ...at(threadId, 4), runStatus: "interrupted" },
+    ];
+    const coverage = handoffCoverage({ threadId, coveredRunOrdinals: { from: 1, to: 4 } });
+    const text = renderHistory(candidates, coverage);
+    assert.deepEqual(text.match(/\[Historical source: .*\]/g), [
+      `[Historical source: thread=${elsewhere}; run=7]`,
+      `[Historical source: thread=${threadId}; run=1]`,
+      "[Historical source: run=2]",
+      "[Historical source: run=3]",
+      "[Historical source: run=4; run-status=interrupted]",
+    ]);
+    // Agents find an omitted item by its words; no tool takes a range of item ids.
+    assert.notInclude(coverage, "item range");
   });
 
   it("retains short conversations verbatim in role and order", () => {
@@ -483,7 +514,7 @@ describe("handoff budget", () => {
         ),
         ...Array.from({ length: 3 }, (_, i) => message(`item:recent-${i}`, "assistant", "recent")),
       ],
-      coverage: handoffCoverage({ threadId, coveredRunOrdinals: { from: 1, to: 46 }, items: [] }),
+      coverage: handoffCoverage({ threadId, coveredRunOrdinals: { from: 1, to: 46 } }),
       budget: 3_000,
     });
     assert.isAbove(selected.omittedItems, 0);
@@ -528,7 +559,6 @@ describe("handoff budget", () => {
     const coverage = handoffCoverage({
       threadId,
       coveredRunOrdinals: { from: 1, to: 3 },
-      items: [],
     });
     const single = [message("only-user", "user", "Please continue the task exactly as specified.")];
     const full = selectHistory({ messages: single, coverage, budget: 16_000 });
@@ -899,6 +929,67 @@ describe("handoff delivery", () => {
       assert.equal(estimate, Buffer.byteLength(injectedText));
     }),
   );
+  // Run 1 is the user's message, run 2 SSHCode's own repeat of it after a restart.
+  it.each([
+    { first: "cancelled", second: "interrupted", repeats: true, delivered: false, missed: [1, 2] },
+    { first: "cancelled", second: "failed", repeats: true, delivered: false, missed: [1, 2] },
+    { first: "cancelled", second: "interrupted", repeats: true, delivered: true, missed: [] },
+    // A message the user took back before it went out.
+    { first: "cancelled", second: "interrupted", repeats: false, delivered: false, missed: [2] },
+  ] as const)(
+    "hands over a message a restart cut off when its repeat did not get through ($first, $second, repeats $repeats, delivered $delivered)",
+    ({ first, second, repeats, delivered, missed }) => {
+      const run = (ordinal: number, status: OrchestrationV2Run["status"]): OrchestrationV2Run => ({
+        id: RunId.make(`run:${ordinal}`),
+        threadId,
+        ordinal,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+        providerThreadId: providerThread.id,
+        userMessageId: MessageId.make(`message:${ordinal}`),
+        rootNodeId: null,
+        activeAttemptId: RunAttemptId.make(`attempt:${ordinal}`),
+        status,
+        requestedAt: now,
+        startedAt: now,
+        completedAt: null,
+        checkpointId: null,
+        contextHandoffId: null,
+        ...(ordinal === 2 && repeats ? { restartContinuationOfRunId: RunId.make("run:1") } : {}),
+      });
+      const runs = [run(1, first), run(2, second), run(3, "running")];
+      const state = nativeContextState({
+        projection: {
+          runs,
+          attempts: [],
+          providerTurns: delivered
+            ? [
+                {
+                  id: ProviderTurnId.make("turn:2"),
+                  runAttemptId: RunAttemptId.make("attempt:2"),
+                  nodeId: NodeId.make("node:2"),
+                  providerThreadId: providerThread.id,
+                  ordinal: 1,
+                  nativeTurnRef: null,
+                  status: "interrupted",
+                  startedAt: now,
+                  completedAt: now,
+                },
+              ]
+            : [],
+          contextHandoffs: [],
+        },
+        providerThread,
+        run: runs[2]!,
+        nativeThreadId: "native:target",
+      });
+      assert.deepEqual(
+        state.missedRuns.map((source) => source.ordinal),
+        [...missed],
+      );
+    },
+  );
+
   it.effect("loads the history budget only when a handoff needs delivery", () =>
     Effect.gen(function* () {
       let reads = 0;

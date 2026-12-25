@@ -96,7 +96,7 @@ const make = Effect.gen(function* () {
         (cause) =>
           new AcpRegistryOperationError({
             reason: "session_import_failed",
-            message: "Could not inspect ACP session ownership.",
+            message: "SSHCode could not tell which chats use these sessions. Try again.",
             cause,
           }),
       ),
@@ -110,7 +110,7 @@ const make = Effect.gen(function* () {
         (cause) =>
           new AcpRegistryOperationError({
             reason: "project_not_found",
-            message: `Project ${projectId} is unavailable.`,
+            message: "This project could not be opened. Try again.",
             cause,
           }),
       ),
@@ -121,7 +121,7 @@ const make = Effect.gen(function* () {
         Effect.fail(
           new AcpRegistryOperationError({
             reason: "project_not_found",
-            message: `Project ${projectId} was not found.`,
+            message: "This project is gone. It may have been removed in another window.",
           }),
         ),
     });
@@ -134,16 +134,25 @@ const make = Effect.gen(function* () {
     if (instance === undefined) {
       return yield* new AcpRegistryOperationError({
         reason: "instance_not_found",
-        message: `Provider instance ${instanceId} was not found.`,
+        message: "This account is gone. It may have been removed in another window.",
       });
     }
     if (instance.acpSessionManagement === undefined) {
       return yield* new AcpRegistryOperationError({
         reason: "session_list_unsupported",
-        message: `Provider instance ${instanceId} does not expose ACP session management.`,
+        message: "This agent has no list of its sessions.",
       });
     }
     return { instance, manager: instance.acpSessionManagement };
+  });
+
+  /** A deleted chat keeps its id, so its session then opens in a chat with the next free one. */
+  const openThreadId = Effect.fn("AcpRegistrySessions.openThreadId")(function* (first: ThreadId) {
+    for (let chat = 1; ; chat++) {
+      const threadId = chat === 1 ? first : ThreadId.make(`${first}:${chat}`);
+      const records = yield* Effect.option(threadManagement.getThreadRecords(threadId, []));
+      if (Option.isNone(records) || records.value.thread.deletedAt === null) return threadId;
+    }
   });
 
   const importSession = Effect.fn("AcpRegistrySessions.importSession")(function* (
@@ -158,14 +167,16 @@ const make = Effect.gen(function* () {
     ) {
       return yield* new AcpRegistryOperationError({
         reason: "session_resume_unsupported",
-        message: "The ACP agent cannot load or resume native sessions.",
+        message: "This agent cannot continue its saved sessions.",
       });
     }
-    const threadId = importedThreadId({
-      driver: instance.driverKind,
-      instanceId: input.instanceId,
-      sessionId: input.sessionId,
-    });
+    const threadId = yield* openThreadId(
+      importedThreadId({
+        driver: instance.driverKind,
+        instanceId: input.instanceId,
+        sessionId: input.sessionId,
+      }),
+    );
     const owner = yield* findOwner({
       driver: instance.driverKind,
       instanceId: input.instanceId,
@@ -177,7 +188,7 @@ const make = Effect.gen(function* () {
         (cause) =>
           new AcpRegistryOperationError({
             reason: "session_import_failed",
-            message: "Could not inspect the imported ACP session mapping.",
+            message: "SSHCode could not check whether this session is already here. Try again.",
             cause,
           }),
       ),
@@ -192,7 +203,7 @@ const make = Effect.gen(function* () {
           (cause) =>
             new AcpRegistryOperationError({
               reason: "session_import_failed",
-              message: "Could not import the ACP session history.",
+              message: "The messages of this session could not be read. Try again.",
               cause,
             }),
         ),
@@ -242,7 +253,7 @@ const make = Effect.gen(function* () {
           (cause) =>
             new AcpRegistryOperationError({
               reason: "session_import_failed",
-              message: "Could not inspect the imported ACP session after launch failed.",
+              message: "This session could not be opened. Try again.",
               cause,
             }),
         ),
@@ -250,7 +261,7 @@ const make = Effect.gen(function* () {
       if (racedImport !== null) return { threadId, imported: false } as const;
       return yield* new AcpRegistryOperationError({
         reason: "session_import_failed",
-        message: "Could not create a SSHCode thread for the ACP session.",
+        message: "No chat could be made for this session. Try again.",
         cause: launched.failure,
       });
     }

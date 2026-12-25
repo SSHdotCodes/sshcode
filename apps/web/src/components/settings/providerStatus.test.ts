@@ -40,6 +40,22 @@ describe("a provider whose last run ended on its account", () => {
     expect(providerStatusKey(signedOut)).toBe("warning");
   });
 
+  it("names one maker's refused key, although the program's other makers work", () => {
+    const refused: ServerProvider = {
+      ...signedOut,
+      recentFailure: {
+        ...signedOut.recentFailure!,
+        keyRefused: true,
+        message: "DeepSeek: API key refused. Replace it.",
+        onlyModels: ["deepseek/chat"],
+      },
+    };
+    const summary = getProviderSummary(refused, later);
+    expect(summary.headline).toMatch(/^API key refused since \S/);
+    expect(summary.detail).toBe("DeepSeek: API key refused. Replace it.");
+    expect(providerStatusKey(refused)).toBe("warning");
+  });
+
   it("leaves a usage limit and a healthy provider reading as they did", () => {
     const limited: ServerProvider = {
       ...provider,
@@ -59,6 +75,23 @@ describe("a provider whose last run ended on its account", () => {
 });
 
 describe("getProviderSummary", () => {
+  it("says why an account could not be set up, not that it is turned off", () => {
+    const reason = "Some of its settings are missing or wrong (binaryPath).";
+    // The shape the server sends for it: switched off, with the reason.
+    const broken: ServerProvider = {
+      ...provider,
+      enabled: false,
+      installed: false,
+      status: "disabled",
+      auth: { status: "unknown" },
+      availability: "unavailable",
+      unavailableReason: reason,
+    };
+    expect(getProviderSummary(broken)).toEqual({ headline: "Unavailable", detail: reason });
+    expect(providerStatusKey(broken)).toBe("error");
+    expect(getProviderSummary({ ...broken, availability: "available" }).headline).toBe("Disabled");
+  });
+
   it("shows a saved provider as refreshing while keeping its ready status", () => {
     const saved = { ...provider, refreshing: true };
     expect(getProviderSummary(saved).headline).toBe("Refreshing provider status");
@@ -67,6 +100,23 @@ describe("getProviderSummary", () => {
     expect(getProviderSummary({ ...saved, auth: { status: "unauthenticated" } }).headline).toBe(
       "Not signed in",
     );
+  });
+
+  it("says why a check failed instead of refreshing for good", () => {
+    const message = "Claude Code is installed but did not answer in time.";
+    const failed = {
+      ...provider,
+      refreshing: true,
+      status: "error" as const,
+      auth: { status: "unknown" as const },
+      message,
+    };
+    expect(getProviderSummary(failed)).toEqual({ headline: "Unavailable", detail: message });
+    expect(providerStatusKey(failed)).toBe("error");
+    // The error of an earlier start, while this start still looks.
+    const saved = { ...failed, message: "Refreshing provider status…" };
+    expect(getProviderSummary(saved).headline).toBe("Refreshing provider status");
+    expect(providerStatusKey(saved)).toBe("neutral");
   });
 
   it("reports ready providers with unknown authentication as available", () => {
@@ -252,7 +302,7 @@ describe("Antigravity with unchecked sign-in", () => {
       {
         name: "missing CLI",
         change: { installed: false },
-        headline: "Not found",
+        headline: "Not installed",
         status: "warning",
       },
       {

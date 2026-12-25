@@ -5,6 +5,7 @@ import {
   subagentActivityLine,
   subagentLine,
   SUBAGENT_WAITS_ON_LEAD,
+  type SubagentNeed,
 } from "@t3tools/client-runtime/state/subagent-display";
 import { subagentWaitsOn } from "@t3tools/client-runtime/state/threads";
 import type { RuntimeSubagent } from "@t3tools/client-runtime/state/subagentRuntime";
@@ -19,15 +20,17 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import { subagentBackgroundWaitLabel } from "@t3tools/shared/chatControls";
-import { LoaderCircleIcon, SquareIcon } from "lucide-react";
+import { SquareIcon } from "lucide-react";
 import { memo, type ReactNode } from "react";
 
 import { cn } from "../../lib/utils";
 import { useProject, useThreadShell } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
 import { ThreadHoverCardPopup } from "../ThreadHoverCard";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { Spinner } from "../ui/spinner";
 import { AgentElapsed } from "./AgentElapsed";
 import { SubagentGradeBadge } from "./SubagentGradeBadge";
 import { SubagentTooltipContent } from "./SubagentTooltipContent";
@@ -55,7 +58,7 @@ export interface SubagentListRowProps {
   readonly threadId: ThreadId;
   readonly title: string;
   readonly agent: SubagentListAgent | undefined;
-  readonly needsYou: "approval" | "input" | null;
+  readonly needsYou: SubagentNeed | null;
   /** The status of the row, for the mark on its logo. */
   readonly status: string | null;
   readonly provider: ServerProvider | undefined;
@@ -92,7 +95,9 @@ export function SubagentListRowLink(
 ) {
   const { agent, rowEnvironmentId, title } = props;
   const elsewhere = rowEnvironmentId !== props.environmentId;
-  const computer = useEnvironment(elsewhere ? rowEnvironmentId : null)?.label;
+  const label = useEnvironment(elsewhere ? rowEnvironmentId : null)?.label;
+  const privateLabel = usePrivacyLabel();
+  const computer = label && privateLabel("Computer", rowEnvironmentId, label);
   const childRef = scopeThreadRef(rowEnvironmentId, props.threadId);
   const shell = useThreadShell(childRef);
   // A subagent the lead kept no record of still has its own chat's state and words.
@@ -276,7 +281,7 @@ export const SubagentListRow = memo(function SubagentListRow(props: SubagentList
                 }
               >
                 {props.stopping ? (
-                  <LoaderCircleIcon aria-hidden className="size-3 animate-spin" />
+                  <Spinner aria-hidden size="xs" />
                 ) : (
                   <SquareIcon aria-hidden className="size-3 fill-current" />
                 )}

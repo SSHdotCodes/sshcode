@@ -5,9 +5,11 @@ import {
   type OrchestrationV2Command,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadShell,
   type OrchestrationV2UserInputQuestion,
 } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -157,6 +159,14 @@ describe("UnansweredQuestionReactor", () => {
     questionsByRequest: Readonly<
       Record<string, ReadonlyArray<OrchestrationV2UserInputQuestion>>
     > = {},
+    keptOpenAt?: Ref.Ref<number>,
+    {
+      cardSavedAt = 0,
+      chat = {},
+    }: {
+      readonly cardSavedAt?: number;
+      readonly chat?: Partial<OrchestrationV2ThreadShell>;
+    } = {},
   ) =>
     Effect.gen(function* () {
       const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2Command>>([]);
@@ -173,21 +183,37 @@ describe("UnansweredQuestionReactor", () => {
           stream: () => Stream.never,
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
-          getRecoveryThreadIds: () => Effect.succeed([threadId]),
+          getOpenQuestionThreadIds: () => Effect.succeed([threadId]),
+          getThreadShell: () =>
+            Effect.succeed({
+              archivedAt: null,
+              status: "completed",
+              ...chat,
+            } as OrchestrationV2ThreadShell),
           getThreadRecords: () =>
             Effect.succeed({
               runtimeRequests: requests,
             } as unknown as OrchestrationV2ThreadProjection),
           getRuntimeResponseContext: (_threadId, requestId) =>
-            Effect.succeed({
-              request: requests.find((request) => request.id === requestId),
-              node: undefined,
-              session: undefined,
-              item: {
-                type: "user_input_request",
-                requestId,
-                questions: questionsByRequest[requestId] ?? [question()],
-              } as never,
+            Effect.gen(function* () {
+              const request = requests.find((candidate) => candidate.id === requestId)!;
+              return {
+                request,
+                node: undefined,
+                session: undefined,
+                item:
+                  (yield* Clock.currentTimeMillis) < cardSavedAt
+                    ? undefined
+                    : ({
+                        type: "user_input_request",
+                        requestId,
+                        questions: questionsByRequest[requestId] ?? [question()],
+                        updatedAt:
+                          keptOpenAt === undefined
+                            ? request.createdAt
+                            : DateTime.makeUnsafe(yield* Ref.get(keptOpenAt)),
+                      } as never),
+              };
             }),
         }),
       );
@@ -236,6 +262,110 @@ describe("UnansweredQuestionReactor", () => {
       }).pipe(Effect.scoped, Effect.provide(layer));
     }),
   );
+  it.effect.each([
+    [30, 1],
+    [120, 0],
+  ] as const)(
+    "after %i minutes asleep, the timer that fires on waking sends %i answers",
+    ([asleepMinutes, answers]) =>
+      Effect.gen(function* () {
+        const { dispatched, layer } = yield* harness([pendingRequest("request:slept", 0)]);
+        const clock = yield* Clock.Clock;
+        let asleepMs = 0;
+        const wallClock = {
+          ...clock,
+          currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe() + asleepMs,
+          currentTimeMillis: Effect.sync(() => clock.currentTimeMillisUnsafe() + asleepMs),
+          sleep: (duration: Parameters<typeof clock.sleep>[0]) => clock.sleep(duration),
+        } satisfies Clock.Clock;
+        yield* Effect.gen(function* () {
+          const reactor = yield* UnansweredQuestionReactor;
+          yield* reactor.start();
+          yield* Effect.repeat(Effect.yieldNow, { times: 20 });
+          // The timer does not count the sleep; the clock on the wall does.
+          asleepMs = asleepMinutes * 60_000;
+          yield* TestClock.adjust("10 minutes");
+          yield* Effect.repeat(Effect.yieldNow, { times: 50 });
+          assert.lengthOf(yield* Ref.get(dispatched), answers);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(layer),
+          Effect.provideService(Clock.Clock, wallClock),
+        );
+      }),
+  );
+
+  it.effect("waits ten more minutes for a user who is still working on the answer", () =>
+    Effect.gen(function* () {
+      const keptOpenAt = yield* Ref.make(0);
+      const { dispatched, layer } = yield* harness(
+        [pendingRequest("request:busy", 0)],
+        {},
+        keptOpenAt,
+      );
+      yield* Effect.gen(function* () {
+        const reactor = yield* UnansweredQuestionReactor;
+        yield* reactor.start();
+        yield* Effect.repeat(Effect.yieldNow, { times: 20 });
+        yield* TestClock.adjust("8 minutes");
+        yield* Ref.set(keptOpenAt, 8 * 60_000);
+        yield* TestClock.adjust("9 minutes");
+        yield* Effect.repeat(Effect.yieldNow, { times: 50 });
+        assert.deepEqual(yield* Ref.get(dispatched), []);
+
+        yield* TestClock.adjust("1 minute");
+        yield* Effect.repeat(Effect.yieldNow, { times: 50 });
+        assert.lengthOf(yield* Ref.get(dispatched), 1);
+      }).pipe(Effect.scoped, Effect.provide(layer));
+    }),
+  );
+
+  it.effect("answers a question whose card is saved a moment after its request", () =>
+    Effect.gen(function* () {
+      const { dispatched, layer } = yield* harness(
+        [pendingRequest("request:first", 0)],
+        {},
+        undefined,
+        { cardSavedAt: 1_000 },
+      );
+      yield* Effect.gen(function* () {
+        const reactor = yield* UnansweredQuestionReactor;
+        yield* reactor.start();
+        yield* Effect.repeat(Effect.yieldNow, { times: 20 });
+        yield* TestClock.adjust("10 minutes");
+        yield* Effect.repeat(Effect.yieldNow, { times: 50 });
+        assert.lengthOf(yield* Ref.get(dispatched), 1);
+      }).pipe(Effect.scoped, Effect.provide(layer));
+    }),
+  );
+
+  const at = (minutes: number) => DateTime.makeUnsafe(minutes * 60_000);
+  const stoppedAt = (latestRunCompletedAt: DateTime.Utc) =>
+    ({ status: "interrupted", latestRunCompletedAt }) as const;
+  it.effect.each([
+    ["stays quiet in an archived chat", { archivedAt: at(1) }, 0],
+    ["stays quiet once Stop ended the work", stoppedAt(at(1)), 0],
+    // The follow-up card of an answer given after Stop: the user wants the work to go on.
+    ["answers a question asked after the Stop", stoppedAt(at(-1)), 1],
+  ] as const)("%s", ([, chat, answers]) =>
+    Effect.gen(function* () {
+      const { dispatched, layer } = yield* harness(
+        [pendingRequest("request:put-away", 0)],
+        {},
+        undefined,
+        { chat },
+      );
+      yield* Effect.gen(function* () {
+        const reactor = yield* UnansweredQuestionReactor;
+        yield* reactor.start();
+        yield* Effect.repeat(Effect.yieldNow, { times: 20 });
+        yield* TestClock.adjust("20 minutes");
+        yield* Effect.repeat(Effect.yieldNow, { times: 50 });
+        assert.lengthOf(yield* Ref.get(dispatched), answers);
+      }).pipe(Effect.scoped, Effect.provide(layer));
+    }),
+  );
+
   it.effect("leaves a question that waits for the user pending", () =>
     Effect.gen(function* () {
       const { dispatched, layer } = yield* harness([pendingRequest("request:important", 0)], {

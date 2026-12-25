@@ -269,6 +269,10 @@ export function makeProjectCommands(input: {
       }
       if (!prepare) return { ready: true } as const;
       yield* launchSecret;
+      // The command itself only hears that its ticket was refused, whatever the reason.
+      for (const { key } of grants)
+        for (const id of [key.id, key.partnerId])
+          if (id && !(yield* vault.get(id))) return yield* new ApiKeyError({ reason: "storage" });
       return { ticket: yield* issue(caller, grants) } as const;
     }).pipe(lock.withPermits(1));
   const inherited = (scope: ProjectScope) =>

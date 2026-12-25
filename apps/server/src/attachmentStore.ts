@@ -152,28 +152,39 @@ export function threadHtmlRenderAttachmentIds(
 }
 
 /**
- * Pictures shown on a thread's ask_user cards. As with pages, only ids minted
- * for this thread count, so deleting a fork never removes its source's images.
+ * Pictures shown on a thread's ask_user cards, and files the user added to an answer. As with
+ * pages, only ids minted for this thread count, so deleting a fork never removes its source's
+ * files.
  */
 export function threadQuestionImageAttachmentIds(
   threadId: string,
-  items: Iterable<{ readonly questions?: unknown }>,
+  items: Iterable<{ readonly questions?: unknown; readonly questionAnswer?: unknown }>,
 ) {
   const segment = toSafeThreadAttachmentSegment(threadId);
   if (segment === null) return [];
+  const ownId = (id: unknown) =>
+    typeof id === "string" && parseThreadSegmentFromAttachmentId(id) === segment ? [id] : [];
   const imageId = (holder: unknown) =>
     typeof holder === "object" &&
     holder !== null &&
     "image" in holder &&
     typeof holder.image === "object" &&
     holder.image !== null &&
-    "attachmentId" in holder.image &&
-    typeof holder.image.attachmentId === "string" &&
-    parseThreadSegmentFromAttachmentId(holder.image.attachmentId) === segment
-      ? [holder.image.attachmentId]
+    "attachmentId" in holder.image
+      ? ownId(holder.image.attachmentId)
       : [];
-  return Array.from(items).flatMap((item) =>
-    (Array.isArray(item.questions) ? (item.questions as unknown[]) : []).flatMap((question) => [
+  const answerFileIds = (answer: unknown) =>
+    typeof answer === "object" &&
+    answer !== null &&
+    "attachmentsByQuestionId" in answer &&
+    typeof answer.attachmentsByQuestionId === "object" &&
+    answer.attachmentsByQuestionId !== null
+      ? (Object.values(answer.attachmentsByQuestionId).flat() as unknown[]).flatMap((file) =>
+          typeof file === "object" && file !== null && "id" in file ? ownId(file.id) : [],
+        )
+      : [];
+  return Array.from(items).flatMap((item) => [
+    ...(Array.isArray(item.questions) ? (item.questions as unknown[]) : []).flatMap((question) => [
       ...imageId(question),
       ...(typeof question === "object" &&
       question !== null &&
@@ -182,7 +193,8 @@ export function threadQuestionImageAttachmentIds(
         ? (question.options as unknown[]).flatMap(imageId)
         : []),
     ]),
-  );
+    ...answerFileIds(item.questionAnswer),
+  ]);
 }
 
 export type AttachmentStoreFileClassification =
@@ -267,33 +279,35 @@ export function resolveAttachmentPath(input: {
   });
 }
 
+/** The names a stored attachment's file may have, from its id alone. */
+export function attachmentFileNamesById(attachmentId: string): ReadonlyArray<string> {
+  const normalizedId = normalizeAttachmentRelativePath(attachmentId);
+  if (!normalizedId || normalizedId.includes("/") || normalizedId.includes(".")) return [];
+  const named = parseAttachmentFileExtension(normalizedId)?.toLowerCase();
+  if (named === undefined)
+    return ATTACHMENT_FILENAME_EXTENSIONS.map((extension) => `${normalizedId}${extension}`);
+  // Pictures agents attached before Dec 24, 2026 carry their name's extension in the id, while
+  // the file has the one of their type.
+  const extensions = named === "jpeg" || named === "jfif" ? [named, "jpg"] : [named];
+  return extensions.map((extension) => `${normalizedId}.${extension}`);
+}
+
 export function resolveAttachmentPathById(input: {
   readonly attachmentsDir: string;
   readonly attachmentId: string;
 }): string | null {
-  const normalizedId = normalizeAttachmentRelativePath(input.attachmentId);
-  if (!normalizedId || normalizedId.includes("/") || normalizedId.includes(".")) {
-    return null;
-  }
-  const fileExtension = parseAttachmentFileExtension(normalizedId);
-  if (fileExtension) {
+  for (const relativePath of attachmentFileNamesById(input.attachmentId)) {
     const filePath = resolveAttachmentRelativePath({
       attachmentsDir: input.attachmentsDir,
-      relativePath: `${normalizedId}.${fileExtension.toLowerCase()}`,
+      relativePath,
     });
-    return filePath && NodeFS.existsSync(filePath) ? filePath : null;
-  }
-  for (const extension of ATTACHMENT_FILENAME_EXTENSIONS) {
-    const maybePath = resolveAttachmentRelativePath({
-      attachmentsDir: input.attachmentsDir,
-      relativePath: `${normalizedId}${extension}`,
-    });
-    if (maybePath && NodeFS.existsSync(maybePath)) {
-      return maybePath;
-    }
+    if (filePath && NodeFS.existsSync(filePath)) return filePath;
   }
   return null;
 }
+
+/** The types a picture's untouched original is kept as, beside the smaller one agents get. */
+export const ATTACHMENT_ORIGINAL_EXTENSIONS = [".png", ".jpg", ".heic", ".heif"] as const;
 
 export function resolveAttachmentOriginalPathById(input: {
   readonly attachmentsDir: string;
@@ -301,7 +315,7 @@ export function resolveAttachmentOriginalPathById(input: {
 }): string | null {
   const normalizedId = normalizeAttachmentRelativePath(input.attachmentId);
   if (!normalizedId || normalizedId.includes("/") || normalizedId.includes(".")) return null;
-  for (const extension of [".png", ".jpg", ".heic", ".heif"]) {
+  for (const extension of ATTACHMENT_ORIGINAL_EXTENSIONS) {
     const path = resolveAttachmentRelativePath({
       attachmentsDir: input.attachmentsDir,
       relativePath: `${normalizedId}.original${extension}`,

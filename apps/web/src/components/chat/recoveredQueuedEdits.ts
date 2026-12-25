@@ -5,6 +5,7 @@ import type {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import { typedMessageText } from "@t3tools/client-runtime/user-message";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { resolveStorage } from "../../lib/storage";
@@ -67,11 +68,12 @@ export function queuedEditFromNewerMessage(
   const attachmentIds = attachments.map((attachment) => attachment.id);
   const original =
     entry.originalAttachmentIds ?? entry.existingAttachments.map((attachment) => attachment.id);
-  if (message.text === entry.originalText && attachmentIds.join() === original.join()) return null;
+  const text = typedMessageText(message.text, attachments);
+  if (text === entry.originalText && attachmentIds.join() === original.join()) return null;
   if (!isUnchangedQueuedEdit(entry, draft, attachments)) return null;
   return {
     ...entry,
-    originalText: message.text,
+    originalText: text,
     existingAttachments: attachments,
     originalAttachmentIds: attachmentIds,
     context: message.context,

@@ -80,7 +80,8 @@ export const E2E_SOCKET_PATH = "/api/e2e/ws";
 
 /** Per table (loopback peers, everything else), amendments A-E5.6. */
 export const HALF_OPEN_LIMIT = 64;
-const AWAIT_M1_MS = 3_000;
+/** As long as the phone waits for its answer: on a slow line the first message takes seconds. */
+const AWAIT_M1_MS = 10_000;
 const AWAIT_M3_MS = 10_000;
 /** AUTHORIZE does a store read or one durable write; bound it like AWAIT_M3. */
 const AUTHORIZE_MS = 10_000;
@@ -1233,9 +1234,37 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
         if (carriesRpc) {
           yield* Effect.addFinalizer(() => grants.sessionClosed(context.socketId));
         }
-        // Subscribe before `ready`, so no change after it is missed.
-        const changes = yield* Stream.toPull(store.changes);
+        // Subscribe before `ready`, so no change after it is missed. The stream subscribes only
+        // once it runs, so it runs from here on, not from the loop below.
         const originRemoved = yield* Deferred.make<CloseReason>();
+        const changes = yield* Queue.sliding<Devices.DeviceChange>(128);
+        yield* Stream.runForEach(store.changes, (change) =>
+          Effect.gen(function* () {
+            // Act on origin removal before queueing so a slow peer or burst of notices cannot delay or drop it.
+            if (
+              change.change === "web-origin-removed" &&
+              device?.kind === "web" &&
+              device.codeOrigin === change.label
+            ) {
+              yield* Deferred.succeed(originRemoved, "web-origin-not-allowed");
+            }
+            yield* Queue.offer(changes, change);
+          }),
+        ).pipe(Effect.forkScoped({ startImmediately: true }));
+        const checkWebDeviceAccess = Effect.gen(function* (): Effect.fn.Return<
+          CloseReason | undefined
+        > {
+          if (device?.kind !== "web") return undefined;
+          const now = yield* store.state;
+          if (now.status === "locked") return "server-error";
+          if (!now.document.allowedWebOrigins.includes(device.codeOrigin ?? "")) {
+            return "web-origin-not-allowed";
+          }
+          return undefined;
+        });
+        // The origin may have been removed or the store locked after AUTHORIZE looked and before this heard of it.
+        const refusedAfterSubscribe = yield* checkWebDeviceAccess;
+        if (refusedAfterSubscribe !== undefined) return yield* refuse(refusedAfterSubscribe);
         const rpcSocket = innerRpcSocket(session, { deflate: true });
         inner = rpcSocket;
         yield* Effect.addFinalizer(() => Effect.sync(rpcSocket.end));
@@ -1265,6 +1294,10 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
         const requireState = yield* store.requireState;
         const mixed = Option.isSome(outsideAgents) ? yield* outsideAgents.value.enabled : false;
         if (closed) return;
+        const refusedBeforeReady = (yield* Deferred.isDone(originRemoved))
+          ? ("web-origin-not-allowed" as const)
+          : yield* checkWebDeviceAccess;
+        if (refusedBeforeReady !== undefined) return yield* refuse(refusedBeforeReady);
         deliver = (message) => {
           if (typeof message === "string") return closeSocket(1002);
           session.receiveCiphertext(message);
@@ -1367,19 +1400,11 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
         );
         yield* Effect.forkScoped(
           Effect.forever(
-            Effect.flatMap(changes, (batch) =>
+            Effect.flatMap(Queue.takeAll(changes), (batch) =>
               Effect.forEach(
                 batch,
                 (change) =>
                   Effect.gen(function* () {
-                    // Close first: the notice below may wait on a slow peer (M3).
-                    if (
-                      change.change === "web-origin-removed" &&
-                      device?.kind === "web" &&
-                      device.codeOrigin === change.label
-                    ) {
-                      yield* Deferred.succeed(originRemoved, "web-origin-not-allowed");
-                    }
                     if (authorized.kind === "main") {
                       yield* control({
                         t: "devices-changed",
@@ -1393,6 +1418,17 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
                           require: change.change === "require-on",
                         });
                       }
+                    } else if (
+                      authorized.kind === "session" &&
+                      (change.change === "require-on" || change.change === "require-off")
+                    ) {
+                      // A login hears no names, but `ready` told it this too. Unreadable keys
+                      // also say `require-on`, where they refuse nobody unless it was on.
+                      const now = yield* store.state;
+                      yield* control({
+                        t: "require-changed",
+                        require: now.status === "locked" ? now.requireWasOn : now.document.require,
+                      });
                     }
                   }),
                 { discard: true },

@@ -51,4 +51,9 @@ describe("canPerformPullRequestAction", () => {
       canPerformPullRequestAction(subject({ baseComparison: "up-to-date" }), "update-branch"),
     ).toBe(false);
   });
+
+  it("offers a branch update where the host cannot say how far behind it is", () => {
+    for (const baseComparison of ["unknown", undefined] as const)
+      expect(canPerformPullRequestAction(subject({ baseComparison }), "update-branch")).toBe(true);
+  });
 });

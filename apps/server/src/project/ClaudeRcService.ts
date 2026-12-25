@@ -22,6 +22,7 @@ import { liveClaudeRcSession, RcEventDecoder, RcSseParser, record } from "./Clau
 
 const BASE = "https://api.anthropic.com/v1/code/sessions";
 const decodeCredentialJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const REMEMBERED_REPLIES = 200;
 const failure = (message: string) => new ClaudeRcError({ message });
 const isRcError = Schema.is(ClaudeRcError);
 export type ClaudeRcInputPlatform = "desktop_app" | "ios" | "android";
@@ -40,6 +41,8 @@ const safeFailure = (error: unknown) =>
 export class ClaudeRcClient {
   private readonly decoders = new Map<string, Set<RcEventDecoder>>();
   private readonly subscribers = new Map<string, Set<(event: ClaudeRcEvent) => void>>();
+  /** Replies that reached Claude or are on their way, by session and request id, newest last. */
+  private readonly replies = new Map<string, Promise<void>>();
   private readonly request: typeof fetch;
   constructor(request: typeof fetch = fetch) {
     this.request = request;
@@ -59,15 +62,17 @@ export class ClaudeRcClient {
     await response.body?.cancel();
     if (response.status === 401)
       throw failure(
-        "Claude Code's login expired. Sign in again in the CLI, then refresh Terminal.",
+        "Claude Code's login expired. Sign in again in the CLI, then refresh the list.",
       );
     if (response.status === 403)
       throw failure(
         "This Claude login cannot use Remote Control. Check Remote Control in the CLI.",
       );
     if (response.status === 404)
-      throw failure("This CLI session is no longer available. Refresh Terminal.");
-    throw failure(`Claude Remote Control returned HTTP ${response.status}. Try again.`);
+      throw failure("This session is gone. Go back to Remote sessions and refresh the list.");
+    throw failure(
+      `Claude's Remote Control did not answer as it should (error ${response.status}). Try again.`,
+    );
   }
   async sessions(token: string, signal?: AbortSignal): Promise<readonly ClaudeRcSession[]> {
     const sessions = new Map<string, ClaudeRcSession>();
@@ -86,7 +91,7 @@ export class ClaudeRcClient {
       await this.check(response);
       const body = record(await response.json());
       if (!Array.isArray(body.data))
-        throw failure("Claude returned an unreadable Remote Control session list.");
+        throw failure("Claude's list of sessions could not be read. Try again, or update SSHCode.");
       for (const raw of body.data) {
         const session = liveClaudeRcSession(raw);
         if (session) sessions.set(session.id, session);
@@ -97,14 +102,14 @@ export class ClaudeRcClient {
       cursor = next;
     }
     throw failure(
-      "Claude returned too many session pages. Close old CLI sessions and refresh Terminal.",
+      "Claude has too many open sessions to list. Close old ones, then refresh the list.",
     );
   }
   private async liveSession(token: string, sessionId: string, signal?: AbortSignal) {
     const session = (await this.sessions(token, signal)).find((entry) => entry.id === sessionId);
     if (session === undefined)
       throw failure(
-        "This is not an open Claude Code CLI session with Remote Control enabled. Refresh Terminal.",
+        "This session is closed, or Remote Control is off in it. Turn it on there, then refresh the list.",
       );
     return session;
   }
@@ -114,13 +119,14 @@ export class ClaudeRcClient {
     payload: Record<string, unknown>,
     platform: ClaudeRcInputPlatform,
     signal?: AbortSignal,
+    uuid: string = NodeCrypto.randomUUID(),
   ) {
     const response = await this.request(`${BASE}/${sessionId}/events`, {
       method: "POST",
       headers: this.headers(token, platform),
       body: JSON.stringify({
         session_id: sessionId,
-        events: [{ payload: { ...payload, uuid: NodeCrypto.randomUUID() } }],
+        events: [{ payload: { ...payload, uuid } }],
       }),
       signal: signal
         ? AbortSignal.any([signal, AbortSignal.timeout(20_000)])
@@ -129,6 +135,48 @@ export class ClaudeRcClient {
     await this.check(response);
     await response.body?.cancel();
   }
+  /** Goes on when the app's connection drops, and answers the same request again without sending it. */
+  private async replyOnce(
+    token: string,
+    input: Extract<ClaudeRcCommand, { readonly action: "send" }> & { readonly requestId: string },
+    platform: ClaudeRcInputPlatform,
+  ) {
+    const key = `${input.sessionId}:${input.requestId}`;
+    const earlier = this.replies.get(key);
+    if (earlier) return earlier;
+    const reply = this.liveSession(token, input.sessionId).then(() =>
+      this.sendReply(token, input, platform),
+    );
+    this.replies.set(key, reply);
+    if (this.replies.size > REMEMBERED_REPLIES)
+      this.replies.delete(this.replies.keys().next().value!);
+    try {
+      await reply;
+    } catch (error) {
+      this.replies.delete(key);
+      throw error;
+    }
+  }
+  private sendReply(
+    token: string,
+    input: Extract<ClaudeRcCommand, { readonly action: "send" }>,
+    platform: ClaudeRcInputPlatform,
+    signal?: AbortSignal,
+  ) {
+    return this.post(
+      token,
+      input.sessionId,
+      {
+        type: "user",
+        origin: { kind: "human" },
+        parent_tool_use_id: null,
+        message: { role: "user", content: input.text },
+      },
+      platform,
+      signal,
+      input.requestId,
+    );
+  }
   async command(
     token: string,
     input: ClaudeRcCommand,
@@ -136,21 +184,13 @@ export class ClaudeRcClient {
     signal?: AbortSignal,
   ) {
     if (!platform) throw failure("Control CLI sessions from the SSHCode Mac or mobile app.");
+    if (input.action === "send" && !input.text.trim())
+      throw failure("Enter a message for the CLI.");
+    if (input.action === "send" && input.requestId !== undefined)
+      return this.replyOnce(token, { ...input, requestId: input.requestId }, platform);
     await this.liveSession(token, input.sessionId, signal);
     if (input.action === "send") {
-      if (!input.text.trim()) throw failure("Enter a message for the CLI.");
-      await this.post(
-        token,
-        input.sessionId,
-        {
-          type: "user",
-          origin: { kind: "human" },
-          parent_tool_use_id: null,
-          message: { role: "user", content: input.text },
-        },
-        platform,
-        signal,
-      );
+      await this.sendReply(token, input, platform, signal);
     } else if (input.action === "interrupt") {
       await this.post(
         token,
@@ -208,7 +248,8 @@ export class ClaudeRcClient {
       signal,
     });
     await this.check(response);
-    if (!response.body) throw failure("Claude Remote Control did not open an event stream.");
+    if (!response.body)
+      throw failure("Claude's Remote Control did not answer. Reconnect, then try again.");
     const decoder = new RcEventDecoder(session.working);
     const active = this.decoders.get(sessionId) ?? new Set<RcEventDecoder>();
     active.add(decoder);
@@ -254,7 +295,7 @@ export class ClaudeRcService extends Context.Service<
       input: ClaudeRcCommand,
       platform: ClaudeRcInputPlatform | null,
     ) => Effect.Effect<void, ClaudeRcError>;
-    readonly watch: (sessionId: string) => Stream.Stream<ClaudeRcEvent, ClaudeRcError>;
+    readonly watch: (sessionId: string) => Stream.Stream<ClaudeRcEvent>;
   }
 >()("t3/project/ClaudeRcService") {}
 
@@ -294,7 +335,7 @@ export const make = Effect.gen(function* () {
       if (result.code === 0) raw = result.stdout;
       else if (result.code !== 44)
         return yield* failure(
-          "Allow SSHCode to use the Claude Code login in macOS Keychain, then refresh Terminal.",
+          "Allow SSHCode to use the Claude Code login in macOS Keychain, then refresh the list.",
         );
     }
     if (!raw)
@@ -330,21 +371,51 @@ export const make = Effect.gen(function* () {
           }),
         ),
       ),
+    // A session that ended or cannot be reached says so in its status, and is tried again by and
+    // by: a failed stream would be asked for again every second, and nobody would see why.
     watch: (sessionId) =>
-      Stream.callback<ClaudeRcEvent, ClaudeRcError>((queue) =>
-        Effect.gen(function* () {
-          const value = yield* token;
-          yield* Effect.forkScoped(
+      Stream.callback<ClaudeRcEvent>((queue) => {
+        let failures = 0;
+        let wasConnected = false;
+        const attempt = token.pipe(
+          Effect.flatMap((value) =>
             Effect.tryPromise({
               try: (signal) =>
                 client.watch(value, sessionId, signal, (event) => {
+                  if (event.type === "status" && event.phase === "connected") {
+                    failures = 0;
+                    wasConnected = true;
+                  }
+                  // The reason of the last failure stays until there is a connection again.
+                  if (failures > 0 && event.type === "status" && event.phase === "connecting")
+                    return;
                   Queue.offerUnsafe(queue, event);
                 }),
               catch: safeFailure,
-            }).pipe(Effect.catch((error) => Queue.fail(queue, error))),
-          );
-        }).pipe(Effect.catch((error) => Queue.fail(queue, safeFailure(error)))),
-      ),
+            }),
+          ),
+          Effect.catch((error) =>
+            Effect.suspend(() => {
+              Queue.offerUnsafe(
+                queue,
+                wasConnected
+                  ? { type: "status", phase: "connecting", working: false }
+                  : {
+                      type: "status",
+                      phase: "disconnected",
+                      working: false,
+                      message: error.message,
+                    },
+              );
+              const delay = Math.min(30, 2 ** failures);
+              if (!wasConnected) failures += 1;
+              wasConnected = false;
+              return Effect.sleep(`${delay} seconds`);
+            }),
+          ),
+        );
+        return Effect.forkScoped(Effect.forever(attempt));
+      }),
   });
 });
 export const layer = Layer.effect(ClaudeRcService, make);

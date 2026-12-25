@@ -6,6 +6,7 @@ import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeReadline from "node:readline";
 import * as NodeStream from "node:stream";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -33,8 +34,10 @@ import {
   claudeLaunchMayHaveConnectors,
   ClaudeAgentSdkQueryRunner,
   type ClaudeAgentSdkQueryOpenInput,
+  ClaudeCutMessageError,
   layerQueryRunner,
   spawnClaudeProcessGroup,
+  watchCutClaudeMessages,
 } from "./ClaudeAdapterV2.ts";
 import * as ServerConfig from "../../config.ts";
 import * as ClaudeConnectorMemory from "../ClaudeConnectorMemory.ts";
@@ -174,6 +177,83 @@ it.effect("forks the native transcript in each Claude account", () =>
       );
     }
     assert.equal(ambient.mock.calls.length, 0);
+  }).pipe(Effect.provide(realQueryRunner)),
+);
+
+it.effect.each([
+  { rewound: "before the newest compaction", at: 2, copied: true },
+  { rewound: "after the newest compaction", at: 6, copied: false },
+])("resumes a chat rewound to $rewound", ({ at, copied }) =>
+  Effect.gen(function* () {
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-claude-compacted-"));
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true })),
+    );
+    const sessionId = "76543210-1234-4234-9234-123456789000";
+    const id = (n: number) => `76543210-1234-4234-9234-12345678900${n}`;
+    const dir = "/fixture/workspace";
+    const configDir = NodePath.join(root, "account");
+    const project = NodePath.join(configDir, "projects", "-fixture-workspace");
+    const entry = (
+      n: number,
+      parent: number | null,
+      type: "user" | "assistant" | "system",
+      fields: Record<string, unknown>,
+    ) =>
+      JSON.stringify({
+        type,
+        uuid: id(n),
+        parentUuid: parent === null ? null : id(parent),
+        sessionId,
+        cwd: dir,
+        ...fields,
+      });
+    const said = (role: "user" | "assistant", content: string) => ({
+      message: { role, content },
+    });
+    NodeFS.mkdirSync(project, { recursive: true });
+    NodeFS.writeFileSync(
+      NodePath.join(project, sessionId + ".jsonl"),
+      [
+        entry(1, null, "user", said("user", "first question")),
+        entry(2, 1, "assistant", said("assistant", "first answer")),
+        entry(3, 2, "user", said("user", "second question")),
+        entry(4, null, "system", { subtype: "compact_boundary", logicalParentUuid: id(3) }),
+        entry(5, 4, "user", { ...said("user", "summary"), isCompactSummary: true }),
+        entry(6, 5, "assistant", said("assistant", "later answer")),
+      ].join("\n") + "\n",
+    );
+    const querySpy = vi
+      .spyOn(ClaudeSdk, "query")
+      .mockImplementation(() => ({ close: () => {} }) as unknown as ClaudeSdk.Query);
+    yield* Effect.addFinalizer(() => Effect.sync(() => querySpy.mockRestore()));
+    const runner = yield* ClaudeAgentSdkQueryRunner;
+    const session = yield* runner.open({
+      threadId: ThreadId.make("fixture"),
+      providerSessionId: ProviderSessionId.make("fixture"),
+      options: {
+        cwd: dir,
+        resume: sessionId,
+        resumeSessionAt: id(at),
+        env: { CLAUDE_CONFIG_DIR: configDir },
+        model: "claude-sonnet-4-6",
+        tools: [],
+        permissionMode: "default",
+      },
+    });
+    yield* session.close;
+    const opened = querySpy.mock.calls[0]![0].options!;
+    if (!copied) {
+      assert.equal(opened.resume, sessionId);
+      assert.equal(opened.resumeSessionAt, id(at));
+      return;
+    }
+    // A copy that ends on that answer stands in, since the CLI cannot load it from the session.
+    assert.notEqual(opened.resume, sessionId);
+    assert.isUndefined(opened.resumeSessionAt);
+    const copy = NodeFS.readFileSync(NodePath.join(project, opened.resume + ".jsonl"), "utf8");
+    assert.include(copy, "first answer");
+    assert.notInclude(copy, "second question");
   }).pipe(Effect.provide(realQueryRunner)),
 );
 
@@ -444,13 +524,14 @@ it.effect("holds a login without connectors once, also across restarts, until on
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-connectors-" });
-      let servers: ReadonlyArray<ReturnType<typeof docs>> = [];
+      let servers: ReadonlyArray<ReturnType<typeof docs>> | "stuck" = "stuck";
       const querySpy = vi.spyOn(ClaudeSdk, "query").mockImplementation(
         () =>
           ({
             initializationResult: async () => ({}),
             setMcpServers: async () => ({ added: ["t3-code"], removed: [], errors: {} }),
-            mcpServerStatus: async () => servers,
+            mcpServerStatus: () =>
+              servers === "stuck" ? new Promise(() => {}) : Promise.resolve(servers),
             close: () => {},
             [Symbol.asyncDispose]: async () => {},
           }) as unknown as ClaudeSdk.Query,
@@ -498,6 +579,10 @@ it.effect("holds a login without connectors once, also across restarts, until on
           ),
         ),
       );
+      // A Claude too busy to say which servers it has says nothing about the login.
+      assert.isAtLeast(yield* heldAfterRestart(false), 2_500);
+      assert.equal(yield* savedLogins, "[]");
+      servers = [];
       assert.isAtLeast(yield* heldAfterRestart(true), 2_500);
       assert.isBelow(yield* heldAfterRestart(true), 500);
       // A connector added since is noticed in the background; the next launch waits for it.
@@ -588,6 +673,81 @@ it.effect.each([
       if (Exit.isSuccess(result)) yield* result.value.close;
       assert.equal(querySpy.mock.calls.length, exits ? 2 : 1);
       assert.equal(disposed.mock.calls.length, 1);
+    }).pipe(Effect.provide(realQueryRunner)),
+  ),
+);
+
+it.effect("starts later sessions without a server that never answered, until it does", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const url = "https://asleep.fixture.invalid/mcp";
+      const sets: Array<ReadonlyArray<string>> = [];
+      const registrationStarted = Promise.withResolvers<void>();
+      const gaveUp = Promise.withResolvers<void>();
+      const joined = Promise.withResolvers<void>();
+      const querySpy = vi.spyOn(ClaudeSdk, "query").mockImplementation(
+        () =>
+          ({
+            initializationResult: async () => ({}),
+            setMcpServers: async (servers: Record<string, unknown>) => {
+              sets.push(Object.keys(servers));
+              registrationStarted.resolve();
+              if (sets.length === 1) await gaveUp.promise;
+              if (sets.length === 3) joined.resolve();
+              return { added: [], removed: [], errors: {} };
+            },
+            // As Claude Code 2 reports a server that used up its 30 seconds.
+            mcpServerStatus: async () => [
+              { name: "docs", status: "failed", error: "Connection timed out after 30000ms" },
+            ],
+            close: vi.fn(),
+            [Symbol.asyncDispose]: async () => {},
+          }) as unknown as ClaudeSdk.Query,
+      );
+      let awake = false;
+      const probed: Array<RequestInit | undefined> = [];
+      vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+        assert.equal(input, url);
+        probed.push(init);
+        if (!awake) throw new Error("connect timeout");
+        return new Response(null, { status: 401 });
+      });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          querySpy.mockRestore();
+          vi.unstubAllGlobals();
+        }),
+      );
+      const runner = yield* ClaudeAgentSdkQueryRunner;
+      const { resume, ...options } = resumedMcpQueryInput.options;
+      const input = {
+        ...resumedMcpQueryInput,
+        options: {
+          ...options,
+          sessionId: resume,
+          mcpServers: {
+            ...resumedMcpQueryInput.options.mcpServers,
+            docs: { type: "http" as const, url, headers: { Authorization: "Bearer fixture" } },
+          },
+        },
+      };
+      const opening = yield* runner.open(input).pipe(Effect.forkChild);
+      yield* Effect.promise(() => registrationStarted.promise);
+      yield* TestClock.adjust("30 seconds");
+      gaveUp.resolve();
+      const first = yield* Fiber.join(opening);
+      assert.deepEqual(first.lateMcpServers, []);
+      yield* first.close;
+
+      // The next session opens with no wait, and hears of the server as soon as it is back.
+      const second = yield* runner.open(input);
+      assert.deepEqual(second.lateMcpServers, ["docs"]);
+      awake = true;
+      yield* TestClock.adjust("1 minute");
+      yield* Effect.promise(() => joined.promise);
+      assert.deepEqual(sets, [["t3-code", "docs"], ["t3-code"], ["t3-code", "docs"]]);
+      assert.isFalse(probed.some((init) => new Headers(init?.headers).has("authorization")));
+      yield* second.close;
     }).pipe(Effect.provide(realQueryRunner)),
   ),
 );
@@ -688,7 +848,7 @@ it.effect.each([
           makeProviderFailure({
             cause: { _tag: "ProviderAdapterTurnStartError", cause: result.failure },
           }).message,
-          "Claude timed out while starting up. Retry the turn; if it keeps failing, check Claude and the server logs.",
+          "Claude timed out while starting up. Try again; if it keeps failing, check Claude and the server logs.",
         );
     }).pipe(Effect.provide(realQueryRunner)),
   ),
@@ -842,7 +1002,10 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
 
 it.effect("hands on every message in order, then the error that ended them", () =>
   Effect.gen(function* () {
-    const sent = Array.from({ length: 200 }, (_, index) => ({ index }) as unknown as SDKMessage);
+    const sent = Array.from(
+      { length: 200 },
+      (_, index) => ({ type: "system", index }) as unknown as SDKMessage,
+    );
     const failure = new Error("the CLI went away");
     async function* messages() {
       for (const [index, message] of sent.entries()) {
@@ -866,10 +1029,79 @@ it.effect("hands on every message in order, then the error that ended them", () 
   }),
 );
 
+it.effect.each([
+  // The CLI has nothing more to say, so without the error the turn would never end.
+  ["and is the last one", ""],
+  ["and the turn ends in the same piece", '{"type":"result","subtype":"success"}\n'],
+])("ends with an error after the messages before the one that was cut off, %s", ([, rest]) =>
+  Effect.gen(function* () {
+    const stdout = new NodeStream.PassThrough();
+    const message = (text: string) => ({ type: "assistant", text }) as unknown as SDKMessage;
+    // The SDK's side: it hands on whole lines and drops the cut one.
+    const lines = NodeReadline.createInterface({ input: stdout })[Symbol.asyncIterator]();
+    const messages: AsyncIterable<SDKMessage, void> = {
+      [Symbol.asyncIterator]: () => ({
+        next: async () => {
+          for (;;) {
+            const line = String((await lines.next()).value);
+            if (line.endsWith("}")) return { done: false as const, value: JSON.parse(line) };
+          }
+        },
+        return: async () => ({ done: true as const, value: undefined }),
+      }),
+    };
+    setImmediate(() => {
+      stdout.write('{"type":"assistant","text":"one"}\n');
+      stdout.write(`{"type":"assistant","text":"two"}\n{"type":"user","mess\n${rest}`);
+    });
+    const seen: Array<SDKMessage> = [];
+    const error = yield* claudeQueryMessageStream(
+      messages,
+      (cause) => cause,
+      () => stdout,
+    ).pipe(
+      Stream.runForEach((each) => Effect.sync(() => void seen.push(each))),
+      Effect.flip,
+    );
+    assert.deepEqual(seen, [message("one"), message("two")]);
+    assert.instanceOf(error, ClaudeCutMessageError);
+  }),
+);
+
+it("tells a message that was cut off from all other output, in pieces of any size", () => {
+  const whole = `{"type":"assistant","text":"${"å ".repeat(40)}"}\n`;
+  const harmless = [
+    // Reading started in the middle of a line.
+    'end of a line","more":[1\n',
+    whole,
+    "\n",
+    '{"type":"result"}\r\n',
+    "Warning: something odd\n",
+    "{\n  port: 1\n}\n",
+    // The whole message still follows a lost piece of text.
+    '{"type":"stream_event","event":{"del\n',
+    whole,
+  ].join("");
+  const cuts = (output: string, size: number) => {
+    const stdout = new NodeEvents.EventEmitter();
+    let count = 0;
+    watchCutClaudeMessages(stdout as NodeStream.Readable, () => count++);
+    const bytes = Buffer.from(output);
+    for (let at = 0; at < bytes.length; at += size)
+      stdout.emit("data", bytes.subarray(at, at + size));
+    return count;
+  };
+  for (const size of [1, 2, 7, 64, 4_096]) {
+    assert.equal(cuts(harmless, size), 0);
+    assert.equal(cuts(`${harmless}{"type":"result","resu\n${whole}`, size), 1);
+    assert.equal(cuts(`${harmless}{"\n`, size), 1);
+  }
+});
+
 it.effect("returns the message iterator when its reader stops early", () =>
   Effect.gen(function* () {
     let returned = 0;
-    const first = { index: 0 } as unknown as SDKMessage;
+    const first = { type: "system" } as unknown as SDKMessage;
     const messages: AsyncIterable<SDKMessage, void> = {
       [Symbol.asyncIterator]: () => {
         let sent = false;

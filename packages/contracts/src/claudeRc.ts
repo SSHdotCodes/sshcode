@@ -57,6 +57,8 @@ export const ClaudeRcCommand = Schema.Union([
   Schema.Struct({
     action: Schema.Literal("send"),
     sessionId: SessionId,
+    /** Stays the same when a reply is sent again after a lost answer, so it arrives once. */
+    requestId: Schema.optional(Schema.String.check(Schema.isUUID())),
     text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(100_000)),
   }),
   Schema.Struct({ action: Schema.Literal("interrupt"), sessionId: SessionId }),

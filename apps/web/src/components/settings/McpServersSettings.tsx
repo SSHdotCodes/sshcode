@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import {
   suggestMcpServerName,
@@ -11,6 +12,7 @@ import {
 } from "@t3tools/contracts";
 import { TriangleAlertIcon } from "lucide-react";
 import { useState } from "react";
+import { requestConfirmDialog } from "../../confirmDialog";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -21,7 +23,7 @@ import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
-import { mcpFormText, readMcpForm } from "./mcpServerForm";
+import { mcpFormText, readMcpForm, renamedProjectChoices } from "./mcpServerForm";
 
 /** Where an edit lands: the environment's list, or one project's own entries. */
 type Target = { readonly kind: "environment" } | { readonly kind: "project"; projectId: ProjectId };
@@ -118,7 +120,7 @@ function ServerEditor({
       </label>
       <p className="text-xs text-muted-foreground">
         A command server uses command, args and env. A URL server uses url, headers and, for a
-        registered OAuth app, oauth. Write keys as {"${ENV_VAR}"} or {"{{SAVED_KEY}}"}.
+        registered OAuth app, oauth. Write keys as {"${ENV_VAR}"}.
       </p>
       {error ? (
         <p role="alert" className="text-xs text-destructive-foreground">
@@ -155,11 +157,15 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
       : [];
   const [editor, setEditor] = useState<Editor | null>(null);
   const [imports, setImports] = useState<AgentMcpServers | null | "loading">(null);
+  const privateLabel = usePrivacyLabel();
   const { save, busy, error, setError } = useEnvironmentSettingsSave(environmentId);
   const readAgents = useAtomCommand(serverEnvironment.agentMcpServers, {
     label: "Read agent configs",
     reportFailure: false,
   });
+
+  const tools = useEnvironmentQuery(serverEnvironment.toolsList({ environmentId, input: {} }));
+  const problems = new Map(tools.data?.mcpServers.map(({ name, problem }) => [name, problem]));
 
   const servers = settings?.mcpServers ?? {};
   const issues = settings?.mcpServerIssues ?? [];
@@ -190,9 +196,16 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
 
   async function submit() {
     if (!editor) return;
+    // The switch stays usable beside an open editor, so the server's own state wins.
+    const stored =
+      editor.original === undefined
+        ? undefined
+        : editor.target.kind === "environment"
+          ? servers[editor.original]
+          : projectEntries(editor.target.projectId)[editor.original];
     let config: McpServerConfig;
     try {
-      config = readMcpForm(editor.name, editor.text, editor.enabled);
+      config = readMcpForm(editor.name, editor.text, stored?.enabled ?? editor.enabled);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Check the configuration.");
       return;
@@ -208,6 +221,13 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
           ...(renamed ? { [editor.original!]: null } : {}),
           [editor.name]: config,
         },
+        ...(renamed && {
+          projectSettingsOverrides: renamedProjectChoices(
+            settings?.projectSettingsOverrides ?? {},
+            editor.original!,
+            editor.name,
+          ),
+        }),
       });
       if (saved) edit(null);
       return;
@@ -225,6 +245,10 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
 
   async function remove() {
     if (!editor?.original) return;
+    const message = `Remove ${editor.original}?\nAgents lose its tools, and its settings can't be brought back.`;
+    const confirmed =
+      (await requestConfirmDialog(message, { variant: "destructive" })) ?? window.confirm(message);
+    if (!confirmed) return;
     if (editor.target.kind === "environment") {
       if (await save({ mcpServers: { [editor.original]: null } })) edit(null);
       return;
@@ -288,12 +312,21 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
         ) : null}
         {serverNames.map((name) => {
           const server = servers[name]!;
+          const problem = server.enabled ? problems.get(name) : undefined;
           return (
             <div key={name}>
               <SettingsRow
                 title={name}
                 description={
                   <span className="font-mono text-2xs">{transportSummary(server.transport)}</span>
+                }
+                status={
+                  problem === undefined ? undefined : (
+                    <span className="flex items-start gap-1.5">
+                      <TriangleAlertIcon className="mt-px size-3.5 shrink-0 text-warning" />
+                      Not loaded: {problem}.
+                    </span>
+                  )
                 }
                 control={
                   <div className="flex items-center gap-2">
@@ -385,7 +418,7 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
         ) : null}
         <SettingsRow
           title="Agents that load them"
-          description="All but Claude RC Terminal, outside OpenCode servers and older Pi versions. Some ACP agents load command servers only."
+          description="All but Claude RC Terminal, outside OpenCode servers and older Pi and Step Code versions."
         />
       </SettingsSection>
       {projects.map((project) => {
@@ -396,7 +429,7 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
         return (
           <SettingsSection
             key={`${project.environmentId}:${projectId}`}
-            title={`MCP servers for ${project.title}${project.environmentLabel ? ` on ${project.environmentLabel}` : ""}`}
+            title={`MCP servers for ${privateLabel("Project", project.id, project.title)}${project.environmentLabel ? ` on ${privateLabel("Computer", project.environmentId, project.environmentLabel)}` : ""}`}
             headerAction={
               <Button
                 size="xs"
@@ -550,6 +583,7 @@ export function SkillDefaultsSettings({ environmentId }: { environmentId: Enviro
         list.map((skill) => (
           <SettingsRow
             key={skill.name}
+            serverScoped
             title={skill.name}
             control={
               <Switch

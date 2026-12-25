@@ -1,4 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import type * as NodeFSP from "node:fs/promises";
+import * as NodeModule from "node:module";
 import * as NodeNet from "node:net";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -6,6 +8,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { ProjectId, ThreadId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { useWatchedSignals } from "@t3tools/shared/testing/watchedSignals";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -41,6 +44,9 @@ import * as ProjectSetupScriptRunner from "./ProjectSetupScriptRunner.ts";
 import * as WarmWorktreePool from "./WarmWorktreePool.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 
+/** The module object itself: what is replaced on it reaches every import after a sync. */
+const fsPromises: { -readonly [K in keyof typeof NodeFSP]: (typeof NodeFSP)[K] } =
+  NodeModule.createRequire(import.meta.url)("node:fs/promises");
 const testOnly = it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32");
 const projectId = ProjectId.make("warm-project");
 const nodeCommand = `"${process.execPath}" setup.mjs`;
@@ -637,6 +643,41 @@ testOnly("retires a spare when the repository is no longer eligible for setup re
     assert.isFalse(yield* f.fs.exists(slot!));
     assert.deepEqual(yield* f.slots(), []);
     assert.include(yield* f.git.listWorktreePaths(f.repo), unrelated);
+  }).pipe(Effect.provide(layer)),
+);
+
+const watchSignals = useWatchedSignals();
+
+// The group of process 1 is every process of this user.
+testOnly("a foreground start signals nobody for a refill whose pid is 1", () =>
+  Effect.gen(function* () {
+    const signalled = watchSignals();
+    const f = yield* fixture;
+    yield* f.write(f.repo, "hold-prepare", "");
+    const installing = yield* Deferred.make<void>();
+    const pool = yield* f.makePool("1", (child) =>
+      Effect.sync(() => {
+        const { pid } = child;
+        let first = true;
+        Object.defineProperty(child, "pid", {
+          get: () => {
+            if (!first) Deferred.doneUnsafe(installing, Effect.void);
+            const read = first ? 1 : pid;
+            first = false;
+            return read;
+          },
+        });
+      }),
+    );
+    yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+    const filling = yield* pool.maintain.pipe(Effect.forkChild);
+    yield* Deferred.await(installing);
+    yield* pool.reserveForegroundSetup.pipe(Effect.scoped);
+    assert.deepEqual(
+      signalled.filter((pid) => Math.abs(pid) <= 1),
+      [],
+    );
+    yield* Fiber.interrupt(filling);
   }).pipe(Effect.provide(layer)),
 );
 
@@ -3074,3 +3115,117 @@ testOnly("backs off idle awaitDemand polling to 10 minutes while still waking on
     yield* Fiber.join(periodic);
   }).pipe(Effect.provide(layer)),
 );
+
+for (const [what, last, start] of [
+  ["succeeds", "", ""],
+  ["fails", "process.exit(1);", ""],
+  ["never runs because Git shows the new checkout as changed", "", "crlf"],
+] as const)
+  testOnly(`leaves no checkout behind when a setup that changes a tracked file ${what}`, () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.write(
+        f.repo,
+        "setup.mjs",
+        `
+          import * as fs from "node:fs";
+          fs.mkdirSync("node_modules/pkg", { recursive: true });
+          fs.writeFileSync("pnpm-lock.yaml", "rewritten by the installer");
+          ${last}
+        `,
+      );
+      if (start === "crlf") {
+        yield* f.write(f.repo, "windows.txt", "one\r\ntwo\r\n");
+        yield* f.runGit(f.repo, ["add", "."]);
+        yield* f.runGit(f.repo, ["commit", "-qm", "windows line endings"]);
+        yield* f.write(f.repo, ".gitattributes", "*.txt text eol=crlf\n");
+        yield* f.runGit(f.repo, ["add", ".gitattributes"]);
+      }
+      yield* f.runGit(f.repo, ["commit", "-qam", "setup that rewrites the lockfile"]);
+      const pool = yield* f.makePool();
+      yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+      for (let pass = 0; pass < 3; pass++) yield* pool.maintain;
+      assert.isNull(yield* pool.claim(f.userRequest("not-from-this-spare")));
+      assert.deepEqual(yield* f.slots(), []);
+      assert.deepEqual(yield* f.git.listWorktreePaths(f.repo), [f.repo]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+testOnly("a chat on a network folder that never answers does not hold up a start elsewhere", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const pool = yield* f.makePool();
+    yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+    yield* pool.maintain;
+    const [slot] = yield* f.slots();
+    f.published.set(ThreadId.make("on-a-share"), "/unreachable-share/checkout");
+    const asked = yield* Deferred.make<void>();
+    const { realpath } = fsPromises;
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        fsPromises.realpath = ((target: string, ...rest: []) => {
+          if (!target.startsWith("/unreachable-share")) return realpath(target, ...rest);
+          Deferred.doneUnsafe(asked, Effect.void);
+          return new Promise<string>(() => {});
+        }) as typeof realpath;
+        NodeModule.syncBuiltinESMExports();
+      }),
+      () =>
+        Effect.sync(() => {
+          fsPromises.realpath = realpath;
+          NodeModule.syncBuiltinESMExports();
+        }),
+    );
+    const claiming = yield* pool.claim(f.userRequest("elsewhere")).pipe(Effect.forkChild);
+    yield* Deferred.await(asked);
+    yield* TestClock.adjust("5 seconds");
+    assert.isNull(yield* Fiber.join(claiming));
+
+    // The spare stays one, for the first start after the share is back.
+    f.published.clear();
+    const lease = yield* pool.claim(f.userRequest("share-is-back"));
+    assert.equal(lease?.path, slot);
+    yield* lease!.publish;
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+for (const why of ["its reuse step fails halfway", "the start is cancelled"] as const)
+  testOnly(`removes a spare that a start had already changed when ${why}`, () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      if (why === "its reuse step fails halfway") {
+        yield* f.write(
+          f.repo,
+          "setup.mjs",
+          `${setupScript}\nif (phase === "reuse") process.exit(1);`,
+        );
+        yield* f.runGit(f.repo, ["commit", "-qam", "a reuse step that fails after its work"]);
+      }
+      const pool = yield* f.makePool();
+      yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+      yield* pool.maintain;
+      const [slot] = yield* f.slots();
+      const lease = yield* pool.claim(f.userRequest("undone"));
+      if (why === "the start is cancelled") {
+        assert.equal(lease?.path, slot);
+        assert.equal(yield* f.read(slot!, "configured"), "local fixture");
+        // A subagent's worktree starts with the uncommitted work of its lead.
+        yield* f.write(slot!, "README.md", "copied from the lead");
+        yield* f.write(slot!, "new.txt", "copied from the lead");
+        yield* lease!.abandon;
+      } else assert.isNull(lease);
+      assert.notInclude(yield* f.git.listLocalBranchNames(f.repo), "undone");
+      yield* pool.maintain;
+      assert.isFalse(yield* f.fs.exists(slot!));
+      assert.notInclude(yield* f.registered(f.repo), slot!);
+
+      // Commits are never the pool's to throw away.
+      const other = yield* pool.claim(f.userRequest("with-a-commit"));
+      if (other === null) return;
+      yield* f.write(other.path, "README.md", "work");
+      yield* f.runGit(other.path, ["commit", "-qam", "work"]);
+      yield* other.abandon;
+      yield* pool.maintain;
+      assert.isTrue(yield* f.fs.exists(other.path));
+    }).pipe(Effect.provide(layer)),
+  );

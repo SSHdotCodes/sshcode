@@ -1,7 +1,19 @@
+import {
+  formatFilePathPosition,
+  parseFileUrlHref,
+  splitFilePathPosition,
+} from "@t3tools/shared/fileLinks";
+
 import { isMacPlatform } from "../../lib/utils";
 import { SELECTION_MULTI_CLICK_INTERVAL_MS } from "../../lib/selectionActions";
-import { collectWrappedTerminalLinkLine, extractTerminalLinks } from "../../terminal-links";
 import {
+  collectWrappedTerminalLinkLine,
+  extractTerminalLinks,
+  isTerminalUrl,
+} from "../../terminal-links";
+import {
+  GHOSTTY_CELL_WIDE,
+  ghosttyCellRowText,
   GhosttyTerminalCore,
   type GhosttyScrollbar,
   type GhosttySnapshot,
@@ -34,10 +46,16 @@ const TERMINAL_GLYPH_FALLBACKS =
 // reject the whole string.
 export const DEFAULT_TERMINAL_FONT_FAMILY =
   '"SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", ' + TERMINAL_GLYPH_FALLBACKS;
+/** Over a slow connection the 1.2 MB symbol font comes later than the terminal. */
+const SYMBOLS_FONT_WAIT_MS = 300;
 const CONTENT_PADDING = 4;
+/** The size the server gives a shell before any window tells it another. */
+const UNMEASURED_GRID = { cols: 120, rows: 30 };
 const MIN_SCROLLBAR_THUMB_HEIGHT = 18;
 /** Half a blink cycle: the visible and hidden phases are equally long. */
 const CURSOR_BLINK_INTERVAL_MS = 500;
+/** Output can stream for minutes; nobody reads the words faster than this. */
+const SCREEN_TEXT_INTERVAL_MS = 500;
 const TERMINAL_FONT_LOAD_TEXT = "iMW0@# .";
 const TERMINAL_FONT_LOAD_VARIANTS = [
   "normal 400",
@@ -63,13 +81,12 @@ let symbolsFontLoad: Promise<void> | null = null;
 function ensureTerminalSymbolsFont(): Promise<void> {
   if (symbolsFontLoad !== null) return symbolsFontLoad;
   symbolsFontLoad = (async () => {
-    try {
-      const face = new FontFace("Symbols Nerd Font Mono", `url(${symbolsFontUrl})`);
-      document.fonts.add(await face.load());
-    } catch {
-      // Locally installed fallback faces still apply.
-    }
-  })();
+    const face = new FontFace("Symbols Nerd Font Mono", `url(${symbolsFontUrl})`);
+    document.fonts.add(await face.load());
+  })().catch(() => {
+    // Locally installed fallback faces still apply. The next terminal tries again.
+    symbolsFontLoad = null;
+  });
   return symbolsFontLoad;
 }
 
@@ -233,16 +250,39 @@ export function terminalGridCellAt(options: {
 }
 
 function terminalRowText(row: GhosttySnapshot["rowData"][number], trimRight: boolean): string {
-  const text = row.cells.map((cell) => cell.text || " ").join("");
+  const text = row.cells.map(ghosttyCellRowText).join("");
   return trimRight ? text.trimEnd() : text;
 }
 
 function terminalColumnOffset(row: GhosttySnapshot["rowData"][number], column: number): number {
   let offset = 0;
   for (let cellIndex = 0; cellIndex < column; cellIndex += 1) {
-    offset += row.cells[cellIndex]?.text.length || 1;
+    const cell = row.cells[cellIndex];
+    offset += cell ? ghosttyCellRowText(cell).length : 1;
   }
   return offset;
+}
+
+/** Whether a column is the right half of the wide character before it. */
+function isWideTail(row: GhosttySnapshot["rowData"][number], column: number): boolean {
+  return row.cells[column]?.wide === GHOSTTY_CELL_WIDE.spacerTail;
+}
+
+/**
+ * What a link made by the program itself (OSC 8) opens: a web address, or the path of a file link,
+ * whose host names the computer the program runs on. Null for kinds nothing here can open.
+ */
+function programLinkTarget(uri: string): string | null {
+  if (isTerminalUrl(uri)) return uri;
+  const file = parseFileUrlHref(uri.replace(/^file:\/\/[^/]*/iu, "file://"));
+  if (file === null) return null;
+  let path = file.path;
+  try {
+    path = decodeURIComponent(path);
+  } catch {
+    // A name with a bare percent sign is meant as it stands.
+  }
+  return formatFilePathPosition(splitFilePathPosition(path, file.hash));
 }
 
 export interface TerminalLinkWithRange {
@@ -299,7 +339,8 @@ export function terminalLinkAtPositionWithRange(
   // Ghostty's soft-wrap flag is authoritative: when the last collected row
   // still wraps onward, its continuation is outside the viewport.
   const continuesBelowViewport = lastRow !== undefined && lastRow.wrapsToNext;
-  const offset = segment.startIndex + terminalColumnOffset(row, column);
+  const offset =
+    segment.startIndex + terminalColumnOffset(row, isWideTail(row, column) ? column - 1 : column);
   for (const match of extractTerminalLinks(wrappedLine.text)) {
     if (offset >= match.start && offset < match.end) {
       // A truncated tail must not activate as a complete link.
@@ -313,6 +354,7 @@ export function terminalLinkAtPositionWithRange(
       const startRow = startSegment ? rows[startSegment.bufferLineNumber - 1] : undefined;
       const endRow = endSegment ? rows[endSegment.bufferLineNumber - 1] : undefined;
       if (!startSegment || !endSegment || !startRow || !endRow) return null;
+      const endColumn = terminalColumnAtOffset(endRow, match.end - 1 - endSegment.startIndex);
       return {
         text: match.text,
         range: {
@@ -321,7 +363,7 @@ export function terminalLinkAtPositionWithRange(
             y: startSegment.bufferLineNumber - 1,
           },
           end: {
-            x: terminalColumnAtOffset(endRow, match.end - 1 - endSegment.startIndex),
+            x: isWideTail(endRow, endColumn + 1) ? endColumn + 1 : endColumn,
             y: endSegment.bufferLineNumber - 1,
           },
         },
@@ -566,6 +608,8 @@ export class GhosttyTerminalSurface {
   readonly canvas: HTMLCanvasElement;
   readonly input: HTMLTextAreaElement;
   readonly scrollbar: HTMLDivElement;
+  /** The lines the canvas shows, for screen readers, which cannot read a drawing. */
+  readonly screenText: HTMLDivElement;
   cols = 1;
   rows = 1;
 
@@ -586,6 +630,7 @@ export class GhosttyTerminalSurface {
   private snapshot: GhosttySnapshot | null = null;
   private frame = 0;
   private cursorTimer: number | null = null;
+  private screenTextTimer: number | null = null;
   private compositionInputToSuppress: string | null = null;
   private compositionSuppressionTimer: number | null = null;
   private cursorOn = true;
@@ -622,7 +667,8 @@ export class GhosttyTerminalSurface {
     clickCount: number;
   } | null = null;
   private hoveredLink: TerminalLinkWithRange | null = null;
-  private hoverPointer: { x: number; y: number } | null = null;
+  /** Where the mouse is, and whether a click there would open a link even if the program takes clicks. */
+  private hoverPointer: { x: number; y: number; bypassesProgram: boolean } | null = null;
   private selectionClickSequence: TerminalSelectionClickSequence | null = null;
   private selectionMoved = false;
   private composing = false;
@@ -659,6 +705,7 @@ export class GhosttyTerminalSurface {
     input: HTMLTextAreaElement,
     scrollbar: HTMLDivElement,
     scrollbarThumb: HTMLDivElement,
+    screenText: HTMLDivElement,
     context: CanvasRenderingContext2D,
     core: GhosttyTerminalCore,
     metrics: GhosttyCellMetrics,
@@ -670,6 +717,7 @@ export class GhosttyTerminalSurface {
     this.input = input;
     this.scrollbar = scrollbar;
     this.scrollbarThumb = scrollbarThumb;
+    this.screenText = screenText;
     this.context = context;
     this.core = core;
     this.mouseAnyEventTracking = core.isMouseAnyEventTracking();
@@ -717,7 +765,11 @@ export class GhosttyTerminalSurface {
     scrollbarThumb.className =
       "absolute inset-x-px top-0 rounded-[3px] bg-[var(--app-theme-terminal-scrollbar,var(--app-scrollbar-thumb))] transition-[background-color] duration-[120ms] ease-[ease-out] group-hover:bg-[var(--app-theme-terminal-scrollbar-hover,var(--app-scrollbar-thumb-hover))] group-focus-visible:bg-[var(--app-theme-terminal-scrollbar-hover,var(--app-scrollbar-thumb-hover))]";
     scrollbar.append(scrollbarThumb);
-    mount.replaceChildren(canvas, input, scrollbar);
+    const screenText = document.createElement("div");
+    screenText.className = "sr-only whitespace-pre select-none";
+    screenText.setAttribute("role", "group");
+    screenText.setAttribute("aria-label", "Terminal screen");
+    mount.replaceChildren(canvas, input, screenText, scrollbar);
 
     const context = canvas.getContext("2d", { alpha: false });
     if (!context) throw new Error("Canvas 2D is unavailable");
@@ -727,16 +779,22 @@ export class GhosttyTerminalSurface {
     context.fillStyle = `rgb(${options.theme.background.r}, ${options.theme.background.g}, ${options.theme.background.b})`;
     context.fillRect(0, 0, canvas.width, canvas.height);
     const fontSize = terminalFontSize(options.font?.size);
-    try {
-      // Cell metrics must come from the faces that will render; measuring before
-      // the bundled webfonts load would size the grid from a fallback font.
-      await ensureTerminalSymbolsFont();
-    } catch {
-      // Metrics fall back to whichever faces are already available.
-    }
+    // The symbols change no metrics, so a terminal can open without them and redraw later.
+    let symbolsShown = false;
+    const symbols = ensureTerminalSymbolsFont().then(() => {
+      symbolsShown = true;
+    });
+    await Promise.race([
+      symbols,
+      new Promise((resolve) => window.setTimeout(resolve, SYMBOLS_FONT_WAIT_MS)),
+    ]);
     const fontFamily = await loadTerminalFontFamily(options.font?.family, fontSize);
     const metrics = measureGhosttyCell(context, fontSize, fontFamily);
-    const grid = terminalGridSize(mount.clientWidth, mount.clientHeight, metrics, CONTENT_PADDING);
+    // A mount that is out of sight has no size. Output laid out in one column stays garbled for good.
+    const grid =
+      mount.clientWidth > 0 && mount.clientHeight > 0
+        ? terminalGridSize(mount.clientWidth, mount.clientHeight, metrics, CONTENT_PADDING)
+        : UNMEASURED_GRID;
     const core = await GhosttyTerminalCore.create(
       grid.cols,
       grid.rows,
@@ -751,6 +809,7 @@ export class GhosttyTerminalSurface {
       input,
       scrollbar,
       scrollbarThumb,
+      screenText,
       context,
       core,
       metrics,
@@ -758,7 +817,14 @@ export class GhosttyTerminalSurface {
       options,
     );
     surface.fit();
+    if (!symbolsShown) void symbols.then(() => surface.repaint());
     return surface;
+  }
+
+  private repaint(): void {
+    if (this.disposed) return;
+    this.forceFullRender = true;
+    this.requestRender();
   }
 
   /** Pause canvas work without interrupting output parsing or terminal replies. */
@@ -987,7 +1053,7 @@ export class GhosttyTerminalSurface {
     this.pasteShortcutToken += 1;
     if (text.length === 0) return;
     const encoded = this.core.encodePaste(text);
-    if (encoded.length > 0) this.options.onData(encoded);
+    if (encoded.length > 0) this.sendUserInput(encoded);
   }
 
   /**
@@ -1060,6 +1126,8 @@ export class GhosttyTerminalSurface {
   }
 
   clearSelection(): void {
+    // The host calls this for every piece of output, mostly with nothing selected.
+    const hadSelection = this.selectionEnd !== null || this.selectionAnchorScreen !== null;
     this.clearPrimedCopy();
     this.core.clearSelection();
     this.selectionEnd = null;
@@ -1069,6 +1137,7 @@ export class GhosttyTerminalSurface {
     this.selectionBase = null;
     this.setSelectionAutoscroll(0);
     this.options.onSelectionChange();
+    if (!hadSelection) return;
     // Selection highlights span rows Ghostty may not mark dirty for this change.
     this.forceFullRender = true;
     this.requestRender();
@@ -1079,6 +1148,16 @@ export class GhosttyTerminalSurface {
     this.forceFullRender = true;
     this.scrollbarDirty = true;
     this.requestRender();
+  }
+
+  /** Brings a view left in history back to the prompt; call it for input the user typed or pasted. */
+  revealPrompt(): void {
+    if (!this.input.readOnly && !this.isAtBottom()) this.scrollToBottom();
+  }
+
+  private sendUserInput(data: string): void {
+    this.revealPrompt();
+    this.options.onData(data);
   }
 
   isAtBottom(): boolean {
@@ -1106,6 +1185,7 @@ export class GhosttyTerminalSurface {
       this.options.onResize(this.cols, this.rows);
     }
     this.cancelRender();
+    if (this.screenTextTimer !== null) window.clearTimeout(this.screenTextTimer);
     if (this.compositionSuppressionTimer !== null) {
       window.clearTimeout(this.compositionSuppressionTimer);
     }
@@ -1118,6 +1198,7 @@ export class GhosttyTerminalSurface {
     ) {
       this.canvas.remove();
       this.input.remove();
+      this.screenText.remove();
       this.scrollbar.remove();
     }
   }
@@ -1226,6 +1307,12 @@ export class GhosttyTerminalSurface {
       }
       return;
     }
+    const copyOnly = event.ctrlKey && event.shiftKey && isTerminalCopyShortcut(event);
+    if (copyOnly && !this.core.hasKittyKeyboard()) {
+      // Ctrl+Shift+C only copies. Shells print the code this chord would send as text.
+      event.preventDefault();
+      return;
+    }
     if (isTerminalPasteShortcut(event)) {
       const clipboard = navigator.clipboard;
       if (typeof clipboard?.readText === "function") {
@@ -1239,7 +1326,7 @@ export class GhosttyTerminalSurface {
           (text) => {
             if (this.disposed || this.pasteShortcutToken !== token) return;
             this.pasteShortcutToken += 1;
-            if (text.length > 0) this.options.onData(this.core.encodePaste(text));
+            if (text.length > 0) this.sendUserInput(this.core.encodePaste(text));
           },
           () => {
             // Clipboard read denied; the native paste event remains the path.
@@ -1254,7 +1341,9 @@ export class GhosttyTerminalSurface {
     this.encodedKeyCodes.add(event.code);
     event.preventDefault();
     event.stopPropagation();
-    this.options.onData(data);
+    // Kitty sessions report a bare modifier too, which may only start a paging or copy shortcut.
+    if (["Shift", "Control", "Alt", "Meta"].includes(event.key)) this.options.onData(data);
+    else this.sendUserInput(data);
   };
 
   private readonly onKeyUp = (event: KeyboardEvent) => {
@@ -1352,7 +1441,7 @@ export class GhosttyTerminalSurface {
     // The native paste won the race with actual text; a pending clipboard read
     // must not double. An empty native paste leaves the read as the only path.
     this.pasteShortcutToken += 1;
-    this.options.onData(this.core.encodePaste(data));
+    this.sendUserInput(this.core.encodePaste(data));
   };
 
   private readonly onCompositionStart = () => {
@@ -1364,7 +1453,7 @@ export class GhosttyTerminalSurface {
   private readonly onCompositionEnd = (event: CompositionEvent) => {
     this.composing = false;
     const data = this.input.value || event.data;
-    if (data.length > 0) this.options.onData(data);
+    if (data.length > 0) this.sendUserInput(data);
     this.input.value = "";
     this.compositionInputToSuppress = data;
     this.compositionSuppressionTimer = window.setTimeout(() => {
@@ -1383,7 +1472,7 @@ export class GhosttyTerminalSurface {
       return;
     }
     this.clearCompositionInputSuppression();
-    if (data.length > 0) this.options.onData(data);
+    if (data.length > 0) this.sendUserInput(data);
     this.input.value = "";
   };
 
@@ -1543,7 +1632,7 @@ export class GhosttyTerminalSurface {
       shouldReportTerminalMouse(anyEventTracking, event)
     ) {
       event.preventDefault();
-      this.hoverPointer = { x: event.clientX, y: event.clientY };
+      this.trackHoverPointer(event);
       // A drag whose press was already sent to the terminal application cannot
       // turn into link activation midway through, so link feedback would lie.
       this.setHoveredLink(null);
@@ -1616,8 +1705,16 @@ export class GhosttyTerminalSurface {
     }, 80);
   }
 
+  private trackHoverPointer(event: PointerEvent): void {
+    this.hoverPointer = {
+      x: event.clientX,
+      y: event.clientY,
+      bypassesProgram: !shouldReportTerminalMouse(true, event),
+    };
+  }
+
   private updateHoverCursor(event: PointerEvent): void {
-    this.hoverPointer = { x: event.clientX, y: event.clientY };
+    this.trackHoverPointer(event);
     this.refreshHoveredLink();
   }
 
@@ -1634,6 +1731,11 @@ export class GhosttyTerminalSurface {
 
   private refreshHoveredLink(): void {
     const pointer = this.hoverPointer;
+    if (pointer && !pointer.bypassesProgram && this.core.isMouseTracking()) {
+      this.setHoveredLink(null);
+      this.canvas.style.cursor = "default";
+      return;
+    }
     const link = pointer ? this.linkAt(pointer.x, pointer.y) : null;
     this.setHoveredLink(link);
   }
@@ -1704,8 +1806,7 @@ export class GhosttyTerminalSurface {
       if (event.type === "pointercancel") {
         this.clearHoveredLink();
       } else {
-        this.hoverPointer = { x: event.clientX, y: event.clientY };
-        this.refreshHoveredLink();
+        this.updateHoverCursor(event);
       }
       return;
     }
@@ -1996,6 +2097,7 @@ export class GhosttyTerminalSurface {
       return;
     }
     this.snapshot = this.core.snapshot();
+    if (this.snapshot.dirtyRows.size > 0) this.scheduleScreenText();
     // A cursor that is not blinking right now must be drawn, never caught in an
     // off phase left behind by a blink that has since been turned off.
     if (!this.blinkEnabled()) this.cursorOn = true;
@@ -2045,6 +2147,15 @@ export class GhosttyTerminalSurface {
     }
     this.forceFullRender = false;
     this.scheduleCursorBlink();
+  }
+
+  private scheduleScreenText(): void {
+    this.screenTextTimer ??= window.setTimeout(() => {
+      this.screenTextTimer = null;
+      const lines = this.snapshot?.rowData.map((row) => row.text.trimEnd()) ?? [];
+      const text = lines.join("\n").trimEnd();
+      if (this.screenText.textContent !== text) this.screenText.textContent = text;
+    }, SCREEN_TEXT_INTERVAL_MS);
   }
 
   private scheduleCursorBlink(): void {
@@ -2126,6 +2237,8 @@ export class GhosttyTerminalSurface {
     if (!cell) return null;
     const explicitHyperlink = this.core.hyperlinkAt(cell.x, cell.y);
     if (explicitHyperlink) {
+      const target = programLinkTarget(explicitHyperlink);
+      if (target === null) return null;
       const start = { ...cell };
       const end = { ...cell };
       while (true) {
@@ -2151,7 +2264,7 @@ export class GhosttyTerminalSurface {
         end.y = next.y;
       }
       return {
-        text: explicitHyperlink,
+        text: target,
         range: { start, end },
       };
     }

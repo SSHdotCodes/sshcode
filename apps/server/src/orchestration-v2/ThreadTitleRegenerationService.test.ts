@@ -3,6 +3,7 @@ import { assert, describe, it, vi } from "@effect/vitest";
 import {
   type ChatAttachment,
   CommandId,
+  EventId,
   MessageId,
   ProjectId,
   ProviderDriverKind,
@@ -10,6 +11,7 @@ import {
   ThreadId,
   TextGenerationError,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -25,6 +27,7 @@ import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as EventSink from "./EventSink.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as ThreadTitleRegeneration from "./ThreadTitleRegenerationService.ts";
@@ -112,6 +115,7 @@ function makeHarness(
   );
   return {
     layer: Layer.mergeAll(
+      layerOrchestrator,
       layerThreadManagement,
       layerTitleRegeneration,
       layerOutbox,
@@ -469,6 +473,149 @@ describe("ThreadTitleRegenerationService", () => {
     }),
   );
 
+  it.effect("keeps the name a fork was given before its first message", () =>
+    Effect.gen(function* () {
+      const harness = makeHarness();
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const sourceThreadId = yield* createThread({
+          command: "command:title:fork:create",
+          thread: "thread:title:fork",
+        });
+        yield* dispatchUserMessage({
+          command: "command:title:fork:message",
+          threadId: sourceThreadId,
+          text: "Speed up the search",
+        });
+        const { runs } = yield* threads.getThreadProjection(sourceThreadId);
+        yield* threads.dispatch({
+          type: "prepared-run.fail",
+          commandId: CommandId.make("command:title:fork:end"),
+          threadId: sourceThreadId,
+          runId: runs[0]!.id,
+          failure: {
+            class: "provider_error",
+            message: "No provider in this test",
+            code: null,
+            retryable: null,
+          },
+        });
+
+        for (const [key, rename, expected] of [
+          ["renamed", "Search with an index", "Search with an index"],
+          ["untouched", undefined, "Try an index"],
+        ] as const) {
+          const threadId = ThreadId.make(`thread:title:fork:${key}`);
+          yield* threads.dispatch({
+            type: "thread.fork",
+            commandId: CommandId.make(`command:title:fork:${key}`),
+            sourceThreadId,
+            targetThreadId: threadId,
+            sourcePoint: { type: "run", runId: runs[0]!.id },
+            title: "Seed title fork",
+            createdBy: "user",
+            creationSource: "web",
+          });
+          if (rename !== undefined)
+            yield* threads.dispatch({
+              type: "thread.metadata.update",
+              commandId: CommandId.make(`command:title:fork:${key}:rename`),
+              threadId,
+              title: rename,
+            });
+          yield* threads.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`command:title:fork:${key}:message`),
+            threadId,
+            messageId: MessageId.make(`command:title:fork:${key}:message:message`),
+            text: "Try an index",
+            titleSeed: "Try an index",
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "defer_start" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          assert.equal((yield* threads.getThreadProjection(threadId)).thread.title, expected, key);
+        }
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("titles a chat again when its first message was taken back and another one sent", () =>
+    Effect.gen(function* () {
+      const harness = makeHarness();
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const events = yield* EventSink.EventSinkV2;
+        for (const { key, status, rename, again } of [
+          { key: "taken-back", status: "rolled_back", again: true },
+          { key: "still-there", status: "completed", again: false },
+          { key: "renamed", status: "rolled_back", rename: "My own name", again: false },
+        ] as const) {
+          const threadId = yield* createThread({
+            command: `command:title:over:${key}:create`,
+            thread: `thread:title:over:${key}`,
+            title: "Fix the login",
+          });
+          yield* dispatchUserMessage({
+            command: `command:title:over:${key}:first`,
+            threadId,
+            text: "Fix the login",
+          });
+          if (rename !== undefined)
+            yield* threads.dispatch({
+              type: "thread.metadata.update",
+              commandId: CommandId.make(`command:title:over:${key}:rename`),
+              threadId,
+              title: rename,
+            });
+          const run = (yield* threads.getThreadProjection(threadId)).runs[0]!;
+          const now = yield* DateTime.now;
+          yield* events.write({
+            events: [
+              {
+                id: EventId.make(`event:title:over:${key}`),
+                type: "run.updated",
+                threadId,
+                runId: run.id,
+                providerInstanceId: run.providerInstanceId,
+                occurredAt: now,
+                payload: { ...run, status, startedAt: now, completedAt: now },
+              },
+            ],
+          });
+          const second = CommandId.make(`command:title:over:${key}:second`);
+          yield* threads.dispatch({
+            type: "message.dispatch",
+            commandId: second,
+            threadId,
+            messageId: MessageId.make(`${second}:message`),
+            text: "Write a poem",
+            titleSeed: "Write a poem",
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "defer_start" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+          // The title stays until the new one is written, so a small correction does not flicker.
+          const { thread } = yield* threads.getThreadProjection(threadId);
+          assert.equal(thread.title, rename ?? "Fix the login", key);
+          assert.deepEqual(
+            (yield* outbox.listByCommandId(second)).flatMap(({ request }) =>
+              request.type === "thread-title.generate" ? [request.kind] : [],
+            ),
+            again ? [{ type: "initial", messageId: MessageId.make(`${second}:message`) }] : [],
+            key,
+          );
+        }
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
   it.effect("arms and clears the regeneration marker through metadata commands", () =>
     Effect.gen(function* () {
       const harness = makeHarness();
@@ -810,6 +957,95 @@ describe("ThreadTitleRegenerationService", () => {
         const projection = yield* threads.getThreadProjection(threadId);
         assert.equal(projection.thread.title, "Seed title");
         assert.isNotOk(projection.thread.titleRegeneration);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("tries a first title that failed or was a guess again once a turn has ended", () =>
+    Effect.gen(function* () {
+      const harness = makeHarness({
+        generateTitle: ({ previousTitle, message }) =>
+          previousTitle !== undefined
+            ? Effect.succeed({ title: "Speed up search" })
+            : message === "Guess"
+              ? Effect.succeed({ title: "Fix an issue", needsRefinement: true })
+              : message === "Clear"
+                ? Effect.succeed({ title: "Clear request" })
+                : Effect.fail(
+                    new TextGenerationError({
+                      operation: "generateThreadTitle",
+                      detail: "Limit reached",
+                      reason: "usage_limit",
+                    }),
+                  ),
+      });
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const service = yield* ThreadTitleRegeneration.ThreadTitleRegenerationService;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const events = yield* EventSink.EventSinkV2;
+        for (const { key, text, first, last, rename } of [
+          { key: "failed", text: "Limit", first: "Seed title", last: "Speed up search" },
+          { key: "guess", text: "Guess", first: "Fix an issue", last: "Speed up search" },
+          { key: "clear", text: "Clear", first: "Clear request", last: "Clear request" },
+          {
+            key: "renamed",
+            text: "Limit",
+            first: "Seed title",
+            rename: "My own name",
+            last: "My own name",
+          },
+        ] as const) {
+          const threadId = yield* createThread({
+            command: `command:title:again:${key}:create`,
+            thread: `thread:title:again:${key}`,
+          });
+          const messageCommand = `command:title:again:${key}:message`;
+          yield* dispatchUserMessage({ command: messageCommand, threadId, text });
+          yield* service.execute({
+            threadId,
+            requestId: yield* armRegeneration({ command: `command:title:again:${key}`, threadId }),
+            kind: { type: "initial", messageId: MessageId.make(`${messageCommand}:message`) },
+          });
+          const titled = yield* threads.getThreadProjection(threadId);
+          assert.equal(titled.thread.title, first, key);
+          if (rename !== undefined)
+            yield* threads.dispatch({
+              type: "thread.metadata.update",
+              commandId: CommandId.make(`command:title:again:${key}:rename`),
+              threadId,
+              title: rename,
+            });
+
+          const run = titled.runs[0]!;
+          const now = yield* DateTime.now;
+          yield* events.write({
+            events: [
+              {
+                id: EventId.make(`event:title:again:${key}`),
+                type: "run.updated",
+                threadId,
+                runId: run.id,
+                providerInstanceId: run.providerInstanceId,
+                occurredAt: now,
+                payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+              },
+            ],
+          });
+          yield* Effect.yieldNow;
+          const requestId = CommandId.make(`title-again:${run.id}`);
+          const again = (yield* outbox.listByCommandId(requestId)).map(({ request }) => request);
+          assert.deepEqual(
+            again,
+            first === last || rename !== undefined
+              ? []
+              : [{ type: "thread-title.generate", kind: { type: "regenerate" } }],
+            key,
+          );
+          if (again.length > 0)
+            yield* service.execute({ threadId, requestId, kind: { type: "regenerate" } });
+          assert.equal((yield* threads.getThreadProjection(threadId)).thread.title, last, key);
+        }
       }).pipe(Effect.provide(harness.layer));
     }),
   );

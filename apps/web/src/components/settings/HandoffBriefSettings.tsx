@@ -103,7 +103,7 @@ export function HandoffBriefSettingsRows() {
             </span>
           ) : (
             <div className="flex flex-wrap items-center justify-end gap-2">
-              {usesChosenWriter && canChooseWriter ? (
+              {(usesChosenWriter || mixedWriter) && canChooseWriter ? (
                 <ProviderModelPicker
                   environmentId={environmentId}
                   activeInstanceId={writerSelection.instanceId}
@@ -176,17 +176,32 @@ export function HandoffBriefSettingsRows() {
                 mixed={mixedWriter}
                 checked={mixedWriter ? false : usesChosenWriter}
                 disabled={!usesChosenWriter && !canChooseWriter}
-                onCheckedChange={(checked) =>
+                onCheckedChange={(checked) => {
+                  if (!checked) {
+                    updateSettings({ handoffBriefModelSelection: null });
+                    return;
+                  }
+                  // Every selected target gets this model, so it must run on all of them.
+                  const reason = disabledReason(
+                    defaultSelection.instanceId,
+                    defaultSelection.model,
+                  );
+                  if (reason) {
+                    toastManager.add({
+                      type: "error",
+                      title: "Handoff brief writer not saved",
+                      description: reason,
+                    });
+                    return;
+                  }
                   updateSettings({
-                    handoffBriefModelSelection: checked
-                      ? createModelSelection(
-                          defaultSelection.instanceId,
-                          defaultSelection.model,
-                          defaultSelection.options,
-                        )
-                      : null,
-                  })
-                }
+                    handoffBriefModelSelection: createModelSelection(
+                      defaultSelection.instanceId,
+                      defaultSelection.model,
+                      defaultSelection.options,
+                    ),
+                  });
+                }}
                 aria-label="Choose the handoff brief writer"
               />
             </div>

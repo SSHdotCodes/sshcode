@@ -101,7 +101,11 @@ describe("scan cache round trip", () => {
   it.each(["s:p:grok-4.5", "s:p:1786000000000:grok-4.5"])(
     "re-reads only old Grok files and matches saved copies with key %s",
     (dedupeKey) => {
-      const original = cacheWith([["/claude", 100, [record()]]]);
+      const original: ScanCache = new Map();
+      original.set("/kimi", {
+        ...cacheWith([["/kimi", 100, [record({ provider: "kimi" })]]]).get("/kimi")!,
+        provider: "kimi",
+      });
       const saved = record({ provider: "grok", model: "grok-4.5", sessionId: "s", dedupeKey });
       original.set("/grok/updates.jsonl", {
         size: 90,
@@ -116,7 +120,7 @@ describe("scan cache round trip", () => {
         { ...encodeScanCache(original), version: 6 },
         TEST_FORMAT_MAP,
       );
-      expect(restored.get("/claude")).toEqual(original.get("/claude"));
+      expect(restored.get("/kimi")).toEqual(original.get("/kimi"));
       expect(restored.get("/grok/updates.jsonl")).toEqual({
         ...original.get("/grok/updates.jsonl"),
         size: -1,
@@ -125,6 +129,18 @@ describe("scan cache round trip", () => {
       });
     },
   );
+
+  it("keeps hour-long cache writes, and re-reads older Claude files once to find them", () => {
+    const original = cacheWith([
+      ["/a.jsonl", 100, [record({ hourCacheCreationTokens: 7 }), record({ dedupeKey: "msg_2:" })]],
+    ]);
+    const encoded = encodeScanCache(original);
+    expect(decodeScanCache(JSON.parse(JSON.stringify(encoded)), TEST_FORMAT_MAP)).toEqual(original);
+    const older = decodeScanCache({ ...encoded, version: 7 }, TEST_FORMAT_MAP).get("/a.jsonl");
+    expect(older?.records).toHaveLength(2);
+    expect(older?.size).toBe(-1);
+    expect(older?.position.resumeOffset).toBe(0);
+  });
 
   it("retains old billed history but forces live v5 files to re-read for timing", () => {
     const encoded = encodeScanCache(cacheWith([["/a.jsonl", 100, [record()]]]));

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   composerAutocorrectRequest,
@@ -276,6 +276,36 @@ describe("phone composer autocorrect", () => {
     expect(editor.text).toBe("i it back ");
   });
 
+  it("also looks at a word that only short words follow, once each", async () => {
+    const corrector = fakeCorrector({}, { ot: "to", wierdd: "weird" });
+    const editor = new FakeEditor(corrector);
+    for (const word of "i want ot do it now wierdd as it is".split(" ")) {
+      editor.type(`${word} `);
+      await settle();
+    }
+    expect(editor.text).toBe("i want to do it now weird as it is ");
+    const looks = corrector.calls.map(({ text, wordStart, wordEnd }) =>
+      text.slice(wordStart, wordEnd),
+    );
+    expect(looks.filter((word) => word === "ot")).toHaveLength(1);
+    expect(looks.filter((word) => word === "wierdd")).toHaveLength(2);
+  });
+
+  it("looks at every waiting word when typing is faster than the answers", async () => {
+    const base = fakeCorrector({}, { ot: "to", wierdd: "weird", tge: "the" });
+    const editor = new FakeEditor({
+      learnWord: base.learnWord,
+      correct: async (request) => {
+        await settle();
+        return base.correct(request);
+      },
+    });
+    editor.type("i want ot do wierdd as it is in tge end of it now ");
+    await vi.waitFor(() =>
+      expect(editor.text).toBe("i want to do weird as it is in the end of it now "),
+    );
+  });
+
   it("never sends words inside a fenced code block or a chip", async () => {
     const corrector = fakeCorrector({ thsi: "this" });
     const editor = new FakeEditor(corrector);
@@ -288,6 +318,13 @@ describe("phone composer autocorrect", () => {
     await settle();
     expect(corrector.calls).toHaveLength(0);
     expect(editor.text).toBe("```\nthsi \n```\n$thsi ");
+  });
+
+  it("goes on below a line of code in ``` marks", async () => {
+    const editor = new FakeEditor(fakeCorrector({ thsi: "this" }));
+    editor.type("```npm i```\nthsi ");
+    await settle();
+    expect(editor.text).toBe("```npm i```\nthis ");
   });
 
   it("ignores fixes that would change capitals or punctuation", async () => {
@@ -352,11 +389,43 @@ describe("phone composer autocorrect", () => {
     expect(editor.backspace()).toBe("reverted");
     expect(editor.text).toBe("use agyy ");
     expect(editor.marks).toEqual([]);
-    expect(editor.wordsLearned).toEqual(["agyy"]);
-    // Remembered: the same word is left alone next time.
+    // Remembered once the user types on: the same word is left alone next time.
     editor.type("agyy ");
+    expect(editor.wordsLearned).toEqual(["agyy"]);
     await settle();
     expect(editor.text).toBe("use agyy agyy ");
+  });
+
+  it("puts the typed word back when it turns out to be part of a name", async () => {
+    for (const answerFirst of [false, true]) {
+      const editor = new FakeEditor(fakeCorrector({ minio: "mini", postgrs: "postgres" }));
+      editor.answerFirst = answerFirst;
+      editor.type("open minio.");
+      await settle();
+      expect(editor.text).toBe("open mini.");
+      editor.type("local");
+      await settle();
+      expect(editor.text).toBe("open minio.local");
+      expect(editor.marks).toEqual([]);
+      editor.type(" and postgrs:");
+      await settle();
+      editor.type("16");
+      await settle();
+      expect(editor.text).toBe("open minio.local and postgrs:16");
+      expect(editor.caret).toBe(editor.text.length);
+      // It was a name, not a fix the user turned down.
+      expect(editor.wordsLearned).toEqual([]);
+    }
+  });
+
+  it("does not fix a word that became a name while it was checked", async () => {
+    const editor = new FakeEditor(fakeCorrector({ minio: "mini", thsi: "this" }));
+    editor.type("open minio.lo");
+    await settle();
+    expect(editor.text).toBe("open minio.lo");
+    editor.type(" thsi. Then");
+    await settle();
+    expect(editor.text).toBe("open minio.lo this. Then");
   });
 
   it("Delete after more typing deletes normally and learns nothing", async () => {
@@ -376,7 +445,28 @@ describe("phone composer autocorrect", () => {
     expect(editor.text).toBe("on kudos ");
     editor.undoFix(editor.marks[0]!);
     expect(editor.text).toBe("on kubo ");
+    editor.type("n");
     expect(editor.wordsLearned).toEqual(["kubo"]);
+  });
+
+  it("learns no typo from undoing on past its fix, or from deleting it afterwards", async () => {
+    const editor = new FakeEditor(fakeCorrector({ wrod: "word", goverment: "government" }));
+    editor.type("a wrod ");
+    await settle();
+    expect(editor.text).toBe("a word ");
+    editor.undoFix(editor.marks[0]!);
+    // Undo takes the typing back next.
+    while (editor.text) editor.backspace();
+    editor.type("a wrod ");
+    await settle();
+    expect(editor.text).toBe("a word ");
+
+    editor.type("goverment ");
+    editor.undoFix(editor.marks[0]!);
+    // Another word's fix is not the user going on.
+    await settle();
+    expect(editor.text).toBe("a wrod government ");
+    expect(editor.wordsLearned).toEqual([]);
   });
 
   it("the bubble on a fixed word changes it back and remembers it", async () => {
@@ -386,8 +476,27 @@ describe("phone composer autocorrect", () => {
     expect(editor.text).toBe("check this ");
     editor.tapChangeBack(editor.marks[0]!);
     expect(editor.text).toBe("chekc this ");
-    expect(editor.wordsLearned).toEqual(["chekc"]);
     expect(editor.marks).toEqual([]);
+    editor.type("n");
+    expect(editor.wordsLearned).toEqual(["chekc"]);
+  });
+
+  it("remembers a word taken back that begins or ends with the fixed one", async () => {
+    const editor = new FakeEditor(fakeCorrector({ minio: "mini", kubectl: "ectl" }));
+    editor.type("on minio ");
+    await settle();
+    expect(editor.text).toBe("on mini ");
+    expect(editor.backspace()).toBe("reverted");
+    editor.type("kubectl ");
+    await settle();
+    expect(editor.text).toBe("on minio ectl ");
+    editor.tapChangeBack(editor.marks[0]!);
+    expect(editor.text).toBe("on minio kubectl ");
+    expect(editor.marks).toEqual([]);
+    editor.type("minio ");
+    expect(editor.wordsLearned).toEqual(["minio", "kubectl"]);
+    await settle();
+    expect(editor.text).toBe("on minio kubectl minio ");
   });
 
   it("moves the marks with text typed before them and drops one whose word is edited", async () => {

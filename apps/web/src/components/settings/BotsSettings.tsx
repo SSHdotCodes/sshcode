@@ -35,10 +35,12 @@ import {
 
 const selectBotsEnabled = (settings: UnifiedSettings) => botsSettings(settings).enabled;
 
-/** Settings > Bots: the switch, and while it is on, this server's bots. */
+/** Settings > Bots: the switch, and the bots of each selected computer where it is on. */
 export function BotsSettings() {
-  const { environment } = useSettingsScope();
+  const { environment, connectedEnvironments, targets } = useSettingsScope();
   const enabled = useScopedSettings(selectBotsEnabled);
+  // Each computer has its own bots, so only the switch itself is compared.
+  const mixed = targets.some((target) => botsSettings(target.settings).enabled !== enabled);
   const updateSettings = useUpdateScopedSettings();
   const canWrite = useScopedSettingsWriteAllowed();
   if (!environment?.serverConfig) {
@@ -47,17 +49,27 @@ export function BotsSettings() {
   if (!serverSupportsBots(environment.serverConfig)) {
     return <SettingsPageContainer>Update this server to use bots.</SettingsPageContainer>;
   }
+  const withBots = connectedEnvironments.filter(
+    (entry) =>
+      serverSupportsBots(entry.serverConfig) &&
+      targets.some(
+        (target) =>
+          target.environmentId === entry.environmentId && botsSettings(target.settings).enabled,
+      ),
+  );
   return (
     <SettingsPageContainer>
       <SettingsSection title={BOTS_TITLE} hideTitle id="bots">
         <SettingsRow
           serverScoped
           settingKeys={["bots"]}
+          mixed={mixed}
           {...searchableSetting("bots")}
           description={BOTS_NOTE}
           control={
             <Switch
-              checked={enabled}
+              mixed={mixed}
+              checked={mixed ? false : enabled}
               disabled={!canWrite}
               aria-label={BOTS_TITLE}
               onCheckedChange={(checked) => updateSettings(botsEnabledPatch(Boolean(checked)))}
@@ -65,12 +77,24 @@ export function BotsSettings() {
           }
         />
       </SettingsSection>
-      {enabled ? <BotList environmentId={environment.environmentId} /> : null}
+      {withBots.map((entry) => (
+        <BotList
+          key={entry.environmentId}
+          environmentId={entry.environmentId}
+          title={connectedEnvironments.length > 1 ? `Your bots on ${entry.label}` : "Your bots"}
+        />
+      ))}
     </SettingsPageContainer>
   );
 }
 
-function BotList({ environmentId }: { readonly environmentId: EnvironmentId }) {
+function BotList({
+  environmentId,
+  title,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly title: string;
+}) {
   const view = useEnvironmentBots(environmentId);
   const runtime = useBotsRuntime(environmentId, view.active);
   const canEdit = useCanEditBots(environmentId);
@@ -86,11 +110,7 @@ function BotList({ environmentId }: { readonly environmentId: EnvironmentId }) {
     </Button>
   );
   return (
-    <SettingsSection
-      title="Your bots"
-      id="bots-list"
-      headerAction={view.list.length > 0 ? newBot : null}
-    >
+    <SettingsSection title={title} headerAction={view.list.length > 0 ? newBot : null}>
       {view.list.length === 0 ? (
         <div className="flex items-center justify-between gap-3 px-3 py-3 sm:px-4">
           <p className="text-sm text-muted-foreground">No bots yet.</p>

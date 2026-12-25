@@ -1,5 +1,9 @@
 import type { ServerProvider } from "@t3tools/contracts";
-import { describePlan, planPriceRows, type PlanPriceRow } from "@t3tools/shared/modelPickEvidence";
+import {
+  describePlan,
+  editablePlanPrices,
+  type EditablePlanPrice,
+} from "@t3tools/shared/modelPickEvidence";
 import type { ModelPicks } from "@t3tools/shared/modelPicks";
 import { PLAN_PRICES_AS_OF } from "@t3tools/shared/subscriptionPlans";
 import { PencilIcon } from "lucide-react";
@@ -34,16 +38,21 @@ function PlanPrices({
   open,
   onOpenChange,
 }: {
-  readonly rows: ReadonlyArray<PlanPriceRow>;
+  readonly rows: ReadonlyArray<EditablePlanPrice>;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
 }) {
   const updateSettings = useUpdatePrimarySettings();
   const [drafts, setDrafts] = useState<Readonly<Record<string, string>>>({});
-  const text = (row: PlanPriceRow) =>
+  const text = (row: EditablePlanPrice) =>
     drafts[row.instanceId] ?? (row.yourUsd === undefined ? "" : String(row.yourUsd));
   const invalid = rows.some((row) => parsePrice(text(row)) === undefined);
 
+  // Closing without Save forgets what was typed, whichever way it closes.
+  const change = (next: boolean) => {
+    if (!next) setDrafts({});
+    onOpenChange(next);
+  };
   const save = () => {
     const patch: Record<string, number | null> = {};
     for (const row of rows) {
@@ -52,20 +61,15 @@ function PlanPrices({
       const price = parsePrice(draft);
       if (price === undefined || price === (row.yourUsd ?? null)) continue;
       patch[row.instanceId] = price;
+      // Kept under another computer's name too, the old price would come back.
+      for (const name of row.otherNames) patch[name] = null;
     }
     if (Object.keys(patch).length > 0) updateSettings({ usagePlanPrices: patch });
-    setDrafts({});
-    onOpenChange(false);
+    change(false);
   };
 
   return (
-    <Popover
-      open={open}
-      onOpenChange={(next) => {
-        if (!next) setDrafts({});
-        onOpenChange(next);
-      }}
-    >
+    <Popover open={open} onOpenChange={change}>
       <PopoverTrigger render={<InlineButton tone="muted" />} aria-label="Edit what your plans cost">
         <PencilIcon className="size-3" aria-hidden />
         <span className="text-xs">What you pay</span>
@@ -114,7 +118,7 @@ function PlanPrices({
             ))}
           </ul>
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+            <Button type="button" variant="ghost" size="sm" onClick={() => change(false)}>
               Cancel
             </Button>
             <Button type="submit" size="sm" disabled={invalid}>
@@ -142,7 +146,7 @@ export function UsagePlans({
   readonly prices: Readonly<Record<string, number>>;
 }) {
   const [editing, setEditing] = useState(false);
-  const rows = useMemo(() => planPriceRows(providers, prices), [providers, prices]);
+  const rows = useMemo(() => editablePlanPrices(providers, prices), [providers, prices]);
   if (picks.plans.length === 0) return null;
 
   return (

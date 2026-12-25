@@ -13,8 +13,10 @@ import {
   type OrchestrationV2ConditionalUserInputQuestion,
   type OrchestrationV2UserInputQuestion,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -160,6 +162,54 @@ const asyncAnswerMessages = (threadId: ThreadId) =>
     const records = yield* projections.getThreadRecords(threadId, ["messages"]);
     return records.messages.filter((message) => message.id.startsWith("async-answer:"));
   });
+
+describe("thread.user-input.keep-open", () => {
+  it.effect("starts an open question's wait over, and is no error once it is answered", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const created = yield* createThreadWithRun("keep-open");
+      const requestId = yield* askConditional({
+        key: "keep-open",
+        ...created,
+        questions: [makeQuestion("q1", "Deploy?", ["Yes (Recommended)", "No"])],
+      });
+      const before = (yield* pendingUserInputs(created.threadId))[0]!;
+      yield* TestClock.adjust("9 minutes");
+      yield* orchestrator.dispatch({
+        type: "thread.user-input.keep-open",
+        commandId: CommandId.make("keep-open:1"),
+        threadId: created.threadId,
+        requestId,
+      });
+      const after = (yield* pendingUserInputs(created.threadId))[0]!;
+      assert.equal(
+        DateTime.toEpochMillis(after.item!.updatedAt) -
+          DateTime.toEpochMillis(before.item!.updatedAt),
+        9 * 60_000,
+      );
+      assert.deepEqual(
+        { ...after, item: { ...after.item!, updatedAt: before.item!.updatedAt } },
+        before,
+      );
+
+      yield* orchestrator.dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("keep-open:answer"),
+        threadId: created.threadId,
+        requestId,
+        answers: { q1: "No" },
+      });
+      const late = yield* orchestrator.dispatch({
+        type: "thread.user-input.keep-open",
+        commandId: CommandId.make("keep-open:2"),
+        threadId: created.threadId,
+        requestId,
+      });
+      assert.lengthOf(late.storedEvents, 0);
+      assert.lengthOf(yield* pendingUserInputs(created.threadId), 0);
+    }).pipe(Effect.provide(makeLayer())),
+  );
+});
 
 // Review 1 of t3/ask-when-2: each test states the behaviour the brief asks for and fails on 6619f3ce8a.
 describe("ask_user when: review 1", () => {

@@ -1,3 +1,5 @@
+import { privateNameNow, usePrivacyLabel } from "../../hooks/usePrivacyMode";
+import { lazyChunk } from "~/lib/lazyWithPreload";
 import { useComposerMenuState } from "../chat/useComposerMenuState";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
@@ -12,13 +14,14 @@ import {
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { AsyncResult } from "effect/reactivity";
 import { type EnvironmentId, type ProjectIconOverride } from "@t3tools/contracts";
-import { useLocation, useNavigate } from "@tanstack/react-router";
+import { useLocation, useNavigate, useRouter } from "@tanstack/react-router";
 import * as Cause from "effect/Cause";
 import { InfoIcon, Trash2Icon } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { releaseProjectDraftUploads } from "../../lib/composerDraftUploads";
+import { forgetUnsentTextsOfProject } from "../../lib/forgetUnsentTexts";
 import { readLocalApi } from "../../localApi";
 import {
   type SidebarProjectGroupMember,
@@ -47,7 +50,7 @@ import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
 import { projectGroupTitleNeedsUpdate } from "./ProjectSettingsPanel.logic";
 import { useSettingsProjectGroups } from "./useSettingsProjectGroups";
 
-const ProjectIconPickerDialog = lazy(() =>
+const ProjectIconPickerDialog = lazyChunk(() =>
   import("./ProjectIconPickerDialog").then((module) => ({
     default: module.ProjectIconPickerDialog,
   })),
@@ -135,7 +138,7 @@ export function ProjectSettingsPanel({
       <div className="flex flex-1 items-center justify-center p-8 text-sm text-muted-foreground">
         {groups.length === 0
           ? "Add a project from the sidebar to configure it here."
-          : "This project is no longer available."}
+          : "This project is gone. It may have been removed in another window."}
       </div>
     );
   }
@@ -168,6 +171,7 @@ function ProjectDetail({
   hasOtherMembers: boolean;
 }) {
   const navigate = useNavigate({ from: "/settings" });
+  const router = useRouter();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const { environments } = useEnvironments();
   const environmentById = useMemo(
@@ -302,7 +306,7 @@ function ProjectDetail({
       ) {
         return;
       }
-      await updateAllMembers({ title }, "Failed to rename project");
+      await updateAllMembers({ title }, "Could not rename project");
     },
     [group.memberProjects, updateAllMembers],
   );
@@ -318,7 +322,7 @@ function ProjectDetail({
       savingFaviconRef.current = true;
       setIsSavingFavicon(true);
       try {
-        await updateAllMembers(input, "Failed to update project icon");
+        await updateAllMembers(input, "Could not update project icon");
       } finally {
         savingFaviconRef.current = false;
         setIsSavingFavicon(false);
@@ -327,11 +331,12 @@ function ProjectDetail({
     [updateAllMembers],
   );
 
+  const privateLabel = usePrivacyLabel();
   const hasMultipleCheckouts = group.memberProjects.length > 1;
 
   const removeMembers = useCallback(
     async (members: ReadonlyArray<SidebarProjectGroupMember>) => {
-      if (checkProjectAccess(members, "Failed to remove project")) return;
+      if (checkProjectAccess(members, "Could not remove project")) return;
       const api = readLocalApi();
       if (!api) return;
 
@@ -342,7 +347,9 @@ function ProjectDetail({
       const isWholeGroup = members.length === group.memberProjects.length;
       const targetKind = hasOtherMembers || !isWholeGroup ? "checkout" : "project";
       const singleMember = members.length === 1 ? members[0]! : null;
-      const targetLabel = singleMember?.title ?? group.displayName;
+      const targetLabel = singleMember
+        ? privateNameNow("Project", singleMember.id, singleMember.title)
+        : privateNameNow("Project", group.projectKey, group.displayName);
       const confirmed = await settlePromise(() =>
         api.dialogs.confirm(
           [
@@ -351,14 +358,14 @@ function ProjectDetail({
               : `Remove ${targetKind} "${targetLabel}"?`,
             ...(singleMember
               ? [
-                  `Path: ${singleMember.workspaceRoot}`,
+                  `Path: ${privateNameNow("Folder", singleMember.workspaceRoot, singleMember.workspaceRoot)}`,
                   ...(singleMember.environmentLabel
                     ? [`Computer: ${singleMember.environmentLabel}`]
                     : []),
                 ]
               : [`This removes ${members.length} grouped project entries.`]),
             ...(projectThreads.length > 0
-              ? ["Those conversations and any archived ones are deleted. This can’t be undone."]
+              ? ["Those conversations and any archived ones are deleted."]
               : ["This permanently clears any archived conversation history."]),
             isWholeGroup && !hasOtherMembers
               ? "This removes only the project entries, not the files on disk."
@@ -369,11 +376,11 @@ function ProjectDetail({
         ),
       );
       if (confirmed._tag === "Failure" || !confirmed.value) return;
-      if (checkProjectAccess(members, "Failed to remove project")) return;
+      if (checkProjectAccess(members, "Could not remove project")) return;
 
       const draftStore = useComposerDraftStore.getState();
       for (const member of members) {
-        if (checkProjectAccess([member], "Failed to remove project")) return;
+        if (checkProjectAccess([member], "Could not remove project")) return;
         const memberThreads = projectThreads.filter(
           (thread) =>
             thread.environmentId === member.environmentId && thread.projectId === member.id,
@@ -389,15 +396,19 @@ function ProjectDetail({
           () => undefined,
         );
         if (result._tag === "Failure") {
-          reportFailure(`Failed to remove "${member.title}"`, result);
+          reportFailure(
+            `Could not remove "${privateNameNow("Project", member.id, member.title)}"`,
+            result,
+          );
           return;
         }
         const projectRef = scopeProjectRef(member.environmentId, member.id);
         await waitForProjectRemoval(projectRef);
-        releaseProjectDraftUploads(
-          projectRef,
-          memberThreads.map((thread) => scopeThreadRef(thread.environmentId, thread.id)),
+        const memberThreadRefs = memberThreads.map((thread) =>
+          scopeThreadRef(thread.environmentId, thread.id),
         );
+        releaseProjectDraftUploads(projectRef, memberThreadRefs);
+        forgetUnsentTextsOfProject(projectRef, memberThreadRefs);
         const projectDraftThread = draftStore.getDraftThreadByProjectRef(projectRef);
         if (projectDraftThread) {
           draftStore.clearDraftThread(projectDraftThread.draftId);
@@ -405,7 +416,14 @@ function ProjectDetail({
         draftStore.clearProjectDraftThreadId(projectRef);
       }
 
-      if (isWholeGroup && !hasOtherMembers) {
+      // Removal can take a while: leave only a reader who is still on this project.
+      const { pathname, search } = router.state.location;
+      if (
+        isWholeGroup &&
+        !hasOtherMembers &&
+        pathname === "/settings/projects" &&
+        (search as { project?: string }).project === group.projectKey
+      ) {
         void navigate({ to: "/", replace: true });
       }
     },
@@ -414,8 +432,10 @@ function ProjectDetail({
       deleteProject,
       group.displayName,
       group.memberProjects.length,
+      group.projectKey,
       hasOtherMembers,
       navigate,
+      router,
       reportFailure,
       threads,
     ],
@@ -427,14 +447,14 @@ function ProjectDetail({
         <SettingsRow
           key={member.physicalProjectKey}
           title={member.environmentLabel ?? "Computer"}
-          description={member.workspaceRoot}
+          description={privateLabel("Folder", member.workspaceRoot, member.workspaceRoot)}
           control={
             <Button
               size="sm"
               variant="outline"
               disabled={!editableIds.has(member.environmentId)}
               onClick={() => void removeMembers([member])}
-              aria-label={`Remove checkout ${member.workspaceRoot}`}
+              aria-label={`Remove checkout ${privateLabel("Folder", member.workspaceRoot, member.workspaceRoot)}`}
             >
               Remove
             </Button>
@@ -479,8 +499,14 @@ function ProjectDetail({
                   const wasEdited = projectNameEditedRef.current;
                   projectNameEditedRef.current = false;
                   void renameGroup(event.currentTarget.value, wasEdited);
+                  // An empty name is not saved, so the field shows the one that stays.
+                  if (!event.currentTarget.value.trim()) {
+                    event.currentTarget.value = group.displayName;
+                  }
                 }}
                 onKeyDown={(event) => {
+                  // Enter only picks a word while an input method converts it.
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                   if (event.key === "Enter") event.currentTarget.blur();
                 }}
               />
@@ -583,7 +609,7 @@ function ProjectDetail({
           : {})}
         onSelect={(path) => void setProjectIcon({ faviconPath: path, projectIcon: null })}
         open={faviconPickerOpen && canEditGroup}
-        projectName={group.displayName}
+        projectName={privateLabel("Project", group.projectKey, group.displayName)}
       />
       {iconPickerOpen && canEditGroup ? (
         <Suspense fallback={null}>

@@ -350,6 +350,22 @@ describe("DesktopLocalEnvironmentAuth", () => {
       }).pipe(Effect.provide(TestClock.layer())),
   );
 
+  it.effect("signs in again once the server's sign-in has run out", () =>
+    Effect.gen(function* () {
+      const { auth, requestCount } = yield* makeExchange(0, () => new Response(""));
+
+      yield* auth.getBearerToken;
+      yield* TestClock.adjust(Duration.minutes(30));
+      yield* auth.getBearerToken;
+      assert.strictEqual(yield* Ref.get(requestCount), 1);
+
+      // The made-up server's sign-in is good for an hour.
+      yield* TestClock.adjust(Duration.minutes(30));
+      yield* auth.getBearerToken;
+      assert.strictEqual(yield* Ref.get(requestCount), 2);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
   it.effect(
     "never sends the bootstrap token when the primary backend has not proven readiness",
     () =>

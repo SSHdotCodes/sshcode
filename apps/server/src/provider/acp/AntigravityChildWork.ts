@@ -247,6 +247,32 @@ const openChildProfile = Effect.fnUntraced(function* ({
           .filter((name) => NATIVE_ID.test(name)),
       ),
     );
+  /**
+   * A conversation keeps a record of every child it ever launched, and looking for a launch reads
+   * their inboxes. Past the limit only the children whose records changed last are searched.
+   */
+  const newestChildren = (ids: ReadonlyArray<string>) =>
+    ids.length <= MAX_CHILDREN
+      ? Effect.succeed(ids)
+      : Effect.forEach(
+          ids,
+          (id) =>
+            managedPath([...records(sessionId, "subagents"), id + ".json"]).pipe(
+              Effect.flatMap(fs.stat),
+              Effect.map((stat) => Option.getOrUndefined(stat.mtime)?.getTime() ?? 0),
+              // A swarm member may have no record yet.
+              Effect.orElseSucceed(() => Number.MAX_SAFE_INTEGER),
+              Effect.map((changedAt) => ({ id, changedAt })),
+            ),
+          { concurrency: 8 },
+        ).pipe(
+          Effect.map((children) =>
+            children
+              .sort((left, right) => right.changedAt - left.changedAt)
+              .slice(0, MAX_CHILDREN)
+              .map(({ id }) => id),
+          ),
+        );
   const readTranscript = (child: string, byteCap: number) => {
     const parts = [...records(child, "logs"), "transcript.jsonl"];
     return Effect.gen(function* () {
@@ -323,6 +349,7 @@ const openChildProfile = Effect.fnUntraced(function* ({
     readRecord,
     visitInbox,
     childIds,
+    newestChildren,
     readTranscript,
     lastStep,
     swarmMembers,
@@ -555,7 +582,7 @@ export const readAntigravityChildImages = Effect.fnUntraced(function* (input: {
   const { sessionId, nativeTaskId, fileSystem: fs, path } = input;
   if (!NATIVE_ID.test(sessionId)) return [];
   return yield* Effect.gen(function* () {
-    const { root, records, childIds: listChildIds, visitInbox } = yield* openChildProfile(input);
+    const { root, records, childIds, newestChildren, visitInbox } = yield* openChildProfile(input);
     const inside = (base: string, candidate: string) => {
       const relative = path.relative(base, candidate);
       return (
@@ -587,10 +614,8 @@ export const readAntigravityChildImages = Effect.fnUntraced(function* (input: {
         }
         return new TextDecoder().decode(bytes.value);
       });
-    const childIds = yield* listChildIds(sessionId);
-    if (childIds.length > MAX_CHILDREN) return [];
     let child: string | undefined;
-    for (const childId of childIds) {
+    for (const childId of yield* newestChildren(yield* childIds(sessionId))) {
       const match = yield* visitInbox(childId, (message) => {
         const launch = message.sourceMetadata?.tool?.toolCall;
         return (
@@ -871,15 +896,15 @@ export const readAntigravitySubagentTranscript = Effect.fnUntraced(function* (
   const { sessionId, nativeTaskId, childSessionId } = input;
   if (!NATIVE_ID.test(sessionId)) return { entries: [] };
   return yield* Effect.gen(function* () {
-    const { readTranscript, visitInbox, childIds, swarmMembers } = yield* openChildProfile(input);
+    const { readTranscript, visitInbox, childIds, newestChildren, swarmMembers } =
+      yield* openChildProfile(input);
     const members = yield* swarmMembers();
     const listed = new Set([
       ...members.keys(),
       ...(yield* childIds(sessionId).pipe(Effect.orElseSucceed(() => []))),
     ]);
-    if (listed.size > MAX_CHILDREN) return { entries: [] };
     const matches: string[] = [];
-    for (const child of listed) {
+    for (const child of yield* newestChildren([...listed])) {
       const match = yield* visitInbox(
         child,
         (message) =>

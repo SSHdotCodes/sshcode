@@ -4,6 +4,7 @@
 import * as NodeFSP from "node:fs/promises";
 
 import {
+  ProtocolError,
   spawnMspConnection,
   type Connection,
   type ProcessExit,
@@ -184,6 +185,42 @@ export function museInitializeParams(readOnly = false) {
   };
 }
 
+/**
+ * `params` as Muse can read them. Text that was cut to a length can end in half an emoji, and Muse
+ * never answers a message with one, not even with an error.
+ */
+export function museReadableParams<T>(params: T): T;
+export function museReadableParams(params: unknown): unknown {
+  if (typeof params === "string") return params.toWellFormed();
+  if (Array.isArray(params)) return params.map((entry) => museReadableParams(entry));
+  if (params === null || typeof params !== "object") return params;
+  return Object.fromEntries(
+    Object.entries(params).map(([key, value]) => [key, museReadableParams(value)]),
+  );
+}
+
+/** A message of Muse that the SDK could not read. */
+export const isUnreadableMuseMessage = (error: unknown): boolean =>
+  error instanceof ProtocolError && error.line !== undefined;
+
+/**
+ * The start of a message, or one behind a warning that had no line break. A bare `{` is an
+ * object some code printed over several lines.
+ */
+const MESSAGE_START = /^\s*\{\s*"|\{\s*"jsonrpc"/u;
+
+/**
+ * Output of Muse that must not end its turn: a line that is no message at all, such as a warning,
+ * or the message it was still writing when it ended. How it ended follows and says more.
+ */
+export const isHarmlessMuseOutput = (error: unknown): boolean =>
+  error instanceof ProtocolError &&
+  error.line !== undefined &&
+  (error.message === "inbound frame ended without a newline" || !MESSAGE_START.test(error.line));
+
+/** Long tool output and pictures come in one message; the SDK's own limit is 10 MB. */
+const MAX_MESSAGE_BYTES = 128 * 1024 * 1024;
+
 /** The SDK only says "connection reached EOF" when Muse ended instead of answering. */
 function startFailure(code: number | null | undefined, stderrTail: ReadonlyArray<string>) {
   if (code === 126 || code === 127) return new Error(cannotStart("Muse Code"));
@@ -207,6 +244,7 @@ export async function createMuseSdkHost(
     env: options.environment ?? makeMuseEnvironment(),
     // A healthy host exits at once; this only bounds a hung one on close.
     shutdownTimeoutMs: 10_000,
+    connection: { frameLimitBytes: MAX_MESSAGE_BYTES },
     ...(options.onProcessExit ? { onProcessExit: options.onProcessExit } : {}),
   });
   let exit: Promise<ProcessExit> | undefined;

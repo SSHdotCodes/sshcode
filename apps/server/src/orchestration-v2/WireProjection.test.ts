@@ -25,6 +25,7 @@ import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import { v2Projection } from "../../../../packages/client-runtime/src/state/orchestrationV2TestFixtures.ts";
+import { applyOrchestrationV2ProjectionEvent } from "../../../../packages/client-runtime/src/state/orchestrationV2Projection.ts";
 import { restoreThreadTextAppends } from "../../../../packages/client-runtime/src/state/threadTextAppends.ts";
 
 import { coalesceLiveToolUpdatedEvents } from "./ThreadLiveEventCoalescer.ts";
@@ -747,6 +748,74 @@ describe("live body deduper", () => {
   it("ships a reply whole when its message arrives after it", () => {
     const first = reply(1, "a");
     expect([first, message(2, "a")].map(makeLiveBodyDeduper())[0]).toBe(first);
+  });
+
+  it("ships a subagent whole when the chat gets it back after giving it away", () => {
+    const id = NodeId.make("task-1");
+    const task = (sequence: number) =>
+      event(sequence, {
+        type: "subagent.updated",
+        payload: {
+          id,
+          threadId: base.threadId,
+          runId: null,
+          parentNodeId: NodeId.make("parent"),
+          origin: "app_owned",
+          createdBy: "agent",
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerThreadId: null,
+          childThreadId: ThreadId.make("child-1"),
+          nativeTaskRef: null,
+          prompt: "Look at the list",
+          title: "List",
+          model: null,
+          status: "completed",
+          result: "All good",
+          startedAt: at,
+          completedAt: at,
+          updatedAt: at,
+        },
+      });
+    const card = (sequence: number) =>
+      event(sequence, {
+        type: "turn-item.updated",
+        payload: {
+          ...base,
+          id: TurnItemId.make("card-1"),
+          type: "subagent",
+          subagentId: id,
+          origin: "app_owned",
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          childThreadId: ThreadId.make("child-1"),
+          prompt: "Look at the list",
+          result: "All good",
+        } as OrchestrationV2TurnItem,
+      });
+    const gaveAway = event(3, {
+      type: "turn-item.updated",
+      payload: {
+        ...base,
+        id: TurnItemId.make("notice-1"),
+        type: "system_notice",
+        message: "Moved 1 subagent.",
+        movedSubagents: { threadId: ThreadId.make("thread-2"), taskIds: [id] },
+      } as OrchestrationV2TurnItem,
+    });
+    let projection: OrchestrationV2ThreadProjection | null = {
+      ...v2Projection,
+      thread: { ...v2Projection.thread, id: base.threadId },
+    };
+    const items = [task(1), card(2), gaveAway, task(4), card(5)].map(makeLiveBodyDeduper());
+    for (const item of items) {
+      if (item.kind === "event") {
+        projection = applyOrchestrationV2ProjectionEvent(projection, item.event);
+      }
+    }
+    const whole = { prompt: "Look at the list", result: "All good" };
+    expect(projection?.subagents).toMatchObject([whole]);
+    expect(projection?.turnItems.find((item) => item.type === "subagent")).toMatchObject(whole);
   });
 });
 

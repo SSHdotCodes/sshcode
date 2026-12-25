@@ -25,6 +25,7 @@ import {
   type BoxNamerBasis,
   type BoxNamerEntry,
 } from "./boxNamerCache.ts";
+import { saveOnChange } from "./saveOnChange.ts";
 
 /**
  * Names session boxes with a small local text model: from a chat's title, the user's
@@ -235,6 +236,21 @@ const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const sql = yield* SqlClient.SqlClient;
   const env = yield* HostProcess.Environment;
+
+  // Renames are remembered on every computer, whether or not the model is installed yet.
+  const byHandPath = path.join(config.stateDir, TITLES_BY_HAND_FILE);
+  const savedByHand = yield* fs.readFileString(byHandPath).pipe(
+    Effect.flatMap(decodeTitlesByHand),
+    Effect.map((file) => file.threadIds),
+    Effect.orElseSucceed(() => [] as ReadonlyArray<string>),
+  );
+  const byHandChanged = yield* saveOnChange({
+    file: byHandPath,
+    what: "renamed chats",
+    encode: Effect.suspend(() => encodeTitlesByHand({ version: 1, threadIds: boxTitles.byHand() })),
+  });
+  boxTitles.load(savedByHand, byHandChanged);
+
   if ((yield* HostProcess.Platform) !== "darwin") return;
 
   const socketPath = path.join(config.stateDir, "box-namer.sock");
@@ -265,24 +281,6 @@ const make = Effect.gen(function* () {
     yield* Effect.sleep("250 millis");
   }).pipe(Effect.ignore);
   yield* reapOrphanedServers;
-
-  // Renames are remembered whether or not the model is installed yet.
-  const byHandPath = path.join(config.stateDir, TITLES_BY_HAND_FILE);
-  const savedByHand = yield* fs.readFileString(byHandPath).pipe(
-    Effect.flatMap(decodeTitlesByHand),
-    Effect.map((file) => file.threadIds),
-    Effect.orElseSucceed(() => [] as ReadonlyArray<string>),
-  );
-  const saveByHand = Effect.gen(function* () {
-    const encoded = yield* encodeTitlesByHand({ version: 1, threadIds: boxTitles.byHand() });
-    yield* fs.writeFileString(`${byHandPath}.tmp`, encoded, { mode: 0o600 });
-    yield* fs.rename(`${byHandPath}.tmp`, byHandPath);
-  }).pipe(
-    Effect.catchCause((cause) => Effect.logWarning("Could not save renamed chats.", { cause })),
-  );
-  const saves = yield* Queue.sliding<void>(1);
-  boxTitles.load(savedByHand, () => Queue.offerUnsafe(saves, undefined));
-  yield* Queue.take(saves).pipe(Effect.andThen(saveByHand), Effect.forever, Effect.forkScoped);
 
   // Looks for the model now and every few minutes until it's installed, so a model that
   // lands while the app runs turns the namer on without a restart.

@@ -17,13 +17,14 @@ import {
   composerAttachmentsStillUploading,
 } from "./composer-attachment-uploads";
 import { useAtomValue } from "@effect/atom-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 
 import { type ProviderApprovalDecision, type RuntimeRequestId } from "@t3tools/contracts";
 import {
   type PendingThreadRequests,
   type ThreadUserInputQuestion,
   seedUserInputDraftAnswers,
+  shouldKeepQuestionOpen,
 } from "@t3tools/client-runtime/state/thread-requests";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
@@ -128,6 +129,9 @@ export function useSelectedThreadRequests(composerDraftKey?: string | null) {
     threadEnvironment.dismissUserInput,
     "thread user input dismissal",
   );
+  const keepUserInputOpen = useAtomCommand(threadEnvironment.keepUserInputOpen, {
+    reportFailure: false,
+  });
   const { selectedThread: selectedThreadShell, selectedEnvironmentRuntime } = useThreadSelection();
   const queuedSends = useAtomValue(pendingSends.sendsAtom);
   const acknowledgedInputs = useAtomValue(acknowledgedUserInputKeysAtom);
@@ -250,6 +254,32 @@ export function useSelectedThreadRequests(composerDraftKey?: string | null) {
     ? questionAttachmentDraftPrefix(selectedThreadShell.environmentId, selectedThreadShell.id)
     : null;
   const attachmentDrafts = useAtomValue(questionDraftsAtom(questionPrefix));
+  // Every pick, letter, step and file counts as work on the card, and so does opening it.
+  const lastKeptOpen = useRef<{ readonly key: string; readonly at: number } | null>(null);
+  const onQuestionWork = useEffectEvent(() => {
+    if (
+      !activePendingUserInput ||
+      !selectedThreadShell ||
+      questionServerConfigs.get(selectedThreadShell.environmentId)?.environment.capabilities
+        .questionKeepOpen !== true ||
+      !readEnvironmentScope(selectedThreadShell.environmentId, AuthOrchestrationOperateScope)
+    )
+      return;
+    const now = Date.now();
+    const lastKeptOpenAt =
+      lastKeptOpen.current?.key === activeRequestKey ? lastKeptOpen.current.at : undefined;
+    if (!shouldKeepQuestionOpen(activePendingUserInput, lastKeptOpenAt, now)) return;
+    lastKeptOpen.current = { key: activeRequestKey, at: now };
+    void keepUserInputOpen({
+      environmentId: selectedThreadShell.environmentId,
+      input: { threadId: selectedThreadShell.id, requestId: activePendingUserInput.requestId },
+    });
+  });
+  const activeQuestionDrafts = userInputDraftsByRequestKey[activeRequestKey];
+  useEffect(() => {
+    if (activeRequestKey) onQuestionWork();
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- The rest is what the user changes.
+  }, [activeRequestKey, activePendingUserInputQuestionId, activeQuestionDrafts, attachmentDrafts]);
   const preparationCounts = useAtomValue(questionAttachmentPreparationAtom);
   const uploadStates = useAtomValue(composerAttachmentUploadsAtom);
   useEffect(() => {

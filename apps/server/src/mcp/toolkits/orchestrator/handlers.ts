@@ -2,7 +2,7 @@ import * as MonitorMcpService from "../../MonitorMcpService.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- one id for a link send without a clientRequestId.
 import * as NodeCrypto from "node:crypto";
 import {
-  type ApiKeyError,
+  ApiKeyError,
   type ProjectKeyAccess,
   type CommandId,
   assignedProjectKey,
@@ -35,6 +35,7 @@ import {
   linksOf,
   remoteLinkAddress,
   remoteLinkIdOf,
+  remoteLinkNamed,
 } from "../../../orchestration-v2/ThreadLinks.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import { hasLocalThreadAncestry } from "../../threadAccess.ts";
@@ -54,11 +55,15 @@ import { requireThreadScope } from "../../McpInvocationContext.ts";
 import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 
 import {
   agentCapabilities,
+  agentThreadInterrupt,
+  agentThreadList,
   agentThreadRead,
+  agentThreadWait,
   agentThreadSend,
   agentUsageLimits,
 } from "../../agentAnswers.ts";
@@ -105,14 +110,16 @@ const sendToRemoteLink = (
         ),
       );
     return {
-      threadId: ThreadId.make(input.threadId),
+      threadId: ThreadId.make(remoteLinkAddress(linkId)),
       messageId: MessageId.make(`link-out:${sent.frameId}`),
       status: null,
       delivery: "queued",
       notice:
         sent.delivery === "sent"
           ? LINK_PEER_REPLY_NOTICE
-          : `The other computer is offline; it gets this when back. ${LINK_PEER_REPLY_NOTICE}`,
+          : sent.offline
+            ? `The other computer is offline; it gets this when back. ${LINK_PEER_REPLY_NOTICE}`
+            : `It goes out by itself once the other computer takes it. ${LINK_PEER_REPLY_NOTICE}`,
     } satisfies OrchestratorMcpThreadSendResult;
   });
 
@@ -147,17 +154,19 @@ const commandCaller = (scope: McpInvocationContext.McpInvocationScope) =>
     return yield* service.keyCaller(scope);
   });
 
-/** An agent sees only an error's fields, so this one carries its next step. */
-const explainNoProvider = <A, R>(effect: Effect.Effect<A, ApiKeyError, R>) =>
+const isApiKeyError = Schema.is(ApiKeyError);
+
+/** An agent sees only an error's fields, and an ApiKeyError keeps its next step in none of them. */
+const explainKeyError = <A, E, R>(effect: Effect.Effect<A, E | ApiKeyError, R>) =>
   effect.pipe(
-    Effect.catchIf(
-      (error) => error.reason === "no_provider",
-      (error) =>
-        Effect.fail(
-          new OrchestratorMcpFailure({ code: "invalid_request", message: error.message }),
-        ),
+    Effect.catchIf(isApiKeyError, (error) =>
+      Effect.fail(new OrchestratorMcpFailure({ code: "invalid_request", message: error.message })),
     ),
   );
+
+/** Asking again for a saved key opens no card, so a key its provider refuses needs this way out. */
+const REFUSED_SAVED_KEY =
+  "If the provider refuses it, ask the user to replace it in Settings › API keys.";
 
 const askAccess = (
   scope: McpInvocationContext.McpInvocationScope,
@@ -387,10 +396,10 @@ const handlers = {
               "taskId" in grade &&
               grade.taskId === taskId,
           );
-        // A skipped grade is not evidence that the caller read the report.
+        // A skipped grade is not evidence that the caller read the report. A saved one says so of
+        // the graded report, not of what a later turn wrote.
         const {
           summary: _readSummary,
-          latestTerminalSummary: _readTerminalSummary,
           nextSummaryOffset: _nextSummaryOffset,
           ...withoutResult
         } = status;
@@ -448,13 +457,14 @@ const handlers = {
         }),
     ),
     McpToolAccess.writes(
-      ({ scheduledTaskId, prompt, title, schedule, enabled, bindToCurrentThread }) =>
+      ({ scheduledTaskId, projectId, prompt, title, schedule, enabled, bindToCurrentThread }) =>
         Effect.gen(function* () {
           if (scheduledTaskId === undefined) return yield* Effect.die("unreachable");
           const scope = yield* McpInvocationContext.McpInvocationContext;
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           return yield* service.updateScheduledTask(scope, {
             scheduledTaskId,
+            projectId,
             prompt,
             title,
             schedule,
@@ -522,13 +532,11 @@ const handlers = {
         found && (provider === undefined || projectTarget(found, device)) ? found : undefined;
       const unnamed = found && !match && provider && lacksOnlyProvider(found, provider, device);
       if (session && match && keyStore.projectCommands) {
-        const permission = yield* explainNoProvider(
-          keyStore.projectCommands.request(session, [input.name], false),
-        );
+        const permission = yield* keyStore.projectCommands.request(session, [input.name], false);
         if (permission.access) return yield* askAccess(scope, session, permission.access);
         return {
           status: "api_key_saved" as const,
-          note: "Approved. Use prepare_api_key in this chat.",
+          note: `Approved. Use prepare_api_key in this chat. ${REFUSED_SAVED_KEY}`,
         };
       }
       if (session?.peerGrants) return yield* commandDenied();
@@ -542,7 +550,7 @@ const handlers = {
       ) {
         return {
           status: "api_key_saved" as const,
-          note: `Project key ready. Use prepare_api_key with ${input.name}.`,
+          note: `Project key ready. Use prepare_api_key with ${input.name}. ${REFUSED_SAVED_KEY}`,
         };
       }
       // Rotating older entries preserves their original machine scope.
@@ -580,7 +588,7 @@ const handlers = {
       if (result.status === "saved")
         return yield* Effect.die("An API key request returned a handle.");
       return result;
-    }),
+    }).pipe(explainKeyError),
   ),
   list_api_keys: McpToolAccess.actsAsCaller(() =>
     Effect.gen(function* () {
@@ -607,7 +615,7 @@ const handlers = {
             : items,
         ),
       };
-    }),
+    }).pipe(explainKeyError),
   ),
   prepare_api_key: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
@@ -656,9 +664,7 @@ const handlers = {
       }
       if (store.projectCommands) {
         const session = yield* commandCaller(scope);
-        const permission = yield* explainNoProvider(
-          store.projectCommands.request(session, names, true),
-        );
+        const permission = yield* store.projectCommands.request(session, names, true);
         if (permission.access) {
           const { status, note } = yield* askAccess(scope, session, permission.access);
           return { status, note };
@@ -729,7 +735,7 @@ const handlers = {
       if (input.names !== undefined) return { commands };
       const first = commands[0]!;
       return { command: first.command };
-    }),
+    }).pipe(explainKeyError),
   ),
   request_secret: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
@@ -750,7 +756,10 @@ const handlers = {
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.listThreads(scope, input);
+      const result = yield* service.listThreads(scope, input);
+      return scope.thread === undefined || input.includeDetails === true
+        ? result
+        : agentThreadList(result);
     }),
   ),
   // Reading a child's finished result also acknowledges its delivery to the
@@ -765,6 +774,7 @@ const handlers = {
       return agentThreadRead(
         yield* service.readThread(scope, { ...input, runLimit: input.runLimit ?? 0 }),
         input,
+        scope.thread.threadId,
       );
     }),
   ),
@@ -775,12 +785,11 @@ const handlers = {
   ),
   t3_thread_send: McpToolAccess.writesThreads(
     (input) => [input.threadId],
-    ({ grades, ...input }) =>
+    ({ grades, ...input }, remoteLinkId) =>
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
         const feedback = yield* service.gradeTasks(scope, grades);
-        const remoteLinkId = remoteLinkIdOf(input.threadId);
         const result =
           remoteLinkId === undefined
             ? yield* service.sendToThread(scope, input)
@@ -794,7 +803,8 @@ const handlers = {
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.waitForThread(scope, input);
+      const result = yield* service.waitForThread(scope, input);
+      return scope.thread === undefined ? result : agentThreadWait(result);
     }),
   ),
   t3_thread_interrupt: McpToolAccess.writesThreads(
@@ -803,7 +813,8 @@ const handlers = {
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-        return yield* service.interruptThread(scope, input);
+        const result = yield* service.interruptThread(scope, input);
+        return scope.thread === undefined ? result : agentThreadInterrupt(result);
       }),
   ),
   t3_link_files: McpToolAccess.readsLinkedFolder((input, caller) =>
@@ -828,22 +839,25 @@ const handlers = {
       const links = linksOf(caller.caller);
       let selected: (typeof links)[number] | undefined;
       if (input.link === undefined) {
-        if (links.length !== 1) {
+        const live = links.filter((link) => link.remote?.state !== "ended");
+        if (links.length !== 1 && live.length !== 1) {
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
             message: "This chat has more than one link; pass `link`.",
           });
         }
-        selected = links[0];
+        selected = live[0] ?? links[0];
       } else {
         const stripped = remoteLinkIdOf(input.link) ?? input.link;
-        selected = links.find(
-          (entry) =>
-            entry.id === stripped ||
-            (entry.remote === undefined &&
-              input.link !== caller.caller.id &&
-              entry.memberIds.includes(input.link as ThreadId)),
-        );
+        selected =
+          remoteLinkNamed(caller.caller, input.link) ??
+          links.find(
+            (entry) =>
+              entry.id === stripped ||
+              (entry.remote === undefined &&
+                input.link !== caller.caller.id &&
+                entry.memberIds.includes(input.link as ThreadId)),
+          );
       }
       if (selected === undefined) {
         if (links.length > 0) {
@@ -967,10 +981,19 @@ const mergeHandlers = {
       const orchestrator = yield* OrchestratorMcpService.OrchestratorMcpService;
       const merge = yield* MergeTaskMcpService.MergeTaskMcpService;
       // Merge validation returns no child report, even on success.
-      const task = yield* orchestrator.taskStatus(scope, input.taskId, undefined, {
-        acknowledge: false,
-      });
-      return yield* merge.merge(scope, input, task);
+      const read = (taskId: NodeId) =>
+        orchestrator.taskStatus(scope, taskId, undefined, { acknowledge: false });
+      const { taskId, message } = input;
+      if (typeof taskId === "string") {
+        return yield* merge.merge(scope, { taskId, message }, yield* read(taskId));
+      }
+      const tasks = yield* Effect.forEach([...new Set(taskId)], (id) =>
+        read(id).pipe(
+          Effect.result,
+          Effect.map((task) => ({ taskId: id, task })),
+        ),
+      );
+      return yield* merge.mergeSeveral(scope, { message }, tasks);
     }),
   ),
 } satisfies McpToolAccess.Handlers<typeof MergeTaskToolkit.tools>;

@@ -13,15 +13,23 @@ import {
   ConnectionTransientError,
   Connectivity,
   mapRemoteEnvironmentError,
+  OfflinePlatformRegistration,
   type PlatformConnectionRegistration,
   PrimaryConnectionRegistration,
   PrimaryConnectionTarget,
   Wakeups,
 } from "@t3tools/client-runtime/connection";
 import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorization";
-import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
+import {
+  fetchRemoteEnvironmentDescriptor,
+  parseScopedThreadKey,
+  scopedThreadKey,
+  scopeThreadRef,
+} from "@t3tools/client-runtime/environment";
+import { failureMessage } from "@t3tools/client-runtime/errors";
 import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import { EnvironmentRpcRequestObserver } from "@t3tools/client-runtime/rpc";
+import { draftReceiptsKey } from "@t3tools/client-runtime/state/composer-sync";
 import {
   AuthStandardClientScopes,
   type DesktopBridge,
@@ -56,6 +64,7 @@ import {
   useComposerDraftStore,
 } from "../composerDraftStore";
 import { isHostedStaticApp } from "../hostedPairing";
+import { forgetChatPanels } from "../lib/forgetChatPanels";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { acknowledgeRpcRequest, trackRpcRequestSent } from "../rpc/requestLatencyState";
@@ -178,21 +187,22 @@ const desktopShellWakeups = Stream.callback<Wakeups.ConnectionWakeup>((queue) =>
   ).pipe(Effect.asVoid),
 );
 
-const layerWakeups = Wakeups.layer({
+export const layerWakeups = Wakeups.layer({
   changes: Stream.mergeAll(
     [
       Stream.callback<Wakeups.ConnectionWakeup>((queue) =>
         Effect.acquireRelease(
-          Effect.sync(() => {
+          Effect.map(Clock.Clock, (clock) => {
+            // The wall clock: outside Windows, performance.now() stands still during sleep.
             let hiddenAtMs: number | null =
-              document.visibilityState === "hidden" ? performance.now() : null;
+              document.visibilityState === "hidden" ? clock.currentTimeMillisUnsafe() : null;
             const listener = () => {
               if (document.visibilityState === "hidden") {
-                hiddenAtMs ??= performance.now();
+                hiddenAtMs ??= clock.currentTimeMillisUnsafe();
                 return;
               }
               if (document.visibilityState === "visible") {
-                const now = performance.now();
+                const now = clock.currentTimeMillisUnsafe();
                 Queue.offerUnsafe(
                   queue,
                   webVisibilityWakeup(
@@ -239,9 +249,12 @@ function clientMetadata() {
   });
 }
 
+// Only the closed password question counts: other errors can quote the remote server's log.
+const SSH_PASSWORD_CANCELLED = /SSH authentication (?:was )?cancelled/;
+
 function sshPreparationError(cause: unknown) {
   const message = cause instanceof Error ? cause.message : String(cause);
-  if (message.toLowerCase().includes("cancel")) {
+  if (SSH_PASSWORD_CANCELLED.test(message)) {
     return new ConnectionBlockedError({
       reason: "authentication",
       detail: message,
@@ -402,7 +415,7 @@ const layerCapabilities = Layer.effectContext(
         if (token === null) {
           return yield* new ConnectionBlockedError({
             reason: "authentication",
-            detail: "The T3 Connect session is unavailable.",
+            detail: "T3 Connect is signed out. Sign in again.",
           });
         }
         return token;
@@ -417,7 +430,7 @@ const layerCapabilities = Layer.effectContext(
         catch: (cause) =>
           new ConnectionTransientError({
             reason: "remote-unavailable",
-            detail: `Could not load the desktop primary credential: ${String(cause)}`,
+            detail: failureMessage(cause, "The app could not sign in to this computer."),
           }),
       }).pipe(Effect.map(Option.fromNullishOr)),
     });
@@ -469,7 +482,7 @@ const layerCapabilities = Layer.effectContext(
           catch: (cause) =>
             new ConnectionTransientError({
               reason: "remote-unavailable",
-              detail: `Could not disconnect the SSH computer: ${String(cause)}`,
+              detail: failureMessage(cause, "The SSH connection could not be closed. Try again."),
             }),
         });
       }),
@@ -679,6 +692,11 @@ export function canReuseCachedPlatformRegistration(
   );
 }
 
+/**
+ * Whether a backend the app still lists at the same address stays registered with its
+ * cached bearer while a refresh fails. A backend whose address disappeared or changed
+ * must not keep its old address or credential (another local process could bind that port).
+ */
 export function canRetainCachedPlatformRegistrationAfterRefreshFailure(
   cached: CachedPlatformRegistration,
   signature: string,
@@ -689,6 +707,18 @@ export function canRetainCachedPlatformRegistrationAfterRefreshFailure(
     cached.expiresAtEpochMs !== undefined &&
     nowEpochMs < cached.expiresAtEpochMs
   );
+}
+
+/** Keeps a restarting secondary backend in the catalog without its old port or bearer token. */
+function offlineSecondaryCacheEntry(
+  cached: CachedPlatformRegistration,
+): CachedPlatformRegistration | undefined {
+  if (cached.registration._tag === "OfflinePlatformRegistration") return cached;
+  if (cached.registration._tag !== "BearerConnectionRegistration") return undefined;
+  return {
+    signature: "",
+    registration: new OfflinePlatformRegistration({ target: cached.registration.target }),
+  };
 }
 
 const REJECTED_BOOTSTRAP_RETRY_INITIAL_MS = 60_000;
@@ -747,7 +777,9 @@ export function secondaryRegistrationsToRetainAfterTopologyRead(
   }
   return new Map(
     [...previous].filter(
-      ([, cached]) => cached.expiresAtEpochMs !== undefined && nowEpochMs < cached.expiresAtEpochMs,
+      ([, cached]) =>
+        cached.registration._tag === "OfflinePlatformRegistration" ||
+        (cached.expiresAtEpochMs !== undefined && nowEpochMs < cached.expiresAtEpochMs),
     ),
   );
 }
@@ -798,6 +830,7 @@ export const layerPlatformConnectionSource = Layer.effect(
       const next = new Map<string, CachedPlatformRegistration>();
       const registrations: Array<PlatformConnectionRegistration> = [];
       const primaryTopologyRead = readPrimaryEnvironmentTargetResult();
+      let unanswered = primaryTopologyRead._tag === "Failure";
       const retainedPrimary = primaryRegistrationToRetainAfterTopologyRead(
         previous,
         primaryTopologyRead,
@@ -835,17 +868,22 @@ export const layerPlatformConnectionSource = Layer.effect(
             const cacheEntry = { signature, registration: built.value };
             next.set(PRIMARY_LOCAL_ENVIRONMENT_ID, cacheEntry);
             registrations.push(built.value);
+          } else {
+            unanswered = true;
+            // Its server starts again on another port, when a program took the old one. Leaving
+            // the computer out until that answers would delete its drafts and saved chats.
+            if (cached !== undefined) {
+              next.set(PRIMARY_LOCAL_ENVIRONMENT_ID, cached);
+              registrations.push(cached.registration);
+            }
           }
         }
       }
 
       yield* Ref.set(primaryCacheRef, next);
-      const needsFastRetry =
-        primaryTopologyRead._tag === "Failure" ||
-        (primaryTopologyRead.target !== null && registrations.length === 0);
       return {
         registrations: registrations as ReadonlyArray<PlatformConnectionRegistration>,
-        needsFastRetry,
+        needsFastRetry: unanswered,
       };
     }).pipe(Effect.provide(FetchHttpClient.layer));
 
@@ -895,17 +933,20 @@ export const layerPlatformConnectionSource = Layer.effect(
           const previouslyRejected = rejected.get(bootstrap.id);
           if (isRejectedSecondaryBootstrap(previouslyRejected, signature, nowEpochMs)) {
             nextRejected.set(bootstrap.id, previouslyRejected);
-            // The bearer minted before the token died is still good until it expires.
-            if (
-              cached !== undefined &&
-              canRetainCachedPlatformRegistrationAfterRefreshFailure(
+            // The bearer minted before the token died is still good at the same address until it
+            // expires; if the address changed or disappeared, keep the computer offline instead.
+            if (cached !== undefined) {
+              const retained = canRetainCachedPlatformRegistrationAfterRefreshFailure(
                 cached,
                 endpointSignature,
                 nowEpochMs,
               )
-            ) {
-              next.set(bootstrap.id, cached);
-              registrations.push(cached.registration);
+                ? cached
+                : offlineSecondaryCacheEntry(cached);
+              if (retained !== undefined) {
+                next.set(bootstrap.id, retained);
+                registrations.push(retained.registration);
+              }
             }
             continue;
           }
@@ -950,16 +991,18 @@ export const layerPlatformConnectionSource = Layer.effect(
             if (!nextRejected.has(bootstrap.id)) {
               hasUnresolvedSecondary = true;
             }
-            if (
-              cached !== undefined &&
-              canRetainCachedPlatformRegistrationAfterRefreshFailure(
+            if (cached !== undefined) {
+              const retained = canRetainCachedPlatformRegistrationAfterRefreshFailure(
                 cached,
                 endpointSignature,
                 nowEpochMs,
               )
-            ) {
-              next.set(bootstrap.id, cached);
-              registrations.push(cached.registration);
+                ? cached
+                : offlineSecondaryCacheEntry(cached);
+              if (retained !== undefined) {
+                next.set(bootstrap.id, retained);
+                registrations.push(retained.registration);
+              }
             }
           }
         }
@@ -1094,13 +1137,51 @@ export const layerPlatformConnectionSource = Layer.effect(
   }),
 );
 
-const layerEnvironmentOwnedDataCleanup = Layer.succeed(
+/** Loaded late, since it reaches the connections this file sets up. */
+const forgetTexts = (
+  forget: (texts: typeof import("../lib/forgetUnsentTexts")) => void,
+): Effect.Effect<void> =>
+  Effect.tryPromise(() => import("../lib/forgetUnsentTexts").then(forget)).pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("Could not remove unsent texts that nothing shows any more.", { error }),
+    ),
+  );
+
+/** Only after the drafts are gone: until then their sync notes that they were cleared by hand. */
+function forgetDraftReceipts(environmentId: EnvironmentId): void {
+  try {
+    window.localStorage.removeItem(draftReceiptsKey(environmentId));
+  } catch {
+    // Without storage there are none.
+  }
+}
+
+/** Exported for tests. */
+export const layerEnvironmentOwnedDataCleanup = Layer.succeed(
   Persistence.EnvironmentOwnedDataCleanup,
   Persistence.EnvironmentOwnedDataCleanup.of({
     clear: (environmentId) =>
       Effect.sync(() => {
         clearComposerDraftsEnvironment(environmentId);
-      }),
+        forgetDraftReceipts(environmentId);
+        forgetChatPanels((key) => parseScopedThreadKey(key)?.environmentId === environmentId);
+      }).pipe(
+        Effect.andThen(forgetTexts((texts) => texts.forgetUnsentTextsOfComputer(environmentId))),
+      ),
+    forgetThreads: (environmentId, threadIds) =>
+      Effect.sync(() => {
+        const gone = new Set(
+          threadIds.map((threadId) => scopedThreadKey(scopeThreadRef(environmentId, threadId))),
+        );
+        forgetChatPanels((key) => gone.has(key));
+      }).pipe(
+        Effect.andThen(
+          forgetTexts((texts) => {
+            for (const threadId of threadIds)
+              texts.forgetUnsentTextsOfChat(scopeThreadRef(environmentId, threadId));
+          }),
+        ),
+      ),
   }),
 );
 

@@ -14,9 +14,15 @@ describe("scheduledTaskRunResult", () => {
     expect(scheduledTaskRunResult({ dispatchStatus: "dispatched", runStatus: null })).toBe(
       "Sent · No agent outcome yet",
     );
-    expect(scheduledTaskRunResult({ dispatchStatus: "skipped", runStatus: null })).toBe(
-      "skipped · No agent outcome yet",
-    );
+  });
+
+  it("promises no answer to a run that never went out", () => {
+    const result = (dispatchStatus: "dispatching" | "failed" | "interrupted" | "skipped") =>
+      scheduledTaskRunResult({ dispatchStatus, runStatus: null });
+    expect(result("skipped")).toBe("Skipped");
+    expect(result("failed")).toBe("Failed");
+    expect(result("interrupted")).toBe("Interrupted");
+    expect(result("dispatching")).toBe("Sending");
   });
 });
 

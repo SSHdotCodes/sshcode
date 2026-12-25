@@ -551,6 +551,7 @@ describe("t3_link_files MCP integration (L7a, §5.3, §5.4, §8.1-8.6, §11, §1
               commandId: CommandId.make("move-folder"),
               threadId: hostThreadId,
               worktreePath: folderMoved,
+              expectedWorktreePath: folderOriginal,
             });
             const afterMoveOld = yield* callFiles(scopeFor(hostThreadId), {
               op: "read",
@@ -715,6 +716,7 @@ describe("t3_link_files MCP integration (L7a, §5.3, §5.4, §8.1-8.6, §11, §1
               commandId: CommandId.make("set-dialer-folder"),
               threadId: hostThreadId,
               worktreePath: dialerFolder,
+              expectedWorktreePath: folderMoved,
             });
             const pasted = yield* remote.command({
               action: "paste-invite",
@@ -726,6 +728,8 @@ describe("t3_link_files MCP integration (L7a, §5.3, §5.4, §8.1-8.6, §11, §1
             const dialerLinkId = pasted.linkId!;
             const beforePendingRequests = (yield* Ref.get(transport.fileRequests)).length;
             for (const args of [
+              // The chat's other link has ended, so there is only this one to mean.
+              { op: "list" },
               { op: "list", link: dialerLinkId },
               { op: "read", link: dialerLinkId, path: "dialer.md" },
               { op: "search", link: dialerLinkId, query: "dialer" },
@@ -763,6 +767,7 @@ describe("t3_link_files MCP integration (L7a, §5.3, §5.4, §8.1-8.6, §11, §1
               commandId: CommandId.make("move-dialer-folder"),
               threadId: hostThreadId,
               worktreePath: dialerMoved,
+              expectedWorktreePath: dialerFolder,
             });
             const dialerRead = yield* callFiles(scopeFor(hostThreadId), {
               op: "read",

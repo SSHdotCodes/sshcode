@@ -2,10 +2,16 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
 import { installedStateDir } from "@t3tools/shared/browserPeer";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { CommandAvailability, WindowsShellEnvironment } from "@t3tools/shared/shell";
+import {
+  CommandAvailability,
+  resolveCommandPath,
+  WindowsShellEnvironment,
+} from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Observe the existing synchronous shell probe without launching the user's login shell.
 import * as NodeChildProcess from "node:child_process";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- The stand-in for the synchronous probe prints synchronously.
+import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import { assert, it, vi } from "vite-plus/test";
 
@@ -13,6 +19,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 import {
+  addInstallerPath,
   loginShellEnvironmentCache,
   makeLoginShellEnvironmentCache,
   fixPath,
@@ -21,6 +28,15 @@ import {
 } from "./os-jank.ts";
 
 vi.mock("node:child_process", { spy: true });
+
+/** A shell that prints this into the file it was given. */
+const shellPrinting =
+  (text: string) =>
+  (...[, , options]: Array<unknown>) => {
+    const { stdio } = options as { readonly stdio: ReadonlyArray<unknown> };
+    NodeFS.writeSync(stdio[1] as number, text);
+    return "";
+  };
 
 it("hydrates HOME for minimal service environments from the user account", () => {
   const env: NodeJS.ProcessEnv = {};
@@ -89,7 +105,9 @@ effectIt.effect("hydrates PATH when the desktop handoff is absent", () =>
     Effect.sync(() =>
       vi
         .spyOn(NodeChildProcess, "execFileSync")
-        .mockReturnValue("__T3CODE_ENV_PATH_START__\n/opt/tools/bin\n__T3CODE_ENV_PATH_END__\n"),
+        .mockImplementation(
+          shellPrinting("__T3CODE_ENV_PATH_START__\n/opt/tools/bin\n__T3CODE_ENV_PATH_END__\n"),
+        ),
     ),
     (probe) =>
       Effect.gen(function* () {
@@ -108,20 +126,55 @@ effectIt.effect("hydrates PATH when the desktop handoff is absent", () =>
   ),
 );
 
+effectIt.effect("finds an agent its installer adds to the home folder while the server runs", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const home = yield* fileSystem.makeTempDirectoryScoped();
+    const env: NodeJS.ProcessEnv = { HOME: home, PATH: "/usr/bin:/bin" };
+    const add = addInstallerPath.pipe(
+      Effect.provideService(HostProcess.Platform, "darwin"),
+      Effect.provideService(HostProcess.Environment, env),
+    );
+    yield* add;
+    yield* add;
+    assert.equal(
+      env.PATH,
+      `/usr/bin:/bin:${home}/.local/bin:${home}/.grok/bin:${home}/.opencode/bin`,
+    );
+
+    for (const folder of [".local/bin", ".grok/bin", ".opencode/bin"]) {
+      const program = `${home}/${folder}/t3code-new-agent${folder.length}`;
+      yield* fileSystem.makeDirectory(`${home}/${folder}`, { recursive: true });
+      yield* fileSystem.writeFileString(program, "#!/bin/sh\n");
+      yield* fileSystem.chmod(program, 0o755);
+      assert.equal(yield* resolveCommandPath(`t3code-new-agent${folder.length}`, { env }), program);
+    }
+
+    const empty: NodeJS.ProcessEnv = { HOME: home };
+    yield* addInstallerPath.pipe(
+      Effect.provideService(HostProcess.Platform, "linux"),
+      Effect.provideService(HostProcess.Environment, empty),
+    );
+    assert.isUndefined(empty.PATH);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 effectIt.effect("keeps mise's PATH record with the login shell PATH", () =>
   Effect.acquireUseRelease(
     Effect.sync(() =>
       vi
         .spyOn(NodeChildProcess, "execFileSync")
-        .mockReturnValue(
-          [
-            "__T3CODE_ENV_PATH_START__",
-            "/home/me/.local/bin:/mise/installs/claude/latest:/mise/shims",
-            "__T3CODE_ENV_PATH_END__",
-            "__T3CODE_ENV___MISE_DIFF_START__",
-            "mise-diff",
-            "__T3CODE_ENV___MISE_DIFF_END__",
-          ].join("\n"),
+        .mockImplementation(
+          shellPrinting(
+            [
+              "__T3CODE_ENV_PATH_START__",
+              "/home/me/.local/bin:/mise/installs/claude/latest:/mise/shims",
+              "__T3CODE_ENV_PATH_END__",
+              "__T3CODE_ENV___MISE_DIFF_START__",
+              "mise-diff",
+              "__T3CODE_ENV___MISE_DIFF_END__",
+            ].join("\n"),
+          ),
         ),
     ),
     () =>
@@ -209,6 +262,27 @@ effectIt.effect("captures only exports from a fixture shell, preserving multilin
     assert.notProperty(exports, "BEFORE");
     assert.notProperty(exports, "AFTER");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect("reads exports of a shell whose startup file leaves a program running", () =>
+  TestClock.withLive(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "fixture-login-" });
+      const shell = `${dir}/shell`;
+      yield* fs.writeFileString(
+        shell,
+        ["#!/bin/sh", "export TOKEN_NAME=from-startup-file", "sleep 30 &", 'eval "$2"'].join("\n"),
+        { mode: 0o700 },
+      );
+      const read = yield* loginShellEnvironmentCache;
+      const exports = yield* read(["TOKEN_NAME"]).pipe(
+        Effect.provideService(HostProcess.Environment, { SHELL: shell }),
+        Effect.provideService(HostProcess.Platform, "linux"),
+      );
+      assert.equal(exports.TOKEN_NAME, "from-startup-file");
+    }),
+  ).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 effectIt.effect("commands that open the credential store look where the app keeps its data", () =>

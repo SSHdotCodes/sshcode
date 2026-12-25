@@ -17,6 +17,7 @@ import {
 import { type KeyboardEvent, type SyntheticEvent, useState, useRef } from "react";
 
 import type { ProviderInstanceEntry } from "../../providerInstances";
+import { sendOnceWithinMinutes } from "../../state/sendOnce";
 import { serverEnvironment } from "../../state/server";
 import { environmentThreadShells } from "../../state/threads";
 import { ModelManagerBox } from "./ModelManagerBox";
@@ -93,15 +94,20 @@ export function ModelManagerPanel(props: {
     if (harness === null || requestText.trim().length === 0 || inFlight.current) return false;
     inFlight.current = true;
     setPhase({ kind: "sending" });
-    const result = await requestModelChange({
-      environmentId: props.environmentId,
-      input: { text: modelManagerRequestText(requestText), instanceId: harness.instanceId },
-    });
+    const input = { text: modelManagerRequestText(requestText), instanceId: harness.instanceId };
+    const result = await sendOnceWithinMinutes(
+      ["models", props.environmentId, input],
+      (clientRequestId) =>
+        requestModelChange({
+          environmentId: props.environmentId,
+          input: { ...input, clientRequestId },
+        }),
+    );
     inFlight.current = false;
     if (result._tag === "Success") {
       setPhase({ kind: "sent" });
       setReply(result.value);
-      setText("");
+      setText((current) => (current === requestText ? "" : current));
       setOpen(false);
       return true;
     }
@@ -112,7 +118,10 @@ export function ModelManagerPanel(props: {
     const error = squashAtomCommandFailure(result);
     setPhase({
       kind: "error",
-      message: error instanceof Error ? error.message : "The request didn't reach the server.",
+      message:
+        error instanceof Error
+          ? error.message
+          : "The request did not reach the computer. Try again.",
     });
     return false;
   };
@@ -172,6 +181,7 @@ export function ModelManagerPanel(props: {
   } else if (open) {
     const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
       event.stopPropagation();
+      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
       if (event.key === "Enter") {
         event.preventDefault();
         submit(text);

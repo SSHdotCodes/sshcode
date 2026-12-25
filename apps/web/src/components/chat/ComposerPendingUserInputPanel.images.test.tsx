@@ -119,6 +119,7 @@ it("picks an option from its tile and marks only that tile", () => {
 
 it("still picks a tile with its number key", () => {
   render(pictures, {});
+  act(() => vi.advanceTimersByTime(1_000));
   act(() => {
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "2", cancelable: true }));
   });

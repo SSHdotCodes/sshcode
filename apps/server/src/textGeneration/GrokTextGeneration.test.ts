@@ -161,7 +161,7 @@ it.layer(layerGrokTextGenerationTest)("GrokTextGeneration", (it) => {
             }),
           );
           expect(error._tag).toBe("TextGenerationError");
-          expect(error.detail).toContain("Grok ACP base model");
+          expect(error.detail).toContain("could not use this model");
         }),
     ),
   );
@@ -227,7 +227,7 @@ it.layer(layerGrokTextGenerationTest)("GrokTextGeneration", (it) => {
             }),
           );
           expect(error._tag).toBe("TextGenerationError");
-          expect(error.detail).toMatch(/invalid structured output/i);
+          expect(error.detail).toMatch(/could not be used/i);
         }),
     ),
   );

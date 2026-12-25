@@ -13,7 +13,7 @@ import {
   type SourceControlRepositoryCloneUrls,
   type SourceControlRepositoryVisibility,
 } from "@t3tools/contracts";
-import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { sanitizeBranchFragment } from "@t3tools/shared/git";
 import {
   detectSourceControlProviderFromRemoteUrl,
@@ -226,7 +226,24 @@ export class BitbucketCheckoutError extends Schema.TaggedError<BitbucketCheckout
   },
 ) {
   get detail(): string {
-    return "Failed to check out the Bitbucket pull request.";
+    return SourceControlProvider.withGitReason(
+      "Failed to check out the Bitbucket pull request.",
+      this.cause,
+    );
+  }
+
+  override get message(): string {
+    return `Bitbucket API failed in checkoutPullRequest: ${this.detail}`;
+  }
+}
+
+/** The branch is gone with its fork; the repository's own branch of that name is another one. */
+export class BitbucketForkDeletedError extends Schema.TaggedError<BitbucketForkDeletedError>()(
+  "BitbucketForkDeletedError",
+  { reference: Schema.String },
+) {
+  get detail(): string {
+    return "The fork this pull request came from was deleted, so its branch cannot be checked out.";
   }
 
   override get message(): string {
@@ -267,6 +284,7 @@ export const BitbucketApiError = Schema.Union([
   BitbucketRepositoryRemoteNotFoundError,
   BitbucketPullRequestBodyReadError,
   BitbucketCheckoutError,
+  BitbucketForkDeletedError,
 ]);
 export type BitbucketApiError = typeof BitbucketApiError.Type;
 const isBitbucketApiError = Schema.is(BitbucketApiError);
@@ -406,12 +424,19 @@ function normalizeChangeRequestId(reference: string): string {
   return urlMatch?.[1] ?? trimmed;
 }
 
-function sourceWorkspace(input: {
-  readonly headSelector: string;
-  readonly source?: SourceControlProvider.SourceControlRefSelector;
-}): string | undefined {
-  if (input.source?.owner) return input.source.owner;
-  return SourceControlProvider.parseSourceControlOwnerRef(input.headSelector)?.owner;
+/** Where the branch is: a fork keeps the name it was given, so the owner alone does not say. */
+function sourceRepositoryName(
+  input: {
+    readonly headSelector: string;
+    readonly source?: SourceControlProvider.SourceControlRefSelector;
+  },
+  target: BitbucketRepositoryLocator,
+): string {
+  const source = SourceControlProvider.sourceControlRefFromInput(input);
+  const locator = source?.repository ? parseBitbucketRepositorySlug(source.repository) : null;
+  return locator
+    ? `${locator.workspace}/${locator.repoSlug}`
+    : `${source?.owner ?? target.workspace}/${target.repoSlug}`;
 }
 
 function toBitbucketStates(state: "open" | "closed" | "merged" | "all"): ReadonlyArray<string> {
@@ -699,6 +724,59 @@ export const make = Effect.gen(function* () {
       ),
     );
 
+  /**
+   * The one host these credentials may be sent to. A url that came back inside a response — a
+   * pagination cursor, or the target of a redirect — is data, not instruction, so it is checked
+   * against this before the account's token travels with it.
+   */
+  const apiOrigin = originOf(config.baseUrl);
+
+  const trustedUrl = (value: string): string | null => {
+    const candidate = /^\/(?!\/)/u.test(value) ? apiUrl(value) : value;
+    const parsed = URL.parse(candidate);
+    return parsed !== null &&
+      parsed.origin === apiOrigin &&
+      parsed.username === "" &&
+      parsed.password === ""
+      ? candidate
+      : null;
+  };
+
+  /**
+   * Redirects are followed here rather than by the client, which goes to whatever host it is sent
+   * to and turns a write into a read on the way. A pull request diff, diffstat and conflicts are
+   * all served as redirects, so they have to be followed — but only back to the same Bitbucket.
+   */
+  const execute = (
+    operation: BitbucketApiOperation,
+    request: HttpClientRequest.HttpClientRequest,
+    redirects = 0,
+  ): Effect.Effect<HttpClientResponse.HttpClientResponse, BitbucketApiError> =>
+    withAuth(request).pipe(
+      Effect.flatMap(httpClient.execute),
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+      Effect.mapError(
+        (cause): BitbucketApiError => new BitbucketRequestError({ operation, cause }),
+      ),
+      Effect.flatMap((response) => {
+        const location = response.headers.location;
+        if (
+          response.status < 300 ||
+          response.status >= 400 ||
+          location === undefined ||
+          redirects >= MAX_REDIRECTS
+        ) {
+          return Effect.succeed(response);
+        }
+        const target = URL.parse(location, request.url);
+        return target === null || target.origin !== apiOrigin
+          ? Effect.fail(
+              new BitbucketUntrustedUrlError({ host: target?.origin ?? "an unreadable url" }),
+            )
+          : execute(operation, HttpClientRequest.setUrl(request, target), redirects + 1);
+      }),
+    );
+
   const decodeResponse = <S extends Schema.Top>(
     operation: BitbucketApiOperation,
     schema: S,
@@ -724,15 +802,7 @@ export const make = Effect.gen(function* () {
     request: HttpClientRequest.HttpClientRequest,
     schema: S,
   ): Effect.Effect<S["Type"], BitbucketApiError, S["DecodingServices"]> =>
-    withAuth(request.pipe(HttpClientRequest.acceptJson)).pipe(
-      Effect.flatMap(httpClient.execute),
-      Effect.mapError(
-        (cause) =>
-          new BitbucketRequestError({
-            operation,
-            cause,
-          }),
-      ),
+    execute(operation, request.pipe(HttpClientRequest.acceptJson)).pipe(
       Effect.flatMap((response) => decodeResponse(operation, schema, response)),
       Effect.timeout(BITBUCKET_API_REQUEST_TIMEOUT),
       Effect.catchTags({
@@ -876,32 +946,10 @@ export const make = Effect.gen(function* () {
     });
   });
 
-  // A pull request's diff, diffstat and conflicts are served as redirects to a commit-range
-  // URL, and the client does not follow redirects unless asked. The hop stays on the same host,
-  // so the credentials travel with it.
-  /**
-   * The one host these credentials may be sent to. A url that came back inside a response — a
-   * pagination cursor, or the target of a redirect — is data, not instruction, so it is checked
-   * against this before the account's token travels with it.
-   */
-  const apiOrigin = originOf(config.baseUrl);
-
-  const trustedUrl = (value: string): string | null => {
-    if (!/^https?:\/\//u.test(value)) return apiUrl(value);
-    const origin = originOf(value);
-    return origin !== null && origin === apiOrigin ? value : null;
-  };
-
-  /**
-   * Redirects are followed here rather than by the client, which forwards every header to
-   * whatever host it is sent to. A pull request diff, diffstat and conflicts are all served as
-   * redirects, so they have to be followed — but only back to the same Bitbucket.
-   */
   const send = (input: {
     readonly method: "GET" | "POST" | "PUT" | "DELETE";
     readonly url: string;
     readonly body?: string;
-    readonly redirects: number;
   }): Effect.Effect<HttpClientResponse.HttpClientResponse, BitbucketApiError> => {
     const url = trustedUrl(input.url);
     if (url === null) {
@@ -909,45 +957,18 @@ export const make = Effect.gen(function* () {
         new BitbucketUntrustedUrlError({ host: originOf(input.url) ?? "an unreadable url" }),
       );
     }
-    const base =
-      input.method === "GET"
-        ? HttpClientRequest.get(url)
-        : input.method === "POST"
-          ? HttpClientRequest.post(url)
-          : input.method === "DELETE"
-            ? HttpClientRequest.make("DELETE")(url)
-            : HttpClientRequest.put(url);
     // No `Accept: application/json`: the diff endpoints answer with a patch, not JSON.
-    const withBody =
+    const base = HttpClientRequest.make(input.method)(url);
+    return execute(
+      "request",
       input.body === undefined
         ? base
-        : base.pipe(HttpClientRequest.bodyText(input.body, "application/json"));
-    return withAuth(withBody).pipe(
-      Effect.flatMap(httpClient.execute),
-      Effect.mapError(
-        (cause): BitbucketApiError => new BitbucketRequestError({ operation: "request", cause }),
-      ),
-      Effect.flatMap((response) => {
-        const location = response.headers.location;
-        if (
-          response.status >= 300 &&
-          response.status < 400 &&
-          location !== undefined &&
-          input.redirects < MAX_REDIRECTS
-        ) {
-          return send({
-            ...input,
-            url: new URL(location, url).toString(),
-            redirects: input.redirects + 1,
-          });
-        }
-        return Effect.succeed(response);
-      }),
+        : base.pipe(HttpClientRequest.bodyText(input.body, "application/json")),
     );
   };
 
   const request: BitbucketApi["Service"]["request"] = (input) =>
-    send({ ...input, redirects: 0 }).pipe(
+    send(input).pipe(
       Effect.flatMap((response) =>
         HttpClientResponse.matchStatus({
           // Read through the body stream rather than `text`, so an oversized diff is stopped
@@ -1061,7 +1082,8 @@ export const make = Effect.gen(function* () {
               }),
           ),
         );
-        const sourceOwner = sourceWorkspace(input);
+        const targetRepository = `${repository.workspace}/${repository.repoSlug}`;
+        const sourceRepository = sourceRepositoryName(input, repository);
         const body = {
           title: input.title,
           description,
@@ -1069,13 +1091,9 @@ export const make = Effect.gen(function* () {
             branch: {
               name: SourceControlProvider.sourceBranch(input),
             },
-            ...(sourceOwner
-              ? {
-                  repository: {
-                    full_name: `${sourceOwner}/${input.source?.repository ?? repository.repoSlug}`,
-                  },
-                }
-              : {}),
+            ...(sourceRepository.toLowerCase() === targetRepository.toLowerCase()
+              ? {}
+              : { repository: { full_name: sourceRepository } }),
           },
           destination: {
             branch: {
@@ -1124,6 +1142,9 @@ export const make = Effect.gen(function* () {
           destinationRepository,
           input.reference,
         );
+        if (pullRequest.source.repository === null) {
+          return yield* new BitbucketForkDeletedError({ reference: input.reference });
+        }
         const destinationRepositoryName =
           repositoryNameWithOwner(pullRequest.destination.repository) ??
           `${destinationRepository.workspace}/${destinationRepository.repoSlug}`;

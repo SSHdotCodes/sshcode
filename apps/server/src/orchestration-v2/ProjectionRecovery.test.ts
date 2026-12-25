@@ -417,7 +417,8 @@ it.effect("selects unfinished recovery work without reading settled thread histo
       queueHeld: true,
     });
     assert.deepEqual(yield* projections.getRecoveryThreadIds("steer-when-live"), [deferred]);
-    assert.deepEqual(yield* projections.getRecoveryThreadIds("queued-runs"), [queued, deferred]);
+    // Only its own turn or the user releases that one, so a start does not open the chat.
+    assert.deepEqual(yield* projections.getRecoveryThreadIds("queued-runs"), [queued]);
     assert.deepEqual(
       new Set(yield* projections.getRecoveryThreadIds("runtime")),
       new Set([queued, archived, blocked, background, outboxOnly, requestOnly]),
@@ -434,6 +435,135 @@ it.effect("selects unfinished recovery work without reading settled thread histo
       ThreadId.make("thread:recovery:settled-599"),
     ]);
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a start leaves messages held for the user and old question cards alone", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const session = ProviderSessionId.make("session:recovery:holds");
+    const source = RunId.make("run:recovery:cut");
+    const holds: ReadonlyArray<
+      readonly [string, OrchestrationV2Run["queueHoldReason"], releasedByStart: boolean]
+    > = [
+      ["held-long-ago", undefined, false],
+      ["held-by-hand", { kind: "manual" }, false],
+      ["held-by-failure", { kind: "failure", sourceRunId: source }, false],
+      [
+        "held-by-restart",
+        { kind: "restart", sourceRunId: source, worktreePath: null, requiresWorktree: false },
+        true,
+      ],
+      ["held-by-background", { kind: "background_work", providerSessionId: session }, true],
+    ];
+    const released: Array<ThreadId> = [];
+    for (const [name, queueHoldReason, releasedByStart] of holds) {
+      const threadId = yield* createThread(name);
+      yield* createRun(threadId, "queued", {
+        startedAt: null,
+        queueHeld: true,
+        ...(queueHoldReason === undefined ? {} : { queueHoldReason }),
+      });
+      if (releasedByStart) released.push(threadId);
+    }
+    assert.deepEqual(
+      new Set(yield* projections.getRecoveryThreadIds("queued-runs")),
+      new Set(released),
+    );
+
+    const asked: Array<ThreadId> = [];
+    for (const [name, createdAt] of [
+      ["asked-today", now],
+      ["asked-in-autumn", DateTime.subtract(now, { days: 70 })],
+    ] as const) {
+      const threadId = yield* createThread(name);
+      asked.push(threadId);
+      yield* projections.apply({
+        id: EventId.make(`event:recovery:${name}`),
+        type: "runtime-request.updated",
+        threadId,
+        occurredAt: createdAt,
+        payload: {
+          id: RuntimeRequestId.make(`request:recovery:${name}`),
+          nodeId: NodeId.make(`node:recovery:${name}`),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: { type: "message" },
+          createdAt,
+          resolvedAt: null,
+        },
+      });
+    }
+    assert.deepEqual(yield* projections.getRecoveryThreadIds("runtime"), []);
+    assert.deepEqual(
+      yield* projections.getOpenQuestionThreadIds(DateTime.subtract(now, { hours: 1 })),
+      asked.slice(0, 1),
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([
+  { name: "SQLite", layer: layerTest },
+  { name: "memory", layer: ProjectionStore.layerMemory },
+])("a start opens only subagents' chats whose card can be out of date ($name)", ({ layer }) =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const parentThreadId = yield* createThread("own-chat");
+    const subagent = (name: string) =>
+      createThread(name, {
+        lineage: { parentThreadId, relationshipToParent: "subagent", rootThreadId: parentThreadId },
+      });
+    const held = { startedAt: null, queueHeld: true } as const;
+    yield* createRun(parentThreadId, "queued", held);
+    yield* createRun(yield* subagent("finished"), "completed");
+    yield* createRun(yield* subagent("only-held"), "queued", held);
+    const working = yield* subagent("working");
+    yield* createRun(working, "running");
+    // The server died after the message was held and before the card heard of it.
+    const stale = yield* subagent("held-but-shown-running");
+    const staleRun = yield* createRun(stale, "queued", held);
+    yield* projections.apply({
+      id: EventId.make("event:stale-card"),
+      type: "subagent.updated",
+      threadId: parentThreadId,
+      occurredAt: now,
+      payload: {
+        id: NodeId.make("node:stale-card"),
+        threadId: parentThreadId,
+        runId: null,
+        parentNodeId: NodeId.make("node:stale-parent"),
+        origin: "app_owned",
+        createdBy: "agent",
+        driver,
+        providerInstanceId,
+        providerThreadId: null,
+        childThreadId: stale,
+        nativeTaskRef: null,
+        prompt: "Do it",
+        title: null,
+        model: modelSelection.model,
+        status: "completed",
+        result: "Done",
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        childActivity: {
+          runId: staleRun,
+          status: "running",
+          startedAt: DateTime.toEpochMillis(now),
+          completedAt: null,
+          result: null,
+        },
+      },
+    });
+    assert.deepEqual(
+      new Set(yield* projections.getRecoveryThreadIds("subagent-activity")),
+      new Set([working, stale]),
+    );
+  }).pipe(Effect.provide(layer)),
 );
 
 it.effect("recovers terminal subagent results until their cross-thread transfer exists", () =>
@@ -1491,6 +1621,46 @@ it.effect("leaves a finished delegated child's background roster to the child", 
       { kind: "shell", label: "sleep 600 (id wait)", id: "wait" },
     ]);
   }).pipe(Effect.provide(layerRecoveryTest)),
+);
+
+it.effect(
+  "lists and opens every chat after going back from a version that stored newer words",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const parentThreadId = ThreadId.make("thread:recovery:known");
+      const newer = yield* createThread("newer", {
+        lineage: { parentThreadId, relationshipToParent: "fork", rootThreadId: parentThreadId },
+        settledOverride: "active",
+      });
+      const known = yield* createThread("known", { runtimeMode: "auto" });
+      for (const [key, word] of [
+        ["createdBy", "user"],
+        ["creationSource", "web"],
+        ["runtimeMode", "full-access"],
+        ["interactionMode", "default"],
+        ["relationshipToParent", "fork"],
+        ["settledOverride", "active"],
+      ] as const)
+        yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = replace(payload_json, ${`"${key}":"${word}"`}, ${`"${key}":"of-2027"`})
+        WHERE thread_id = ${newer}
+      `;
+      const { threads } = yield* projections.getShellSnapshot();
+      const modes = threads.map(({ id, runtimeMode }) => [id, runtimeMode]).sort();
+      assert.deepEqual(modes, [
+        [known, "auto"],
+        [newer, "approval-required"],
+      ]);
+      const { thread } = yield* projections.getThreadProjection(newer);
+      assert.equal(thread.runtimeMode, "approval-required");
+      assert.equal(thread.interactionMode, "plan");
+      assert.equal(thread.lineage.parentThreadId, known);
+      assert.isNull(thread.lineage.relationshipToParent);
+      assert.isNull(thread.settledOverride);
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("marks fork descendants unreadable when their source is missing or corrupt", () =>

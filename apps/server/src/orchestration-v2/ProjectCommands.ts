@@ -187,7 +187,7 @@ export function planProjectCommand(input: {
         command.projectIcon?.kind === "monogram" &&
         Array.from(monogramSegmenter.segment(command.projectIcon.text)).length > 2
       ) {
-        return invariant("Project monograms must contain at most two characters.");
+        return invariant("A project's icon can hold at most two letters.");
       }
       if (command.scripts !== undefined) {
         // Persisted IDs predate shortcut validation. Let users edit or remove them

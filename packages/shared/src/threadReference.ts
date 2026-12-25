@@ -28,13 +28,13 @@ export function resolveThreadReferenceCopyTarget(input: {
         value: pullRequestUrl,
         clipboardTarget: "pull request link",
         successTitle: "PR link copied",
-        failureTitle: "Failed to copy PR link",
+        failureTitle: "Could not copy PR link",
       }
     : {
         kind: "thread",
         value: input.threadId,
         clipboardTarget: "thread ID",
         successTitle: "Thread ID copied",
-        failureTitle: "Failed to copy thread ID",
+        failureTitle: "Could not copy thread ID",
       };
 }

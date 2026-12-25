@@ -22,11 +22,12 @@ import * as BrowserTraceCollector from "./BrowserTraceCollector.ts";
  * successful ones were about two thirds of the file, which then held barely
  * an hour of history.
  */
-const ROUTINE_TRACE_SPANS: ReadonlySet<string> = new Set([
+export const ROUTINE_TRACE_SPANS: ReadonlySet<string> = new Set([
   "sqlite",
   "sql.transaction",
   "orchestrationV2.EventSink.write",
   "orchestrationV2.EventSink.writeBatch",
+  "orchestrationV2.EventSink.waitForTurn",
   "HarnessDefaultsService.check",
   "WorkspacePaths.resolveRelativePathWithinRoot",
   "ProjectFaviconResolver.findExistingFile",
@@ -46,8 +47,21 @@ const ROUTINE_TRACE_SPANS: ReadonlySet<string> = new Set([
   "EnvironmentThreadState.applyEventsLocked",
   "EnvironmentThreadState.applyItems",
   "CodexAdapterV2.completeProviderRetry",
+  // Looks for due work every few seconds, also on a computer nobody uses. Written
+  // down, they alone kept the disk busy all day.
+  "SignInRecoveryWorker.sweep",
+  "SignInRecoveryWorker.tryLoginAgain",
+  "MediaLimitRecoveryWorker.sweep",
+  "UsageLimitRecoveryWorker.sweep",
+  "ProviderRetryWorker.sweep",
+  "DelegatedTaskReconcileWorker.sweep",
+  "ProjectionStore.getLimitRecoveryCandidates",
+  "ProjectionStore.getSignedOutStops",
+  "ScheduledTaskService.runDueTasks",
+  "ScheduledTaskService.realignNextRuns",
+  "ScheduledTaskService.listDueTasks",
 ]);
-const ROUTINE_TRACE_SPAN_MIN_DURATION_MS = 50;
+export const ROUTINE_TRACE_SPAN_MIN_DURATION_MS = 50;
 
 export const layer = Layer.unwrap(
   Effect.gen(function* () {

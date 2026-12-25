@@ -99,6 +99,36 @@ describe("resolvePromptLinkModelSelection", () => {
     });
   });
 
+  it("goes to the account that can run the named model, not to the first one", () => {
+    const everyday = { slug: "everyday", name: "Everyday", isDefault: true };
+    const pro = { slug: "pro", name: "Pro", isDefault: false };
+    const gone = { unavailableReason: "Not in your plan" };
+    const account = (instanceId: string, models: ReadonlyArray<typeof pro>) => ({
+      ...provider(instanceId, "codex"),
+      models,
+    });
+    const link = { provider: "codex", model: "pro" };
+    for (const models of [[everyday], [everyday, { ...pro, ...gone }]]) {
+      const first = account("codex", models);
+      const second = account("codex_work", [everyday, pro]);
+      expect(resolvePromptLinkModelSelection([first, second], link)).toEqual({
+        selection: { instanceId: "codex_work", model: "pro" },
+        exact: true,
+      });
+      expect(resolvePromptLinkModelSelection([first], link)).toEqual({
+        selection: { instanceId: "codex", model: "everyday" },
+        exact: false,
+      });
+    }
+    // What stands in is a model the account can run, whatever its default is.
+    expect(
+      resolvePromptLinkModelSelection([account("codex", [{ ...everyday, ...gone }, pro])], {
+        ...link,
+        model: "everyday",
+      }),
+    ).toEqual({ selection: { instanceId: "codex", model: "pro" }, exact: false });
+  });
+
   it("uses the instance default for an unknown model, and nothing for a missing provider", () => {
     const providers = [provider("codex", "codex")];
     expect(

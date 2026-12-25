@@ -1,3 +1,4 @@
+import { privateNameNow, usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { formatSettingsTime } from "./settingsTime";
 import { RemoteLinksSwitchSetting } from "./RemoteLinksSwitchSetting";
 import { SessionPermissions } from "./SessionPermissions";
@@ -65,6 +66,7 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
+import { useKeptWhileClosing } from "../../hooks/useKeptWhileClosing";
 import { cn } from "../../lib/utils";
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
 import { formatElapsedDurationLabel, formatExpiresInLabel } from "../../timestampFormat";
@@ -316,7 +318,8 @@ function parseManualDesktopSshTarget(input: {
 
   const rawPort = input.port.trim();
   if (rawPort.length > 0) {
-    port = Number.parseInt(rawPort, 10);
+    // Not parseInt: it would read "22abc" as 22 and connect to a port nobody typed.
+    port = Number(rawPort);
   }
 
   if (hostname.length === 0) {
@@ -411,7 +414,7 @@ function parseRemotePairingFields(input: {
 }
 
 function formatDesktopSshConnectionError(error: unknown): string {
-  const fallback = "Failed to connect SSH host.";
+  const fallback = "Could not connect over SSH. Try again.";
   const rawMessage = error instanceof Error ? error.message : fallback;
   const withoutIpcPrefix = rawMessage.replace(
     /^Error invoking remote method 'desktop:ensure-ssh-environment':\s*/u,
@@ -446,16 +449,22 @@ function sortDesktopPairingLinks(links: ReadonlyArray<ServerPairingLinkRecord>) 
   );
 }
 
-/** Closed-header summary for the Authorized clients fold. */
-function summarizeAuthorizedClients(
-  sessions: ReadonlyArray<ServerClientSessionRecord>,
-  links: ReadonlyArray<ServerPairingLinkRecord>,
-): string {
+/**
+ * Closed-header summary for the Authorized clients fold. It counts like the list below it, where
+ * a link that ran out is no longer shown.
+ */
+function AuthorizedClientsSummary({
+  sessions,
+  links,
+}: {
+  readonly sessions: ReadonlyArray<ServerClientSessionRecord>;
+  readonly links: ReadonlyArray<ServerPairingLinkRecord>;
+}) {
+  const nowMs = useRelativeTimeTick(1_000);
+  const openLinks = links.filter((link) => Date.parse(link.expiresAt) > nowMs).length;
   const parts = [
     `${sessions.length} ${sessions.length === 1 ? "client" : "clients"}`,
-    links.length > 0
-      ? `${links.length} ${links.length === 1 ? "pairing link" : "pairing links"}`
-      : null,
+    openLinks > 0 ? `${openLinks} ${openLinks === 1 ? "pairing link" : "pairing links"}` : null,
   ];
   return parts.filter((part): part is string => part !== null).join(" · ");
 }
@@ -705,8 +714,8 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
           kind === "hosted-link"
             ? "Open it in the browser on the device you want to connect."
             : kind === "link"
-              ? "Open it in the client you want to pair to this computer."
-              : "Paste it into another client to finish pairing.",
+              ? "Open it on the device you want to pair with this computer."
+              : "Paste it on the other device to finish pairing.",
       });
     },
     onError: (error, { value, kind }) => {
@@ -786,11 +795,12 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
           </p>
           {!credential ? (
             <p className="text-2xs text-muted-foreground">
-              Create a new link to share from this client.
+              Create a new link to share from this device.
             </p>
           ) : shareablePairingUrl === null ? (
             <p className="text-2xs text-muted-foreground">
-              Copy the token and pair from another client using this backend&apos;s reachable host.
+              Copy the code and pair from another device, using an address it can reach this
+              computer at.
             </p>
           ) : null}
         </div>
@@ -844,6 +854,7 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
               </DialogHeader>
               <DialogPanel>
                 <Textarea
+                  aria-label={isRevealValueUrl ? "Pairing link" : "Pairing code"}
                   readOnly
                   value={revealValue}
                   rows={isRevealValueUrl ? 4 : 3}
@@ -977,11 +988,15 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
   );
 });
 
+function clientSessionLabel({ client, subject }: ServerClientSessionRecord): string {
+  return client.label ?? ([client.os, client.browser].filter(Boolean).join(" · ") || subject);
+}
+
 type ConnectedClientListRowProps = {
   clientSession: ServerClientSessionRecord;
   presentation?: AccessSectionPresentation;
   revokingClientSessionId: string | null;
-  onRevokeSession: (sessionId: ServerClientSessionRecord["sessionId"]) => void;
+  onRevokeSession: (clientSession: ServerClientSessionRecord) => void;
   canRevoke: boolean;
 };
 
@@ -1010,10 +1025,7 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
     clientSession.client.browser ?? null,
     clientSession.client.ipAddress ?? null,
   ].filter((value): value is string => value !== null);
-  const primaryLabel =
-    clientSession.client.label ??
-    ([clientSession.client.os, clientSession.client.browser].filter(Boolean).join(" · ") ||
-      clientSession.subject);
+  const primaryLabel = clientSessionLabel(clientSession);
 
   return (
     <div className={accessRowClassName(presentation)}>
@@ -1048,7 +1060,7 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
               size="xs"
               variant="destructive-outline"
               disabled={!canRevoke || revokingClientSessionId === clientSession.sessionId}
-              onClick={() => void onRevokeSession(clientSession.sessionId)}
+              onClick={() => onRevokeSession(clientSession)}
             >
               {revokingClientSessionId === clientSession.sessionId ? "Revoking…" : "Revoke"}
             </Button>
@@ -1098,13 +1110,9 @@ const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHeaderActio
         scopes: selectedScopes,
       });
       onPairingLinkCreated(created);
-      setPairingLabel("");
-      setPairingScopes(
-        AuthStandardClientScopes.filter((scope) => delegatableScopes.includes(scope)),
-      );
       setDialogOpen(false);
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Failed to create pairing URL.";
+      const message = error instanceof Error ? error.message : "Could not create pairing URL.";
       toastManager.add(
         stackedThreadToast({
           type: "error",
@@ -1115,7 +1123,7 @@ const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHeaderActio
     } finally {
       setIsCreatingPairingLink(false);
     }
-  }, [delegatableScopes, onPairingLinkCreated, pairingLabel, primaryEnvironmentId, selectedScopes]);
+  }, [onPairingLinkCreated, pairingLabel, primaryEnvironmentId, selectedScopes]);
 
   const togglePairingScope = useCallback((scope: AuthGrantScope, checked: boolean) => {
     setPairingScopes((current) => togglePairingScopeSelection(current, scope, checked));
@@ -1135,7 +1143,8 @@ const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHeaderActio
         open={dialogOpen}
         onOpenChange={(open) => {
           setDialogOpen(open);
-          if (!open) {
+          // Each link starts anew, however the last one was left.
+          if (open) {
             setPairingLabel("");
             setPairingScopes(
               AuthStandardClientScopes.filter((scope) => delegatableScopes.includes(scope)),
@@ -1155,14 +1164,13 @@ const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHeaderActio
           <DialogHeader>
             <DialogTitle>Create pairing link</DialogTitle>
             <DialogDescription>
-              Generate a one-time link that another device can use to pair with this backend as an
-              authorized client.
+              Create a link that another device can use once to connect to this computer.
             </DialogDescription>
           </DialogHeader>
           <DialogPanel>
             <label className="block">
               <span className="mb-1.5 block text-xs font-medium text-foreground">
-                Client label (optional)
+                Device name (optional)
               </span>
               <Input
                 value={pairingLabel}
@@ -1177,7 +1185,7 @@ const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHeaderActio
                 <div>
                   <h3 className="text-xs font-medium text-foreground">Permissions</h3>
                   <p className="text-xs text-muted-foreground">
-                    Limit what the paired client can do.
+                    Limit what the paired device can do.
                   </p>
                 </div>
                 <div className="flex gap-1">
@@ -1241,7 +1249,7 @@ const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHeaderActio
                 <p className="text-xs text-destructive">Select at least one permission.</p>
               ) : selectedScopes.includes(AuthAccessWriteScope) ? (
                 <p className="text-xs text-warning-foreground">
-                  This client can create or revoke access for other devices.
+                  This device can give or take away access for other devices.
                 </p>
               ) : null}
             </section>
@@ -1279,7 +1287,7 @@ type PairingClientsListProps = {
   revokingPairingLinkId: string | null;
   revokingClientSessionId: string | null;
   onRevokePairingLink: (id: string) => void;
-  onRevokeClientSession: (sessionId: ServerClientSessionRecord["sessionId"]) => void;
+  onRevokeClientSession: (clientSession: ServerClientSessionRecord) => void;
   canRevoke: boolean;
 };
 
@@ -1565,6 +1573,7 @@ function SavedBackendListRow({
   const [routesOpen, setRoutesOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const environmentId = environment.environmentId;
+  const name = usePrivacyLabel()("Computer", environmentId, environment.label);
   const unsupported = environment.connection.phase === "unsupported";
   const enabled = environment.entry.enabled && !unsupported;
   const isConnected = environment.connection.phase === "connected";
@@ -1691,6 +1700,7 @@ function SavedBackendListRow({
   return (
     <EnvironmentRow
       kind={machineKind}
+      environmentId={environmentId}
       label={environment.label}
       dimmed={!enabled}
       subtitle={
@@ -1792,10 +1802,10 @@ function SavedBackendListRow({
       serverUpdateState.status !== "running" ? (
         <OutdatedServerUpdateAction
           environmentId={environmentId}
-          serverLabel={`${environment.label} server`}
+          serverLabel={`${name} server`}
           fromVersion={lastDescriptor?.serverVersion}
           targetVersion={APP_VERSION}
-          label={serverUpdateState.status === "failed" ? "Retry update" : "Update"}
+          label={serverUpdateState.status === "failed" ? "Try again" : "Update"}
         />
       ) : null}
       {/* Shown whenever there is an offer or a choice to take back, enabled or not. */}
@@ -1803,13 +1813,13 @@ function SavedBackendListRow({
       {showUpdateAction ? (
         <ServerUpdateAction
           environmentId={environmentId}
-          serverLabel={`${environment.label} server`}
+          serverLabel={`${name} server`}
           selfUpdate={resolveServerSelfUpdateCapability(environment.serverConfig)}
           installation={environment.serverConfig?.environment.capabilities.serverInstallation}
           desktopAppUpdate={supportsDesktopAppUpdate(environment.serverConfig)}
           threadContinuation={supportsServerUpdateThreadContinuation(environment.serverConfig)}
           targetVersion={versionMismatch.clientVersion}
-          label={serverUpdateState.status === "failed" ? "Retry update" : "Update"}
+          label={serverUpdateState.status === "failed" ? "Try again" : "Update"}
           appearance="icon"
         />
       ) : null}
@@ -1820,7 +1830,7 @@ function SavedBackendListRow({
               size="sm"
               checked={enabled}
               disabled={isRemoving || unsupported}
-              aria-label={`${enabled ? "Switch off" : "Switch on"} ${environment.label}`}
+              aria-label={`${enabled ? "Switch off" : "Switch on"} ${name}`}
               onCheckedChange={(checked) => onSetEnabled(environmentId, checked)}
             />
           }
@@ -1837,7 +1847,7 @@ function SavedBackendListRow({
               variant="ghost-muted"
               size="icon-xs"
               disabled={isRemoving}
-              aria-label={`More actions for ${environment.label}`}
+              aria-label={`More actions for ${name}`}
             />
           }
         >
@@ -2118,6 +2128,10 @@ export function ConnectionsSettings() {
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const { environments } = useEnvironments();
   const primaryEnvironment = usePrimaryEnvironment();
+  const privateLabel = usePrivacyLabel();
+  const primaryName =
+    primaryEnvironment &&
+    privateLabel("Computer", primaryEnvironment.environmentId, primaryEnvironment.label);
   const connectPairing = useAtomCommand(connectPairingAtom, { reportFailure: false });
   const connectSshEnvironment = useAtomCommand(connectSshEnvironmentAtom, {
     reportFailure: false,
@@ -2192,7 +2206,7 @@ export function ConnectionsSettings() {
         return [
           {
             environmentId: environment.environmentId,
-            serverLabel: environment.label,
+            serverLabel: privateLabel("Computer", environment.environmentId, environment.label),
             selfUpdate,
             installation: environment.serverConfig?.environment.capabilities.serverInstallation,
             desktopAppUpdate,
@@ -2203,7 +2217,7 @@ export function ConnectionsSettings() {
           },
         ];
       }),
-    [savedServerUpdateStates],
+    [privateLabel, savedServerUpdateStates],
   );
   // Switched-off machines never receive threads, so they stay out of the
   // load balancing and GitHub sharing lists. The WSL backend has no row in
@@ -2278,6 +2292,7 @@ export function ConnectionsSettings() {
   const [isUpdatingDesktopServerExposure, setIsUpdatingDesktopServerExposure] = useState(false);
   const [isDesktopServerExposureDialogOpen, setIsDesktopServerExposureDialogOpen] = useState(false);
   const [isUpdatingTailscaleServe, setIsUpdatingTailscaleServe] = useState(false);
+  const [tailscaleServeError, setTailscaleServeError] = useState<string | null>(null);
   const [isUpdatingWslBackend, setIsUpdatingWslBackend] = useState(false);
   const [desktopWslMutationError, setDesktopWslMutationError] = useState<string | null>(null);
   // Pending WSL setting change waiting on user confirmation. Set when
@@ -2302,6 +2317,7 @@ export function ConnectionsSettings() {
     | { readonly kind: "wsl-only"; readonly nextValue: boolean };
   const [pendingWslChange, setPendingWslChange] = useState<PendingWslChange | null>(null);
   const isWslConfirmDialogOpen = pendingWslChange !== null;
+  const shownWslChange = useKeptWhileClosing(isWslConfirmDialogOpen, pendingWslChange);
   const [pendingTailscaleServeEndpoint, setPendingTailscaleServeEndpoint] =
     useState<AdvertisedEndpoint | null>(null);
   const [disableTailscaleServeDialogOpen, setDisableTailscaleServeDialogOpen] = useState(false);
@@ -2432,6 +2448,10 @@ export function ConnectionsSettings() {
       return pendingTailscaleServeEndpoint.httpBaseUrl;
     }
   }, [isTailscaleServePortValid, parsedTailscaleServePort, pendingTailscaleServeEndpoint]);
+  const shownTailscaleServeBaseUrl = useKeptWhileClosing(
+    pendingTailscaleServeEndpoint !== null,
+    pendingTailscaleServeBaseUrl,
+  );
 
   const handleDesktopServerExposureChange = useCallback(
     async (checked: boolean) => {
@@ -2450,7 +2470,9 @@ export function ConnectionsSettings() {
         setIsUpdatingDesktopServerExposure(false);
       } catch (error) {
         const message =
-          error instanceof Error ? error.message : "Failed to update network exposure.";
+          error instanceof Error
+            ? error.message
+            : "Could not change the network access. Try again.";
         setIsDesktopServerExposureDialogOpen(false);
         setDesktopServerExposureMutationError(message);
         toastManager.add(
@@ -2481,7 +2503,7 @@ export function ConnectionsSettings() {
       return;
     if (!isTailscaleServePortValid) return;
     setIsUpdatingTailscaleServe(true);
-    setDesktopServerExposureMutationError(null);
+    setTailscaleServeError(null);
     try {
       await desktopBridge.setTailscaleServeEnabled({
         enabled: true,
@@ -2491,8 +2513,8 @@ export function ConnectionsSettings() {
       setPendingTailscaleServeEndpoint(null);
     } catch (error) {
       const message =
-        error instanceof Error ? error.message : "Failed to configure Tailscale HTTPS.";
-      setDesktopServerExposureMutationError(message);
+        error instanceof Error ? error.message : "Could not configure Tailscale HTTPS.";
+      setTailscaleServeError(message);
       toastManager.add(
         stackedThreadToast({
           type: "error",
@@ -2523,7 +2545,7 @@ export function ConnectionsSettings() {
     )
       return;
     setIsUpdatingTailscaleServe(true);
-    setDesktopServerExposureMutationError(null);
+    setTailscaleServeError(null);
     try {
       await desktopBridge.setTailscaleServeEnabled({
         enabled: false,
@@ -2532,8 +2554,8 @@ export function ConnectionsSettings() {
       refreshDesktopNetworkAccessState();
       setDisableTailscaleServeDialogOpen(false);
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Failed to disable Tailscale HTTPS.";
-      setDesktopServerExposureMutationError(message);
+      const message = error instanceof Error ? error.message : "Could not disable Tailscale HTTPS.";
+      setTailscaleServeError(message);
       toastManager.add(
         stackedThreadToast({
           type: "error",
@@ -2562,7 +2584,7 @@ export function ConnectionsSettings() {
       try {
         await revokeServerPairingLink(id);
       } catch (error) {
-        const message = error instanceof Error ? error.message : "Failed to revoke pairing link.";
+        const message = error instanceof Error ? error.message : "Could not revoke pairing link.";
         setDesktopAccessManagementMutationError(message);
         toastManager.add(
           stackedThreadToast({
@@ -2590,7 +2612,7 @@ export function ConnectionsSettings() {
       try {
         await revokeServerClientSession(sessionId);
       } catch (error) {
-        const message = error instanceof Error ? error.message : "Failed to revoke client access.";
+        const message = error instanceof Error ? error.message : "Could not revoke client access.";
         setDesktopAccessManagementMutationError(message);
         toastManager.add(
           stackedThreadToast({
@@ -2606,12 +2628,29 @@ export function ConnectionsSettings() {
     [primaryEnvironmentId],
   );
 
+  // A revoked device has to be paired again, so both ask first (fail closed, as removal does).
+  const handleRevokeListedClient = useCallback(
+    async (clientSession: ServerClientSessionRecord) => {
+      const confirmed = await requestConfirmDialog(
+        `Revoke ${clientSessionLabel(clientSession)}?\nIt loses access to this computer now. To use it again, pair it again.`,
+        { variant: "destructive" },
+      );
+      if (confirmed === true) await handleRevokeDesktopClientSession(clientSession.sessionId);
+    },
+    [handleRevokeDesktopClientSession],
+  );
+
   const handleRevokeOtherDesktopClients = useCallback(async () => {
     if (
       primaryEnvironmentId === null ||
       !readEnvironmentScope(primaryEnvironmentId, AuthAccessWriteScope)
     )
       return;
+    const confirmed = await requestConfirmDialog(
+      "Revoke all other clients?\nEvery other paired device and connected agent loses access to this computer now. To use one again, pair it again.",
+      { variant: "destructive" },
+    );
+    if (confirmed !== true) return;
     setIsRevokingOtherDesktopClients(true);
     setDesktopAccessManagementMutationError(null);
     try {
@@ -2622,7 +2661,7 @@ export function ConnectionsSettings() {
         description: "Other paired clients will need a new pairing link before reconnecting.",
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Failed to revoke other clients.";
+      const message = error instanceof Error ? error.message : "Could not revoke other clients.";
       setDesktopAccessManagementMutationError(message);
       toastManager.add(
         stackedThreadToast({
@@ -2648,7 +2687,16 @@ export function ConnectionsSettings() {
       });
       if (result._tag === "Failure") {
         if (!isAtomCommandInterrupted(result)) {
-          setSavedBackendError(formatDesktopSshConnectionError(squashAtomCommandFailure(result)));
+          const message = formatDesktopSshConnectionError(squashAtomCommandFailure(result));
+          setSavedBackendError(message);
+          // Connecting takes a while, so the dialog may be closed by now.
+          toastManager.add(
+            stackedThreadToast({
+              type: "error",
+              title: "Could not add computer",
+              description: message,
+            }),
+          );
         }
         setIsAddingSavedBackend(false);
         return;
@@ -2665,7 +2713,7 @@ export function ConnectionsSettings() {
         type: "success",
         title: routeTarget ? "Route added" : "Computer connected",
         description: routeTarget
-          ? `${routeTarget.label} can now be reached over SSH ${target.alias}.`
+          ? `${privateNameNow("Computer", routeTarget.environmentId, routeTarget.label)} can now be reached over SSH ${target.alias}.`
           : `${target.alias} is ready over an SSH-managed tunnel.`,
       });
       setIsAddingSavedBackend(false);
@@ -2747,7 +2795,7 @@ export function ConnectionsSettings() {
         ? {
             type: "success",
             title: "Route added",
-            description: `${routeTarget.label} now has another way to connect.`,
+            description: `${privateNameNow("Computer", routeTarget.environmentId, routeTarget.label)} now has another way to connect.`,
           }
         : {
             type: "success",
@@ -2779,6 +2827,12 @@ export function ConnectionsSettings() {
     },
     [handleAddSavedBackend, savedBackendSshHost],
   );
+
+  const handleSavedBackendRemoteFieldKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || event.key !== "Enter") return;
+    event.preventDefault();
+    void handleAddSavedBackend();
+  };
 
   // Resolves a picked alias before connecting it through the manual SSH flow.
   const handleSelectSshHostSuggestion = useCallback(
@@ -2857,7 +2911,6 @@ export function ConnectionsSettings() {
 
   const handleSetSavedBackendEnabled = useCallback(
     async (environmentId: EnvironmentId, enabled: boolean) => {
-      setSavedBackendError(null);
       const result = await setEnvironmentEnabled({ environmentId, enabled });
       if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
@@ -2865,7 +2918,6 @@ export function ConnectionsSettings() {
           error instanceof Error
             ? error.message
             : `The computer could not be switched ${enabled ? "on" : "off"}.`;
-        setSavedBackendError(message);
         toastManager.add(
           stackedThreadToast({
             type: "error",
@@ -2882,14 +2934,12 @@ export function ConnectionsSettings() {
     async (environment: EnvironmentPresentation) => {
       const environmentId = environment.environmentId;
       setRemovingSavedEnvironmentId(environmentId);
-      setSavedBackendError(null);
       const result = await removeEnvironment(environmentId);
       setRemovingSavedEnvironmentId(null);
       if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
         const message =
           error instanceof Error ? error.message : "The computer could not be removed.";
-        setSavedBackendError(message);
         toastManager.add(
           stackedThreadToast({
             type: "error",
@@ -2916,7 +2966,7 @@ export function ConnectionsSettings() {
       }
       // Fail closed: no mounted confirm host means no removal.
       const confirmed = await requestConfirmDialog(
-        `Remove ${environment.label} from this device?\nThis forgets its pairing, credentials, and cached chats here. Switch it off instead to keep it saved.`,
+        `Remove ${privateNameNow("Computer", environment.environmentId, environment.label)} from this device?\nThis forgets its pairing, credentials, and cached chats here. Switch it off instead to keep it saved.`,
         { variant: "destructive" },
       );
       if (confirmed === true) await removeSavedBackend(environment);
@@ -2966,7 +3016,8 @@ export function ConnectionsSettings() {
     },
     [setDefaultAdvertisedEndpointKey],
   );
-  const handleSavedBackendHostChange = useCallback((value: string) => {
+  /** Splits a whole pairing link over the fields, whichever of them it was pasted into. */
+  const fillFromPairingLink = useCallback((value: string): boolean => {
     let parsedPairingUrl: ReturnType<typeof parsePairingUrlFields>;
     try {
       parsedPairingUrl = parsePairingUrlFields(value);
@@ -2974,15 +3025,17 @@ export function ConnectionsSettings() {
       // Left as typed: connecting reads the link again and says what is wrong with it.
       parsedPairingUrl = null;
     }
-    if (parsedPairingUrl) {
-      setSavedBackendHost(parsedPairingUrl.host);
-      setSavedBackendPairingCode(parsedPairingUrl.pairingCode);
-      setSavedBackendServerKey(parsedPairingUrl.serverKey);
-      return;
-    }
+    if (!parsedPairingUrl) return false;
+    setSavedBackendHost(parsedPairingUrl.host);
+    setSavedBackendPairingCode(parsedPairingUrl.pairingCode);
+    setSavedBackendServerKey(parsedPairingUrl.serverKey);
+    return true;
+  }, []);
+  const handleSavedBackendHostChange = (value: string) => {
+    if (fillFromPairingLink(value)) return;
     setSavedBackendHost(value);
     setSavedBackendServerKey(undefined);
-  }, []);
+  };
 
   const renderConnectionModeCard = (input: {
     readonly mode: "remote" | "ssh";
@@ -3034,6 +3087,7 @@ export function ConnectionsSettings() {
           <Input
             value={savedBackendHost}
             onChange={(event) => handleSavedBackendHostChange(event.target.value)}
+            onKeyDown={handleSavedBackendRemoteFieldKeyDown}
             placeholder="backend.example.com"
             disabled={isAddingSavedBackend}
             spellCheck={false}
@@ -3044,9 +3098,11 @@ export function ConnectionsSettings() {
           <Input
             value={savedBackendPairingCode}
             onChange={(event) => {
+              if (fillFromPairingLink(event.target.value)) return;
               setSavedBackendPairingCode(event.target.value);
               setSavedBackendServerKey(undefined);
             }}
+            onKeyDown={handleSavedBackendRemoteFieldKeyDown}
             placeholder="PAIRCODE"
             disabled={isAddingSavedBackend}
             spellCheck={false}
@@ -3091,7 +3147,7 @@ export function ConnectionsSettings() {
     toastManager.add({
       type: "success",
       title: "Route added",
-      description: `${routeTarget.label} falls back to T3 Connect when its other routes are unreachable.`,
+      description: `${privateNameNow("Computer", routeTarget.environmentId, routeTarget.label)} falls back to T3 Connect when its other routes are unreachable.`,
     });
   };
   const renderRemoteModeBody = () => (
@@ -3112,7 +3168,11 @@ export function ConnectionsSettings() {
         </div>
       ) : null}
       {renderRemoteFields()}
-      {savedBackendError ? <p className="text-xs text-destructive">{savedBackendError}</p> : null}
+      {savedBackendError ? (
+        <p role="alert" className="text-xs text-destructive">
+          {savedBackendError}
+        </p>
+      ) : null}
       <Button
         variant="outline"
         className="w-full"
@@ -3299,7 +3359,7 @@ export function ConnectionsSettings() {
         // backend on/off or switching distros is picked up here without an
         // explicit renderer reconcile.
       } catch (error) {
-        const message = error instanceof Error ? error.message : "Failed to update WSL backend.";
+        const message = error instanceof Error ? error.message : "Could not update WSL backend.";
         setDesktopWslMutationError(message);
         toastManager.add(
           stackedThreadToast({
@@ -3461,7 +3521,11 @@ export function ConnectionsSettings() {
           <SettingsRow
             {...searchableSetting("wsl-backend")}
             description="Couldn't load the WSL backend state."
-            status={<span className="block text-destructive">{desktopWslError}</span>}
+            status={
+              <span role="alert" className="block text-destructive">
+                {desktopWslError}
+              </span>
+            }
             control={
               <Button
                 size="sm"
@@ -3469,7 +3533,7 @@ export function ConnectionsSettings() {
                 onClick={loadWslState}
                 disabled={isLoadingWslState}
               >
-                {isLoadingWslState ? "Retrying…" : "Retry"}
+                {isLoadingWslState ? "Trying again…" : "Try again"}
               </Button>
             }
           />
@@ -3494,7 +3558,9 @@ export function ConnectionsSettings() {
           description="WSL is unavailable, so Windows is running instead. Turn WSL off to clear this preference."
           status={
             desktopWslError ? (
-              <span className="block text-destructive">{desktopWslError}</span>
+              <span role="alert" className="block text-destructive">
+                {desktopWslError}
+              </span>
             ) : null
           }
           control={
@@ -3532,10 +3598,12 @@ export function ConnectionsSettings() {
           description="Run the selected WSL distro alongside Windows. Projects remain on their current filesystem."
           status={
             desktopWslError ? (
-              <span className="block text-destructive">{desktopWslError}</span>
+              <span role="alert" className="block text-destructive">
+                {desktopWslError}
+              </span>
             ) : desktopWslState.preflightError ? (
               <span className="block text-destructive">
-                WSL backend couldn't start: {desktopWslState.preflightError}
+                SSHCode couldn't start in WSL: {desktopWslState.preflightError}
               </span>
             ) : null
           }
@@ -3604,6 +3672,13 @@ export function ConnectionsSettings() {
             : "Give this computer an https address on your Tailscale network."
           : "Start Tailscale to give this computer an https address."
       }
+      status={
+        tailscaleServeError ? (
+          <span role="alert" className="block text-destructive">
+            {tailscaleServeError}
+          </span>
+        ) : null
+      }
       control={
         tailscaleHttpsEndpoint ? (
           <Switch
@@ -3629,21 +3704,23 @@ export function ConnectionsSettings() {
           <p className="text-xs text-destructive">{desktopAccessManagementError}</p>
         </div>
       ) : null}
-      <PairingClientsList
-        endpointUrl={desktopServerExposureState?.endpointUrl}
-        endpoints={visibleDesktopAdvertisedEndpoints}
-        defaultEndpointKey={defaultDesktopAdvertisedEndpointKey}
-        presentation={presentation}
-        isLoading={isLoadingDesktopAccessManagement}
-        pairingLinks={visibleDesktopPairingLinks}
-        createdPairingCredentials={createdPairingCredentials}
-        clientSessions={desktopClientSessions}
-        revokingPairingLinkId={revokingDesktopPairingLinkId}
-        revokingClientSessionId={revokingDesktopClientSessionId}
-        onRevokePairingLink={handleRevokeDesktopPairingLink}
-        onRevokeClientSession={handleRevokeDesktopClientSession}
-        canRevoke={canWriteAccess}
-      />
+      {authAccessChanges.error !== null && authAccessChanges.data === null ? null : (
+        <PairingClientsList
+          endpointUrl={desktopServerExposureState?.endpointUrl}
+          endpoints={visibleDesktopAdvertisedEndpoints}
+          defaultEndpointKey={defaultDesktopAdvertisedEndpointKey}
+          presentation={presentation}
+          isLoading={isLoadingDesktopAccessManagement}
+          pairingLinks={visibleDesktopPairingLinks}
+          createdPairingCredentials={createdPairingCredentials}
+          clientSessions={desktopClientSessions}
+          revokingPairingLinkId={revokingDesktopPairingLinkId}
+          revokingClientSessionId={revokingDesktopClientSessionId}
+          onRevokePairingLink={handleRevokeDesktopPairingLink}
+          onRevokeClientSession={handleRevokeListedClient}
+          canRevoke={canWriteAccess}
+        />
+      )}
     </>
   );
   const renderNetworkAccessRow = () => (
@@ -3666,13 +3743,17 @@ export function ConnectionsSettings() {
           />
         ) : desktopServerExposureState ? (
           "Only this computer can connect."
+        ) : desktopServerExposureError ? (
+          "Network access can't be checked right now."
         ) : (
           "Loading…"
         )
       }
       status={
         desktopServerExposureError ? (
-          <span className="block text-destructive">{desktopServerExposureError}</span>
+          <span role="alert" className="block text-destructive">
+            {desktopServerExposureError}
+          </span>
         ) : null
       }
       control={renderNetworkAccessToggle()}
@@ -3706,8 +3787,7 @@ export function ConnectionsSettings() {
               }
             />
             <TooltipPopup side="top">
-              Network exposure changes restart the backend and must be controlled where the server
-              process is launched.
+              Network access is set where SSHCode is started on this computer.
             </TooltipPopup>
           </Tooltip>
         ) : undefined
@@ -3721,7 +3801,7 @@ export function ConnectionsSettings() {
         <>
           <SettingsSection
             {...searchableSetting("connections-environment")}
-            title={primaryEnvironment?.label ?? (desktopBridge ? "This computer" : "Main computer")}
+            title={primaryName ?? (desktopBridge ? "This computer" : "Main computer")}
             icon={
               <EnvironmentMachineIcon
                 aria-hidden
@@ -3763,7 +3843,7 @@ export function ConnectionsSettings() {
               <LocalVersionSettingsRow
                 environmentId={primaryEnvironmentId}
                 serverConfig={primaryServerConfig}
-                serverLabel={primaryEnvironment ? `${primaryEnvironment.label} server` : "server"}
+                serverLabel={primaryName ? `${primaryName} server` : "server"}
                 displayUrl={primaryEnvironment?.displayUrl ?? null}
                 serverUpdateState={primaryServerUpdateState}
               />
@@ -3825,10 +3905,15 @@ export function ConnectionsSettings() {
             <FoldedSettingsSection
               id="authorized-clients"
               title="Authorized clients"
-              summary={summarizeAuthorizedClients(
-                desktopClientSessions,
-                visibleDesktopPairingLinks,
-              )}
+              // Without a list there is nothing to count: "0 clients" would be a claim.
+              summary={
+                authAccessChanges.data === null ? null : (
+                  <AuthorizedClientsSummary
+                    sessions={desktopClientSessions}
+                    links={visibleDesktopPairingLinks}
+                  />
+                )
+              }
               control={
                 canWriteAccess ? (
                   <AuthorizedClientsHeaderAction
@@ -3924,28 +4009,28 @@ export function ConnectionsSettings() {
             <AlertDialogPopup>
               <AlertDialogHeader>
                 <AlertDialogTitle>
-                  {pendingWslChange?.kind === "disable"
-                    ? pendingWslChange.wasWslOnly
+                  {shownWslChange?.kind === "disable"
+                    ? shownWslChange.wasWslOnly
                       ? "Turn off WSL and switch back to Windows?"
                       : "Disable WSL backend?"
-                    : pendingWslChange?.kind === "distro"
+                    : shownWslChange?.kind === "distro"
                       ? "Switch WSL distro?"
-                      : pendingWslChange?.kind === "enable"
+                      : shownWslChange?.kind === "enable"
                         ? "Start the WSL backend"
-                        : pendingWslChange?.nextValue
+                        : shownWslChange?.nextValue
                           ? "Run only the WSL backend?"
                           : "Re-enable the Windows backend?"}
                 </AlertDialogTitle>
                 <AlertDialogDescription>
-                  {pendingWslChange?.kind === "disable"
-                    ? pendingWslChange.wasWslOnly
+                  {shownWslChange?.kind === "disable"
+                    ? shownWslChange.wasWslOnly
                       ? "SSHCode will restart on the Windows backend. Chats and projects opened against WSL stay safe inside the distro and become available again when you re-enable WSL."
                       : "The WSL backend will stop. Chats and projects opened against WSL stay safe inside the distro, but they'll be unavailable in SSHCode until you re-enable WSL."
-                    : pendingWslChange?.kind === "distro"
+                    : shownWslChange?.kind === "distro"
                       ? "SSHCode will restart the WSL backend on the new distro. Sessions still running on the current distro will be interrupted."
-                      : pendingWslChange?.kind === "enable"
+                      : shownWslChange?.kind === "enable"
                         ? "Run the WSL backend alongside the Windows one, or stop the Windows backend and use only WSL? You can change this later from Settings."
-                        : pendingWslChange?.nextValue
+                        : shownWslChange?.nextValue
                           ? "SSHCode will restart and start only the WSL backend. Your Windows-side projects won't be accessible until you turn this off again."
                           : "SSHCode will restart and bring the Windows backend back up alongside WSL."}
                 </AlertDialogDescription>
@@ -3957,7 +4042,7 @@ export function ConnectionsSettings() {
                 >
                   Cancel
                 </AlertDialogClose>
-                {pendingWslChange?.kind === "enable" ? (
+                {shownWslChange?.kind === "enable" ? (
                   <>
                     <Button
                       variant="outline"
@@ -3991,8 +4076,8 @@ export function ConnectionsSettings() {
                 ) : (
                   <Button
                     variant={
-                      pendingWslChange?.kind === "disable" ||
-                      (pendingWslChange?.kind === "wsl-only" && pendingWslChange.nextValue)
+                      shownWslChange?.kind === "disable" ||
+                      (shownWslChange?.kind === "wsl-only" && shownWslChange.nextValue)
                         ? "destructive"
                         : "default"
                     }
@@ -4004,15 +4089,15 @@ export function ConnectionsSettings() {
                         <Spinner size="sm" />
                         Applying…
                       </>
-                    ) : pendingWslChange?.kind === "disable" ? (
-                      pendingWslChange.wasWslOnly ? (
+                    ) : shownWslChange?.kind === "disable" ? (
+                      shownWslChange.wasWslOnly ? (
                         "Switch to Windows"
                       ) : (
                         "Disable WSL"
                       )
-                    ) : pendingWslChange?.kind === "distro" ? (
+                    ) : shownWslChange?.kind === "distro" ? (
                       "Switch distro"
-                    ) : pendingWslChange?.nextValue ? (
+                    ) : shownWslChange?.nextValue ? (
                       "Restart and enable"
                     ) : (
                       "Restart and disable"
@@ -4099,12 +4184,12 @@ export function ConnectionsSettings() {
                     <TooltipTrigger
                       render={
                         <p className="mt-1 truncate text-sm text-foreground">
-                          {pendingTailscaleServeBaseUrl ?? "Pending MagicDNS endpoint"}
+                          {shownTailscaleServeBaseUrl ?? "Pending MagicDNS endpoint"}
                         </p>
                       }
                     />
-                    {pendingTailscaleServeBaseUrl ? (
-                      <TooltipPopup side="top">{pendingTailscaleServeBaseUrl}</TooltipPopup>
+                    {shownTailscaleServeBaseUrl ? (
+                      <TooltipPopup side="top">{shownTailscaleServeBaseUrl}</TooltipPopup>
                     ) : null}
                   </Tooltip>
                 </div>
@@ -4190,12 +4275,14 @@ export function ConnectionsSettings() {
               <DialogPopup className="max-h-[80dvh] sm:max-w-3xl">
                 <DialogHeader>
                   <DialogTitle>
-                    {routeTarget ? `Add a route to ${routeTarget.label}` : "Add computer"}
+                    {routeTarget
+                      ? `Add a route to ${privateLabel("Computer", routeTarget.environmentId, routeTarget.label)}`
+                      : "Add computer"}
                   </DialogTitle>
                   <DialogDescription>
                     {routeTarget
                       ? "Pair this computer again over another address, such as its Tailscale name. It joins the existing routes instead of adding a second computer."
-                      : "Pair another computer to this client."}
+                      : "Pair another computer with this device."}
                   </DialogDescription>
                 </DialogHeader>
                 <DialogPanel>
@@ -4254,7 +4341,14 @@ export function ConnectionsSettings() {
       </SettingsSection>
       {hasCloudPublicConfig() ? (
         <RemoveT3ConnectEnvironmentDialog
-          environmentLabel={pendingT3ConnectRemoval?.label ?? null}
+          environmentLabel={
+            pendingT3ConnectRemoval &&
+            privateLabel(
+              "Computer",
+              pendingT3ConnectRemoval.environmentId,
+              pendingT3ConnectRemoval.label,
+            )
+          }
           onCancel={() => setPendingT3ConnectRemoval(null)}
           onConfirm={() => {
             if (!pendingT3ConnectRemoval) return;

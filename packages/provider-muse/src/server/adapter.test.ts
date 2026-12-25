@@ -1,6 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { MspError } from "@muse-code/sdk";
+import { MspError, ProtocolError } from "@muse-code/sdk";
 import {
   MUSE_DEFAULT_MODEL,
   EnvironmentId,
@@ -47,6 +47,7 @@ import type { MuseSdkHost, MuseSdkHostOptions } from "./sdk.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { UNREADABLE_OUTPUT } from "@t3tools/provider-core/server/failure";
 import { makeMuseAdapterV2, type MuseAdapterV2Options } from "./adapter.ts";
 
 const testLayer = Layer.mergeAll(
@@ -94,6 +95,7 @@ const makeFakeMuse = Effect.fnUntraced(function* (idPrefix = "native") {
   const closed = pendingPromise<void>();
   const exited = pendingPromise<Awaited<MuseSdkHost["exited"]>>();
   let notify: Parameters<MuseSdkHost["connection"]["onNotification"]>[0] = () => {};
+  let protocolError: Parameters<MuseSdkHost["connection"]["onProtocolError"]>[0] = () => {};
   let sequence = 0;
   let sessionId = "";
   const closing = pendingPromise<void>();
@@ -146,7 +148,9 @@ const makeFakeMuse = Effect.fnUntraced(function* (idPrefix = "native") {
       onNotification: (handler) => {
         notify = handler;
       },
-      onProtocolError: () => {},
+      onProtocolError: (handler) => {
+        protocolError = handler;
+      },
       onServerRequest: () => {},
       closed: closed.promise,
     },
@@ -169,13 +173,17 @@ const makeFakeMuse = Effect.fnUntraced(function* (idPrefix = "native") {
       onProcessExit = callback;
     },
     exitProcess: () => Effect.sync(() => onProcessExit?.({ code: 1, signal: null })),
+    /** What the SDK reports for a line it cannot read. */
+    unreadable: (line: string) =>
+      Effect.sync(() => protocolError(new ProtocolError("Failed to parse frame as JSON", line))),
     holdClose: (gate: Promise<void>) => {
       closeGate = gate;
     },
-    disconnect: () =>
+    /** `null` for a host whose output ends while its exit stays unknown. */
+    disconnect: (exit: Awaited<MuseSdkHost["exited"]> | null = { code: 1, signal: null }) =>
       Effect.sync(() => {
         closed.resolve();
-        exited.resolve({ code: 1, signal: null });
+        if (exit !== null) exited.resolve(exit);
       }),
     setHistory: (items: MuseItem[]) => {
       history = items;
@@ -413,6 +421,21 @@ describe("MuseAdapterV2", () => {
         .map((part) => part.text)
         .join("");
       assert.match(joined, /<\/runtime_info>\n\nHello Muse$/);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  // Muse never answers a message with half an emoji, and the turn would end after 30 seconds.
+  it.effect("sends a message that a limit cut through an emoji without the half character", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake);
+      const input = yield* turnInput(harness.providerThread, 1);
+      yield* harness.runtime.startTurn({
+        ...input,
+        message: { ...input.message, text: `whole \u{1F600}, cut ${"\u{1F600}".slice(0, 1)}` },
+      });
+      const sent = JSON.stringify((yield* fake.takeCall("turn/start")).params.input);
+      assert.include(sent, "whole \u{1F600}, cut \uFFFD");
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
@@ -773,6 +796,68 @@ describe("MuseAdapterV2", () => {
       const terminal = yield* harness.takeEvent("turn.terminal");
       assert.equal(terminal.failure?.class, "authentication_error");
       assert.equal(terminal.failure?.message, message);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("says that Muse's model sent nothing for a minute, and when it answered", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake);
+      const { nativeId } = yield* startConversation(harness, fake);
+      const nextRow = Effect.map(
+        harness.takeEvent("turn_item.updated", (event) => event.turnItem.type === "error"),
+        ({ turnItem }) => turnItem,
+      );
+      yield* TestClock.adjust("90 seconds");
+      const waiting = yield* nextRow;
+      assert.equal(waiting.status, "running");
+      assert.equal(waiting.title, "Waiting for the provider");
+      if (waiting.type === "error") assert.isUndefined(waiting.retry);
+      const answer = { itemId: "answer", turnId: nativeId, status: "inProgress", revision: 1 };
+      yield* fake.emit("item/started", {
+        turnId: nativeId,
+        item: { ...answer, kind: "agentMessage", text: "Half an" },
+      });
+      const answered = yield* nextRow;
+      assert.equal(answered.id, waiting.id);
+      assert.equal(answered.status, "completed");
+      if (answered.type === "error")
+        assert.equal(answered.failure.message, "The provider answered after 1m 30s.");
+      // It stops again halfway, and goes on with the same message.
+      yield* TestClock.adjust("90 seconds");
+      assert.equal((yield* nextRow).status, "running");
+      yield* fake.emit("item/delta", { turnId: nativeId, itemId: "answer", delta: " answer" });
+      assert.equal((yield* nextRow).status, "completed");
+      yield* fake.emit("turn/completed", { turnId: nativeId, terminal: "completed" });
+      assert.equal((yield* harness.takeEvent("turn.terminal")).status, "completed");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("leaves a Muse turn alone whose own command runs in silence", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake);
+      const { nativeId } = yield* startConversation(harness, fake);
+      yield* fake.emit("item/started", {
+        turnId: nativeId,
+        item: {
+          itemId: "build",
+          turnId: nativeId,
+          status: "inProgress",
+          revision: 1,
+          kind: "toolCall",
+          tool: "bash",
+        },
+      });
+      yield* harness.takeEvent("turn_item.updated");
+      yield* TestClock.adjust("3 hours");
+      yield* fake.emit("turn/completed", { turnId: nativeId, terminal: "completed" });
+      assert.equal((yield* harness.takeEvent("turn.terminal")).status, "completed");
+      assert.isFalse(
+        harness.allEvents.some(
+          (event) => event.type === "turn_item.updated" && event.turnItem.type === "error",
+        ),
+      );
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
@@ -1332,6 +1417,43 @@ describe("MuseAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.effect.each([
+    { exit: { code: null, signal: "SIGKILL" }, message: "Muse was killed by signal SIGKILL." },
+    { exit: { code: 0, signal: null }, message: "Muse exited unexpectedly with code 0." },
+    { exit: null, message: "Muse stopped sending responses." },
+  ] as const)("says how Muse ended, not only that its output closed: $message", (ended) =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake);
+      yield* startConversation(harness, fake);
+      yield* fake.disconnect(ended.exit);
+      const terminal = yield* harness.takeEvent("turn.terminal");
+      assert.strictEqual(terminal.failure?.message, ended.message);
+      assert.isNotTrue(terminal.failure?.retryable, "no outage of the network");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("skips stray output lines and still ends a turn on a broken message", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake);
+      const { nativeId } = yield* startConversation(harness, fake);
+      yield* fake.unreadable("(node:12) Warning: something is deprecated");
+      yield* fake.emit("approval/requested", approval(nativeId));
+      yield* fake.unreadable('{"jsonrpc":"2.0","method":"item/upd');
+      const terminal = yield* harness.takeEvent("turn.terminal");
+      assert.strictEqual(terminal.status, "failed");
+      assert.strictEqual(terminal.failure?.message, UNREADABLE_OUTPUT);
+      assert.isTrue(
+        harness.allEvents.some(
+          (event) =>
+            event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+        ),
+        "the warning ended the turn",
+      );
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("turns a delivery gap into a broken terminal and rejects subsequent work", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakeMuse();
@@ -1472,6 +1594,110 @@ describe("MuseAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  /** A turn T3 opens for one Muse started on its own; it sends no prompt. */
+  const continuationInput = Effect.fnUntraced(function* (
+    providerThread: OrchestrationV2ProviderThread,
+    ordinal: number,
+  ) {
+    const input = yield* turnInput(providerThread, ordinal);
+    return {
+      ...input,
+      message: {
+        ...input.message,
+        createdBy: "agent" as const,
+        creationSource: "provider" as const,
+      },
+    };
+  });
+  const agentMessage = (turnId: string, text: string) => ({
+    turnId,
+    item: {
+      itemId: `${turnId}-message`,
+      kind: "agentMessage",
+      revision: 1,
+      status: "completed",
+      turnId,
+      text,
+    },
+  });
+  const workflow = (turnId: string, name: string, status: string, revision = 1) => ({
+    turnId,
+    item: { itemId: name, kind: "workflow", entryId: name, revision, status, turnId },
+  });
+
+  it.effect("shows the second report turn Muse starts before the first one has its run", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const offers =
+        yield* Queue.unbounded<ProviderContinuationRequests.ProviderContinuationRequest>();
+      const harness = yield* makeHarness(
+        fake,
+        INSTANCE_ID,
+        undefined,
+        undefined,
+        undefined,
+        runtimePolicy,
+        { continuationRequests: { offer: (request) => Queue.offer(offers, request) } },
+      );
+      // Two workflows end while T3 runs nothing. Muse reports on both, one after the other.
+      for (const report of ["report-1", "report-2"]) {
+        yield* fake.emit("turn/started", { turnId: report });
+        yield* fake.emit("item/completed", agentMessage(report, `Text of ${report}`));
+        yield* fake.emit("turn/completed", { turnId: report, terminal: "completed" });
+      }
+      for (const [index, report] of ["report-1", "report-2"].entries()) {
+        yield* Queue.take(offers);
+        yield* harness.runtime.startTurn(
+          yield* continuationInput(harness.providerThread, index + 1),
+        );
+        const shown = yield* harness.takeEvent("message.updated");
+        assert.strictEqual(shown.message.text, `Text of ${report}`);
+        assert.strictEqual(shown.message.runId, `run-${index + 1}`);
+        assert.strictEqual((yield* harness.takeEvent("turn.terminal")).status, "completed");
+      }
+      assert.isFalse(yield* harness.runtime.hasPendingBackgroundWork!);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("names only the work a report turn is about, not work an earlier run reported", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const offers =
+        yield* Queue.unbounded<ProviderContinuationRequests.ProviderContinuationRequest>();
+      const harness = yield* makeHarness(
+        fake,
+        INSTANCE_ID,
+        undefined,
+        undefined,
+        undefined,
+        runtimePolicy,
+        { continuationRequests: { offer: (request) => Queue.offer(offers, request) } },
+      );
+      const finishTurn = (turnId: string) =>
+        fake
+          .emit("turn/completed", { turnId, terminal: "completed" })
+          .pipe(Effect.andThen(harness.takeEvent("turn.terminal")));
+      const first = yield* startConversation(harness, fake, 1);
+      yield* fake.emit("item/started", workflow(first.nativeId, "nightly", "inProgress"));
+      yield* finishTurn(first.nativeId);
+      // It ends during the user's next turn, and Muse reports on it there.
+      const second = yield* startConversation(harness, fake, 2);
+      yield* fake.emit("item/completed", workflow(first.nativeId, "nightly", "completed", 2));
+      yield* fake.emit("turn/started", { turnId: "report-nightly" });
+      yield* fake.emit("item/completed", agentMessage("report-nightly", "Nightly is done."));
+      yield* fake.emit("turn/completed", { turnId: "report-nightly", terminal: "completed" });
+      yield* finishTurn(second.nativeId);
+      const third = yield* startConversation(harness, fake, 3);
+      yield* fake.emit("item/started", workflow(third.nativeId, "release", "inProgress"));
+      yield* finishTurn(third.nativeId);
+      yield* fake.emit("item/completed", workflow(third.nativeId, "release", "completed", 2));
+      yield* fake.emit("turn/started", { turnId: "report-release" });
+      const offer = yield* Queue.take(offers);
+      assert.include(JSON.stringify(offer.notification), "release");
+      assert.notInclude(JSON.stringify(offer.notification), "nightly");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("approves a workflow child's approval in full access after its turn ended", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakeMuse();
@@ -1581,6 +1807,54 @@ describe("MuseAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.effect("delivers an answer longer than Muse takes, and picks outside its limits", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake);
+      const { nativeId } = yield* startConversation(harness, fake);
+      yield* fake.emit("userInput/requested", {
+        userInputId: "question-long",
+        turnId: nativeId,
+        questions: [
+          {
+            id: "approach",
+            header: "Approach",
+            question: "Which approach?",
+            options: [{ label: "Small" }, { label: "Large" }],
+            selection: { mode: "single" },
+          },
+          {
+            id: "checks",
+            header: "Checks",
+            question: "Which checks?",
+            options: [{ label: "Tests" }, { label: "Types" }],
+            selection: { mode: "multiple", minSelections: 2 },
+          },
+        ],
+      });
+      const pending = yield* harness.takeEvent(
+        "runtime_request.updated",
+        (event) => event.runtimeRequest.kind === "user_input",
+      );
+      const long = "Keep the old parser. ".repeat(60);
+      yield* harness.runtime.respondToRuntimeRequest({
+        requestId: pending.runtimeRequest.id,
+        answers: { approach: long, checks: ["Tests"] },
+      });
+      const steer = yield* fake.takeCall("turn/steer");
+      assert.strictEqual(steer.params.expectedTurnId, nativeId);
+      assert.deepStrictEqual(steer.params.input, [
+        { type: "text", text: `My full answer to "Which approach?":\n${long}` },
+      ]);
+      const [approach, checks] = (yield* fake.takeCall("userInput/answer")).params
+        .answers as ReadonlyArray<{ readonly questionId: string; readonly freeText: string }>;
+      assert.isAtMost(approach!.freeText.length, 500);
+      assert.isTrue(approach!.freeText.startsWith("Keep the old parser."));
+      assert.include(approach!.freeText, "my full answer is in the message I just sent");
+      assert.deepStrictEqual(checks, { questionId: "checks", freeText: "Tests" });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("steers only the active native turn and waits for confirmed interruption", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakeMuse();
@@ -1614,6 +1888,110 @@ describe("MuseAdapterV2", () => {
       yield* fake.emit("turn/completed", { turnId: turn.nativeId, terminal: "cancelled" });
       yield* Fiber.join(interrupt);
       assert.strictEqual((yield* harness.takeEvent("turn.terminal")).status, "interrupted");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("shows a subagent once, without its launch and result as tools", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake);
+      const { nativeId } = yield* startConversation(harness, fake);
+      const emit = (itemId: string, kind: string, status: string, more: object) =>
+        fake.emit("item/completed", {
+          turnId: nativeId,
+          item: { itemId, turnId: nativeId, kind, revision: 1, status, ...more },
+        });
+      const spawn = { tool: "subagent_spawn", args: JSON.stringify({ objective: "Count" }) };
+      yield* emit("spawn-1", "toolCall", "completed", {
+        ...spawn,
+        visibleOutput: '{"status":"accepted","subagent_id":"subagent-1"}',
+      });
+      yield* emit("sub-1", "subagent", "completed", {
+        subagentId: "subagent-1",
+        objective: "Count",
+        result: { summary: "42" },
+      });
+      yield* emit("result-1", "subagentResult", "completed", { text: "42" });
+      yield* emit("spawn-2", "toolCall", "rejected", {
+        ...spawn,
+        failureReason: "invalid arguments",
+      });
+      yield* fake.emit("turn/completed", { turnId: nativeId, terminal: "completed" });
+      yield* harness.takeEvent("turn.terminal");
+      assert.deepEqual(
+        harness.allEvents.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.threadId === harness.providerThread.appThreadId
+            ? [[event.turnItem.type, event.turnItem.status]]
+            : [],
+        ),
+        [
+          ["subagent", "completed"],
+          ["dynamic_tool", "failed"],
+        ],
+      );
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.each([
+    { tool: "bash", args: { command: "make", description: "build" }, label: "make" },
+    { tool: "monitor", args: { command: "tail -f log", description: "the log" }, label: "the log" },
+  ])("follows a $tool call that goes on after its turn until it ends", ({ tool, args, label }) =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake);
+      const { nativeId } = yield* startConversation(harness, fake);
+      const call = (revision: number, status: string, visibleOutput: string) => ({
+        turnId: nativeId,
+        item: {
+          itemId: "call-1",
+          turnId: nativeId,
+          kind: "toolCall",
+          tool,
+          args: JSON.stringify(args),
+          revision,
+          status,
+          visibleOutput,
+        },
+      });
+      yield* fake.emit("item/started", call(1, "inProgress", "one\n"));
+      yield* fake.emit("turn/completed", { turnId: nativeId, terminal: "completed" });
+      yield* harness.takeEvent("turn.terminal");
+      const rows = () =>
+        harness.allEvents.flatMap((event) =>
+          event.type === "turn_item.updated" ? [event.turnItem] : [],
+        );
+      const waitingFor = () =>
+        harness.allEvents
+          .flatMap((event) => (event.type === "provider_thread.updated" ? [event] : []))
+          .at(-1)?.providerThread.pendingBackgroundTasks;
+      assert.equal(rows().at(-1)?.status, "running");
+      assert.isTrue(yield* harness.runtime.hasPendingBackgroundWork!);
+      assert.deepEqual(
+        waitingFor()?.map(({ kind, description }) => [kind, description]),
+        [[tool === "bash" ? "command" : "monitor", label]],
+      );
+
+      yield* fake.emit("item/completed", {
+        turnId: nativeId,
+        item: {
+          itemId: "end-1",
+          turnId: nativeId,
+          kind: "backgroundTerminalCompletion",
+          revision: 1,
+          status: "completed",
+          fallbackText: "Finished build",
+        },
+      });
+      yield* fake.emit("item/completed", call(2, "completed", "one\ntwo\n"));
+      const ended = yield* harness.takeEvent(
+        "turn_item.updated",
+        (event) => event.turnItem.status === "completed",
+      );
+      assert.include(ended.turnItem, { output: "one\ntwo\n" });
+      assert.isFalse(yield* harness.runtime.hasPendingBackgroundWork!);
+      assert.isEmpty(waitingFor());
+      assert.lengthOf(new Set(rows().map((row) => row.id)), 1);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 

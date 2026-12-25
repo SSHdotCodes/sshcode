@@ -21,6 +21,8 @@ import * as NodeOS from "node:os";
 import { lock } from "proper-lockfile";
 
 import {
+  MODELSCOPE_QWEN_HOME_DIR_NAME,
+  ModelSelection,
   type ProviderInstanceConfig,
   ProviderInstanceId,
   USAGE_CONTRACT_VERSION,
@@ -60,6 +62,7 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { BUILT_IN_USAGE_DRIVERS, type BuiltInUsageReadersEnv } from "../provider/builtInDrivers.ts";
+import { modelScopeBuiltInInstances } from "../provider/ProviderInstanceRegistryHydration.ts";
 import type { ProviderDriver } from "@t3tools/provider-core/server/driver";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import {
@@ -67,13 +70,17 @@ import {
   type ProviderUsageInstance,
   type TranscriptUsageFormat,
   type UsageRecord,
+  type UsageSpeed,
 } from "@t3tools/provider-core/server/usage";
 import { antigravityRateModel } from "../provider/Drivers/antigravityUsageReader.ts";
+import { getCodexServiceTierOptionValue } from "../codexModelOptions.ts";
 import { claudeUsageFormat } from "../provider/Drivers/claudeUsage.ts";
+import { codexSpeed } from "../provider/Drivers/codexUsage.ts";
 import {
   aggregateContributors,
   contributorSamples,
   type ContributorTurn,
+  withoutOwnCount,
 } from "./usageContributors.ts";
 import { resolveModelAliases, UsageAggregator } from "./usageAggregation.ts";
 import { createUsageAttribution, type UsageAccountBinding } from "./usageAttribution.ts";
@@ -83,6 +90,7 @@ import {
   priceUsage,
   isUnlistedModel,
   parseRateTable,
+  type PricedRecord,
   type RateTable,
 } from "./usagePricing.ts";
 import {
@@ -106,7 +114,7 @@ import {
   type CachedFile,
   type ScanCache,
 } from "./usageScanCache.ts";
-import type { ThreadUsageSource } from "./threadUsageAggregation.ts";
+import { aliasRecord, type ThreadUsageSource } from "./threadUsageAggregation.ts";
 
 const encodeUnknownJsonSync = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
@@ -231,6 +239,11 @@ function occurrenceKey(record: UsageRecord, occurrences: Map<string, number>) {
   return key + ":" + occurrence;
 }
 
+const decodeModelSelection = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelection));
+/** The speed a stored model selection asks for: a Codex service tier, or Claude's fast mode. */
+const requestedSpeed = (selection: string) =>
+  codexSpeed(getCodexServiceTierOptionValue(Option.getOrNull(decodeModelSelection(selection))));
+
 const transcriptProviders = new Map<string, UsageProviderKind>(
   transcriptReaders.map(({ driver, reader }) => [driver.driverKind, reader.provider]),
 );
@@ -338,49 +351,6 @@ export class UsageService extends Context.Service<
   }
 >()("t3/usage/UsageService") {}
 
-const EMPTY_PRICING: UsagePricing = {
-  status: "unavailable",
-  source: LITELLM_RATES_URL,
-  fetchedAt: null,
-  knownModels: 0,
-};
-
-/** Empty summary, for suites that only need the RPC surface to resolve. */
-const layerTest = Layer.succeed(
-  UsageService,
-  UsageService.of({
-    readContributors: () =>
-      Effect.succeed({
-        readAt: "1970-01-01T00:00:00.000Z",
-        totalTokens: 0,
-        cachedTokens: 0,
-        subagentTokens: 0,
-        incompleteTurns: 0,
-        chats: [],
-      }),
-    readSummary: (input) =>
-      Effect.succeed({
-        contractVersion: USAGE_CONTRACT_VERSION,
-        readAt: "1970-01-01T00:00:00.000Z",
-        timeZone: input.timeZone,
-        sinceDay: input.sinceDay,
-        untilDay: input.untilDay,
-        buckets: [],
-        sources: [],
-        pricing: EMPTY_PRICING,
-        scanDurationMs: 0,
-      }),
-    refreshRates: Effect.succeed(EMPTY_PRICING),
-    readThreadRecords: Effect.succeed({
-      sources: [],
-      rates: new Map(),
-      priceOverrides: new Map(),
-      modelAliases: new Map(),
-      partial: false,
-    }),
-  }),
-);
-
 export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -485,6 +455,9 @@ export const make = Effect.gen(function* () {
   let rates: RateTable = new Map();
   let ratesFetchedAtMs: number | null = null;
   let ratesStatus: UsagePricing["status"] = "unavailable";
+  let ratesUnreachableAtMs: number | null = null;
+  // Whether the saved table was looked for. The next step, a fetch, holds the lock for up to ten seconds.
+  let ratesDiskRead = false;
   const completedSummaries = new Map<
     string,
     { readonly summary: UsageSummary; readonly completedAt: number; readonly scanId: number }
@@ -505,6 +478,10 @@ export const make = Effect.gen(function* () {
     knownModels: rates.size,
   });
 
+  /** Without internet each try can take ten seconds, and every read of the page waits in line for it. */
+  const ratesJustUnreachable = (now: number) =>
+    ratesUnreachableAtMs !== null && now - ratesUnreachableAtMs < RATES_REFRESH_FLOOR_MS;
+
   /**
    * Loads the LiteLLM rate table, preferring a fresh copy and falling back to
    * the on-disk snapshot. With neither, every model reports as unpriced rather
@@ -521,6 +498,7 @@ export const make = Effect.gen(function* () {
         Effect.flatMap((raw) => decodeRatesCache(raw)),
         Effect.catchCause(() => Effect.succeed(null)),
       );
+      ratesDiskRead = true;
       if (fromDisk !== null) {
         const parsed = parseRateTable(fromDisk.document);
         if (parsed.size > 0) {
@@ -532,12 +510,15 @@ export const make = Effect.gen(function* () {
       }
     }
 
+    if (!force && ratesJustUnreachable(now)) return;
+
     const fetched = yield* httpClient.get(LITELLM_RATES_URL).pipe(
       Effect.flatMap(HttpClientResponse.filterStatusOk),
       Effect.flatMap((response) => response.json),
       Effect.timeout(10_000),
       Effect.catchCause(() => Effect.succeed(null)),
     );
+    ratesUnreachableAtMs = fetched === null ? yield* Clock.currentTimeMillis : null;
     if (fetched === null) {
       // The refresh failed; whatever we are serving is now past its TTL and
       // must not keep claiming to be fresh.
@@ -561,20 +542,25 @@ export const make = Effect.gen(function* () {
   const ensureRates = (force: boolean) => ratesLock.withPermit(loadRates(force));
 
   // Non-blocking cached usage reads load the on-disk rate table without waiting on HTTP.
-  const ensureRatesFromDiskOnly = ratesLock.withPermit(
-    Effect.gen(function* () {
-      if (ratesFetchedAtMs !== null) return;
-      const fromDisk = yield* fileSystem.readFileString(ratesCachePath).pipe(
-        Effect.flatMap((raw) => decodeRatesCache(raw)),
-        Effect.catchCause(() => Effect.succeed(null)),
-      );
-      if (fromDisk === null) return;
-      const parsed = parseRateTable(fromDisk.document);
-      if (parsed.size === 0) return;
-      rates = parsed;
-      ratesFetchedAtMs = fromDisk.fetchedAtMs;
-      ratesStatus = "cached";
-    }),
+  const ensureRatesFromDiskOnly = Effect.suspend(() =>
+    ratesFetchedAtMs !== null || ratesDiskRead
+      ? Effect.void
+      : ratesLock.withPermit(
+          Effect.gen(function* () {
+            if (ratesFetchedAtMs !== null || ratesDiskRead) return;
+            const fromDisk = yield* fileSystem.readFileString(ratesCachePath).pipe(
+              Effect.flatMap((raw) => decodeRatesCache(raw)),
+              Effect.catchCause(() => Effect.succeed(null)),
+            );
+            ratesDiskRead = true;
+            if (fromDisk === null) return;
+            const parsed = parseRateTable(fromDisk.document);
+            if (parsed.size === 0) return;
+            rates = parsed;
+            ratesFetchedAtMs = fromDisk.fetchedAtMs;
+            ratesStatus = "cached";
+          }),
+        ),
   );
 
   // Rates are kept for RATES_TTL_MS, so a model released after the table was fetched would stay unpriced
@@ -594,6 +580,7 @@ export const make = Effect.gen(function* () {
     const startedAtMs = yield* Clock.currentTimeMillis;
     if (unlistedRefreshAtMs !== null && startedAtMs - unlistedRefreshAtMs < RATES_REFRESH_FLOOR_MS)
       return;
+    if (ratesJustUnreachable(startedAtMs)) return;
     unlistedRefreshAtMs = startedAtMs;
     yield* ensureRates(true);
     const now = yield* Clock.currentTimeMillis;
@@ -626,22 +613,36 @@ export const make = Effect.gen(function* () {
     ),
   );
 
+  const modelScopeHome = path.join(config.stateDir, MODELSCOPE_QWEN_HOME_DIR_NAME);
+
   /**
    * Every instance of `driver` with its decoded config, or none when it does
    * not decode. Disabled accounts still have history. An unconfigured default
    * slot runs with default config, just as it does in the provider registry.
+   * So does the built-in ModelScope instance, which settings never list; it
+   * has history once its own home exists.
    */
   const usageInstances = Effect.fn("UsageService.usageInstances")(function* <Config>(
     driver: ProviderDriver<Config, unknown, unknown>,
     settings: ServerSettingsValue,
   ) {
     const entries: Array<
-      readonly [ProviderInstanceId, Pick<ProviderInstanceConfig, "config" | "environment">, boolean]
+      readonly [
+        ProviderInstanceId,
+        Pick<ProviderInstanceConfig, "config" | "displayName" | "environment">,
+        boolean,
+      ]
     > = Object.entries(settings.providerInstances)
       .filter(([, instance]) => instance.driver === driver.driverKind)
       .map(([id, instance]) => [ProviderInstanceId.make(id), instance, true] as const);
     if (!Object.hasOwn(settings.providerInstances, driver.driverKind)) {
       entries.push([ProviderInstanceId.make(driver.driverKind), {}, false]);
+    }
+    for (const [id, instance] of Object.entries(modelScopeBuiltInInstances(modelScopeHome))) {
+      if (instance.driver !== driver.driverKind || Object.hasOwn(settings.providerInstances, id))
+        continue;
+      if (yield* fileSystem.exists(modelScopeHome).pipe(Effect.orElseSucceed(() => false)))
+        entries.push([ProviderInstanceId.make(id), instance, true]);
     }
     const decodeConfig = Schema.decodeUnknownOption(driver.configSchema);
     return yield* Effect.forEach(
@@ -649,9 +650,7 @@ export const make = Effect.gen(function* () {
       Effect.fnUntraced(function* ([instanceId, instance, configured]) {
         const instanceConfig: ProviderUsageInstance<Config> = {
           instanceId,
-          ...(settings.providerInstances[instanceId]?.displayName
-            ? { displayName: settings.providerInstances[instanceId].displayName }
-            : {}),
+          ...(instance.displayName ? { displayName: instance.displayName } : {}),
           config: Option.getOrUndefined(decodeConfig(instance.config ?? {})),
           environment: yield* mergeProviderInstanceEnvironment(
             instance.environment,
@@ -1218,7 +1217,7 @@ export const make = Effect.gen(function* () {
       ...(unread > 0
         ? {
             status: "partial",
-            message: `${unread} transcript path(s) could not be read; usage may be incomplete.`,
+            message: `${unread} saved ${unread === 1 ? "chat" : "chats"} could not be read, so these numbers may be too low.`,
           }
         : {}),
     } satisfies ScannedDir;
@@ -1646,8 +1645,7 @@ export const make = Effect.gen(function* () {
         skippedFiles,
         malformedRecords: 0,
         distinctSessions: sessionIds.size,
-        message:
-          message ?? (files === null ? "No transcript directory on this environment." : null),
+        message: message ?? (files === null ? "No saved chats were found on this computer." : null),
         ...(action ? { action } : {}),
         ...(sourceRefreshing ? { refreshing: sourceRefreshing } : {}),
       });
@@ -2295,7 +2293,7 @@ export const make = Effect.gen(function* () {
     }
     const since = DateTime.formatIso(DateTime.makeUnsafe(from));
     const readAt = DateTime.formatIso(DateTime.makeUnsafe(now));
-    const rows = yield* sql<ContributorTurn>`
+    const found = yield* sql<ContributorTurn>`
       SELECT t.thread_id AS threadId, substr(c.title, 1, 120) AS title,
         json_extract(c.payload_json, '$.lineage.relationshipToParent') IS 'subagent' AS subagent,
         p.driver, t.started_at AS start, t.completed_at AS end,
@@ -2303,11 +2301,19 @@ export const make = Effect.gen(function* () {
           json_extract(a.payload_json, '$.nativeThreadId'),
           json_extract(p.payload_json, '$.nativeThreadRef.nativeId')) AS sessionId,
         json_extract(t.payload_json, '$.turnTokenUsage.usageStatus') IS 'complete' AS complete,
+        json_extract(t.payload_json, '$.turnTokenUsage.hasSubagents') AS subagents,
+        CASE WHEN json_extract(t.payload_json, '$.turnTokenUsage.hasSubagents') THEN (
+          SELECT n.started_at FROM orchestration_v2_projection_provider_turns n
+          WHERE n.provider_thread_id = t.provider_thread_id AND n.ordinal > t.ordinal
+          ORDER BY n.ordinal LIMIT 1
+        ) END AS nextStart,
         coalesce(json_extract(t.payload_json, '$.turnTokenUsage.inputTokens'), 0)
           + coalesce(json_extract(t.payload_json, '$.turnTokenUsage.outputTokens'), 0) AS tokens,
         coalesce(json_extract(t.payload_json, '$.turnTokenUsage.cachedInputTokens'), 0) AS cached,
         coalesce(json_extract(t.payload_json, '$.turnTokenUsage.outputTokens'), 0) AS output,
+        coalesce(json_extract(t.payload_json, '$.turnTokenUsage.cacheCreationTokens'), 0) AS cacheWrite,
         json_extract(r.payload_json, '$.modelSelection.model') AS model,
+        json_extract(r.payload_json, '$.modelSelection') AS selection,
         root.thread_id AS rootId,
         CASE json_extract(root.payload_json, '$.lineage.relationshipToParent')
           WHEN 'subagent' THEN json_extract(root.payload_json, '$.lineage.parentThreadId')
@@ -2331,7 +2337,10 @@ export const make = Effect.gen(function* () {
         ${
           input.modelIds === undefined
             ? sql``
-            : sql`AND json_extract(r.payload_json, '$.modelSelection.model') IN ${sql.in(input.modelIds)}`
+            : // A Claude chat on another model can still send subagents on these.
+              sql`AND (json_extract(r.payload_json, '$.modelSelection.model') IN ${sql.in(input.modelIds)}
+                OR (p.driver = 'claudeAgent' AND (t.completed_at IS NULL
+                  OR json_extract(t.payload_json, '$.turnTokenUsage.hasSubagents'))))`
         }
     `.pipe(
       NodeSqliteClient.readOnly,
@@ -2344,7 +2353,29 @@ export const make = Effect.gen(function* () {
           }),
       ),
     );
-    const activity = contributorSamples(rows, from, now, transcriptProviders);
+    const { modelIds } = input;
+    const rows =
+      modelIds === undefined
+        ? found
+        : found.map((turn) =>
+            turn.model && modelIds.includes(turn.model) ? turn : withoutOwnCount(turn),
+          );
+    yield* ensureRatesFromDiskOnly;
+    const settings = yield* settingsService.getSettings.pipe(Effect.option);
+    const aliases = resolveModelAliases(
+      Option.isSome(settings) ? settings.value.usageModelAliases : {},
+    );
+    const priceOverrides = Option.isSome(settings)
+      ? createOverrideRateTable(settings.value.usagePriceOverrides)
+      : undefined;
+    const listPrice = (record: PricedRecord) => {
+      const priced = priceUsage(rates, record, priceOverrides);
+      return priced.costSource === "unpriced" ? undefined : priced.costUsd;
+    };
+    const activity = contributorSamples(rows, from, now, transcriptProviders, {
+      price: (record) => listPrice(aliasRecord(record, aliases)),
+      modelIds: input.modelIds,
+    });
     const oldestUseful = activity.oldestUseful;
     if (oldestUseful !== undefined) {
       yield* withCorpusUse(
@@ -2369,34 +2400,34 @@ export const make = Effect.gen(function* () {
         }),
       );
     }
-    yield* ensureRatesFromDiskOnly;
-    const settings = yield* settingsService.getSettings.pipe(Effect.option);
-    const aliases = resolveModelAliases(
-      Option.isSome(settings) ? settings.value.usageModelAliases : {},
-    );
-    const priceOverrides = Option.isSome(settings)
-      ? createOverrideRateTable(settings.value.usagePriceOverrides)
-      : undefined;
+    // A week holds thousands of turns and a handful of selections.
+    const speeds = new Map<string, UsageSpeed>();
+    const speedOf = ({ selection }: ContributorTurn): UsageSpeed => {
+      if (!selection) return "standard";
+      const speed = speeds.get(selection) ?? requestedSpeed(selection);
+      speeds.set(selection, speed);
+      return speed;
+    };
     return aggregateContributors(rows, activity, since, readAt, (turn, mix) => {
       if (!turn.model) return undefined;
       const model = aliases.get(turn.model) ?? turn.model;
-      const priced = priceUsage(
-        rates,
-        {
-          model,
-          rateModel: turn.driver === "antigravity" ? antigravityRateModel(model) : model,
-          totals: {
-            ...EMPTY_TOTALS,
-            uncachedInputTokens: Math.max(0, mix.tokens - mix.cachedTokens - mix.outputTokens),
-            cachedInputTokens: mix.cachedTokens,
-            outputTokens: mix.outputTokens,
-          },
-          speed: "standard",
-          reportedCostUsd: null,
+      return listPrice({
+        model,
+        rateModel: turn.driver === "antigravity" ? antigravityRateModel(model) : model,
+        totals: {
+          ...EMPTY_TOTALS,
+          uncachedInputTokens: Math.max(
+            0,
+            mix.tokens - mix.cachedTokens - mix.outputTokens - mix.cacheWriteTokens,
+          ),
+          cachedInputTokens: mix.cachedTokens,
+          cacheCreationTokens: mix.cacheWriteTokens,
+          outputTokens: mix.outputTokens,
         },
-        priceOverrides,
-      );
-      return priced.costSource === "unpriced" ? undefined : priced.costUsd;
+        hourCacheCreationTokens: mix.hourCacheWriteTokens,
+        speed: speedOf(turn),
+        reportedCostUsd: null,
+      });
     });
   });
 

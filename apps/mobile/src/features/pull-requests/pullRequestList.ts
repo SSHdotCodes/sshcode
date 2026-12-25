@@ -4,8 +4,10 @@ import type {
   PullRequestListInput,
   PullRequestListResult,
 } from "@t3tools/contracts";
+import { pullRequestAuthorFilterValue, resolvePullRequestAuthorFilter } from "@t3tools/contracts";
 import { isGitHubPullRequestCredentialError } from "@t3tools/client-runtime/state/pull-requests";
 import type { PullRequestListControls } from "../../persistence/mobile-preferences";
+import { pullRequestFailureText } from "./pullRequestFailure";
 
 export const PR_LIST_PAGE_SIZE = 30;
 export type { PullRequestListControls } from "../../persistence/mobile-preferences";
@@ -50,7 +52,7 @@ export function pullRequestListFailureMessages(
     .map(({ environmentId, failure }) => ({
       environmentId,
       projectTitle: "",
-      message: failure instanceof Error ? failure.message : "Couldn't load pull requests.",
+      message: pullRequestFailureText(failure, "Couldn't load pull requests."),
     }));
 }
 
@@ -185,7 +187,11 @@ export function appendPullRequestListPage(
 export function pullRequestListFacets(entries: readonly PullRequestListEntry[]) {
   return {
     authors: [
-      ...new Set(entries.flatMap((entry) => (entry.author ? [entry.author.login] : []))),
+      ...new Set(
+        entries.flatMap((entry) =>
+          entry.author ? [pullRequestAuthorFilterValue(entry.author)] : [],
+        ),
+      ),
     ].sort((a, b) => a.localeCompare(b)),
     labels: [...new Set(entries.flatMap((entry) => entry.labels.map((label) => label.name)))].sort(
       (a, b) => a.localeCompare(b),
@@ -223,7 +229,8 @@ export function filterPullRequestList<
     if ((filters.draft === "only" && !entry.isDraft) || (filters.draft === "hide" && entry.isDraft))
       return false;
     if (filters.author) {
-      const author = filters.author === "me" ? viewer : filters.author;
+      const author =
+        filters.author === "me" ? viewer : resolvePullRequestAuthorFilter(filters.author, viewer);
       if (!author || normalize(entry.author?.login ?? "") !== normalize(author)) return false;
     }
     // Hosts without a review rollup still perform their own review filtering.

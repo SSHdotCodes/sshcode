@@ -58,6 +58,21 @@ function decodedFilesystemBrowseErrorMessage(props: object): string | undefined 
   return typeof props.message === "string" ? props.message : undefined;
 }
 
+function filesystemBrowseFailureMessage(props: {
+  readonly partialPath: string;
+  readonly failure: FilesystemBrowseFailure;
+  readonly parentPath?: string;
+}): string {
+  switch (props.failure) {
+    case "windows_path_unsupported":
+      return `${props.partialPath} is a Windows path, and this computer does not run Windows.`;
+    case "current_project_required":
+      return "Open a project first, or type a path that starts with / or ~.";
+    case "read_directory_failed":
+      return `The folder ${props.parentPath ?? props.partialPath} could not be opened. Check that it is there and that SSHCode is allowed to read it.`;
+  }
+}
+
 export class FilesystemBrowseError extends Schema.TaggedError<FilesystemBrowseError>()(
   "FilesystemBrowseError",
   {
@@ -81,12 +96,9 @@ export class FilesystemBrowseError extends Schema.TaggedError<FilesystemBrowseEr
     readonly platform?: string;
     readonly cause?: unknown;
   }) {
-    const cwd = props.cwd === undefined ? "" : ` from '${props.cwd}'`;
     super({
       ...props,
-      message:
-        decodedFilesystemBrowseErrorMessage(props) ??
-        `Failed to browse filesystem path '${props.partialPath}'${cwd}.`,
+      message: decodedFilesystemBrowseErrorMessage(props) ?? filesystemBrowseFailureMessage(props),
     } as any);
   }
 }

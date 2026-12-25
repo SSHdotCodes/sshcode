@@ -88,10 +88,12 @@ export function normalizeBitbucketPullRequestRecord(
   const headRepositoryOwnerLogin = raw.source.repository
     ? repositoryOwner(raw.source.repository)
     : null;
+  // Bitbucket answers null for a fork that was deleted. Its branch is not one of this repository.
   const isCrossRepository =
-    headRepositoryNameWithOwner !== null &&
-    baseRepositoryNameWithOwner !== null &&
-    headRepositoryNameWithOwner !== baseRepositoryNameWithOwner;
+    raw.source.repository === null ||
+    (headRepositoryNameWithOwner !== null &&
+      baseRepositoryNameWithOwner !== null &&
+      headRepositoryNameWithOwner !== baseRepositoryNameWithOwner);
 
   return {
     number: raw.id,

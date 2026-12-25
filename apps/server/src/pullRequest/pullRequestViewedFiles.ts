@@ -16,9 +16,10 @@ import {
 } from "@t3tools/contracts";
 
 import type * as PullRequestFilesViewed from "../persistence/PullRequestFilesViewed.ts";
-import type {
-  ProviderFileRevisions,
-  PullRequestProviderError,
+import {
+  requireUnmovedHead,
+  type ProviderFileRevisions,
+  type PullRequestProviderError,
 } from "@t3tools/source-control-core/server/PullRequestProvider";
 import type { PullRequestError, SupportedProject } from "./PullRequestService.ts";
 
@@ -58,7 +59,10 @@ const makeFileRevisions = (dependencies: FileRevisionsDependencies) => {
     readonly at: number;
     readonly asked: ReadonlySet<string>;
     readonly revisions: ReadonlyMap<string, string>;
+    /** The commit every one of the revisions was read at, where one is known for them all. */
+    readonly headSha: string | undefined;
   }
+  type ReadFileRevisions = Pick<HeldFileRevisions, "revisions" | "headSha">;
   const heldFileRevisions = new Map<string, HeldFileRevisions>();
   const refreshingFileRevisions = new Set<string>();
 
@@ -126,11 +130,12 @@ const makeFileRevisions = (dependencies: FileRevisionsDependencies) => {
       }
       // The entry is only as fresh as its oldest revision: stamping it with `now` on a partial
       // answer would let an old revision ride past the point it should have been re-read.
-      const stamped = [...revisions.keys()].every((path) => answer.revisions.has(path))
-        ? at
-        : (carried?.at ?? at);
-      heldFileRevisions.set(key, { at: stamped, asked, revisions });
-      return revisions;
+      const whole = [...revisions.keys()].every((path) => answer.revisions.has(path));
+      const stamped = whole ? at : (carried?.at ?? at);
+      const answeredHead = answer.headSha ?? undefined;
+      const headSha = whole || carried?.headSha === answeredHead ? answeredHead : undefined;
+      heldFileRevisions.set(key, { at: stamped, asked, revisions, headSha });
+      return { revisions, headSha: answeredHead };
     });
 
   /** A held entry that covers every path asked for and is still worth answering from. */
@@ -150,7 +155,8 @@ const makeFileRevisions = (dependencies: FileRevisionsDependencies) => {
    * just stop reporting staleness). `held` answers from a stale value and refetches off the
    * critical path, since a badge a moment behind beats a page that won't paint until the host
    * answers; `fresh` is for the press itself, which must not store a revision the head already
-   * moved off.
+   * moved off. A press that names the commit it was made on is only answered from what is held
+   * when that was read at the same commit.
    */
   const fileRevisionsOf = (
     project: SupportedProject,
@@ -158,7 +164,8 @@ const makeFileRevisions = (dependencies: FileRevisionsDependencies) => {
     paths: ReadonlyArray<string>,
     operation: string,
     freshness: "held" | "fresh" = "held",
-  ): Effect.Effect<ReadonlyMap<string, string> | null, PullRequestError> => {
+    expectedHeadSha?: string,
+  ): Effect.Effect<ReadFileRevisions | null, PullRequestError> => {
     const read = project.api.getFileRevisions;
     if (read === undefined) return Effect.succeed(null);
     // Suspended, so a held answer costs the host nothing: a provider is free to do its work as
@@ -171,30 +178,35 @@ const makeFileRevisions = (dependencies: FileRevisionsDependencies) => {
         host: project.host,
         number: ref.number,
         paths,
+        ...(expectedHeadSha === undefined ? {} : { withHeadSha: true }),
       }).pipe(
         Effect.mapError(toPullRequestError(operation)),
         Effect.flatMap((answer) => recordFileRevisions(key, paths, answer)),
       );
     });
-    return Effect.flatMap(Clock.currentTimeMillis, (now) => {
-      const key = fileRevisionsKey(project, ref);
-      const held = heldFileRevisionsFor(key, paths, now);
-      if (held === null) return fetch;
-      if (now - held.at <= Duration.toMillis(FILE_REVISIONS_CACHE_TTL))
-        return Effect.succeed(held.revisions);
-      if (freshness === "fresh") return fetch;
-      if (refreshingFileRevisions.has(key)) return Effect.succeed(held.revisions);
-      // Its own fiber rather than a child: the caller has been answered and is gone before this
-      // lands. One at a time per change request, so a page of files costs one host read.
-      return Effect.sync(() => {
-        refreshingFileRevisions.add(key);
-        runFork(
-          Effect.ignore(fetch).pipe(
-            Effect.ensuring(Effect.sync(() => refreshingFileRevisions.delete(key))),
-          ),
-        );
-      }).pipe(Effect.as(held.revisions));
-    });
+    return Effect.flatMap(
+      Clock.currentTimeMillis,
+      (now): Effect.Effect<ReadFileRevisions, PullRequestError> => {
+        const key = fileRevisionsKey(project, ref);
+        const held = heldFileRevisionsFor(key, paths, now);
+        if (held === null) return fetch;
+        if (expectedHeadSha !== undefined && held.headSha !== expectedHeadSha) return fetch;
+        if (now - held.at <= Duration.toMillis(FILE_REVISIONS_CACHE_TTL))
+          return Effect.succeed(held);
+        if (freshness === "fresh") return fetch;
+        if (refreshingFileRevisions.has(key)) return Effect.succeed(held);
+        // Its own fiber rather than a child: the caller has been answered and is gone before this
+        // lands. One at a time per change request, so a page of files costs one host read.
+        return Effect.sync(() => {
+          refreshingFileRevisions.add(key);
+          runFork(
+            Effect.ignore(fetch).pipe(
+              Effect.ensuring(Effect.sync(() => refreshingFileRevisions.delete(key))),
+            ),
+          );
+        }).pipe(Effect.as(held));
+      },
+    );
   };
 
   return { fileRevisionsOf } as const;
@@ -234,9 +246,20 @@ export const make = (dependencies: Dependencies) => {
   const toFilesViewedStoreError = (operation: string) => (cause: unknown) =>
     new PullRequestOperationError({
       operation,
-      detail: "This environment could not reach its record of which files you have seen.",
+      detail: "This computer could not read which files you have seen. Try again.",
       cause,
     });
+
+  /** Says apart that the files changed since, which tells the reader's page to read them again. */
+  const toSetFilesViewedError = (error: PullRequestProviderError): PullRequestError =>
+    error.reason === "changed"
+      ? new PullRequestOperationError({
+          operation: "setFilesViewed",
+          detail: error.detail,
+          reason: "changed",
+          cause: error,
+        })
+      : toPullRequestError("setFilesViewed")(error);
 
   /**
    * The marks this environment keeps for a host that keeps none of its own. A file the head
@@ -257,7 +280,7 @@ export const make = (dependencies: Dependencies) => {
       if (marks.length === 0) return { files: [], truncated: held.truncated };
       // A host that won't say what its head has costs the marks their staleness (`fileRevisionsOf`
       // returns null), rather than costing the reader every tick they've made.
-      const revisions = yield* fileRevisionsOf(
+      const answer = yield* fileRevisionsOf(
         project,
         ref,
         marks.map((mark) => mark.path),
@@ -274,7 +297,7 @@ export const make = (dependencies: Dependencies) => {
         files: marks.map((mark) => {
           // A mark stamped with no baseline holds until the reader presses it again.
           if (mark.revision === null) return { path: mark.path, state: "viewed" as const };
-          const revision = revisions?.get(mark.path);
+          const revision = answer?.revisions.get(mark.path);
           // A deleted file is answered as the empty revision, matching its stamp, so it stays
           // cleared; a path the host had no answer for (`undefined`) also holds as cleared.
           return {
@@ -337,10 +360,17 @@ export const make = (dependencies: Dependencies) => {
       // Only the files being cleared need a revision. An unticked one is about to lose its row,
       // and what the head has of it changes nothing about deleting it.
       const cleared = input.files.filter((file) => file.viewed).map((file) => file.path);
-      const revisions =
+      const answer =
         cleared.length === 0
           ? null
-          : yield* fileRevisionsOf(project, input, cleared, "setFilesViewed", "fresh").pipe(
+          : yield* fileRevisionsOf(
+              project,
+              input,
+              cleared,
+              "setFilesViewed",
+              "fresh",
+              input.expectedHeadSha,
+            ).pipe(
               // A host that won't say what its head has costs the press its baseline, not the
               // press itself: the mark is stored with none and holds until pressed again.
               Effect.catch((error) =>
@@ -350,6 +380,12 @@ export const make = (dependencies: Dependencies) => {
                 }).pipe(Effect.as(null)),
               ),
             );
+      yield* requireUnmovedHead({
+        provider: project.api.kind,
+        operation: "setFilesViewed",
+        expected: input.expectedHeadSha,
+        current: answer?.headSha,
+      }).pipe(Effect.mapError(toSetFilesViewedError));
       const viewedAt = DateTime.formatIso(yield* DateTime.now);
       yield* filesViewedStore
         .set({
@@ -359,7 +395,7 @@ export const make = (dependencies: Dependencies) => {
           // out to have a version after all.
           files: input.files.map((file) => ({
             path: file.path,
-            revision: revisions?.get(file.path) ?? null,
+            revision: answer?.revisions.get(file.path) ?? null,
             viewed: file.viewed,
           })),
           viewedAt,
@@ -404,7 +440,8 @@ export const make = (dependencies: Dependencies) => {
             host: project.host,
             number: input.number,
             files: input.files,
-          }).pipe(Effect.mapError(toPullRequestError("setFilesViewed")));
+            expectedHeadSha: input.expectedHeadSha,
+          }).pipe(Effect.mapError(toSetFilesViewedError));
         }
         if (project.api.capabilities.viewedFiles === "environment") {
           return inFilesViewedOrder(

@@ -21,7 +21,7 @@ export {
 
 const readEnvironmentUrl = (environmentId: EnvironmentId): URL => {
   const connection = readPreparedConnection(environmentId);
-  if (!connection) throw new Error(`Environment ${environmentId} is not connected.`);
+  if (!connection) throw new Error("This computer is not connected.");
   return new URL(connection.httpBaseUrl);
 };
 
@@ -33,9 +33,7 @@ const resolveEnvironmentPortTarget = (
   sourceUrl?: URL,
 ): PreviewUrlResolution => {
   if (!isPrivateNetworkHost(environmentUrl.hostname)) {
-    throw new Error(
-      "This environment port needs the planned authenticated preview gateway; its server address is not directly private-network reachable.",
-    );
+    throw new Error("This page runs on a computer that cannot be reached directly from here.");
   }
   const protocol = target.protocol ?? "http";
   const path = target.path?.startsWith("/") ? target.path : `/${target.path ?? ""}`;

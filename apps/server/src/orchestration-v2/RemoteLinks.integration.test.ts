@@ -21,11 +21,14 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Statement from "effect/sql/Statement";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as LinkEditJournal from "../link/LinkEditJournal.ts";
 import { LinkFolderReader, layer as linkFolderReader } from "../workspace/LinkFolderReader.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -368,6 +371,135 @@ live("refuses oversized and over-rate messages and delivers a replayed one once"
   }),
 );
 
+live("other words under a used key go out as a message of their own", (fixture) =>
+  Effect.gen(function* () {
+    const { create, hostLink, remote } = yield* actions(fixture.cwd);
+    yield* create(ids.a);
+    const linkId = yield* hostLink(ids.a);
+    const send = (text: string) => remote.send({ threadId: ids.a, linkId, text, key: "msg-1" });
+    const first = yield* send("The build is red.");
+    assert.equal((yield* send("The build is red.")).frameId, first.frameId);
+    // The other computer drops a frame id it has already seen.
+    assert.notEqual((yield* send("The build is green again.")).frameId, first.frameId);
+  }),
+);
+
+live("a message that comes again after a crash is in the chat once", (fixture) =>
+  Effect.gen(function* () {
+    const { orchestrator, create, hostLink, msg, remote } = yield* actions(fixture.cwd);
+    yield* create(ids.a);
+    const linkId = yield* hostLink(ids.a);
+    const texts = Effect.map(orchestrator.getThreadProjection(ids.a), ({ messages }) =>
+      messages.map((message) => message.text),
+    );
+    yield* remote.received(linkId, msg("first", "Do this once."));
+    // Killed after the chat had it and before the link remembered that; the sender sends it again.
+    yield* fixture.transport.changeState(linkId, () => ({ seen: [] }));
+    assert.equal(yield* remote.received(linkId, msg("first", "Do this once.")), "delivered");
+    assert.deepEqual(yield* texts, ["Do this once."]);
+    yield* remote.received(linkId, msg("second", "And this."));
+    assert.deepEqual(yield* texts, ["Do this once.", "And this."]);
+
+    // The same for one the owner had to deliver.
+    const command = (action: "list-held" | "deliver-held", heldId = "") =>
+      remote.command({
+        action,
+        commandId: CommandId.make(action),
+        threadId: ids.a,
+        linkId,
+        heldId,
+      });
+    yield* remote.command({
+      action: "set-policy",
+      commandId: CommandId.make("hold"),
+      threadId: ids.a,
+      linkId,
+      incoming: "hold",
+    });
+    yield* remote.received(linkId, msg("held", "Once too."));
+    // Killed before the link remembered it as held: the sender sends it again.
+    yield* fixture.transport.changeState(linkId, () => ({ seen: [] }));
+    assert.equal(yield* remote.received(linkId, msg("held", "Once too.")), "held");
+    const { held } = yield* command("list-held");
+    assert.lengthOf(held!, 1);
+    yield* command("deliver-held", held![0]!.heldId);
+    yield* fixture.transport.changeState(linkId, () => ({ held: held! }));
+    yield* command("deliver-held", held![0]!.heldId);
+    assert.deepEqual(yield* texts, ["Do this once.", "And this.", "Once too."]);
+  }),
+);
+
+live("a pasted invite that gets no answer holds up no other link", (fixture) =>
+  Effect.gen(function* () {
+    const { create, hostLink, msg, remote, remoteLinkOf } = yield* actions(fixture.cwd);
+    yield* create(ids.a);
+    yield* create(ids.b);
+    const linkId = yield* hostLink(ids.a);
+    const asked = yield* Deferred.make<void>();
+    const answered = yield* Deferred.make<void>();
+    yield* fixture.transport.setSlowRedeem(
+      Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(answered))),
+    );
+    const paste = (commandId: string) =>
+      remote.command({
+        action: "paste-invite",
+        commandId: CommandId.make(commandId),
+        threadId: ids.b,
+        inviteUrl: "https://host.example.test/link#v=1&s=slow",
+        audience: "own",
+      });
+    const first = yield* Effect.forkChild(paste("slow"));
+    const again = yield* Effect.forkChild(paste("slow"));
+    yield* Deferred.await(asked);
+    // Both ways over the link that works, while the other computer keeps the paste waiting.
+    assert.equal(yield* remote.received(linkId, msg("meanwhile")), "delivered");
+    yield* remote.send({ threadId: ids.a, linkId, text: "Still here.", key: "meanwhile" });
+    yield* Deferred.succeed(answered, undefined);
+    const pasted = yield* Fiber.join(first);
+    assert.equal((yield* remoteLinkOf(ids.b, pasted.linkId!))?.remote?.state, "pending");
+    // A retry of the same paste gets the first one's answer; the invite was redeemed once.
+    assert.deepEqual(yield* Fiber.join(again), pasted);
+    assert.lengthOf(
+      (yield* Ref.get(fixture.transport.calls)).filter((call) => call.startsWith("paste-invite:")),
+      1,
+    );
+  }),
+);
+
+it.effect("a connection that is back within seconds never shows the other computer offline", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup;
+    yield* Effect.gen(function* () {
+      const { create, hostLink, orchestrator, remote } = yield* actions(fixture.cwd);
+      yield* create(ids.a);
+      const linkId = yield* hostLink(ids.a);
+      const start = yield* (yield* EventSink.EventSinkV2).latestSequence();
+      yield* remote.connection(linkId, false);
+      yield* TestClock.adjust("2 seconds");
+      yield* remote.connection(linkId, true);
+      yield* TestClock.adjust("1 minute");
+      const left = DateTime.formatIso(yield* DateTime.now);
+      yield* remote.connection(linkId, false);
+      yield* TestClock.adjust("5 seconds");
+      // The first the chat hears of any of this is the absence that lasted, from its start.
+      const heard = yield* orchestrator
+        .streamStoredEventsFrom({
+          threadId: ids.a,
+          afterSequence: start,
+          eventType: "thread.metadata-updated",
+        })
+        .pipe(Stream.take(1), Stream.runCollect);
+      const [event] = [...heard].map((stored) => stored.event);
+      assert.equal(
+        event?.type === "thread.metadata-updated"
+          ? event.payload.threadLinks?.[0]?.remote?.offlineSince
+          : undefined,
+        left,
+      );
+    }).pipe(Effect.provide(fixture.runtime()));
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, linksOn))),
+);
+
 live(
   "holds a message until Deliver, and Discard leaves nothing in provider input",
   (fixture) =>
@@ -504,7 +636,7 @@ live("require on: delivery stops both ways and the link ends with a row", (fixtu
     assert.deepEqual(yield* Ref.get(fixture.transport.ends), [{ linkId, reason: "encryption" }]);
     assert.include(
       projection.turnItems.flatMap((item) => (item.type === "system_notice" ? [item.message] : [])),
-      "Link with “Bob's chat” ended: this Mac now requires end-to-end encryption",
+      "Link with “Bob's chat” ended: this computer now requires end-to-end encryption",
     );
     // Turning require off revives nothing.
     yield* Ref.set(fixture.transport.require, "off");
@@ -607,6 +739,35 @@ live(
       yield* remote.received(linkId, facts(2, "Old name"));
       assert.equal((yield* remoteLinkOf(ids.a, linkId))?.remote?.peerName, "Bob's renamed chat");
     }),
+);
+
+live("telling the other side whether a chat works reads no finished runs", (fixture) =>
+  Effect.gen(function* () {
+    // Every start and end of a run says so to the other computer. Reading all runs of the chat for
+    // it took 72 ms of the server's main thread in a chat with 3,000 runs.
+    const { create, hostLink, remote } = yield* actions(fixture.cwd);
+    yield* create(ids.a);
+    const linkId = yield* hostLink(ids.a);
+    const reads: string[] = [];
+    const record: Statement.Transformer = (statement) =>
+      Effect.sync(() => {
+        const [text] = statement.compile();
+        if (/FROM orchestration_v2_projection_runs/u.test(text)) reads.push(text);
+        return statement;
+      });
+    yield* remote
+      .command({
+        action: "set-policy",
+        commandId: CommandId.make("policy-for-facts"),
+        threadId: ids.a,
+        linkId,
+        folder: "off",
+      })
+      .pipe(Effect.provideService(Statement.CurrentTransformer, record));
+    yield* fixture.transport.awaitFrame(linkId, "facts", 2);
+    assert.isNotEmpty(reads);
+    for (const text of reads) assert.include(text, "AND status IN (");
+  }),
 );
 
 live(

@@ -222,9 +222,11 @@ export function resolveSnoozePresets(now: Date): ReadonlyArray<SnoozePreset> {
 }
 
 /**
- * Compact "wakes in" label for snoozed rows: "2h", "18h", "3d". Minutes
- * round up so a snooze never reads "0m" while still hidden. Shared by web
- * and mobile so the same wake time never reads differently per client.
+ * Compact "wakes in" label for snoozed rows: "2h", "18h", "3d". Minutes and
+ * hours round up so a snooze never reads "0m" while still hidden, but a list
+ * clock up to a minute behind never adds an hour; days go to the nearest, so
+ * this time tomorrow is never "2d". Shared by web and mobile so the same wake
+ * time never reads differently per client.
  */
 export function snoozeWakeLabel(snoozedUntil: string, options: { readonly now: string }): string {
   const wakeMs = Date.parse(snoozedUntil);
@@ -232,9 +234,10 @@ export function snoozeWakeLabel(snoozedUntil: string, options: { readonly now: s
   if (Number.isNaN(wakeMs) || Number.isNaN(nowMs)) return "now";
   const remainingMs = wakeMs - nowMs;
   if (remainingMs <= 0) return "now";
-  if (remainingMs < HOUR_MS) return `${Math.max(1, Math.ceil(remainingMs / 60_000))}m`;
-  if (remainingMs < DAY_MS) return `${Math.ceil(remainingMs / HOUR_MS)}h`;
-  return `${Math.ceil(remainingMs / DAY_MS)}d`;
+  const minutes = remainingMs / 60_000;
+  if (minutes <= 59) return `${Math.ceil(minutes)}m`;
+  if (remainingMs < DAY_MS) return `${Math.ceil(Math.floor(minutes) / 60)}h`;
+  return `${Math.round(remainingMs / DAY_MS)}d`;
 }
 
 export type CustomSnoozeInput =

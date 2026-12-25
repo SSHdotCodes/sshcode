@@ -60,6 +60,7 @@ describe("async attachment references", () => {
         return insertAttachmentReferencesForDraft({
           target: targetA,
           liveAttachmentTargetKey: liveTargetKey,
+          livePrompt: promptRef.current,
           references: [imageContextReference(compressed)],
           insertReferences,
         });
@@ -105,6 +106,7 @@ describe("async attachment references", () => {
     insertAttachmentReferencesForDraft({
       target: edit,
       liveAttachmentTargetKey: composerTargetKey(other),
+      livePrompt: "other edit",
       references: [imageContextReference(image)],
       insertReferences: liveInsert,
     });

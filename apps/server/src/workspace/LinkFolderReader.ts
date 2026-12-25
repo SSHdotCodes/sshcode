@@ -83,6 +83,8 @@ const CONFIG_BYTES = 128 * 1024;
 const REPOSITORY_COMMAND_KEYS =
   "^(core\\.hookspath|filter\\..*\\.(clean|smudge|process)|diff\\..*\\.textconv|merge\\..*\\.driver|include\\.path|includeif\\..*\\.path)$";
 const MAX_COMMAND_PATHS = 1024;
+/** A named file is refused only by a Git listing younger than this. */
+const REFUSAL_LISTING_MS = 3_000;
 
 const refuse = (code: LinkFileErrorCode) => Effect.fail(new LinkFolderError({ code }));
 const DENIED = () => new LinkFolderError({ code: "denied" });
@@ -538,6 +540,15 @@ const clipChars = (line: string, max: number) => {
   const clipped = line.slice(0, max);
   // Never end on half a surrogate pair.
   return /[\ud800-\udbff]$/.test(clipped) ? clipped.slice(0, -1) : clipped;
+};
+
+/** At most `max` characters of a line that hold the hit at `index`, with some words before it. */
+const clipAround = (line: string, index: number, length: number, max: number) => {
+  let start = index + length <= max ? 0 : Math.max(0, index - 60);
+  if (start === 0) return clipChars(line, max);
+  // Never start on half a surrogate pair.
+  if (/^[\udc00-\udfff]/.test(line.slice(start, start + 1))) start += 1;
+  return `…${clipChars(line.slice(start), max - 1)}`;
 };
 
 /** The longest prefix whose raw UTF-8 and JSON-encoded sizes stay within both bounds. */
@@ -1346,7 +1357,11 @@ export const make = Effect.fn("LinkFolderReader.make")(function* (
       return { requested, target, memo };
     });
 
-  const writeLocked = (input: WriteInput, state: FolderState, restoreMode?: number) =>
+  const writeLocked = (
+    input: WriteInput,
+    state: FolderState,
+    restoring?: { readonly mode: number | undefined },
+  ) =>
     Effect.gen(function* () {
       const args = yield* decodeArgs(input.args, decodeWriteArgs);
       if (
@@ -1355,23 +1370,30 @@ export const make = Effect.fn("LinkFolderReader.make")(function* (
       ) {
         return yield* refuse("too_large");
       }
-      const bytes = args.content === undefined ? null : Buffer.from(args.content, "utf8");
-      if (bytes !== null && args.content !== bytes.toString("utf8"))
-        return yield* refuse("invalid");
-      if (bytes?.includes(0)) return yield* refuse("binary");
+      const sent = args.content === undefined ? null : Buffer.from(args.content, "utf8");
+      if (sent !== null && args.content !== sent.toString("utf8")) return yield* refuse("invalid");
+      if (sent?.includes(0)) return yield* refuse("binary");
       const authorize = input.authorize ?? Effect.succeed(true);
       if (!(yield* authorize)) return yield* refuse("policy");
       const { requested, target, memo } = yield* prepareWrite(input, state, args.path);
       if (args.baseVersion === null && target.file !== undefined) return yield* refuse("conflict");
       const before = yield* currentText(target.file);
       if (before.version !== args.baseVersion) return yield* refuse("conflict");
+      // `read` gives the text without the file's byte-order mark, so a rewrite cannot send it back.
+      const bytes =
+        sent !== null &&
+        restoring === undefined &&
+        before.text?.startsWith("\uFEFF") &&
+        !args.content?.startsWith("\uFEFF")
+          ? Buffer.from(`\uFEFF${args.content}`, "utf8")
+          : sent;
       const edit: LinkFolderEdit = {
         path: target.realSegments.join("/"),
         before: before.text,
         ...(target.file === undefined
           ? {}
           : { beforeMode: Number(target.file.stats.mode & 0o777n) }),
-        after: args.content ?? null,
+        after: bytes === null ? null : bytes.toString("utf8"),
         version: bytes === null ? null : versionOf(bytes),
       };
       const at = yield* Clock.currentTimeMillis;
@@ -1428,7 +1450,7 @@ export const make = Effect.fn("LinkFolderReader.make")(function* (
           yield* commitWrite(
             target.path,
             bytes,
-            (edit.beforeMode ?? restoreMode ?? 0o644) & 0o777,
+            (edit.beforeMode ?? restoring?.mode ?? 0o644) & 0o777,
             target.file !== undefined,
             verify,
             input.tempId !== undefined && TEMP_ID.test(input.tempId)
@@ -1540,7 +1562,7 @@ export const make = Effect.fn("LinkFolderReader.make")(function* (
                 afterCommit: (restored) => input.afterCommit(index, restored),
               },
               state,
-              edit.beforeMode,
+              { mode: edit.beforeMode },
             );
           }
           return [];
@@ -1594,11 +1616,38 @@ export const make = Effect.fn("LinkFolderReader.make")(function* (
       return checked;
     });
 
+  /**
+   * Lists the repositories on a refused path again when their listing is not from just now: the
+   * file may have been made since, and its path sent over the link. False when nothing was old.
+   * Git runs for an absent path too, so the time taken does not tell it from an ignored one.
+   */
+  const listAgain = (state: FolderState, root: string, segments: ReadonlyArray<string>) =>
+    Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis;
+      let old = false;
+      for (const entry of state.repos.values()) {
+        if (now - entry.at < REFUSAL_LISTING_MS) continue;
+        entry.stale = true;
+        old = true;
+      }
+      if (!old) return false;
+      const chain = yield* repositoryChain(makeMemo(), root, segments, "file");
+      if (chain !== "error") for (const repo of chain) yield* evaluateRepo(state, repo);
+      return true;
+    });
+
   const read: LinkFolderReaderShape["read"] = (input) =>
     Effect.gen(function* () {
       const args = yield* decodeArgs(input.args, decodeReadArgs);
       const { root, segments, state, memo } = yield* begin(input, args.path, false);
-      const checked = yield* check(state, memo, root, segments, "file", input.extraSecretPatterns);
+      const extra = input.extraSecretPatterns;
+      const checked = yield* check(state, memo, root, segments, "file", extra).pipe(
+        Effect.catch((refused) =>
+          Effect.flatMap(listAgain(state, root, segments), (listed) =>
+            listed ? check(state, makeMemo(), root, segments, "file", extra) : Effect.fail(refused),
+          ),
+        ),
+      );
       const bytes = yield* openChecked(checked);
       const text = decodeText(bytes);
       if (text === null) return yield* refuse("binary");
@@ -1725,11 +1774,12 @@ export const make = Effect.fn("LinkFolderReader.make")(function* (
             if (index > 0 && index % LINE_DEADLINE_STRIDE === 0 && (yield* overtime)) return true;
             const line = (lines[index] ?? "").replace(/\r$/, "");
             const haystack = args.caseSensitive ? line : line.toLowerCase();
-            if (!haystack.includes(needle)) continue;
+            const hit = haystack.indexOf(needle);
+            if (hit === -1) continue;
             const match = {
               path: checked.value.realSegments.join("/"),
               line: index + 1,
-              text: clipChars(line, LINK_LIMITS.searchLineChars),
+              text: clipAround(line, hit, needle.length, LINK_LIMITS.searchLineChars),
             };
             const matchBytes = jsonBytes(match) + 1;
             if (

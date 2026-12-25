@@ -41,6 +41,6 @@ export class NotesError extends Schema.TaggedError<NotesError>()("NotesError", {
   cause: Schema.Defect(),
 }) {
   override get message(): string {
-    return `Could not ${this.operation} notes.`;
+    return `The notes could not be ${this.operation === "write" ? "saved" : "read"}. Try again.`;
   }
 }

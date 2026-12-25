@@ -51,11 +51,7 @@ export class DesktopEnvironmentBootstrapIncompleteError extends Schema.TaggedErr
   },
 ) {
   override get message(): string {
-    const missing = [
-      ...(this.hasHttpBaseUrl ? [] : ["httpBaseUrl"]),
-      ...(this.hasWsBaseUrl ? [] : ["wsBaseUrl"]),
-    ];
-    return `Desktop bootstrap is missing ${missing.join(" and ")} for the local environment.`;
+    return "The app started without the address of SSHCode on this computer. Quit SSHCode and open it again.";
   }
 }
 
@@ -64,7 +60,7 @@ export class PrimaryEnvironmentDisabledError extends Schema.TaggedError<PrimaryE
   {},
 ) {
   override get message(): string {
-    return "The local environment is disabled.";
+    return "SSHCode is turned off on this computer. Turn it on in Settings › Connections.";
   }
 }
 

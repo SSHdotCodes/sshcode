@@ -521,6 +521,34 @@ export function resolveT3McpToolId(toolName: string | null | undefined): string 
 
 export const T3_MCP_DISPATCH_TOOL = "t3_tool";
 
+/** Other names for `input`, which a model fills in from another program's dispatcher. */
+const DISPATCH_INPUT_NAMES = new Set(["arguments", "args", "params", "parameters"]);
+
+/**
+ * What a `t3_tool` call asks for. With the input under another name, or the tool's own fields
+ * beside `name`, the tool is to run: answered with its schema instead, a model sends it all again.
+ */
+export function readT3McpDispatch(
+  value: unknown,
+): { readonly name: string; readonly input?: unknown } | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const { name, input, ...rest } = value as Record<string, unknown>;
+  if (typeof name !== "string") return undefined;
+  const [only, ...more] = Object.keys(rest);
+  const meant =
+    input ??
+    (only === undefined
+      ? undefined
+      : more.length === 0 && DISPATCH_INPUT_NAMES.has(only)
+        ? rest[only]
+        : rest);
+  return {
+    // Some programs list the tools as `mcp__t3-code__<name>`.
+    name: resolveT3McpToolId(name) ?? name,
+    ...(meant === undefined || meant === null ? {} : { input: meant }),
+  };
+}
+
 /** Recover a deferred call's canonical identity for provider timeline events. */
 export function resolveT3McpDispatch(toolName: string | undefined, value: unknown) {
   if (resolveT3McpToolId(toolName) !== T3_MCP_DISPATCH_TOOL) return undefined;
@@ -531,14 +559,10 @@ export function resolveT3McpDispatch(toolName: string | undefined, value: unknow
       return undefined;
     }
   }
-  const args =
-    typeof value === "object" && value !== null && !Array.isArray(value)
-      ? (value as Record<string, unknown>)
-      : undefined;
-  const tool = args?.name;
-  if (typeof tool !== "string" || tool === T3_MCP_DISPATCH_TOOL || !T3_MCP_TOOL_NAMES.has(tool))
+  const call = readT3McpDispatch(value);
+  if (call === undefined || call.name === T3_MCP_DISPATCH_TOOL || !T3_MCP_TOOL_NAMES.has(call.name))
     return undefined;
-  const input = args?.input;
+  const { name: tool, input } = call;
   if (input !== undefined && (typeof input !== "object" || input === null || Array.isArray(input)))
     return undefined;
   return { tool, input: (input ?? {}) as Record<string, unknown>, lookup: input === undefined };

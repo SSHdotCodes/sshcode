@@ -173,11 +173,11 @@ const formatWslShellTransportFailureReason = (
 ): string | null => {
   switch (failure) {
     case "timeout":
-      return `WSL backend preflight timed out while probing for ${subject}. WSL may be slow to start; retry, or check that the distro is healthy.`;
+      return `WSL backend preflight timed out while probing for ${subject}. WSL may be slow to start. Try again, or check that the distro is healthy.`;
     case "spawn":
       return `WSL backend preflight could not start wsl.exe to probe for ${subject}. Check that WSL is installed and the distro is accessible.`;
     case "process":
-      return `WSL backend preflight lost communication with wsl.exe while probing for ${subject}. Retry, or check that the distro is healthy.`;
+      return `WSL backend preflight lost communication with wsl.exe while probing for ${subject}. Try again, or check that the distro is healthy.`;
     case null:
       return null;
   }
@@ -667,7 +667,7 @@ export const formatMissingToolsReason = (
     );
   }
 
-  return `WSL distro is missing required tools: ${issues.join(", ")}. Install ${remediations.join(" and ")}, then retry.`;
+  return `WSL distro is missing required tools: ${issues.join(", ")}. Install ${remediations.join(" and ")}, then try again.`;
 };
 
 const probeWslRuntimeImpl = (
@@ -694,14 +694,14 @@ const probeWslRuntimeImpl = (
       const trimmedTail = probe.stderr.trim().slice(-500);
       return {
         ok: false,
-        reason: `${linuxAppRoot}/sshcode --version failed (exit ${probe.exitCode})${trimmedTail ? `: ${trimmedTail}` : ""}`,
+        reason: `SSHCode was installed in WSL, but it did not start (code ${probe.exitCode})${trimmedTail ? `: ${trimmedTail}` : ""}`,
       } as const;
     }
     const resolvedPath = parseResolvedPath(probe.stdout);
     if (resolvedPath === null) {
       return {
         ok: false,
-        reason: "WSL login-shell PATH could not be resolved during backend preflight.",
+        reason: "The PATH of the WSL distro could not be read. Check that its shell starts.",
       } as const;
     }
     return { ok: true, resolvedPath } as const;
@@ -766,7 +766,7 @@ const ensureNodePtyImpl = (
     if (resolvedPath === null) {
       return {
         ok: false,
-        reason: "WSL login-shell PATH could not be resolved during backend preflight.",
+        reason: "The PATH of the WSL distro could not be read. Check that its shell starts.",
         fatal: true,
       } as const;
     }
@@ -781,7 +781,7 @@ const ensureNodePtyImpl = (
       return {
         ok: false,
         reason:
-          'WSL server dependencies could not be loaded (for example "node-pty"). The native packages the server needs are not unpacked where the WSL distro\'s Node can read them — this is a packaging problem with this build. Please report it.',
+          "This build of SSHCode misses parts that WSL needs, such as node-pty. Please report it.",
         fatal: true,
       } as const;
     }
@@ -796,7 +796,7 @@ const ensureNodePtyImpl = (
         const range = options.nodeEngineRange.trim();
         return {
           ok: false,
-          reason: `WSL Node.js ${rawVersion} does not satisfy the server's required engine range (${range}). Install a compatible version, and restart the desktop app.`,
+          reason: `Node.js ${rawVersion} in WSL does not fit SSHCode, which needs ${range}. Install a fitting version, then restart SSHCode.`,
           fatal: true,
         } as const;
       }
@@ -852,7 +852,7 @@ const ensureNodePtyImpl = (
         ok: false,
         reason:
           nodeOnlyReason ??
-          "The bundled WSL backend binary (node-pty) could not be loaded in this distro. This usually means an unsupported CPU architecture or incompatible system libraries (glibc). Use a glibc-based x64/arm64 WSL distro such as Ubuntu; if you already are, please report this with your distro and the output of `uname -m`.",
+          "A part of SSHCode (node-pty) does not run in this distro. Use a 64-bit one with glibc, such as Ubuntu. If you already do, please report this with its name and the output of `uname -m`.",
         fatal: true,
       } as const;
     }
@@ -885,7 +885,7 @@ const ensureNodePtyImpl = (
     const trimmedTail = `${build.stdout}${build.stderr}`.trim().slice(-500);
     return {
       ok: false,
-      reason: `node-pty Linux build failed (exit ${build.exitCode}): ${trimmedTail || "no stderr captured"}`,
+      reason: `A part of SSHCode (node-pty) could not be built in WSL (code ${build.exitCode}): ${trimmedTail || "it gave no reason"}`,
       fatal: true,
     } as const;
   });
@@ -902,7 +902,7 @@ const prepareWslRuntimeImpl = Effect.fn("desktop.wsl.prepareRuntimeImpl")(functi
   if (Option.isNone(linuxArchivePath)) {
     return {
       ok: false,
-      reason: `wslpath conversion failed for ${archive.windowsPath}`,
+      reason: `WSL could not open ${archive.windowsPath}.`,
     } as const;
   }
 
@@ -917,15 +917,15 @@ const prepareWslRuntimeImpl = Effect.fn("desktop.wsl.prepareRuntimeImpl")(functi
       ok: false,
       reason:
         install.transportFailure === "timeout"
-          ? "WSL runtime installation timed out. Check that the distro has free disk space, then retry."
-          : "WSL runtime installation lost communication with wsl.exe. Retry, or check that the distro is healthy.",
+          ? "Installing SSHCode in WSL took too long. Check that the distro has free disk space, then try again."
+          : "The connection to WSL was lost while SSHCode was installed. Try again, or check that the distro is healthy.",
     } as const;
   }
   if (install.exitCode !== 0) {
     const trimmedTail = `${install.stdout}${install.stderr}`.trim().slice(-500);
     return {
       ok: false,
-      reason: `WSL runtime installation failed (exit ${install.exitCode}): ${trimmedTail || "no stderr captured"}`,
+      reason: `SSHCode could not be installed in WSL (code ${install.exitCode}): ${trimmedTail || "it gave no reason"}`,
     } as const;
   }
 
@@ -933,7 +933,7 @@ const prepareWslRuntimeImpl = Effect.fn("desktop.wsl.prepareRuntimeImpl")(functi
   return linuxAppRoot === null
     ? {
         ok: false,
-        reason: "WSL runtime installation completed without reporting its cache path.",
+        reason: "SSHCode was installed in WSL, but its folder was not found. Try again.",
       }
     : { ok: true, linuxAppRoot };
 });
@@ -999,7 +999,7 @@ export const probeWslDistros: Effect.Effect<
     const exitCode = yield* handle.exitCode;
     if ((exitCode as unknown as number) !== 0) {
       return yield* new DesktopWslDistroListError({
-        reason: `wsl.exe --list --verbose exited with code ${String(exitCode)}`,
+        reason: `WSL stopped with an error (code ${String(exitCode)}). Run \`wsl --list --verbose\` to see why.`,
       });
     }
     return parseWslDistroList(Buffer.from(concatChunks(stdoutBytes)));
@@ -1009,7 +1009,7 @@ export const probeWslDistros: Effect.Effect<
     isDesktopWslDistroListError(error)
       ? error
       : new DesktopWslDistroListError({
-          reason: `Failed to run wsl.exe --list --verbose: ${error.message}`,
+          reason: `WSL could not be started: ${error.message}`,
         }),
   ),
   Effect.timeoutOption(LIST_TIMEOUT),
@@ -1017,7 +1017,7 @@ export const probeWslDistros: Effect.Effect<
     Option.match({
       onNone: () =>
         new DesktopWslDistroListError({
-          reason: "wsl.exe --list --verbose timed out",
+          reason: "WSL took too long to answer. Try again.",
         }),
       onSome: Effect.succeed,
     }),

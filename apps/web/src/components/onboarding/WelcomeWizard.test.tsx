@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   projects: [] as Array<{ id: string; environmentId: string; workspaceRoot: string }>,
 }));
 vi.mock("../../state/session", () => ({
+  useOwnerActionsRefused: () => false,
   useEnvironmentScope: () => true,
   useEnvironmentsWithScope: (environments: Array<{ environmentId: string }>) =>
     new Set(environments.map((entry) => entry.environmentId)),

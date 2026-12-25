@@ -5,10 +5,13 @@ import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
+import { presentThreadShell } from "@t3tools/client-runtime/state/models";
+import { presentSessionBox } from "@t3tools/client-runtime/state/session-boxes";
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import type { SQLiteDatabase } from "expo-sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
+import { v2ThreadShell } from "../../../../../packages/client-runtime/src/state/orchestrationV2TestFixtures";
 import {
   flushBootSnapshotSync,
   resetBootSnapshotMemoryCacheForTests,
@@ -116,6 +119,49 @@ describe("home-boot-snapshot", () => {
     expect(hydrated?.settlementEnvironmentIds.has(envId)).toBe(true);
     expect(readHomeBootFirstScreenSync(homeFirstScreenFilterKey("other", ""))).toBeNull();
   });
+
+  it("draws a chat on the first frame as the full list does a moment later", () => {
+    const thread = presentThreadShell("env-1" as EnvironmentId, {
+      ...v2ThreadShell,
+      replyPreview: "Two of the three tests pass now.",
+      replyAttention: "decision",
+      latestRequest: "Now fix the third",
+      boxName: "Login tests",
+      boxFace: "topic-training-3",
+      latestVisibleMessage: null,
+    });
+    const capture = (shown: EnvironmentThreadShell) =>
+      captureHomeFirstScreenSnapshot({
+        filterKey: homeFirstScreenFilterKey(null, ""),
+        items: [
+          { type: "v2-thread", key: "row", item: { thread: shown, pinned: false } },
+        ] as unknown as ReadonlyArray<ThreadListV2ListItem>,
+        projectByKey: new Map(),
+        settlementEnvironmentIds: new Set(),
+        snoozeEnvironmentIds: new Set(),
+        pinningEnvironmentIds: new Set(),
+      });
+    updateBootSnapshot({ homeFirstScreen: capture(thread) });
+    flushBootSnapshotSync();
+    resetBootSnapshotMemoryCacheForTests();
+    resetHomeBootFirstScreenCacheForTests();
+
+    const saved = readHomeBootFirstScreenSync(homeFirstScreenFilterKey(null, ""))!.threads[0]!;
+    const context = { now: Date.parse(thread.updatedAt), unseen: false };
+    expect(presentSessionBox(saved, context)).toEqual(presentSessionBox(thread, context));
+    expect(saved.source).toEqual({
+      replyPreview: "Two of the three tests pass now.",
+      replyAttention: "decision",
+      latestRequest: "Now fix the third",
+      boxName: "Login tests",
+      boxFace: "topic-training-3",
+    });
+    // The reply line can arrive after the chat's last change, and is saved then too.
+    const later = { ...thread, source: { ...thread.source, replyPreview: "All pass." } };
+    expect(homeFirstScreenSignature(capture(later))).not.toBe(
+      homeFirstScreenSignature(capture(thread)),
+    );
+  });
 });
 
 it("keeps a second computer's pins and projects until that computer is ready", () => {
@@ -134,9 +180,9 @@ it("keeps a second computer's pins and projects until that computer is ready", (
   const first = restorePendingHomeRows(current, saved, waiting);
   expect(first).toEqual([...current, saved[1]]);
   expect(first[1]).toBe(current[1]);
-  expect(restorePendingHomeCapabilities(new Set([mac]), new Set([workstation, removed]), waiting)).toEqual(
-    new Set([mac, workstation]),
-  );
+  expect(
+    restorePendingHomeCapabilities(new Set([mac]), new Set([workstation, removed]), waiting),
+  ).toEqual(new Set([mac, workstation]));
   expect(restorePendingHomeRows(current, saved, new Set())).toBe(current);
   expect(restorePendingHomeRows([saved[1]!], saved, new Set([mac]))).toEqual([saved[1], saved[0]]);
 });

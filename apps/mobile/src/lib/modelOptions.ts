@@ -94,12 +94,17 @@ export function providerDisplayLabel(provider: {
   );
 }
 
+/** What these checks read of a computer. An account's last check time is not part of it. */
+type ConfigInUse = Pick<T3ServerConfig, "settings"> & {
+  readonly providers: ReadonlyArray<Omit<T3ServerConfig["providers"][number], "checkedAt">>;
+};
+
 /**
  * Whether the project has explicitly turned this instance off, as opposed
  * to it merely being disabled or unreachable at the machine level.
  */
 function isProjectDisabledOverride(
-  config: T3ServerConfig | null | undefined,
+  config: ConfigInUse | null | undefined,
   instanceId: ModelSelection["instanceId"],
   projectId: ProjectId | null,
 ): boolean {
@@ -120,7 +125,7 @@ function isProjectDisabledOverride(
  * another project's keep-alive left it up.
  */
 function isDisabledForProject(
-  config: T3ServerConfig | null | undefined,
+  config: ConfigInUse | null | undefined,
   provider:
     | { readonly instanceId: ModelSelection["instanceId"]; readonly enabled: boolean }
     | undefined,
@@ -168,7 +173,7 @@ function normalizeSelectionOptions(
  * off. Pass `null` explicitly outside a project's scope.
  */
 export function isModelSelectionUnavailable(
-  config: T3ServerConfig | null | undefined,
+  config: ConfigInUse | null | undefined,
   selection: ModelSelection | null | undefined,
   projectId: ProjectId | null,
 ): boolean {

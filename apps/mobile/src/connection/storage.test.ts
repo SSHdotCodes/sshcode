@@ -48,6 +48,30 @@ describe("mobile connection catalog storage", () => {
     }),
   );
 
+  it.effect("keeps the other computers when one saved entry can't be read", () =>
+    Effect.gen(function* () {
+      const saved = {
+        schemaVersion: 1,
+        targets: [
+          { _tag: "RelayConnectionTarget", environmentId: "environment-1", label: "Mac" },
+          { _tag: "FromANewerVersion", environmentId: "environment-2", label: "Other" },
+        ],
+        profiles: [],
+        credentials: [],
+        remoteDpopTokens: [],
+        disabledEnvironmentIds: [],
+      };
+      const memory = makeStorage({ [CONNECTION_CATALOG_KEY]: JSON.stringify(saved) });
+      const catalog = yield* make().pipe(
+        Effect.provideService(MobileSecureStorage.MobileSecureStorage, memory.storage),
+      );
+
+      expect((yield* catalog.read).targets.map((target) => target.label)).toEqual(["Mac"]);
+      expect(memory.deleted).toEqual([]);
+      expect(memory.values.get(CONNECTION_CATALOG_KEY)).toBe(JSON.stringify(saved));
+    }),
+  );
+
   it.effect("replaces and removes a corrupt legacy catalog", () =>
     Effect.gen(function* () {
       const memory = makeStorage({
@@ -93,5 +117,46 @@ describe("mobile connection catalog storage", () => {
       expect(memory.values.has(CONNECTION_CATALOG_KEY)).toBe(true);
       expect(memory.values.has(LEGACY_CONNECTIONS_KEY)).toBe(false);
     }),
+  );
+
+  it.effect(
+    "does not resurrect removed legacy computers when an empty v1 catalog has an unreadable field",
+    () =>
+      Effect.gen(function* () {
+        const emptyWithFutureField = JSON.stringify({
+          schemaVersion: 1,
+          targets: [],
+          profiles: [],
+          credentials: [],
+          remoteDpopTokens: [],
+          disabledEnvironmentIds: [],
+          githubRoutingPermissions: [{ _tag: "FromANewerVersion" }],
+        });
+        const memory = makeStorage({
+          [CONNECTION_CATALOG_KEY]: emptyWithFutureField,
+          [LEGACY_CONNECTIONS_KEY]: JSON.stringify({
+            connections: [
+              {
+                environmentId: "removed-computer",
+                environmentLabel: "Removed Mac",
+                pairingUrl: "https://removed.example.test/pair",
+                displayUrl: "https://removed.example.test",
+                httpBaseUrl: "https://removed.example.test",
+                wsBaseUrl: "wss://removed.example.test",
+                bearerToken: "removed-bearer-token",
+                authenticationMethod: "bearer",
+              },
+            ],
+          }),
+        });
+        const catalog = yield* make().pipe(
+          Effect.provideService(MobileSecureStorage.MobileSecureStorage, memory.storage),
+        );
+
+        const loaded = yield* catalog.read;
+        expect(loaded.targets).toEqual([]);
+        expect(loaded.credentials).toEqual([]);
+        expect(memory.deleted).toEqual([]);
+      }),
   );
 });

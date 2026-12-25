@@ -1040,6 +1040,109 @@ layer("ProviderEventIngestorV2", (it) => {
         status: "running",
         nativeTurnId: null,
       });
+      // Both turns end with a plan, a question and a secret card that wait for the user.
+      const seeded = yield* projectionStore.getThreadProjection(threadId);
+      const id = () => idAllocator.allocate.event({ threadId });
+      for (const runId of [keptRun, abandonedRun]) {
+        const nodeId = seeded.nodes.find((node) => node.runId === runId)!.id;
+        const questionNodeId = NodeId.make(`question:${runId}`);
+        const requestId = RuntimeRequestId.make(`question:${runId}`);
+        const row = { threadId, runId, nodeId, occurredAt: now };
+        const card = {
+          threadId,
+          runId,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          status: "waiting" as const,
+          title: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+        };
+        yield* eventSink.write({
+          events: [
+            {
+              ...row,
+              id: yield* id(),
+              type: "plan.updated",
+              payload: {
+                id: PlanId.make(`plan:${runId}`),
+                threadId,
+                runId,
+                nodeId,
+                status: "active",
+                kind: "proposed_plan",
+                markdown: "# Plan",
+              },
+            },
+            {
+              ...row,
+              id: yield* id(),
+              type: "node.updated",
+              nodeId: questionNodeId,
+              payload: {
+                ...seeded.nodes.find((node) => node.id === nodeId)!,
+                id: questionNodeId,
+                parentNodeId: nodeId,
+                kind: "user_input_request",
+                status: "waiting",
+                runtimeRequestId: requestId,
+                countsForRun: false,
+                completedAt: null,
+              },
+            },
+            {
+              ...row,
+              id: yield* id(),
+              type: "runtime-request.updated",
+              nodeId: questionNodeId,
+              payload: {
+                id: requestId,
+                nodeId: questionNodeId,
+                providerTurnId: null,
+                nativeRequestRef: null,
+                kind: "user_input",
+                status: "pending",
+                responseCapability: { type: "message" },
+                createdAt: now,
+                resolvedAt: null,
+              },
+            },
+            {
+              ...row,
+              id: yield* id(),
+              type: "turn-item.updated",
+              payload: {
+                ...card,
+                id: TurnItemId.make(`question:${runId}`),
+                nodeId: questionNodeId,
+                ordinal: 800,
+                type: "user_input_request",
+                requestId,
+                responseMode: "message",
+                questions: [{ id: "q", header: "Q", question: "Which one?", options: [] }],
+              },
+            },
+            {
+              ...row,
+              id: yield* id(),
+              type: "turn-item.updated",
+              payload: {
+                ...card,
+                id: TurnItemId.make(`secret:${runId}`),
+                nodeId,
+                ordinal: 801,
+                type: "secret_request",
+                label: "Key",
+                reason: "To sign in",
+                secretStatus: "pending",
+              },
+            },
+          ],
+        });
+      }
 
       yield* ingestor.ingestNormalized({
         providerSessionId,
@@ -1095,11 +1198,87 @@ layer("ProviderEventIngestorV2", (it) => {
         ),
         ["ready", "ready", "stale"],
       );
+      // The user is no longer asked for anything in the turns that are gone.
+      assert.deepEqual(
+        [keptRun, abandonedRun].map((runId) => ({
+          plan: projection.plans.find((plan) => plan.runId === runId)?.status,
+          question: projection.runtimeRequests.find(({ id }) => id === `question:${runId}`)?.status,
+          node: projection.nodes.find(({ id }) => id === `question:${runId}`)?.status,
+          cards: projection.turnItems
+            .filter((item) => item.runId === runId && item.ordinal >= 800)
+            .map((item) => item.status),
+        })),
+        [
+          { plan: "active", question: "pending", node: "waiting", cards: ["waiting", "waiting"] },
+          {
+            plan: "superseded",
+            question: "resolved",
+            node: "cancelled",
+            cards: ["cancelled", "cancelled"],
+          },
+        ],
+      );
       assert.equal(
         projection.providerThreads.find((thread) => thread.id === rewoundThreadId)?.lastRunOrdinal,
         5,
       );
     }),
+  );
+
+  it.effect(
+    "a newer proposal replaces the one before it, and a late update of that one does not",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const threadEvent = yield* threadCreatedEvent(now);
+        const { threadId } = threadEvent;
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        const propose = (
+          version: number,
+          markdown = `# Version ${version}`,
+          status: "draft" | "active" = "active",
+        ) =>
+          ingestor.ingestNormalized({
+            providerSessionId,
+            providerInstanceId: modelSelection.instanceId,
+            threadId,
+            event: {
+              type: "plan.updated",
+              driver: CODEX_DRIVER,
+              plan: {
+                id: PlanId.make(`plan:proposal-${version}`),
+                threadId,
+                runId: null,
+                nodeId: NodeId.make(`node:proposal-${version}`),
+                kind: "proposed_plan",
+                status,
+                markdown,
+              },
+            },
+          });
+        yield* eventSink.write({ events: [threadEvent] });
+        yield* propose(1);
+        yield* propose(2, "# Vers", "draft");
+        yield* propose(2);
+        const { plans } = yield* projectionStore.getThreadProjection(threadId);
+        assert.deepEqual(
+          plans.map((plan) => [plan.id, plan.status]),
+          [
+            ["plan:proposal-1", "superseded"],
+            ["plan:proposal-2", "active"],
+          ],
+        );
+        yield* propose(1);
+        const open = yield* projectionStore.getOpenProposedPlans(threadId);
+        assert.isTrue(open.some((plan) => plan.id === "plan:proposal-2"));
+      }),
   );
 
   it.effect("carries plan-step durations through consecutive and restarted ingestion", () =>

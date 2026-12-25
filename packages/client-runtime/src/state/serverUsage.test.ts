@@ -186,9 +186,7 @@ const makeHarness = Effect.fn("ServerUsageTest.makeHarness")(function* (
         } satisfies UsageSummary;
       }),
     [WS_METHODS.serverGetThreadUsage]: (input: ThreadUsageInput) =>
-      onThreadUsage
-        ? onThreadUsage(input)
-        : Effect.die("unexpected serverGetThreadUsage call"),
+      onThreadUsage ? onThreadUsage(input) : Effect.die("unexpected serverGetThreadUsage call"),
   } as unknown as WsRpcProtocolClient;
   const session: RpcSession = {
     client,
@@ -579,23 +577,24 @@ it.effect("finishes a manual usage refresh only after the awaited refresh", () =
   ),
 );
 
+const baseTotals = (outputTokens: number) => ({
+  tokens: {
+    uncachedInputTokens: 100,
+    cachedInputTokens: 0,
+    cacheCreationTokens: 0,
+    outputTokens,
+    reasoningTokens: 0,
+  },
+  costUsd: outputTokens / 100,
+  unpricedTokens: 0,
+});
+
 it.effect("shows cached threadUsage immediately and replaces it via awaitRefresh", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const followUpStarted = yield* Deferred.make<void>();
       const releaseFollowUp = yield* Deferred.make<void>();
       const threadInputs: ThreadUsageInput[] = [];
-      const baseTotals = (outputTokens: number) => ({
-        tokens: {
-          uncachedInputTokens: 100,
-          cachedInputTokens: 0,
-          cacheCreationTokens: 0,
-          outputTokens,
-          reasoningTokens: 0,
-        },
-        costUsd: outputTokens / 100,
-        unpricedTokens: 0,
-      });
       const harness = yield* makeHarness(undefined, undefined, (input) =>
         Effect.gen(function* () {
           threadInputs.push(input);
@@ -654,6 +653,44 @@ it.effect("shows cached threadUsage immediately and replaces it via awaitRefresh
       );
       expect(settled.allTime.tokens.outputTokens).toBe(250);
       expect(settled.refreshing).toBeUndefined();
+      unmount();
+    }),
+  ),
+);
+
+it.effect("stops saying a chat's usage is updating when the awaited read fails", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const cached = {
+        readAt: "2026-09-04T12:00:00Z",
+        allTime: baseTotals(100),
+        today: baseTotals(100),
+        compactions: { count: 0, summarizedTokens: 0, unknownSizes: 0, last: null },
+        subagentRuns: 0,
+        subagents: [],
+        weeklyShare: null,
+        notes: [],
+      } satisfies ThreadUsage;
+      const harness = yield* makeHarness(undefined, undefined, (input) =>
+        input.awaitRefresh === true
+          ? Effect.fail(new UsageReadError({ reason: "scanFailed", detail: "The disk is gone" }))
+          : Effect.succeed({ ...cached, refreshing: true as const }),
+      );
+      const query = harness.atoms.threadUsage({
+        environmentId: TARGET.environmentId,
+        input: { threadId: ThreadId.make("t-1"), timeZone: "UTC" },
+      });
+      const unmount = harness.registry.mount(query);
+      const settled = yield* AtomRegistry.toStream(harness.registry, query).pipe(
+        Stream.filterMap((result) =>
+          AsyncResult.isSuccess(result) && !result.waiting
+            ? Result.succeed(result.value)
+            : Result.failVoid,
+        ),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      );
+      expect(settled).toEqual(cached);
       unmount();
     }),
   ),

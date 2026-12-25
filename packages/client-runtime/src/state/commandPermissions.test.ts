@@ -22,6 +22,7 @@ import {
   type AuthSessionState,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -30,8 +31,10 @@ import { Atom, AtomRegistry, AsyncResult } from "effect/reactivity";
 import { EnvironmentRegistry } from "../connection/registry.ts";
 import { createCommandPermissions } from "./commandPermissions.ts";
 import { createEnvironmentRpcCommand } from "./runtime.ts";
+import { NO_SCOPE_ANSWER_MESSAGE } from "./session.ts";
 
-vi.mock("./session.ts", () => ({
+vi.mock("./session.ts", async (load) => ({
+  ...(await load<typeof import("./session.ts")>()),
   createEnvironmentSessionAtoms: () => ({ sessionStateAtom: sessions }),
 }));
 const sessions = Atom.family((_id: EnvironmentId) =>
@@ -52,7 +55,13 @@ const grant = (allowed: boolean): AuthSessionState => ({
 });
 const runtime = Atom.runtime(
   Layer.succeed(EnvironmentRegistry, {
-    run: (_id: EnvironmentId, effect: Effect.Effect<unknown>) => effect,
+    run: (id: EnvironmentId, effect: Effect.Effect<unknown, never, EnvironmentSupervisor>) =>
+      Effect.flatMap(SubscriptionRef.make(Option.none<RpcSession>()), (session) =>
+        Effect.provideService(effect, EnvironmentSupervisor, {
+          session,
+          target: { environmentId: id },
+        } as unknown as EnvironmentSupervisor["Service"]),
+      ),
   } as unknown as EnvironmentRegistry["Service"]),
 );
 const permissions = createCommandPermissions(runtime, WS_METHODS.scheduledTasksDelete);
@@ -64,6 +73,23 @@ const setup = Effect.gen(function* () {
 });
 
 describe("command permissions", () => {
+  it.effect("tells a computer that has not answered from one that refuses", () =>
+    Effect.gen(function* () {
+      const registry = yield* setup;
+      const message = Effect.map(
+        Effect.flip(permissions.authorize(registry, env, {})),
+        (error) => error.message,
+      );
+      registry.set(sessions(env), AsyncResult.success(grant(false)));
+      expect(yield* message).toContain("requires");
+      registry.set(sessions(env), AsyncResult.failure(Cause.fail("no network")));
+      expect(yield* message).toBe(NO_SCOPE_ANSWER_MESSAGE);
+      registry.set(sessions(env), AsyncResult.initial());
+      const waiting = yield* Effect.forkChild(message, { startImmediately: true });
+      yield* TestClock.adjust("6 seconds");
+      expect(yield* Fiber.join(waiting)).toBe(NO_SCOPE_ANSWER_MESSAGE);
+    }).pipe(Effect.scoped),
+  );
   it.effect("authorizes appearance edits on the chat's own environment", () =>
     Effect.gen(function* () {
       const registry = yield* setup;
@@ -184,26 +210,28 @@ describe("command permissions", () => {
       }
     }).pipe(Effect.scoped),
   );
-  it.effect("requires a destination provider-settings grant for provider key replacement", () =>
+  it.effect("requires a destination provider-settings grant for provider credential changes", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const registry = yield* setup;
-        const permission = createCommandPermissions(
-          runtime,
+        for (const method of [
           WS_METHODS.serverReplaceProviderCredential,
-        );
-        registry.set(sessions(env), AsyncResult.success(grant(true)));
-        expect(registry.get(permission.permissionAtom(env))).toBe(false);
-        expect(
-          permission.requiredScopes({ credentialRef: "opaque-ref", value: "test-only-key" }),
-        ).toEqual([AuthProvidersManageScope]);
-        registry.set(
-          sessions(env),
-          AsyncResult.success({ ...grant(false), permissions: [AuthProvidersManageScope] }),
-        );
-        expect(registry.get(permission.permissionAtom(env))).toBe(true);
-        registry.set(sessions(other), AsyncResult.success(grant(true)));
-        expect(registry.get(permission.permissionAtom(other))).toBe(false);
+          WS_METHODS.providerAuthLogout,
+        ]) {
+          const permission = createCommandPermissions(runtime, method);
+          registry.set(sessions(env), AsyncResult.success(grant(true)));
+          expect(registry.get(permission.permissionAtom(env))).toBe(false);
+          expect(
+            permission.requiredScopes({ credentialRef: "opaque-ref", value: "test-only-key" }),
+          ).toEqual([AuthProvidersManageScope]);
+          registry.set(
+            sessions(env),
+            AsyncResult.success({ ...grant(false), permissions: [AuthProvidersManageScope] }),
+          );
+          expect(registry.get(permission.permissionAtom(env))).toBe(true);
+          registry.set(sessions(other), AsyncResult.success(grant(true)));
+          expect(registry.get(permission.permissionAtom(other))).toBe(false);
+        }
       }),
     ),
   );
@@ -246,6 +274,12 @@ describe("command permissions", () => {
         expect(
           permission.requiredScopes({ patch: { providerInstances: {}, modelRankings: [] } }),
         ).toEqual([AuthSettingsWriteScope, AuthProvidersManageScope]);
+        // As the settings page holds it: a duration, not yet the number that goes over the wire.
+        const interval = { automaticGitFetchInterval: Duration.seconds(35) };
+        const backgroundActivity = { profile: "custom", overrides: interval };
+        expect(permission.requiredScopes({ patch: { backgroundActivity } })).toEqual([
+          AuthSettingsWriteScope,
+        ]);
         const denied = yield* permission.authorize(registry, env, input).pipe(Effect.exit);
         expect(denied._tag).toBe("Failure");
         registry.set(

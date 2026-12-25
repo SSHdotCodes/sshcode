@@ -10,6 +10,11 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 
+/** What reading an MCP response needs of `Response`, so a bridge can do without Node's `fetch`. */
+export type McpHttpResponse = Pick<Response, "ok" | "status" | "body"> & {
+  readonly headers: Pick<Headers, "get">;
+};
+
 // Stream.fromAsyncIterable would wait for the generator to return before releasing its reader.
 // Pull directly so cancellation can close a reader that is still waiting for the next event.
 function sseStream<E>(
@@ -89,7 +94,7 @@ const scopedReader = (body: ReadableStream<Uint8Array>) =>
       ),
   );
 
-export const discardResponseBody = (response: Response): Effect.Effect<void> =>
+export const discardResponseBody = (response: McpHttpResponse): Effect.Effect<void> =>
   Effect.promise(() => response.body?.cancel().catch(() => undefined) ?? Promise.resolve());
 
 /**
@@ -98,7 +103,7 @@ export const discardResponseBody = (response: Response): Effect.Effect<void> =>
  * the single JSON body.
  */
 export function responsePayloads<E>(
-  response: Response,
+  response: McpHttpResponse,
   onError: (cause: unknown) => E,
 ): Stream.Stream<unknown, E> {
   if (response.status === 202 || response.status === 204) {

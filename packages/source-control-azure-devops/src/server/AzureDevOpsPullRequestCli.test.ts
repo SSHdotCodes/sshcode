@@ -2,6 +2,7 @@ import { afterEach, assert, expect, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { ChildProcessSpawner } from "effect/process";
+import { VcsProcessExitError } from "@t3tools/contracts";
 
 import * as AzureDevOpsCli from "./AzureDevOpsCli.ts";
 import * as AzureDevOpsPullRequestCli from "./AzureDevOpsPullRequestCli.ts";
@@ -640,6 +641,37 @@ layer("AzureDevOpsPullRequestCli.layer", (it) => {
       // One argument, so the leading dash of an ordinary bullet list never reaches az as a flag,
       // and the whole text stays together where `--description` would otherwise take several.
       expect(argsOfCall(0)).toContain("--description=- rewrote the page\n- kept the rest");
+    }),
+  );
+
+  it.effect("says when Azure refused a rewrite for its long description", () =>
+    Effect.gen(function* () {
+      mockedExecute.mockReturnValue(
+        Effect.fail(
+          new AzureDevOpsCli.AzureDevOpsCommandFailedError({
+            operation: "execute",
+            command: "az",
+            cwd: "/w",
+            argumentCount: 12,
+            cause: new VcsProcessExitError({
+              operation: "AzureDevOpsCli.execute",
+              command: "az",
+              cwd: "/w",
+              exitCode: 1,
+              detail: "It stopped with an error.",
+              failureKind: "command-failed",
+            }),
+          }),
+        ),
+      );
+      const cli = yield* AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli;
+      const rewrite = (body: string) =>
+        cli.updatePullRequest({ cwd: "/w", number: 42, body }).pipe(Effect.flip);
+
+      expect((yield* rewrite("x".repeat(4500))).detail).toContain(
+        "4,500 characters, and Azure DevOps takes 4,000 at most",
+      );
+      expect((yield* rewrite("short"))._tag).toBe("AzureDevOpsCommandFailedError");
     }),
   );
 

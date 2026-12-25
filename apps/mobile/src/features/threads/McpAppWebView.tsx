@@ -30,7 +30,7 @@ import { shareGeneratedAttachment } from "../../lib/attachmentDownload";
 import { mobileHtmlRenderTheme } from "../../lib/htmlRenderTheme";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { uuidv4 } from "../../lib/uuid";
-import { useAssetUrlState } from "../../state/assets";
+import { useAssetUrlState, useRefreshAssetUrl } from "../../state/assets";
 import { useThreadShell } from "../../state/entities";
 import { mcpAppEnvironment } from "../../state/mcpApps";
 import { orchestrationEnvironment } from "../../state/orchestration";
@@ -73,14 +73,7 @@ const confirm = (title: string, message: string, action: string) =>
 /** Largest file an app may hand the user through `ui/download-file`. */
 const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
 
-/**
- * A captured MCP App, hosted in a WebView over the MCP Apps bridge: inline as
- * a content-sized row of the thread feed, or full screen in its own modal screen. A
- * WebView cannot move between the two without reloading, so each is its own
- * view of the app: the inline one is torn down before full screen opens, and
- * comes back when it closes.
- */
-export function ThreadMcpApp(props: {
+interface ThreadMcpAppProps {
   readonly environmentId: EnvironmentId;
   /** The thread that produced the app, which its requests run against. */
   readonly threadId: ThreadId;
@@ -96,7 +89,24 @@ export function ThreadMcpApp(props: {
   readonly onExitFullscreen?: () => void;
   /** Full screen only: the screen's height, which the app is told it fills. */
   readonly height?: number;
-}) {
+}
+
+/**
+ * A captured MCP App, hosted in a WebView over the MCP Apps bridge: inline as
+ * a content-sized row of the thread feed, or full screen in its own modal screen. A
+ * WebView cannot move between the two without reloading, so each is its own
+ * view of the app: the inline one is torn down before full screen opens, and
+ * comes back when it closes.
+ */
+export function ThreadMcpApp(props: ThreadMcpAppProps) {
+  // Trying again after a failure starts over with nothing kept.
+  const [attempt, setAttempt] = useState(0);
+  return (
+    <McpAppAttempt key={attempt} {...props} onRetry={() => setAttempt((value) => value + 1)} />
+  );
+}
+
+function McpAppAttempt(props: ThreadMcpAppProps & { readonly onRetry: () => void }) {
   // One reference per app: a new object with the same content (a refetch, a
   // rerender) must not rebuild the host of a document that is already live.
   const [height, setHeight] = useState(MCP_APP_INLINE_MAX_HEIGHT);
@@ -144,6 +154,7 @@ export function ThreadMcpApp(props: {
     [app],
   );
   const asset = useAssetUrlState(props.environmentId, resource);
+  const refreshAsset = useRefreshAssetUrl(props.environmentId, resource);
   // The view keeps its first URL: a re-minted one would reload the app.
   const [uri, setUri] = useState<string | null>(null);
   if (asset._tag === "Success") {
@@ -603,12 +614,21 @@ export function ThreadMcpApp(props: {
           }}
         />
       ) : asset._tag === "Failure" || crashed || preview.kind === "error" ? (
-        <View className="flex-1 items-center justify-center">
+        <View className="flex-1 items-center justify-center gap-2">
           <Text className="text-sm text-foreground-muted">
             {preview.kind === "error" || (inlineHtml !== null && crashed)
               ? MCP_LOAD_NOTICE
               : `Unable to load the ${app.server} app`}
           </Text>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => {
+              if (asset._tag === "Failure") void refreshAsset();
+              props.onRetry();
+            }}
+          >
+            <Text className="text-sm text-foreground">Try again</Text>
+          </Pressable>
         </View>
       ) : null}
       {uri !== null && preview.kind !== "error" && !loaded && !crashed && !navigatedAway ? (

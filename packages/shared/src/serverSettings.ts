@@ -80,7 +80,8 @@ export function isModelSelectionProviderEnabled(
   return isUnconfiguredDefaultInstanceEnabled(selection.instanceId);
 }
 
-const TEXT_GENERATION_FALLBACK_DRIVERS = [
+/** The drivers that write titles and commit messages when the chosen one cannot, best first. */
+export const TEXT_GENERATION_FALLBACK_DRIVERS: ReadonlyArray<ProviderDriverKind> = [
   "codex",
   "claudeAgent",
   "cursor",
@@ -90,6 +91,12 @@ const TEXT_GENERATION_FALLBACK_DRIVERS = [
   "opencode",
   "antigravity",
 ].map((driver) => ProviderDriverKind.make(driver));
+
+/** A driver's cheap model for titles and commit messages. */
+export const defaultTextGenerationModel = (driver: ProviderDriverKind): string =>
+  DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER[driver] ??
+  DEFAULT_MODEL_BY_PROVIDER[driver] ??
+  DEFAULT_TEXT_GENERATION_MODEL;
 
 /**
  * The text generation model on the first instance `isEnabled` accepts: the
@@ -139,13 +146,7 @@ export function fallbackTextGenerationModelSelection(
   ) {
     return threadDefault;
   }
-  return {
-    instanceId,
-    model:
-      DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER[driver] ??
-      DEFAULT_MODEL_BY_PROVIDER[driver] ??
-      DEFAULT_TEXT_GENERATION_MODEL,
-  };
+  return { instanceId, model: defaultTextGenerationModel(driver) };
 }
 
 /**
@@ -851,4 +852,13 @@ export function modelPreferencesMigrationPatch(
           ...(providerModelPreferences === undefined ? {} : { providerModelPreferences }),
         },
       };
+}
+
+/** Whether settings already hold a change, so applying it again would do nothing. */
+export function settingsShowPatch(settings: ServerSettings, patch: ServerSettingsPatch): boolean {
+  const patched: Readonly<Record<string, unknown>> = applyServerSettingsPatch(settings, patch);
+  const saved: Readonly<Record<string, unknown>> = settings;
+  return Object.keys(patch).every(
+    (key) => JSON.stringify(patched[key]) === JSON.stringify(saved[key]),
+  );
 }

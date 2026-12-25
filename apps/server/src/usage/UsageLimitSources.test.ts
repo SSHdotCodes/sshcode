@@ -7,6 +7,7 @@ import {
 } from "@t3tools/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
@@ -190,4 +191,67 @@ it.effect.each([
       ),
       Effect.scoped,
     ),
+);
+
+it.effect("reads a hub again for whoever asks, however long nobody was there", () =>
+  Effect.gen(function* () {
+    const reads = yield* Ref.make(0);
+    const hang = yield* Ref.make(false);
+    const sources = yield* UsageLimitSources.make.pipe(
+      Effect.provide([
+        Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+          shouldRunScopeWork: () => Effect.succeed(false),
+        }),
+        Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Ref.update(reads, (count) => count + 1).pipe(
+              Effect.andThen(Ref.get(hang)),
+              Effect.flatMap((hangs) => (hangs ? Effect.never : Effect.void)),
+              Effect.as(HttpClientResponse.fromWeb(request, Response.json({ files: [] }))),
+            ),
+          ),
+        ),
+        NodeCrypto.layer,
+      ]),
+    );
+    yield* sources.streamChanges.pipe(
+      Stream.filter((snapshots) => snapshots.length === 1),
+      Stream.runHead,
+    );
+    expect(yield* Ref.get(reads)).toBe(1);
+    yield* TestClock.adjust("10 minutes");
+    yield* sources.refreshStale;
+    expect(yield* Ref.get(reads)).toBe(1);
+
+    yield* TestClock.adjust("2 hours");
+    expect(yield* Ref.get(reads)).toBe(1);
+    yield* sources.refreshStale;
+    expect(yield* Ref.get(reads)).toBe(2);
+    yield* sources.refreshStale;
+    expect(yield* Ref.get(reads)).toBe(2);
+
+    // A hub that hangs holds up the one who asks for three seconds, and the next not at all.
+    yield* Ref.set(hang, true);
+    yield* TestClock.adjust("11 minutes");
+    const asked = yield* sources.refreshStale.pipe(Effect.forkChild({ startImmediately: true }));
+    yield* TestClock.adjust("3 seconds");
+    yield* Fiber.join(asked);
+    yield* sources.refreshStale;
+    expect(yield* Ref.get(reads)).toBe(3);
+  }).pipe(
+    Effect.provide(
+      ServerSettings.layerTest({
+        usageLimitSources: {
+          [UsageLimitSourceId.make("hub")]: {
+            kind: "cliproxy",
+            url: "https://hub.test",
+            managementKey: "test-key",
+            enabled: true,
+          },
+        },
+      }),
+    ),
+    Effect.scoped,
+  ),
 );

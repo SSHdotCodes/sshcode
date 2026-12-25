@@ -202,7 +202,7 @@ const make = Effect.gen(function* () {
 
 export const layer = Layer.effect(LiveProgress, make);
 
-const LIVE_RUN_STATUSES = new Set(["starting", "running", "waiting"]);
+const LIVE_RUN_STATUSES = new Set(["preparing", "starting", "running", "waiting"]);
 
 /**
  * Follows runs and todo lists for the store, and the token level for what shells show. Each

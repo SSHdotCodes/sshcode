@@ -39,7 +39,7 @@ type Catalog = ReturnType<typeof useWorkflowModelCatalog>;
 
 function Field({ label, children }: { readonly label: string; readonly children: ReactNode }) {
   return (
-    <div className="flex flex-col gap-1.5">
+    <div role="group" aria-label={label} className="flex flex-col gap-1.5">
       <span className="text-xs font-medium text-muted-foreground">{label}</span>
       {children}
     </div>
@@ -308,6 +308,7 @@ function AgentFields({
       </Field>
       <Field label="Label">
         <Input
+          aria-label="Label"
           size="sm"
           placeholder="Planner, Frontend…"
           value={node.label}
@@ -401,6 +402,7 @@ function AgentFields({
       </div>
       <Field label="Brief">
         <Textarea
+          aria-label="Brief"
           size="sm"
           placeholder="What this agent should do"
           value={node.instructions}
@@ -412,6 +414,7 @@ function AgentFields({
       </Field>
       <Field label="What you wrote">
         <Textarea
+          aria-label="What you wrote"
           size="sm"
           value={node.text}
           maxLength={2_000}
@@ -508,6 +511,7 @@ function NoteFields({
     <div className="flex flex-col gap-4">
       <Field label="Note">
         <Textarea
+          aria-label="Note"
           size="sm"
           value={note.text}
           maxLength={4_000}

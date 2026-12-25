@@ -607,6 +607,62 @@ describe("readAntigravityChildrenAtWork", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("still shows a child's transcript and pictures after many earlier children", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dataDirectory = yield* fileSystem
+        .makeTempDirectoryScoped({ prefix: "t3-many-children-" })
+        .pipe(Effect.flatMap(fileSystem.realPath));
+      const sessionId = "parent";
+      const record = (id: string, kind: string, name: string) =>
+        path.join(dataDirectory, "brain", id, ".system_generated", kind, name);
+      const children = Array.from({ length: 80 }, (_, index) => `child-${index}`);
+      yield* Effect.forEach(
+        children,
+        (child, index) =>
+          Effect.gen(function* () {
+            const own = record(sessionId, "subagents", child + ".json");
+            yield* writeJson(own, { conversationId: child });
+            yield* fileSystem.utimes(own, 1_000 + index, 1_000 + index);
+            yield* writeJson(
+              record(child, "messages", "launch.json"),
+              launchEnvelope(sessionId, `${child}-call`),
+            );
+          }),
+        { concurrency: 8, discard: true },
+      );
+      yield* writeJson(record("child-79", "logs", "transcript.jsonl"), {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        content: "Ready",
+      });
+      const picture = path.join(dataDirectory, "brain", sessionId, "feast.jpg");
+      yield* fileSystem.writeFileString(picture, "image");
+      const step = path.join(record("child-79", "steps", "2"), "output.txt");
+      yield* fileSystem.makeDirectory(path.dirname(step), { recursive: true });
+      yield* fileSystem.writeFileString(step, `Generated image is saved at ${picture}`);
+
+      const input = {
+        fileSystem,
+        path,
+        dataDirectory,
+        sessionId,
+        nativeTaskId: "child-79-call",
+      };
+      const transcript = yield* readAntigravitySubagentTranscript({
+        ...input,
+        childSessionId: null,
+        launchCache: new Map(),
+      });
+      assert.deepEqual(
+        transcript.entries.map((entry) => entry.id),
+        ["child-79:1:reply"],
+      );
+      assert.deepEqual(yield* readAntigravityChildImages(input), [picture]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("finds launches and reports beyond the first 256 inbox messages", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;

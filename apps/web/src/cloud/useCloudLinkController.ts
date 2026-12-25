@@ -38,10 +38,13 @@ export interface CloudLinkDesiredState {
 }
 
 export const CLOUD_LINK_RECONCILE_TIMEOUT_MS = 15_000;
+/** Reading the question about the relay client and downloading it: about 40 MB. */
+export const RELAY_CLIENT_INSTALL_TIMEOUT_MS = 15 * 60_000;
 
 interface ReconciliationOperation {
   readonly accountId: string | null;
   readonly abortController: AbortController;
+  timedOut: boolean;
 }
 
 /**
@@ -99,6 +102,9 @@ export function useCloudLinkController(targetOverride?: CloudLinkTarget | null) 
   const [operationError, setOperationError] = useState<string | null>(null);
   const reconciliationQueue = useRef<Promise<void>>(Promise.resolve());
   const currentReconciliation = useRef<ReconciliationOperation | null>(null);
+  const signedInRef = useRef(isSignedIn);
+  signedInRef.current = isSignedIn;
+  const desiredWantsLinkRef = useRef<boolean | null>(null);
   const cancelOperation = useCallback((operation: ReconciliationOperation) => {
     if (currentReconciliation.current === operation) currentReconciliation.current = null;
     operation.abortController.abort();
@@ -154,8 +160,10 @@ export function useCloudLinkController(targetOverride?: CloudLinkTarget | null) 
   const linked = !linkRevoked && (primaryCloudLinkState.data?.linked ?? false);
 
   const reconcileCloudStateNow = async (
+    operation: ReconciliationOperation,
     desired: CloudLinkDesiredState,
     isCurrent: () => boolean,
+    onInstalling: (installing: boolean) => void,
   ): Promise<boolean> => {
     if (!isCurrent()) return false;
     setOperationError(null);
@@ -240,9 +248,23 @@ export function useCloudLinkController(targetOverride?: CloudLinkTarget | null) 
           ...(desired.installRelayClient === undefined
             ? {}
             : { installRelayClient: desired.installRelayClient }),
+          onInstalling,
           isCurrent,
         });
-        if (!isCurrent()) return false;
+        if (!isCurrent()) {
+          // A turn-on that timed out, signed out, or lost to a turn-off while its final
+          // relay-config request was in flight must not leave the tunnel open.
+          if (
+            linkResult._tag === "Success" &&
+            (!signedInRef.current ||
+              desiredWantsLinkRef.current === false ||
+              (operation.timedOut && currentReconciliation.current === null))
+          ) {
+            await unlinkPrimaryEnvironment({ target, clerkToken: null }).catch(() => undefined);
+          }
+          primaryCloudLinkState.refresh();
+          return false;
+        }
         if (linkResult._tag === "Failure") {
           if (!isAtomCommandInterrupted(linkResult)) {
             reportFailure(squashAtomCommandFailure(linkResult));
@@ -274,12 +296,9 @@ export function useCloudLinkController(targetOverride?: CloudLinkTarget | null) 
 
     if (!isCurrent()) return false;
     primaryCloudLinkState.refresh();
-    const refreshResult = await refreshRelayEnvironments();
-    if (!isCurrent()) return false;
-    if (refreshResult._tag === "Failure" && !isAtomCommandInterrupted(refreshResult)) {
-      reportFailure(squashAtomCommandFailure(refreshResult));
-      return false;
-    }
+    // The change is made. The list asks every computer how it is, which takes long when one does
+    // not answer, and it shows its own error.
+    void refreshRelayEnvironments();
     return true;
   };
 
@@ -289,25 +308,33 @@ export function useCloudLinkController(targetOverride?: CloudLinkTarget | null) 
   ): Promise<boolean> => {
     const isCurrent = () => currentReconciliation.current === operation;
     if (!isCurrent()) return false;
-    const run = reconcileCloudStateNow(desired, isCurrent);
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    let onAbort: () => void = () => {};
-    const cancelled = new Promise<boolean>((resolve) => {
-      onAbort = () => resolve(false);
-      operation.abortController.signal.addEventListener("abort", onAbort, { once: true });
+    const allow = (milliseconds: number) => {
+      clearTimeout(timeoutId);
       timeoutId = setTimeout(() => {
         if (!isCurrent()) return;
+        operation.timedOut = true;
         reportUpdateFailure(
           new Error("T3 Connect timed out. Check your connection and try again."),
         );
         cancelOperation(operation);
-      }, CLOUD_LINK_RECONCILE_TIMEOUT_MS);
+      }, milliseconds);
+    };
+    allow(CLOUD_LINK_RECONCILE_TIMEOUT_MS);
+    const run = reconcileCloudStateNow(operation, desired, isCurrent, (installing) => {
+      if (!isCurrent()) return;
+      allow(installing ? RELAY_CLIENT_INSTALL_TIMEOUT_MS : CLOUD_LINK_RECONCILE_TIMEOUT_MS);
+    });
+    let onAbort: () => void = () => {};
+    const cancelled = new Promise<boolean>((resolve) => {
+      onAbort = () => resolve(false);
+      operation.abortController.signal.addEventListener("abort", onAbort, { once: true });
     });
     try {
       if (operation.abortController.signal.aborted) return false;
       return await Promise.race([run, cancelled]);
     } finally {
-      if (timeoutId !== undefined) clearTimeout(timeoutId);
+      clearTimeout(timeoutId);
       operation.abortController.signal.removeEventListener("abort", onAbort);
       if (isCurrent()) currentReconciliation.current = null;
     }
@@ -315,9 +342,11 @@ export function useCloudLinkController(targetOverride?: CloudLinkTarget | null) 
 
   const reconcileCloudState = (desired: CloudLinkDesiredState): Promise<boolean> => {
     cancelReconciliation();
+    desiredWantsLinkRef.current = desired.managedTunnel || desired.publish;
     const operation: ReconciliationOperation = {
       accountId: userId ?? null,
       abortController: new AbortController(),
+      timedOut: false,
     };
     currentReconciliation.current = operation;
     const result = reconciliationQueue.current.then(() => {

@@ -1,3 +1,4 @@
+import { usePrivateComputers } from "../hooks/usePrivacyMode";
 import { DefaultHarnessMascot } from "../components/DefaultHarnessMascot";
 import { NoteAddField } from "../components/NoteAddField";
 import { useAtomValue } from "@effect/atom-react";
@@ -30,7 +31,7 @@ import {
   MessageSquarePlusIcon,
   Trash2Icon,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { useComposerDraftStore } from "../composerDraftStore";
 import { WorkspacePageContainer } from "../components/WorkspacePageContainer";
@@ -42,11 +43,17 @@ import { Skeleton } from "../components/ui/skeleton";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../components/ui/tooltip";
 import { isElectron } from "../env";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
+import { useKeptState } from "../hooks/useKeptState";
 import { useKeptText } from "../hooks/useKeptText";
 import { useScratchProject } from "../hooks/useScratchProject";
 import { readLocalApi } from "../localApi";
+import { reorderAccessibility } from "../lib/reorderAccessibility";
 import { cn, randomUUID } from "../lib/utils";
-import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments";
+import {
+  useEnvironments,
+  usePrimaryEnvironmentId,
+  usePrimaryEnvironmentPending,
+} from "../state/environments";
 import { useEnvironmentQuery } from "../state/query";
 import { serverEnvironment } from "../state/server";
 import { useAtomCommand } from "../state/use-atom-command";
@@ -69,6 +76,13 @@ function NoteRow({
 }) {
   const [text, setText] = useState<string | null>(null);
   const cancelBlur = useRef(false);
+  // A shortcut to another page takes the field away without a blur.
+  const saveOnLeaving = useEffectEvent(() => {
+    const trimmed = text?.trim();
+    if (trimmed && trimmed !== item.text)
+      void mutate({ type: "updateText", id: item.id, text: trimmed });
+  });
+  useEffect(() => () => saveOnLeaving(), []);
   const { setNodeRef, transform, transition, isDragging, attributes, listeners } = useSortable({
     id: item.id,
     disabled: !canEdit || item.done,
@@ -286,6 +300,10 @@ function EnvironmentNotes({
           <DndContext
             sensors={sensors}
             collisionDetection={closestCenter}
+            accessibility={reorderAccessibility(
+              active.map((item) => item.id),
+              (id) => active.find((item) => item.id === id)?.text,
+            )}
             onDragEnd={({ active: dragged, over }) => {
               if (!over || dragged.id === over.id) return;
               const from = active.findIndex((item) => item.id === dragged.id);
@@ -399,20 +417,24 @@ function EnvironmentNotes({
 
 function NotesPage() {
   const primary = usePrimaryEnvironmentId();
-  const { environments } = useEnvironments();
-  const [selected, setSelected] = useState<EnvironmentId | null>(null);
+  const environments = usePrivateComputers(useEnvironments().environments);
+  const [selected, setSelected] = useKeptState<EnvironmentId | null>("notes-computer", null);
+  // Saved computers load before this one: until it is here, theirs are not the notes to show.
+  const primaryPending = usePrimaryEnvironmentPending();
   const environment =
-    environments.find((entry) => entry.environmentId === (selected ?? primary)) ?? environments[0];
+    environments.find((entry) => entry.environmentId === selected) ??
+    environments.find((entry) => entry.environmentId === primary) ??
+    (primaryPending ? undefined : environments[0]);
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden">
       <WorkspacePageHeader electron={isElectron}>
         <ListChecksIcon className="size-4" />
         <h1 className="text-sm font-medium">Notes</h1>
-        {environments.length > 1 ? (
+        {environment && environments.length > 1 ? (
           <select
             aria-label="Computer for notes"
             className="ml-auto rounded-md border border-border/70 bg-card px-2 py-1 text-xs text-foreground"
-            value={environment?.environmentId}
+            value={environment.environmentId}
             onChange={(event) => setSelected(event.target.value as EnvironmentId)}
           >
             {environments.map((entry) => (
@@ -429,7 +451,7 @@ function NotesPage() {
           environmentId={environment.environmentId}
           connected={environment.connection.phase === "connected"}
         />
-      ) : (
+      ) : primaryPending ? null : (
         <div className="flex flex-1 items-center justify-center p-6 text-center">
           <p className="text-sm text-muted-foreground">
             Connect to a computer to keep your ideas in sync.

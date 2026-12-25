@@ -350,7 +350,8 @@ describe("makeManagedServerProvider", () => {
           version: null,
           status: "error",
           auth: { status: "unknown" },
-          message: "Local ACP executable is not available on this environment's PATH.",
+          message:
+            "The program of this agent was not found on this computer. Check its name or path.",
         };
         const checkCalls = yield* Ref.make(0);
         const initialCheckDone = yield* Deferred.make<void>();
@@ -1007,6 +1008,49 @@ describe("makeManagedServerProvider", () => {
     ).pipe(Effect.provide(layerAlwaysRunTest)),
   );
 
+  it.effect("keeps every limit when a reply reports some of them during the first check", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const release = yield* Deferred.make<void>();
+        const window = (id: string, usedPercent: number) =>
+          ({ id, kind: "weekly", label: id, usedPercent }) as const;
+        const provider = yield* makeManagedServerProvider<TestSettings>({
+          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+          getSettings: Effect.succeed({ enabled: true }),
+          streamSettings: Stream.empty,
+          haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+          initialSnapshot: () => Effect.succeed(initialSnapshot),
+          // The check is dated by its start, before the reply below.
+          checkProvider: Deferred.await(release).pipe(
+            Effect.as({
+              ...refreshedSnapshot,
+              usageLimits: {
+                checkedAt: "2026-04-10T00:00:01.000Z",
+                windows: [window("seven_day", 20), window("seven_day_fable", 80)],
+              },
+            } satisfies ServerProvider),
+          ),
+          refreshInterval: "1 hour",
+        });
+        const changes = yield* Stream.take(provider.streamChanges, 2).pipe(
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+        yield* provider.applyUsageLimits({
+          checkedAt: "2026-04-10T00:00:05.000Z",
+          windows: [window("seven_day", 21)],
+        });
+        yield* Deferred.succeed(release, undefined);
+        const [, checked] = Array.from(yield* Fiber.join(changes));
+        assert.deepStrictEqual(checked?.usageLimits, {
+          checkedAt: "2026-04-10T00:00:05.000Z",
+          windows: [window("seven_day", 21), window("seven_day_fable", 80)],
+        });
+      }),
+    ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
   it.effect(
     "publishes status before quota, preserves it through refresh, and clears signed-out quota",
     () =>
@@ -1286,6 +1330,131 @@ describe("makeManagedServerProvider", () => {
         assert.strictEqual(yield* Ref.get(fixture.statCalls), 0);
         assert.strictEqual(yield* Ref.get(fixture.checkCalls), 1);
         assert.strictEqual(yield* Ref.get(fixture.openCalls), 0);
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
+  );
+
+  it.effect("notices a sign-in that lands while a check is still running", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const file = yield* Ref.make<WatchedSignInFile>({ size: 3, mtimeMs: 1_000 });
+        const checks = yield* Ref.make(0);
+        const firstDone = yield* Deferred.make<void>();
+        const readBeforeSignIn = yield* Deferred.make<void>();
+        const finishSecond = yield* Deferred.make<void>();
+        const provider = yield* makeManagedServerProvider<TestSettings>({
+          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+          getSettings: Effect.succeed({ enabled: true }),
+          streamSettings: Stream.empty,
+          haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+          initialSnapshot: () => Effect.succeed(initialSnapshot),
+          checkProvider: Effect.gen(function* () {
+            const signedIn = (yield* Ref.get(file)).size > 3;
+            const count = yield* Ref.updateAndGet(checks, (n) => n + 1);
+            if (count === 1) yield* Deferred.succeed(firstDone, undefined);
+            if (count === 2) {
+              yield* Deferred.succeed(readBeforeSignIn, undefined);
+              yield* Deferred.await(finishSecond);
+            }
+            return {
+              ...refreshedSnapshot,
+              auth: {
+                status: signedIn ? ("authenticated" as const) : ("unauthenticated" as const),
+              },
+            };
+          }),
+          refreshInterval: "1 hour",
+          signInFiles: ["/provider-home/auth.json"],
+        }).pipe(
+          Effect.provideService(
+            FileSystem.FileSystem,
+            FileSystem.makeNoop({ stat: () => Ref.get(file).pipe(Effect.map(signInFileInfo)) }),
+          ),
+        );
+        yield* Deferred.await(firstDone);
+        yield* TestClock.adjust("30 seconds");
+
+        const running = yield* Effect.forkChild(provider.refresh);
+        yield* Deferred.await(readBeforeSignIn);
+        // The person signs in with the program itself, in a terminal.
+        yield* Ref.set(file, { size: 200, mtimeMs: 2_000 });
+        yield* Deferred.succeed(finishSecond, undefined);
+        assert.strictEqual((yield* Fiber.join(running)).auth.status, "unauthenticated");
+
+        yield* TestClock.adjust("30 seconds");
+        yield* Effect.yieldNow;
+        assert.strictEqual((yield* provider.getSnapshot).auth.status, "authenticated");
+        assert.strictEqual(yield* Ref.get(checks), 3);
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
+  );
+
+  it.effect("does not loop when a signed-out program rewrites its sign-in file on each check", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const file = yield* Ref.make<WatchedSignInFile>({ size: 3, mtimeMs: 1_000 });
+        const checks = yield* Ref.make(0);
+        const firstDone = yield* Deferred.make<void>();
+        yield* makeManagedServerProvider<TestSettings>({
+          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+          getSettings: Effect.succeed({ enabled: true }),
+          streamSettings: Stream.empty,
+          haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+          initialSnapshot: () => Effect.succeed(initialSnapshot),
+          checkProvider: Effect.gen(function* () {
+            yield* Ref.update(file, ({ size, mtimeMs }) => ({ size, mtimeMs: mtimeMs + 1_000 }));
+            yield* Ref.update(checks, (n) => n + 1);
+            yield* Deferred.succeed(firstDone, undefined);
+            return { ...refreshedSnapshot, auth: { status: "unauthenticated" as const } };
+          }),
+          refreshInterval: "1 hour",
+          signInFiles: ["/provider-home/auth.json"],
+        }).pipe(
+          Effect.provideService(
+            FileSystem.FileSystem,
+            FileSystem.makeNoop({ stat: () => Ref.get(file).pipe(Effect.map(signInFileInfo)) }),
+          ),
+        );
+        yield* Deferred.await(firstDone);
+        for (let index = 0; index < 10; index += 1) {
+          yield* TestClock.adjust("30 seconds");
+          yield* Effect.yieldNow;
+        }
+        // The first check, and at most one more to see whether someone signed in meanwhile.
+        assert.isAtMost(yield* Ref.get(checks), 2);
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
+  );
+
+  it.effect("keeps following settings after a check that was cut off", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const settings = yield* Ref.make<TestSettings>({ enabled: true });
+        const changes = yield* PubSub.unbounded<TestSettings>();
+        const checks = yield* Ref.make(0);
+        yield* makeManagedServerProvider<TestSettings>({
+          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+          getSettings: Ref.get(settings),
+          streamSettings: Stream.fromPubSub(changes),
+          haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+          initialSnapshot: () => Effect.succeed(initialSnapshot),
+          checkProvider: Ref.updateAndGet(checks, (n) => n + 1).pipe(
+            // Signing out closes the scope of the check that is running.
+            Effect.flatMap((count) =>
+              count === 2 ? Effect.interrupt : Effect.succeed(refreshedSnapshot),
+            ),
+          ),
+          refreshInterval: "1 hour",
+        });
+        const settle = Effect.repeat(Effect.yieldNow, { times: 20 });
+        yield* settle;
+        assert.strictEqual(yield* Ref.get(checks), 1);
+        yield* PubSub.publish(changes, { enabled: false });
+        yield* settle;
+        assert.strictEqual(yield* Ref.get(checks), 2);
+        yield* PubSub.publish(changes, { enabled: false });
+        yield* settle;
+        assert.strictEqual(yield* Ref.get(checks), 3);
       }),
     ).pipe(Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
   );

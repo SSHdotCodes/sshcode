@@ -357,7 +357,7 @@ function BoardView(props: {
   const subtitle =
     props.push !== null
       ? formatTeamBoardPushTime(props.push)
-      : details !== null && !details.active
+      : details?.active === false && details.problem === undefined
         ? "Ended · read-only"
         : null;
 
@@ -394,6 +394,8 @@ function BoardView(props: {
           <AppActivityIndicator size="small" />
           <Text className="text-sm text-foreground-muted">Loading the board…</Text>
         </View>
+      ) : details.problem !== undefined ? (
+        <Text className="flex-1 px-5 pt-4 text-sm text-foreground-muted">{details.problem}</Text>
       ) : tab === "posts" ? (
         <>
           <FilterChips filter={filter} onFilterChange={setFilter} />

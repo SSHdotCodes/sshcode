@@ -175,13 +175,18 @@ export function grokXSearchQueries(query: string, now: DateTime.Utc): ReadonlyAr
  * The API request for a query written the way people search X. `since:` and
  * `until:` days become its time bounds, and reposts are left out: they are cut
  * short and billed like any other post. Archive requests start at X's first
- * post unless `since:` says otherwise.
+ * post unless `since:` says otherwise. X refuses an end that is still ahead and,
+ * for recent posts, a start before its own default of exactly seven days ago, so
+ * those days are left to its defaults.
  */
-export function xApiSearchUrl(query: string, archive = false): string {
+export function xApiSearchUrl(query: string, now: DateTime.Utc, archive = false): string {
   const url = new URL(archive ? X_API_ARCHIVE_URL : X_API_RECENT_URL);
+  const isDefault = (operator: string, day: string) =>
+    operator === "since" ? !archive && day <= daysAgo(now, RECENT_DAYS) : day > daysAgo(now, 0);
   const words = query
     .replace(DAY_OPERATOR, (_match, lead: string, operator: string, day: string) => {
-      url.searchParams.set(operator === "since" ? "start_time" : "end_time", `${day}T00:00:00Z`);
+      if (!isDefault(operator, day))
+        url.searchParams.set(operator === "since" ? "start_time" : "end_time", `${day}T00:00:00Z`);
       return lead;
     })
     .replace(/\s+/gu, " ")
@@ -321,13 +326,17 @@ const make = Effect.gen(function* () {
       return posts.join("\n\n");
     });
 
-  const searchApi = (query: string, archive: boolean): Effect.Effect<ApiOutcome> =>
+  const searchApi = (
+    query: string,
+    now: DateTime.Utc,
+    archive: boolean,
+  ): Effect.Effect<ApiOutcome> =>
     Effect.gen(function* () {
       const token = yield* keys.shared(X_API_KEY_NAME).pipe(Effect.orElseSucceed(() => undefined));
       if (token === undefined) return { kind: "no-key" } as const;
       yield* Effect.annotateCurrentSpan("x.search.paidAttempt", true);
       const reply = yield* Effect.tryPromise(async (signal) => {
-        const response = await fetch(xApiSearchUrl(query, archive), {
+        const response = await fetch(xApiSearchUrl(query, now, archive), {
           signal,
           redirect: "error",
           credentials: "omit",
@@ -370,7 +379,7 @@ const make = Effect.gen(function* () {
         // must exhaust *both* windows before it can make one paid request.
         const backup = (failure?: XSearchError) =>
           Effect.gen(function* () {
-            const api = yield* searchApi(query, history);
+            const api = yield* searchApi(query, now, history);
             if (api.kind === "no-key") {
               return yield* (
                 failure ?? new XSearchError({ reason: "unavailable", detail: X_SEARCH_UNAVAILABLE })

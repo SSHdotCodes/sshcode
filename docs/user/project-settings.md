@@ -107,6 +107,10 @@ list by environment or project. Each task runs on the environment you choose,
 using its project, model, and workspace settings. Fixed-time schedules use that
 environment's time zone, which may differ from your phone's.
 
+A fixed time that passes while the computer is off or asleep is skipped once it is
+more than 10 minutes late. Its row then says **Missed**; use **Run now** if you still
+want that run.
+
 You can edit, pause, resume, run immediately, or delete a task from the list.
 Webhook tasks only run when their URL is called, so they can't be run
 immediately.
@@ -247,7 +251,7 @@ and keeps its messages visible in conversation history.
 **Reclaim space** shows the database size, free pages, WAL size, estimated gain, and required
 free disk space before you run it. Database writes wait during reclamation. It preserves history
 and requires room for temporary database copies plus a safety margin. If active readers keep
-the WAL open, retry after those reads finish.
+the WAL open, try again after those reads finish.
 
 Browser captures and rotated logs have separate retention periods. Expired capture links stop
 working. Completed background job logs and long-inactive terminal histories also expire

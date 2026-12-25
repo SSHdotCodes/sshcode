@@ -63,10 +63,10 @@ describe("ghosttyCellText", () => {
 describe("GhosttyTerminalCore snapshots", () => {
   const cores = new Set<GhosttyTerminalCore>();
 
-  async function createCore(onData: (data: string) => void = () => {}) {
+  async function createCore(onData: (data: string) => void = () => {}, cols = 12, rows = 3) {
     const core = await GhosttyTerminalCore.create(
-      12,
-      3,
+      cols,
+      rows,
       8,
       16,
       {
@@ -291,6 +291,67 @@ describe("GhosttyTerminalCore snapshots", () => {
       expect(core.snapshot()).toEqual(reference.snapshot());
     },
   );
+
+  it("sends pastes and keys as a long running program wants them in a terminal drawn again", async () => {
+    const drawnAgain = async (state: TerminalBufferState) => {
+      const core = await createCore();
+      writeTerminalOutputUpdate(
+        core,
+        readTerminalOutputUpdate(state.output, INITIAL_TERMINAL_OUTPUT_CURSOR),
+      );
+      return {
+        paste: core.encodePaste("one\ntwo"),
+        secondScreen: core.isAlternateScreen(),
+        arrows: core.isApplicationCursorKeys(),
+        mouse: core.isMouseTracking(),
+        keyboard: core.hasKittyKeyboard(),
+      };
+    };
+    const program = "\x1b[?1049h\x1b[?1h\x1b[?2004h\x1b[?1000;1006h\x1b[>1u";
+    const wanted = {
+      paste: "\x1b[200~one\ntwo\x1b[201~",
+      secondScreen: true,
+      arrows: true,
+      mouse: true,
+      keyboard: true,
+    };
+    let state = append(createSession("prompt % "), program);
+    expect(await drawnAgain(state)).toEqual(wanted);
+
+    for (let frame = 0; frame < 80; frame += 1) {
+      state = append(state, `\x1b[H${"x".repeat(8 * 1024)}`);
+    }
+    expect(await drawnAgain(state)).toEqual(wanted);
+
+    // Cleared from another device, the program still runs.
+    state = applyTerminalAttachStreamEvent(state, {
+      type: "cleared",
+      threadId: "terminal-stream-test",
+      terminalId: "term-1",
+    });
+    expect(await drawnAgain(state)).toEqual(wanted);
+  });
+
+  it("uses the whole height again when drawn anew in a taller window after vim was closed", async () => {
+    const inThreeRows = "prompt % vim\r\n\x1b[?1049h\x1b[1;3rfile\x1b[?1049lprompt % ";
+    const state = createSession(inThreeRows);
+    const core = await createCore(undefined, 12, 6);
+    writeTerminalOutputUpdate(
+      core,
+      readTerminalOutputUpdate(state.output, INITIAL_TERMINAL_OUTPUT_CURSOR),
+    );
+    core.write("ls\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6");
+    expect(core.snapshot().rowData.map((row) => row.text)).toEqual(["1", "2", "3", "4", "5", "6"]);
+  });
+
+  it("scrolls back through every line the server keeps of a terminal", async () => {
+    const core = await createCore(undefined, 120, 40);
+    const lines = Array.from({ length: 5_000 }, (_, index) => `line ${index} ${"x".repeat(80)}`);
+    core.write(lines.join("\r\n"));
+    expect(core.scrollbarState()?.total).toBe(5_000);
+    core.scroll(-5_000);
+    expect(core.snapshot().rowData[0]?.text).toBe(lines[0]);
+  });
 
   it("preserves Unicode and split ANSI parser state across batched renderer reads", async () => {
     const [core, reference] = await Promise.all([createCore(), createCore()]);

@@ -78,7 +78,7 @@ describe("message workflow availability", () => {
       }),
     ).toBeNull();
   });
-  it("says the agent forgets the chat when its rewind starts a new session", () => {
+  it("says how the agent goes on when its rewind starts a new session", () => {
     const plan = {
       turnCount: 0,
       canRestoreFiles: true,
@@ -87,7 +87,7 @@ describe("message workflow availability", () => {
       skipConfirmation: false,
     };
     const notice =
-      "This agent cannot rewind a chat: it starts a new session and forgets the earlier conversation.";
+      "This agent cannot rewind a chat: it starts a new session and gets the earlier messages as text.";
     expect(editMessageConfirmationText(plan)).not.toContain(notice);
     expect(editMessageConfirmationText({ ...plan, canRestoreFiles: false })).toBe(
       "Remove this message and everything after it, and put it back in the composer to edit? Files are left as they are.",

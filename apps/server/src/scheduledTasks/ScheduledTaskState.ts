@@ -59,7 +59,12 @@ const make = Effect.gen(function* () {
     empty: { version: 1, deliveries: [], runs: [] },
   }).pipe(
     Effect.mapError(
-      (cause) => new ScheduledTaskError({ message: "Could not load scheduled task state.", cause }),
+      (cause) =>
+        new ScheduledTaskError({
+          message:
+            "The saved schedules could not be read. Check that SSHCode may read its own folder.",
+          cause,
+        }),
     ),
   );
   const state = yield* Ref.make(initial);
@@ -88,7 +93,11 @@ const make = Effect.gen(function* () {
         ).pipe(
           Effect.mapError(
             (cause) =>
-              new ScheduledTaskError({ message: "Could not save scheduled task state.", cause }),
+              new ScheduledTaskError({
+                message:
+                  "The schedules could not be saved. Check that the disk is not full, then try again.",
+                cause,
+              }),
           ),
         );
         yield* Ref.set(state, next);

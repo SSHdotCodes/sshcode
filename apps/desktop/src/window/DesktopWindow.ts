@@ -1,5 +1,6 @@
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -14,6 +15,7 @@ import * as DesktopIpc from "../ipc/DesktopIpc.ts";
 import { isDesktopApplicationSchemeUrl, isTrustedDesktopOriginUrl } from "../ipc/trustedOrigin.ts";
 import * as DesktopAssets from "../app/DesktopAssets.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import * as DesktopState from "../app/DesktopState.ts";
 import { makeComponentLogger } from "../app/DesktopObservability.ts";
 import * as ElectronMenu from "../electron/ElectronMenu.ts";
 import { getDesktopUrl } from "../electron/ElectronProtocol.ts";
@@ -93,8 +95,8 @@ interface ApplicationWindowInput {
   readonly role: DesktopIpc.DesktopIpcWindowRole;
   readonly options: Electron.BrowserWindowConstructorOptions;
   readonly webPreferences: Electron.WebPreferences;
-  /** The page to load, asked again whenever it has to be loaded anew. */
-  readonly url: (window: Electron.BrowserWindow) => string;
+  /** The page to load, asked again whenever it has to be loaded anew, with its crashes of late. */
+  readonly url: (window: Electron.BrowserWindow, recentCrashes: number) => string;
   readonly onFirstReveal: (window: Electron.BrowserWindow) => Effect.Effect<void>;
 }
 
@@ -194,15 +196,20 @@ function getInitialWindowBackgroundColor(shouldUseDarkColors: boolean): string {
 
 type DisplayBounds = Pick<Electron.Rectangle, "x" | "y" | "width" | "height">;
 
-function windowFitsWithinDisplay(
+/** Whether a saved window can be used on a screen as it is: it may hang over an edge, but not far. */
+function windowUsableOnDisplay(
   windowBounds: DesktopAppSettings.DesktopWindowBounds,
   displayBounds: DisplayBounds,
 ): boolean {
+  const middleX = windowBounds.x + windowBounds.width / 2;
+  const middleY = windowBounds.y + windowBounds.height / 2;
   return (
-    windowBounds.x >= displayBounds.x &&
+    windowBounds.width <= displayBounds.width &&
+    windowBounds.height <= displayBounds.height &&
     windowBounds.y >= displayBounds.y &&
-    windowBounds.x + windowBounds.width <= displayBounds.x + displayBounds.width &&
-    windowBounds.y + windowBounds.height <= displayBounds.y + displayBounds.height
+    middleX >= displayBounds.x &&
+    middleX <= displayBounds.x + displayBounds.width &&
+    middleY <= displayBounds.y + displayBounds.height
   );
 }
 
@@ -224,7 +231,7 @@ export function resolveInitialMainWindowBounds(
 ): DesktopAppSettings.DesktopWindowBounds | typeof DesktopAppSettings.DEFAULT_MAIN_WINDOW_SIZE {
   if (
     persistedBounds !== null &&
-    displays.some((display) => windowFitsWithinDisplay(persistedBounds, display))
+    displays.some((display) => windowUsableOnDisplay(persistedBounds, display))
   ) {
     return persistedBounds;
   }
@@ -354,6 +361,7 @@ export const make = Effect.gen(function* () {
   const electronWindow = yield* ElectronWindow.ElectronWindow;
   const previewManager = yield* PreviewManager.PreviewManager;
   const previewPasskeys = yield* PreviewPasskeys.PreviewPasskeys;
+  const desktopState = yield* DesktopState.DesktopState;
   const desktopSettings = yield* DesktopAppSettings.DesktopAppSettings;
   const clientSettings = yield* DesktopClientSettings.DesktopClientSettings;
   const electronApp = yield* ElectronApp.ElectronApp;
@@ -367,6 +375,8 @@ export const make = Effect.gen(function* () {
   // The transient "Connecting to WSL" splash window, tracked separately so it
   // is never mistaken for the real main window.
   const splashWindowRef = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+  // The windows that show the app itself. Others have a look of their own.
+  const applicationWindows = new WeakSet<Electron.BrowserWindow>();
   const context = yield* Effect.context<DesktopWindowRuntimeServices>();
   const runFork = Effect.runForkWith(context);
   const runPromise = Effect.runPromiseWith(context);
@@ -450,6 +460,7 @@ export const make = Effect.gen(function* () {
       },
     });
 
+    applicationWindows.add(window);
     if (input.role === "chat") addChatWindow(window);
     yield* ipc.registerWindow(window, { allowedOriginUrl: applicationUrl, role: input.role });
     yield* rendererHistory.register(window.webContents, { surface: input.role });
@@ -536,9 +547,7 @@ export const make = Effect.gen(function* () {
     installContextMenu(window, window.webContents);
 
     window.webContents.setWindowOpenHandler(({ url }) => {
-      if (Option.isSome(ElectronShell.parseSafeExternalUrl(url))) {
-        void runPromise(electronShell.openExternal(url));
-      }
+      if (ElectronShell.isSafePageLink(url)) void runPromise(electronShell.openExternal(url));
       return { action: "deny" };
     });
     window.webContents.on("will-navigate", (event, url) => {
@@ -552,9 +561,7 @@ export const make = Effect.gen(function* () {
       }
 
       event.preventDefault();
-      if (Option.isSome(ElectronShell.parseSafeExternalUrl(url))) {
-        void runPromise(electronShell.openExternal(url));
-      }
+      if (ElectronShell.isSafePageLink(url)) void runPromise(electronShell.openExternal(url));
     });
     window.webContents.on("will-redirect", (event) => {
       if (!event.isMainFrame) {
@@ -644,7 +651,9 @@ export const make = Effect.gen(function* () {
       if (window.isDestroyed()) {
         return;
       }
-      void window.loadURL(input.url(window)).catch(() => undefined);
+      void window
+        .loadURL(input.url(window, rendererRecoveryTimestamps.length))
+        .catch(() => undefined);
     };
     const scheduleDevelopmentLoadRetry = () => {
       if (developmentLoadRetryFiber !== undefined || window.isDestroyed()) {
@@ -718,7 +727,9 @@ export const make = Effect.gen(function* () {
         details.reason === "crashed" ||
         details.reason === "oom" ||
         details.reason === "killed" ||
-        details.reason === "abnormal-exit";
+        details.reason === "abnormal-exit" ||
+        details.reason === "launch-failed" ||
+        details.reason === "memory-eviction";
       // Long sessions can OOM the renderer (V8 heap exhaustion from
       // accumulated thread state). Without a reload the user is left staring
       // at a dead white window while agents keep running invisibly, so
@@ -818,7 +829,14 @@ export const make = Effect.gen(function* () {
       role: "main",
       options: { ...initialBounds, minWidth: 840, minHeight: 620 },
       webPreferences: { webviewTag: true },
-      url: () => applicationUrl,
+      // After a crash the page comes back where the user was. Crashing there again, it starts anew.
+      url: (created, recentCrashes) => {
+        const lastUrl = created.webContents.getURL();
+        return recentCrashes === 1 &&
+          isSameOriginRendererNavigation({ applicationUrl, navigationUrl: lastUrl })
+          ? lastUrl
+          : applicationUrl;
+      },
       onFirstReveal: (revealed) =>
         Effect.gen(function* () {
           // Reveal the real window, then close the connecting splash (if any) so the
@@ -965,9 +983,23 @@ export const make = Effect.gen(function* () {
     window.on("move", scheduleBoundsPersist);
     window.on("maximize", scheduleBoundsPersist);
     window.on("unmaximize", scheduleBoundsPersist);
-    window.on("close", () => {
+    window.on("close", (event) => {
       runFork(flushBoundsPersist);
+      // On a Mac the app goes on without its window, and this window's page is what alerts the user
+      // and fills the menu bar. Closing it puts it away, so the user still hears from their chats.
+      if (environment.platform !== "darwin" || Ref.getUnsafe(desktopState.quitting)) return;
+      event.preventDefault();
+      const putAway = () => {
+        if (window.isDestroyed()) return;
+        window.hide();
+        chatWindows.mainPutAway(true);
+      };
+      if (!window.isFullScreen()) return putAway();
+      // Hidden while it fills the screen, it would leave an empty black space behind.
+      window.once("leave-full-screen", putAway);
+      window.setFullScreen(false);
     });
+    window.on("show", () => chatWindows.mainPutAway(false));
 
     window.on("closed", () => {
       clearBoundsPersist();
@@ -990,6 +1022,7 @@ export const make = Effect.gen(function* () {
   }).pipe(Effect.withSpan("desktop.window.createMain"));
 
   const ensureMain = Effect.gen(function* () {
+    yield* Deferred.await(desktopState.windowsCanOpen);
     const existingWindow = yield* currentMainWindow;
     if (Option.isSome(existingWindow)) {
       return existingWindow.value;
@@ -1044,6 +1077,7 @@ export const make = Effect.gen(function* () {
     main: electronWindow.main,
     revealOrCreateMain,
     settings: desktopSettings,
+    quitting: () => Ref.getUnsafe(desktopState.quitting),
     screens,
     screenOf: (window) => {
       try {
@@ -1058,6 +1092,8 @@ export const make = Effect.gen(function* () {
   // window that is asked for opens while that server is down. Development serves the page itself,
   // and a WSL-only start has its splash until the server is up.
   const waitingForBackend = Effect.gen(function* () {
+    // A click on the Dock icon or a link can ask before the start got this far.
+    yield* Deferred.await(desktopState.windowsCanOpen);
     if (yield* Ref.get(backendReadyRef)) return false;
     const settings = yield* desktopSettings.get;
     if (!settings.localEnvironmentEnabled) return false;
@@ -1138,7 +1174,14 @@ export const make = Effect.gen(function* () {
     const targetWindow = Option.isSome(existingWindow) ? existingWindow.value : yield* ensureMain;
     if (targetWindow.isDestroyed()) return;
     const send = Effect.sync(() => {
-      if (!targetWindow.isDestroyed()) targetWindow.webContents.send(channel, payload);
+      if (targetWindow.isDestroyed()) return;
+      if (Option.isNone(existingWindow) && payload === "open-settings") {
+        // A new window starts listening only after this load, so its address carries the request.
+        const url = `${getDesktopUrl(environment.isDevelopment)}#/settings`;
+        void targetWindow.loadURL(url).catch(() => undefined);
+        return;
+      }
+      targetWindow.webContents.send(channel, payload);
     });
     // The renderer must learn about the event even when another process refuses to
     // yield the foreground, so send first and treat the reveal as best effort.
@@ -1254,8 +1297,11 @@ export const make = Effect.gen(function* () {
     }),
     syncAppearance: Effect.gen(function* () {
       const shouldUseDarkColors = yield* electronTheme.shouldUseDarkColors;
+      // A popup or a capture has no title bar of ours to recolor, and asking for it throws.
       yield* electronWindow.syncAllAppearance((window) =>
-        syncWindowAppearance(window, shouldUseDarkColors, environment.platform),
+        applicationWindows.has(window)
+          ? syncWindowAppearance(window, shouldUseDarkColors, environment.platform)
+          : Effect.void,
       );
     }).pipe(Effect.withSpan("desktop.window.syncAppearance")),
   });

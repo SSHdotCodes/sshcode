@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it } from "vite-plus/test";
 
 import {
   type Codesign,
+  NoSignatureVerdictError,
   verifyMacHarnessIdentity,
   verifyMacNativeIdentity,
 } from "./MacHarnessIdentity.ts";
@@ -441,6 +442,16 @@ describe("verifyMacNativeIdentity", () => {
   ])("refuses %s", async (_, sig, error) => {
     const installed = native(google)(tempDir("acp-installed-"));
     await expect(check(installed, native(sig)(tempDir("acp-new-")))).rejects.toThrow(error);
+  });
+
+  it("tells a codesign that does not answer from one that refuses", async () => {
+    const installed = native(google)(tempDir("acp-installed-"));
+    const candidate = native({ ...google, team: "ABCDE12345" })(tempDir("acp-new-"));
+    const silent: Codesign = () => Promise.reject(new Error("spawn EAGAIN"));
+    await expect(
+      verifyMacNativeIdentity(installed, candidate, signal(), silent),
+    ).rejects.toBeInstanceOf(NoSignatureVerdictError);
+    await expect(check(installed, candidate)).rejects.not.toBeInstanceOf(NoSignatureVerdictError);
   });
 
   it("checks Antigravity's two binaries as plain files side by side in one folder", async () => {

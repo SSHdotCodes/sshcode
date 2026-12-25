@@ -64,7 +64,9 @@ import {
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as HostPowerMonitor from "./background/HostPowerMonitor.ts";
 import * as KeepAwake from "./background/KeepAwake.ts";
+import * as NetworkDrives from "./process/NetworkDrives.ts";
 import * as NonBlockingSpawner from "./process/NonBlockingSpawner.ts";
+import * as QuickFiles from "./process/QuickFiles.ts";
 import * as SpawnLauncher from "./process/SpawnLauncher.ts";
 import * as ServerConfig from "./config.ts";
 import * as ControlListener from "./control/ControlListener.ts";
@@ -78,12 +80,15 @@ import { withUntracedRequests } from "./http.ts";
 import * as ServerHttp from "./http.ts";
 import { layerTransportSecurity } from "./httpSecurity.ts";
 import {
+  closeVanishedClients,
+  dropSilentClientsOnClose,
   exemptLongUploadsFromRequestTimeout,
   guardHttpResponseWriteErrors,
+  keepIdleTunnelConnections,
 } from "./httpResponseErrorGuard.ts";
-import { fixPath } from "./os-jank.ts";
+import { addInstallerPath, fixPath } from "./os-jank.ts";
 import * as Ws from "./ws.ts";
-import { ImmediateCompressionWebSocket } from "./wsImmediateCompression.ts";
+import { mainSocketOptions } from "./wsImmediateCompression.ts";
 import * as AgentScopeLive from "./process/agentScope.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as NodePtyAdapter from "./terminal/NodePtyAdapter.ts";
@@ -215,6 +220,7 @@ import {
   MANAGED_TUNNEL_FIRST_REGISTRATION_JITTER,
   MANAGED_TUNNEL_RECOVERY_COOLDOWN,
   managedTunnelStartupAction,
+  retryDesiredLinkReconcile,
   retryManagedTunnelRegistration,
 } from "./cloud/managedTunnelStartup.ts";
 import * as CloudCliTokenManager from "./cloud/CliTokenManager.ts";
@@ -256,7 +262,7 @@ import * as OrchestrationHttp from "./orchestration-v2/http.ts";
 import * as ProjectHttp from "./project/http.ts";
 import * as NetService from "@t3tools/shared/Net";
 import * as RelayClient from "@t3tools/shared/relayClient";
-import { disableTailscaleServe, ensureTailscaleServe } from "@t3tools/tailscale";
+import { serveOverTailscale } from "@t3tools/tailscale";
 import { loadTrustedOwnerKeys, trustedOwnerKeysFile } from "./auth/TrustedOwnerKeys.ts";
 import * as ServerActivation from "./serverActivation.ts";
 
@@ -360,6 +366,12 @@ const layerRelayClient = Layer.unwrap(
   }),
 );
 
+// For project folders on a network drive that stops answering.
+const layerHungFolderGuards = Layer.merge(
+  NonBlockingSpawner.layer,
+  NetworkDrives.layerFileSystem.pipe(Layer.provide(QuickFiles.layerFileSystem)),
+);
+
 const layerHttpServer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
@@ -374,28 +386,28 @@ const layerHttpServer = Layer.unwrap(
       () =>
         holdEarlyRequests(
           exemptLongUploadsFromRequestTimeout(
-            guardHttpResponseWriteErrors(gateRouteRequests(NodeHttp.createServer(), routeGate)),
+            guardHttpResponseWriteErrors(
+              keepIdleTunnelConnections(
+                closeVanishedClients(
+                  dropSilentClientsOnClose(gateRouteRequests(NodeHttp.createServer(), routeGate)),
+                ),
+              ),
+            ),
           ),
         ),
       {
         ...(fd === null ? { host: config.host ?? "127.0.0.1", port: config.port } : { fd }),
         gracefulShutdownTimeout: HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS,
-        // Negotiate permessage-deflate with clients that offer it; clients
-        // that don't still get uncompressed frames on their connection.
-        // Context takeover stays enabled (ws default) so the compression
-        // window is shared across frames — that also makes small frames cheap
-        // to compress, so no size threshold is set (ws only honors
-        // `threshold` when context takeover is disabled).
-        websocket: { perMessageDeflate: true, WebSocket: ImmediateCompressionWebSocket },
+        websocket: mainSocketOptions,
       },
     );
   }),
 ).pipe(
-  // NodeHttpServer.layer also outputs NodeServices, whose spawner would shadow the wrapped one.
-  (layer) => NonBlockingSpawner.layer.pipe(Layer.provideMerge(layer)),
+  // NodeHttpServer.layer also outputs NodeServices, whose spawner and file system would shadow the wrapped ones.
+  (layer) => layerHungFolderGuards.pipe(Layer.provideMerge(layer)),
 );
 
-const layerPlatformServices = NonBlockingSpawner.layer.pipe(Layer.provideMerge(NodeServices.layer));
+const layerPlatformServices = layerHungFolderGuards.pipe(Layer.provideMerge(NodeServices.layer));
 
 const layerPersistence = Layer.empty.pipe(Layer.provideMerge(SqlitePersistence.layerConfig));
 
@@ -1031,6 +1043,7 @@ const layerMakeServer = Layer.unwrap(
     const layerLauncher = ServiceLauncherClient.layer;
 
     yield* fixPath({ shellEnvironmentPrepared: config.shellEnvironmentPrepared });
+    yield* addInstallerPath;
 
     const layerHttpListening = Layer.effectDiscard(
       Effect.gen(function* () {
@@ -1084,55 +1097,17 @@ const layerMakeServer = Layer.unwrap(
     );
     const layerTailscaleServe = config.tailscaleServeEnabled
       ? Layer.effectDiscard(
-          Effect.acquireRelease(
-            Effect.gen(function* () {
-              yield* Deferred.succeed(tailscaleParked, undefined).pipe(Effect.orDie);
-              yield* awaitActivation;
-              const server = yield* HttpServer.HttpServer;
-              const address = server.address;
-              if (typeof address === "string" || !("port" in address)) {
-                return null;
-              }
-
-              const localPort = address.port;
-              return yield* ensureTailscaleServe({
-                localPort,
-                servePort: config.tailscaleServePort,
-                localHost: "127.0.0.1",
-              }).pipe(
-                Effect.as({ localPort, servePort: config.tailscaleServePort }),
-                Effect.tap(() =>
-                  Effect.logInfo("Tailscale Serve configured", {
-                    localPort,
-                    servePort: config.tailscaleServePort,
-                  }),
-                ),
-                Effect.catch((cause) =>
-                  Effect.logWarning("Failed to configure Tailscale Serve", {
-                    cause,
-                    localPort,
-                    servePort: config.tailscaleServePort,
-                  }).pipe(Effect.as(null)),
-                ),
-              );
-            }),
-            (configured) =>
-              configured
-                ? disableTailscaleServe({ servePort: configured.servePort }).pipe(
-                    Effect.tap(() =>
-                      Effect.logInfo("Tailscale Serve disabled", {
-                        servePort: configured.servePort,
-                      }),
-                    ),
-                    Effect.catch((cause) =>
-                      Effect.logWarning("Failed to disable Tailscale Serve", {
-                        cause,
-                        servePort: configured.servePort,
-                      }),
-                    ),
-                  )
-                : Effect.void,
-          ),
+          Effect.gen(function* () {
+            yield* Deferred.succeed(tailscaleParked, undefined).pipe(Effect.orDie);
+            yield* awaitActivation;
+            const server = yield* HttpServer.HttpServer;
+            const address = server.address;
+            if (typeof address === "string" || !("port" in address)) return;
+            yield* serveOverTailscale({
+              localPort: address.port,
+              servePort: config.tailscaleServePort,
+            });
+          }),
         )
       : Layer.empty;
     const layerCloudDesiredLinkReconcile = Layer.effectDiscard(
@@ -1316,29 +1291,22 @@ const layerMakeServer = Layer.unwrap(
               yield* endpointRuntime.requestRecovery(startupAction.config);
             }
             if (startupAction.action === "reconcile_link") {
-              const reconciledMode = yield* cloudLink
-                .reconcileDesiredLinkIfStillDesired(localOrigin)
-                .pipe(
-                  Effect.retry({
-                    while: CloudLink.shouldRetryCloudLink,
-                    schedule: Schedule.exponential("1 second").pipe(
-                      Schedule.modifyDelay(({ duration }) =>
-                        Effect.succeed(Duration.min(duration, Duration.seconds(30))),
-                      ),
-                      Schedule.upTo({ duration: "10 minutes" }),
-                    ),
-                  }),
-                  Effect.tap((mode) =>
-                    mode === null
-                      ? Effect.void
-                      : Effect.logInfo("T3 Connect desired link reconciled on startup"),
-                  ),
-                  Effect.catch((cause) =>
-                    Effect.logWarning("Failed to reconcile T3 Connect desired link on startup", {
-                      cause,
-                    }).pipe(Effect.as(null)),
-                  ),
-                );
+              const reconciledMode = yield* retryDesiredLinkReconcile(
+                cloudLink.reconcileDesiredLinkIfStillDesired(localOrigin),
+                CloudLink.shouldRetryCloudLink,
+                CloudLink.isCloudLinkUnanswered,
+              ).pipe(
+                Effect.tap((mode) =>
+                  mode === null
+                    ? Effect.void
+                    : Effect.logInfo("T3 Connect desired link reconciled on startup"),
+                ),
+                Effect.catch((cause) =>
+                  Effect.logWarning("Failed to reconcile T3 Connect desired link on startup", {
+                    cause,
+                  }).pipe(Effect.as(null)),
+                ),
+              );
               if (reconciledMode === "managed") {
                 const afterReconcile = yield* registerManagedTunnel;
                 if (afterReconcile.status === "recovery_required") {
@@ -1440,5 +1408,5 @@ export const runServer: Effect.Effect<
 > = Layer.launch(
   // For the layers above whose spawner requirement is met by the caller's runtime.
   // The launcher comes first, while this process is small, and goes last.
-  layerMakeServer.pipe(Layer.provide(NonBlockingSpawner.layer), Layer.provide(SpawnLauncher.layer)),
+  layerMakeServer.pipe(Layer.provide(layerHungFolderGuards), Layer.provide(SpawnLauncher.layer)),
 );

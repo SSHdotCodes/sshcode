@@ -50,6 +50,42 @@ describe("supersededTurnItemSequences", () => {
   });
 });
 
+it.effect("has its place on the disk before it replaces the last one", () =>
+  Effect.gen(function* () {
+    const real = yield* FileSystem.FileSystem;
+    const steps: string[] = [];
+    const recording = FileSystem.FileSystem.of({
+      ...real,
+      open: (path, options) =>
+        real.open(path, options).pipe(
+          Effect.map((file): FileSystem.File =>
+            Object.create(file, {
+              sync: { value: Effect.tap(file.sync, () => Effect.sync(() => steps.push("flush"))) },
+            }),
+          ),
+        ),
+      rename: (from, to) =>
+        real.rename(from, to).pipe(Effect.tap(() => Effect.sync(() => steps.push("rename")))),
+    });
+    yield* Effect.gen(function* () {
+      const cursor = yield* EventLogCompaction.EventLogCursor;
+      steps.length = 0;
+      yield* cursor.save({ retainedFrom: 5 });
+      expect(steps).toEqual(["flush", "rename"]);
+    }).pipe(
+      Effect.provide(
+        EventLogCompaction.layerCursor.pipe(
+          Layer.provide(SqlitePersistence.layerMemory),
+          Layer.provideMerge(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-event-log-cursor-" }),
+          ),
+          Layer.provideMerge(Layer.succeed(FileSystem.FileSystem, recording)),
+        ),
+      ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("deletes only in-between turn item copies inside the window", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -201,13 +237,16 @@ const readCursor = Effect.gen(function* () {
 const awaitCursor = (through: number, retainedFrom = 0) =>
   Effect.gen(function* () {
     for (let attempt = 0; attempt < 600; attempt += 1) {
-      const cursor = yield* readCursor.pipe(Effect.orElseSucceed(() => null));
+      const cursor = (yield* readCursor.pipe(Effect.orElseSucceed(() => null))) as {
+        readonly through: number;
+        readonly retainedFrom: number;
+      } | null;
+      // Everything kept is 0 until the trimmer has looked, and 1 from then on.
       if (
-        JSON.stringify(cursor) ===
-        JSON.stringify({ through, retainedFrom, agedThrough: 0, shortenedThrough: 0 })
-      ) {
-        return cursor;
-      }
+        cursor?.through === through &&
+        Math.max(cursor.retainedFrom, 1) === Math.max(retainedFrom, 1)
+      )
+        return { ...cursor, retainedFrom };
       yield* attempt < 100 ? Effect.yieldNow : TestClock.withLive(Effect.sleep("10 millis"));
     }
     return yield* readCursor;
@@ -466,7 +505,8 @@ it.effect("ages week-old tool outputs in the background and saves how far it got
         for (let attempt = 0; attempt < 100; attempt += 1) {
           cursor = yield* readCursor.pipe(Effect.orElseSucceed(() => null));
           if ((cursor as { agedThrough?: number } | null)?.agedThrough === 1) break;
-          yield* Effect.yieldNow;
+          // The file is written by a real disk.
+          yield* TestClock.withLive(Effect.sleep("10 millis"));
         }
         expect(cursor).toMatchObject({ agedThrough: 1 });
         expect(yield* storedLength).toBeLessThan(2_200);

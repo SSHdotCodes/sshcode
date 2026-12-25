@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { ApiKeyExpiryPicker } from "./ApiKeyExpiryPicker";
 import { useAtomValue } from "@effect/atom-react";
 import type { ApiKeyScope } from "@t3tools/contracts";
@@ -27,6 +28,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { environmentSession } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { WorkLogRow } from "./WorkLog";
@@ -195,6 +197,7 @@ function PendingSecretRequestForm(props: {
     }
   };
 
+  const privateLabel = usePrivacyLabel();
   const info = secretRequestApproval(item, accessScope);
   if (info) {
     const disabled = !allowed || submitting;
@@ -245,12 +248,12 @@ function PendingSecretRequestForm(props: {
                 checked={accessScope === "repo"}
                 onChange={() => choose("repo")}
               />
-              All chats in this repo · {info.repo.name}
+              All chats in this repo · {privateLabel("Project", info.repo.root, info.repo.name)}
             </label>
             {accessScope === "repo"
               ? info.paths.map((path) => (
                   <p key={path} className="ml-5 wrap-anywhere text-xs text-muted-foreground">
-                    {path}
+                    {privateLabel("Folder", path, path)}
                   </p>
                 ))
               : null}
@@ -261,7 +264,10 @@ function PendingSecretRequestForm(props: {
           {info.notice ? <p>{info.notice}</p> : null}
         </div>
         {error || !allowed ? (
-          <p role="alert" className="text-xs text-destructive">
+          <p
+            role="alert"
+            className={cn("text-xs", error ? "text-destructive" : "text-warning-foreground")}
+          >
             {error ??
               (remote
                 ? "Approve this on the computer running SSHCode. Keys are released only from a direct connection."
@@ -359,7 +365,7 @@ function PendingSecretRequestForm(props: {
             <p className="text-sm text-muted-foreground">{item.reason}</p>
           ) : null}
         </div>
-        <p role="alert" className="text-xs text-destructive">
+        <p role="alert" className="text-xs text-warning-foreground">
           Save this on the computer running SSHCode. Keys are saved only from a direct connection.
         </p>
       </section>

@@ -55,8 +55,8 @@ export function mediaActionByteSource(source: MediaActionSource): MediaActionSou
   };
 }
 
-/** Copy re-encodes in the browser, which cannot decode HEIC; the sent copy stands in. */
-function mediaCopySource(source: MediaActionSource): MediaActionSource {
+/** Copying and drawing decode the picture here, which HEIC does not allow; the sent copy stands in. */
+function mediaDecodableSource(source: MediaActionSource): MediaActionSource {
   const mimeType = source.original?.mimeType;
   if (mimeType !== "image/heic" && mimeType !== "image/heif") return mediaActionByteSource(source);
   const { original: _original, ...sent } = source;
@@ -125,6 +125,10 @@ export function useMediaActions(source: MediaActionSource) {
     [createAssetUrl, assertCanReadMedia],
   );
   const actionUrl = useCallback(() => resolveUrl(byteSource), [resolveUrl, byteSource]);
+  const decodableUrl = useCallback(
+    () => resolveUrl(mediaDecodableSource(source)),
+    [resolveUrl, source],
+  );
   const save = useCallback(async () => {
     await downloadMedia(await actionUrl(), mediaFileName(byteSource));
   }, [actionUrl, byteSource]);
@@ -137,10 +141,10 @@ export function useMediaActions(source: MediaActionSource) {
     }
     // Start the clipboard write in the user gesture; fetching/decoding may finish later.
     await navigator.clipboard.write([
-      new ClipboardItem({ "image/png": resolveUrl(mediaCopySource(source)).then(readMediaPng) }),
+      new ClipboardItem({ "image/png": decodableUrl().then(readMediaPng) }),
     ]);
-  }, [resolveUrl, source, assertCanReadMedia]);
-  return { save, copyImage, canReadMedia, assertCanReadMedia, actionUrl };
+  }, [decodableUrl, assertCanReadMedia]);
+  return { save, copyImage, canReadMedia, assertCanReadMedia, actionUrl, decodableUrl };
 }
 
 type MediaByteAction = "save" | "copy-image";

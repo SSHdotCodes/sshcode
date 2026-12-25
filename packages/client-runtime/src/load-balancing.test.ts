@@ -20,10 +20,7 @@ describe("chooseLoadBalancedEnvironment", () => {
   it("returns null with no candidates or no usable resources", () => {
     expect(chooseLoadBalancedEnvironment([], now)).toBeNull();
     expect(
-      chooseLoadBalancedEnvironment(
-        [{ environmentId: "a", resources: null, weight: 1 }],
-        now,
-      ),
+      chooseLoadBalancedEnvironment([{ environmentId: "a", resources: null, weight: 1 }], now),
     ).toBeNull();
   });
 

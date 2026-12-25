@@ -277,3 +277,117 @@ it.effect(
       ),
     ),
 );
+
+it.effect(
+  "refuses a replayed proof and keeps the slot usable after a power cut on a reused or new slot",
+  () =>
+    Effect.gen(function* () {
+      const syncedFiles = new Set<string>();
+      const unsyncedData = new Set<string>();
+      const unsyncedDir = new Map<string, Uint8Array | undefined>();
+      const snapshotBefore = (fs: FileSystem.FileSystem, target: string) =>
+        fs.readFile(target).pipe(
+          Effect.map((bytes) => Uint8Array.from(bytes)),
+          Effect.orElseSucceed(() => undefined),
+        );
+      const layerPowerCutFs = Layer.effect(
+        FileSystem.FileSystem,
+        Effect.map(FileSystem.FileSystem, (fs) => ({
+          ...fs,
+          open: (path: string, options?: Parameters<typeof fs.open>[1]) =>
+            Effect.map(
+              fs.open(path, options),
+              (file) =>
+                new Proxy(file, {
+                  get: (target, prop) =>
+                    prop === "sync"
+                      ? Effect.tap(target.sync, () =>
+                          Effect.sync(() => {
+                            syncedFiles.add(path);
+                            for (const filePath of unsyncedDir.keys()) {
+                              if (filePath.startsWith(`${path}/`)) unsyncedDir.delete(filePath);
+                            }
+                          }),
+                        )
+                      : Reflect.get(target, prop, target),
+                }),
+            ),
+          rename: (from: string, to: string) =>
+            snapshotBefore(fs, to).pipe(
+              Effect.flatMap((previous) =>
+                Effect.tap(fs.rename(from, to), () =>
+                  Effect.sync(() => {
+                    if (syncedFiles.has(from)) unsyncedData.delete(to);
+                    else unsyncedData.add(to);
+                    if (!unsyncedDir.has(to)) unsyncedDir.set(to, previous);
+                  }),
+                ),
+              ),
+            ),
+          link: (from: string, to: string) =>
+            snapshotBefore(fs, to).pipe(
+              Effect.flatMap((previous) =>
+                Effect.tap(fs.link(from, to), () =>
+                  Effect.sync(() => {
+                    if (!syncedFiles.has(from)) unsyncedData.add(to);
+                    if (!unsyncedDir.has(to)) unsyncedDir.set(to, previous);
+                  }),
+                ),
+              ),
+            ),
+        })),
+      ).pipe(Layer.provide(NodeServices.layer));
+
+      yield* Effect.gen(function* () {
+        const store = yield* ServerSecretStore.ServerSecretStore;
+        const fs = yield* FileSystem.FileSystem;
+        const first = new Uint8Array(32).fill(1);
+        const second = new Uint8Array(32).fill(2);
+        second[0] = 1;
+        second[1] = 1;
+        const unrelated = new Uint8Array(32).fill(3);
+        unrelated[0] = 1;
+        unrelated[1] = 1;
+
+        // Case 1: brand-new slot creation must survive a power cut (no replay after reboot).
+        yield* recordDpopReplayMarker(store, first);
+        for (const [filePath, previous] of unsyncedDir) {
+          if (previous === undefined) yield* fs.remove(filePath, { force: true });
+          else yield* fs.writeFile(filePath, previous);
+        }
+        expect(Exit.isFailure(yield* recordDpopReplayMarker(store, first).pipe(Effect.exit))).toBe(
+          true,
+        );
+
+        // Expire the slot so the next proof reuses it via store.set().
+        yield* TestClock.adjust("306 seconds");
+        unsyncedData.clear();
+        unsyncedDir.clear();
+
+        // Case 2: reusing an expired slot must survive a power cut without truncating to 0 bytes
+        // or reverting to the expired marker.
+        yield* recordDpopReplayMarker(store, second);
+        for (const filePath of unsyncedData) yield* fs.writeFile(filePath, new Uint8Array(0));
+        expect(
+          Exit.isSuccess(yield* recordDpopReplayMarker(store, unrelated).pipe(Effect.exit)),
+        ).toBe(true);
+
+        for (const [filePath, previous] of unsyncedDir) {
+          if (previous === undefined) yield* fs.remove(filePath, { force: true });
+          else yield* fs.writeFile(filePath, previous);
+        }
+        expect(Exit.isFailure(yield* recordDpopReplayMarker(store, second).pipe(Effect.exit))).toBe(
+          true,
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          ServerSecretStore.layer.pipe(
+            Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-dpop-powercut-" })),
+            Layer.provideMerge(layerPowerCutFs),
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      );
+    }),
+);

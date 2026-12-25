@@ -15,6 +15,7 @@ const SANITIZED_HTML_SELECTOR = [
   "style",
   "svg",
   '[aria-hidden="true"]',
+  '[data-markdown-copy=""]',
   ...SKIPPED_CLASS_NAMES.map((className) => `.${className}`),
 ].join(", ");
 
@@ -31,10 +32,12 @@ function isSkippedElement(element: Element): boolean {
 
 /** Hoists surrounding whitespace outside the markers: "` bold `" → " **bold** ". */
 function wrapInlineMarker(content: string, marker: string): string {
-  const match = /^(\s*)([\s\S]*?)(\s*)$/.exec(content);
-  const core = match?.[2] ?? "";
-  if (!core) return content;
-  return `${match?.[1] ?? ""}${marker}${core}${marker}${match?.[3] ?? ""}`;
+  const trimmedStart = content.trimStart();
+  if (!trimmedStart) return content;
+  const leading = content.slice(0, content.length - trimmedStart.length);
+  const core = trimmedStart.trimEnd();
+  const trailing = trimmedStart.slice(core.length);
+  return `${leading}${marker}${core}${marker}${trailing}`;
 }
 
 /**
@@ -84,7 +87,10 @@ function resolveCodeBlockLanguage(pre: Element): string | null {
 function serializeCodeBlock(pre: Element): string {
   const code = (pre.textContent ?? "").replace(/\n$/, "");
   const fence = codeFenceFor(code);
-  return `${fence}${resolveCodeBlockLanguage(pre) ?? ""}\n${code}\n${fence}\n\n`;
+  const language = resolveCodeBlockLanguage(pre);
+  const title = pre.closest("[data-fence-title]")?.getAttribute("data-fence-title");
+  const info = title ? `${language ?? "text"} title="${title}"` : (language ?? "");
+  return `${fence}${info}\n${code}\n${fence}\n\n`;
 }
 
 function serializeTableCell(cell: Element): string {
@@ -133,18 +139,13 @@ function serializeListItem(item: Element, ordered: boolean, index: number): stri
     ':scope > input[type="checkbox"], :scope > p > input[type="checkbox"]',
   );
   const task = checkbox ? `[${(checkbox as HTMLInputElement).checked ? "x" : " "}] ` : "";
-  const marker = ordered ? `${index}. ${task}` : `- ${task}`;
-  let content = serializeChildren(item)
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  const marker = ordered ? `${index}. ` : "- ";
   // Tight list items (no paragraph children) keep nested lists on adjacent lines.
-  if (!item.querySelector(":scope > p")) {
-    content = content.replace(/\n{2,}/g, "\n");
-  }
+  const content = tidyMarkdown(serializeChildren(item), item.querySelector(":scope > p") ? 1 : 0);
   const continuationIndent = " ".repeat(marker.length);
   const [first = "", ...rest] = content.split("\n");
   return [
-    `${marker}${first}`,
+    `${marker}${task}${first}`,
     ...rest.map((line) => (line.length > 0 ? `${continuationIndent}${line}` : line)),
   ].join("\n");
 }
@@ -169,15 +170,26 @@ function serializeList(list: Element, ordered: boolean): string {
 }
 
 function serializeBlockquote(quote: Element): string {
-  const content = serializeChildren(quote)
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-  if (!content) return "";
+  const content = tidyMarkdown(serializeChildren(quote));
+  return content ? quoteLines(content) : "";
+}
+
+function quoteLines(content: string): string {
   const quoted = content
     .split("\n")
     .map((line) => (line.length > 0 ? `> ${line}` : ">"))
     .join("\n");
   return `${quoted}\n\n`;
+}
+
+/** A `> [!NOTE]` box: its title is drawn by the app, so the marker line takes its place. */
+function serializeAlert(alert: Element, kind: string): string {
+  const firstChild = alert.children[0];
+  const title = firstChild?.getAttribute("data-thread-find-ignore") === "true" ? firstChild : null;
+  const body = [...alert.childNodes].filter((child) => child !== title);
+  const content = tidyMarkdown(body.map(serializeNode).join(""));
+  if (!title) return content ? quoteLines(content) : "";
+  return quoteLines(content ? `[!${kind.toUpperCase()}]\n${content}` : `[!${kind.toUpperCase()}]`);
 }
 
 function serializeDetails(details: Element): string {
@@ -190,9 +202,37 @@ function serializeDetails(details: Element): string {
   return `<details${open}>\n<summary>${summary}</summary>${content ? `\n\n${content}` : ""}\n</details>\n\n`;
 }
 
+/** The label in a footnote's id or link, such as `1` in `user-content-fn-1`. */
+function footnoteLabel(reference: string | null): string {
+  const label = /^#?(?:user-content-)*fn-(.+)$/.exec(reference ?? "")?.[1] ?? "";
+  try {
+    return decodeURIComponent(label);
+  } catch {
+    return label;
+  }
+}
+
+/** The notes under a message, as the `[^1]: …` definitions they are written as. */
+function serializeFootnotes(section: Element): string {
+  return [...section.querySelectorAll(":scope > ol > li")]
+    .map((note) => {
+      const [first = "", ...rest] = tidyMarkdown(serializeChildren(note)).split("\n");
+      return [
+        `[^${footnoteLabel(note.id)}]: ${first}`,
+        ...rest.map((line) => line && `    ${line}`),
+      ]
+        .join("\n")
+        .concat("\n\n");
+    })
+    .join("");
+}
+
 function serializeAnchor(anchor: Element): string {
   const markdownCopy = anchor.getAttribute("data-markdown-copy");
   if (markdownCopy !== null) return markdownCopy;
+  if (anchor.hasAttribute("data-footnote-backref")) return "";
+  if (anchor.hasAttribute("data-footnote-ref"))
+    return `[^${footnoteLabel(anchor.getAttribute("href"))}]`;
   const content = serializeChildren(anchor);
   const href = anchor.getAttribute("href") ?? "";
   if (!/^https?:\/\//i.test(href)) return content;
@@ -222,7 +262,9 @@ function serializeChildren(node: Node): string {
 
 function serializeNode(node: Node): string {
   if (node.nodeType === Node.TEXT_NODE) {
-    const text = node.textContent ?? "";
+    let text = node.textContent ?? "";
+    // The renderer writes a line break as `<br>` plus a newline; both are one break.
+    if ((node.previousSibling as Element | null)?.tagName === "BR") text = text.replace(/^\n/, "");
     // Inter-block formatting whitespace from the renderer collapses to a
     // newline; real inline whitespace passes through untouched.
     if (text.includes("\n") && text.trim().length === 0) return "\n";
@@ -244,7 +286,8 @@ function serializeNode(node: Node): string {
 
   switch (element.tagName) {
     case "BR":
-      return "\n";
+      // A table row is one line, so a cell's line break stays written as one.
+      return element.closest("td, th") ? "<br>" : "\n";
     case "HR":
       return "---\n\n";
     case "P":
@@ -279,9 +322,19 @@ function serializeNode(node: Node): string {
       return serializeBlockquote(element);
     case "TABLE":
       return serializeTable(element);
+    // The tag keeps 10<sup>6</sup> from copying as 106; a footnote's number writes itself.
+    case "SUP":
+    case "SUB": {
+      const content = serializeChildren(element);
+      const tag = element.localName;
+      return !content || content.startsWith("[^") ? content : `<${tag}>${content}</${tag}>`;
+    }
     case "DIV":
     case "SECTION":
     case "ARTICLE": {
+      const alert = element.getAttribute("data-markdown-alert");
+      if (alert) return serializeAlert(element, alert);
+      if (element.hasAttribute("data-footnotes")) return serializeFootnotes(element);
       const content = serializeChildren(element);
       return content && !content.endsWith("\n") ? `${content}\n` : content;
     }
@@ -357,15 +410,36 @@ function soleCodeBlock(container: Node): Element | null {
   return scan.other ? null : scan.pre;
 }
 
-/** Collapses serializer spacing artifacts without touching fenced code content. */
-function tidyMarkdown(markdown: string): string {
-  return markdown
-    .split(/(```[\s\S]*?(?:```|$))/)
-    .map((part, index) =>
-      index % 2 === 1 ? part : part.replace(/[ \t]+(?=\n)/g, "").replace(/\n{3,}/g, "\n\n"),
-    )
-    .join("")
-    .trim();
+const FENCE_LINE =
+  /^[ \t>]*(?:(?:[-*+]|\d+\.)[ \t]+(?:\[[ x]\][ \t]+)?(?:>[ \t]*)*)*(`{3,})([^`]*)$/;
+
+function trimTrailingSpaces(line: string): string {
+  let end = line.length;
+  while (end > 0 && (line[end - 1] === " " || line[end - 1] === "\t")) end -= 1;
+  return end === line.length ? line : line.slice(0, end);
+}
+
+/**
+ * Keeps at most `maxBlankLines` blank lines in a row and drops trailing spaces, both only
+ * outside fenced code: a blank line inside a code block is part of the code.
+ */
+function tidyMarkdown(markdown: string, maxBlankLines = 1): string {
+  const lines: string[] = [];
+  let fence: string | null = null;
+  let blankLines = 0;
+  for (const line of markdown.split("\n")) {
+    const [, run, info] = line.includes("```") ? (FENCE_LINE.exec(line) ?? []) : [];
+    if (fence !== null) {
+      lines.push(line);
+      if (run && !info?.trim() && run.length >= fence.length) fence = null;
+      continue;
+    }
+    fence = run ?? null;
+    const text = trimTrailingSpaces(line);
+    blankLines = text ? 0 : blankLines + 1;
+    if (blankLines <= maxBlankLines) lines.push(text);
+  }
+  return lines.join("\n").trim();
 }
 
 export function serializeRenderedMarkdownFragment(container: Node): string {
@@ -683,15 +757,19 @@ function htmlSpanAttributes(cell: Element): string {
   return attributes;
 }
 
-function htmlTableCell(cell: Element, rtl: boolean): string {
-  const tag = cell.tagName === "TH" ? "th" : "td";
+function htmlCellStyle(cell: Element, rtl: boolean): string {
+  const header = cell.tagName === "TH";
   // An absent inline style reads as "", so fall back to the align attribute on any falsy value.
   const align = (cell as HTMLElement).style?.textAlign || cell.getAttribute("align") || "";
   // Header cells default to the start side like the chat; paste targets would center them.
-  const textAlign = htmlCellAlignment(align || (tag === "th" ? "start" : ""), rtl);
-  const style = `${tag === "th" ? HTML_HEADER_CELL_STYLE : HTML_CELL_STYLE}${textAlign ? `;text-align:${textAlign}` : ""}`;
+  const textAlign = htmlCellAlignment(align || (header ? "start" : ""), rtl);
+  return `${header ? HTML_HEADER_CELL_STYLE : HTML_CELL_STYLE}${textAlign ? `;text-align:${textAlign}` : ""}`;
+}
+
+function htmlTableCell(cell: Element, rtl: boolean): string {
+  const tag = cell.tagName === "TH" ? "th" : "td";
   // Bare text, no <p>: Word would drop its 8pt gap but switch to its web font.
-  return `<${tag} style="${style}"${htmlSpanAttributes(cell)}>${htmlCellContent(cell)}</${tag}>`;
+  return `<${tag} style="${htmlCellStyle(cell, rtl)}"${htmlSpanAttributes(cell)}>${htmlCellContent(cell)}</${tag}>`;
 }
 
 function htmlTableSection(tag: string, rows: ReadonlyArray<Element>, rtl: boolean): string[] {
@@ -739,17 +817,50 @@ export function serializeTableElementToHtml(table: Element): string {
   return lines.length > 0 ? [open, ...lines, "</table>"].join("\n") : "";
 }
 
+/** A file chip opens only in this app; elsewhere the path itself is what helps. */
+function fileChipPath(chip: Element): string {
+  const markdown = chip.closest("[data-markdown-copy]")?.getAttribute("data-markdown-copy") ?? "";
+  const path = /^`+ ?(.*?) ?`+$/.exec(markdown)?.[1] ?? /\]\(<?([^>]+?)>?\)$/.exec(markdown)?.[1];
+  return path ?? chip.textContent ?? "";
+}
+
+/** Where the picture came from, or else what it is called. */
+function pictureName(image: Element): string {
+  const markdown = image.closest("[data-markdown-copy]")?.getAttribute("data-markdown-copy") ?? "";
+  const path = /\]\((.+?)(?: "(?:[^"\\]|\\.)*")?\)$/.exec(markdown)?.[1];
+  return path ?? image.getAttribute("alt") ?? "";
+}
+
 function sanitizedHtmlFrom(container: Element): string {
   for (const wrapper of container.querySelectorAll("[data-markdown-math]")) {
     wrapper.replaceWith(mathSourceElement(wrapper));
   }
-  for (const node of container.querySelectorAll(SANITIZED_HTML_SELECTOR)) {
-    if (node.hasAttribute("data-markdown-file-link") || node.closest("[data-markdown-file-link]")) {
-      if (node.getAttribute("aria-hidden") === "true" || node.localName === "svg") {
-        node.remove();
-      }
-      continue;
+  for (const chip of container.querySelectorAll("[data-markdown-file-link]")) {
+    const code = chip.ownerDocument.createElement("code");
+    code.textContent = fileChipPath(chip);
+    chip.replaceWith(code);
+  }
+  // Only this window can read what it downloaded; anywhere else it pastes as a broken picture.
+  for (const image of container.querySelectorAll('img[src^="blob:"]')) {
+    const code = image.ownerDocument.createElement("code");
+    code.textContent = pictureName(image);
+    image.replaceWith(code);
+  }
+  for (const box of container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
+    box.replaceWith(box.checked ? "☑" : "☐");
+  }
+  // The box a wide table scrolls in would scroll in the pasted text too.
+  for (const box of container.querySelectorAll('[role="presentation"][style]')) {
+    box.removeAttribute("style");
+  }
+  for (const table of container.querySelectorAll("table")) {
+    const rtl = table.getAttribute("dir") === "rtl";
+    table.setAttribute("style", HTML_TABLE_STYLE);
+    for (const cell of table.querySelectorAll("th, td")) {
+      cell.setAttribute("style", htmlCellStyle(cell, rtl));
     }
+  }
+  for (const node of container.querySelectorAll(SANITIZED_HTML_SELECTOR)) {
     const markdownCopy = node.getAttribute("data-markdown-copy");
     if (markdownCopy !== null) node.replaceWith(markdownCopy);
     else node.remove();
@@ -787,6 +898,10 @@ function keepStartListNumbers(range: Range, container: Element): void {
   }
 }
 
+/**
+ * What a selection copies as. An element with `data-markdown-copy` copies as that text, so an empty
+ * one marks what stands around a message (its time, its buttons) and is never part of a copy.
+ */
 export function chatMarkdownClipboardPayload(
   selection: Selection,
 ): MarkdownClipboardPayload | null {
@@ -805,6 +920,9 @@ export function chatMarkdownClipboardPayload(
     const container = document.createElement("div");
     container.appendChild(expanded.cloneContents());
     keepStartListNumbers(expanded, container);
+    // Across messages, copy the rows without the list around them, which places each one by hand.
+    const rows = [...container.querySelectorAll("[data-timeline-row-id]")];
+    if (rows.length > 0) container.replaceChildren(...rows);
     const ancestor = range.commonAncestorContainer;
     const ancestorElement =
       ancestor.nodeType === Node.ELEMENT_NODE ? (ancestor as Element) : ancestor.parentElement;
@@ -816,7 +934,10 @@ export function chatMarkdownClipboardPayload(
       }
       continue;
     }
-    const text = serializeRenderedMarkdownFragment(container);
+    const text = (rows.length > 0 ? rows : [container])
+      .map(serializeRenderedMarkdownFragment)
+      .filter(Boolean)
+      .join("\n\n");
     if (!text) continue;
     texts.push(text);
     htmls.push(sanitizedHtmlFrom(container));

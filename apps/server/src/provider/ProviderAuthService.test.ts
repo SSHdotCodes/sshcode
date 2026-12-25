@@ -1,4 +1,6 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
+import * as ProviderAuthFlow from "@t3tools/provider-core/server/providerAuthFlow";
 import {
   ProviderDriverKind,
   ProviderInstanceId,
@@ -9,6 +11,7 @@ import {
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ThreadShell,
   type ProviderAuthState,
+  type ServerProvider,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -26,6 +29,7 @@ import { AcpProviderCapabilitiesV2 } from "@t3tools/provider-acp/server/adapter"
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as ProviderAuthService from "./ProviderAuthService.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
+import * as ProviderRegistry from "./ProviderRegistry.ts";
 
 const instanceId = ProviderInstanceId.make("antigravity-personal");
 const otherInstanceId = ProviderInstanceId.make("antigravity-work");
@@ -406,6 +410,93 @@ const observeAuth = Effect.fn("ProviderAuthService.test.observeAuth")(function* 
 });
 
 describe("ProviderAuthService", () => {
+  it.effect.each([
+    { outcome: "succeeded", stillSignedOut: ["codex"] },
+    {
+      outcome: "failed",
+      stillSignedOut: ["antigravity-personal", "antigravity-work", "codex"],
+    },
+  ] as const)(
+    "a sign-in that $outcome decides whether its accounts still count as signed out",
+    ({ outcome, stillSignedOut }) =>
+      Effect.gen(function* () {
+        const signedOut = new Set<string>([instanceId, otherInstanceId, unsupportedInstanceId]);
+        const cleared = yield* Queue.unbounded<string>();
+        const makeAuth = (id: ProviderInstanceId) =>
+          ProviderAuthFlow.make({
+            instanceId: id,
+            // Two cards on one sign-in, as with one home folder.
+            credentialBinding: { owner: "provider", key: "shared-home" },
+            // The person closed the settings page before the browser came back.
+            cancelWhenUnobserved: false,
+            methods: Effect.succeed([
+              { id: "fake", type: "agent", name: "Fake", description: null },
+            ]),
+            authenticate: () =>
+              outcome === "succeeded"
+                ? Effect.void
+                : Effect.fail(
+                    new ProviderSetupError({
+                      instanceId: id,
+                      operation: "start",
+                      detail: "Fake failure.",
+                    }),
+                  ),
+            logout: Effect.void,
+          });
+        const auth = yield* makeAuth(instanceId);
+        const instances = [
+          makeInstance({ instanceId, enabled: true, auth }),
+          makeInstance({
+            instanceId: otherInstanceId,
+            enabled: true,
+            auth: yield* makeAuth(otherInstanceId),
+          }),
+          makeInstance({ instanceId: unsupportedInstanceId, enabled: true }),
+        ];
+        const service = yield* ProviderAuthService.makeProviderAuthService.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+                getInstance: (id) =>
+                  Effect.succeed(instances.find((instance) => instance.instanceId === id)),
+                listInstances: Effect.succeed(instances),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getRecoveryThreadIds: () => Effect.succeed([]),
+              }),
+              Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.sync(() =>
+                  [...signedOut].map(
+                    (id) =>
+                      ({
+                        instanceId: id,
+                        recentFailure: { kind: "authentication_error" },
+                      }) as unknown as ServerProvider,
+                  ),
+                ),
+                setProviderRecentFailure: ({ instanceId: id, failure }) =>
+                  Effect.suspend(() => {
+                    assert.isNull(failure);
+                    signedOut.delete(id);
+                    return Queue.offer(cleared, id).pipe(Effect.asVoid);
+                  }),
+              }),
+            ),
+          ),
+        );
+        yield* service.start({ instanceId }, owner);
+        yield* Stream.runHead(
+          auth.subscribe(owner).pipe(Stream.filter(({ phase }) => phase === outcome)),
+        );
+        if (outcome === "succeeded") {
+          yield* Queue.take(cleared);
+          yield* Queue.take(cleared);
+        } else yield* Effect.yieldNow;
+        assert.sameMembers([...signedOut], [...stillSignedOut]);
+      }).pipe(Effect.provide(NodeCrypto.layer)),
+  );
   it.effect(
     "stops sessions sharing credentials and invalidates their processes before logout",
     () =>
@@ -595,13 +686,13 @@ describe("ProviderAuthService", () => {
       assert.instanceOf(error, ProviderSetupError);
       assert.strictEqual(error.instanceId, instanceId);
       assert.strictEqual(error.operation, "subscribe");
-      assert.include(error.detail, "no longer available");
+      assert.include(error.detail, "is gone");
       assert.strictEqual(yield* Queue.take(controller.closedSubscriptions), owner);
     }),
   );
 
   it.effect.each([
-    { id: ProviderInstanceId.make("missing"), detail: "no longer available" },
+    { id: ProviderInstanceId.make("missing"), detail: "is gone" },
     { id: unsupportedInstanceId, detail: "does not support sign-in" },
   ])("rejects setup for unavailable or unsupported instance $id", ({ id, detail }) =>
     Effect.gen(function* () {

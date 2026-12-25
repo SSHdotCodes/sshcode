@@ -55,7 +55,7 @@ import {
 import * as Persistence from "../platform/persistence.ts";
 import * as EnvironmentRegistry from "./registry.ts";
 import { orchestrationProtocolCompatibilityError } from "./compatibility.ts";
-import { connectionRoutes, routeEntry, sshTargetKey } from "./routes.ts";
+import { editableRoute, routeEntry, sshTargetKey } from "./routes.ts";
 
 export interface PairingConnectionInput {
   /** Background renewal may replace only the saved entry which requested it. */
@@ -130,7 +130,10 @@ const resolvePairingTarget = Effect.fn("clientRuntime.connection.onboarding.reso
       catch: (cause) =>
         new ConnectionBlockedError({
           reason: "configuration",
-          detail: cause instanceof Error ? cause.message : "The pairing details are invalid.",
+          detail:
+            cause instanceof Error
+              ? cause.message
+              : "These pairing details are not valid. Copy the whole link again.",
         }),
     });
   },
@@ -308,13 +311,8 @@ const updateBearerConnection = Effect.fn(
   const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
   const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
   const saved = (yield* SubscriptionRef.get(registry.entries)).get(input.environmentId);
-  // Editing changes the environment's first direct route; others stay as saved.
-  const route =
-    saved === undefined
-      ? undefined
-      : connectionRoutes(saved).find(
-          (candidate) => candidate.target._tag === "BearerConnectionTarget",
-        );
+  // Editing changes the environment's first saved direct route; others stay as saved.
+  const route = saved === undefined ? undefined : editableRoute(saved);
   const entry = saved === undefined || route === undefined ? saved : routeEntry(saved, route);
   const credential =
     entry?.target._tag === "BearerConnectionTarget"
@@ -356,7 +354,7 @@ export const prepareBearerConnectionUpdate = Effect.fn(
   if (Option.isNone(credential) || !isBearerCredential(credential.value)) {
     return yield* new ConnectionBlockedError({
       reason: "authentication",
-      detail: "The saved bearer credential is unavailable.",
+      detail: "The saved sign-in for this computer is gone. Pair it again.",
     });
   }
 
@@ -511,7 +509,8 @@ const registerE2eConnection = Effect.fn(
         catch: () =>
           new ConnectionBlockedError({
             reason: "configuration",
-            detail: "The end-to-end enrollment QR code is invalid.",
+            detail:
+              "This QR code is not valid. Show a new one on the other computer, then scan it.",
           }),
       });
     } else if (trimmedCode.length > 0) {
@@ -520,21 +519,21 @@ const registerE2eConnection = Effect.fn(
         catch: () =>
           new ConnectionBlockedError({
             reason: "configuration",
-            detail: "The end-to-end enrollment code is invalid.",
+            detail: "This code is not valid. Check it, or make a new one on the other computer.",
           }),
       });
       if (parsed.kind !== "code") {
         parsed.bytes.fill(0);
         return yield* new ConnectionBlockedError({
           reason: "configuration",
-          detail: "The end-to-end enrollment code is invalid.",
+          detail: "This code is not valid. Check it, or make a new one on the other computer.",
         });
       }
       codeSecret = parsed;
     } else {
       return yield* new ConnectionBlockedError({
         reason: "configuration",
-        detail: "The end-to-end enrollment payload is missing.",
+        detail: "Scan the QR code or enter the code first.",
       });
     }
 
@@ -547,7 +546,7 @@ const registerE2eConnection = Effect.fn(
     ) {
       return yield* new ConnectionBlockedError({
         reason: "configuration",
-        detail: "The end-to-end enrollment code belongs to a different computer.",
+        detail: "This code belongs to a different computer.",
       });
     }
 
@@ -555,7 +554,7 @@ const registerE2eConnection = Effect.fn(
     if (rawEnvironmentId.length === 0) {
       return yield* new ConnectionBlockedError({
         reason: "configuration",
-        detail: "The end-to-end enrollment computer identifier is missing.",
+        detail: "This code does not say which computer it is for. Make a new one.",
       });
     }
     const environmentId = EnvironmentId.make(rawEnvironmentId);
@@ -607,7 +606,7 @@ const registerE2eConnection = Effect.fn(
     if (Option.isNone(parsedExpiresAt)) {
       return yield* new ConnectionBlockedError({
         reason: "configuration",
-        detail: "The end-to-end enrollment expiration time is invalid.",
+        detail: "This code could not be read. Make a new one on the other computer.",
       });
     }
     const remainingMs =

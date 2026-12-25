@@ -20,8 +20,41 @@ const WINDOWS_SHELL_CANDIDATES = ["pwsh.exe", "powershell.exe"] as const;
 type ExecFileSyncLike = (
   file: string,
   args: ReadonlyArray<string>,
-  options: { encoding: "utf8"; timeout: number },
+  options: { encoding: "utf8"; timeout: number; killSignal?: "SIGKILL" },
 ) => string;
+
+/**
+ * Takes the output through a file. A program that a shell startup file leaves running keeps a pipe
+ * open, and Node waits for the pipe's end, not for the shell's. On a full disk there is no file, or
+ * it stays empty, and the shell is asked through a pipe.
+ */
+const execFileThroughFile: ExecFileSyncLike = (file, args, options) => {
+  let printed = "";
+  let directory: string | undefined;
+  let descriptor: number | undefined;
+  try {
+    directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3code-shell-"));
+    descriptor = NodeFS.openSync(NodePath.join(directory, "output"), "wx", 0o600);
+  } catch {
+    // Nowhere to write to, so only the pipe is left.
+  }
+  try {
+    if (directory !== undefined && descriptor !== undefined) {
+      try {
+        NodeChildProcess.execFileSync(file, args, {
+          ...options,
+          stdio: ["ignore", descriptor, "ignore"],
+        });
+      } finally {
+        NodeFS.closeSync(descriptor);
+      }
+      printed = NodeFS.readFileSync(NodePath.join(directory, "output"), "utf8");
+    }
+  } finally {
+    if (directory !== undefined) NodeFS.rmSync(directory, { recursive: true, force: true });
+  }
+  return printed || NodeChildProcess.execFileSync(file, args, options);
+};
 
 function canExecuteFile(filePath: string): boolean {
   try {
@@ -270,7 +303,7 @@ export type ShellEnvironmentReader = (
 export const readEnvironmentFromLoginShell: ShellEnvironmentReader = (
   shell,
   names,
-  execFile = NodeChildProcess.execFileSync,
+  execFile = execFileThroughFile,
 ) => {
   if (names.length === 0) {
     return {};
@@ -279,6 +312,8 @@ export const readEnvironmentFromLoginShell: ShellEnvironmentReader = (
   const output = execFile(shell, ["-ilc", buildEnvironmentCaptureCommand(names)], {
     encoding: "utf8",
     timeout: 5000,
+    // Interactive shells ignore SIGTERM, so a startup file that hangs would outlast the timeout.
+    killSignal: "SIGKILL",
   });
 
   const environment: Partial<Record<string, string>> = {};

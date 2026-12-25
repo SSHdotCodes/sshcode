@@ -3,7 +3,7 @@
 import { EnvironmentId, type AuthEnvironmentScope } from "@t3tools/contracts";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { useThreadFindHighlights } from "./chat/threadFindHighlights";
+import { collectThreadFindRanges, useThreadFindHighlights } from "./chat/threadFindHighlights";
 import { searchableMessageSegments } from "@t3tools/shared/threadFindText";
 import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 
@@ -21,6 +21,7 @@ import { WebsiteLetterTile } from "./WebsiteLetterTile";
 import { toastManager } from "./ui/toast";
 import { setMarkdownTaskChecked } from "./files/filePreviewMode";
 
+vi.mock("~/hooks/usePrivacyMode", () => import("~/test/namesShown"));
 vi.mock("../hooks/useFileMetadata", () => ({ useFileMetadata: () => null }));
 vi.mock("@effect/atom-react", () => ({ useAtomValue: () => null }));
 vi.mock("./chat/MermaidDiagram", () => ({
@@ -108,6 +109,28 @@ function codeButton(renderer: ReactTestRenderer, label: string) {
 }
 
 describe("Markdown code previews", () => {
+  it.each([
+    ["tsx app/(auth)/[id]/page.tsx", "app/(auth)/[id]/page.tsx"],
+    ["svelte {1,3} src/routes/+page.svelte", "src/routes/+page.svelte"],
+    ["md docs/übung/$id.md", "docs/übung/$id.md"],
+    ["ts ./src/main.ts", "./src/main.ts"],
+    ["ts @scope/pkg/a.ts", "@scope/pkg/a.ts"],
+    ["ts {1,3} (see a.ts) --port=3.x", null],
+  ])("names a code block after the file in ```%s", async (info, title) => {
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    try {
+      await act(async () =>
+        root.render(<ChatMarkdown cwd={undefined} text={"```" + info + "\na;\n```"} />),
+      );
+      expect(
+        host.querySelector("[data-fence-title]")?.getAttribute("data-fence-title") ?? null,
+      ).toBe(title);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
   it.each(["md", "markdown"])(
     "renders a settled %s fence and keeps its source copyable",
     async (language) => {
@@ -149,6 +172,53 @@ describe("Markdown code previews", () => {
       }
     },
   );
+});
+
+describe("ChatMarkdown words in angle brackets", () => {
+  const render = (text: string) =>
+    new DOMParser().parseFromString(
+      renderToStaticMarkup(<ChatMarkdown cwd="/tmp/project" text={text} />),
+      "text/html",
+    ).body;
+
+  it.each([
+    "Set <PORT> and <your-key> first.",
+    "Pass <file name> to it.",
+    "It returns Promise<string> now.",
+    "Use Stream<S> here.",
+    "Stop if a<b and c>d or n<max and max>0.",
+    "The <Table> and <Input> components moved.",
+    "Move the <script> tag to the end.",
+    "Fix the <title> here.",
+    "The page has a <textarea> and an <iframe> in it.",
+    "Add a <template> to it.",
+    "The closing </template> is missing.",
+    "<name>",
+  ])("keeps the words and what follows: %s", (sentence) => {
+    const body = render(`${sentence}\n\nThen **reload** the page.\n\n- one\n- two </title> x`);
+    expect([...body.querySelectorAll("p")].map((paragraph) => paragraph.textContent)).toEqual([
+      sentence,
+      "Then reload the page.",
+    ]);
+    expect(body.querySelector("strong")?.textContent).toBe("reload");
+    expect(body.querySelectorAll("li")).toHaveLength(2);
+    expect(body.querySelector("s, input, table")).toBeNull();
+  });
+
+  it("shows an answer that starts with the name of a script tag", () => {
+    expect(render("<script> comes last.\n\nThen reload.").textContent).toContain("Then reload.");
+  });
+
+  it("still formats HTML and hides tags around their content", () => {
+    const body = render(
+      "Press <kbd>Ctrl</kbd>, H<sub>2</sub>O<br>next<BR>line <button>Go</button> <Foo>x</Foo> <!-- no --><script>alert(1)</script>\n\n<center>\n\n**Mid**\n\n</center>\n\n<title>\n\nhidden\n\n</title>",
+    );
+    expect(body.querySelector("kbd")?.textContent).toBe("Ctrl");
+    expect(body.querySelectorAll("br")).toHaveLength(2);
+    expect(body.querySelector("strong")?.textContent).toBe("Mid");
+    expect(body.textContent).toContain("line Go x");
+    expect(body.textContent).not.toMatch(/[<>]|alert/);
+  });
 });
 
 describe("ChatMarkdown bare anchor placeholders", () => {
@@ -448,6 +518,7 @@ describe("ChatMarkdown streaming", () => {
 
       for (const text of [
         "~~~bash\necho tilde\n~~~",
+        "```Bash\necho capital\n```",
         "> ```bash\n> echo quote\n> ```",
         "````bash\necho four\n````",
       ]) {
@@ -586,10 +657,10 @@ describe("ChatMarkdown streaming", () => {
         expect(toast).toHaveBeenCalledWith(
           expect.objectContaining({
             type: "error",
-            title: "Failed to copy",
+            title: "Could not copy",
             description:
               failure === "unavailable"
-                ? "Clipboard API unavailable."
+                ? "This page may not copy, because it is not open over https. Select the text and copy it yourself."
                 : "Clipboard permission denied",
           }),
         );
@@ -601,6 +672,31 @@ describe("ChatMarkdown streaming", () => {
       }
     },
   );
+
+  it("copies code on a page served over plain HTTP, which has no Clipboard API", async () => {
+    vi.stubGlobal("navigator", {});
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const copied: string[] = [];
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      value: () => copied.push((document.activeElement as HTMLTextAreaElement).value) > 0,
+    });
+    let renderer: ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        renderer = create(<ChatMarkdown cwd="/tmp/project" text={"```text\nCopy this\n```"} />);
+      });
+      await act(async () => {
+        await codeButton(renderer!, "Copy code").onClick?.({} as never);
+      });
+      expect(copied).toEqual(["Copy this"]);
+      expect(codeButton(renderer!, "Copied")).toBeDefined();
+    } finally {
+      await act(async () => renderer?.unmount());
+      Reflect.deleteProperty(document, "execCommand");
+      vi.unstubAllGlobals();
+    }
+  });
 
   it("preserves code controls and details without highlighting an unchanged fence again", async () => {
     const highlighter = await getSyntaxHighlighterPromise("text");
@@ -1359,7 +1455,8 @@ it("keeps Mermaid diagrams rendered until find selects a match in their source",
   const container = document.createElement("div");
   document.body.append(container);
   const root = createRoot(container);
-  const diagram = "```mermaid\ngraph TD; Alpha-->Beta\n```";
+  // Agents write the language in either case.
+  const diagram = "```Mermaid\ngraph TD; Alpha-->Beta\n```";
   function Probe({ query }: { query: string }) {
     useThreadFindHighlights({
       container,
@@ -1493,6 +1590,93 @@ it.each([
   },
 );
 
+it("finds a formula by its source and the words after it in the order they are listed", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const text =
+    "With $E = mc^2$ and \\(\\sin x\\), mc is a word.\n\n$$\n\\frac{mc}{2}\n$$\n\nEnd mc";
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await Promise.all([import("remark-math"), import("./chat/MathTypeset")]);
+    await act(async () =>
+      root.render(
+        <div data-timeline-row-id="row">
+          <div data-thread-find-text>
+            <ChatMarkdown text={text} cwd={undefined} lineBreaks />
+          </div>
+        </div>,
+      ),
+    );
+    expect(container.querySelectorAll(".katex")).toHaveLength(3);
+    const segments =
+      searchableMessageSegments({ role: "assistant", text, streaming: false }, undefined) ?? [];
+    for (const query of ["mc", "E = mc^2", "frac", "sin", "x", "2", "$", "word", "e"]) {
+      expect(collectThreadFindRanges(container, query)).toHaveLength(
+        segments.reduce((sum, segment) => sum + countThreadSearchOccurrences(segment, query), 0),
+      );
+    }
+    const [formula, word, , last] = collectThreadFindRanges(container, "mc");
+    expect(formula!.range.cloneContents().querySelector(".katex")).not.toBeNull();
+    expect(word!.range.startContainer.textContent).toContain("mc is a word");
+    expect(last!.range.startContainer.textContent).toBe("End mc");
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+describe("ChatMarkdown right-to-left text", () => {
+  const directions = (text: string) => {
+    const container = document.createElement("div");
+    container.innerHTML = renderToStaticMarkup(<ChatMarkdown cwd={undefined} text={text} />);
+    return [...container.querySelectorAll("p, h2, ul, ol, li, blockquote, table, td")].map(
+      (element) => `${element.localName}:${element.getAttribute("dir") ?? "-"}`,
+    );
+  };
+
+  it("turns blocks that start with Hebrew or Arabic around, and only those", () => {
+    expect(
+      directions("## שלום\n\n`code` ואז טקסט\n\n- פריט\n  - פנימי\n\nEnglish with שלום\n\n- one"),
+    ).toEqual(["h2:rtl", "p:rtl", "ul:rtl", "li:-", "ul:-", "li:-", "p:-", "ul:-", "li:-"]);
+    expect(directions("> مرحبا\n>\n> English\n\n| اسم | n |\n|--|--|\n| ألف | 1 |")).toEqual([
+      "blockquote:rtl",
+      "p:-",
+      "p:ltr",
+      "table:rtl",
+      "td:-",
+      "td:-",
+    ]);
+  });
+
+  it("keeps a formula left to right inside right-to-left text", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const text = "שלום $a_1 + b_2$ עולם\n\n$$\n\\frac{a}{b}\n$$";
+    try {
+      await Promise.all([import("remark-math"), import("./chat/MathTypeset")]);
+      await act(async () => root.render(<ChatMarkdown cwd={undefined} text={text} />));
+      const formulas = [...container.querySelectorAll(".katex")];
+      expect(container.querySelector("p")!.dir).toBe("rtl");
+      expect(formulas.map((formula) => formula.closest<HTMLElement>("[dir]")!.dir)).toEqual([
+        "ltr",
+        "ltr",
+      ]);
+    } finally {
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("leaves other text without direction attributes", () => {
+    expect(directions("Plain\n\n- one\n\n> 日本語").every((entry) => entry.endsWith(":-"))).toBe(
+      true,
+    );
+  });
+});
+
 describe("ChatMarkdown heading ids", () => {
   it("never gives two headings the same id, even when a suffix matches another heading", () => {
     const html = renderToStaticMarkup(
@@ -1514,6 +1698,73 @@ describe("ChatMarkdown heading ids", () => {
       "user-content-install-2",
     ]);
     expect(new Set(ids).size).toBe(ids.length);
+  });
+});
+
+describe("ChatMarkdown while an answer streams", () => {
+  async function stream(text: string, onStep: (container: HTMLElement) => void) {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    try {
+      await getSyntaxHighlighterPromise("ts");
+      for (let end = 1; end <= text.length; end++) {
+        await act(async () =>
+          root.render(<ChatMarkdown cwd="/p" text={text.slice(0, end)} isStreaming lineBreaks />),
+        );
+        onStep(container);
+      }
+      await act(async () => root.render(<ChatMarkdown cwd="/p" text={text} lineBreaks />));
+      onStep(container);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      vi.unstubAllGlobals();
+    }
+  }
+
+  it("keeps finished blocks on screen when a heading holds code or repeats", async () => {
+    const text = [
+      "Intro.",
+      "```ts\nconst a = 1;\n```",
+      "## The `code` fix",
+      "Text.",
+      "## Same",
+      "More.",
+      "## Same",
+      "<b>End</b>",
+    ].join("\n\n");
+    let settled: Element[] = [];
+    await stream(text, (container) => {
+      expect(settled.every((element) => element.isConnected)).toBe(true);
+      settled = [...container.querySelector(".chat-markdown")!.children].slice(0, -1);
+    });
+    expect(settled.length).toBeGreaterThan(6);
+  });
+
+  it("shows a list after text, a link and a file path without half-written forms", async () => {
+    const text = "Changed:\n- see [the docs](https://example.com/guide) and `src/read.ts:14` now";
+    await stream(text, (container) => {
+      expect(container.querySelector("h1, h2")).toBeNull();
+      expect(container.textContent).not.toMatch(/https?:|[[\]`]/);
+      const chip = container.querySelector("[data-markdown-file-link]");
+      if (chip) expect(chip.textContent).toBe("read.ts · L14");
+    });
+  });
+
+  it("scrolls to the second heading of a name although its blocks render apart", async () => {
+    const scrollIntoView = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollIntoView;
+    let target: Element | undefined;
+    await stream("## Setup\n\nOne\n\n## Setup\n\n[second](#setup-1).", (container) => {
+      const link = container.querySelector("a");
+      if (!link) return;
+      target = container.querySelectorAll("h2")[1]!;
+      link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
+    expect(target).toBeDefined();
+    expect(scrollIntoView.mock.contexts.every((element) => element === target)).toBe(true);
   });
 });
 
@@ -1699,7 +1950,7 @@ it.each(["Markdown", "CSV"])(
       expect(toast).toHaveBeenCalledWith(
         expect.objectContaining({
           type: "error",
-          title: "Failed to copy",
+          title: "Could not copy",
           description: "Clipboard permission denied",
         }),
       );
@@ -1826,6 +2077,87 @@ describe("ChatMarkdown emoji", () => {
   });
 });
 
+it.each([
+  ["single line breaks", "One line\nand **bold over\ntwo lines**\nlast"],
+  ["blank lines in a list item's code", "- Run:\n  ```ts\n  a\n\n\n  b\n  ```\n- two"],
+  ["blank lines in quoted code", "> Look:\n>\n> ```\n> a\n>\n>\n> b\n> ```"],
+  ["a fence inside a longer fence", "x\n\n````md\n```ts\na\n\n\nb\n```\n````\n\ny"],
+  ["lists and code below a task", "- [x] done\n  - [ ] nested\n- [ ] open"],
+  ["raised and lowered text", "10<sup>6</sup> of H<sub>2</sub>O"],
+  ["an alert box", "> [!WARNING]\n> Careful\n> **now**"],
+  ["a diagram", "Flow:\n\n```mermaid\ngraph TD\n  A --> B\n```\n\nDone."],
+  [
+    "the file names of code blocks",
+    '```ts title="src/a b.ts"\na;\n```\n\n```text title="notes"\nb\n```',
+  ],
+  ["footnotes", "One[^1] and two[^big].\n\n[^1]: First.\n\n[^big]: Second with `code`."],
+])("copies %s as they were written", async (_name, text) => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await Promise.all(["ts", "text", "md", "mermaid"].map(getSyntaxHighlighterPromise));
+    await act(async () => root.render(<ChatMarkdown cwd={undefined} text={text} lineBreaks />));
+    const selection = window.getSelection()!;
+    selection.selectAllChildren(container.querySelector(".chat-markdown")!);
+    expect(chatMarkdownClipboardPayload(selection)?.text).toBe(text);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("tells files of one name apart by their folders in parentheses", () => {
+  const html = renderToStaticMarkup(
+    <ChatMarkdown
+      cwd="/p"
+      text="[page.tsx](app/(auth)/page.tsx) and [page.tsx](app/(shop)/page.tsx)"
+    />,
+  );
+  expect(html).toContain("(auth)</");
+  expect(html).toContain("(shop)</");
+});
+
+it("copies rich text that reads the same outside the app", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const text =
+    "See `src/usage.ts:12` and [cfg.ts](src/cfg.ts), [page.tsx](/p/app/(auth)/page.tsx).\n\n- [x] done\n- [ ] open\n\n| a | b |\n|--|--:|\n| 1 | **2** |";
+  try {
+    await act(async () => root.render(<ChatMarkdown cwd="/p" text={text} />));
+    window.getSelection()!.selectAllChildren(container.querySelector(".chat-markdown")!);
+    const { html } = chatMarkdownClipboardPayload(window.getSelection()!)!;
+    const copy = new DOMParser().parseFromString(html, "text/html");
+    // A chip is a button or a link into this app, which a mail or a document cannot open.
+    expect(copy.querySelector("button, a")).toBeNull();
+    expect(copy.querySelector("p")!.textContent).toBe(
+      "See src/usage.ts:12 and src/cfg.ts, /p/app/(auth)/page.tsx.",
+    );
+    expect([...copy.querySelectorAll("p code")].map((code) => code.textContent)).toEqual([
+      "src/usage.ts:12",
+      "src/cfg.ts",
+      "/p/app/(auth)/page.tsx",
+    ]);
+    expect([...copy.querySelectorAll("li")].map((item) => item.textContent!.trim())).toEqual([
+      "☑ done",
+      "☐ open",
+    ]);
+    expect(copy.querySelector('[style*="overflow"]')).toBeNull();
+    const cells = [...copy.querySelectorAll<HTMLElement>("td")];
+    expect(cells.map((cell) => cell.style.borderStyle)).toEqual(["solid", "solid"]);
+    expect(cells[1]!.style.textAlign).toBe("right");
+    expect(cells[1]!.querySelector("strong")?.textContent).toBe("2");
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
 it("renders assistant inline values as prose and copies their authored markdown", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const container = document.createElement("div");
@@ -1930,6 +2262,34 @@ it("renders complete math while leaving prices, shell variables and streaming pa
   } finally {
     await act(() => root.unmount());
     container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("shows formulas and emoji at once when an answer comes back into view", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const text = "Area $x^2$ :tada:";
+  const show = async (check: (container: HTMLElement) => void) => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    await act(async () => {
+      // The first commit, before anything an effect asked for has loaded.
+      flushSync(() => root.render(<ChatMarkdown cwd={undefined} text={text} />));
+      check(container);
+      await vi.dynamicImportSettled();
+    });
+    expect(container.querySelector("[data-markdown-math]")).not.toBeNull();
+    expect(container.textContent).toContain("🎉");
+    await act(async () => root.unmount());
+  };
+  try {
+    await show(() => {});
+    await show((container) => {
+      expect(container.querySelector("[data-markdown-math]")).not.toBeNull();
+      expect(container.textContent).not.toContain("$");
+      expect(container.textContent).toContain("🎉");
+    });
+  } finally {
     vi.unstubAllGlobals();
   }
 });

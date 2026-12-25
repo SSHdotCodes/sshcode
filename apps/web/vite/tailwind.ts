@@ -1,6 +1,8 @@
 import tailwindcss from "@tailwindcss/vite";
 
-/** Adapts Tailwind's dev hooks to Vite's experimental bundled mode. */
+import { plainSelectorsPlugin } from "./plainSelectors";
+
+/** Tailwind, with its dev hooks adapted to Vite's experimental bundled mode. */
 export function tailwindPlugins(bundledDev: boolean) {
   const plugins = tailwindcss();
   if (bundledDev) {
@@ -11,5 +13,5 @@ export function tailwindPlugins(bundledDev: boolean) {
       delete plugin.hotUpdate;
     }
   }
-  return plugins;
+  return [...plugins, plainSelectorsPlugin()];
 }

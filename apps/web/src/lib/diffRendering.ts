@@ -2,8 +2,10 @@ import { parsePatchFiles, processFile } from "@pierre/diffs/utils/parsePatchFile
 import { parseDiffFromFile } from "@pierre/diffs";
 import type { FileDiffMetadata } from "@pierre/diffs/types";
 
+import { registerLightCodeTheme } from "./lightCodeTheme";
+
 const DIFF_THEME_NAMES = {
-  light: "pierre-light",
+  light: registerLightCodeTheme(),
   dark: "pierre-dark",
 } as const;
 
@@ -202,9 +204,9 @@ export function getRenderablePatch(
   cacheScope = "diff-panel",
   options: RenderablePatchOptions = {},
 ): RenderablePatch | null {
-  if (!patch) return null;
-  const normalizedPatch = patch.trim();
-  if (normalizedPatch.length === 0) return null;
+  // Only line breaks: the last line shown can be blank or end in spaces.
+  const normalizedPatch = patch?.replace(/^\s*\n|\n+$/g, "");
+  if (!normalizedPatch?.trim()) return null;
 
   try {
     const parsedPatches = parsePatchFiles(
@@ -229,7 +231,7 @@ export function getRenderablePatch(
     return {
       kind: "raw",
       text: normalizedPatch,
-      reason: "Failed to parse patch. Showing raw patch.",
+      reason: "This change could not be laid out, so it is shown as plain text.",
     };
   }
 }
@@ -242,12 +244,30 @@ export function resolveFileDiffPath(fileDiff: FileDiffMetadata): string {
   return fileDiff.name ?? fileDiff.prevName ?? "";
 }
 
+const filePathCollator = new Intl.Collator(undefined, {
+  numeric: true,
+  sensitivity: "base",
+});
+
+/** The order the files of a diff are shown in. */
+export const compareFilePaths = filePathCollator.compare;
+
 /**
  * What the file was called before the change. Only a rename makes it differ from the current
  * path, and the hosts that resolve a diff position against both sides need both names.
  */
 export function resolveFileDiffPreviousPath(fileDiff: FileDiffMetadata): string {
   return fileDiff.prevName ?? fileDiff.name ?? "";
+}
+
+/** What a change of the file's mode did. It may be all that changed, and no line shows it. */
+export function describeFileModeChange({
+  mode,
+  prevMode,
+}: Pick<FileDiffMetadata, "mode" | "prevMode">): string | null {
+  if (prevMode === "100644" && mode === "100755") return "Now executable";
+  if (prevMode === "100755" && mode === "100644") return "No longer executable";
+  return null;
 }
 
 /**

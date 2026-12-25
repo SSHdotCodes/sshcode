@@ -8,35 +8,8 @@ import { resolveDiffThemeName } from "~/lib/diffRendering";
 import { PREFERRED_HIGHLIGHTER } from "~/lib/syntaxHighlighting";
 
 import { FILE_LINK_REVEAL_UNSAFE_CSS } from "./fileSurfaceChrome";
-
-/**
- * Whether the selection is Select All inside the file's shadow tree. The
- * virtualizer mounts only rows near the viewport, so the browser's own copy
- * would stop at the mounted rows.
- */
-function selectsEveryMountedRow(root: ShadowRoot) {
-  const rows = root.querySelectorAll("[data-line]");
-  const first = rows[0];
-  const last = rows[rows.length - 1];
-  if (!first || !last) return false;
-  try {
-    const selected = document.getSelection()?.getComposedRanges({ shadowRoots: [root] })[0];
-    if (!selected) return false;
-    if (!root.contains(selected.startContainer) || !root.contains(selected.endContainer)) {
-      return false;
-    }
-    const range = document.createRange();
-    range.setStart(selected.startContainer, selected.startOffset);
-    range.setEnd(selected.endContainer, selected.endOffset);
-    // A dragged selection ends inside rows, so it never holds a row's own boundaries.
-    return (
-      range.comparePoint(first, 0) === 0 && range.comparePoint(last, last.childNodes.length) === 0
-    );
-  } catch {
-    // Engines without composed ranges keep their own copy.
-    return false;
-  }
-}
+import { selectsEveryMountedRow } from "./mountedRows";
+import { useFileLineReveal } from "./useFileLineReveal";
 
 /**
  * Highlighted source for files that cannot be edited: captured attachments,
@@ -47,10 +20,14 @@ export default function ReadOnlySourcePreview(props: {
   readonly name: string;
   readonly text: string;
   readonly cacheKey?: string;
+  /** Where to remember the reader's place, for a view without an `onPostRender` that does. */
+  readonly placeKey?: string | null;
   readonly onPostRender?: FileOptions<unknown, undefined>["onPostRender"];
 }) {
   const resolvedTheme = useResolvedTheme();
   const wordWrap = useClientSettings((settings) => settings.wordWrap);
+  const keepPlace = useFileLineReveal(props.name, props.placeKey ?? "", null, 0);
+  const onPostRender = props.onPostRender ?? (props.placeKey ? keepPlace : undefined);
   const copyWholeFile = (event: ClipboardEvent<HTMLDivElement>) => {
     const root = event.currentTarget.querySelector("diffs-container")?.shadowRoot;
     if (!root || !selectsEveryMountedRow(root)) return;
@@ -61,7 +38,8 @@ export default function ReadOnlySourcePreview(props: {
     <DiffWorkerPoolProvider>
       <div className="contents" onCopy={copyWholeFile}>
         <Virtualizer
-          key={`${props.name}:${resolvedTheme}:${props.text.length}`}
+          // Not by its text: a file that grows, such as a log, would start over at its first line.
+          key={`${props.name}:${resolvedTheme}`}
           className="file-preview-virtualizer min-h-0 flex-1 overflow-auto"
           config={{ overscrollSize: 600, intersectionObserverMargin: 1200 }}
         >
@@ -78,7 +56,7 @@ export default function ReadOnlySourcePreview(props: {
               preferredHighlighter: PREFERRED_HIGHLIGHTER,
               themeType: resolvedTheme,
               unsafeCSS: FILE_LINK_REVEAL_UNSAFE_CSS,
-              ...(props.onPostRender ? { onPostRender: props.onPostRender } : {}),
+              ...(onPostRender ? { onPostRender } : {}),
             }}
             className="min-h-full"
           />

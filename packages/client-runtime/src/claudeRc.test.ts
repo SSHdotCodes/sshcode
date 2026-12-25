@@ -35,3 +35,19 @@ it("assembles small streaming deltas without resending the full answer", () => {
   const second = reduceClaudeRcEvent(first, { type: "textDelta", id: "m", text: "world" });
   expect(second.items).toEqual([{ id: "m", role: "assistant", text: "hello world" }]);
 });
+
+it("drops the prompts of a lost connection, which the new one names again while they wait", () => {
+  const permission = { requestId: "p", toolName: "Bash", description: "pwd" };
+  const asked = reduceClaudeRcEvent(initialClaudeRcState, { type: "permission", permission });
+  const back = (
+    [
+      { type: "status", phase: "connecting", working: false },
+      { type: "status", phase: "connected", working: true },
+    ] as const
+  ).reduce(reduceClaudeRcEvent, asked);
+
+  expect(back.permissions).toEqual([]);
+  expect(reduceClaudeRcEvent(back, { type: "permission", permission }).permissions).toEqual([
+    permission,
+  ]);
+});

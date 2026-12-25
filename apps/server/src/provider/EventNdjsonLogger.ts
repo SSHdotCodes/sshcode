@@ -13,6 +13,7 @@ import type { ThreadId } from "@t3tools/contracts";
 import type * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { makeAsyncRotatingFileSink } from "@t3tools/shared/logging";
 import { errorTag } from "@t3tools/shared/observability";
+import { sanitizeDiagnosticValue } from "@t3tools/shared/secretText";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -851,12 +852,15 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
 
     const write = Effect.fnUntraced(function* (event: unknown, threadId: ThreadId | null) {
       if (!shouldPersistProviderEvent(stream, event)) return;
-      let payload = yield* serializeEvent(boundProviderEventForLogging(event));
+      // A log is read by whoever looks into a fault, and commands quote keys and passwords.
+      let payload = yield* serializeEvent(
+        sanitizeDiagnosticValue(boundProviderEventForLogging(event)),
+      );
       if (payload === undefined) return;
       // Escaping can expand strings beyond their input size. Keep that bounded
       // serialization out of the file too, while retaining routing/error fields.
       if (Buffer.byteLength(payload) > MAX_RECORD_CHARACTERS) {
-        payload = yield* serializeEvent(summarizeProviderEvent(event));
+        payload = yield* serializeEvent(sanitizeDiagnosticValue(summarizeProviderEvent(event)));
         if (payload === undefined) return;
       }
 

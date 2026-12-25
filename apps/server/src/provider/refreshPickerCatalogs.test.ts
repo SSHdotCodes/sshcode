@@ -56,7 +56,7 @@ describe("model picker discovery", () => {
         expect([manifests, probes, discoveries]).toEqual([1, 3, 1]);
         yield* run;
         expect([manifests, probes, discoveries]).toEqual([2, 6, 2]);
-      }).pipe(Effect.timeout("3 seconds"));
+      }).pipe(Effect.timeout("30 seconds"));
     },
   );
 

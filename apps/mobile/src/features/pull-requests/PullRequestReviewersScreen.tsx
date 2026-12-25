@@ -31,6 +31,7 @@ import {
 } from "../layout/native-mail-search-toolbar";
 import { PullRequestAvatar } from "./PullRequestPresentation";
 import { pullRequestTarget, type PullRequestParams } from "./usePullRequestDiff";
+import { pullRequestFailureText } from "./pullRequestFailure";
 
 function ReviewerScrollView(props: ScrollViewProps) {
   const insets = useSafeAreaInsets();
@@ -118,9 +119,7 @@ export function PullRequestReviewersScreen({ route }: StaticScreenProps<PullRequ
         detail.refresh();
       }
     } catch (cause) {
-      setError(
-        cause instanceof Error ? cause.message : "Couldn't update this review request. Try again.",
-      );
+      setError(pullRequestFailureText(cause, "Couldn't update this review request. Try again."));
     } finally {
       inFlight.current = false;
       setPending(null);

@@ -5,12 +5,15 @@ import {
   CheckpointScopeId,
   NodeId,
   type OrchestrationV2ThreadProjection,
+  PlanId,
   ProjectId,
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -35,6 +38,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import * as RunFinalization from "./RunFinalizationService.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 
 // A root that does not exist never overlaps, so other owners decide isolation.
@@ -100,14 +104,9 @@ it.effect.each(["initial", "waiting"])(
           Layer.mock(EventSink.EventSinkV2)({}),
           IdAllocator.layer,
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getOpenProposedPlans: () => Effect.succeed([]),
             getThreadRecords,
-            getShellSnapshot: () =>
-              Effect.succeed({
-                schemaVersion: 1,
-                snapshotSequence: 0,
-                threads: [],
-                archivedThreads: [],
-              }),
+            getChatFolders: () => Effect.succeed([]),
           }),
           Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ open }),
           Layer.mock(RuntimePolicy.RuntimePolicyV2)({ resolve: resolveRuntimePolicy }),
@@ -125,6 +124,7 @@ it.effect.each(["initial", "waiting"])(
           : undefined;
       const rollback = yield* service
         .execute({
+          requestId: "rewind",
           threadId,
           providerThreadId,
           checkpointId,
@@ -193,6 +193,9 @@ it.effect("rejects a rollback when another provider thread became active", () =>
     ],
     checkpoints: [{ id: checkpointId, scopeId, status: "ready" }],
     checkpointScopes: [{ id: scopeId, cwd: process.cwd() }],
+    runs: [],
+    attempts: [],
+    providerTurns: [],
   } as unknown as OrchestrationV2ThreadProjection;
   const layerTest = layerCheckpointRollbackService.pipe(
     Layer.provide(
@@ -202,14 +205,10 @@ it.effect("rejects a rollback when another provider thread became active", () =>
         Layer.mock(EventSink.EventSinkV2)({}),
         IdAllocator.layer,
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
-          getThreadRecords: () => Effect.succeed(projection),
-          getShellSnapshot: () =>
-            Effect.succeed({
-              schemaVersion: 1,
-              snapshotSequence: 0,
-              threads: [],
-              archivedThreads: [],
-            }),
+          getOpenProposedPlans: () => Effect.succeed([]),
+          getThreadRecords: () =>
+            Effect.succeed({ ...projection, runtimeRequests: [], turnItems: [], subagents: [] }),
+          getChatFolders: () => Effect.succeed([]),
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ open }),
         Layer.mock(RuntimePolicy.RuntimePolicyV2)({ resolve: resolveRuntimePolicy }),
@@ -221,6 +220,7 @@ it.effect("rejects a rollback when another provider thread became active", () =>
     const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
     const error = yield* service
       .execute({
+        requestId: "rewind",
         threadId,
         providerThreadId: requestedProviderThreadId,
         checkpointId,
@@ -274,6 +274,9 @@ it.effect("rejects a rollback when provider selection changed before execution",
     ],
     checkpoints: [{ id: checkpointId, scopeId, status: "ready" }],
     checkpointScopes: [{ id: scopeId, cwd: process.cwd() }],
+    runs: [],
+    attempts: [],
+    providerTurns: [],
   } as unknown as OrchestrationV2ThreadProjection;
   const layerTest = layerCheckpointRollbackService.pipe(
     Layer.provide(
@@ -283,14 +286,10 @@ it.effect("rejects a rollback when provider selection changed before execution",
         Layer.mock(EventSink.EventSinkV2)({}),
         IdAllocator.layer,
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
-          getThreadRecords: () => Effect.succeed(projection),
-          getShellSnapshot: () =>
-            Effect.succeed({
-              schemaVersion: 1,
-              snapshotSequence: 0,
-              threads: [],
-              archivedThreads: [],
-            }),
+          getOpenProposedPlans: () => Effect.succeed([]),
+          getThreadRecords: () =>
+            Effect.succeed({ ...projection, runtimeRequests: [], turnItems: [], subagents: [] }),
+          getChatFolders: () => Effect.succeed([]),
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ open }),
         Layer.mock(RuntimePolicy.RuntimePolicyV2)({ resolve: resolveRuntimePolicy }),
@@ -302,6 +301,7 @@ it.effect("rejects a rollback when provider selection changed before execution",
     const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
     const error = yield* service
       .execute({
+        requestId: "rewind",
         threadId,
         providerThreadId,
         checkpointId,
@@ -357,14 +357,10 @@ it.effect("rejects an unavailable rollback target before opening a session", () 
         Layer.mock(EventSink.EventSinkV2)({}),
         IdAllocator.layer,
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
-          getThreadRecords: () => Effect.succeed(projection),
-          getShellSnapshot: () =>
-            Effect.succeed({
-              schemaVersion: 1,
-              snapshotSequence: 0,
-              threads: [],
-              archivedThreads: [],
-            }),
+          getOpenProposedPlans: () => Effect.succeed([]),
+          getThreadRecords: () =>
+            Effect.succeed({ ...projection, runtimeRequests: [], turnItems: [], subagents: [] }),
+          getChatFolders: () => Effect.succeed([]),
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
           open,
@@ -379,7 +375,14 @@ it.effect("rejects an unavailable rollback target before opening a session", () 
   return Effect.gen(function* () {
     const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
     const error = yield* service
-      .execute({ threadId, providerThreadId, checkpointId, scopeId, restoreFiles: false })
+      .execute({
+        requestId: "rewind",
+        threadId,
+        providerThreadId,
+        checkpointId,
+        scopeId,
+        restoreFiles: false,
+      })
       .pipe(Effect.flip);
     assert.equal(open.mock.calls.length, 0);
     assert.equal(error.reason, "provider-turn-unavailable");
@@ -450,7 +453,11 @@ it.effect.each([
           Layer.mock(GitWorkflow.GitWorkflowService)({
             pruneWorktrees: (input) =>
               Effect.sync(() => {
-                assert.deepEqual(input, { cwd: workspaceRoot });
+                // Another chat's checkout may be on a drive that is not plugged in.
+                assert.deepEqual(input, {
+                  cwd: workspaceRoot,
+                  only: { path: worktreePath, branch },
+                });
                 calls.push("prune");
               }),
             createWorktree: (input) =>
@@ -470,6 +477,7 @@ it.effect.each([
               Effect.gen(function* () {
                 assert.isTrue(yield* fileSystem.exists(worktreePath).pipe(Effect.orDie));
                 calls.push("files");
+                return null;
               }),
           }),
           Layer.mock(EventSink.EventSinkV2)({
@@ -481,14 +489,10 @@ it.effect.each([
           }),
           IdAllocator.layer,
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
-            getThreadRecords: () => Effect.succeed(projection),
-            getShellSnapshot: () =>
-              Effect.succeed({
-                schemaVersion: 1,
-                snapshotSequence: 0,
-                threads: [],
-                archivedThreads: [],
-              }),
+            getOpenProposedPlans: () => Effect.succeed([]),
+            getThreadRecords: () =>
+              Effect.succeed({ ...projection, runtimeRequests: [], turnItems: [], subagents: [] }),
+            getChatFolders: () => Effect.succeed([]),
           }),
           Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
             open: (input) =>
@@ -528,7 +532,14 @@ it.effect.each([
           ? yield* cleanupEffect.pipe(Effect.forkChild({ startImmediately: true }))
           : undefined;
       const rollback = yield* service
-        .execute({ threadId, providerThreadId, checkpointId, scopeId, restoreFiles })
+        .execute({
+          requestId: "rewind",
+          threadId,
+          providerThreadId,
+          checkpointId,
+          scopeId,
+          restoreFiles,
+        })
         .pipe(Effect.forkChild({ startImmediately: true }));
       if (order === "cleanup-first") assert.deepEqual(calls, []);
       if (order === "rollback-first") yield* Deferred.await(openEntered);
@@ -579,6 +590,9 @@ it.effect.each([
     capture: "during",
   },
   { restoreFiles: false, shared: "none", targetOrdinal: 1, multipleTurns: true },
+  // The first turn's checkpoint was lost, and the files the second one started with replaced it.
+  // Only the second turn goes, not the whole chat.
+  { restoreFiles: true, shared: "none", targetOrdinal: 1, turnStart: true },
   // No git repository: every checkpoint is missing, so only the conversation
   // rewinds, even past a stopped run and in a shared folder.
   { restoreFiles: undefined, shared: "root", checkpointStatus: "missing" },
@@ -600,12 +614,14 @@ it.effect.each([
     checkpointStatus = "ready",
     capture,
     interruptedRun = false,
+    turnStart = false,
   }) => {
     const discardedRoots = (targetOrdinal === 0 ? [1, 2] : [2]).map((ordinal) =>
       NodeId.make(`root-${ordinal}`),
     );
     const restoresFiles = checkpointStatus === "ready" && restoreFiles !== false;
     const request = {
+      requestId: "rewind",
       threadId: ThreadId.make("rewind-files"),
       providerThreadId: ProviderThreadId.make("rewind-provider"),
       checkpointId: CheckpointId.make("rewind-start"),
@@ -672,7 +688,8 @@ it.effect.each([
           id: checkpointId,
           scopeId,
           status: checkpointStatus,
-          appRunOrdinal: targetOrdinal || null,
+          ordinalWithinScope: targetOrdinal,
+          appRunOrdinal: turnStart ? null : targetOrdinal || null,
         },
       ],
       checkpointScopes: [{ id: scopeId, cwd: process.cwd() }],
@@ -695,7 +712,13 @@ it.effect.each([
       id: CheckpointId.make("rewind-captured"),
       appRunOrdinal: 2,
     };
-    const withCapture = { ...projection, checkpoints: [...projection.checkpoints, captured] };
+    const withCapture = {
+      ...projection,
+      checkpoints: [...projection.checkpoints, captured],
+      runtimeRequests: [],
+      subagents: [],
+      turnItems: [],
+    };
     const layerTest = layerCheckpointRollbackService.pipe(
       Layer.provide(
         Layer.mergeAll(
@@ -709,6 +732,7 @@ it.effect.each([
             restore: () =>
               Effect.sync(() => {
                 calls.push("files");
+                return null;
               }),
           }),
           Layer.mock(EventSink.EventSinkV2)({
@@ -741,6 +765,12 @@ it.effect.each([
                     ),
                   );
                 }
+                assert.deepEqual(
+                  events.flatMap((event) =>
+                    event.type === "plan.updated" ? [[event.payload.id, event.payload.status]] : [],
+                  ),
+                  (targetOrdinal === 0 ? [1, 2] : [2]).map((run) => [`plan-${run}`, "superseded"]),
+                );
                 const updated = events.find((event) => event.type === "provider-thread.updated");
                 assert.isNull(updated?.payload.contextUsage);
                 calls.push("projection");
@@ -753,6 +783,13 @@ it.effect.each([
               if (capture === "before" || (capture === "during" && calls.includes("provider"))) {
                 return Effect.succeed(withCapture);
               }
+              if (fields.some((field) => field === "turnItems"))
+                return Effect.succeed({
+                  ...projection,
+                  runtimeRequests: [],
+                  turnItems: [],
+                  subagents: [],
+                });
               if (!fields.some((field) => field === "nodes")) return Effect.succeed(projection);
               // Large threads cannot afford a full history read to rewind a single turn.
               assert.sameMembers([...(filter?.nodeIds ?? [])], discardedRoots);
@@ -761,6 +798,18 @@ it.effect.each([
                 nodes: projection.nodes.filter((node) => filter?.nodeIds?.includes(node.id)),
               });
             },
+            getOpenProposedPlans: () =>
+              Effect.succeed(
+                [1, 2].map((run) => ({
+                  id: PlanId.make(`plan-${run}`),
+                  threadId,
+                  runId: RunId.make(`run-${run}`),
+                  nodeId: NodeId.make(`root-${run}`),
+                  status: "active" as const,
+                  kind: "proposed_plan" as const,
+                  markdown: "# Plan",
+                })),
+              ),
             getThreadProviderContext: () => Effect.succeed({ providerSessions: [] } as never),
             getCheckpointContext: () =>
               Effect.succeed({
@@ -768,27 +817,30 @@ it.effect.each([
                 runs: [],
                 checkpoints: [],
               } as never),
-            getShellSnapshot: () =>
+            getChatFolders: () =>
+              Effect.succeed(
+                shared === "worktree" || shared === "historical"
+                  ? [
+                      {
+                        projectId: ProjectId.make("other-project"),
+                        // A chat that moved on still has checkpoints of this folder.
+                        folder: process.cwd(),
+                        threadIds: [ThreadId.make("other-thread")],
+                      },
+                    ]
+                  : [],
+              ),
+            getThreadShell: () =>
               Effect.succeed({
-                schemaVersion: 1,
-                snapshotSequence: 0,
-                threads: [],
-                archivedThreads:
-                  shared === "worktree" || shared === "historical"
-                    ? [
-                        {
-                          id: ThreadId.make("other-thread"),
-                          deletedAt: null,
-                          worktreePath: shared === "worktree" ? process.cwd() : null,
-                          lineage: {
-                            parentThreadId: null,
-                            relationshipToParent: null,
-                            rootThreadId: ThreadId.make("other-thread"),
-                          },
-                        } as never,
-                      ]
-                    : [],
-              }),
+                id: ThreadId.make("other-thread"),
+                deletedAt: null,
+                worktreePath: shared === "worktree" ? process.cwd() : null,
+                lineage: {
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                  rootThreadId: ThreadId.make("other-thread"),
+                },
+              } as never),
           }),
           Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
             open: () =>
@@ -816,14 +868,335 @@ it.effect.each([
       }
       yield* service.execute(request);
       assert.deepEqual(calls, [
-        "provider",
         ...(restoresFiles ? ["files"] : []),
+        "provider",
         "projection",
         ...(capture ? ["cleanup"] : []),
       ]);
     }).pipe(Effect.provide(layerTest));
   },
 );
+
+/** A rewind to the start of a chat with one turn, whose files and provider fail as told. */
+const rewindWithFailures = (
+  fails: {
+    files?: boolean | Error;
+    provider?: boolean;
+    "other agent"?: boolean;
+    cleanup?: boolean;
+  },
+  /** The turn's own checkpoint, and the turn as the attempt finds it. */
+  turn: { checkpoint?: "ready" | "stale"; run?: "completed" | "rolled_back" } = {},
+  change: (projection: OrchestrationV2ThreadProjection) => object = () => ({}),
+) => {
+  const calls: string[] = [];
+  const threadId = ThreadId.make("rewind-failure");
+  const providerThreadId = ProviderThreadId.make("rewind-failure-provider");
+  const instanceId = ProviderInstanceId.make("rewind-failure-instance");
+  const scopeId = CheckpointScopeId.make("rewind-failure-scope");
+  const checkpointId = CheckpointId.make("rewind-failure-start");
+  const providerThread = {
+    id: providerThreadId,
+    providerSessionId: ProviderSessionId.make("rewind-failure-session"),
+    providerInstanceId: instanceId,
+    nativeThreadRef: { nativeId: "native" },
+  };
+  const projection = {
+    thread: {
+      id: threadId,
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+      worktreePath: process.cwd(),
+      activeProviderThreadId: providerThreadId,
+      modelSelection: { instanceId, model: "test" },
+    },
+    providerThreads: [providerThread],
+    providerSessions: [],
+    providerTurns: [],
+    nodes: [],
+    attempts: [],
+    checkpoints: [
+      { id: checkpointId, scopeId, status: "ready", appRunOrdinal: null },
+      ...(turn.checkpoint === undefined
+        ? []
+        : [{ id: "rewound", scopeId, status: turn.checkpoint, runId: "run-1", appRunOrdinal: 1 }]),
+    ],
+    checkpointScopes: [{ id: scopeId, cwd: process.cwd() }],
+    runs: [{ id: "run-1", ordinal: 1, status: turn.run ?? "completed", rootNodeId: null }],
+    runtimeRequests: [],
+    subagents: [],
+    turnItems: [],
+  } as unknown as OrchestrationV2ThreadProjection;
+  const step = (name: "files" | "provider" | "other agent" | "cleanup") =>
+    Effect.suspend(() => {
+      calls.push(name);
+      const failure = fails[name] === true ? new Error(`${name} failed`) : fails[name];
+      return failure ? Effect.fail(failure as never) : Effect.void;
+    });
+  const layerTest = layerCheckpointRollbackService.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        ThreadCommandExecutor.layer,
+        IdAllocator.layer,
+        Layer.mock(CheckpointService.CheckpointServiceV2)({
+          restore: () =>
+            step("files").pipe(Effect.as(Effect.sync(() => void calls.push("put back")))),
+          deleteStaleRefs: ({ checkpoints }) =>
+            Effect.suspend(() => {
+              assert.deepEqual(
+                checkpoints.map(({ id }) => String(id)),
+                ["rewound"],
+              );
+              return step("cleanup");
+            }),
+        }),
+        Layer.mock(EventSink.EventSinkV2)({
+          write: () => Effect.sync(() => (calls.push("projection"), [])),
+        }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getOpenProposedPlans: () => Effect.succeed([]),
+          getThreadRecords: () => Effect.succeed({ ...projection, ...change(projection) }),
+          getChatFolders: () => Effect.succeed([]),
+          getShellSnapshot: () =>
+            Effect.succeed({
+              schemaVersion: 1,
+              snapshotSequence: 0,
+              threads: [],
+              archivedThreads: [],
+            }),
+        }),
+        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+          open: () =>
+            Effect.succeed({
+              rollbackThread: ({
+                providerThread: rewound,
+              }: ProviderAdapter.ProviderAdapterV2RollbackThreadInput) =>
+                step(rewound.id === providerThreadId ? "provider" : "other agent").pipe(
+                  Effect.as({ providerThread: rewound }),
+                ),
+            } as never),
+        }),
+        Layer.mock(RuntimePolicy.RuntimePolicyV2)({ resolve: () => Effect.succeed({} as never) }),
+      ),
+    ),
+  );
+  const request = {
+    requestId: "rewind-failure-request",
+    threadId,
+    providerThreadId,
+    checkpointId,
+    scopeId,
+    setFilesRestored: (restored: boolean) =>
+      Effect.sync(() => void calls.push(restored ? "noted" : "note removed")),
+  };
+  return { calls, request, layerTest };
+};
+
+/** The chat's turns: which agent answered each, and which of them are kept. */
+const answeredBy =
+  (agents: ReadonlyArray<"provider" | "other agent">, undone = 0) =>
+  (projection: OrchestrationV2ThreadProjection) => {
+    const [first] = projection.providerThreads;
+    const other = {
+      ...first!,
+      id: ProviderThreadId.make("other-agent"),
+      providerInstanceId: ProviderInstanceId.make("other-instance"),
+    };
+    const threadOf = (agent: string) => (agent === "provider" ? first!.id : other.id);
+    return {
+      providerThreads: [first, other],
+      runs: agents.map((agent, index) => ({
+        id: `run-${index + 1}`,
+        ordinal: index + 1,
+        status: index < agents.length - undone ? "completed" : "rolled_back",
+        rootNodeId: null,
+        activeAttemptId: `attempt-${index + 1}`,
+        providerThreadId: threadOf(agent),
+        checkpointId: `checkpoint-${index + 1}`,
+      })),
+      attempts: agents.map((_, index) => ({
+        id: `attempt-${index + 1}`,
+        runId: `run-${index + 1}`,
+      })),
+      providerTurns: agents.map((agent, index) => ({
+        id: `turn-${index + 1}`,
+        ordinal: index + 1,
+        runAttemptId: `attempt-${index + 1}`,
+        providerThreadId: threadOf(agent),
+      })),
+      // The rewind goes back to after the first turn.
+      checkpoints: projection.checkpoints.map((checkpoint, index) => ({
+        ...checkpoint,
+        appRunOrdinal: index + 1,
+      })),
+    };
+  };
+
+it.effect("the Git status and file list are read again after a rewind that restored files", () => {
+  const { calls, request, layerTest } = rewindWithFailures({});
+  const asked: Array<object> = [];
+  const layerObserver = Layer.succeed(RunFinalization.RunFinalizationObserver, {
+    refresh: (input) =>
+      Effect.sync(() => {
+        assert.include(calls, "projection");
+        asked.push(input);
+      }),
+    refreshAfterTurn: () => Effect.void,
+  });
+  return Effect.gen(function* () {
+    const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+    yield* service.execute({ ...request, restoreFiles: false });
+    yield* Effect.yieldNow;
+    assert.deepEqual(asked, []);
+    yield* service.execute(request);
+    yield* Effect.yieldNow;
+    assert.deepEqual(asked, [{ cwd: process.cwd(), threadId: request.threadId }]);
+  }).pipe(Effect.provide(layerTest.pipe(Layer.provide(layerObserver))));
+});
+
+it.effect("puts the files back when one of the agents a rewind concerns refuses", () => {
+  const fails = { "other agent": true };
+  const { calls, request, layerTest } = rewindWithFailures(
+    fails,
+    {},
+    answeredBy(["other agent", "other agent", "provider"]),
+  );
+  return Effect.gen(function* () {
+    const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+    yield* Effect.flip(service.execute({ ...request, willRetry: true }));
+    assert.deepEqual(calls[0], "files");
+    assert.include(calls, "other agent");
+    assert.notInclude(calls.splice(0), "put back");
+    yield* Effect.flip(service.execute({ ...request, willRetry: false }));
+    assert.deepEqual(calls.splice(0).slice(-3), ["other agent", "note removed", "put back"]);
+
+    fails["other agent"] = false;
+    yield* service.execute(request);
+    assert.sameMembers(calls, ["files", "noted", "provider", "other agent", "projection"]);
+    assert.deepEqual(calls.slice(0, 2), ["files", "noted"]);
+  }).pipe(Effect.provide(layerTest));
+});
+
+it.effect("a rewind goes on when an agent the chat left long before refuses", () => {
+  const { calls, request, layerTest } = rewindWithFailures(
+    { "other agent": true },
+    {},
+    answeredBy(["provider", "other agent", "provider"]),
+  );
+  return Effect.gen(function* () {
+    const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+    yield* service.execute(request);
+    assert.deepEqual(calls, ["files", "noted", "provider", "other agent", "projection"]);
+  }).pipe(Effect.provide(layerTest));
+});
+
+it.effect("cleans up after a saved rewind that left the chat with another agent", () => {
+  const { calls, request, layerTest } = rewindWithFailures(
+    {},
+    { checkpoint: "stale" },
+    (projection) => ({
+      ...answeredBy(["other agent", "provider"], 1)(projection),
+      thread: { ...projection.thread, activeProviderThreadId: "other-agent" },
+    }),
+  );
+  return Effect.gen(function* () {
+    const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+    yield* service.execute({ ...request, filesRestored: true });
+    assert.deepEqual(calls, ["projection", "cleanup"]);
+  }).pipe(Effect.provide(layerTest));
+});
+
+it.effect("leaves the provider's conversation alone when the files cannot be restored", () => {
+  const fails: { files: boolean | Error } = { files: true };
+  const { calls, request, layerTest } = rewindWithFailures(fails);
+  return Effect.gen(function* () {
+    const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+    const error = yield* Effect.flip(service.execute(request));
+    // The turns stay on screen, so Codex must not have dropped them.
+    assert.deepEqual(calls, ["files"]);
+    // Nor is it to blame: the provider was never asked.
+    assert.equal(
+      CheckpointRollbackService.rollbackFailureMessage(Cause.fail(error)),
+      CheckpointRollbackService.FILES_NOT_RESTORED_MESSAGE,
+    );
+    fails.files = new CheckpointService.CheckpointRestoreError({
+      scopeId: request.scopeId,
+      checkpointId: request.checkpointId,
+      cause: CheckpointService.OTHER_FOLDER_RESTORE_MESSAGE,
+    });
+    assert.equal(
+      CheckpointRollbackService.rollbackFailureMessage(
+        Cause.fail(yield* Effect.flip(service.execute(request))),
+      ),
+      CheckpointService.OTHER_FOLDER_RESTORE_MESSAGE,
+    );
+  }).pipe(Effect.provide(layerTest));
+});
+
+it.effect("puts the files back once the provider has refused for the last time", () => {
+  const fails = { provider: true };
+  const { calls, request, layerTest } = rewindWithFailures(fails);
+  return Effect.gen(function* () {
+    const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+    yield* Effect.flip(service.execute({ ...request, willRetry: true }));
+    assert.deepEqual(calls.splice(0), ["files", "noted", "provider"]);
+    // The next attempt finds the files as they should be, even if that was never stored.
+    yield* Effect.flip(service.execute({ ...request, willRetry: true }));
+    assert.deepEqual(calls.splice(0), ["provider"]);
+    const error = yield* Effect.flip(service.execute({ ...request, willRetry: false }));
+    assert.deepEqual(calls.splice(0), ["provider", "note removed", "put back"]);
+    assert.equal(
+      CheckpointRollbackService.rollbackFailureMessage(Cause.fail(error)),
+      CheckpointRollbackService.ROLLBACK_FAILED_MESSAGE,
+    );
+
+    fails.provider = false;
+    yield* service.execute(request);
+    assert.deepEqual(calls.splice(0), ["files", "noted", "provider", "projection"]);
+  }).pipe(Effect.provide(layerTest));
+});
+
+it.effect("finishes a rewind after a restart without touching files restored before it", () => {
+  const fails = { provider: true };
+  const { calls, request, layerTest } = rewindWithFailures(fails);
+  return Effect.gen(function* () {
+    const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+    // Edits made since the restart stay, also when the provider refuses for good.
+    yield* Effect.flip(service.execute({ ...request, filesRestored: true, willRetry: false }));
+    assert.deepEqual(calls.splice(0), ["provider"]);
+    fails.provider = false;
+    yield* service.execute({ ...request, filesRestored: true });
+    assert.deepEqual(calls.splice(0), ["provider", "projection"]);
+  }).pipe(Effect.provide(layerTest));
+});
+
+it.effect("a rewind cut off before its cleanup deletes the snapshots of the rewound turns", () => {
+  // The first attempt had published the rewind: the turn is gone and its checkpoint is stale.
+  const { calls, request, layerTest } = rewindWithFailures(
+    {},
+    { checkpoint: "stale", run: "rolled_back" },
+  );
+  return Effect.gen(function* () {
+    const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+    yield* service.execute({ ...request, filesRestored: true });
+    // Left behind, the next turn would take it for the files it starts from.
+    assert.deepEqual(calls, ["projection", "cleanup"]);
+  }).pipe(Effect.provide(layerTest));
+});
+
+it.effect("tries again when the snapshots of the rewound turns cannot be deleted", () => {
+  const { calls, request, layerTest } = rewindWithFailures(
+    { cleanup: true },
+    { checkpoint: "ready" },
+  );
+  return Effect.gen(function* () {
+    const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+    yield* Effect.flip(service.execute({ ...request, willRetry: true }));
+    assert.deepEqual(calls.splice(0), ["files", "noted", "provider", "projection", "cleanup"]);
+    // The last attempt leaves the finished rewind as it is, files included.
+    yield* service.execute({ ...request, willRetry: false });
+    assert.deepEqual(calls.splice(0), ["provider", "projection", "cleanup"]);
+  }).pipe(Effect.provide(layerTest));
+});
 
 it.effect.skipIf(!symlinksSupported)(
   "rejects an archived thread sharing a worktree through a symlink",
@@ -837,24 +1210,18 @@ it.effect.skipIf(!symlinksSupported)(
       const threadId = ThreadId.make("restore-alias-current");
       const otherId = ThreadId.make("restore-alias-archived");
       const projections = ProjectionStore.ProjectionStoreV2.of({
-        getShellSnapshot: () =>
+        getChatFolders: () =>
+          Effect.succeed([
+            { projectId: ProjectId.make("other-project"), folder: alias, threadIds: [otherId] },
+          ]),
+        getThreadShell: () =>
           Effect.succeed({
-            schemaVersion: 1,
-            snapshotSequence: 0,
-            threads: [],
-            archivedThreads: [
-              {
-                id: otherId,
-                deletedAt: null,
-                worktreePath: alias,
-                lineage: {
-                  parentThreadId: null,
-                  relationshipToParent: null,
-                  rootThreadId: otherId,
-                },
-              } as never,
-            ],
-          }),
+            id: otherId,
+            deletedAt: null,
+            archivedAt: "2026-01-01T00:00:00.000Z",
+            worktreePath: alias,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: otherId },
+          } as never),
         getThreadProviderContext: () => Effect.succeed({ providerSessions: [] } as never),
         getCheckpointContext: () =>
           Effect.succeed({ runs: [], checkpointScopes: [], checkpoints: [] }),

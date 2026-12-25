@@ -415,6 +415,7 @@ const RawReviewSchema = Schema.Struct({
   state: Schema.optional(Schema.NullOr(Schema.String)),
   submittedAt: Schema.optional(Schema.NullOr(Schema.String)),
   url: Schema.optional(Schema.NullOr(Schema.String)),
+  reactionGroups: RawReactionGroupsSchema,
 });
 
 const RawCommitSchema = Schema.Struct({
@@ -448,6 +449,9 @@ const RawDetailSchema = Schema.Struct({
   autoMergeRequest: Schema.optional(
     Schema.NullOr(Schema.Struct({ mergeMethod: Schema.optional(Schema.NullOr(Schema.String)) })),
   ),
+  /** The base branch merges through a queue, so a merge only puts the pull request in line. */
+  isMergeQueueEnabled: Schema.optional(Schema.Boolean),
+  isInMergeQueue: Schema.optional(Schema.Boolean),
 });
 
 /** `GET /repos/{owner}/{repo}/actions/runs`, one page of it. */
@@ -487,7 +491,13 @@ const RawActivityConnection = <S extends Schema.Top>(node: S) =>
   Schema.optional(
     Schema.NullOr(
       Schema.Struct({
-        pageInfo: Schema.optional(RawPageInfoSchemaFields()),
+        totalCount: Schema.optional(Schema.Int),
+        pageInfo: Schema.optional(
+          Schema.Struct({
+            hasPreviousPage: Schema.optional(Schema.Boolean),
+            startCursor: Schema.optional(Schema.NullOr(Schema.String)),
+          }),
+        ),
         nodes: Schema.Array(node),
       }),
     ),
@@ -495,6 +505,9 @@ const RawActivityConnection = <S extends Schema.Top>(node: S) =>
 
 const RawActivitySchema = Schema.Struct({
   data: Schema.Struct({
+    viewer: Schema.optional(
+      Schema.NullOr(Schema.Struct({ login: Schema.optional(Schema.NullOr(Schema.String)) })),
+    ),
     repository: Schema.Struct({
       pullRequest: Schema.Struct({
         author: Schema.optional(Schema.NullOr(RawActorSchema)),
@@ -858,7 +871,7 @@ export const pullRequestCoreGraphQlQuery = (host: string) => {
       headRepository { nameWithOwner viewerPermission }
       headRef { id }
       author { login avatarUrl ... on User { id name } }
-      autoMergeRequest { mergeMethod }
+      autoMergeRequest { mergeMethod }${host === "github.com" ? "\n      isMergeQueueEnabled isInMergeQueue" : ""}
       viewerCanUpdate viewerDidAuthor viewerCanUpdateBranch
       baseRef { compare(headRef: $headRef) { behindBy } }
       reviewRequests(first: 100) {
@@ -913,25 +926,32 @@ export function decodePullRequestPreviewJson(
   }));
 }
 
+/** `REVIEW_THREADS_GRAPHQL_QUERY` reads the reactions of the newest hundred comments and reviews. */
+const LATER_PAGE_REACTIONS = `... @skip(if: $head) { ${REACTION_GROUPS_FIELDS} }`;
+
 /**
  * The conversation a pull request carries outside its review threads: who opened it, its issue
  * comments, its reviews and its newest commits. The two remark connections page independently, so
- * each is switched on only while it has more to give; the first read asks for everything.
+ * each is switched on only while it has more to give; the first read asks for everything. They page
+ * back from the newest, so what a very long conversation leaves out is its oldest part.
  */
-export const PULL_REQUEST_ACTIVITY_GRAPHQL_QUERY = `query($owner: String!, $name: String!, $number: Int!, $head: Boolean!, $withComments: Boolean!, $commentsAfter: String, $withReviews: Boolean!, $reviewsAfter: String) {
+export const PULL_REQUEST_ACTIVITY_GRAPHQL_QUERY = `query($owner: String!, $name: String!, $number: Int!, $head: Boolean!, $withComments: Boolean!, $commentsBefore: String, $withReviews: Boolean!, $reviewsBefore: String) {
+  viewer @skip(if: $head) { login }
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       author @include(if: $head) { __typename login avatarUrl ... on User { name } }
       commits(last: 100) @include(if: $head) {
         nodes { commit { oid messageHeadline committedDate authors(first: 10) { nodes { name email user { login } } } } }
       }
-      comments(first: 100, after: $commentsAfter) @include(if: $withComments) {
-        pageInfo { hasNextPage endCursor }
-        nodes { id body createdAt lastEditedAt url author { __typename login avatarUrl ... on User { name } } }
+      comments(last: 100, before: $commentsBefore) @include(if: $withComments) {
+        totalCount
+        pageInfo { hasPreviousPage startCursor }
+        nodes { id body createdAt lastEditedAt url author { __typename login avatarUrl ... on User { name } } ${LATER_PAGE_REACTIONS} }
       }
-      reviews(first: 100, after: $reviewsAfter) @include(if: $withReviews) {
-        pageInfo { hasNextPage endCursor }
-        nodes { id body state submittedAt lastEditedAt url author { __typename login avatarUrl ... on User { name } } }
+      reviews(last: 100, before: $reviewsBefore) @include(if: $withReviews) {
+        totalCount
+        pageInfo { hasPreviousPage startCursor }
+        nodes { id body state submittedAt lastEditedAt url author { __typename login avatarUrl ... on User { name } } ${LATER_PAGE_REACTIONS} }
       }
     }
   }
@@ -1070,10 +1090,10 @@ export const REVIEW_THREADS_GRAPHQL_QUERY = `query($owner: String!, $name: Strin
       viewerDidAuthor
       author { __typename login avatarUrl }
       ${REACTION_GROUPS_FIELDS}
-      comments(first: ${GRAPHQL_PAGE_SIZE}) {
+      comments(last: ${GRAPHQL_PAGE_SIZE}) {
         nodes { id lastEditedAt author { __typename login avatarUrl } ${REACTION_GROUPS_FIELDS} }
       }
-      reviews(first: ${GRAPHQL_PAGE_SIZE}) { nodes { id lastEditedAt author { __typename login avatarUrl } ${REACTION_GROUPS_FIELDS} } }
+      reviews(last: ${GRAPHQL_PAGE_SIZE}) { nodes { id lastEditedAt author { __typename login avatarUrl } ${REACTION_GROUPS_FIELDS} } }
       reviewRequests(first: 50) {
         nodes {
           requestedReviewer {
@@ -1270,6 +1290,8 @@ export const UPDATE_REVIEW_COMMENT_GRAPHQL_MUTATION = `mutation($commentId: ID!,
 
 /** The body of `POST /repos/{owner}/{repo}/pulls/{number}/reviews`, which sends a review whole. */
 const ReviewSubmissionSchema = Schema.Struct({
+  /** GitHub takes the newest commit when it is left out. */
+  commit_id: Schema.optionalKey(Schema.String),
   event: Schema.Literals(["COMMENT", "APPROVE", "REQUEST_CHANGES"]),
   body: Schema.String,
   comments: Schema.Array(
@@ -1322,10 +1344,12 @@ function gitHubReviewPosition(position: PullRequestReviewPosition): {
 /** The whole review as one request body, which is how GitHub keeps it invisible until sent. */
 export function buildReviewSubmission(input: {
   readonly verdict: PullRequestReviewVerdict;
+  readonly headSha?: string | undefined;
   readonly body: string;
   readonly comments: ReadonlyArray<PullRequestReviewCommentDraft>;
 }): typeof ReviewSubmissionSchema.Type {
   return {
+    ...(input.headSha === undefined ? {} : { commit_id: input.headSha }),
     event: REVIEW_EVENTS[input.verdict],
     body: input.body,
     comments: input.comments.map((comment) => ({
@@ -1379,6 +1403,8 @@ export interface GitHubPullRequestDetail extends GitHubPullRequestListItem {
   readonly autoMergeEnabled?: boolean;
   /** Absent where auto-merge is off or GitHub did not report the stored strategy. */
   readonly autoMergeMethod?: PullRequestMergeMethod;
+  /** Absent where GitHub was not asked, on hosts other than github.com. */
+  readonly mergeQueueEnabled?: boolean;
 }
 
 export interface GitHubWorkflowRunApproval {
@@ -1397,6 +1423,8 @@ export interface GitHubPullRequestHead {
 export interface GitHubPullRequestActivity {
   readonly author: PullRequestActor | null;
   readonly comments: ReadonlyArray<PullRequestComment>;
+  /** How many of the oldest comments and reviews were left on GitHub: more than one read walks. */
+  readonly unreadCount: number;
   readonly commits: ReadonlyArray<PullRequestCommit>;
 }
 
@@ -1414,6 +1442,16 @@ function nextCursorOf(
   pageInfo: Schema.Schema.Type<typeof RawPageInfoSchema> | undefined,
 ): string | null {
   return pageInfo?.hasNextPage === true ? trimmed(pageInfo.endCursor) : null;
+}
+
+/** `nextCursorOf` for a connection read back from its newest entry. */
+function olderCursorOf(
+  connection: Schema.Schema.Type<typeof RawActivitySchema>["data"]["repository"]["pullRequest"][
+    | "comments"
+    | "reviews"],
+): string | null {
+  const pageInfo = connection?.pageInfo;
+  return pageInfo?.hasPreviousPage === true ? trimmed(pageInfo.startCursor) : null;
 }
 
 /**
@@ -1607,6 +1645,8 @@ function toCheckStatus(raw: Schema.Schema.Type<typeof RawCheckSchema>): PullRequ
     case "STARTUP_FAILURE":
       return "failure";
     case "CANCELLED":
+    // GitHub gave up on a run that had not finished after 14 days.
+    case "STALE":
       return "cancelled";
     case "SKIPPED":
       return "skipped";
@@ -1716,9 +1756,15 @@ function isReviewVerdict(reviewState: string | null): boolean {
 }
 
 function toComments(raw: {
+  readonly viewer: string | null;
   readonly comments?: ReadonlyArray<Schema.Schema.Type<typeof RawCommentSchema>> | undefined;
   readonly reviews?: ReadonlyArray<Schema.Schema.Type<typeof RawReviewSchema>> | undefined;
 }): ReadonlyArray<PullRequestComment> {
+  // Left out where they were not read, so the caller knows to take them from the thread read.
+  const reactionsOf = (node: { readonly reactionGroups?: RawReactionGroups }) =>
+    node.reactionGroups === undefined
+      ? {}
+      : { reactions: toReactions(node.reactionGroups, raw.viewer) };
   const issueComments = (raw.comments ?? []).map((comment): PullRequestComment => ({
     id: comment.id,
     kind: "issue-comment",
@@ -1729,6 +1775,7 @@ function toComments(raw: {
     url: trimmed(comment.url),
     path: null,
     reviewState: null,
+    ...reactionsOf(comment),
   }));
   // A review with no body is kept only when its state is the event itself — an approval, a
   // request for changes, a dismissal. GitHub also opens a bodiless `COMMENTED` review as the
@@ -1754,6 +1801,7 @@ function toComments(raw: {
         url: trimmed(review.url),
         path: null,
         reviewState,
+        ...reactionsOf(review),
       },
     ];
   });
@@ -1816,10 +1864,14 @@ function toDetail(raw: Schema.Schema.Type<typeof RawDetailSchema>): GitHubPullRe
     checks: toChecks(raw.statusCheckRollup),
     // A JSON null is GitHub saying "nobody armed this"; a missing key is GitHub not saying, and
     // the difference survives here rather than being flattened into false.
-    ...(raw.autoMergeRequest === undefined
+    // Once in the merge queue the request is gone, and GitHub still merges it on its own.
+    ...(raw.autoMergeRequest === undefined && raw.isInMergeQueue !== true
       ? {}
-      : { autoMergeEnabled: raw.autoMergeRequest !== null }),
+      : { autoMergeEnabled: raw.isInMergeQueue === true || raw.autoMergeRequest != null }),
     ...(autoMergeMethod === undefined ? {} : { autoMergeMethod }),
+    ...(raw.isMergeQueueEnabled === undefined
+      ? {}
+      : { mergeQueueEnabled: raw.isMergeQueueEnabled }),
   };
 }
 
@@ -2467,8 +2519,11 @@ export interface GitHubPullRequestActivityPage {
   readonly commits?: ReadonlyArray<PullRequestCommit>;
   /** Issue comments and reviews, each list unsorted. */
   readonly remarks: ReadonlyArray<PullRequestComment>;
-  readonly nextCommentsCursor: string | null;
-  readonly nextReviewsCursor: string | null;
+  /** Comments and reviews on this page, and in the lists it reads from, as GitHub counts them. */
+  readonly readCount: number;
+  readonly totalCount: number;
+  readonly olderCommentsCursor: string | null;
+  readonly olderReviewsCursor: string | null;
 }
 
 /** One page of `PULL_REQUEST_ACTIVITY_GRAPHQL_QUERY`. */
@@ -2494,11 +2549,14 @@ export function decodePullRequestActivityJson(
           ),
         }),
     remarks: toComments({
+      viewer: trimmed(decoded.success.data.viewer?.login),
       comments: pr.comments?.nodes ?? [],
       reviews: pr.reviews?.nodes ?? [],
     }),
-    nextCommentsCursor: nextCursorOf(pr.comments?.pageInfo),
-    nextReviewsCursor: nextCursorOf(pr.reviews?.pageInfo),
+    readCount: (pr.comments?.nodes.length ?? 0) + (pr.reviews?.nodes.length ?? 0),
+    totalCount: (pr.comments?.totalCount ?? 0) + (pr.reviews?.totalCount ?? 0),
+    olderCommentsCursor: olderCursorOf(pr.comments),
+    olderReviewsCursor: olderCursorOf(pr.reviews),
   });
 }
 
@@ -3437,7 +3495,8 @@ export function decodePullRequestFilesViewedJson(
  * One document that clears and restores as many files as the reader ticked, rather than one
  * request each. GitHub has no bulk form of `markFileAsViewed`/`unmarkFileAsViewed`, which each
  * take a single path, so the batching is done with aliases; top-level mutation fields run in
- * write order, so the last word about a path is the one that sticks.
+ * write order, so the last word about a path is the one that sticks. Each field answers with the
+ * commit the pull request was at, which is the version a mark counts for.
  */
 export function buildSetFilesViewedGraphQlMutation(
   pullRequestId: string,
@@ -3450,8 +3509,35 @@ export function buildSetFilesViewedGraphQlMutation(
     shared: { pullRequestId: ["ID!", pullRequestId] },
     variables: (file) => ({ path: ["String!", file.path] }),
     field: ({ path }, file) =>
-      `${file.viewed ? "markFileAsViewed" : "unmarkFileAsViewed"}(input: { pullRequestId: $pullRequestId, path: ${path} }) { clientMutationId }`,
+      `${file.viewed ? "markFileAsViewed" : "unmarkFileAsViewed"}(input: { pullRequestId: $pullRequestId, path: ${path} }) { pullRequest { headRefOid } }`,
   });
+}
+
+const decodeSetFilesViewed = decodeJsonResult(
+  Schema.Struct({
+    data: Schema.optional(
+      Schema.NullOr(
+        Schema.Record(
+          Schema.String,
+          Schema.NullOr(
+            Schema.Struct({
+              pullRequest: Schema.optional(
+                Schema.NullOr(Schema.Struct({ headRefOid: Schema.String })),
+              ),
+            }),
+          ),
+        ),
+      ),
+    ),
+  }),
+);
+
+/** The commit the pull request was at when the marks were made; null where GitHub does not say. */
+export function decodeSetFilesViewedHeadSha(raw: string): string | null {
+  const decoded = decodeSetFilesViewed(raw);
+  if (!Result.isSuccess(decoded)) return null;
+  const fields = Object.values(decoded.success.data ?? {});
+  return fields.find((field) => field?.pullRequest)?.pullRequest?.headRefOid ?? null;
 }
 
 /** One pull request as the stacks API lists it: a number, a head, and whether it is done. */

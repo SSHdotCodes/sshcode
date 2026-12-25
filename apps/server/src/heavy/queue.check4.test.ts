@@ -29,10 +29,11 @@ const cliEnv = (root: string): NodeJS.ProcessEnv => {
  * A command that prints its parent (stage 2) once running, then on SIGINT, SIGTERM or SIGHUP
  * takes a second to shut down, writes "done" and exits 0, like a test runner closing workers.
  * With `ignoreInt` it ignores SIGINT and finishes on its own a second after it got one.
+ * With `signals` it goes on until so many have reached it, however long the test takes to send them.
  */
-const slowStopper = (log: string, ignoreInt: boolean) =>
-  `const fs=require("fs");const log=${JSON.stringify(log)};
-   const stop=(s)=>{fs.appendFileSync(log,s+"\\n");setTimeout(()=>{fs.appendFileSync(log,"done\\n");process.exit(0)},1000)};
+const slowStopper = (log: string, { ignoreInt = false, signals = 1 } = {}) =>
+  `const fs=require("fs");const log=${JSON.stringify(log)};let left=${signals};
+   const stop=(s)=>{fs.appendFileSync(log,s+"\\n");if(--left===0)setTimeout(()=>{fs.appendFileSync(log,"done\\n");process.exit(0)},1000)};
    process.on("SIGTERM",()=>stop("TERM"));process.on("SIGHUP",()=>stop("HUP"));
    process.on("SIGINT",()=>stop(${ignoreInt ? '"INT ignored"' : '"INT"'}));
    console.log("ready "+process.ppid);setInterval(()=>{},1000)`;
@@ -66,7 +67,7 @@ describe("t3 heavy check 4: the wrapper outlives the command it started", () => 
     async () => {
       const root = tempDir("t3-heavy-c4-group-term-");
       const log = NodePath.join(root, "log");
-      const run = startWrapper(root, slowStopper(log, false));
+      const run = startWrapper(root, slowStopper(log));
       await run.stage2;
       process.kill(-run.wrapper.pid!, "SIGTERM");
       const exit = await run.exited;
@@ -83,7 +84,7 @@ describe("t3 heavy check 4: the wrapper outlives the command it started", () => 
     async () => {
       const root = tempDir("t3-heavy-c4-group-int-");
       const log = NodePath.join(root, "log");
-      const run = startWrapper(root, slowStopper(log, true));
+      const run = startWrapper(root, slowStopper(log, { ignoreInt: true }));
       await run.stage2;
       process.kill(-run.wrapper.pid!, "SIGINT");
       const exit = await run.exited;
@@ -101,7 +102,7 @@ describe("t3 heavy check 4: the wrapper outlives the command it started", () => 
     async () => {
       const root = tempDir("t3-heavy-c4-twice-1-");
       const log = NodePath.join(root, "log");
-      const run = startWrapper(root, slowStopper(log, false));
+      const run = startWrapper(root, slowStopper(log, { signals: 2 }));
       await run.stage2;
       process.kill(run.wrapper.pid!, "SIGTERM");
       // The first forward has reached the command before the second signal is sent.
@@ -132,7 +133,7 @@ describe("t3 heavy check 4: the wrapper outlives the command it started", () => 
     async () => {
       const root = tempDir("t3-heavy-c4-twice-2-");
       const log = NodePath.join(root, "log");
-      const run = startWrapper(root, slowStopper(log, false));
+      const run = startWrapper(root, slowStopper(log, { signals: 2 }));
       const stage2 = await run.stage2;
       process.kill(stage2, "SIGTERM");
       await new Promise<void>((resolve) => {

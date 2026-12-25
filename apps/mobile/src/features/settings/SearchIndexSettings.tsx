@@ -1,4 +1,5 @@
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
+import { threadSearchStatusText } from "@t3tools/client-runtime/state/thread-search";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/reactivity";
 import { useMemo, useState } from "react";
@@ -51,7 +52,7 @@ export function SearchIndexSettings() {
         <View key={row.environmentId}>
           <Text className="px-4 pt-3 text-sm text-foreground-muted">
             {row.status
-              ? `Indexed ${row.status.indexedMessages.toLocaleString()} of ${row.status.totalMessages.toLocaleString()} messages · ${row.status.model} · ${row.status.modelStatus === "unavailable" ? "Keyword only" : row.status.modelStatus === "ready" ? "Ready" : "Checking model"}${row.status.paused ? " · Paused" : ""}`
+              ? threadSearchStatusText(row.status)
               : row.unavailable
                 ? "Search status unavailable. Reconnect and try again."
                 : "Loading search status…"}

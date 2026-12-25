@@ -119,7 +119,7 @@ describe("verifyOpenCodeServerVersion", () => {
           makeHealthClient(() => Promise.resolve({ data })),
         ).pipe(Effect.flip);
         expect(error).toBeInstanceOf(OpenCodeRuntime.OpenCodeRuntimeError);
-        expect(error.detail).toContain("requires OpenCode v1.14.19 or newer");
+        expect(error.detail).toContain("needs OpenCode v1.14.19 or newer");
       }),
     );
   }
@@ -152,30 +152,28 @@ describe("verifyOpenCodeServerVersion", () => {
       yield* TestClock.adjust("6 seconds");
 
       const error = yield* Fiber.join(checkFiber);
-      expect(error.detail).toBe("Timed out while checking the OpenCode server version.");
+      expect(error.detail).toBe("OpenCode took too long to say its version. Try again.");
       expect(requestSignal?.aborted).toBe(true);
     }).pipe(Effect.provide(TestClock.layer())),
   );
 });
 
 describe("OpenCode server output", () => {
-  effectIt.live(
-    "drains stdout and stderr after startup so server requests can finish",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const environment = yield* HostProcess.Environment;
-        const executablePath = yield* HostProcess.ExecutablePath;
-        const platform = yield* HostProcess.Platform;
-        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-output-" });
-        const isWindows = platform === "win32";
-        const binaryPath = path.join(tempDir, isWindows ? "opencode.cmd" : "opencode");
-        const scriptPath = path.join(tempDir, "opencode.mjs");
+  effectIt.live("drains stdout and stderr after startup so server requests can finish", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const environment = yield* HostProcess.Environment;
+      const executablePath = yield* HostProcess.ExecutablePath;
+      const platform = yield* HostProcess.Platform;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-output-" });
+      const isWindows = platform === "win32";
+      const binaryPath = path.join(tempDir, isWindows ? "opencode.cmd" : "opencode");
+      const scriptPath = path.join(tempDir, "opencode.mjs");
 
-        yield* fs.writeFileString(
-          scriptPath,
-          `import { createServer } from "node:http";
+      yield* fs.writeFileString(
+        scriptPath,
+        `import { createServer } from "node:http";
 const writeOutput = (stream) => new Promise((resolve, reject) => {
   stream.write("x".repeat(2 * 1024 * 1024), (error) => error ? reject(error) : resolve());
 });
@@ -192,53 +190,52 @@ server.listen(0, "127.0.0.1", () => {
   process.stdout.write("opencode server listening on http://127.0.0.1:" + server.address().port + "\\n");
 });
 `,
-        );
-        yield* fs.writeFileString(
-          binaryPath,
-          [
-            ...(isWindows ? ["@echo off"] : ["#!/bin/sh"]),
-            isWindows
-              ? '"%T3_TEST_NODE_BINARY%" "%T3_TEST_OPENCODE_SCRIPT%" %*'
-              : 'exec "$T3_TEST_NODE_BINARY" "$T3_TEST_OPENCODE_SCRIPT" "$@"',
-            "",
-          ].join("\n"),
-        );
-        if (!isWindows) {
-          yield* fs.chmod(binaryPath, 0o755);
-        }
+      );
+      yield* fs.writeFileString(
+        binaryPath,
+        [
+          ...(isWindows ? ["@echo off"] : ["#!/bin/sh"]),
+          isWindows
+            ? '"%T3_TEST_NODE_BINARY%" "%T3_TEST_OPENCODE_SCRIPT%" %*'
+            : 'exec "$T3_TEST_NODE_BINARY" "$T3_TEST_OPENCODE_SCRIPT" "$@"',
+          "",
+        ].join("\n"),
+      );
+      if (!isWindows) {
+        yield* fs.chmod(binaryPath, 0o755);
+      }
 
-        const runtime = yield* OpenCodeRuntime.OpenCodeRuntime;
-        const server = yield* runtime.startOpenCodeServerProcess({
-          binaryPath,
-          directory: tempDir,
-          port: 0,
-          environment: {
-            ...environment,
-            T3_TEST_NODE_BINARY: executablePath,
-            T3_TEST_OPENCODE_SCRIPT: scriptPath,
-          },
-        });
-        const response = yield* HttpClient.get(`${server.url}/output`);
+      const runtime = yield* OpenCodeRuntime.OpenCodeRuntime;
+      const server = yield* runtime.startOpenCodeServerProcess({
+        binaryPath,
+        directory: tempDir,
+        port: 0,
+        environment: {
+          ...environment,
+          T3_TEST_NODE_BINARY: executablePath,
+          T3_TEST_OPENCODE_SCRIPT: scriptPath,
+        },
+      });
+      const response = yield* HttpClient.get(`${server.url}/output`);
 
-        expect(yield* response.text).toBe("drained");
-        expect(yield* server.isRunning).toBe(true);
-      }).pipe(
-        Effect.scoped,
-        Effect.provide([
-          OpenCodeRuntime.layer.pipe(
-            Layer.provide(OpenCodeServerLedger.layerTest),
-            Layer.provideMerge(NodeServices.layer),
-          ),
-          FetchHttpClient.layer,
-        ]),
-      ),
-    10_000,
+      expect(yield* response.text).toBe("drained");
+      expect(yield* server.isRunning).toBe(true);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide([
+        OpenCodeRuntime.layer.pipe(
+          Layer.provide(OpenCodeServerLedger.layerTest),
+          Layer.provideMerge(NodeServices.layer),
+        ),
+        FetchHttpClient.layer,
+      ]),
+    ),
   );
 });
 
 describe("OpenCode server password", () => {
   effectIt.live(
-    "gives a spawned server a fresh password when none is configured",
+    "gives a spawned server a fresh password when none is configured, and its own user name",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -252,12 +249,14 @@ describe("OpenCode server password", () => {
         const binaryPath = path.join(tempDir, isWindows ? "opencode.cmd" : "opencode");
         const scriptPath = path.join(tempDir, "opencode.mjs");
 
-        // Like OpenCode 1.x: every route is open unless the environment sets a password.
+        // Like OpenCode 1.x: every route is open unless the environment sets a password, and the
+        // user name is "opencode" unless the environment sets another.
         yield* fs.writeFileString(
           scriptPath,
           `import { createServer } from "node:http";
 const password = process.env.OPENCODE_SERVER_PASSWORD;
-const expected = password ? "Basic " + Buffer.from("opencode:" + password).toString("base64") : undefined;
+const username = process.env.OPENCODE_SERVER_USERNAME ?? "opencode";
+const expected = password ? "Basic " + Buffer.from(username + ":" + password).toString("base64") : undefined;
 const server = createServer((request, response) => {
   if (expected !== undefined && request.headers.authorization !== expected) {
     response.statusCode = 401;
@@ -293,6 +292,8 @@ server.listen(0, "127.0.0.1", () => {
           port: 0,
           environment: {
             ...environment,
+            // For the person's own `opencode serve`.
+            OPENCODE_SERVER_USERNAME: "someone",
             T3_TEST_NODE_BINARY: executablePath,
             T3_TEST_OPENCODE_SCRIPT: scriptPath,
           },
@@ -324,7 +325,6 @@ server.listen(0, "127.0.0.1", () => {
           ),
         ),
       ),
-    10_000,
   );
 });
 
@@ -360,7 +360,6 @@ effectIt.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
         ),
       ),
     ),
-  10_000,
 );
 
 describe("OpenCode database lock startup", () => {
@@ -460,6 +459,163 @@ setTimeout(() => {}, 10000);
           FetchHttpClient.layer,
         ]),
       ),
-    15_000,
+  );
+});
+
+describe("OpenCode settings it cannot read", () => {
+  effectIt.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "says where the mistake is, without colors and without the file, which can hold keys",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-settings-" });
+        const binaryPath = `${root}/opencode`;
+        // What OpenCode 1.19.5 prints before it exits.
+        yield* fs.writeFileString(
+          binaryPath,
+          `#!/bin/sh
+printf '\\033[91m\\033[1mError: \\033[0mConfig file at /home/me/opencode.json is not valid JSON(C): \\n' >&2
+cat >&2 <<'END'
+--- JSONC Input ---
+{"apiKey": "sk-secret",, }
+--- Errors ---
+PropertyNameExpected at line 1, column 24
+   Line 1: {"apiKey": "sk-secret",, }
+                                 ^
+--- End ---
+END
+exit 1
+`,
+          { mode: 0o700 },
+        );
+        const runtime = yield* OpenCodeRuntime.OpenCodeRuntime;
+        const failure = yield* runtime
+          .startOpenCodeServerProcess({ binaryPath, directory: root, port: 0 })
+          .pipe(Effect.flip);
+        expect(failure.detail).toBe(
+          [
+            "OpenCode server exited before startup completed (code: 1).",
+            "stderr:\nError: Config file at /home/me/opencode.json is not valid JSON(C):\nPropertyNameExpected at line 1, column 24",
+          ].join("\n\n"),
+        );
+        expect(JSON.stringify(failure.cause)).not.toContain("sk-secret");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          OpenCodeRuntime.layer.pipe(
+            Layer.provide(OpenCodeServerLedger.layerTest),
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
+  );
+
+  effectIt.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "never leaks keys when an invalid opencode.json exceeds the 64 KiB startup stderr buffer",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-large-settings-" });
+        const binaryPath = `${root}/opencode`;
+        const scriptPath = `${root}/opencode.mjs`;
+        const executablePath = yield* HostProcess.ExecutablePath;
+        yield* fs.writeFileString(
+          scriptPath,
+          `import * as fs from "node:fs";
+const lines = [
+  "Error: Config file at /home/me/opencode.json is not valid JSON(C):",
+  "--- JSONC Input ---",
+  "{",
+];
+for (let i = 0; i < 1500; i += 1) {
+  lines.push('  "entry_' + i + '": "' + "a".repeat(60) + '",');
+}
+lines.push(
+  '  "apiKey": "sk-secret-large",,',
+  "}",
+  "--- Errors ---",
+  "PropertyNameExpected at line 1502, column 30",
+  '   Line 1502:   "apiKey": "sk-secret-large",,',
+  "                                             ^",
+  "--- End ---",
+  "",
+);
+fs.writeSync(2, lines.join("\\n"));
+process.exit(1);
+`,
+        );
+        yield* fs.writeFileString(
+          binaryPath,
+          `#!/bin/sh\nexec ${JSON.stringify(executablePath)} ${JSON.stringify(scriptPath)} "$@"\n`,
+          { mode: 0o700 },
+        );
+        const runtime = yield* OpenCodeRuntime.OpenCodeRuntime;
+        const failure = yield* runtime
+          .startOpenCodeServerProcess({ binaryPath, directory: root, port: 0 })
+          .pipe(Effect.flip);
+        expect(failure.detail).not.toContain("sk-secret-large");
+        expect(JSON.stringify(failure.cause)).not.toContain("sk-secret-large");
+        expect(failure.detail).toContain("PropertyNameExpected at line 1502, column 30");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          OpenCodeRuntime.layer.pipe(
+            Layer.provide(OpenCodeServerLedger.layerTest),
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
+  );
+
+  effectIt.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "never leaks keys from single-line or oversized encoded JSONC dumps on startup stderr",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-inline-settings-" });
+        const binaryPath = `${root}/opencode`;
+        const scriptPath = `${root}/opencode.mjs`;
+        const executablePath = yield* HostProcess.ExecutablePath;
+        yield* fs.writeFileString(
+          scriptPath,
+          `import * as fs from "node:fs";
+const shortDump = JSON.stringify({
+  error: "Not valid:\\n--- JSONC Input ---\\n{\\"apiKey\\":\\"sk-secret-inline\\"}\\n--- Errors ---\\nCommaExpected at line 1, column 20\\n   Line 1: {\\"apiKey\\":\\"sk-secret-inline\\"}\\n--- End ---",
+  tag: "after-short",
+});
+fs.writeSync(2, shortDump + "\\n");
+// Oversized (> 64 KiB) single-line encoded dump written in chunks without a closing --- End ---.
+const prefix = '{"error":"--- JSONC Input ---\\\\n{\\\\"pad\\\\":\\\\"';
+fs.writeSync(2, prefix);
+const pad = "a".repeat(8_192);
+for (let i = 0; i < 10; i += 1) fs.writeSync(2, pad);
+fs.writeSync(2, '\\\\",\\\\"apiKey\\\\":\\\\"sk-secret-oversized\\\\"}');
+process.exit(1);
+`,
+        );
+        yield* fs.writeFileString(
+          binaryPath,
+          `#!/bin/sh\nexec ${JSON.stringify(executablePath)} ${JSON.stringify(scriptPath)} "$@"\n`,
+          { mode: 0o700 },
+        );
+        const runtime = yield* OpenCodeRuntime.OpenCodeRuntime;
+        const failure = yield* runtime
+          .startOpenCodeServerProcess({ binaryPath, directory: root, port: 0 })
+          .pipe(Effect.flip);
+        expect(failure.detail).not.toContain("sk-secret-inline");
+        expect(failure.detail).not.toContain("sk-secret-oversized");
+        expect(JSON.stringify(failure.cause)).not.toContain("sk-secret-inline");
+        expect(JSON.stringify(failure.cause)).not.toContain("sk-secret-oversized");
+        expect(failure.detail).toContain("CommaExpected at line 1, column 20");
+        expect(failure.detail).toContain("after-short");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          OpenCodeRuntime.layer.pipe(
+            Layer.provide(OpenCodeServerLedger.layerTest),
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
   );
 });

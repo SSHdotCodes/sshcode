@@ -44,7 +44,7 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("Codex startup detec
         { installed: snapshot.installed, status: snapshot.status, version: snapshot.version },
         { installed: false, status: "error", version: null },
       );
-      assert.include(snapshot.message, "Could not start Codex CLI");
+      assert.include(snapshot.message, `Could not start Codex at \`${binaryPath}\``);
     }).pipe(Effect.scoped),
   );
 });

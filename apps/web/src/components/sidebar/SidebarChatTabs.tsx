@@ -275,6 +275,8 @@ function ChatTabRenameInput(props: {
       onChange={(event) => setValue(event.currentTarget.value)}
       onBlur={() => finish(true)}
       onKeyDown={(event) => {
+        // Enter and Escape that end a word in an input method belong to that word.
+        if (event.nativeEvent.isComposing) return;
         if (event.key === "Enter") finish(true);
         else if (event.key === "Escape") finish(false);
       }}

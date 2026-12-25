@@ -7,9 +7,9 @@ import {
 import * as DateTime from "effect/DateTime";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
-import { failureNeedsYou } from "@t3tools/client-runtime/state/thread-inbox";
+import { chatNeedsYou } from "@t3tools/client-runtime/state/chat-order";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
-import { hasUnseenCompletion, resolveThreadLastVisitedAt } from "../Sidebar.logic";
+import { hasUnseenCompletion } from "../Sidebar.logic";
 
 type AttentionThread = Pick<
   EnvironmentThreadShell,
@@ -32,28 +32,16 @@ type AttentionThread = Pick<
 
 type Visits = Readonly<Record<string, string | undefined>>;
 
-/** A failure counts only until the chat has been opened; see failureNeedsYou.
+/** How many requests a chat holds; one for anything else `chatNeedsYou` counts.
     `localLastVisitedAt` is this browser's own visit record for the chat. */
 export function threadNeedsYouCount(
   thread: AttentionThread,
   localLastVisitedAt: string | undefined,
   now = Date.now(),
 ): number {
-  if (
-    thread.archivedAt != null ||
-    thread.deletedAt != null ||
-    (thread.snoozedUntil != null &&
-      effectiveSnoozed({ snoozedUntil: thread.snoozedUntil }, { now: new Date(now).toISOString() }))
-  )
-    return 0;
-  const requests = Number(thread.hasPendingApprovals) + Number(thread.hasPendingUserInput);
+  if (!chatNeedsYou(thread, localLastVisitedAt, now)) return 0;
   // A parent carries its children's request when those children aren't shown.
-  if (requests > 0) return requests;
-  if (thread.pendingSubagentRequest != null || thread.hasActionableProposedPlan) return 1;
-  // Asked of every chat at once; nearly all of them never failed.
-  if (thread.runtime?.status !== "failed") return 0;
-  const lastVisitedAt = resolveThreadLastVisitedAt(thread.lastVisitedAt, localLastVisitedAt);
-  return Number(failureNeedsYou({ ...thread, lastVisitedAt }, now));
+  return Math.max(1, Number(thread.hasPendingApprovals) + Number(thread.hasPendingUserInput));
 }
 
 export function threadIsUnread(

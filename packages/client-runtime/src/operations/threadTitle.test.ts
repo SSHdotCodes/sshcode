@@ -24,6 +24,19 @@ describe("deriveThreadTitleSeed", () => {
     ).toBe("Investigate login failures");
   });
 
+  it("leaves out a key the message holds, also one the cut would shorten", () => {
+    const key = `ghp_${"madeUp0123456789".repeat(2)}`;
+    expect(
+      deriveThreadTitleSeed({ text: `Use ${key} for the release notes`, attachments: [] }),
+    ).toBe("Use [REDACTED] for the release notes");
+    expect(
+      deriveThreadTitleSeed({
+        text: `Please look at the staging database first: psql postgres://me:${key}@db/app`,
+        attachments: [],
+      }),
+    ).not.toContain("ghp_");
+  });
+
   it("uses the first attachment name when text is empty", () => {
     expect(
       deriveThreadTitleSeed({
@@ -31,6 +44,12 @@ describe("deriveThreadTitleSeed", () => {
         attachments: [{ name: "login-error.png" }, { name: "other.png" }],
       }),
     ).toBe("Image: login-error.png");
+  });
+
+  it("does not call another file an image", () => {
+    expect(
+      deriveThreadTitleSeed({ text: "", attachments: [{ type: "file", name: "prices.csv" }] }),
+    ).toBe("File: prices.csv");
   });
 
   it("uses the first non-empty fallback label after text and attachments", () => {
@@ -46,10 +65,10 @@ describe("deriveThreadTitleSeed", () => {
   it("seeds a chip-only message with the chip's label", () => {
     expect(
       deriveThreadTitleSeed({
-        text: "[AI Tracker Bot megathread](t3-context://v1/thread/thread-1)",
+        text: "[AI Garden Bot megathread](t3-context://v1/thread/thread-1)",
         attachments: [],
       }),
-    ).toBe("AI Tracker Bot megathread");
+    ).toBe("AI Garden Bot megathread");
   });
 
   it("falls back to New thread", () => {

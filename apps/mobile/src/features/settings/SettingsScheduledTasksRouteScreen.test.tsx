@@ -7,6 +7,8 @@ import {
   ScheduledTaskId,
   type ScheduledTask,
 } from "@t3tools/contracts";
+import { ConnectionTransientError } from "@t3tools/client-runtime/connection";
+import * as Cause from "effect/Cause";
 import { Atom } from "effect/reactivity";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -76,6 +78,7 @@ vi.mock("../layout/workspace/useSelectWorkspaceDetail", () => ({
   useSelectWorkspaceDetail: () => vi.fn(),
 }));
 vi.mock("../../state/threads", () => ({ threadFamilies: {} }));
+vi.mock("../../lib/uuid", () => ({ uuidv4: () => crypto.randomUUID() }));
 vi.mock("../../lib/copyTextWithHaptic", () => ({ tryCopyTextWithHaptic: vi.fn() }));
 vi.mock("../voice-input/useVoiceInputController", () => ({
   useVoiceInputController: () => ({ blocksSubmission: false }),
@@ -267,6 +270,23 @@ describe("scheduled task batched edits", () => {
         schedule: { type: "interval", everyMs: 3_600_000 },
       }),
     });
+  });
+  it("saves a new task once when Save is pressed again after a lost answer", async () => {
+    const editor = appAtomRegistry.get(scheduledTaskEditorSessionAtom)?.current;
+    if (!editor) throw new Error("Missing editor");
+    act(() => startScheduledTaskEditor({ ...editor, draft: { ...editor.draft, task: null } }));
+    mocks.upsert.mockResolvedValueOnce({
+      _tag: "Failure",
+      cause: Cause.fail(new ConnectionTransientError({ reason: "timeout", detail: "No answer." })),
+    });
+    const save = () =>
+      Array.from(container.querySelectorAll("button")).find((item) =>
+        /^(?:Save|Create|Add)/.test(item.textContent ?? ""),
+      )!;
+    await act(async () => save().click());
+    await act(async () => save().click());
+    const ids = mocks.upsert.mock.calls.map(([{ input }]) => input.commandId);
+    expect(ids).toEqual([expect.any(String), ids[0]]);
   });
   it("keeps the target project when an old picker fires after changing environments", () => {
     const editor = appAtomRegistry.get(scheduledTaskEditorSessionAtom)?.current;

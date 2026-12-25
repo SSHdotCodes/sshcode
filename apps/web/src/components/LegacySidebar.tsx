@@ -1,3 +1,4 @@
+import { chatDeletionQuestion } from "../worktreeCleanup";
 import { LinkedChatGlyph } from "./chat/LinkedChatGlyph";
 import { isSplittableChat, useOpenChatBeside } from "../hooks/useOpenChatBeside";
 import { useSplitChatStore } from "../splitChatStore";
@@ -13,7 +14,12 @@ import {
 } from "@t3tools/client-runtime/thread-links";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { serverEnvironment } from "../state/server";
-import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
+import {
+  privateNameNow,
+  usePrivacyLabel,
+  usePrivacyMode,
+  usePrivateComputers,
+} from "~/hooks/usePrivacyMode";
 import { groupComparisonThreads } from "@t3tools/client-runtime/state/model-comparison";
 import { useSupportsMultiplePullRequests } from "~/hooks/useSupportsMultiplePullRequests";
 import { resolveThreadCurrentPullRequestLink } from "@t3tools/shared/threadPullRequests";
@@ -100,6 +106,8 @@ import { isElectron } from "../env";
 import { useTerminalFocus } from "../hooks/useTerminalFocus";
 import { useOpenPrLink } from "../lib/openPullRequestLink";
 import { releaseProjectDraftUploads } from "../lib/composerDraftUploads";
+import { forgetUnsentTextsOfProject } from "../lib/forgetUnsentTexts";
+import { renameOrOfferAgain } from "../lib/renameFailedToast";
 import { isTerminalFocused } from "../lib/terminalFocus";
 import { isMacPlatform } from "../lib/utils";
 import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
@@ -413,7 +421,7 @@ function checkTaskPermission(environmentId: EnvironmentId): boolean {
   return false;
 }
 
-const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowProps) {
+export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowProps) {
   const privateLabel = usePrivacyLabel();
   const privacy = usePrivacyMode();
   const {
@@ -521,7 +529,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: "Unable to open preview",
+            title: "Could not open preview",
             description:
               error instanceof Error ? error.message : "The preview could not be opened.",
           }),
@@ -611,6 +619,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
   const handleRowKeyDown = useCallback(
     (event: React.KeyboardEvent) => {
       if (event.key !== "Enter" && event.key !== " ") return;
+      // The buttons inside the row, such as Archive and Confirm, take their own keys.
+      if (event.target !== event.currentTarget) return;
       event.preventDefault();
       navigateToThread(threadRef);
     },
@@ -633,7 +643,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
             toastManager.add(
               stackedThreadToast({
                 type: "error",
-                title: "Chat action failed",
+                title: "Could not change this chat",
                 description: error instanceof Error ? error.message : "An error occurred.",
               }),
             );
@@ -657,7 +667,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
           toastManager.add(
             stackedThreadToast({
               type: "error",
-              title: "Chat action failed",
+              title: "Could not change this chat",
               description: error instanceof Error ? error.message : "An error occurred.",
             }),
           );
@@ -708,6 +718,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
   const handleRenameInputKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLInputElement>) => {
       event.stopPropagation();
+      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
       if (event.key === "Enter") {
         event.preventDefault();
         renamingCommittedRef.current = true;
@@ -789,8 +800,9 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
       {/* A thread row is the legacy sidebar's own control (a focusable div that hosts nested
           links and buttons), not a SidebarMenuSubButton, so it owns its look here. */}
       <div
-        role="button"
+        role="link"
         tabIndex={0}
+        aria-current={isActive ? "page" : undefined}
         data-active={isActive}
         data-slot="sidebar-menu-sub-button"
         data-sidebar="menu-sub-button"
@@ -857,6 +869,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
           {canOperateThread && !privacy && renamingThreadKey === threadKey ? (
             <input
               ref={handleRenameInputRef}
+              aria-label="Chat title"
               className="min-w-0 flex-1 truncate rounded border border-ring bg-transparent px-0.5 text-sm outline-none"
               value={renamingTitle}
               onChange={handleRenameInputChange}
@@ -979,6 +992,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                     <TooltipTrigger
                       render={
                         <span
+                          role="img"
                           aria-label={threadEnvironmentLabel ?? "Remote"}
                           className="inline-flex items-center justify-center"
                         />
@@ -1003,6 +1017,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                     <TooltipTrigger
                       render={
                         <span
+                          role="img"
                           aria-label={jumpLabel}
                           className="inline-flex h-5 items-center rounded-full border border-border/80 bg-background/90 px-1.5 font-mono text-3xs font-medium tracking-tight text-foreground shadow-sm"
                         />
@@ -1317,7 +1332,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       toastManager.add(
         stackedThreadToast({
           type: "error",
-          title: "Failed to copy chat ID",
+          title: "Could not copy chat ID",
           description: error instanceof Error ? error.message : "An error occurred.",
         }),
       );
@@ -1337,7 +1352,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       toastManager.add(
         stackedThreadToast({
           type: "error",
-          title: "Failed to copy path",
+          title: "Could not copy path",
           description: error instanceof Error ? error.message : "An error occurred.",
         }),
       );
@@ -1629,15 +1644,14 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       }
       await waitForProjectRemoval(memberProjectRef);
       const draftStore = useComposerDraftStore.getState();
-      releaseProjectDraftUploads(
-        memberProjectRef,
-        sidebarThreads
-          .filter(
-            (thread) =>
-              thread.environmentId === member.environmentId && thread.projectId === member.id,
-          )
-          .map((thread) => scopeThreadRef(thread.environmentId, thread.id)),
-      );
+      const memberThreadRefs = sidebarThreads
+        .filter(
+          (thread) =>
+            thread.environmentId === member.environmentId && thread.projectId === member.id,
+        )
+        .map((thread) => scopeThreadRef(thread.environmentId, thread.id));
+      releaseProjectDraftUploads(memberProjectRef, memberThreadRefs);
+      forgetUnsentTextsOfProject(memberProjectRef, memberThreadRefs);
       const projectDraftThread = draftStore.getDraftThreadByProjectRef(memberProjectRef);
       if (projectDraftThread) {
         draftStore.clearDraftThread(projectDraftThread.draftId);
@@ -1656,6 +1670,8 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         return;
       }
 
+      const title = privateNameNow("Project", member.id, member.title);
+      const path = privateNameNow("Folder", member.workspaceRoot, member.workspaceRoot);
       const memberProjectRef = scopeProjectRef(member.environmentId, member.id);
       const memberThreadCount = memberThreadCountByPhysicalKey.get(member.physicalProjectKey) ?? 0;
       if (memberThreadCount > 0) {
@@ -1685,10 +1701,10 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
                   const confirmed = await api.dialogs.confirm(
                     latestProjectThreads.length > 0
                       ? [
-                          `Remove project "${member.title}" and delete its ${latestProjectThreads.length} chat${
+                          `Remove project "${title}" and delete its ${latestProjectThreads.length} chat${
                             latestProjectThreads.length === 1 ? "" : "s"
                           }?`,
-                          `Path: ${member.workspaceRoot}`,
+                          `Path: ${path}`,
                           ...(member.environmentLabel
                             ? [`Computer: ${member.environmentLabel}`]
                             : []),
@@ -1697,8 +1713,8 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
                           "This action cannot be undone.",
                         ].join("\n")
                       : [
-                          `Remove project "${member.title}"?`,
-                          `Path: ${member.workspaceRoot}`,
+                          `Remove project "${title}"?`,
+                          `Path: ${path}`,
                           ...(member.environmentLabel
                             ? [`Computer: ${member.environmentLabel}`]
                             : []),
@@ -1717,17 +1733,19 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
                     toastManager.add(
                       stackedThreadToast({
                         type: "error",
-                        title: `Failed to remove "${member.title}"`,
+                        title: `Could not remove "${title}"`,
                         description:
                           error instanceof Error
                             ? error.message
-                            : "Unknown error removing project.",
+                            : "Something in SSHCode went wrong. Try again.",
                       }),
                     );
                   }
                 })().catch((error) => {
                   const message =
-                    error instanceof Error ? error.message : "Unknown error removing project.";
+                    error instanceof Error
+                      ? error.message
+                      : "Something in SSHCode went wrong. Try again.";
                   console.error("Failed to remove project", {
                     projectId: member.id,
                     environmentId: member.environmentId,
@@ -1736,7 +1754,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
                   toastManager.add(
                     stackedThreadToast({
                       type: "error",
-                      title: `Failed to remove "${member.title}"`,
+                      title: `Could not remove "${title}"`,
                       description: message,
                     }),
                   );
@@ -1749,8 +1767,8 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       }
 
       const message = [
-        `Remove project "${member.title}"?`,
-        `Path: ${member.workspaceRoot}`,
+        `Remove project "${title}"?`,
+        `Path: ${path}`,
         ...(member.environmentLabel ? [`Computer: ${member.environmentLabel}`] : []),
         "This permanently clears any archived conversation history.",
         "This removes only this project entry.",
@@ -1763,7 +1781,8 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       const result = await removeProject(member);
       if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
-        const message = error instanceof Error ? error.message : "Unknown error removing project.";
+        const message =
+          error instanceof Error ? error.message : "Something in SSHCode went wrong. Try again.";
         console.error("Failed to remove project", {
           projectId: member.id,
           environmentId: member.environmentId,
@@ -1772,7 +1791,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: `Failed to remove "${member.title}"`,
+            title: `Could not remove "${title}"`,
             description: message,
           }),
         );
@@ -2074,7 +2093,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
           toastManager.add(
             stackedThreadToast({
               type: "error",
-              title: "Chat archived, but navigation failed",
+              title: "The chat was archived, but the next one could not be opened",
               description: error instanceof Error ? error.message : "An error occurred.",
             }),
           );
@@ -2086,7 +2105,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
             toastManager.add(
               stackedThreadToast({
                 type: "error",
-                title: "Failed to archive chats",
+                title: "Could not archive chats",
                 description: error instanceof Error ? error.message : "An error occurred.",
               }),
             );
@@ -2120,14 +2139,14 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       const { deletedThreadKeys, firstFailure } = await deleteSelectedThreadEntries({
         entries: selectedThreadEntries,
         delete: ({ threadRef }, deletedThreadKeys) =>
-          deleteThread(threadRef, { deletedThreadKeys }),
+          deleteThread(threadRef, { deletedThreadKeys, leavingThreadKeys: new Set(threadKeys) }),
       });
       if (firstFailure !== null) {
         const firstError = squashAtomCommandFailure(firstFailure);
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: "Failed to delete chats",
+            title: "Could not delete chats",
             description: firstError instanceof Error ? firstError.message : "An error occurred.",
           }),
         );
@@ -2240,7 +2259,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: "Failed to archive chat",
+            title: "Could not archive chat",
             description: error instanceof Error ? error.message : "An error occurred.",
           }),
         );
@@ -2286,23 +2305,12 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         finishRename();
         return;
       }
-      const result = await updateThreadMetadata({
-        environmentId: threadRef.environmentId,
-        input: {
-          threadId: threadRef.threadId,
-          title: trimmed,
-        },
-      });
-      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-        const error = squashAtomCommandFailure(result);
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: "Failed to rename chat",
-            description: error instanceof Error ? error.message : "An error occurred.",
-          }),
-        );
-      }
+      await renameOrOfferAgain(() =>
+        updateThreadMetadata({
+          environmentId: threadRef.environmentId,
+          input: { threadId: threadRef.threadId, title: trimmed },
+        }),
+      );
       finishRename();
     },
     [updateThreadMetadata],
@@ -2346,7 +2354,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       toastManager.add(
         stackedThreadToast({
           type: "error",
-          title: "Failed to rename project",
+          title: "Could not rename project",
           description: error instanceof Error ? error.message : "An error occurred.",
         }),
       );
@@ -2546,10 +2554,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       if (!checkTaskPermission(threadRef.environmentId)) return;
       if (appSettingsConfirmThreadDelete) {
         const confirmed = await api.dialogs.confirm(
-          [
-            `Delete chat “${privateLabel("Chat", thread.id, thread.title)}”?`,
-            "The whole conversation is deleted. This can’t be undone.",
-          ].join("\n"),
+          chatDeletionQuestion(privateLabel("Chat", thread.id, thread.title), thread),
           { variant: "destructive" },
         );
         if (!confirmed) {
@@ -2563,7 +2568,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: "Failed to delete chat",
+            title: "Could not delete chat",
             description: error instanceof Error ? error.message : "An error occurred.",
           }),
         );
@@ -2623,6 +2628,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
               <TooltipTrigger
                 render={
                   <span
+                    role="img"
                     aria-label={projectStatus.label}
                     className={`-ml-0.5 relative inline-flex size-3.5 shrink-0 items-center justify-center ${projectStatus.colorClass}`}
                   />
@@ -2671,6 +2677,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
             <TooltipTrigger
               render={
                 <span
+                  role="img"
                   aria-label={
                     project.allRemoteMembersAreDesktopLocal
                       ? "Local sandbox project"
@@ -2762,7 +2769,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
             <DialogTitle>Rename project</DialogTitle>
             <DialogDescription>
               {projectRenameTarget
-                ? `Update the title for ${projectRenameTarget.workspaceRoot}.`
+                ? `Update the title for ${privateNameNow("Folder", projectRenameTarget.workspaceRoot, projectRenameTarget.workspaceRoot)}.`
                 : "Update the project title."}
             </DialogDescription>
           </DialogHeader>
@@ -2775,6 +2782,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
                 value={projectRenameTitle}
                 onChange={(event) => setProjectRenameTitle(event.target.value)}
                 onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                   if (event.key === "Enter") {
                     event.preventDefault();
                     void submitProjectRename();
@@ -3441,7 +3449,7 @@ export default function LegacySidebar() {
   const platform = navigator.platform;
   const shortcutModifiers = useShortcutModifierState();
   const terminalFocused = useTerminalFocus();
-  const { environments } = useEnvironments();
+  const environments = usePrivateComputers(useEnvironments().environments);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const environmentLabelById = useMemo(
     () =>

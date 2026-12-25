@@ -179,6 +179,29 @@ describe("panel resize cleanup", () => {
     expect(setItem).toHaveBeenCalledExactlyOnceWith("test-panel-width", String(nextMax));
   });
 
+  it("moves the edge with the arrow keys and saves each step", async () => {
+    const press = (key: string, shiftKey = false) =>
+      act(() =>
+        result.handlers.onKeyDown({
+          key,
+          shiftKey,
+          currentTarget: target,
+          preventDefault() {},
+        } as never),
+      );
+    await press("ArrowLeft");
+    expect(savedWidths.get("test-panel-width")).toBe("416");
+    expect(result.handlers["aria-valuenow"]).toBe(416);
+    await press("ArrowRight", true);
+    expect(savedWidths.get("test-panel-width")).toBe("352");
+    await press("ArrowUp");
+    await press("Tab");
+    expect(result.width).toBe(352);
+    expect(hostAttributes.has("data-panel-resizing")).toBe(false);
+    for (let step = 0; step < 4; step += 1) await press("ArrowRight", true);
+    expect(result.width).toBe(200);
+  });
+
   it("handles release before any move event", async () => {
     await act(() => {
       result.handlers.onPointerDown(pointer());

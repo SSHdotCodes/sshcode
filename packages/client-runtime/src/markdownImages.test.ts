@@ -42,6 +42,11 @@ describe("classifyMarkdownImageSource", () => {
     ["file:///C:/Users/dara/project/image.png", null, "C:/Users/dara/project/image.png"],
     ["file://localhost/C:/Users/dara/project/image.png", null, "C:/Users/dara/project/image.png"],
     ["file://server/share/image.png", null, "\\\\server\\share\\image.png"],
+    // A # or ? belongs to the file's name when nothing before it names a picture.
+    ["</out/Chart #2 (what%3F).png>", null, "/out/Chart #2 (what?).png"],
+    ["charts/Who?.png", "/workspace/project", "/workspace/project/charts/Who?.png"],
+    ["/out/icons.svg#logo", null, "/out/icons.svg"],
+    ["/out/icons.svg?version=2#logo.png", null, "/out/icons.svg"],
   ])("maps %s to a workspace file", (source, workspaceRoot, path) => {
     // Only a path resolved against the workspace is marked relative.
     expect(classifyMarkdownImageSource(source, workspaceRoot)).toEqual({
@@ -72,6 +77,7 @@ describe("markdownImageSourceFragment", () => {
   it.each([
     ["<icons.svg?version=2#logo>", "#logo"],
     ["icons.svg?version=2", ""],
+    ["</out/Chart #2.png>", ""],
   ])("extracts %s as %s", (source, fragment) => {
     expect(markdownImageSourceFragment(source)).toBe(fragment);
   });

@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -160,6 +161,98 @@ it.layer(layerTest)("CursorDriver", (it) => {
         expect(openedKeys).toEqual(["instance-browser-key"]);
         expect(closed).toBe(1);
       }).pipe(Effect.scoped),
+  );
+
+  it.effect("does not judge a new sign-in or a sign-out by a check of the earlier key", () =>
+    Effect.gen(function* () {
+      const profile = (email: string) => ({
+        apiKeyName: "SSHCode",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        userEmail: email,
+      });
+      let nextKey = "first-key";
+      const login = vi.spyOn(Cursor.auth, "login").mockImplementation(async (options) => {
+        const credentials = { apiKey: nextKey, apiKeyExpiresAtMs: 4_000_000_000_000 };
+        await options?.store?.save({
+          version: 1,
+          backendUrl: "https://api2.cursor.sh",
+          createdAtMs: 0,
+          ...credentials,
+        });
+        return credentials;
+      });
+      // While held, Cursor answers for the first key only when the test says so.
+      let held: { started: () => void; answer: Promise<void> } | undefined;
+      const me = vi.spyOn(Cursor, "me").mockImplementation(async (options) => {
+        if (options?.apiKey !== "first-key") return profile("second@example.com");
+        const hold = held;
+        if (hold) {
+          hold.started();
+          await hold.answer;
+        }
+        return profile("first@example.com");
+      });
+      const models = vi
+        .spyOn(Cursor.models, "list")
+        .mockResolvedValue([{ id: "auto", displayName: "Auto" }]);
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          login.mockRestore();
+          me.mockRestore();
+          models.mockRestore();
+        }),
+      );
+      const instance = yield* CursorDriver.create({
+        instanceId: ProviderInstanceId.make("cursor-overlapping-check"),
+        displayName: "Personal Cursor",
+        enabled: true,
+        environment: [
+          { name: "CURSOR_API_KEY", value: "", sensitive: true },
+          { name: "CURSOR_AUTH_TOKEN", value: "", sensitive: true },
+        ],
+        config: CursorDriver.defaultConfig(),
+      });
+      const signIn = Effect.gen(function* () {
+        const { flowId } = yield* instance.auth!.start("client");
+        return yield* instance.auth!.subscribe("client").pipe(
+          Stream.filter(
+            (state) =>
+              state.flowId === flowId && (state.phase === "succeeded" || state.phase === "failed"),
+          ),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+      });
+      /** Runs `change` while a check with the first key still waits for Cursor's answer. */
+      const duringCheckOfFirstKey = <A, E>(change: Effect.Effect<A, E>) =>
+        Effect.gen(function* () {
+          const started = Promise.withResolvers<void>();
+          const answer = Promise.withResolvers<void>();
+          held = { started: started.resolve, answer: answer.promise };
+          const check = yield* instance.snapshot.refresh.pipe(Effect.forkChild);
+          yield* Effect.promise(() => started.promise);
+          const changing = yield* change.pipe(Effect.forkChild);
+          // The new state is saved before the change asks for its own check.
+          yield* Effect.promise(() => new Promise((resolve) => setImmediate(resolve))).pipe(
+            Effect.repeat({ times: 50 }),
+          );
+          held = undefined;
+          answer.resolve();
+          const result = yield* Fiber.join(changing);
+          yield* Fiber.join(check);
+          return result;
+        });
+
+      expect((yield* signIn).phase).toBe("succeeded");
+      nextKey = "second-key";
+      expect((yield* duringCheckOfFirstKey(signIn)).phase).toBe("succeeded");
+      expect((yield* instance.snapshot.getSnapshot).auth.email).toBe("second@example.com");
+
+      nextKey = "first-key";
+      expect((yield* signIn).phase).toBe("succeeded");
+      yield* duringCheckOfFirstKey(instance.auth!.logout(Effect.void));
+      expect((yield* instance.snapshot.getSnapshot).auth.status).toBe("unauthenticated");
+    }).pipe(Effect.scoped),
   );
 
   it.effect("keeps the bundled SDK manual-only without probing or updating cursor-agent", () =>

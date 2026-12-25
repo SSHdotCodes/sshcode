@@ -107,7 +107,7 @@ export class DesktopUpdateActionInProgressError extends Schema.TaggedError<Deskt
   },
 ) {
   override get message(): string {
-    return `Cannot change the desktop update channel to ${this.requestedChannel} while an update ${this.action} action is in progress.`;
+    return "An update is running. Wait until it is done, then change the update track.";
   }
 }
 
@@ -119,7 +119,7 @@ export class DesktopUpdateChannelPersistenceError extends Schema.TaggedError<Des
   },
 ) {
   override get message(): string {
-    return `Failed to persist the ${this.channel} desktop update channel.`;
+    return "The update track was not saved. Check that the disk is not full, then try again.";
   }
 }
 
@@ -167,7 +167,7 @@ export class DesktopUpdateUnexpectedActionError extends Schema.TaggedError<Deskt
   },
 ) {
   override get message(): string {
-    return `Desktop update ${this.action} action failed unexpectedly.`;
+    return `The update could not be ${this.action === "download" ? "downloaded" : "installed"}. Try again.`;
   }
 }
 
@@ -340,7 +340,7 @@ function getAutoUpdateDisabledReason(args: {
   hasUpdateFeedConfig: boolean;
 }): string | null {
   if (!args.hasUpdateFeedConfig) {
-    return "Automatic updates are not available because no update feed is configured.";
+    return "This copy of SSHCode cannot update itself. Get a newer one from where you got this one.";
   }
   if (args.isDevelopment || !args.isPackaged) {
     return "Automatic updates are only available in packaged production builds.";
@@ -753,8 +753,10 @@ export const make = Effect.gen(function* () {
             }),
           );
           if (admission === "wait-for-check") {
+            // Nothing is stopped yet, so a Cancel still ends it here.
             const finishedAction = yield* PubSub.take(actionCompletions).pipe(
               Effect.timeoutOption(PREPARED_INSTALL_CHECK_WAIT),
+              Effect.interruptible,
             );
             if (Option.isNone(finishedAction)) {
               admission = "refused";
@@ -864,6 +866,8 @@ export const make = Effect.gen(function* () {
     ),
   );
 
+  const isWaitingForIdle = FiberHandle.get(idleInstall).pipe(Effect.map(Option.isSome));
+
   const stopWaitingForIdle = FiberHandle.clear(idleInstall).pipe(Effect.andThen(clearIdleWait));
 
   // Asks again until no chat is working (a zero confirmed once more, since a
@@ -900,8 +904,12 @@ export const make = Effect.gen(function* () {
       }
       yield* clearIdleWait;
       // With the version named, an install that meets a scheduled check waits it out.
+      // It stops the servers first: a Cancel that comes this late waits for it, since breaking
+      // it off would leave the app running without them.
       const { downloadedVersion } = yield* Ref.get(updateStateRef);
-      if (downloadedVersion !== null) yield* installWithExpectedVersion(downloadedVersion);
+      if (downloadedVersion !== null) {
+        yield* Effect.uninterruptible(installWithExpectedVersion(downloadedVersion));
+      }
     }).pipe(Effect.withSpan("desktop.updates.waitForIdleThenInstall"));
 
   const installWhenIdle = Effect.gen(function* () {
@@ -952,8 +960,13 @@ export const make = Effect.gen(function* () {
       }),
       Effect.forkScoped,
     );
+    // Not while an install waits for idle chats: a newer release would replace the
+    // downloaded one, and the promised install would find nothing to install.
+    const poll = isWaitingForIdle.pipe(
+      Effect.flatMap((waiting) => (waiting ? Effect.succeed(false) : checkForUpdates("poll"))),
+    );
     yield* Effect.sleep(AUTO_UPDATE_POLL_INTERVAL).pipe(
-      Effect.andThen(checkForUpdates("poll")),
+      Effect.andThen(poll),
       Effect.forever,
       Effect.catchCause((cause) => {
         if (Cause.hasInterruptsOnly(cause)) {
@@ -1245,6 +1258,8 @@ export const make = Effect.gen(function* () {
             ),
           );
 
+        // The new track starts over, so the update that waited is no longer the one to install.
+        yield* stopWaitingForIdle;
         const enabled = yield* shouldEnableAutoUpdates;
         yield* setState(yield* baseUpdateState(nextChannel, enabled));
 
@@ -1269,7 +1284,8 @@ export const make = Effect.gen(function* () {
           state: yield* Ref.get(updateStateRef),
         };
       }
-      const checked = yield* checkForUpdates(reason);
+      // Like the poll: the promised update stays the one that is installed.
+      const checked = (yield* isWaitingForIdle) || (yield* checkForUpdates(reason));
       return {
         checked,
         state: yield* Ref.get(updateStateRef),

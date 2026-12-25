@@ -13,6 +13,8 @@
  *
  * @module subscriptionPlans
  */
+import type { ServerProvider } from "@t3tools/contracts";
+
 export const PLAN_PRICES_AS_OF = "2026-11-10";
 
 export interface KnownPlan {
@@ -50,6 +52,19 @@ const RULES: ReadonlyArray<Rule> = [
   { driver: "codex", match: /\bplus\b/, monthlyUsd: 20 },
   { driver: "codex", match: /\bgo\b/, monthlyUsd: 8 },
 ];
+
+/** A harness that runs other makers' models and bills them per token, not another plan of the user's. */
+export const billsPerToken = ({
+  driver,
+  displayName,
+  instanceId,
+}: Pick<ServerProvider, "driver" | "displayName" | "instanceId">): boolean =>
+  driver === "opencode" ||
+  driver === "pi" ||
+  `${displayName ?? ""} ${instanceId}`
+    .toLowerCase()
+    .split(/[^a-z]+/)
+    .includes("hermes");
 
 /** A plan label without the word every provider ends it with. */
 export function planName(planLabel: string | undefined): string | undefined {

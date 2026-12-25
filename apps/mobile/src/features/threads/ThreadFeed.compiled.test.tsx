@@ -26,7 +26,9 @@ type ThreadWorkLogProps = Parameters<typeof ThreadWorkLog>[0];
 interface PressableProps {
   readonly accessibilityLabel?: string;
   readonly disabled?: boolean;
+  readonly accessibilityState?: { readonly expanded?: boolean };
   readonly onLongPress?: () => void;
+  readonly onPress?: () => void;
   readonly children?: unknown;
 }
 
@@ -114,6 +116,8 @@ const harness = vi.hoisted(() => {
     frames: new Map<number, FrameRequestCallback>(),
     listProps: null as { readonly onScrollBeginDrag: (event: unknown) => void } | null,
     pressables: new Map<string, PressableProps>(),
+    /** The last "Worked for" row drawn: the only one that opens and has no label of its own. */
+    turnFold: null as PressableProps | null,
     connection: {
       httpBaseUrl: "https://first.example",
       listeners: new Set<() => void>(),
@@ -154,6 +158,7 @@ vi.mock("react-native", () =>
     },
     Pressable: (props: PressableProps) => {
       if (props.accessibilityLabel) harness.pressables.set(props.accessibilityLabel, props);
+      else if (props.accessibilityState?.expanded !== undefined) harness.turnFold = props;
       return typeof props.children === "function"
         ? props.children({ pressed: false })
         : (props.children ?? null);
@@ -281,6 +286,7 @@ vi.mock("expo-network", () => harness.stubModule());
 vi.mock("expo-secure-store", () => harness.stubModule());
 vi.mock("expo-sharing", () => harness.stubModule());
 vi.mock("expo-sqlite", () => harness.stubModule());
+vi.mock("expo-sqlite/kv-store", () => harness.stubModule());
 vi.mock("expo-symbols", () => harness.stubModule());
 vi.mock("expo-video", () => harness.stubModule());
 vi.mock("pele", () => harness.stubModule());
@@ -427,6 +433,34 @@ it("a tapped work row opens", () => {
   act(() => latestWorkLog().onToggleRow(row.id, latestWorkLog().anchorKey));
 
   expect(latestWorkLog().expandedRows[row.id]).toBe(true);
+});
+
+it("a turn opened by hand stays open when the agent wakes for its next one", () => {
+  const finished = {
+    runId,
+    status: "completed" as const,
+    startedAt: "2026-12-19T10:00:01.000Z",
+    completedAt: "2026-12-19T10:00:05.000Z",
+  };
+  act(() => root.render(<ThreadFeed {...feedProps({ latestRun: finished })} />));
+  act(() => harness.turnFold!.onPress!());
+  expect(harness.turnFold?.accessibilityState?.expanded).toBe(true);
+
+  act(() =>
+    root.render(
+      <ThreadFeed
+        {...feedProps({
+          latestRun: {
+            ...finished,
+            runId: RunId.make("wake"),
+            status: "running",
+            completedAt: null,
+          },
+        })}
+      />,
+    ),
+  );
+  expect(harness.turnFold?.accessibilityState?.expanded).toBe(true);
 });
 
 it("a work group's scroll position stays with its chat", () => {

@@ -96,11 +96,17 @@ export const ResolvedKeybindingFromConfig = KeybindingRule.pipe(
   ),
 );
 
+/** A rule's keys and condition in one spelling; the file may write "esc", "Shift+Cmd" or brackets. */
+function keybindingRuleMeaning(rule: KeybindingRule): string {
+  const resolved = compileResolvedKeybindingRule(rule);
+  const key = resolved && encodeShortcut(resolved.shortcut);
+  if (!key) return `${rule.key}\u0000${rule.when ?? ""}`;
+  return `${key}\u0000${resolved.whenAst ? encodeWhenAst(resolved.whenAst) : ""}`;
+}
+
 function isSameKeybindingRule(left: KeybindingRule, right: KeybindingRule): boolean {
   return (
-    left.command === right.command &&
-    left.key === right.key &&
-    (left.when ?? undefined) === (right.when ?? undefined)
+    left.command === right.command && keybindingRuleMeaning(left) === keybindingRuleMeaning(right)
   );
 }
 
@@ -215,23 +221,22 @@ export interface KeybindingsChangeEvent {
   readonly issues: readonly ServerConfigIssue[];
 }
 
-function trimIssueMessage(message: string): string {
-  const trimmed = message.trim();
-  return trimmed.length > 0 ? trimmed : "Invalid keybindings configuration.";
-}
+const MALFORMED_CONFIG_ISSUE: ServerConfigIssue = {
+  kind: "keybindings.malformed-config",
+  message:
+    "keybindings.json is not a valid list, so the standard shortcuts are used. Open it and correct it.",
+};
 
-function malformedConfigIssue(detail: string): ServerConfigIssue {
-  return {
-    kind: "keybindings.malformed-config",
-    message: trimIssueMessage(detail),
-  };
-}
-
-function invalidEntryIssue(index: number, detail: string): ServerConfigIssue {
+/** Names the skipped entry the way its file does. The reason goes to the log. */
+function invalidEntryIssue(index: number, entry: unknown): ServerConfigIssue {
+  const key =
+    typeof entry === "object" && entry !== null && "key" in entry && typeof entry.key === "string"
+      ? entry.key.trim()
+      : "";
   return {
     kind: "keybindings.invalid-entry",
     index,
-    message: trimIssueMessage(detail),
+    message: `${key === "" ? `Shortcut ${index + 1}` : `The shortcut "${key}"`} in keybindings.json is not valid, so it was left out. Check its keys and its command.`,
   };
 }
 
@@ -296,7 +301,7 @@ export class Keybindings extends Context.Service<
     ) => Effect.Effect<ResolvedKeybindingsConfig, KeybindingsConfigError>;
 
     /**
-     * Remove a single persisted keybinding rule by exact key/command/when match.
+     * Remove a persisted keybinding rule by its command, keys and condition, however they are spelled.
      */
     readonly removeKeybindingRule: (
       input: ServerRemoveKeybindingInput,
@@ -323,7 +328,7 @@ const make = Effect.gen(function* () {
       (cause) =>
         new KeybindingsConfigError({
           configPath: keybindingsConfigPath,
-          detail: "failed to access keybindings config",
+          detail: "The shortcuts file could not be read. Check that SSHCode is allowed to open it.",
           cause,
         }),
     ),
@@ -334,7 +339,7 @@ const make = Effect.gen(function* () {
       (cause) =>
         new KeybindingsConfigError({
           configPath: keybindingsConfigPath,
-          detail: "failed to read keybindings config",
+          detail: "The shortcuts file could not be read. Check that SSHCode is allowed to open it.",
           cause,
         }),
     ),
@@ -354,7 +359,8 @@ const make = Effect.gen(function* () {
         (cause) =>
           new KeybindingsConfigError({
             configPath: keybindingsConfigPath,
-            detail: "expected JSON array",
+            detail:
+              "The shortcuts file is not a valid list, so nothing was changed. Open it and correct it.",
             cause,
           }),
       ),
@@ -400,11 +406,11 @@ const make = Effect.gen(function* () {
     const rawConfig = yield* readRawConfig;
     const decodedEntries = decodeRawKeybindingsEntriesExit(rawConfig);
     if (decodedEntries._tag === "Failure") {
-      const detail = `expected JSON array (${Cause.pretty(decodedEntries.cause)})`;
-      return {
-        keybindings: [],
-        issues: [malformedConfigIssue(detail)],
-      };
+      yield* Effect.logWarning("ignoring a malformed keybindings config", {
+        path: keybindingsConfigPath,
+        error: Cause.pretty(decodedEntries.cause),
+      });
+      return { keybindings: [], issues: [MALFORMED_CONFIG_ISSUE] };
     }
 
     const keybindings: KeybindingRule[] = [];
@@ -414,7 +420,7 @@ const make = Effect.gen(function* () {
       const decodedRule = decodeKeybindingRuleExit(entry);
       if (decodedRule._tag === "Failure") {
         const detail = Cause.pretty(decodedRule.cause);
-        issues.push(invalidEntryIssue(index, detail));
+        issues.push(invalidEntryIssue(index, entry));
         yield* Effect.logWarning("ignoring invalid keybinding entry", {
           path: keybindingsConfigPath,
           index,
@@ -427,7 +433,7 @@ const make = Effect.gen(function* () {
       const resolvedRule = decodeResolvedKeybindingFromConfigExit(decodedRule.value);
       if (resolvedRule._tag === "Failure") {
         const detail = Cause.pretty(resolvedRule.cause);
-        issues.push(invalidEntryIssue(index, detail));
+        issues.push(invalidEntryIssue(index, entry));
         yield* Effect.logWarning("ignoring invalid keybinding entry", {
           path: keybindingsConfigPath,
           index,
@@ -462,7 +468,8 @@ const make = Effect.gen(function* () {
         (cause) =>
           new KeybindingsConfigError({
             configPath: keybindingsConfigPath,
-            detail: "failed to record keybinding migrations",
+            detail:
+              "The shortcuts could not be saved. Check that the disk is not full, then try again.",
             cause,
           }),
       ),
@@ -484,7 +491,8 @@ const make = Effect.gen(function* () {
         (cause) =>
           new KeybindingsConfigError({
             configPath: keybindingsConfigPath,
-            detail: "failed to write keybindings config",
+            detail:
+              "The shortcuts could not be saved. Check that the disk is not full, then try again.",
             cause,
           }),
       ),
@@ -649,7 +657,8 @@ const make = Effect.gen(function* () {
         (cause) =>
           new KeybindingsConfigError({
             configPath: keybindingsConfigPath,
-            detail: "failed to prepare keybindings config directory",
+            detail:
+              "The shortcuts could not be saved. Check that the disk is not full, then try again.",
             cause,
           }),
       ),

@@ -267,7 +267,12 @@ function ModelManagerQuestion(props: {
           setBusy(true);
           const result = await respond({
             environmentId: props.environmentId,
-            input: { threadId: props.reply.threadId, requestId: props.request.requestId, answers },
+            input: {
+              threadId: props.reply.threadId,
+              requestId: props.request.requestId,
+              answers,
+              resendAfterSocketLoss: true,
+            },
           });
           inFlight.current = false;
           setBusy(false);

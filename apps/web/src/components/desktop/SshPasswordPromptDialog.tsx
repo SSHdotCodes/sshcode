@@ -190,6 +190,7 @@ function ActiveSshPasswordPrompt({
               </div>
               <Input
                 ref={inputRef}
+                aria-label={request.prompt}
                 autoComplete="current-password"
                 disabled={isResponding || isExpired}
                 name="ssh-password"
@@ -199,7 +200,9 @@ function ActiveSshPasswordPrompt({
               />
             </div>
             {visibleResponseError ? (
-              <p className="text-sm text-destructive">{visibleResponseError}</p>
+              <p role="alert" className="text-sm text-destructive">
+                {visibleResponseError}
+              </p>
             ) : (
               <p className="text-sm text-muted-foreground">
                 Use SSH keys to avoid repeated password prompts on new SSH sessions.

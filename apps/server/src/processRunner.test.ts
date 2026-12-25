@@ -15,6 +15,7 @@ import { ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 
+import * as NonBlockingSpawner from "./process/NonBlockingSpawner.ts";
 import * as ProcessRunner from "./processRunner.ts";
 
 type ChildProcessCommand = {
@@ -381,6 +382,30 @@ describe("runProcess", () => {
       expect(result.stdout).toBe("stdin payload");
       expect(result.code).toBe(0);
     }),
+  );
+
+  // More input than a pipe holds, so writing it fails once the program is gone.
+  it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "says why a program ended that did not read all its input",
+    () =>
+      Effect.gen(function* () {
+        const runner = yield* ProcessRunner.ProcessRunner;
+        const run = (script: string) =>
+          runner.run({ command: "sh", args: ["-c", script], stdin: "x".repeat(1_000_000) });
+        const refused = yield* run("echo refused >&2; exit 255");
+        expect(refused.code).toBe(255);
+        expect(refused.stderr).toBe("refused\n");
+        // Success without having read everything is still worth an error.
+        const error = yield* Effect.flip(run("exit 0"));
+        expect(error._tag).toBe("ProcessStdinError");
+      }).pipe(
+        Effect.provide(
+          ProcessRunner.layer.pipe(
+            Layer.provide(NonBlockingSpawner.layer),
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      ),
   );
 
   it.effect("returns output for non-zero exit codes", () =>

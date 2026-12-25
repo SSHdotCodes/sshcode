@@ -664,6 +664,22 @@ describe("v2 thread shell lists", () => {
       ["third", environmentId],
     ]);
 
+    // A failed try that is followed by another one by itself keeps its place.
+    registry.set(snapshotAtom(environmentId), {
+      ...v2ShellSnapshot,
+      threads: [
+        lead,
+        {
+          ...third,
+          status: "failed",
+          activityRunStatus: null,
+          providerRetryAt: "2026-06-20T00:05:00.000Z",
+        },
+        child("first", 1),
+      ],
+    });
+    expect(registry.get(working)).toBe(rows);
+
     // Its steps change its row many times a minute, not its place.
     registry.set(snapshotAtom(environmentId), {
       ...v2ShellSnapshot,

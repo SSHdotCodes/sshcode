@@ -178,7 +178,7 @@ describe("decodePullRequestJson", () => {
     expect(decoded.reviews[0]).toMatchObject({
       kind: "review",
       author: { login: "julius" },
-      reviewState: "approved",
+      reviewState: "APPROVED",
       createdAt: "2026-06-17T09:00:00.000Z",
     });
   });
@@ -313,6 +313,8 @@ describe("decodeStatusesJson", () => {
             state: "SUCCESSFUL",
             description: "",
             url: "https://bitbucket.org/acme/web/pipelines/results/8126",
+            created_on: "2026-06-17T08:00:00.123456+00:00",
+            updated_on: "2026-06-17T09:00:00.123456+00:00",
           },
         ]),
       ),
@@ -321,10 +323,14 @@ describe("decodeStatusesJson", () => {
     expect(decoded).toEqual({
       items: [
         {
-          name: "Pipeline - custom: check-version-and-pr",
-          status: "success",
-          description: null,
-          url: "https://bitbucket.org/acme/web/pipelines/results/8126",
+          check: {
+            name: "Pipeline - custom: check-version-and-pr",
+            status: "success",
+            description: null,
+            url: "https://bitbucket.org/acme/web/pipelines/results/8126",
+          },
+          workflowName: "custom:check-version-and-pr",
+          at: "2026-06-17T09:00:00.123Z",
         },
       ],
       next: null,
@@ -340,23 +346,7 @@ describe("decodeStatusesJson", () => {
   ])("reads the %s build state as %s", (state, expected) => {
     const decoded = expectSuccess(decodeStatusesJson(page([{ name: "Pipeline", state }])));
 
-    expect(decoded.items[0]?.status).toBe(expected);
-  });
-
-  it("keeps two statuses that share a display name but have different keys", () => {
-    const decoded = expectSuccess(
-      decodeStatusesJson(
-        page([
-          { key: "build", name: "Pipeline", state: "SUCCESSFUL" },
-          { key: "deploy", name: "Pipeline", state: "FAILED" },
-        ]),
-      ),
-    );
-
-    expect(decoded.items.map((check) => [check.name, check.status])).toEqual([
-      ["build / Pipeline", "success"],
-      ["deploy / Pipeline", "failure"],
-    ]);
+    expect(decoded.items[0]?.check.status).toBe(expected);
   });
 });
 

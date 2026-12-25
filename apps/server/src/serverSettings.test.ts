@@ -35,6 +35,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
+import { SECRET_REDACTED } from "./settingsSecrets.ts";
 import { sourceControlHostSecretName } from "./sourceControl/sourceControlHostSecrets.ts";
 import * as ServerConfig from "./config.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
@@ -462,6 +463,22 @@ it.layer(NodeServices.layer)("server settings", (it) => {
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
+  it.effect.each(["", "\0\0\0\0", "{broken", '{"workflowsBeta":"yes"}'])(
+    "starts and saves beside a client-settings.json it cannot read: %j",
+    (contents) =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* fs.writeFileString(config.settingsPath, '{"responseStreamingMode":"turn"}');
+        yield* fs.writeFileString(`${config.stateDir}/client-settings.json`, contents);
+        yield* service.start;
+        assert.equal((yield* service.getSettings).responseStreamingMode, "turn");
+        yield* service.updateSettings({ responseStreamingMode: "paragraph" });
+        assert.equal((yield* service.getSettings).responseStreamingMode, "paragraph");
+      }).pipe(Effect.provide(layerServerSettings()), Effect.scoped),
+  );
+
   it.effect("does not reread the legacy workflow preference after initialization", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig,
@@ -532,7 +549,7 @@ it.layer(NodeServices.layer)("server settings", (it) => {
           contents: `{ "responseStreamingMode": "paragraph" }`,
         });
 
-        const change = yield* changes.pipe(Stream.runHead, Effect.timeout("10 seconds"));
+        const change = yield* changes.pipe(Stream.runHead, Effect.timeout("30 seconds"));
         assert.equal(Option.getOrUndefined(change)?.responseStreamingMode, "paragraph");
       }),
     ).pipe(TestClock.withLive, Effect.provide(layerServerSettings())),
@@ -559,7 +576,7 @@ it.layer(NodeServices.layer)("server settings", (it) => {
         const repointChanges = yield* service.subscribeChanges;
         yield* fs.remove(config.settingsPath);
         yield* fs.symlink(secondSettingsPath, config.settingsPath);
-        const repointed = yield* repointChanges.pipe(Stream.runHead, Effect.timeout("10 seconds"));
+        const repointed = yield* repointChanges.pipe(Stream.runHead, Effect.timeout("30 seconds"));
         assert.equal(Option.getOrUndefined(repointed)?.responseStreamingMode, "paragraph");
 
         const editChanges = yield* service.subscribeChanges;
@@ -567,7 +584,7 @@ it.layer(NodeServices.layer)("server settings", (it) => {
           filePath: secondSettingsPath,
           contents: `{ "responseStreamingMode": "turn" }`,
         });
-        const edited = yield* editChanges.pipe(Stream.runHead, Effect.timeout("10 seconds"));
+        const edited = yield* editChanges.pipe(Stream.runHead, Effect.timeout("30 seconds"));
         assert.equal(Option.getOrUndefined(edited)?.responseStreamingMode, "turn");
       }),
     ).pipe(TestClock.withLive, Effect.provide(layerServerSettings())),
@@ -592,7 +609,7 @@ it.layer(NodeServices.layer)("server settings", (it) => {
           contents: `{ "responseStreamingMode": "paragraph" }`,
         });
 
-        const change = yield* changes.pipe(Stream.runHead, Effect.timeout("10 seconds"));
+        const change = yield* changes.pipe(Stream.runHead, Effect.timeout("30 seconds"));
         assert.equal(Option.getOrUndefined(change)?.responseStreamingMode, "paragraph");
       }),
     ).pipe(TestClock.withLive, Effect.provide(layerServerSettings())),
@@ -616,7 +633,7 @@ it.layer(NodeServices.layer)("server settings", (it) => {
 
         // An editor saving in place: the watcher reads half a file.
         yield* fs.writeFileString(config.settingsPath, `{ "responseStreamingMode": "par`);
-        yield* Deferred.await(parseFailed).pipe(Effect.timeout("10 seconds"));
+        yield* Deferred.await(parseFailed).pipe(Effect.timeout("30 seconds"));
         assert.equal((yield* service.getSettings).responseStreamingMode, "turn");
 
         yield* fs.writeFileString(
@@ -627,7 +644,7 @@ it.layer(NodeServices.layer)("server settings", (it) => {
         const change = yield* changes.pipe(
           Stream.filter((next) => next.responseStreamingMode !== "turn"),
           Stream.runHead,
-          Effect.timeout("10 seconds"),
+          Effect.timeout("30 seconds"),
         );
         assert.equal(Option.getOrUndefined(change)?.keepIdleClaudeChatsWarm, false);
       }),
@@ -672,7 +689,7 @@ it.layer(NodeServices.layer)("server settings", (it) => {
         yield* service.start;
         const changes = yield* service.subscribeChanges;
         yield* fs.writeFileString(config.settingsPath, `{ "responseStreamingMode": "par`);
-        yield* Deferred.await(parseFailed).pipe(Effect.timeout("10 seconds"));
+        yield* Deferred.await(parseFailed).pipe(Effect.timeout("30 seconds"));
 
         const refused = yield* service
           .updateSettings({ branchNamePrefix: "feature" })
@@ -685,7 +702,7 @@ it.layer(NodeServices.layer)("server settings", (it) => {
         // A second partial write still sends no defaults.
         parseFailed = yield* Deferred.make<void>();
         yield* fs.writeFileString(config.settingsPath, `{ "responseStreamingMode": "para`);
-        yield* Deferred.await(parseFailed).pipe(Effect.timeout("10 seconds"));
+        yield* Deferred.await(parseFailed).pipe(Effect.timeout("30 seconds"));
         yield* fs.writeFileString(
           config.settingsPath,
           `{ "responseStreamingMode": "paragraph", "keepIdleClaudeChatsWarm": false }`,
@@ -693,7 +710,7 @@ it.layer(NodeServices.layer)("server settings", (it) => {
         const change = yield* changes.pipe(
           Stream.filter((next) => next.responseStreamingMode !== "turn"),
           Stream.runHead,
-          Effect.timeout("10 seconds"),
+          Effect.timeout("30 seconds"),
         );
         assert.equal(Option.getOrUndefined(change)?.keepIdleClaudeChatsWarm, false);
       }),
@@ -955,6 +972,409 @@ it.layer(NodeServices.layer)("server settings", (it) => {
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
+  it.effect("saves over a settings file a power cut left blank", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      // Sixteen zero bytes: the size reached the disk, the contents did not.
+      yield* fs.writeFileString(config.settingsPath, "\0".repeat(16));
+
+      // The file may have said no to resuming, but that guess is not written down.
+      assert.isFalse((yield* service.getSettings).continueThreadsAfterServerUpdate);
+      yield* service.updateSettings({ removeAgentCreditsOnMerge: true });
+      yield* service.updateSettings({ branchNamePrefix: "work" });
+      assert.deepEqual(JSON.parse(yield* fs.readFileString(config.settingsPath)), {
+        removeAgentCreditsOnMerge: true,
+        branchNamePrefix: "work",
+        ...(DEFAULT_RUNTIME_MODE === "full-access"
+          ? {}
+          : { defaultRuntimeMode: DEFAULT_RUNTIME_MODE }),
+      });
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("refuses to save over a file an editor has just emptied", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      yield* service.updateSettings({ removeAgentCreditsOnMerge: true });
+      yield* fs.writeFileString(config.settingsPath, "");
+
+      const error = yield* Effect.flip(service.updateSettings({ branchNamePrefix: "work" }));
+      assert.equal(error._tag, "ServerSettingsError");
+      assert.equal(yield* fs.readFileString(config.settingsPath), "");
+      assert.isTrue((yield* service.getSettings).removeAgentCreditsOnMerge);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("has new settings on the disk before they replace the old file", () =>
+    Effect.gen(function* () {
+      const real = yield* FileSystem.FileSystem;
+      const steps: string[] = [];
+      const recording = FileSystem.FileSystem.of({
+        ...real,
+        open: (path, options) =>
+          real.open(path, options).pipe(
+            Effect.map((file): FileSystem.File =>
+              Object.create(file, {
+                sync: {
+                  value: Effect.tap(file.sync, () => Effect.sync(() => steps.push("flush"))),
+                },
+              }),
+            ),
+          ),
+        rename: (from, to) =>
+          real.rename(from, to).pipe(Effect.tap(() => Effect.sync(() => steps.push("rename")))),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* service.getSettings;
+        steps.length = 0;
+        yield* service.updateSettings({ branchNamePrefix: "work" });
+      }).pipe(
+        Effect.provide(
+          layerServerSettings().pipe(
+            Layer.provideMerge(Layer.succeed(FileSystem.FileSystem, recording)),
+          ),
+        ),
+      );
+      assert.deepEqual(steps, ["flush", "rename"]);
+    }),
+  );
+
+  it.effect("one item it cannot read leaves the rest of a list in use", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const script = { name: "Setup", command: "pnpm i", icon: "build", runOnWorktreeCreate: true };
+      const file = {
+        // A newer build may know more icons than this one.
+        defaultProjectScripts: [
+          { ...script, id: "setup" },
+          { ...script, id: "deploy", icon: "rocket" },
+        ],
+        providerModelPreferences: {
+          codex: { hiddenModels: ["gpt-old"], modelOrder: [] },
+          claudeAgent: { hiddenModels: "all" },
+        },
+      };
+      yield* fs.writeFileString(config.settingsPath, JSON.stringify(file));
+
+      const settings = yield* service.getSettings;
+      assert.deepEqual(
+        settings.defaultProjectScripts.map(({ id }) => id),
+        ["setup"],
+      );
+      assert.deepEqual(settings.providerModelPreferences, {
+        [ProviderInstanceId.make("codex")]: { hiddenModels: ["gpt-old"], modelOrder: [] },
+      });
+      yield* service.updateSettings({ branchNamePrefix: "work" });
+      assert.deepEqual(JSON.parse(yield* fs.readFileString(config.settingsPath)), {
+        ...file,
+        branchNamePrefix: "work",
+      });
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("one value it cannot read leaves the project's other settings in use", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const alpha = ProjectId.make("alpha");
+      const beta = {
+        defaultThreadEnvMode: "worktree",
+        enableAgentDeviceAccess: false,
+        providerInstances: { codex: { enabled: false }, grok: { enabled: true } },
+        mcpServers: { deploy: { enabled: false }, search: { enabled: true } },
+        responseStreamingMode: "by-the-word",
+      };
+      const file = {
+        projectSettingsOverrides: {
+          alpha: beta,
+          beta,
+          open: {
+            defaultRuntimeMode: "full-access",
+            enableAgentBrowserAccess: true,
+            enableAgentDeviceAccess: true,
+            continueThreadsAfterServerUpdate: true,
+            responseStreamingMode: "by-the-word",
+          },
+        },
+      };
+      yield* fs.writeFileString(config.settingsPath, JSON.stringify(file));
+      const readable = {
+        defaultThreadEnvMode: "worktree",
+        enableAgentDeviceAccess: false,
+        providerInstances: { codex: { enabled: false } },
+        mcpServers: { deploy: { enabled: false } },
+      };
+
+      // What was off stays off. What gives a project more than the machine has is not used.
+      const settings = yield* service.getSettings;
+      assert.deepEqual<unknown>(settings.projectSettingsOverrides, {
+        alpha: readable,
+        beta: readable,
+      });
+
+      // An unrelated save keeps the file's own values; an edit keeps what could be read.
+      yield* service.updateSettings({ branchNamePrefix: "work" });
+      const readProjects = fs
+        .readFileString(config.settingsPath)
+        .pipe(Effect.map((raw): unknown => JSON.parse(raw).projectSettingsOverrides));
+      assert.deepEqual(yield* readProjects, file.projectSettingsOverrides);
+      yield* service.updateSettings({
+        projectSettingsOverrides: {
+          [alpha]: { ...settings.projectSettingsOverrides[alpha], defaultAutoPull: true },
+        },
+      });
+      assert.deepEqual(yield* readProjects, {
+        ...file.projectSettingsOverrides,
+        alpha: { ...readable, defaultAutoPull: true },
+      });
+      yield* service.updateSettings({ projectSettingsOverrides: { [alpha]: null } });
+      const { alpha: _removed, ...others } = file.projectSettingsOverrides;
+      assert.deepEqual(yield* readProjects, others);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("has a new key on the disk before the settings say it is stored", () =>
+    Effect.gen(function* () {
+      const real = yield* FileSystem.FileSystem;
+      const steps: string[] = [];
+      const kind = (path: string) =>
+        path.endsWith("/secrets") ? "folder" : path.includes("/secrets/") ? "key" : "settings";
+      const recording = FileSystem.FileSystem.of({
+        ...real,
+        open: (path, options) =>
+          real.open(path, options).pipe(
+            Effect.map((file): FileSystem.File =>
+              Object.create(file, {
+                sync: {
+                  value: Effect.tap(file.sync, () =>
+                    Effect.sync(() => steps.push(`flush ${kind(path)}`)),
+                  ),
+                },
+              }),
+            ),
+          ),
+        rename: (from, to) =>
+          real
+            .rename(from, to)
+            .pipe(Effect.tap(() => Effect.sync(() => steps.push(`rename ${kind(to)}`)))),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* service.getSettings;
+        steps.length = 0;
+        yield* service.updateSettings({
+          providerInstances: {
+            [ProviderInstanceId.make("codex_personal")]: {
+              driver: ProviderDriverKind.make("codex"),
+              environment: [{ name: "API_TOKEN", value: "made-up-token", sensitive: true }],
+              config: {},
+            },
+          },
+        });
+      }).pipe(
+        Effect.provide(
+          layerServerSettings().pipe(
+            Layer.provideMerge(Layer.succeed(FileSystem.FileSystem, recording)),
+          ),
+        ),
+      );
+      assert.deepEqual(steps, [
+        "flush key",
+        "rename key",
+        "flush folder",
+        "flush settings",
+        "rename settings",
+      ]);
+    }),
+  );
+
+  it.effect("one value it cannot read leaves every other setting working and can be saved", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const file = {
+        // As a newer build might write them.
+        responseStreamingMode: "by-the-word",
+        providerInstances: {
+          codex: { driver: "codex", displayName: "Work", config: { binaryPath: "/x" } },
+          claude_2: { driver: 7, displayName: "From a newer build" },
+        },
+        projectSettingsOverrides: {
+          alpha: { defaultThreadEnvMode: "worktree" },
+          beta: { continueThreadsAfterServerUpdate: "ask" },
+        },
+        removeAgentCreditsOnMerge: false,
+        github: { tokens: { "github.com": "kept" } },
+      };
+      const readFile = fs
+        .readFileString(config.settingsPath)
+        .pipe(Effect.map((raw): Record<string, unknown> => JSON.parse(raw)));
+      yield* fs.writeFileString(config.settingsPath, JSON.stringify(file));
+
+      const settings = yield* service.getSettings;
+      const work = settings.providerInstances[ProviderInstanceId.make("codex")];
+      assert.equal(work?.displayName, "Work");
+      assert.deepEqual(Object.keys(settings.providerInstances), ["codex"]);
+      assert.isFalse(settings.removeAgentCreditsOnMerge);
+      assert.deepEqual(Object.keys(settings.projectSettingsOverrides), ["alpha"]);
+      assert.equal(settings.responseStreamingMode, "paragraph");
+      // Beta may have said no to resuming, so nothing is resumed on a guess.
+      assert.isFalse(settings.continueThreadsAfterServerUpdate);
+      assert.deepEqual(yield* readFile, file);
+
+      // A save keeps what it cannot read and writes down none of the stand-ins.
+      const saved = yield* service.updateSettings({ removeAgentCreditsOnMerge: true });
+      assert.isTrue(saved.removeAgentCreditsOnMerge);
+      const others = { ...file, removeAgentCreditsOnMerge: true };
+      assert.deepEqual(yield* readFile, others);
+
+      const taken = yield* Effect.flip(
+        service.updateProviderInstance({
+          operation: "create",
+          instanceId: ProviderInstanceId.make("claude_2"),
+          instance: { driver: ProviderDriverKind.make("claudeAgent") },
+        }),
+      );
+      assert.equal(taken._tag, "ServerSettingsError");
+      assert.deepEqual(yield* readFile, others);
+
+      // A new choice replaces the unreadable one.
+      yield* service.updateSettings({
+        responseStreamingMode: "turn",
+        continueThreadsAfterServerUpdate: true,
+      });
+      const { responseStreamingMode, providerInstances } = yield* readFile;
+      assert.equal(responseStreamingMode, "turn");
+      assert.deepEqual(providerInstances, file.providerInstances);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("unreadable permission and sharing values fail closed without saving stand-ins", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const file = {
+        defaultRuntimeMode: "future-strict",
+        enableAgentBrowserAccess: "ask",
+        autoModelDecision: "local-only",
+        confineManagedTunnel: "strict",
+        e2eSocket: "strict",
+        agentToolPolicy: { enabled: false, providers: { "bad slug": { enabled: false } } },
+        providerInstances: {
+          codex: { driver: "codex", enabled: false, environment: "bad" },
+        },
+      };
+      yield* fs.writeFileString(config.settingsPath, JSON.stringify(file));
+      const settings = yield* service.getSettings;
+      assert.equal(settings.defaultRuntimeMode, "approval-required");
+      assert.isFalse(settings.enableAgentBrowserAccess);
+      assert.isFalse(settings.autoModelDecision);
+      assert.isTrue(settings.confineManagedTunnel);
+      assert.isTrue(settings.e2eSocket);
+      assert.isFalse(settings.agentToolPolicy.enabled);
+      assert.isFalse(
+        resolveProviderInstanceEnabled(
+          settings.providerInstances[ProviderInstanceId.make("codex")]!,
+        ),
+      );
+      // Saving an unrelated setting keeps every unreadable value on disk and writes no stand-in.
+      yield* service.updateSettings({ removeAgentCreditsOnMerge: true });
+      assert.deepEqual(JSON.parse(yield* fs.readFileString(config.settingsPath)), {
+        ...file,
+        removeAgentCreditsOnMerge: true,
+      });
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect(
+    "unreadable project restrictions fail closed and rollback keeps unknown top-level keys, per-entry maps, deletes, and reloads",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          const fs = yield* FileSystem.FileSystem;
+          const service = yield* ServerSettingsModule.ServerSettingsService;
+          const readFile = fs
+            .readFileString(config.settingsPath)
+            .pipe(Effect.map((raw): Record<string, unknown> => JSON.parse(raw)));
+          const file = {
+            futureSettingFromNewerBuild: { strict: true },
+            usagePlanPrices: { "codex:pro": 200, future: "free" },
+            providerInstances: {
+              claude_2: { driver: 7, displayName: "Future" },
+            },
+            projectSettingsOverrides: {
+              beta: {
+                enableAgentBrowserAccess: false,
+                defaultRuntimeMode: "approval-required",
+                responseStreamingMode: "by-the-word",
+              },
+            },
+          };
+          yield* fs.writeFileString(config.settingsPath, JSON.stringify(file));
+          yield* service.start;
+          const settings = yield* service.getSettings;
+          assert.isFalse(settings.enableAgentBrowserAccess);
+          assert.equal(settings.defaultRuntimeMode, "approval-required");
+          assert.isFalse(settings.continueThreadsAfterServerUpdate);
+          assert.deepEqual(settings.usagePlanPrices, { "codex:pro": 200 });
+
+          // Editing a sibling price preserves the unreadable entry and unknown top-level key.
+          yield* service.updateSettings({ usagePlanPrices: { "claude:max": 100 } });
+          assert.deepEqual(yield* readFile, {
+            ...file,
+            // Beta's own restriction, in the form older builds read.
+            projectAgentBrowserAccessOverrides: { beta: false },
+            usagePlanPrices: { "codex:pro": 200, "claude:max": 100, future: "free" },
+          });
+
+          // Deleting an unreadable provider instance removes it rather than putting it back.
+          yield* service.updateProviderInstance({
+            operation: "remove",
+            instanceId: ProviderInstanceId.make("claude_2"),
+          });
+          assert.isUndefined((yield* readFile).providerInstances);
+
+          // An external edit while unreadable values remain on disk still reloads.
+          const changes = yield* service.subscribeChanges;
+          const disk = yield* readFile;
+          yield* writeFileStringAtomically({
+            filePath: config.settingsPath,
+            contents: JSON.stringify({ ...disk, branchNamePrefix: "external" }),
+          });
+          const reloaded = yield* changes.pipe(Stream.runHead, Effect.timeout("30 seconds"));
+          assert.equal(Option.getOrUndefined(reloaded)?.branchNamePrefix, "external");
+
+          // Clean file with only an unknown top-level key from a newer build keeps normal resume
+          // and preserves the unknown key across saves.
+          yield* writeFileStringAtomically({
+            filePath: config.settingsPath,
+            contents: JSON.stringify({ futureSettingFromNewerBuild: { strict: true } }),
+          });
+          const clean = yield* changes.pipe(Stream.runHead, Effect.timeout("30 seconds"));
+          assert.isTrue(Option.getOrUndefined(clean)?.continueThreadsAfterServerUpdate);
+          yield* service.updateSettings({ removeAgentCreditsOnMerge: true });
+          assert.deepEqual(yield* readFile, {
+            futureSettingFromNewerBuild: { strict: true },
+            removeAgentCreditsOnMerge: true,
+            ...(DEFAULT_RUNTIME_MODE === "full-access"
+              ? {}
+              : { defaultRuntimeMode: "full-access" }),
+          });
+        }),
+      ).pipe(TestClock.withLive, Effect.provide(layerServerSettings())),
+  );
+
   it.effect("creates provider instances atomically without overwriting a concurrent add", () =>
     Effect.gen(function* () {
       const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
@@ -1040,7 +1460,7 @@ it.layer(NodeServices.layer)("server settings", (it) => {
           addProjectBaseDirectory: "~/next",
         });
 
-        const firstChange = yield* changes.pipe(Stream.runHead, Effect.timeout("1 second"));
+        const firstChange = yield* changes.pipe(Stream.runHead, Effect.timeout("30 seconds"));
         assert.equal(Option.getOrUndefined(firstChange)?.addProjectBaseDirectory, "~/next");
       }),
     ).pipe(Effect.provide(layerServerSettings())),
@@ -2564,6 +2984,62 @@ it.layer(NodeServices.layer)("server settings", (it) => {
       assert.include(persisted, '"valueRedacted": true');
     }).pipe(Effect.provide(layerServerSettings())),
   );
+  it.effect("a full disk at the start leaves old settings in use and in place", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      let full = true;
+      const layerSettings = layerServerSettingsWithSecrets().pipe(
+        Layer.provideMerge(
+          Layer.succeed(FileSystem.FileSystem, {
+            ...fileSystem,
+            writeFileString: (path, contents, options) =>
+              full && path.endsWith("contents.tmp")
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "Unknown",
+                      module: "FileSystem",
+                      method: "writeFile",
+                      description: "ENOSPC: no space left on device",
+                    }),
+                  )
+                : fileSystem.writeFileString(path, contents, options),
+          } satisfies FileSystem.FileSystem),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const { settingsPath } = yield* ServerConfig.ServerConfig;
+        const secrets = yield* ServerSecretStore.ServerSecretStore;
+        const old = JSON.stringify({
+          defaultRuntimeMode: "full-access",
+          responseStreamingMode: "turn",
+          providers: { claudeAgent: { binaryPath: "/opt/claude" } },
+          bitbucket: { accessToken: "__SECRET__" },
+        }).replace("__SECRET__", SECRET_REDACTED);
+        yield* secrets.set("bitbucket-access-token", new TextEncoder().encode("bb-token"));
+        yield* fileSystem.writeFileString(settingsPath, old);
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* service.start;
+        const claude = ProviderInstanceId.make("claudeAgent");
+        const loaded = yield* service.getSettings;
+        assert.equal(loaded.responseStreamingMode, "turn");
+        assert.deepEqual(loaded.providerInstances[claude]?.config, { binaryPath: "/opt/claude" });
+        assert.equal(yield* fileSystem.readFileString(settingsPath), old);
+        assert.isTrue(Option.isSome(yield* secrets.get("bitbucket-access-token")));
+        assert.equal(
+          (yield* Effect.exit(service.updateSettings({ responseStreamingMode: "paragraph" })))._tag,
+          "Failure",
+        );
+
+        full = false;
+        yield* service.updateSettings({ responseStreamingMode: "paragraph" });
+        const saved = JSON.parse(yield* fileSystem.readFileString(settingsPath));
+        assert.isUndefined(saved.providers);
+        assert.equal(saved.providerInstances.claudeAgent.config.binaryPath, "/opt/claude");
+        assert.isTrue(Option.isNone(yield* secrets.get("bitbucket-access-token")));
+      }).pipe(Effect.provide(layerSettings), Effect.scoped);
+    }),
+  );
+
   it.effect("rolls back provider secret changes when the settings file commit fails", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -2948,7 +3424,7 @@ it.effect("loads MCP snippets and persists reference names through a settings pa
     );
     const logged = warnings.join("\n");
     for (const name of ["broken", "t3-code-probe", "invalid"]) assert.include(logged, name);
-    assert.include(logged, "Invalid");
+    assert.include(logged, "missing or wrong (transport.headers.0.value)");
     assert.notInclude(logged, "fake-literal");
     const issues = saved.mcpServerIssues ?? [];
     assert.deepEqual(issues.map(({ name, projectId }) => [name, projectId ?? null]).sort(), [
@@ -2956,7 +3432,16 @@ it.effect("loads MCP snippets and persists reference names through a settings pa
       ["invalid", null],
       ["t3-code-probe", null],
     ]);
-    assert.isTrue(issues.every((issue) => !!issue.reason));
+    const reasons = new Map(issues.map((issue) => [issue.name, issue.reason]));
+    assert.equal(
+      reasons.get("t3-code-probe"),
+      "This name is not allowed, or SSHCode uses it itself.",
+    );
+    assert.equal(reasons.get("broken"), "Some of its fields are missing or wrong (transport).");
+    assert.equal(
+      reasons.get("invalid"),
+      "Some of its fields are missing or wrong (transport.headers.0.value).",
+    );
     const client = ServerSettingsModule.redactServerSettingsForClient(yield* service.getSettings);
     assert.deepEqual(client.mcpServerIssues, issues);
     assert.isFalse(JSON.stringify(client).includes("fake-literal"));

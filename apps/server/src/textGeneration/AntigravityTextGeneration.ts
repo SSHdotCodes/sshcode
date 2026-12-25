@@ -205,7 +205,9 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
               Effect.asVoid,
             );
           const rejectToolRequest = () =>
-            reject("Antigravity text generation requested a tool or user input.").pipe(
+            reject(
+              "Antigravity asked for a tool or an answer instead of writing the text. Try again.",
+            ).pipe(
               Effect.andThen(
                 Effect.fail(
                   new AcpRequestError({
@@ -217,12 +219,12 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
             );
 
           yield* runtime.handleRequestPermission(() =>
-            reject("Antigravity text generation requested a tool permission or user input.").pipe(
-              Effect.as({ outcome: { outcome: "cancelled" as const } }),
-            ),
+            reject(
+              "Antigravity asked for a permission or an answer instead of writing the text. Try again.",
+            ).pipe(Effect.as({ outcome: { outcome: "cancelled" as const } })),
           );
           yield* runtime.handleElicitation(() =>
-            reject("Antigravity text generation requested user input.").pipe(
+            reject("Antigravity asked a question instead of writing the text. Try again.").pipe(
               Effect.as({ action: "decline" as const }),
             ),
           );
@@ -241,7 +243,9 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
                 update.sessionUpdate === "tool_call" ||
                 update.sessionUpdate === "tool_call_update"
               ) {
-                return yield* reject("Antigravity attempted tool work during text generation.");
+                return yield* reject(
+                  "Antigravity used a tool instead of writing the text. Try again.",
+                );
               }
               if (
                 notification.sessionId !== sessionId ||
@@ -257,7 +261,7 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
                   : [false, current + text],
               );
               if (exceeded) {
-                return yield* reject("Antigravity text generation exceeded the output limit.");
+                return yield* reject("Antigravity's answer was too long. Try again.");
               }
             }),
           );
@@ -268,7 +272,7 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
             if (!isNativeSessionId(sessionId)) {
               return yield* new TextGenerationError({
                 operation,
-                detail: "Antigravity returned an invalid text helper session ID.",
+                detail: "Antigravity did not start correctly. Try again.",
               });
             }
             yield* runtime.setMode("default");
@@ -279,7 +283,7 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
               mapError: (cause) =>
                 new TextGenerationError({
                   operation,
-                  detail: "Could not select the Antigravity model for text generation.",
+                  detail: "Antigravity could not use this model. Pick another one in Settings.",
                   cause,
                 }),
             });
@@ -322,7 +326,7 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
             if (result.stopReason === "cancelled") {
               return yield* new TextGenerationError({
                 operation,
-                detail: "Antigravity text generation was cancelled.",
+                detail: "Antigravity stopped before it was done. Try again.",
               });
             }
             if (briefing && result.usage != null)
@@ -342,13 +346,14 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
         if (!(yield* hasOnlyRuntimeDirectories(cwd))) {
           return yield* new TextGenerationError({
             operation,
-            detail: "Antigravity wrote files during text generation.",
+            detail:
+              "Antigravity wrote files instead of only answering, so its answer was not used. Try again.",
           });
         }
         if (!rawResult) {
           return yield* new TextGenerationError({
             operation,
-            detail: "Antigravity returned empty text generation output.",
+            detail: "Antigravity gave an empty answer. Try again.",
           });
         }
         return yield* TextGenerationOperations.decodeJsonReply(input, "Antigravity", rawResult);
@@ -361,7 +366,7 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
               Effect.fail(
                 new TextGenerationError({
                   operation,
-                  detail: "Antigravity text generation timed out.",
+                  detail: "Antigravity took too long to answer. Try again.",
                 }),
               ),
             onSome: Effect.succeed,
@@ -384,7 +389,7 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
                   ? cause.detail
                   : isAntigravitySignInRequiredError(cause)
                     ? ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE
-                    : "Antigravity text generation failed.",
+                    : "Antigravity could not write this text. Try again.",
                 cause,
               }),
         ),

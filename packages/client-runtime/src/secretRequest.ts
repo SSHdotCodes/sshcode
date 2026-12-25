@@ -228,7 +228,7 @@ const ENDED_DISPLAY: SecretRequestDisplay = {
 const PENDING_DISPLAY: SecretRequestDisplay = { kind: "pending" };
 const PENDING_ELSEWHERE_DISPLAY: SecretRequestDisplay = {
   kind: "pending-elsewhere",
-  label: "Waiting for an answer in the original thread",
+  label: "Waiting for an answer in the original chat",
 };
 
 /**

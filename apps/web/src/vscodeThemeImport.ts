@@ -438,7 +438,7 @@ export function pairVsCodeThemes(
     // ("Dark+" and "Light+" would pair as "+"); anything else is already
     // what the user asked for.
     const key = stripAppearance(theme.label);
-    if (getThemeModes(theme).length !== 1 || key === theme.label || !/[a-z0-9]/i.test(key)) {
+    if (getThemeModes(theme).length !== 1 || key === theme.label || !/[\p{L}\p{N}]/u.test(key)) {
       passthrough.push({ theme, order });
       return;
     }

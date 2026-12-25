@@ -119,6 +119,83 @@ it.layer(layerTest)("ContextHandoffService legacy import", (it) => {
     }),
   );
 
+  it.effect("tells the next provider where pictures, files and pasted text are saved", () =>
+    Effect.gen(function* () {
+      const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+      const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+      const file = (number: number) =>
+        `thread-legacy-context-00000000-0000-4000-8000-00000000000${number}`;
+      const item: OrchestrationV2TurnItem = {
+        ...(importedItem({
+          role: "user",
+          id: "attached",
+          text: "Make it look like this.",
+          ordinal: 1,
+        }) as Extract<OrchestrationV2TurnItem, { type: "user_message" }>),
+        attachments: [
+          {
+            type: "image",
+            id: file(1),
+            name: "sketch.png",
+            mimeType: "image/png",
+            sizeBytes: 12,
+            source: {
+              kind: "snap-shot",
+              capturedAt: "2026-01-01T00:00:00.000Z",
+              appName: "Notes",
+              windowTitle: "Sketch",
+              accessibleText: "everything in that window",
+            },
+          },
+          {
+            type: "file",
+            id: file(2),
+            name: "plan.pdf",
+            mimeType: "application/pdf",
+            sizeBytes: 9,
+          },
+          {
+            type: "file",
+            id: file(3),
+            name: "pasted-text.txt",
+            mimeType: "text/plain",
+            sizeBytes: 12,
+            source: { _tag: "pasted-text" },
+          },
+        ],
+      };
+      const target = {
+        threadId: ThreadId.make("thread:legacy-context"),
+        targetRunId: RunId.make("run:next"),
+        toProviderThreadId: ProviderThreadId.make("provider-thread:next"),
+        toProviderInstanceId: ProviderInstanceId.make("codex"),
+        items: [item],
+        createdAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+      };
+      // Another model takes over, and a chat that restarts from its messages after a move.
+      for (const handoff of [
+        yield* service.prepareProviderHandoff({
+          ...target,
+          transferId: null,
+          fromProviderThreadIds: [],
+          fromProviderInstanceId: ProviderInstanceId.make("claudeAgent"),
+          coveredRunOrdinals: { from: 1, to: 1 },
+          strategy: "full_thread_summary",
+        }),
+        yield* service.prepareLegacyImport(target),
+      ])
+        for (const told of [handoff.summaryText, handoff.history!.messages[0]!.text]) {
+          assert.include(
+            told,
+            `[Attached image "sketch.png" is saved at: ${attachmentsDir}/${file(1)}.png]`,
+          );
+          assert.include(told, `${attachmentsDir}/${file(2)}.pdf`);
+          assert.include(told, `${attachmentsDir}/${file(3)}.txt`);
+          assert.notInclude(told, "everything in that window");
+        }
+    }),
+  );
+
   it.effect("prepares imported history for the first native v2 turn", () =>
     Effect.gen(function* () {
       const service = yield* ContextHandoffService.ContextHandoffServiceV2;

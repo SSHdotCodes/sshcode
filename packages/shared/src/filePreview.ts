@@ -106,6 +106,7 @@ export const WORKSPACE_BROWSER_PREVIEW_EXTENSIONS = [".htm", ".html", ".pdf"] as
 
 export const WORKSPACE_IMAGE_PREVIEW_EXTENSIONS = [
   ".avif",
+  ".bmp",
   ".gif",
   ".ico",
   ".jfif",
@@ -118,6 +119,7 @@ export const WORKSPACE_IMAGE_PREVIEW_EXTENSIONS = [
 
 const IMAGE_MIME_TYPE_BY_EXTENSION = new Map([
   [".avif", "image/avif"],
+  [".bmp", "image/bmp"],
   [".gif", "image/gif"],
   [".ico", "image/x-icon"],
   [".jfif", "image/jpeg"],
@@ -216,6 +218,26 @@ export function mediaKindFromPath(path: string): "image" | "video" | null {
   const mimeType = mediaMimeType(path);
   if (mimeType === null) return null;
   return mimeType.startsWith("video/") ? "video" : "image";
+}
+
+// `/owner/repo/blob/main/logo.png` on GitHub, GitLab and Hugging Face; `/wiki/File:Logo.png`.
+const MEDIA_PAGE_PATH = /^\/(?:[^/]+\/[^/]+\/(?:.+\/)?blob\/[^/]+\/.|wiki\/[^/]+:)/;
+
+/**
+ * What an authored link shows when it is opened in place, or null when it leads elsewhere. A web
+ * page about a file has the file's name in its address, but it is a page.
+ */
+export function linkedMediaKind(href: string): "image" | "video" | null {
+  const kind = mediaKindFromPath(href);
+  const source = authoredSource(href);
+  if (kind === null || !/^(?:https?:)?\/\//i.test(source)) return kind;
+  try {
+    const url = new URL(source, "https://media.invalid");
+    // `?raw=true` answers with the bytes.
+    return MEDIA_PAGE_PATH.test(url.pathname) && !url.searchParams.has("raw") ? null : kind;
+  } catch {
+    return kind;
+  }
 }
 
 function hasPreviewExtension(path: string, extensions: ReadonlyArray<string>): boolean {

@@ -547,6 +547,25 @@ it.effect("does not restore a thread removed or replaced during a yielding save"
   }),
 );
 
+it.effect("does not bring back the first screen of a computer removed during a list save", () =>
+  Effect.gen(function* () {
+    const memory = makeDatabase();
+    let remove: Effect.Effect<void> = Effect.void;
+    const store = yield* make().pipe(
+      Effect.provideService(MobileDatabase.MobileDatabase, {
+        ...memory.database,
+        saveCache: (environmentId, kind, cacheKey, schemaVersion, payload) =>
+          memory.database
+            .saveCache(environmentId, kind, cacheKey, schemaVersion, payload)
+            .pipe(Effect.andThen(cacheKey === "snapshot" ? remove : Effect.void)),
+      }),
+    );
+    remove = store.clear(ENVIRONMENT_ID).pipe(Effect.orDie);
+    yield* store.saveShell(ENVIRONMENT_ID, SHELL_SNAPSHOT);
+    expect([...memory.values.keys()]).toEqual([]);
+  }),
+);
+
 it.effect("persists and clears the last good route id per environment", () =>
   Effect.gen(function* () {
     const memory = makeDatabase();

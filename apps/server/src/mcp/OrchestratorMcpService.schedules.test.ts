@@ -11,6 +11,7 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
 
 import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
@@ -42,7 +43,7 @@ const dependencies = Layer.mergeAll(
   Layer.mock(Providers.ProviderRegistry)({}),
   Layer.mock(ProviderAdapters.ProviderAdapterRegistryV2)({}),
   Layer.mock(Threads.ThreadManagementService)({}),
-  Layer.mock(Launch.ThreadLaunchService)({}),
+  Layer.mock(Launch.ThreadLaunchService)({ isNonGitProject: () => Effect.succeed(true) }),
   Layer.mock(Git.GitVcsDriver)({}),
   Layer.mock(Secrets.SecretRequests)({}),
   Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
@@ -108,6 +109,64 @@ it.effect("editing the prompt keeps the provider account the user pinned", () =>
       prompt: "Edited",
       accountPinned: true,
     });
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("a second schedule under a used clientRequestId says it was not saved", () =>
+  Effect.gen(function* () {
+    const schedules = yield* Schedules.ScheduledTaskService;
+    const schedule = (prompt: string) =>
+      Mcp.OrchestratorMcpService.pipe(
+        Effect.flatMap((mcp) =>
+          mcp.scheduleTask(client, {
+            projectId: ProjectId.make("project"),
+            prompt,
+            schedule: { type: "interval", everyMs: 60_000 },
+            clientRequestId: "nightly",
+          }),
+        ),
+        Effect.provide(Mcp.layer),
+        Effect.provideService(Projects.ProjectService, {
+          getById: (id: ProjectId) =>
+            Effect.succeed(
+              Option.some({
+                id,
+                defaultModelSelection: {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  model: "test",
+                },
+              }),
+            ),
+        } as never),
+      );
+    const { scheduledTaskId } = yield* schedule("Review");
+    expect((yield* schedule("Review")).scheduledTaskId).toBe(scheduledTaskId);
+    const refused = yield* schedule("Clean up").pipe(Effect.flip);
+    expect(refused.message).toBe(
+      `clientRequestId already scheduled ${scheduledTaskId} with another prompt, so nothing was scheduled. Use a new one.`,
+    );
+    expect((yield* schedules.list()).tasks.map((task) => task.prompt)).toEqual(["Review"]);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("an edit that names another project is refused, not half done", () =>
+  Effect.gen(function* () {
+    const { schedules, id } = yield* fixture;
+    const edit = (projectId: string) =>
+      Mcp.OrchestratorMcpService.pipe(
+        Effect.flatMap((mcp) =>
+          mcp.updateScheduledTask(client, {
+            scheduledTaskId: id,
+            projectId: ProjectId.make(projectId),
+            prompt: `For ${projectId}`,
+          }),
+        ),
+        Effect.provide(Mcp.layer),
+      );
+    yield* edit("project");
+    const refused = yield* edit("elsewhere").pipe(Effect.flip);
+    expect(refused.message).toBe("A scheduled task can't change projects. Create one there.");
+    expect((yield* schedules.list()).tasks[0]?.prompt).toBe("For project");
   }).pipe(Effect.provide(layer)),
 );
 

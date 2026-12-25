@@ -39,7 +39,7 @@ import {
   toSafeThreadAttachmentSegment,
 } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
-import { sniffImageMimeType } from "../imageMime.ts";
+import { IMAGE_TYPE_HEADER_BYTES, sniffImageMimeType } from "../imageMime.ts";
 import {
   AttachmentClaimError,
   releaseClaimedAttachments,
@@ -49,6 +49,7 @@ import {
   directoryIdentity,
   openMediaFile,
   readMediaFileBytes,
+  readMediaFileHeader,
   streamMediaFile,
 } from "./MediaFile.ts";
 
@@ -413,13 +414,20 @@ const make = Effect.gen(function* () {
           const name =
             typeof requested === "string" ? path.basename(requestedPath) : requested.name;
           const extension = attachmentFileExtension(name);
-          const mimeType =
+          const namedMimeType =
             hostPreviewMimeTypeFromExtension(extension) ??
             fileMimeType({
               name,
               mimeType: Option.getOrElse(Mime.getType(name), () => "application/octet-stream"),
             });
-          const image = isProviderSendTurnSupportedImageMimeType(mimeType);
+          const image = isProviderSendTurnSupportedImageMimeType(namedMimeType);
+          // A model refuses a picture sent under a type its bytes do not have.
+          const mimeType = image
+            ? ((yield* readMediaFileHeader(source, file, IMAGE_TYPE_HEADER_BYTES).pipe(
+                Effect.map(sniffImageMimeType),
+                Effect.mapError(unreadable),
+              )) ?? namedMimeType)
+            : namedMimeType;
           const sizeBytes = Number(file.info.size);
           total += sizeBytes;
           if (
@@ -429,10 +437,11 @@ const make = Effect.gen(function* () {
             return yield* new AttachmentClaimError({
               message: "Local attachments allow 10 MiB per image and 50 MiB total.",
             });
-          const id = createAttachmentId(input.threadId, extension);
+          // Only a plain file's id names its extension; a picture is found by its type's own.
+          const id = createAttachmentId(input.threadId, image ? undefined : extension);
           if (!id)
             return yield* new AttachmentClaimError({
-              message: "Invalid attachment destination thread.",
+              message: "This file could not be added to the chat. Attach it again.",
             });
           const attachment: ChatAttachment = {
             id: ChatAttachmentId.make(id),
@@ -450,14 +459,16 @@ const make = Effect.gen(function* () {
             .open(destination, { flag: "wx", mode: 0o600 })
             .pipe(Effect.mapError(copyError));
           copies.push(destination);
+          const changed = () =>
+            new AttachmentClaimError({ message: "Attachment changed while it was being copied." });
           yield* Stream.runForEach(bytes, (chunk) => output.writeAll(chunk)).pipe(
-            Effect.mapError(copyError),
+            Effect.catchTags({ MediaFileCutShortError: () => Effect.fail(changed()) }),
+            Effect.mapError((error) =>
+              error._tag === "AttachmentClaimError" ? error : copyError(),
+            ),
           );
           const stored = yield* output.stat.pipe(Effect.mapError(copyError));
-          if (stored.size !== file.info.size)
-            return yield* new AttachmentClaimError({
-              message: "Attachment changed while it was being copied.",
-            });
+          if (stored.size !== file.info.size) return yield* changed();
           return attachment;
         }),
       ),
@@ -548,7 +559,9 @@ const make = Effect.gen(function* () {
         chatAttachmentStableKey(input.key, 0, bytes),
       );
       if (id === null)
-        return yield* new AttachmentClaimError({ message: "Invalid attachment thread." });
+        return yield* new AttachmentClaimError({
+          message: "This file could not be added to the chat. Attach it again.",
+        });
       const name = path.basename(requested).trim().slice(0, 255) || "image";
       const attachment = {
         type: "image" as const,

@@ -20,12 +20,14 @@ export class PtySpawnError extends Schema.TaggedError<PtySpawnError>()("PtySpawn
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {
-    const shell = this.shell === undefined ? "" : ` '${this.shell}'`;
-    const attemptedShells =
-      this.attemptedShells === undefined || this.attemptedShells.length === 0
-        ? ""
-        : ` Tried shells: ${this.attemptedShells.join(", ")}.`;
-    return `Failed to spawn PTY process${shell} with ${this.adapter}.${attemptedShells}`;
+    const tried = this.attemptedShells?.length
+      ? this.attemptedShells
+      : this.shell === undefined
+        ? []
+        : [this.shell];
+    return tried.length === 0
+      ? "The terminal could not start. Try again."
+      : `The terminal could not start a shell (tried ${tried.join(", ")}). Check that one is installed.`;
   }
 }
 

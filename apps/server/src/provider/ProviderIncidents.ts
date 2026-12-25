@@ -324,16 +324,17 @@ export const startProviderIncidentPolling = (input: {
 
     const countRows = (rows: ReadonlyArray<{ readonly count: number }>) =>
       Number(rows[0]?.count ?? 0);
+    // A queued message waits for a turn that runs, or for the user: alone it is no reason to ask.
     const activeChatCountWithIndex = sql<{ readonly count: number }>`
       SELECT COUNT(*) AS count
       FROM orchestration_v2_projection_runs AS run
         INDEXED BY orchestration_v2_projection_runs_recovery_idx
-      WHERE run.status IN (${sql.literal(ACTIVE_RUN_STATUS_IN_SQL)})
+      WHERE run.status IN (${sql.literal(ACTIVE_RUN_STATUS_IN_SQL)}) AND run.status <> 'queued'
     `.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.map(countRows));
     const activeChatCountWithoutIndex = sql<{ readonly count: number }>`
       SELECT COUNT(*) AS count
       FROM orchestration_v2_projection_runs AS run
-      WHERE run.status IN (${sql.literal(ACTIVE_RUN_STATUS_IN_SQL)})
+      WHERE run.status IN (${sql.literal(ACTIVE_RUN_STATUS_IN_SQL)}) AND run.status <> 'queued'
     `.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.map(countRows));
     const activeChatCount = activeChatCountWithIndex.pipe(
       Effect.catch(() => activeChatCountWithoutIndex),

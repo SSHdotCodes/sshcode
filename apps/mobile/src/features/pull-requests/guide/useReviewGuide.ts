@@ -8,6 +8,7 @@ import { useEnvironmentQuery } from "../../../state/query";
 import { serverEnvironment } from "../../../state/server";
 import { useAtomCommand } from "../../../state/use-atom-command";
 import { pullRequestTarget, type PullRequestParams } from "../usePullRequestDiff";
+import { pullRequestFailureText } from "../pullRequestFailure";
 
 export function useReviewGuidesEnabled(params: PullRequestParams) {
   const settings = useAtomValue(
@@ -51,7 +52,7 @@ export function useReviewGuide(params: PullRequestParams) {
       const result = await generate(target);
       if (result._tag === "Failure") {
         const cause = squashAtomCommandFailure(result);
-        setError(cause instanceof Error ? cause.message : "Could not start the review guide.");
+        setError(pullRequestFailureText(cause, "Could not start the review guide."));
       }
     } finally {
       pending.current = false;

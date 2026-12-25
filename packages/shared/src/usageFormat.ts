@@ -38,9 +38,10 @@ export function formatCount(value: number): string {
  */
 export function formatTokens(value: number): string {
   const abs = Math.abs(value);
-  if (abs >= 1e12) return `${trim(value / 1e12)}T`;
-  if (abs >= 1e9) return `${trim(value / 1e9)}B`;
-  if (abs >= 1e6) return `${trim(value / 1e6)}M`;
+  // 999,500 rounds up into the next unit: "1M", never "1000K".
+  if (abs >= 999.5e9) return `${trim(value / 1e12)}T`;
+  if (abs >= 999.5e6) return `${trim(value / 1e9)}B`;
+  if (abs >= 999.5e3) return `${trim(value / 1e6)}M`;
   if (abs >= 1e3) return `${trim(value / 1e3)}K`;
   return INTEGER.format(Math.round(value));
 }
@@ -356,14 +357,16 @@ export function threadUsageRows(
       fill: null,
       details: [
         ...updatingNote,
-        `${formatCount(compact.count)} compactions · ${compact.unknownSizes === compact.count ? "input sizes unavailable" : `${compact.unknownSizes > 0 ? "at least " : ""}${formatTokens(compact.summarizedTokens)} tokens summarized`}`,
+        `${formatCount(compact.count)} ${compact.count === 1 ? "compaction" : "compactions"} · ${compact.unknownSizes === compact.count ? "input sizes unavailable" : `${compact.unknownSizes > 0 ? "at least " : ""}${formatTokens(compact.summarizedTokens)} tokens summarized`}`,
         ...(compact.last
           ? [
               `Last: ${compact.last.beforeTokens === null ? "unknown" : formatTokens(compact.last.beforeTokens)} → ${compact.last.afterTokens === null ? "unknown" : formatTokens(compact.last.afterTokens)}, ${clock(Date.parse(compact.last.at))}`,
             ]
           : []),
         ...(compact.unknownSizes > 0
-          ? [`${formatCount(compact.unknownSizes)} compactions have no reported input size.`]
+          ? [
+              `${formatCount(compact.unknownSizes)} ${compact.unknownSizes === 1 ? "compaction has" : "compactions have"} no reported input size.`,
+            ]
           : []),
         ...usage.notes,
       ],

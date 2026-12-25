@@ -10,8 +10,24 @@ export type DelegateTaskDetails = OrchestratorMcpDelegateTaskResult & {
 export const delegateAttemptKey = (key: string, attempt: number): string =>
   attempt === 1 ? key : `${key}#${attempt}`;
 
+/** Why a key that already started a task starts nothing for another brief. */
+export const reusedTaskKey = (taskId: string): string =>
+  `clientRequestId already started ${taskId} with another brief, so nothing was started. Use a new one.`;
+
 const MAX_SUMMARY_BYTES = 16384;
 const encoder = new TextEncoder();
+
+/** One page of a subagent's report; `nextOffset` is where task_status reads on. */
+export const clipSummary = (
+  summary: string,
+  offset = 0,
+): { readonly text: string; readonly nextOffset?: number } => {
+  const text = summary.slice(offset);
+  if (Buffer.byteLength(text) <= MAX_SUMMARY_BYTES) return { text };
+  // encodeInto stops at a whole Unicode code point and reports the UTF-16 offset.
+  const { read } = encoder.encodeInto(text, new Uint8Array(MAX_SUMMARY_BYTES));
+  return { text: text.slice(0, read), nextOffset: offset + read };
+};
 
 export const compactDelegateTaskResult = (
   result: OrchestratorMcpDelegateTaskResult &
@@ -34,14 +50,11 @@ export const compactDelegateTaskResult = (
       : { latestTerminalStatus }),
   };
   if (compact.summary === undefined) return compact;
-  const summary = compact.summary.slice(summaryOffset);
-  if (Buffer.byteLength(summary) <= MAX_SUMMARY_BYTES) return { ...compact, summary };
-  // encodeInto stops at a whole Unicode code point and reports the UTF-16 offset.
-  const { read } = encoder.encodeInto(summary, new Uint8Array(MAX_SUMMARY_BYTES));
+  const { text, nextOffset } = clipSummary(compact.summary, summaryOffset);
   return {
     ...compact,
-    summary: summary.slice(0, read),
-    nextSummaryOffset: summaryOffset + read,
+    summary: text,
+    ...(nextOffset === undefined ? {} : { nextSummaryOffset: nextOffset }),
   };
 };
 

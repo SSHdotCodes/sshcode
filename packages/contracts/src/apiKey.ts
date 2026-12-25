@@ -231,7 +231,7 @@ export class ApiKeyError extends Schema.TaggedError<ApiKeyError>()("ApiKeyError"
       case "owner_required":
         return "Open SSHCode on your computer or use a direct owner connection to manage API keys.";
       case "storage":
-        return "Could not access the secure API key vault. Check that the host credential store is available.";
+        return "SSHCode could not open the saved API keys on this computer. Unlock its keychain, or save the key again in Settings › API keys.";
       case "unavailable":
         return "This API key is missing, expired, or unavailable to this chat. Use request_api_key.";
       case "invalid_expiry":

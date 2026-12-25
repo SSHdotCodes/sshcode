@@ -261,7 +261,7 @@ it("switches to fixed authenticated feeds while retaining one HID socket, routes
   expect(feeds[7]!.url).not.toContain("/panel/");
   feeds[7]!.controller.enqueue(description);
   await panelFailure;
-  expect(onDuoUnavailable.mock.lastCall?.[0]).toContain("cannot decode");
+  expect(onDuoUnavailable.mock.lastCall?.[0]).toContain("cannot show the video");
   config(3);
   const fixedPanelFailure = new Promise<void>((resolve) => {
     panelFailed = resolve;

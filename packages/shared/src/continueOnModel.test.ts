@@ -47,11 +47,20 @@ describe("continueOnProviders", () => {
       recentFailure: { kind: "usage_limit", modelIds: ["fable"] },
     };
     expect(continueOnProviders([scoped], null)).toEqual([scoped]);
+    const oneMaker = {
+      instanceId: "opencode",
+      driver: "opencode",
+      recentFailure: { kind: "authentication_error", onlyModels: ["deepseek/chat"] } as const,
+    };
+    expect(continueOnProviders([oneMaker], null)).toEqual([oneMaker]);
   });
 
   it("offers it for limits and provider refusals only", () => {
     expect(canContinueOnAnotherModel("usage_limit")).toBe(true);
     expect(canContinueOnAnotherModel("provider_error")).toBe(true);
+    expect(canContinueOnAnotherModel("authentication_error")).toBe(true);
+    expect(canContinueOnAnotherModel("billing_error")).toBe(true);
+    expect(canContinueOnAnotherModel("subscription_error")).toBe(true);
     expect(canContinueOnAnotherModel("validation_error")).toBe(false);
     expect(canContinueOnAnotherModel(undefined)).toBe(false);
   });

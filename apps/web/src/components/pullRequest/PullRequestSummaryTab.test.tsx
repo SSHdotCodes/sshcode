@@ -1,11 +1,30 @@
 import { SourceControlProviderKind } from "@t3tools/contracts";
-import { EnvironmentId, ProjectId, type PullRequestDetailView } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  PullRequestOperationError,
+  type PullRequestDetailView,
+} from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
 import { act, type ReactNode } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
-vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
-vi.mock("~/state/pullRequests", () => ({ pullRequestEnvironment: {} }));
+const { update, addToast } = vi.hoisted(() => ({ update: vi.fn(), addToast: vi.fn() }));
+vi.mock("~/state/use-atom-command", () => ({
+  useAtomCommand: (command: unknown) => (command === "update" ? update : vi.fn()),
+}));
+vi.mock("~/state/pullRequests", () => ({ pullRequestEnvironment: { update: "update" } }));
+vi.mock("~/state/session", async (original) => ({
+  ...(await original<typeof import("~/state/session")>()),
+  useEnvironmentScope: () => true,
+  readEnvironmentScope: () => true,
+}));
+vi.mock("../ui/toast", async (original) => ({
+  ...(await original<typeof import("../ui/toast")>()),
+  toastManager: { add: addToast },
+}));
 vi.mock("~/browser/useOpenLink", () => ({ useOpenLink: () => vi.fn() }));
 vi.mock("./PullRequestMarkdown", () => ({
   PullRequestMarkdown: ({ text }: { text: string }) => <p>{text}</p>,
@@ -24,6 +43,7 @@ vi.mock("../ui/tooltip", () => ({
   TooltipPopup: () => null,
 }));
 
+import { usePullRequestEdits } from "./pullRequestEdits";
 import { PullRequestSummaryTab } from "./PullRequestSummaryTab";
 
 const detail: PullRequestDetailView = {
@@ -95,6 +115,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   act(() => renderer?.unmount());
+  usePullRequestEdits.setState({}, true);
   vi.unstubAllGlobals();
 });
 
@@ -166,6 +187,113 @@ it("keeps an unsaved description when collapsed and reopened", () => {
   expect(heading("Description").props["aria-expanded"]).toBe(false);
   click("Description");
   expect(renderer.root.findByType("textarea").props.value).toBe("Unsaved description");
+});
+
+it("still has a half-written description and comment after a look at another tab or chat", async () => {
+  const remark = {
+    id: "remark",
+    author: { login: "author", name: null, avatarUrl: null },
+    body: "Original comment",
+    url: null,
+    createdAt: "2026-09-01T00:00:00Z",
+    kind: "issue-comment",
+    canEdit: true,
+  };
+  const value = { ...detail, comments: [remark], commentCount: 1 } as never;
+  const boxes = () => renderer.root.findAllByType("textarea").map((box) => box.props.value);
+  const open = () =>
+    act(() => {
+      renderer = create(render(value));
+    });
+  const type = (label: string, text: string) => {
+    act(() => renderer.root.findByProps({ "aria-label": label }).props.onClick());
+    act(() =>
+      renderer.root
+        .findAllByType("textarea")
+        .find((box) => box.props.value.startsWith("Original"))!
+        .props.onChange({
+          target: { value: text },
+          currentTarget: { value: text },
+          nativeEvent: {},
+        }),
+    );
+  };
+  open();
+  type("Edit description", "New description");
+  type("Edit comment", "New comment");
+  act(() => renderer.unmount());
+  open();
+  expect(boxes().toSorted()).toEqual(["New comment", "New description"]);
+
+  // Saved or given up, it does not come back.
+  update.mockResolvedValue(AsyncResult.success(undefined));
+  const buttons = (label: string) =>
+    renderer.root.findAll((node) => node.type === "button" && node.props.children === label);
+  await act(async () => buttons("Save")[0]!.props.onClick());
+  await act(async () => buttons("Cancel")[0]!.props.onClick());
+  expect(boxes()).toEqual([]);
+  act(() => renderer.unmount());
+  open();
+  expect(boxes()).toEqual([]);
+});
+
+it("keeps the words being typed when the description changes on the host, and asks before replacing it", async () => {
+  act(() => {
+    renderer = create(render());
+  });
+  act(() => renderer.root.findByProps({ "aria-label": "Edit description" }).props.onClick());
+  act(() =>
+    renderer.root.findByType("textarea").props.onChange({
+      target: { value: "My words" },
+      currentTarget: { value: "My words" },
+      nativeEvent: {},
+    }),
+  );
+  // An agent rewrote the description, and the page read it again.
+  act(() => renderer.update(render({ ...detail, body: "The agent's words" })));
+  expect(renderer.root.findByType("textarea").props.value).toBe("My words");
+
+  const save = () =>
+    act(async () => {
+      const button = renderer.root.findAll(
+        (node) => node.type === "button" && node.children.includes("Save"),
+      )[0]!;
+      button.props.onClick({});
+    });
+  const refusal =
+    "Someone changed the description while you were editing. Save again to replace it.";
+  update.mockResolvedValueOnce(
+    AsyncResult.failure(
+      Cause.fail(
+        new PullRequestOperationError({ operation: "update", reason: "changed", detail: refusal }),
+      ),
+    ),
+  );
+  await save();
+  expect(update.mock.lastCall?.[0].input).toMatchObject({
+    body: "My words",
+    expectedBody: detail.body,
+  });
+  expect(addToast.mock.lastCall?.[0]).toMatchObject({ description: refusal });
+  expect(renderer.root.findByType("textarea").props.value).toBe("My words");
+
+  // Any other refusal says its reason too.
+  const reason = "Your GitHub sign-in may not change this pull request.";
+  update.mockResolvedValueOnce(
+    AsyncResult.failure(
+      Cause.fail(new PullRequestOperationError({ operation: "update", detail: reason })),
+    ),
+  );
+  await save();
+  expect(addToast.mock.lastCall?.[0]).toMatchObject({
+    title: "Could not save the description",
+    description: reason,
+  });
+
+  update.mockResolvedValueOnce(AsyncResult.success(undefined));
+  await save();
+  expect(update.mock.lastCall?.[0].input).not.toHaveProperty("expectedBody");
+  expect(renderer.root.findAllByType("textarea")).toEqual([]);
 });
 
 function texts() {

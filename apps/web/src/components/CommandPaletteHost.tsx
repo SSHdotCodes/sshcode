@@ -77,9 +77,14 @@ export function CommandPalette({ children }: { children: ReactNode }) {
   // what had focus as the palette opens, ahead of the inert commit.
   const [returnFocusTarget, setReturnFocusTarget] = useState<Element | null>(null);
   const [wasOpen, setWasOpen] = useState(state.open);
+  // Opened again while it still fades out, it must start over, not go on with the old search.
+  const [opening, setOpening] = useState(0);
   if (state.open !== wasOpen) {
     setWasOpen(state.open);
-    if (state.open) setReturnFocusTarget(document.activeElement);
+    if (state.open) {
+      setReturnFocusTarget(document.activeElement);
+      setOpening(opening + 1);
+    }
   }
   // Mounted from the first open on, so its chunk is not asked for during startup and it
   // stays around to animate closed.
@@ -203,6 +208,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
       if (command === "themeEditor.toggle") {
         event.preventDefault();
         event.stopPropagation();
+        if (event.repeat) return;
         toggleThemeEditorForTheme({
           theme,
           themeHalves,
@@ -230,7 +236,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
       }
       event.preventDefault();
       event.stopPropagation();
-      toggleMode(mode);
+      if (!event.repeat) toggleMode(mode);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -290,6 +296,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
         </div>
         {hasOpened ? (
           <LazyCommandPaletteDialog
+            opening={opening}
             returnFocusTarget={returnFocusTarget}
             mode={state.mode}
             openIntent={state.openIntent}

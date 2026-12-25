@@ -71,6 +71,8 @@ export interface FakeMacOptions {
   readonly refuseReconnect?: string;
   /** Enrollment secret accepted on mode-2 (`XXpsk3`) handshakes. */
   readonly enrollmentSecret?: EnrollmentSecret;
+  /** Whether this Mac accepts only encrypted connections, as its `ready` says. */
+  readonly encryptedOnly?: boolean;
   /** Hold every client→Mac record until this resolves (slow network, slow decrypt on the Mac). */
   readonly onRequest?: (head: RequestHead, stream: EncryptedStream, fin: boolean) => void;
   readonly onBody?: (stream: EncryptedStream, bytes: Uint8Array, fin: boolean) => void;
@@ -87,6 +89,8 @@ interface Connection {
   /** The handshake hash after message 2 as the Mac holds it, base64url. */
   readonly transcript: () => string | undefined;
   readonly rpcSent: string[];
+  /** Resolves when the client sends its next message after those in `rpcSent`. */
+  readonly nextRpc: () => Promise<void>;
   readonly serverMessage: (message: string, deflate?: boolean) => Promise<void>;
   readonly opened: Promise<void>;
 }
@@ -106,6 +110,7 @@ export function fakeMac(options: FakeMacOptions) {
     let stage: "m1" | "m3" | "open" = "m1";
     const controls: ControlMessage[] = [];
     const rpcSent: string[] = [];
+    const rpcWaiters: Array<() => void> = [];
     let message3: { readonly session?: unknown } | undefined;
     let transcript: string | undefined;
     let markOpened!: () => void;
@@ -135,6 +140,7 @@ export function fakeMac(options: FakeMacOptions) {
           rpcSent.push(
             typeof event.message === "string" ? event.message : decoder.decode(event.message),
           );
+          for (const wake of rpcWaiters.splice(0)) wake();
           return;
         case "request":
           options.onRequest?.(event.head, event.stream, event.fin);
@@ -211,7 +217,7 @@ export function fakeMac(options: FakeMacOptions) {
               v: 1,
               vmax: 1,
               deviceId: FAKE_MAC_DEVICE_ID,
-              require: false,
+              require: options.encryptedOnly ?? false,
               mixed: false,
             },
       );
@@ -225,6 +231,7 @@ export function fakeMac(options: FakeMacOptions) {
       message3: () => message3,
       transcript: () => transcript,
       rpcSent,
+      nextRpc: () => new Promise((resolve) => rpcWaiters.push(resolve)),
       opened,
       serverMessage: async (message, deflate = false) => {
         if (!session) throw new Error("No open session");

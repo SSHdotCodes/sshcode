@@ -418,7 +418,7 @@ export function createReleaseDmgUpdater(deps: ReleaseDmgUpdaterDeps) {
       .catch(() => false);
     if (!writable) {
       throw new ReleaseUpdateError(
-        `SSHCode can't replace itself in ${NodePath.dirname(target.app)}. Download the new version from GitHub instead.`,
+        `SSHCode can't replace itself in ${NodePath.dirname(target.app)}. Quit it, copy it to a folder of your own, such as Applications in your home folder, and update from there.`,
       );
     }
 
@@ -554,7 +554,7 @@ export function createReleaseDmgUpdater(deps: ReleaseDmgUpdaterDeps) {
       NodeFS.accessSync(target.app, NodeFS.constants.W_OK);
     } catch {
       throw new ReleaseUpdateError(
-        `SSHCode can't replace itself in ${NodePath.dirname(target.app)}. Download the new version from GitHub instead.`,
+        `SSHCode can't replace itself in ${NodePath.dirname(target.app)}. Quit it, copy it to a folder of your own, such as Applications in your home folder, and update from there.`,
       );
     }
     const updatesRoot = deps.updatesDir();

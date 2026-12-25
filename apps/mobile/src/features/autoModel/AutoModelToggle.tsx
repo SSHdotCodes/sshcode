@@ -18,6 +18,7 @@ import {
   useEnvironmentsWithScope,
 } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { alertSettingsNotSaved } from "../settings/settingsNotSavedAlert";
 
 const serverSwitch = (config: ServerConfig | null) => config?.settings.autoModelEnabled;
 
@@ -37,14 +38,20 @@ export function useAutoModelEnabled(
   const setEnabled = useCallback(
     (value: boolean) => {
       save({ autoModelEnabled: value });
-      for (const [id, config] of appAtomRegistry.get(environmentServerConfigsAtom)) {
-        if (
-          config.environment.capabilities.autoModelSwitch === true &&
-          readEnvironmentScope(id, AuthSettingsWriteScope)
-        ) {
-          void persist({ environmentId: id, input: { patch: { autoModelEnabled: value } } });
-        }
-      }
+      const writes = [...appAtomRegistry.get(environmentServerConfigsAtom)]
+        .filter(
+          ([id, config]) =>
+            config.environment.capabilities.autoModelSwitch === true &&
+            readEnvironmentScope(id, AuthSettingsWriteScope),
+        )
+        .map(async ([id, config]) => ({
+          label: config.environment.label,
+          result: await persist({
+            environmentId: id,
+            input: { patch: { autoModelEnabled: value } },
+          }),
+        }));
+      void Promise.all(writes).then(alertSettingsNotSaved);
     },
     [persist, save],
   );

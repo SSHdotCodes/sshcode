@@ -7,7 +7,6 @@ import {
   sameSessionTopic,
   sessionBoxActivity,
   sessionBoxNow,
-  sessionBoxAttention,
   sessionBoxName,
   type NeedsYouInput,
 } from "./index.ts";
@@ -15,6 +14,7 @@ import { hashedLinearScores, type HashedLinearModel } from "./model.ts";
 import { sessionBoxLabelModels } from "./label.ts";
 import { sessionBoxActivityModels } from "./activity.ts";
 import { sessionBoxAttentionModels } from "./attention.ts";
+import { sessionBoxAttention } from "./replyAttention.ts";
 import { SESSION_BOX_ACTIVITIES, SESSION_BOX_ATTENTION, SESSION_BOX_TOPICS } from "./taxonomy.ts";
 
 describe("sessionBoxName", () => {
@@ -52,8 +52,8 @@ describe("sessionBoxName", () => {
       meaningful: false,
       topic: "general",
     });
-    expect(sessionBoxName("[AI Tracker Bot megathread](t3-context://v1/thread/x)").label).toContain(
-      "Tracker",
+    expect(sessionBoxName("[AI Garden Bot megathread](t3-context://v1/thread/x)").label).toContain(
+      "Garden",
     );
   });
 });

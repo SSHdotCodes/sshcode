@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { resolveEnvironmentMachineKind } from "@t3tools/contracts";
 
 import {
@@ -63,6 +64,7 @@ export function LoadBalancingSettings({
   const settings = useClientSettings();
   const settingsHydrated = useClientSettingsHydrated();
   const updateSettings = useUpdateClientSettings();
+  const privateLabel = usePrivacyLabel();
 
   if (environments.length < 2) return null;
 
@@ -73,7 +75,14 @@ export function LoadBalancingSettings({
       title={title}
       summary={
         settings.loadBalancingEnabled
-          ? summarizeLoadPreferences(environments, settings.loadBalancingWeights)
+          ? summarizeLoadPreferences(
+              // As its row below, which hides the name under the same words.
+              environments.map(({ environmentId, label }) => ({
+                environmentId,
+                label: privateLabel("Computer", label, label),
+              })),
+              settings.loadBalancingWeights,
+            )
           : "Off"
       }
       control={
@@ -93,6 +102,7 @@ export function LoadBalancingSettings({
         <EnvironmentRow
           key={environment.environmentId}
           kind={resolveEnvironmentMachineKind(environment.serverConfig)}
+          environmentId={environment.environmentId}
           label={environment.label}
           subtitle={environmentTransportLabel(environment)}
         >
@@ -115,7 +125,7 @@ export function LoadBalancingSettings({
             <SelectTrigger
               size="xs"
               className="w-32"
-              aria-label={`${environment.label} load preference`}
+              aria-label={`${privateLabel("Computer", environment.environmentId, environment.label)} load preference`}
             >
               <SelectValue />
             </SelectTrigger>

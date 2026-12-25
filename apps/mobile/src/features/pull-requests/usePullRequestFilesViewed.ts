@@ -1,15 +1,27 @@
 import { usePullRequestConnected } from "./usePullRequestConnected";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import type { PullRequestDetail } from "@t3tools/contracts";
+import { PullRequestOperationError, type PullRequestDetail } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { composerPullRequests } from "../../state/pull-requests";
 import { useEnvironmentQuery } from "../../state/query";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { pullRequestTarget, type PullRequestParams } from "./usePullRequestDiff";
 import { pullRequestReviewKey } from "./pullRequestReviewDrafts";
+import { pullRequestFailureText } from "./pullRequestFailure";
 
-export function usePullRequestFilesViewed(params: PullRequestParams, pr: PullRequestDetail | null) {
+const isOperationError = Schema.is(PullRequestOperationError);
+
+/**
+ * `shown` is the head commit of the diff on screen, which a tick is about. A tick is refused when
+ * the branch got other commits since, and `onOutdated` then finds out about them.
+ */
+export function usePullRequestFilesViewed(
+  params: PullRequestParams,
+  pr: PullRequestDetail | null,
+  shown?: { readonly headSha: string | null; readonly onOutdated: () => void },
+) {
   const target = pullRequestTarget(params);
   const scopeKey = pullRequestReviewKey(params);
   const supported = Boolean(pr?.capabilities.viewedFiles);
@@ -92,7 +104,11 @@ export function usePullRequestFilesViewed(params: PullRequestParams, pr: PullReq
     setError(null);
     const response = await write({
       ...target,
-      input: { ...target.input, files: [{ path, viewed }] },
+      input: {
+        ...target.input,
+        files: [{ path, viewed }],
+        ...(shown?.headSha ? { expectedHeadSha: shown.headSha } : {}),
+      },
     });
     if (scope.current !== scopeKey) return;
     if (response._tag === "Failure" && versions.current.get(path) === version) {
@@ -101,7 +117,8 @@ export function usePullRequestFilesViewed(params: PullRequestParams, pr: PullReq
       pressed.current = next;
       setOverlay(next);
       const cause = squashAtomCommandFailure(response);
-      setError(cause instanceof Error ? cause.message : "Could not update viewed files.");
+      setError(pullRequestFailureText(cause, "Could not update viewed files."));
+      if (isOperationError(cause) && cause.reason === "changed") shown?.onOutdated();
     }
     if (response._tag === "Success" && versions.current.get(path) === version)
       awaitingRead.current.set(path, reads.current);

@@ -21,7 +21,7 @@ const setup = vi.hoisted(() => ({
   completeAuth: vi.fn(),
   respondAuth: vi.fn(),
   cancelAuth: vi.fn(),
-  logoutAuth: vi.fn(),
+  logoutAuth: Object.assign(vi.fn(), { permissionAtom: vi.fn() }),
   startInstall: vi.fn(),
   cancelInstall: vi.fn(),
   removeInstall: vi.fn(),
@@ -29,6 +29,10 @@ const setup = vi.hoisted(() => ({
   openExternal: vi.fn(),
 }));
 
+vi.mock("@effect/atom-react", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@effect/atom-react")>()),
+  useAtomValue: () => true,
+}));
 vi.mock("react", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react")>();
   const { reactHookHarness } = await import("../../test/reactHookHarness");
@@ -389,6 +393,44 @@ describe("Antigravity setup", () => {
     expect(
       visitElements(expired, (element) => element.props.children === "Google sign-in complete."),
     ).toBeNull();
+  });
+
+  it("asks before it changes an account that works, because its chats stop", async () => {
+    setup.auth = authState({ phase: "idle", flowId: null, authorizationUrl: null });
+    const view = renderSetup({
+      provider: { ...provider, auth: { status: "authenticated", canLogout: false } },
+    });
+    click(view, "Change account");
+    await flushPromises();
+    expect(setup.startAuth).not.toHaveBeenCalled();
+    setup.confirm.mockResolvedValueOnce(true);
+    click(view, "Change account");
+    await flushPromises();
+    expect(setup.startAuth).toHaveBeenCalledWith({ environmentId, input: { instanceId } });
+  });
+
+  it("offers sign-in, not another account, once a run found the account signed out", () => {
+    setup.auth = authState({ phase: "idle", flowId: null, authorizationUrl: null });
+    const ready: ServerProvider = {
+      ...provider,
+      status: "ready",
+      auth: { status: "authenticated" },
+    };
+    expect(button(renderSetup({ provider: ready }), "Change account")).not.toBeNull();
+    const signedOut: ServerProvider = {
+      ...ready,
+      recentFailure: {
+        kind: "authentication_error",
+        message: "Signed out. Sign in again.",
+        occurredAt: "2026-09-02T00:00:00.000Z",
+      },
+    };
+    const view = renderSetup({ provider: signedOut });
+    expect(button(view, "Sign in")).not.toBeNull();
+    expect(button(view, "Change account")).toBeNull();
+    // Muse never offers another account, so it had no button at all.
+    const muse = { ...signedOut, driver: ProviderDriverKind.make("muse") };
+    expect(button(renderSetup({ provider: muse }), "Sign in")).not.toBeNull();
   });
 
   it("does not send a callback left over from a replaced sign-in flow", async () => {

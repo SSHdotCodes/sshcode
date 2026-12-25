@@ -88,11 +88,11 @@ it("reserves the selected source budget and skips unloaded or oversized sections
   prepareSelection(sections, "turn:3");
 });
 
-it("reserves a larger retained source when the selected input loses whitespace", () => {
+it("reserves a larger retained source when the selected input loses line breaks", () => {
   const parsed = getCachedReviewParsedDiff({
     threadKey,
     sectionId: "turn:0",
-    diff: reviewDiff.padEnd(MAX_CACHED_REVIEW_SOURCE_CHARACTERS, " "),
+    diff: reviewDiff.padEnd(MAX_CACHED_REVIEW_SOURCE_CHARACTERS, "\n"),
   });
   const native = getCachedNativeReviewDiffData({ parsedDiff: parsed });
 
@@ -102,11 +102,11 @@ it("reserves a larger retained source when the selected input loses whitespace",
   assert.strictEqual(selected.native, native);
 });
 
-it("reserves a larger retained source when a neighboring input loses whitespace", () => {
+it("reserves a larger retained source when a neighboring input loses line breaks", () => {
   const parsed = getCachedReviewParsedDiff({
     threadKey,
     sectionId: "turn:1",
-    diff: reviewDiff.padEnd(MAX_CACHED_REVIEW_SOURCE_CHARACTERS - reviewDiff.length, " "),
+    diff: reviewDiff.padEnd(MAX_CACHED_REVIEW_SOURCE_CHARACTERS - reviewDiff.length, "\n"),
   });
   const native = getCachedNativeReviewDiffData({ parsedDiff: parsed });
 

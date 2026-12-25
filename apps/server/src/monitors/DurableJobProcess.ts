@@ -4,6 +4,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeUtil from "node:util";
 
 import { MonitorError } from "@t3tools/contracts";
+import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
@@ -14,6 +15,7 @@ import * as Schema from "effect/Schema";
 
 import { CHAT_ID_ENV, darwinAgentCommand } from "../process/agentScope.ts";
 import { linuxGroupStartTime } from "../process/processGroup.ts";
+import * as ErrorLoop from "./ErrorLoop.ts";
 
 /** Bytes of `buffer[0, length)` up to the last complete UTF-8 character. */
 export function completeUtf8Length(buffer: Uint8Array, length: number): number {
@@ -26,6 +28,14 @@ export function completeUtf8Length(buffer: Uint8Array, length: number): number {
   // A plain byte, or a lead whose sequence is all here, ends on a whole character.
   return size === 1 || length - (start - 1) >= size ? length : start - 1;
 }
+
+/** The text of `bytes`, less the rest of a character that a cut left at their start (10xxxxxx). */
+function textAfterCut(bytes: Buffer): string {
+  let start = 0;
+  while (start < 3 && (bytes[start]! & 0xc0) === 0x80) start++;
+  return ErrorLoop.withoutZeroBytes(bytes.toString("utf8", start));
+}
+
 export const DurableJob = Schema.Struct({
   pid: Schema.Int.check(Schema.isGreaterThan(1)),
   startTime: Schema.String,
@@ -183,7 +193,7 @@ const make = Effect.gen(function* () {
       const signal = (signal: NodeJS.Signals) =>
         io("stop", async () => {
           try {
-            process.kill(-job.pid, signal);
+            signalProcessGroup(job.pid, signal);
           } catch (error) {
             if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error;
           }
@@ -279,7 +289,7 @@ const make = Effect.gen(function* () {
         const startTime = yield* resolveSpawnStartTime(
           probeIdentity(pid, gatePath, "spawn"),
           io("stop", async () => {
-            process.kill(-pid, "SIGKILL");
+            signalProcessGroup(pid, "SIGKILL");
           }).pipe(Effect.ignoreCause),
         );
         return { pid, startTime, logPath, exitPath, gatePath, offset: 0, partial: "" };
@@ -306,17 +316,22 @@ const make = Effect.gen(function* () {
             exitCode: /^\d+\s*$/.test(receipt) ? Number(receipt.trim()) : undefined,
           };
         try {
+          // A log somebody emptied, to free the disk or start afresh, goes on from its start.
+          const emptied = (await log.stat()).size < job.offset;
+          const start = emptied ? 0 : job.offset;
           const buffer = Buffer.alloc(65_536);
-          const { bytesRead } = await log.read(buffer, 0, buffer.length, job.offset);
+          const { bytesRead } = await log.read(buffer, 0, buffer.length, start);
           const exitCode = /^\d+\s*$/.test(receipt) ? Number(receipt.trim()) : undefined;
           // Do not split a UTF-8 character between persisted offsets, on a full
           // read or a short one (a writer may be mid-character). After the job
           // exited nothing more comes, so the last read keeps every byte.
           const finished = exitCode !== undefined && bytesRead < buffer.length;
           const length = finished ? bytesRead : completeUtf8Length(buffer, bytesRead);
+          const output = ErrorLoop.withoutZeroBytes(buffer.toString("utf8", 0, length));
           return {
-            output: buffer.subarray(0, length).toString("utf8"),
-            offset: job.offset + length,
+            // The new line ends what `partial` holds from before.
+            output: emptied ? `\n${output}` : output,
+            offset: start + length,
             end: bytesRead < buffer.length,
             exitCode,
           };
@@ -334,14 +349,19 @@ const make = Effect.gen(function* () {
         if (log === undefined) return "";
         try {
           const size = (await log.stat()).size;
-          const buffer = Buffer.alloc(Math.min(size, 1_500));
+          // More than is told: the states of one progress bar can fill it many times over.
+          const buffer = Buffer.alloc(Math.min(size, 65_536));
           const { bytesRead } = await log.read(
             buffer,
             0,
             buffer.length,
             Math.max(0, size - buffer.length),
           );
-          return buffer.subarray(0, bytesRead).toString("utf8").split("\n").slice(-15).join("\n");
+          const output = ErrorLoop.redrawn(textAfterCut(buffer.subarray(0, bytesRead)));
+          return textAfterCut(Buffer.from(output).subarray(-1_500))
+            .split("\n")
+            .slice(-15)
+            .join("\n");
         } finally {
           await log.close();
         }

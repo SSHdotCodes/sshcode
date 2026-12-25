@@ -74,7 +74,7 @@ const HUB_RESTART_MAX_DELAY_MS = 30_000;
  * is still that hub, and replaces the file.
  */
 const HubStateFile = Schema.Struct({
-  pid: Schema.Int,
+  pid: Schema.Int.check(Schema.isGreaterThan(1)),
   port: Schema.Int,
   entryPath: Schema.String,
 });
@@ -249,8 +249,17 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
   const httpClient = yield* HttpClient.HttpClient;
   const environment = yield* HostProcess.Environment;
   const hostPlatform = yield* HostProcess.Platform;
-  const sdk = yield* androidSdk;
-  const hostEnvironment = deviceHostEnvironment(environment, sdk.root, hostPlatform, path);
+  let sdkRoot = (yield* androidSdk).root;
+  /** The SDK may be installed while the server runs, so only a found one is kept. */
+  const hostEnvironment = Effect.gen(function* () {
+    if (sdkRoot === null) sdkRoot = (yield* androidSdk).root;
+    return deviceHostEnvironment(environment, sdkRoot, hostPlatform, path);
+  }).pipe(
+    Effect.provideService(FileSystem.FileSystem, fs),
+    Effect.provideService(Path.Path, path),
+    Effect.provideService(HostProcess.Environment, environment),
+    Effect.provideService(HostProcess.Platform, hostPlatform),
+  );
   const startLock = yield* Semaphore.make(1);
   const runningRef = yield* Ref.make<RunningHost | null>(null);
   const restartDelayRef = yield* Ref.make(0);
@@ -420,7 +429,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
               shell: false,
               stdout: "pipe",
               stderr: "pipe",
-              env: yield* hubEnvironment(hostEnvironment).pipe(
+              env: yield* hubEnvironment(yield* hostEnvironment).pipe(
                 Effect.provideService(FileSystem.FileSystem, fs),
                 Effect.provideService(HostProcess.Platform, hostPlatform),
               ),
@@ -525,7 +534,8 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
 
   /**
    * Restart the hub when it dies under us, with the same doubling backoff the
-   * relay connector uses so a hub that crashes on boot cannot spin.
+   * relay connector uses so a hub that crashes on boot cannot spin. A restart
+   * that fails is tried again until one works or the host moves on.
    */
   const superviseHub = (hub: HubProcess, hubTool: DeviceToolPaths): Effect.Effect<void> =>
     Effect.gen(function* () {
@@ -533,24 +543,29 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       const running = yield* Ref.get(runningRef);
       if (running?.hub.child.pid !== hub.child.pid) return;
       const uptime = (yield* Clock.currentTimeMillis) - hub.startedAtMillis;
-      const delay = yield* Ref.modify(restartDelayRef, (current) => {
-        if (uptime >= HUB_RESTART_STABLE_UPTIME_MS) return [0, 0];
-        const next = current === 0 ? 1_000 : Math.min(current * 2, HUB_RESTART_MAX_DELAY_MS);
-        return [current, next];
+      if (uptime >= HUB_RESTART_STABLE_UPTIME_MS) yield* Ref.set(restartDelayRef, 0);
+      const restart = Effect.gen(function* () {
+        const delay = yield* Ref.getAndUpdate(restartDelayRef, (current) =>
+          current === 0 ? 1_000 : Math.min(current * 2, HUB_RESTART_MAX_DELAY_MS),
+        );
+        yield* Effect.logWarning("Device hub exited; restarting", {
+          pid: Number(hub.child.pid),
+          delayMs: delay,
+        });
+        yield* Effect.sleep(Duration.millis(delay));
+        yield* startLock.withPermits(1)(
+          Effect.gen(function* () {
+            const current = yield* Ref.get(runningRef);
+            if (current?.hub.child.pid !== hub.child.pid) return;
+            const replacement = yield* spawnHub(hubTool, hub.nodePath);
+            yield* Ref.set(runningRef, { ...current, hub: replacement });
+            yield* Effect.forkDetach(superviseHub(replacement, hubTool));
+          }),
+        );
       });
-      yield* Effect.logWarning("Device hub exited; restarting", {
-        pid: Number(hub.child.pid),
-        delayMs: delay,
-      });
-      yield* Effect.sleep(Duration.millis(delay));
-      yield* startLock.withPermits(1)(
-        Effect.gen(function* () {
-          const current = yield* Ref.get(runningRef);
-          if (current?.hub.child.pid !== hub.child.pid) return;
-          const replacement = yield* spawnHub(hubTool, hub.nodePath);
-          yield* Ref.set(runningRef, { ...current, hub: replacement });
-          yield* Effect.forkDetach(superviseHub(replacement, hubTool));
-        }),
+      yield* restart.pipe(
+        Effect.tapError((cause) => Effect.logWarning("Device hub did not restart", { cause })),
+        Effect.eventually,
       );
     }).pipe(
       Effect.catchCause((cause) => Effect.logWarning("Device hub supervisor failed", { cause })),
@@ -562,6 +577,32 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     const raw = yield* fs.readFileString(daemonFilePath());
     return yield* decodeDaemonFile(raw);
   });
+
+  const daemonBaseUrl = (file: typeof AgentDeviceDaemonFile.Type) =>
+    `http://127.0.0.1:${file.httpPort}`;
+
+  const daemonAnswers = (baseUrl: string) =>
+    HttpClient.withScope(httpClient)
+      .get(`${baseUrl}/health`)
+      .pipe(
+        Effect.timeout(Duration.seconds(2)),
+        Effect.flatMap((response) => response.arrayBuffer.pipe(Effect.as(response.status === 200))),
+        Effect.scoped,
+        Effect.orElseSucceed(() => false),
+      );
+
+  /** Whether the daemon behind a handed-out endpoint still runs. A slow one counts as running. */
+  const isDaemonRunning = (endpoint: DeviceHost.AgentDeviceEndpoint) =>
+    Effect.gen(function* () {
+      const file = yield* readDaemonFile().pipe(Effect.option);
+      if (Option.isSome(file)) {
+        const { pid, token } = file.value;
+        if (daemonBaseUrl(file.value) !== endpoint.baseUrl || token !== endpoint.token)
+          return false;
+        if (pid && (yield* isProcessAlive(pid))) return true;
+      }
+      return yield* daemonAnswers(endpoint.baseUrl);
+    });
 
   /**
    * agent-device auto-starts its daemon on any command. A trivial `devices`
@@ -581,7 +622,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     yield* fs.makeDirectory(stateDir, { recursive: true }).pipe(Effect.ignore);
     const existing = yield* readDaemonFile().pipe(Effect.option);
     const daemonEnvironment: NodeJS.ProcessEnv = {
-      ...hostEnvironment,
+      ...(yield* hostEnvironment),
       AGENT_DEVICE_STATE_DIR: stateDir,
       AGENT_DEVICE_DAEMON_SERVER_MODE: "http",
       // The daemon idles out after five minutes by default; the server owns
@@ -594,22 +635,12 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     const toEndpoint = (
       file: typeof AgentDeviceDaemonFile.Type,
     ): DeviceHost.AgentDeviceEndpoint => ({
-      baseUrl: `http://127.0.0.1:${file.httpPort}`,
+      baseUrl: daemonBaseUrl(file),
       token: file.token,
       entryPath: agentTool.entryPath,
     });
     if (existing._tag === "Some") {
-      const alive = yield* HttpClient.withScope(httpClient)
-        .get(`http://127.0.0.1:${existing.value.httpPort}/health`)
-        .pipe(
-          Effect.timeout(Duration.seconds(2)),
-          Effect.flatMap((response) =>
-            response.arrayBuffer.pipe(Effect.as(response.status === 200)),
-          ),
-          Effect.scoped,
-          Effect.orElseSucceed(() => false),
-        );
-      if (alive) return toEndpoint(existing.value);
+      if (yield* daemonAnswers(daemonBaseUrl(existing.value))) return toEndpoint(existing.value);
       yield* fs.remove(daemonFilePath(), { force: true }).pipe(Effect.ignore);
     }
     // There is no `daemon start`; the first command in a state dir spawns the
@@ -678,21 +709,24 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     agentTool: { readonly entryPath: string; readonly nodePath: string } | null,
   ) =>
     agentTool
-      ? runner
-          .run({
-            command: agentTool.nodePath,
-            args: [
-              agentTool.entryPath,
-              "daemon",
-              "stop",
-              "--state-dir",
-              agentDeviceStateDir(path, config.stateDir),
-            ],
-            env: { ...hostEnvironment, AGENT_DEVICE_NO_UPDATE_NOTIFIER: "1" },
-            timeout: Duration.seconds(10),
-            timeoutBehavior: "timedOutResult",
-          })
-          .pipe(Effect.ignore)
+      ? hostEnvironment.pipe(
+          Effect.flatMap((env) =>
+            runner.run({
+              command: agentTool.nodePath,
+              args: [
+                agentTool.entryPath,
+                "daemon",
+                "stop",
+                "--state-dir",
+                agentDeviceStateDir(path, config.stateDir),
+              ],
+              env: { ...env, AGENT_DEVICE_NO_UPDATE_NOTIFIER: "1" },
+              timeout: Duration.seconds(10),
+              timeoutBehavior: "timedOutResult",
+            }),
+          ),
+          Effect.ignore,
+        )
       : Effect.void;
 
   let agentToolRef: { readonly entryPath: string; readonly nodePath: string } | null = null;
@@ -706,7 +740,10 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       if (alive) return running;
       yield* Ref.set(runningRef, null);
     }
-    const nodePath = yield* resolveNodeExecutable("Local device support", hostEnvironment).pipe(
+    const nodePath = yield* resolveNodeExecutable(
+      "Local device support",
+      yield* hostEnvironment,
+    ).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
       Effect.provideService(HostProcess.Platform, hostPlatform),
@@ -779,7 +816,8 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
         DeviceHost.DeviceHostAgentReady
       > {
         const running = yield* ensureHubReady(onPhase);
-        if (running.agentDevice) return { ...toReady(running), agentDevice: running.agentDevice };
+        if (running.agentDevice && (yield* isDaemonRunning(running.agentDevice)))
+          return { ...toReady(running), agentDevice: running.agentDevice };
         const installed = yield* isAgentDeviceInstalled(config.baseDir).pipe(
           Effect.provideService(FileSystem.FileSystem, fs),
           Effect.provideService(Path.Path, path),
@@ -834,27 +872,32 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
   };
 
   const run: DeviceHost.DeviceHostReady["run"] = (command, args, options) =>
-    runner
-      .run({
-        command:
-          command === "emulator" && sdk.root
-            ? path.join(
-                sdk.root,
-                "emulator",
-                hostPlatform === "win32" ? "emulator.exe" : "emulator",
-              )
-            : command,
-        args,
-        env: hostEnvironment,
-        timeout: Duration.millis(options?.timeoutMs ?? 20_000),
-        timeoutBehavior: "timedOutResult",
-        ...(options?.stdin === undefined ? {} : { stdin: options.stdin }),
-      })
+    hostEnvironment
+      .pipe(
+        Effect.flatMap((env) =>
+          runner.run({
+            command:
+              command === "emulator" && sdkRoot
+                ? path.join(
+                    sdkRoot,
+                    "emulator",
+                    hostPlatform === "win32" ? "emulator.exe" : "emulator",
+                  )
+                : command,
+            args,
+            env,
+            timeout: Duration.millis(options?.timeoutMs ?? 20_000),
+            timeoutBehavior: "timedOutResult",
+            ...(options?.stdin === undefined ? {} : { stdin: options.stdin }),
+          }),
+        ),
+      )
       .pipe(
         Effect.map((result) => ({
           stdout: result.stdout,
           stderr: result.stderr,
-          code: Number(result.code),
+          // One stopped at its time limit has no exit code, and Number(null) is that of a success.
+          code: result.timedOut ? 124 : Number(result.code),
         })),
         Effect.catch((cause) => Effect.succeed({ stdout: "", stderr: String(cause), code: 127 })),
       );

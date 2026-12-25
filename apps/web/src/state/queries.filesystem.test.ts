@@ -28,10 +28,13 @@ vi.mock("./session", () => ({
   environmentSession: { sessionStateAtom: () => state.sessionAtom },
 }));
 vi.mock("./presentation", () => ({
-  useEnvironmentPresentation: () => ({
-    isReady: true,
-    presentation: { connection: { phase: state.phase, error: null } },
-  }),
+  useEnvironmentPresentationValue: (_id: unknown, select: (presentation: unknown) => unknown) =>
+    select({ connection: { phase: state.phase, error: null } }),
+}));
+vi.mock("../connection/catalog", () => ({ environmentCatalog: {} }));
+vi.mock("@effect/atom-react", () => ({
+  useAtomValue: (_atom: unknown, select: (catalog: unknown) => unknown) =>
+    select({ isReady: true }),
 }));
 vi.mock("./projects", () => ({
   projectEnvironment: { searchEntries: () => state.searchAtom },

@@ -5,6 +5,7 @@ import {
 } from "@t3tools/client-runtime/image-attachment-size";
 import {
   IMAGE_DIMENSIONS_HEADER_BYTES,
+  isStoredTurned,
   readImageDimensions,
 } from "@t3tools/shared/imageDimensions";
 
@@ -92,7 +93,8 @@ export async function renderPhoto(
  * Scales a PNG or JPEG whose long edge is over `IMAGE_ATTACHMENT_MAX_EDGE` down to that edge
  * in its own format. Returns null when the image fits, is another format (GIF, WebP), or the
  * native renderer fails, so the caller keeps the original bytes. Images inside the limit are
- * never re-encoded: only the header is read to decide.
+ * re-encoded only when stored on their side, since a model sees them as stored: the header
+ * decides.
  */
 export async function fitComposerImage(image: {
   readonly uri: string;
@@ -106,7 +108,11 @@ export async function fitComposerImage(image: {
     const bytes = new Uint8Array(header.length);
     for (let index = 0; index < header.length; index += 1) bytes[index] = header.charCodeAt(index);
     const dimensions = readImageDimensions(bytes);
-    if (dimensions === null || fitImageAttachmentSize(dimensions) === null) return null;
+    if (
+      dimensions === null ||
+      (!isStoredTurned(bytes) && fitImageAttachmentSize(dimensions) === null)
+    )
+      return null;
     return await renderPhoto(image.uri, mimeType === "image/png" ? "png" : "jpeg");
   } catch (error) {
     console.warn("[composer-images] could not scale an oversized image", error);

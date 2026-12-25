@@ -15,6 +15,7 @@ import {
   SETTINGS_NAV_GROUPS,
   SETTINGS_SEARCH_ITEMS,
   SETTINGS_SECTION_LABELS,
+  type SettingsPath,
   type SettingsSearchItem,
 } from "./settingsSearch";
 
@@ -91,6 +92,17 @@ describe("searchSettings", () => {
     ).toEqual(["network-access", "connections-environment"]);
   });
 
+  it("takes a question less literally when nothing has every word", () => {
+    const paths = SETTINGS_NAV_GROUPS.flatMap((group) => group.paths);
+    const search = (query: string) =>
+      searchSettingsAndSections(query, SETTINGS_SEARCH_ITEMS, paths);
+    expect(search("time format")).not.toEqual([]);
+    expect(search("how do i change the time format")).toEqual(search("time format"));
+    expect(search("where are the shorcuts")).toEqual(search("shortcuts"));
+    expect(search("notificatons")).toEqual(search("notifications"));
+    expect(search("where is the wedding plan")).toEqual([]);
+  });
+
   it("returns no results for an empty query", () => {
     expect(searchSettings("   ", ITEMS)).toEqual([]);
   });
@@ -100,6 +112,10 @@ describe("searchSettings", () => {
     expect(searchSettings("hold to quit")).toEqual([]);
     expect(searchSettings("wsl")).toEqual([]);
     expect(searchSettings("update track")).toEqual([]);
+    expect(searchSettings("menu bar status")).toEqual([]);
+    expect(searchSettings("keep awake").map((item) => item.id)).toEqual([
+      "keep-server-awake-while-agents-work",
+    ]);
   });
 
   it("finds the About update rows", () => {
@@ -182,6 +198,24 @@ describe("searchSettings", () => {
     expect(itemIds(true)).toContain("cursor-keychain-usage");
   });
 
+  it("offers what needs a second computer only when there is one, like its section", () => {
+    const itemIds = (hasSeveralComputers: boolean) =>
+      filterAvailableSettingsSearchItems({
+        hasCloudPublicConfig: false,
+        hasEnvironment: true,
+        hasProviderSettingsEnvironment: true,
+        hasMacProviderSettingsEnvironment: false,
+        canManageLocalBackend: false,
+        isWslSettingsRowVisible: false,
+        hasThreadAutoSettlement: false,
+        hasSeveralComputers,
+      })
+        .map((item) => item.id)
+        .filter((id) => id === "load-balancing" || id === "github-routing");
+    expect(itemIds(false)).toEqual([]);
+    expect(itemIds(true)).toEqual(["load-balancing", "github-routing"]);
+  });
+
   it("keeps the local toggle searchable without offering hidden host publishing controls", () => {
     const availability = {
       hasCloudPublicConfig: true,
@@ -238,6 +272,7 @@ describe("searchSettings", () => {
       "auto-settle-inactive-threads",
       "auto-settle-merged-threads",
       "days-before-auto-settle",
+      "auto-settle-keep-pull-requests",
     ]);
   });
 
@@ -249,6 +284,27 @@ describe("searchSettings", () => {
       id: "keybinding-thread.copyReference",
       to: "/settings/keybindings",
     });
+  });
+
+  it("finds a shortcut by its keys as people write them", () => {
+    const everyPage = Object.keys(SETTINGS_SECTION_LABELS) as SettingsPath[];
+    for (const [platform, queries] of [
+      ["MacIntel", ["cmd+b", "⌘B", "cmd b", "⌘ b"]],
+      ["Win32", ["ctrl+b", "Ctrl B"]],
+    ] as const) {
+      vi.stubGlobal("navigator", { platform });
+      for (const query of queries) {
+        const [first] = searchSettingsAndSections(query, SETTINGS_SEARCH_ITEMS, everyPage);
+        expect([query, first]).toMatchObject([
+          query,
+          { item: { id: "keybinding-sidebar.toggle" } },
+        ]);
+      }
+    }
+    // Keys nothing is bound to, and a key that is only a word here.
+    for (const query of ["cmd ,", "option", "c#"])
+      expect(searchSettingsAndSections(query, SETTINGS_SEARCH_ITEMS, everyPage)).toEqual([]);
+    vi.unstubAllGlobals();
   });
 
   it("ranks keybinding commands after other settings", () => {
@@ -288,7 +344,7 @@ describe("searchSettings", () => {
       hasThreadAutoSettlement: true,
     });
     expect(searchSettings("writing style", available)[0]?.id).toBe("source-control-writing-style");
-    expect(searchSettings("auto-settle", available)).toHaveLength(3);
+    expect(searchSettings("auto-settle", available)).toHaveLength(4);
   });
 });
 
@@ -403,6 +459,7 @@ describe("auto-settlement search availability", () => {
       "auto-settle-inactive-threads",
       "auto-settle-merged-threads",
       "days-before-auto-settle",
+      "auto-settle-keep-pull-requests",
     ]);
   });
 
@@ -508,6 +565,31 @@ describe("settings regroup", () => {
     expect(resolveMovedSettingsPath("/settings/general", "")).toBeNull();
   });
 });
+
+it.each([
+  ["heavy commands", "agents-heavy-slots"],
+  ["parallel tests", "agents-heavy-slots"],
+  ["how many subagents", "agents-subagents"],
+  ["shorter answers", "agents-replies"],
+  ["keep chats with a pr", "auto-settle-keep-pull-requests"],
+  ["auto archive", "auto-settle-inactive-threads"],
+  ["hide models", "providers"],
+  ["add account", "providers"],
+  ["rename provider", "providers"],
+  ["training", "providers"],
+  ["text size", "interface-font"],
+  ["enter to send", "send-shortcut"],
+  ["spellcheck", "composer-autocorrect"],
+  ["thinking", "default-harness"],
+  ["yolo", "default-permissions"],
+  ["commit message", "source-control-writing-style"],
+  ["browser login", "browser-profiles"],
+  ["use sshcode in another app", "outside-agents"],
+  ["cron", "scheduled-tasks"],
+])("finds the setting someone means by %j", (query, id) => {
+  expect(searchSettings(query).map((item) => item.id)).toContain(id);
+});
+
 describe("page results", () => {
   const allPaths = SETTINGS_NAV_GROUPS.flatMap((group) => group.paths);
 

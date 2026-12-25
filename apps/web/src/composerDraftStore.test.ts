@@ -120,7 +120,7 @@ function makeImage(input: {
 }
 
 function makeFile(id: string): ComposerFileAttachment {
-  const file = new File(["report"], "report.pdf", { type: "application/pdf" });
+  const file = new File(["report"], "report.pdf", { type: "application/pdf", lastModified: 1 });
   return {
     type: "file",
     id,
@@ -780,6 +780,18 @@ describe("composerDraftStore file attachments", () => {
       "video-mp4",
       "video-webm",
     ]);
+  });
+
+  it("attaches two versions of a file that have the same name and size", () => {
+    const store = useComposerDraftStore.getState();
+    const settings = (id: string, content: string, lastModified: number) => {
+      const file = new File([content], "settings.json", { type: "application/json", lastModified });
+      return { ...makeFile(id), name: file.name, mimeType: file.type, sizeBytes: file.size, file };
+    };
+    store.addFiles(threadRef, [settings("before", '{"size":1}', 1)]);
+    expect(store.addFiles(threadRef, [settings("after", '{"size":2}', 2)])).toEqual(["after"]);
+    // Picked once more it is the same file.
+    expect(store.addFiles(threadRef, [settings("again", '{"size":2}', 2)])).toEqual([]);
   });
 
   it("keeps the remaining file slot available after a duplicate is skipped", () => {
@@ -1913,6 +1925,27 @@ describe("composerDraftStore project draft thread mapping", () => {
     expect(file?.uploadedAttachmentId).toBeUndefined();
     expect(file?.uploadEnvironmentId).toBeUndefined();
     expect(file && composerFileNeedsReattach(file)).toBe(true);
+  });
+
+  it("asks for a file again when its new chat moves to another computer", () => {
+    const store = useComposerDraftStore.getState();
+    store.setProjectDraftThreadId(projectRef, draftId, { threadId });
+    // Picked before a restart: only the first computer still has its bytes.
+    const kept: ComposerFileAttachment = {
+      ...makeFile("file-before-restart"),
+      file: null,
+      uploadedAttachmentId: "local-environment-upload",
+      uploadEnvironmentId: TEST_ENVIRONMENT_ID,
+    };
+    store.addFiles(draftId, [kept]);
+
+    store.setDraftThreadContext(draftId, { projectRef: remoteProjectRef });
+    // The same file picked again takes its place instead of being dropped as a double.
+    const again = { ...kept, ...makeFile("file-before-restart"), id: "again" };
+    delete again.uploadedAttachmentId;
+    delete again.uploadEnvironmentId;
+    store.addFiles(draftId, [again]);
+    expect(store.getComposerDraft(draftId)?.files.map((file) => file.id)).toEqual(["again"]);
   });
 
   it("rechecks balancing when an empty draft is remapped to another project member", () => {

@@ -44,7 +44,14 @@ it("shows the page a popup asks for, and only pages of the app", async () => {
 it("follows popups as they open, change chat, lose focus and close", async () => {
   const { unmount } = await mount();
   const say = (name: string, threadId: string, focused: boolean) =>
-    receiveWindowMessage({ type: "chat-popup", name, environmentId: "env", threadId, focused });
+    receiveWindowMessage({
+      type: "chat-popup",
+      name,
+      environmentId: "env",
+      threadId,
+      focused,
+      place: { left: 0, top: 0 },
+    });
   const open = () =>
     useChatWindowsStore.getState().windows.map((w) => `${w.name}:${w.threadId}:${w.focused}`);
   say("one", "lead", true);

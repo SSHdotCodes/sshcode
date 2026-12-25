@@ -19,6 +19,7 @@ import {
   type TeamBoardSubscribeInput,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -27,6 +28,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
+import { EnvironmentRpcUnavailableError } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { threadKey } from "./entities.ts";
 import {
@@ -153,6 +155,8 @@ const harness = Effect.fn(function* (
   storage?: TeamBoardSeenStorage,
   /** More server feeds, each with its first frame. */
   extra: Partial<Record<Feed, TeamBoardSnapshot>> = {},
+  /** What the server waits for before it answers a post. */
+  answered: Effect.Effect<void, EnvironmentRpcUnavailableError> = Effect.void,
 ) {
   const calls: TeamBoardSubscribeInput[] = [];
   const posts: TeamBoardPostInput[] = [];
@@ -179,7 +183,7 @@ const harness = Effect.fn(function* (
       [WS_METHODS.teamBoardPost]: (input: TeamBoardPostInput) =>
         Effect.sync(() => {
           posts.push(input);
-        }),
+        }).pipe(Effect.andThen(answered)),
     },
   } as unknown as RpcSession;
   const supervisor = {
@@ -256,6 +260,19 @@ describe("team board view", () => {
         expect(registry.get(view.summaryAtom(ref))).toBeNull();
         expect(registry.get(view.holdsAtom(ref)).size).toBe(0);
         expect(calls).toEqual([]);
+      } finally {
+        unmount();
+      }
+    }),
+  );
+
+  it.effect("asks for a board somebody opens, also when the chat no longer lists its team", () =>
+    Effect.gen(function* () {
+      const { view, registry, calls, until } = yield* harness();
+      const unmount = registry.mount(view.detailsAtom(ref));
+      try {
+        yield* until(view.detailsAtom(ref), (value) => value !== null);
+        expect(calls).toContainEqual({ threadId: lead, details: true, delta: true });
       } finally {
         unmount();
       }
@@ -429,6 +446,24 @@ describe("team board view", () => {
     }),
   );
 
+  it.effect("keeps what another window marked as seen", () =>
+    Effect.gen(function* () {
+      const storage = memoryStorage();
+      const first = yield* harness(storage);
+      const second = yield* harness(storage);
+      const other = { ...ref, threadId: ThreadId.make("other-lead") };
+      first.registry.set(first.view.seenAtom(ref), "fx-6");
+      // Opened here too: the dot goes in this window as well.
+      second.registry.set(second.view.seenAtom(ref), "fx-6");
+      expect(second.registry.get(second.view.seenAtom(ref))).toBe("fx-6");
+      second.registry.set(second.view.seenAtom(other), "fx-9");
+      // The next start reads what both left.
+      const restarted = yield* harness(storage);
+      expect(restarted.registry.get(restarted.view.seenAtom(ref))).toBe("fx-6");
+      expect(restarted.registry.get(restarted.view.seenAtom(other))).toBe("fx-9");
+    }),
+  );
+
   it.effect("shows the chosen live repository's board and keeps the pill on the whole team", () =>
     Effect.gen(function* () {
       const repos = [
@@ -540,6 +575,82 @@ describe("team board view", () => {
     }),
   );
 
+  it.effect("still lists the push that a newer one moved off the first page", () =>
+    Effect.gen(function* () {
+      const page = (...hours: number[]): TeamBoardSnapshot => ({
+        ...fixture("summary"),
+        history: hours.map((nr) => ({
+          id: `p${nr}`,
+          startedAt: DateTime.add(now, { hours: nr }),
+          endedAt: DateTime.add(now, { hours: nr }),
+          members: ["Sol"],
+        })),
+        historyHasMore: hours.at(-1)! > 1,
+      });
+      const { view, registry, emit, setSubagents, until } = yield* harness(undefined, {
+        summary: page(4, 3),
+        "history:p3": page(2, 1),
+        "history:p4": page(3, 2),
+      });
+      setSubagents(team);
+      const list = view.historyListAtom(ref);
+      const unmount = registry.mount(list);
+      const first = yield* until(list, (value) => value.pushes.length > 0);
+      registry.set(list, first.olderCursor!);
+      yield* until(list, (value) => value.pushes.length === 4);
+      yield* emit("summary", page(5, 4));
+      const after = yield* until(list, (value) => value.pushes[0]?.id === "p5" && !value.loading);
+      expect(after.pushes.map((push) => push.id)).toEqual(["p5", "p4", "p3", "p2", "p1"]);
+      unmount();
+    }),
+  );
+
+  it.effect("keeps every past push when another one ends while older pages are shown", () =>
+    Effect.gen(function* () {
+      const pushes = Array.from({ length: 14 }, (_, index) => ({
+        id: `push-${14 - index}`,
+        startedAt: DateTime.makeUnsafe((14 - index) * 1_000),
+        endedAt: DateTime.makeUnsafe((14 - index) * 1_000),
+        members: [],
+        postCount: 1,
+        overlapCount: 0,
+      }));
+      // The computer's pages of ten, once 13 and once 14 pushes have ended.
+      const page = (ended: number, before?: string) => {
+        const kept = pushes.slice(14 - ended);
+        const from = before === undefined ? 0 : kept.findIndex(({ id }) => id === before) + 1;
+        const history = kept.slice(from, from + 10);
+        return {
+          active: false,
+          postCount: 0,
+          overlapCount: 0,
+          presence: [],
+          history,
+          ...(kept.length > from + 10 ? { historyHasMore: true } : {}),
+        } satisfies TeamBoardSnapshot;
+      };
+      const { view, registry, emit, setSubagents, until } = yield* harness(undefined, {
+        summary: page(13),
+        "history:push-4": page(13, "push-4"),
+        "history:push-5": page(14, "push-5"),
+      });
+      setSubagents(team);
+      const list = view.historyListAtom(ref);
+      const unmount = registry.mount(list);
+      try {
+        const first = yield* until(list, (value) => value.olderCursor !== null);
+        registry.set(list, first.olderCursor!);
+        yield* until(list, (value) => value.pushes.length === 13);
+        yield* emit("summary", page(14));
+        yield* until(list, (value) => value.pushes[0]?.id === "push-14");
+        for (let turn = 0; turn < 50; turn += 1) yield* Effect.yieldNow;
+        expect(registry.get(list).pushes.map(({ id }) => id)).toEqual(pushes.map(({ id }) => id));
+      } finally {
+        unmount();
+      }
+    }),
+  );
+
   it("posts to the chosen repository in the QA board", async () => {
     const source = createTeamBoardFixtureSource("repos", { postDelayMs: 0 });
     const registry = AtomRegistry.make();
@@ -570,6 +681,65 @@ describe("team board view", () => {
       );
       expect(result._tag).toBe("Success");
       expect(posts).toEqual([{ threadId: lead, text: "Merge Sol first.", decision: true }]);
+    }),
+  );
+
+  it.effect("sends another message while one is on its way, and the same one only once", () =>
+    Effect.gen(function* () {
+      const answer = yield* Deferred.make<void>();
+      const { view, registry, posts } = yield* harness(undefined, {}, Deferred.await(answer));
+      const send = (text: string, replyTo?: string) =>
+        view.post.run(registry, {
+          environmentId: home,
+          input: { threadId: lead, text, ...(replyTo === undefined ? {} : { replyTo }) },
+        });
+      const sent = [send("Stop."), send("Stop."), send("Merge Sol first."), send("Stop.", "fx-1")];
+      yield* Deferred.succeed(answer, undefined);
+      const results = yield* Effect.promise(() => Promise.all(sent));
+      expect(results.map((result) => result._tag)).toEqual(Array(4).fill("Success"));
+      expect(posts).toEqual([
+        { threadId: lead, text: "Stop." },
+        { threadId: lead, text: "Merge Sol first." },
+        { threadId: lead, text: "Stop.", replyTo: "fx-1" },
+      ]);
+    }),
+  );
+
+  it.effect("sends a message again under the id the server knows after a lost answer", () =>
+    Effect.gen(function* () {
+      let lost = true;
+      const answer = Effect.suspend(() =>
+        lost
+          ? Effect.fail(
+              new EnvironmentRpcUnavailableError({
+                environmentId: home,
+                message: "Not connected.",
+              }),
+            )
+          : Effect.void,
+      );
+      const { view, registry, posts } = yield* harness(undefined, {}, answer);
+      let pressed = 0;
+      // Both apps make a new id for every press.
+      const send = (text: string) =>
+        Effect.promise(() =>
+          view.post.run(registry, {
+            environmentId: home,
+            input: { threadId: lead, text, clientRequestId: `press-${(pressed += 1)}` },
+          }),
+        );
+      expect((yield* send("Stop."))._tag).toBe("Failure");
+      lost = false;
+      expect((yield* send("Merge Sol first."))._tag).toBe("Success");
+      expect((yield* send("Stop."))._tag).toBe("Success");
+      expect((yield* send("Stop."))._tag).toBe("Success");
+      expect(posts.map((post) => [post.text, post.clientRequestId])).toEqual([
+        ["Stop.", "press-1"],
+        ["Merge Sol first.", "press-2"],
+        ["Stop.", "press-1"],
+        // It was answered, so this is another message.
+        ["Stop.", "press-4"],
+      ]);
     }),
   );
 
@@ -759,22 +929,53 @@ describe("team board presentation", () => {
       members: ["Sol"],
     });
     const first = { ...active, history: [push("p1", 1), push("p2", 2)], historyHasMore: true };
-    expect(teamBoardHistoryList(first, [])).toEqual({
+    expect(teamBoardHistoryList(first, [], () => null)).toEqual({
       pushes: first.history,
       olderCursor: "p2",
       loading: false,
     });
-    expect(teamBoardHistoryList(first, [null])).toMatchObject({
+    expect(teamBoardHistoryList(first, ["p2"], () => null)).toMatchObject({
       olderCursor: null,
       loading: true,
     });
     const second = { ...active, history: [push("p2", 2), push("p3", 3)], historyHasMore: false };
-    expect(teamBoardHistoryList(first, [second]).pushes.map((entry) => entry.id)).toEqual([
-      "p1",
-      "p2",
-      "p3",
-    ]);
-    expect(teamBoardHistoryList(first, [second]).olderCursor).toBeNull();
+    expect(
+      teamBoardHistoryList(first, ["p2"], () => second).pushes.map((entry) => entry.id),
+    ).toEqual(["p1", "p2", "p3"]);
+    expect(teamBoardHistoryList(first, ["p2"], () => second).olderCursor).toBeNull();
+  });
+
+  it("misses no push when others end while older pages are shown or still load", () => {
+    const push = (nr: number) => ({
+      id: `p${nr}`,
+      startedAt: DateTime.add(now, { hours: nr }),
+      endedAt: DateTime.add(now, { hours: nr }),
+      members: ["Sol"],
+    });
+    /** As the server pages: two pushes at a time, the newest that ended before the one named. */
+    const page = (ended: number, before = ended + 1) => ({
+      ...active,
+      history: [before - 1, before - 2].filter((nr) => nr > 0).map(push),
+      historyHasMore: before - 2 > 1,
+    });
+    const shown = (ended: number, asked: number[], away: number[] = []) => {
+      const list = teamBoardHistoryList(
+        page(ended),
+        asked.map((nr) => `p${nr}`),
+        (cursor) => {
+          const before = Number(cursor.slice(1));
+          return away.includes(before) ? null : page(ended, before);
+        },
+      );
+      return { ...list, pushes: list.pushes.map(({ id }) => Number(id.slice(1))) };
+    };
+    expect(shown(6, [5]).pushes).toEqual([6, 5, 4, 3]);
+    // One more ended, and a whole night of them.
+    expect(shown(7, [5])).toEqual({ pushes: [7, 6, 5, 4, 3], olderCursor: "p3", loading: false });
+    expect(shown(12, [5]).pushes).toEqual([12, 11, 10, 9, 8, 7, 6, 5, 4, 3]);
+    expect(shown(12, [5, 3])).toMatchObject({ olderCursor: null, loading: false });
+    // What is known stays on screen while the page in between loads.
+    expect(shown(7, [5], [6])).toEqual({ pushes: [7, 6, 4, 3], olderCursor: null, loading: true });
   });
 
   it("replaces on complete frames and never mixes two pushes", () => {

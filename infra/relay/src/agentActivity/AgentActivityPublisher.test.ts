@@ -280,6 +280,7 @@ describe("AgentActivityPublisher", () => {
       apnsId: "apns-id",
     };
     const sentTargets: Array<string> = [];
+    const changedChats: Array<ReadonlyArray<string> | undefined> = [];
     const deliveryLookups: Array<{
       readonly environmentId: string;
       readonly environmentPublicKey: string;
@@ -338,6 +339,7 @@ describe("AgentActivityPublisher", () => {
                     sendForTarget: (input) =>
                       Effect.sync(() => {
                         sentTargets.push(input.target.device_id);
+                        changedChats.push(input.changed?.activities.map((row) => row.threadId));
                         return input.target.device_id === "device-1" ? deliveryResult : null;
                       }),
                   }),
@@ -349,6 +351,7 @@ describe("AgentActivityPublisher", () => {
       );
 
       expect(sentTargets).toEqual(["device-1", "device-2"]);
+      expect(changedChats).toEqual([["thread"], ["thread"]]);
       expect(deliveryLookups).toEqual([
         {
           environmentId: "env",

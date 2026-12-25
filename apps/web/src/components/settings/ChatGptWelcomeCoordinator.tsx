@@ -1,6 +1,8 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import { usesChatGptSharing } from "@t3tools/shared/usageLimits";
 import { useState } from "react";
+import { useKeptWhileClosing } from "../../hooks/useKeptWhileClosing";
 import { environmentPresentations } from "../../state/presentation";
 import { OpenAI } from "../Icons";
 import { Button } from "../ui/button";
@@ -28,6 +30,7 @@ function readAcknowledgedProfiles(): string[] {
 
 /** Read the verified environment snapshot, never the browser callback acknowledgment. */
 export function ChatGptWelcomeCoordinator() {
+  const privateLabel = usePrivacyLabel();
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
   const [acknowledged, setAcknowledged] = useState(readAcknowledgedProfiles);
   const profiles = [...presentations].flatMap(([environmentId, presentation]) =>
@@ -39,11 +42,19 @@ export function ChatGptWelcomeCoordinator() {
             provider.instanceId,
             provider.auth.profileId ?? provider.auth.email ?? "default",
           ]),
-          environmentLabel: presentation.entry.target.label,
+          environmentLabel: privateLabel(
+            "Computer",
+            environmentId,
+            presentation.entry.target.label,
+          ),
           providerName: provider.displayName ?? "Codex",
         })),
   );
   const next = profiles.find((profile) => !acknowledged.includes(profile.key));
+  const where = useKeptWhileClosing(
+    next !== undefined,
+    next && `${next.providerName} on ${next.environmentLabel}`,
+  );
   const dismiss = () => {
     if (!next) return;
     const updated = [...acknowledged, next.key];
@@ -69,9 +80,7 @@ export function ChatGptWelcomeCoordinator() {
             Eligible usage in SSHCode uses your ChatGPT plan. Manage your shared usage and any
             credit settings in ChatGPT.
           </DialogDescription>
-          <p className="text-xs text-muted-foreground">
-            {next?.providerName} on {next?.environmentLabel}
-          </p>
+          <p className="text-xs text-muted-foreground">{where}</p>
         </DialogHeader>
         <DialogFooter>
           <ChatGptUsageButton />

@@ -2,8 +2,10 @@ import type { EnvironmentId } from "@t3tools/contracts";
 import type { SourceControlClientDefinition } from "@t3tools/client-runtime/source-control-clients";
 import { useState } from "react";
 
+import { requestConfirmDialog } from "../../confirmDialog";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { serverEnvironment } from "../../state/server";
+import { toastCommandFailure } from "../../state/commandFailureToast";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { ProviderSettingsForm } from "./ProviderSettingsForm";
@@ -43,9 +45,18 @@ export function SourceControlHostSettings({
         input: { patch: { sourceControlHosts: { [definition.kind]: fields } } },
       });
       if (result._tag === "Success") onSaved();
+      toastCommandFailure(result, `Could not save the ${definition.label} settings`);
     } finally {
       setSaving(false);
     }
+  };
+
+  /** Nothing brings a saved secret back. */
+  const remove = async () => {
+    const message = `Remove the saved ${definition.label} settings?\nSaved keys can't be shown or brought back.`;
+    const confirmed =
+      (await requestConfirmDialog(message, { variant: "destructive" })) ?? window.confirm(message);
+    if (confirmed) await save(Object.fromEntries(Object.keys(saved ?? {}).map((key) => [key, ""])));
   };
 
   return (
@@ -68,13 +79,7 @@ export function SourceControlHostSettings({
       />
       {hasSaved ? (
         <div className="flex justify-end pt-2">
-          <Button
-            size="xs"
-            variant="outline"
-            onClick={() =>
-              void save(Object.fromEntries(Object.keys(saved ?? {}).map((key) => [key, ""])))
-            }
-          >
+          <Button size="xs" variant="outline" onClick={() => void remove()}>
             Remove
           </Button>
         </div>

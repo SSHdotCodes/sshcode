@@ -1,6 +1,7 @@
 import type { QueryPersistence } from "./queryPersistence.ts";
 import { createCommandPermissions } from "./commandPermissions.ts";
 import { followStreamInEnvironment } from "./environmentStreams.ts";
+import { afterDelay } from "./afterDelay.ts";
 export { runStreamInEnvironment, followStreamInEnvironment } from "./environmentStreams.ts";
 import {
   type ClientGuardedRpcTag,
@@ -20,6 +21,7 @@ import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import type { ConnectionAttemptError, SupervisorConnectionState } from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
+import { CONNECTION_DROPPED_MESSAGE, plainFailure } from "../errors/plainFailure.ts";
 import {
   type EnvironmentRpcInput,
   type EnvironmentRpcSuccess,
@@ -111,7 +113,10 @@ interface EnvironmentQueryAtomOptions<Input, A, E, R> extends Omit<
         readonly registry: AtomRegistry.AtomRegistry;
       }) => "always" | "stale" | "never");
   readonly idleTtlMs?: number;
+  /** How old a shown value may get. While the window is hidden, the next read waits until it shows. */
   readonly refreshIntervalMs?: number;
+  /** For a value that must still work the moment the window is shown, such as a link that expires. */
+  readonly refreshWhileHidden?: boolean;
   readonly refreshTrigger?: (target: {
     readonly environmentId: EnvironmentIdType;
     readonly input: Input;
@@ -123,7 +128,11 @@ interface EnvironmentQueryAtomOptions<Input, A, E, R> extends Omit<
 interface EnvironmentSubscriptionAtomOptions<Input, A, E, R> {
   readonly sensitiveInput?: boolean;
   readonly label: string;
-  readonly subscribe: (input: Input) => Stream.Stream<A, E, R>;
+  /** `showFailure` puts a failure on screen while the stream lives on for the next connection. */
+  readonly subscribe: (
+    input: Input,
+    showFailure: (cause: Cause.Cause<NoInfer<E>>) => Effect.Effect<void>,
+  ) => Stream.Stream<A, E, R>;
   readonly completeWhen?: (value: A) => boolean;
   readonly idleTtlMs?: number;
 }
@@ -198,6 +207,24 @@ export async function settleAtomCommandResult<A, E>(
     return AsyncResult.failure(Cause.die(defect));
   }
 }
+
+const atomsWhileHidden = new WeakMap<Atom.Atom<any>, Atom.Atom<any>>();
+
+/**
+ * Names the atom that a view which stays mounted off the screen holds instead of `atom`: one
+ * that keeps the same value, but asks its server for no work that only matters on screen.
+ */
+export function setAtomWhileHidden<A extends Atom.Atom<unknown>>(
+  atom: A,
+  whileHidden: Atom.Atom<unknown>,
+): A {
+  atomsWhileHidden.set(atom, whileHidden);
+  return atom;
+}
+
+/** The atom to hold instead of `atom` while its view is hidden; often `atom` itself. */
+export const atomWhileHidden = <A>(atom: Atom.Atom<A>): Atom.Atom<unknown> =>
+  atomsWhileHidden.get(atom) ?? atom;
 
 export function createAtomCommandScheduler(): AtomCommandScheduler {
   const registryStates = new WeakMap<AtomRegistry.AtomRegistry, AtomCommandSchedulerState>();
@@ -371,9 +398,7 @@ export function isAtomCommandInterrupted(result: AtomCommandResult<unknown, unkn
 export function squashAtomCommandFailure(result: {
   readonly cause: Cause.Cause<unknown>;
 }): unknown {
-  const squashed = Cause.squash(result.cause);
-  // A server `Effect.die("text")` decodes over RPC as a bare string; callers read `Error`s.
-  return typeof squashed === "string" ? new Error(squashed) : squashed;
+  return plainFailure(Cause.squash(result.cause));
 }
 
 export async function settleAsyncResult<A, E>(
@@ -528,45 +553,85 @@ function runInEnvironment<A, E, R>(
  * `Atom.makeRefreshOnSignal` subscribes to the signal, so a query that outlives its view on an
  * idle TTL still re-runs on every change. Reading the signal as a dependency instead lets the
  * registry re-run a mounted query right away and only mark an idle one stale, which then
- * refreshes on its next read.
+ * refreshes on its next read. A change starts a running read over once; further ones wait for
+ * its answer and then read again, so changes that come faster than answers still show some.
+ *
+ * A feed counts by what it holds. Its first item and the one after a reconnect often only repeat
+ * what the running read sees anyway, and must not start it over.
  */
 const refreshOnSignalWhileRead =
-  <V>(signal: Atom.Atom<unknown>, isFinal: (value: V) => boolean) =>
+  <V extends AsyncResult.AsyncResult<unknown, unknown>>(
+    signal: Atom.Atom<unknown>,
+    isFinal: (value: V) => boolean,
+  ) =>
   <A extends V>(self: Atom.Atom<A>): Atom.Atom<A> => {
-    // The signal value each registry's data was read under. Held outside the node because the
-    // registry can sweep this node while `self` keeps the data, and the rebuilt node must still
-    // see a change it missed.
-    const readUnder = new WeakMap<AtomRegistry.AtomRegistry, unknown>();
+    // What each registry's data was read under. Held outside the node because the registry can
+    // sweep this node while `self` keeps the data, and the rebuilt node must still see a change
+    // it missed.
+    const reads = new WeakMap<
+      AtomRegistry.AtomRegistry,
+      { under: Option.Option<unknown>; startedOver: boolean; owed: boolean }
+    >();
     return Atom.transform(
       self,
       (get) => {
-        const current = get(signal);
-        get.subscribe(self, (value) => get.setSelf(value));
+        const source = get(signal);
+        const under = AsyncResult.isAsyncResult(source)
+          ? AsyncResult.value(source)
+          : Option.some(source);
+        const read = reads.get(get.registry) ?? { under, startedOver: false, owed: false };
+        reads.set(get.registry, read);
+        const refreshIf = (changed: boolean, value: A) => {
+          if (!value.waiting) read.startedOver = false;
+          const due = changed && !isFinal(value);
+          read.owed = due && read.startedOver;
+          if (!due || read.owed) return;
+          read.startedOver = value.waiting;
+          get.refresh(self);
+        };
+        let open = true;
+        get.addFinalizer(() => {
+          open = false;
+        });
+        get.subscribe(self, (value) => {
+          get.setSelf(value);
+          // Showing the answer can close or rebuild this node; the next one pays what is owed.
+          if (open && !value.waiting) refreshIf(read.owed, value);
+        });
         // Upstream #49750 skipped this refresh when the query's cache had been dropped, and gave
         // the wrappers a zero idle TTL. Both broke file metadata here: a path invalidated while
         // off screen came back stale (fileMetadata.test.ts), so SSHCode keeps the old behavior.
+        const current = get.once(self);
         const changed =
-          readUnder.has(get.registry) && !Object.is(readUnder.get(get.registry), current);
-        readUnder.set(get.registry, current);
-        if (changed && !isFinal(get.once(self))) get.refresh(self);
+          Option.isSome(under) &&
+          (Option.isSome(read.under)
+            ? !Object.is(read.under.value, under.value)
+            : !current.waiting);
+        if (Option.isSome(under)) read.under = under;
+        refreshIf(read.owed || changed, current);
         return get.once(self);
       },
       { initialValueTarget: self },
     );
   };
 
-/** `Atom.withRefresh`, except the timer stops once the value is final. */
+/**
+ * `Atom.withRefresh`, except the timer stops once the value is final and rests while hidden. It
+ * starts when an answer is in, so one that takes longer than the interval is not asked for again.
+ */
 const refreshEveryUntilFinal =
-  <V>(intervalMs: number, isFinal: (value: V) => boolean) =>
+  <V extends AsyncResult.AsyncResult<unknown, unknown>>(
+    intervalMs: number,
+    isFinal: (value: V) => boolean,
+    whileHidden: boolean,
+  ) =>
   <A extends V>(self: Atom.Atom<A>): Atom.Atom<A> =>
     Atom.transform(
       self,
       (get) => {
         const value = get(self);
-        if (!isFinal(value)) {
-          // @effect-diagnostics-next-line globalTimers:off - Mirrors `Atom.withRefresh`, outside an Effect runtime.
-          const handle = setTimeout(() => get.refresh(self), intervalMs);
-          get.addFinalizer(() => clearTimeout(handle));
+        if (!value.waiting && !isFinal(value)) {
+          get.addFinalizer(afterDelay(intervalMs, () => get.refresh(self), { whileHidden }));
         }
         return value;
       },
@@ -698,8 +763,12 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
         }
         const activeTracker = tracker;
         const registry = get.registry;
+        let emitted = false;
         const emit = (value: A) =>
-          Effect.sync(() => get.setSelf(AsyncResult.success(value, { waiting: true }))).pipe(
+          Effect.sync(() => {
+            emitted = true;
+            get.setSelf(AsyncResult.success(value, { waiting: true }));
+          }).pipe(
             // A value set while the atom builds wins over the build's own
             // result, so a query that then settled synchronously would stay
             // waiting forever. Suspend on a promise (`yieldNow` is drained
@@ -782,9 +851,7 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
               return Effect.fail(
                 new EnvironmentRpcUnavailableError({
                   environmentId: target.environmentId,
-                  message: `Environment ${target.environmentId} is ${
-                    connectionState.phase === "available" ? "not connected" : connectionState.phase
-                  }.`,
+                  message: "This computer is not connected.",
                 }),
               );
           }
@@ -808,7 +875,21 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
               ),
             ),
           );
-        if (!options.persistence) return execute();
+        // A failed build falls back to the value from before it. One that already showed a newer
+        // value sets the failure itself, on top of what is on screen, and then stays open.
+        const keepEmitted = <E2, R2>(read: Effect.Effect<A, E2, R2>) =>
+          Effect.catchCause(read, (cause) =>
+            emitted
+              ? Effect.sync(() =>
+                  get.setSelf(
+                    AsyncResult.failureWithPrevious(cause, {
+                      previous: get.self<AsyncResult.AsyncResult<A, E2>>(),
+                    }),
+                  ),
+                ).pipe(Effect.andThen(Effect.never))
+              : Effect.failCause(cause),
+          );
+        if (!options.persistence) return execute().pipe(keepEmitted);
         const persistence = options.persistence;
         const cacheKey = JSON.stringify([options.label, target.input]);
         const previous = Option.flatMap(self, AsyncResult.value);
@@ -826,7 +907,7 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
           return yield* execute().pipe(
             Effect.tap((value) => persistence.save(target.environmentId, cacheKey, value)),
           );
-        });
+        }).pipe(keepEmitted);
       })
       .pipe(
         (source) => (options.revalidateOnRemount ? Atom.setIdleTTL(source, idleTtlMs) : source),
@@ -841,7 +922,13 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
     const intervalQuery =
       options.refreshIntervalMs === undefined
         ? queryAtom
-        : queryAtom.pipe(refreshEveryUntilFinal(options.refreshIntervalMs, isFinal));
+        : queryAtom.pipe(
+            refreshEveryUntilFinal(
+              options.refreshIntervalMs,
+              isFinal,
+              options.refreshWhileHidden === true,
+            ),
+          );
     const refreshTrigger = options.refreshTrigger?.(target);
     const triggeredQuery = (
       refreshTrigger === undefined
@@ -900,11 +987,20 @@ export function createEnvironmentSubscriptionAtomFamily<R, ER, Input, A, E>(
   const family = Atom.family((key: string) => {
     const target = parseEnvironmentRpcKey<Input>(key);
     return runtime
-      .atom(
-        followStreamInEnvironment(target.environmentId, options.subscribe(target.input)).pipe(
-          options.completeWhen ? Stream.takeUntil(options.completeWhen) : (stream) => stream,
-        ),
-      )
+      .atom((get) => {
+        const showFailure = (cause: Cause.Cause<E>) =>
+          Effect.sync(() =>
+            get.setSelf(
+              AsyncResult.failureWithPrevious(cause, {
+                previous: get.self<AsyncResult.AsyncResult<A, E>>(),
+              }),
+            ),
+          );
+        return followStreamInEnvironment(
+          target.environmentId,
+          options.subscribe(target.input, showFailure),
+        ).pipe(options.completeWhen ? Stream.takeUntil(options.completeWhen) : (stream) => stream);
+      })
       .pipe(
         Atom.setIdleTTL(options.idleTtlMs ?? 5 * 60_000),
         Atom.withLabel(
@@ -916,6 +1012,45 @@ export function createEnvironmentSubscriptionAtomFamily<R, ER, Input, A, E>(
   });
   return (target: { readonly environmentId: EnvironmentIdType; readonly input: Input }) =>
     family(environmentRpcKey(target));
+}
+
+/**
+ * A request whose connection drops ends as interrupted, like one its caller gave up on, and
+ * callers say nothing about those. Once the connection it ran on is gone, it is a failure.
+ */
+export function failWhenConnectionDrops<A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<
+  A,
+  E | EnvironmentRpcUnavailableError,
+  R | EnvironmentSupervisor.EnvironmentSupervisor
+> {
+  return Effect.gen(function* () {
+    const { session, target } = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+    const before = Option.getOrUndefined(yield* SubscriptionRef.get(session));
+    return yield* Effect.catchCause(
+      effect,
+      (cause): Effect.Effect<never, E | EnvironmentRpcUnavailableError> => {
+        if (before === undefined || !Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause);
+        return SubscriptionRef.changes(session).pipe(
+          Stream.filter((current) => Option.getOrUndefined(current) !== before),
+          Stream.runHead,
+          // The request can end a moment before its session is taken down.
+          Effect.timeoutOption("1 second"),
+          Effect.flatMap((gone): Effect.Effect<never, E | EnvironmentRpcUnavailableError> =>
+            Option.isNone(gone)
+              ? Effect.failCause(cause)
+              : Effect.fail(
+                  new EnvironmentRpcUnavailableError({
+                    environmentId: target.environmentId,
+                    message: CONNECTION_DROPPED_MESSAGE,
+                  }),
+                ),
+          ),
+        );
+      },
+    );
+  });
 }
 
 export function createEnvironmentCommand<R, ER, Input, A, E>(
@@ -934,7 +1069,7 @@ export function createEnvironmentCommand<R, ER, Input, A, E>(
     execute: (target, registry) =>
       runInEnvironment(
         target.environmentId,
-        options.execute(target.input, registry, target.environmentId),
+        failWhenConnectionDrops(options.execute(target.input, registry, target.environmentId)),
       ),
   });
 }
@@ -1010,6 +1145,31 @@ export function createEnvironmentRpcQueryAtomFamily<
   });
 }
 
+/**
+ * Keeps a feed alive over a crash on the computer's side, which is also how an older one answers
+ * a feed it does not know yet: the failure shows, and the next connection asks again.
+ */
+const askAgainOnNextConnection = <A, E, R>(
+  feed: Stream.Stream<A, E, R>,
+  showFailure: (cause: Cause.Cause<E>) => Effect.Effect<void>,
+): Stream.Stream<A, E, R | EnvironmentSupervisor.EnvironmentSupervisor> =>
+  Stream.catchCause(feed, (cause) =>
+    Cause.hasInterrupts(cause)
+      ? Stream.failCause(cause)
+      : Stream.unwrap(
+          Effect.gen(function* () {
+            const { session } = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+            const failed = Option.getOrNull(yield* SubscriptionRef.get(session));
+            yield* showFailure(cause);
+            yield* SubscriptionRef.changes(session).pipe(
+              Stream.filter((next) => Option.isSome(next) && next.value !== failed),
+              Stream.runHead,
+            );
+            return askAgainOnNextConnection(feed, showFailure);
+          }),
+        ),
+  );
+
 export function createEnvironmentRpcSubscriptionAtomFamily<
   R,
   ER,
@@ -1040,7 +1200,10 @@ export function createEnvironmentRpcSubscriptionAtomFamily<
     label: options.label,
     ...(options.completeWhen === undefined ? {} : { completeWhen: options.completeWhen }),
     ...(options.idleTtlMs === undefined ? {} : { idleTtlMs: options.idleTtlMs }),
-    subscribe: (input: EnvironmentRpcInput<TTag>) => {
+    subscribe: (
+      input: EnvironmentRpcInput<TTag>,
+      showFailure: (cause: Cause.Cause<EnvironmentRpcStreamFailure<TTag>>) => Effect.Effect<void>,
+    ) => {
       const stream = options.resubscribeOnWakeup
         ? Stream.unwrap(
             Effect.serviceOption(ConnectionWakeups.ConnectionWakeups).pipe(
@@ -1059,14 +1222,16 @@ export function createEnvironmentRpcSubscriptionAtomFamily<
               ),
             ),
           )
-        : subscribe(options.tag, input);
+        : // Passed on, a refusal would end the feed for good, also for every later connection.
+          subscribe(options.tag, input, { onExpectedFailure: showFailure });
+      const feed = askAgainOnNextConnection(stream, showFailure);
       return options.transform === undefined
-        ? (stream as Stream.Stream<
+        ? (feed as Stream.Stream<
             B,
             EnvironmentRpcStreamFailure<TTag>,
             EnvironmentSupervisor.EnvironmentSupervisor | R
           >)
-        : options.transform(stream);
+        : options.transform(feed);
     },
   });
 }

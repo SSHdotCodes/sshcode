@@ -31,8 +31,8 @@ export function SettingsBreadcrumb({ pathname }: { pathname: string }) {
           <WorkspaceBreadcrumbSeparator />
         </>
       ) : null}
-      <WorkspaceBreadcrumbItem current className="truncate">
-        {sectionLabel ?? "Settings"}
+      <WorkspaceBreadcrumbItem current>
+        <h1 className="truncate">{sectionLabel ?? "Settings"}</h1>
       </WorkspaceBreadcrumbItem>
     </WorkspaceBreadcrumb>
   );

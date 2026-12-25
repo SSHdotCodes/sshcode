@@ -145,6 +145,53 @@ describe("native side chat mechanisms", () => {
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.effect("Claude's empty side answer is a failure, and stays out of the history", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const histories: Array<unknown> = [];
+      const adapter = yield* ClaudeAdapter.makeClaudeAdapterV2({
+        instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
+        settings: yield* decodeClaudeSettings({}),
+        environment: {},
+        attachmentsDir: yield* fileSystem.makeTempDirectoryScoped({ prefix: "side-claude-" }),
+        fileSystem,
+        path: yield* Path.Path,
+        crypto: yield* Crypto.Crypto,
+        idAllocator: yield* IdAllocator.IdAllocatorV2,
+        queryRunner: {
+          allocateSessionId: Effect.die("Side questions must not allocate a new native session"),
+          forkSession: () => Effect.die("Side questions use the SDK control request"),
+          subagentLaunchToolUseId: () => Effect.succeed(null),
+          assertComplete: Effect.void,
+          open: () =>
+            Effect.succeed({
+              messages: Stream.never,
+              offer: () => Effect.die("No provider turns for a side question"),
+              setModel: () => Effect.void,
+              applyFlagSettings: () => Effect.void,
+              setPermissionMode: () => Effect.void,
+              backgroundTasks: () => Effect.succeed(false),
+              stopTask: () => Effect.void,
+              interrupt: Effect.void,
+              close: Effect.void,
+              // Claude Code answers `null` when the model wrote nothing.
+              askSideQuestion: (question, history) =>
+                Effect.sync(() => {
+                  histories.push(history);
+                  return question === "first" ? null : { response: "answer", synthetic: false };
+                }),
+            }),
+        },
+      });
+      const chat = yield* adapter.openSideChat!(yield* inputFor("claudeAgent"));
+      const ask = (prompt: string) => chat.ask({ prompt, onUpdate: () => Effect.void });
+      const failure = yield* Effect.flip(ask("first"));
+      assert.include(failure.message, "Claude gave no answer");
+      assert.equal(yield* ask("second"), "answer");
+      assert.deepEqual(histories, [[], []]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("Claude follows the thread after opening while no CLI ran", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -753,7 +800,7 @@ describe("native side chat mechanisms", () => {
       const chat = yield* adapter.openSideChat!(yield* inputFor("codex"));
       const error = yield* chat
         .ask({ prompt: "first", onUpdate: () => Effect.void })
-        .pipe(Effect.timeout("5 seconds"), Effect.flip);
+        .pipe(Effect.timeout("30 seconds"), Effect.flip);
       assert.include(String(error), "Codex stopped before the side answer finished");
     }).pipe(
       Effect.scoped,

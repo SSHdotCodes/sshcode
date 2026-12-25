@@ -1,0 +1,267 @@
+import { describe, expect, it } from "@effect/vitest";
+
+import {
+  hideSecretsFromReaders,
+  isSecretField,
+  sanitizeDiagnosticText,
+  sanitizeProcessCommand,
+  titleFromText,
+} from "./secretText.ts";
+
+const secret = "madeUp0123456789abcdefABCDEF";
+
+describe("titleFromText", () => {
+  it("leaves out an emoji that the cut would go through", () => {
+    const text = `${"a".repeat(79)}🎉 done`;
+    expect(titleFromText(text, 80)).toBe("a".repeat(79));
+    expect(titleFromText(text, 81)).toBe(`${"a".repeat(79)}🎉`);
+  });
+});
+
+describe("hideSecretsFromReaders", () => {
+  it("hides keys and passwords in prose, output and patches", () => {
+    for (const text of [
+      `Use ghp_${secret} for the release`,
+      `HOME=/home/me\nOPENAI_API_KEY=${secret}\nDEBUG=1`,
+      `The app connects to postgres://me:${secret}@db/app`,
+      `docker login -u me -p ${secret} registry`,
+      `curl -H "Authorization: Bearer ${secret}" https://a.b`,
+      `+API_KEY=${secret}\n-API_KEY=old${secret}`,
+      `+  password: ${secret}\n+  port: 5432`,
+      `{"access_token":"${secret}","expires_in":3600}`,
+    ]) {
+      expect(hideSecretsFromReaders(text), text).not.toContain(secret);
+    }
+  });
+
+  it("hides the password of a command written as code in a message, or right behind a mark", () => {
+    for (const [before, after] of [
+      ["Then run `", "`, please."],
+      ["x=$(", " && true)"],
+      ["cd a&&", " "],
+      ["!", " "],
+      ["C:\\>", " "],
+      ['["ls", "', '", "pwd"]'],
+    ]) {
+      const shown = hideSecretsFromReaders(`${before}docker login -u me -p ${secret}${after}`);
+      expect(shown).toBe(`${before}docker login -u me -p [REDACTED]${after}`);
+      expect(hideSecretsFromReaders(shown)).toBe(shown);
+    }
+    for (const text of [
+      "Use `docker login` and then `-p foo`, or `ssh -p 2222 host`.",
+      "The `mysql` -p option asks; $(docker port web) and (docker -p flag) do not.",
+    ]) {
+      expect(hideSecretsFromReaders(text)).toBe(text);
+    }
+  });
+
+  it("hides them in settings files and in what programs print", () => {
+    for (const text of [
+      `<server><username>me</username><password>${secret}</password></server>`,
+      `<key>OPENAI_API_KEY</key>\n<string>${secret}</string>`,
+      `<add key="ApiKey" value="${secret}" />`,
+      `- name: DB_PASSWORD\n  value: ${secret}\n- name: PORT\n  value: 80`,
+      `{"name":"DB_PASSWORD","value":"${secret}"}`,
+      `{"value":"${secret}","name":"DB_PASSWORD"}`,
+      `Server=h;Uid=sa;Pwd=${secret};`,
+      `'password' => '${secret}',`,
+      `define('DB_PASSWORD', '${secret}');`,
+      `password := "${secret}"`,
+      `let apiKey: String = "${secret}"`,
+      `variable "db_password" { default = "${secret}" }`,
+      `ENV API_KEY ${secret}`,
+      `Key         Value\n---         -----\npassword    ${secret}\nusername    me`,
+      `| DB_PASSWORD | ${secret} |`,
+      `A=1\0API_KEY=${secret}\0B=2`,
+      `The password is ${secret}.`,
+      `ValueError: invalid api key '${secret}'`,
+      `me:$6$saltsalt$${secret}:19000:0:99999:7:::`,
+      `apiVersion: v1\ndata:\n  password: c2VjcmV0LW1hZGUtdXA=\nkind: Secret`,
+    ]) {
+      for (const hide of [hideSecretsFromReaders, sanitizeDiagnosticText]) {
+        const shown = hide(text);
+        expect(shown, text).toContain("[REDACTED]");
+        expect(shown).not.toContain(secret);
+        expect(shown).not.toContain("c2VjcmV0");
+      }
+    }
+    for (const text of [
+      `{"name":"react-token-list","value":"18.2.0abc"}`,
+      `- name: NODE_ENV\n  value: production1`,
+      `<key>CFBundleVersion</key><string>1.2.3beta45</string>`,
+      `password    username    created`,
+      `db-password   Opaque   1   3d`,
+      `jsonwebtoken   9.0.2-beta1`,
+      `| token | The token of the user |`,
+      `The token is expired, and the password is at least 12 characters`,
+      `Unexpected token 'const' at line 12`,
+      `const token: Token = await x()`,
+      `token => decode64(token)`,
+      `setItem("token", "expired")`,
+      `ENV NODE_VERSION 20.1.0abc`,
+      `s/$1$2/abcdefghijklmnopqrstuvwxyz0123/`,
+    ]) {
+      expect(sanitizeDiagnosticText(text)).toBe(text);
+      expect(hideSecretsFromReaders(text)).toBe(text);
+    }
+  });
+
+  it("hides them in JSON, lists of words, quoted commands and joined lines", () => {
+    const json = (value: unknown) => JSON.stringify(value);
+    const command = `docker login -u me -p ${secret} registry`;
+    const words = command.split(" ");
+    const [program, ...args] = words;
+    const shapes = [
+      json({ command, description: "x" }),
+      json({ a: json({ command, b: json({ command }) }) }),
+      json({ stdout: `A=1\nAPI_KEY=${secret}\nB="2"\n` }),
+      json(words),
+      json({ command: program, args }),
+      JSON.stringify(words, null, 2),
+      `spawnargs: [ ${words.map((word) => `'${word}'`).join(", ")} ]`,
+      `/bin/bash -lc "tool --password ${secret}"`,
+      `/bin/bash -lc 'python -c "connect({'\\''password'\\'': '\\''${secret}'\\''})"'`,
+      `bash -c "cat > c.toml <<EOF\napi_key = \\"${secret}\\"\nEOF\nexport API_KEY=\\"${secret}\\""`,
+      `ssh me@host "cat > .env <<EOF\nAPI_KEY=\\"${secret}\\"\nEOF"`,
+      `docker login \\\n  -u me \\\n  -p ${secret} registry`,
+      `x:\n\t@${command}`,
+      `<code>${command}</code>`,
+      `+RUN ${command}\n-${command}`,
+    ];
+    for (const shape of shapes) {
+      for (const hide of [hideSecretsFromReaders, sanitizeDiagnosticText, sanitizeProcessCommand]) {
+        const shown = hide(shape);
+        expect(shown, shape).not.toContain(secret);
+        expect(shown).toContain("[REDACTED]");
+        if (/^[[{]/.test(shape)) expect(() => JSON.parse(shown)).not.toThrow();
+      }
+      expect(hideSecretsFromReaders(shape).split("\n")).toHaveLength(shape.split("\n").length);
+    }
+    const harmless = json({
+      a: json({ command: 'docker run -p 80:80 "web"', args: ["-rn", "password=", "src"] }),
+    });
+    expect(sanitizeDiagnosticText(harmless)).toBe(harmless);
+  });
+
+  it("reads any text to its end, however its quotes are nested or left open", () => {
+    // Each of these once ran out of stack, or took seconds.
+    for (const text of [
+      `é"${`"'\\''docker login`.repeat(2_000)}`,
+      `mysql ${'\\"'.repeat(30_000)}`,
+      `mysql ${"'".repeat(30_000)}'\\''`,
+    ]) {
+      for (const hide of [hideSecretsFromReaders, sanitizeDiagnosticText, sanitizeProcessCommand]) {
+        expect(hide(`${text} docker login -p ${secret}`).length).toBeGreaterThan(100);
+      }
+    }
+  });
+
+  it("stays linear on long repeated flags, settings, and assignments", () => {
+    const start = performance.now();
+    const cases: ReadonlyArray<readonly [string, (text: string) => string]> = [
+      [`aws ssm ${"--value a ".repeat(10_000)}--secret-string ${secret}`, hideSecretsFromReaders],
+      [`aws ssm ${"--value a ".repeat(10_000)}--secret-string ${secret}`, sanitizeProcessCommand],
+      [`${"password:".repeat(25_000)} password: ${secret}`, hideSecretsFromReaders],
+      [`${"token=".repeat(10_000)} API_KEY=${secret}`, hideSecretsFromReaders],
+      [`${"secret=id=".repeat(10_000)} API_KEY=${secret}`, sanitizeDiagnosticText],
+    ];
+    for (const [text, hide] of cases) {
+      const shown = hide(text);
+      expect(shown).not.toContain(secret);
+      expect(shown).toContain("[REDACTED]");
+    }
+    expect(performance.now() - start).toBeLessThan(1_000);
+  });
+
+  it("keeps shell redirections after sensitive flags so here-string secrets are hidden", () => {
+    for (const hide of [hideSecretsFromReaders, sanitizeDiagnosticText, sanitizeProcessCommand]) {
+      const shown = hide(`gh auth login --with-token <<< ${secret}`);
+      expect(shown).toBe("gh auth login --with-token <<< [REDACTED]");
+      expect(shown).not.toContain(secret);
+    }
+    expect(sanitizeProcessCommand("gh auth login --with-token < token.txt")).toBe(
+      "gh auth login --with-token < token.txt",
+    );
+  });
+
+  it("keeps IPv6 URLs, Discord webhook IDs, and commands after prose words, and hides standalone hashes", () => {
+    for (const text of [
+      "http://[::1]:3000/@vite/client",
+      "http://[2001:db8::1]:8080/packages/@scope/pkg",
+      "Use https and run ls -a src/index.ts",
+      "Fix http server then cp -a dist/ out/",
+      "Start mongo and mkdir -p /data/db",
+      "Connect to mongo via ssh -p 2222 box",
+      "On the fly, run ssh -t host",
+    ]) {
+      expect(hideSecretsFromReaders(text), text).toBe(text);
+      expect(sanitizeDiagnosticText(text), text).toBe(text);
+    }
+    expect(
+      sanitizeDiagnosticText(`https://discord.com/api/webhooks/123456789012345678/${secret}`),
+    ).toBe("https://discord.com/api/webhooks/123456789012345678/[REDACTED]");
+    expect(sanitizeDiagnosticText(`$2b$10$abcdefghijklmnopqrstuu${secret}`)).toBe("[REDACTED]");
+  });
+
+  it("does not drop secret-argument context on URL paths or subcommands", () => {
+    for (const command of [
+      `curl https://api.example.com/ping -u admin:${secret}`,
+      `curl https://api.example.com/diff -u admin:${secret}`,
+      `curl https://api.example.com/mongo -u admin:${secret}`,
+      `redis-cli ping -a ${secret}`,
+      `fly ssh console -t ${secret}`,
+      `mysql go -p${secret}`,
+    ]) {
+      for (const hide of [hideSecretsFromReaders, sanitizeDiagnosticText, sanitizeProcessCommand]) {
+        const shown = hide(command);
+        expect(shown, command).not.toContain(secret);
+        expect(shown, command).toContain("[REDACTED]");
+      }
+    }
+  });
+
+  it("leaves source code as it is", () => {
+    for (const text of [
+      `<Input type="password" password={password} token={token} />`,
+      `const token = await readToken(session.token);`,
+      `headers: { authorization: authorization, cookie: cookie },`,
+      `readonly authorization: string | undefined;`,
+      `const kind = mode === "qr" ? "token" : "password-less";`,
+      "`${origin}/ws?protocol=2&wsTicket=${ticket}`",
+      `app.post("/api/hooks/:hookId/:token", handler);`,
+      `import { token } from "./token.ts";`,
+      `{ "password": "At least 12 characters" }`,
+      `if (!password) throw new Error("password: required");`,
+      `docker run -p 5432:5432 postgres`,
+    ]) {
+      expect(hideSecretsFromReaders(text)).toBe(text);
+    }
+  });
+
+  it("keeps every line of a patch, also where a private key goes", () => {
+    const patch = [
+      "@@ -0,0 +1,5 @@",
+      "+const key = `",
+      "+-----BEGIN PRIVATE KEY-----",
+      `+${secret}`,
+      `+${secret}`,
+      "+-----END PRIVATE KEY-----",
+      "+`;",
+      ' TOKEN="first',
+      ' second"',
+    ].join("\n");
+    const shown = hideSecretsFromReaders(patch);
+    expect(shown).not.toContain(secret);
+    expect(shown.split("\n").map((line) => line[0])).toEqual(
+      patch.split("\n").map((line) => line[0]),
+    );
+  });
+});
+
+it("knows a field that holds a secret by its name", () => {
+  expect(isSecretField("password", "x1")).toBe(true);
+  expect(isSecretField("GH_TOKEN", "x1")).toBe(true);
+  expect(isSecretField("max_tokens", "4096")).toBe(false);
+  expect(isSecretField("password", "true")).toBe(false);
+  expect(isSecretField("path", "/a/token.ts")).toBe(false);
+});

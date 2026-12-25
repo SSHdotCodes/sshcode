@@ -7,7 +7,7 @@
  * a guide opened beside a new thread picks up at the same stop. Not persisted: a reload forgets
  * both, and the guide is still there when the reader comes back.
  */
-import type { EnvironmentId, PullRequestRef } from "@t3tools/contracts";
+import type { EnvironmentId, PullRequestRef, PullRequestReviewGuide } from "@t3tools/contracts";
 import { create } from "zustand";
 
 import { pullRequestReviewKey } from "../pullRequestReviewStore";
@@ -23,7 +23,7 @@ export interface GuideRunWatch {
   readonly since: number;
 }
 
-/** Where a reader is in one guide, kept per guide head so any panel showing it agrees. */
+/** Where a reader is in one guide, kept per written guide so any panel showing it agrees. */
 export interface GuideProgress {
   readonly position: number;
   /** Stops the reader has moved on from, which the rail checks off. */
@@ -76,9 +76,12 @@ export const useGuideRunStore = create<GuideRunStoreState>()((set) => ({
   requestOpen: (openRequestKey) => set({ openRequestKey }),
 }));
 
-/** One guide's progress: a new head is a new tour, since its stops are not the ones read. */
-export function guideProgressKey(runKey: string, headSha: string): string {
-  return `${runKey}:${headSha}`;
+/** One guide's progress: one written again is a new tour, since its stops are not the ones read. */
+export function guideProgressKey(
+  runKey: string,
+  guide: Pick<PullRequestReviewGuide, "headSha" | "generatedAt">,
+): string {
+  return `${runKey}:${guide.headSha}:${guide.generatedAt}`;
 }
 
 export function useGuideProgress(key: string): GuideProgress {

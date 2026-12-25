@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useMemo, useState } from "react";
 import { CommandId, type EnvironmentId, type ThreadId } from "@t3tools/contracts";
 import {
@@ -7,11 +8,13 @@ import {
   remoteLinkPeerName,
   threadLinkEntryById,
 } from "@t3tools/client-runtime/thread-links";
+import { useClientSettings } from "~/hooks/useSettings";
 import { randomUUID } from "~/lib/utils";
 import { toastCommandFailure } from "~/state/commandFailureToast";
 import { useServerConfigs, useThreadShell } from "~/state/entities";
 import { serverEnvironment } from "~/state/server";
 import { useAtomCommand } from "~/state/use-atom-command";
+import { formatDayAwareTimestamp } from "~/timestampFormat";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -80,12 +83,18 @@ export function RemoteLinkSettingsDialog({
     [linkId, thread],
   );
   const remote = entry?.kind === "remote" ? entry.remote : undefined;
+  const privateLabel = usePrivacyLabel();
+  const peerName =
+    remote === undefined
+      ? "the other computer"
+      : privateLabel("Chat", linkId ?? "", remoteLinkPeerName(remote));
   const remoteCommand = useAtomCommand(serverEnvironment.threadLinksRemote);
   const unlinkCommand = useAtomCommand(serverEnvironment.threadLinksCommand);
   const [busy, setBusy] = useState(false);
   const [confirmWriting, setConfirmWriting] = useState(false);
   const canWrite =
     useServerConfigs().get(environmentId)?.environment.capabilities.threadLinksWrite === true;
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const ended = remote?.state === "ended";
 
   const setPolicy = async (patch: {
@@ -138,7 +147,7 @@ export function RemoteLinkSettingsDialog({
         <DialogHeader>
           <DialogTitle>Link settings</DialogTitle>
           <DialogDescription>
-            Settings for the link with “{remote ? remoteLinkPeerName(remote) : "the other computer"}
+            Settings for the link with “{peerName}
             ”.
           </DialogDescription>
         </DialogHeader>
@@ -203,7 +212,7 @@ export function RemoteLinkSettingsDialog({
                 />
                 {confirmWriting ? (
                   <section className="grid gap-2 rounded-md border border-border p-3 text-sm">
-                    <p>{linkWriteWarning(`Linked chat “${remoteLinkPeerName(remote)}”`)}</p>
+                    <p>{linkWriteWarning(`Linked chat “${peerName}”`)}</p>
                     <div className="flex gap-2">
                       <Button
                         type="button"
@@ -238,7 +247,7 @@ export function RemoteLinkSettingsDialog({
                 <h3 className="font-medium">Other side</h3>
                 <div className="grid gap-x-4 gap-y-1 sm:grid-cols-2">
                   <p>
-                    <span className="text-muted-foreground">Name</span> {remoteLinkPeerName(remote)}
+                    <span className="text-muted-foreground">Name</span> {peerName}
                   </p>
                   {remote.peerModel ? (
                     <p>
@@ -248,7 +257,7 @@ export function RemoteLinkSettingsDialog({
                   <p>
                     <span className="text-muted-foreground">Status</span>{" "}
                     {remote.offlineSince
-                      ? `Offline since ${new Date(remote.offlineSince).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+                      ? `Offline since ${formatDayAwareTimestamp(remote.offlineSince, timestampFormat)}`
                       : remote.peerWorking
                         ? "Working"
                         : "Idle"}

@@ -31,7 +31,10 @@ export function usePrimarySessionState() {
   let error: string | null = null;
   if (result._tag === "Failure") {
     const cause = Cause.squash(result.cause);
-    error = cause instanceof Error ? cause.message : "Could not read environment session.";
+    error =
+      cause instanceof Error
+        ? cause.message
+        : "The sign-in to this computer could not be checked. Reload the page.";
   }
   return {
     data: Option.getOrNull(AsyncResult.value(result)),

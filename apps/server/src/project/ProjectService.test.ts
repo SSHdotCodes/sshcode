@@ -632,6 +632,36 @@ it.effect("keeps project snapshots available when optional metadata enrichment f
   }),
 );
 
+it.effect("waits for a repository identity that expired, when the caller asks it to", () =>
+  Effect.gen(function* () {
+    const service = yield* ProjectService.ProjectService;
+    const projectId = ProjectId.make("project:quiet-minute");
+    yield* service.create({
+      commandId: CommandId.make("command:quiet-minute:create"),
+      projectId,
+      title: "Quiet",
+      workspaceRoot: "/work/quiet",
+    });
+    const wait = { awaitRepositoryIdentity: true };
+    const known = service
+      .getShell(projectId, wait)
+      .pipe(Effect.map((shell) => Option.getOrThrow(shell).repositoryIdentity?.canonicalKey));
+    assert.equal(yield* known, "github.com/t3tools/quiet");
+
+    yield* TestClock.adjust("2 minutes");
+    // A read that must not wait has nothing to show at this moment.
+    const instant = Option.getOrThrow(yield* service.getShell(projectId));
+    assert.equal(instant.repositoryIdentity, null);
+
+    yield* TestClock.adjust("2 minutes");
+    assert.equal(yield* known, "github.com/t3tools/quiet");
+
+    yield* TestClock.adjust("2 minutes");
+    const [listed] = yield* service.listShells(wait);
+    assert.equal(listed?.repositoryIdentity?.canonicalKey, "github.com/t3tools/quiet");
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("invalidates workspace-derived metadata when a project moves", () =>
   Effect.gen(function* () {
     const metadataVersion = yield* Ref.make(1);

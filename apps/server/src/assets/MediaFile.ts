@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeStream from "@effect/platform-node/NodeStream";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 class MediaFileOpenError extends Schema.TaggedError<MediaFileOpenError>()("MediaFileOpenError", {
   path: Schema.String,
@@ -22,6 +23,16 @@ class MediaFileReadError extends Schema.TaggedError<MediaFileReadError>()("Media
 }) {
   override get message(): string {
     return `Failed to read media file '${this.path}'.`;
+  }
+}
+
+/** The file ended before the bytes it had when it was opened. */
+export class MediaFileCutShortError extends Schema.TaggedError<MediaFileCutShortError>()(
+  "MediaFileCutShortError",
+  { missingBytes: Schema.Number },
+) {
+  override get message(): string {
+    return "The media file got shorter while it was read.";
   }
 }
 
@@ -245,12 +256,17 @@ export const lstatFilePath = Effect.fn("lstatFilePath")(function* (filePath: str
   });
 });
 
+/**
+ * Fails for a file that got shorter meanwhile. A response has promised its length by then, and one
+ * that just ends leaves the browser waiting for the rest until the connection is given up.
+ */
 export const streamMediaFile = (file: OpenMediaFile, offset: bigint, bytesToRead: bigint) => {
   const start = Number(offset);
   const end = Number(offset + bytesToRead - 1n);
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
     return null;
   }
+  let missingBytes = end - start + 1;
   return NodeStream.fromReadable<Uint8Array>({
     evaluate: () =>
       file.handle.createReadStream({
@@ -258,5 +274,12 @@ export const streamMediaFile = (file: OpenMediaFile, offset: bigint, bytesToRead
         start,
         end,
       }),
-  });
+  }).pipe(
+    Stream.tap((bytes) => Effect.sync(() => void (missingBytes -= bytes.byteLength))),
+    Stream.concat(
+      Stream.suspend(() =>
+        missingBytes > 0 ? Stream.fail(new MediaFileCutShortError({ missingBytes })) : Stream.empty,
+      ),
+    ),
+  );
 };

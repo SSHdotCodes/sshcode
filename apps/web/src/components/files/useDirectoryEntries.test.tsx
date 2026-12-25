@@ -6,7 +6,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { EnvironmentId, type ProjectEntry } from "@t3tools/contracts";
 import { useEffect } from "react";
-import { act, type ReactNode } from "react";
+import { act, Activity, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 
@@ -220,6 +220,24 @@ it("refreshes the root, and another folder only once one of its rows is on scree
   expect(state.view.isPending).toBe(false);
 });
 
+it("still shows the folder that was loading when its chat was hidden", async () => {
+  const state = setup();
+  const show = (mode: "visible" | "hidden") => (
+    <Activity mode={mode}>
+      <state.Probe />
+    </Activity>
+  );
+  // The hook probe does not navigate.
+  await using screen = await render(show("visible"), { router: false });
+  await screen.rerender(show("hidden"));
+  const entry = { path: "README.md", kind: "file" } as const;
+  await state.settle(0, [entry]);
+  await screen.rerender(show("visible"));
+  expect(state.view.ready).toBe(true);
+  expect(state.view.entries).toEqual([entry]);
+  expect(state.view.isPending).toBe(false);
+});
+
 it("does not start a queued follow-up after unmount", async () => {
   const state = setup();
   // The hook probe does not navigate.
@@ -241,5 +259,6 @@ async function render(element: ReactNode, _options?: { router: boolean }) {
     }
   };
   await act(() => root.render(element));
-  return { unmount, [Symbol.asyncDispose]: unmount };
+  const rerender = (next: ReactNode) => act(() => root.render(next));
+  return { rerender, unmount, [Symbol.asyncDispose]: unmount };
 }

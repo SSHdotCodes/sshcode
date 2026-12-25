@@ -35,9 +35,9 @@ describe("overviewNamesComputers", () => {
   it("names every row once a second computer is connected or still listed", () => {
     expect(overviewNamesComputers([mac, workstation], [{ environmentId: mac }])).toBe(true);
     // Workstation went offline, but its cached chat still shows beside the Mac's.
-    expect(overviewNamesComputers([mac], [{ environmentId: mac }, { environmentId: workstation }])).toBe(
-      true,
-    );
+    expect(
+      overviewNamesComputers([mac], [{ environmentId: mac }, { environmentId: workstation }]),
+    ).toBe(true);
   });
 });
 

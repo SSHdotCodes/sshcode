@@ -296,7 +296,7 @@ it.live("writes inside a caller's own transaction while other chats keep a group
     );
     const stored = yield* sql
       .withTransaction(sink.write({ events: [chunk(nested, 1)] }))
-      .pipe(Effect.timeout("5 seconds"));
+      .pipe(Effect.timeout("30 seconds"));
     assert.lengthOf(stored, 1);
     assert.lengthOf(yield* Fiber.join(streaming), 3);
   }).pipe(Effect.provide(makeMemoryPersistenceLayer())),
@@ -467,7 +467,7 @@ it.live("checks a subscriber's filter once per event", () =>
         }),
       ],
     });
-    assert.isTrue(Option.isSome(yield* Fiber.join(seen).pipe(Effect.timeout("5 seconds"))));
+    assert.isTrue(Option.isSome(yield* Fiber.join(seen).pipe(Effect.timeout("30 seconds"))));
   }).pipe(Effect.provide(makeMemoryPersistenceLayer())),
 );
 

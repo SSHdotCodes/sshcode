@@ -21,7 +21,10 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import { checkpointRefForScopeOrdinal } from "../orchestration-v2/CheckpointService.ts";
+import {
+  checkpointRefForScopeOrdinal,
+  movedStartRef,
+} from "../orchestration-v2/CheckpointService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import {
   CheckpointDiffResultInvalidError,
@@ -141,15 +144,16 @@ export const make = Effect.gen(function* () {
         ),
         Effect.withSpan("checkpoint.turnDiff.lookupContext"),
       );
-      const completedRunIds = new Set(
-        projection.runs.filter((run) => run.status === "completed").map((run) => run.id),
+      // A stopped or failed turn keeps its checkpoint too. Only a rewound one is gone.
+      const keptRunIds = new Set(
+        projection.runs.filter((run) => run.status !== "rolled_back").map((run) => run.id),
       );
       const readyCheckpoints = projection.checkpoints.filter(
         (checkpoint) =>
           checkpoint.status === "ready" &&
           checkpoint.appRunOrdinal !== null &&
           checkpoint.runId !== null &&
-          completedRunIds.has(checkpoint.runId),
+          keptRunIds.has(checkpoint.runId),
       );
       const maxTurnCount = readyCheckpoints.reduce(
         (max, checkpoint) => Math.max(max, checkpoint.appRunOrdinal ?? 0),
@@ -192,7 +196,23 @@ export const make = Effect.gen(function* () {
         input.fromTurnCount === 0
           ? projection.checkpointScopes.find((scope) => scope.kind === "root_run")
           : undefined;
-      const fromCheckpointRef =
+      // The turn before was rewound or has no checkpoint: this one kept the files it started from.
+      const baselineRef = checkpointRefForScopeOrdinal({
+        scopeId: toScope.id,
+        ordinalWithinScope: input.fromTurnCount,
+      }).pipe(
+        Effect.provideService(Crypto.Crypto, crypto),
+        Effect.map(
+          (ref) =>
+            projection.checkpoints.find(
+              (checkpoint) =>
+                checkpoint.runId === null &&
+                checkpoint.status === "ready" &&
+                checkpoint.ref === ref,
+            )?.ref,
+        ),
+      );
+      const lastCheckpointRef =
         input.fromTurnCount === 0
           ? firstScope === undefined
             ? undefined
@@ -200,9 +220,9 @@ export const make = Effect.gen(function* () {
                 scopeId: firstScope.id,
                 ordinalWithinScope: 0,
               }).pipe(Effect.provideService(Crypto.Crypto, crypto))
-          : readyCheckpoints.find((checkpoint) => checkpoint.appRunOrdinal === input.fromTurnCount)
-              ?.ref;
-      if (fromCheckpointRef === undefined) {
+          : (readyCheckpoints.find((checkpoint) => checkpoint.appRunOrdinal === input.fromTurnCount)
+              ?.ref ?? (yield* baselineRef));
+      if (lastCheckpointRef === undefined) {
         return yield* new CheckpointRefUnavailableError({
           operation,
           threadId: input.threadId,
@@ -210,6 +230,15 @@ export const make = Effect.gen(function* () {
           checkpoint: "from",
         });
       }
+
+      const startRef = movedStartRef(lastCheckpointRef);
+      const fromCheckpointRef =
+        input.fromTurnCount > 0 &&
+        (yield* checkpointStore
+          .hasCheckpointRef({ cwd: toScope.cwd, checkpointRef: startRef })
+          .pipe(Effect.orElseSucceed(() => false)))
+          ? startRef
+          : lastCheckpointRef;
 
       const comparison = {
         cwd: toScope.cwd,

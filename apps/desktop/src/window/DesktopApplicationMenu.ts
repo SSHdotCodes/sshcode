@@ -82,7 +82,7 @@ const checkForUpdatesFromMenu = Effect.gen(function* () {
       type: "warning",
       title: "Update check failed",
       message: "Could not check for updates.",
-      detail: updateState.message ?? "An unknown error occurred. Please try again later.",
+      detail: updateState.message ?? "Try again later.",
       buttons: ["OK"],
     });
   }
@@ -107,7 +107,7 @@ const handleCheckForUpdatesMenuClick = Effect.gen(function* () {
   }
 
   const desktopWindow = yield* DesktopWindow.DesktopWindow;
-  yield* desktopWindow.ensureMain;
+  yield* desktopWindow.revealOrCreateMain;
   yield* checkForUpdatesFromMenu;
 }).pipe(Effect.withSpan("desktop.menu.handleCheckForUpdatesClick"));
 

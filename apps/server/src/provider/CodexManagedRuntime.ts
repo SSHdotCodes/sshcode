@@ -72,7 +72,7 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
             detail:
               cause._tag === "CodexShadowHomeSqliteRecoveryRequiredError"
                 ? CODEX_SQLITE_RECOVERY_GUIDANCE
-                : "Could not prepare the managed Codex runtime.",
+                : "SSHCode could not set up Codex. Try again.",
           }),
       ),
     );
@@ -82,7 +82,7 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
           new ProviderSetupError({
             instanceId: options.instanceId,
             operation: "install",
-            detail: "Set up managed Codex before starting a session.",
+            detail: "Set up Codex in Settings › Providers first.",
           }),
       ),
     );
@@ -105,7 +105,7 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
           new ProviderSetupError({
             instanceId: options.instanceId,
             operation: "runtime",
-            detail: "Could not prepare the managed Codex runtime.",
+            detail: "SSHCode could not set up Codex. Try again.",
           }),
       ),
     );

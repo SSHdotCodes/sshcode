@@ -1,4 +1,6 @@
+import { usePrivateComputers } from "../../hooks/usePrivacyMode";
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
+import { threadSearchStatusText } from "@t3tools/client-runtime/state/thread-search";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/reactivity";
 import { useMemo, useState } from "react";
@@ -11,7 +13,7 @@ import { searchableSetting } from "./settingsSearch";
 import { useSettingsScope } from "./SettingsScopeContext";
 
 export function SearchIndexSettings() {
-  const { connectedEnvironments } = useSettingsScope();
+  const connectedEnvironments = usePrivateComputers(useSettingsScope().connectedEnvironments);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const rebuild = useAtomCommand(orchestrationEnvironment.rebuildSearchIndex);
@@ -60,7 +62,7 @@ export function SearchIndexSettings() {
           description={
             <>
               {row.status
-                ? `Indexed ${row.status.indexedMessages.toLocaleString()} of ${row.status.totalMessages.toLocaleString()} messages · ${row.status.model} · ${row.status.modelStatus === "unavailable" ? "Keyword only" : row.status.modelStatus === "ready" ? "Meaning search ready" : "Checking model"}${row.status.paused ? " · Paused" : ""}`
+                ? threadSearchStatusText(row.status)
                 : row.unavailable
                   ? "Search status unavailable. Reconnect and try again."
                   : "Loading search status…"}

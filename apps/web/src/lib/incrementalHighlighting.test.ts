@@ -3,6 +3,9 @@ import { disposeHighlighter, getSharedHighlighter } from "@pierre/diffs";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 
 import { createIncrementalHighlightedDocument } from "./incrementalHighlighting";
+import { resolveDiffThemeName } from "./diffRendering";
+
+const THEMES = [resolveDiffThemeName("dark"), resolveDiffThemeName("light")];
 
 const samples = {
   typescript: "/* multi\nline comment */\nconst x = `template\n${1 + 2}`;\nconst re = /abc/;\n",
@@ -13,7 +16,7 @@ const samples = {
 
 const highlighterOptions = {
   langs: Object.keys(samples) as Array<keyof typeof samples>,
-  themes: ["pierre-dark", "pierre-light"],
+  themes: THEMES,
 };
 
 describe.each(["shiki-wasm", "highlights"] as const)(
@@ -28,7 +31,7 @@ describe.each(["shiki-wasm", "highlights"] as const)(
           ...highlighterOptions,
           preferredHighlighter: engine,
         });
-        for (const theme of ["pierre-dark", "pierre-light"] as const) {
+        for (const theme of THEMES) {
           const highlight = createIncrementalHighlightedDocument(highlighter, language, theme);
           for (let end = 0; end <= code.length; end++) {
             const text = code.slice(0, end);

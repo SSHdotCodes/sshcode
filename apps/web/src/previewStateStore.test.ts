@@ -133,6 +133,27 @@ describe("previewStateStore (single-tab)", () => {
     }
   });
 
+  it("a tab an agent opens quietly does not take the place of the person's tab", () => {
+    const opened = (tabId: string, reveal?: boolean) =>
+      applyPreviewServerEvent(ref, {
+        type: "opened",
+        threadId: "thread-1",
+        tabId,
+        createdAt: "2026-01-01T00:00:01.000Z",
+        snapshot: { ...makeSnapshot({ tabId }), ...(reveal === undefined ? {} : { reveal }) },
+      });
+    opened("agent-first", false);
+    expect(readThreadPreviewState(ref).activeTabId).toBe("agent-first");
+    opened("mine");
+    opened("agent", false);
+    const state = readThreadPreviewState(ref);
+    expect(state.activeTabId).toBe("mine");
+    expect(state.snapshot?.tabId).toBe("mine");
+    expect(Object.keys(state.sessions)).toContain("agent");
+    opened("shown", true);
+    expect(readThreadPreviewState(ref).activeTabId).toBe("shown");
+  });
+
   it("resized event updates tab viewport without changing the active tab", () => {
     const active = makeSnapshot({ tabId: "tab_a" });
     const background = makeSnapshot({ tabId: "tab_b" });

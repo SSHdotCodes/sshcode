@@ -67,9 +67,13 @@ expected. Use a full-access thread in Default
 mode for app-owned shell monitors. Claude Code can use its native Monitor tool.
 
 App-owned monitors time out after one hour by default. An agent can choose up to
-24 hours, or make a monitor persistent until stopped. Stop the thread, archive
-or delete it, or restart the server to end its monitors. Monitors do not survive
-a server restart.
+24 hours, or make a monitor persistent until stopped. Stop the thread, or archive
+or delete it, to end its monitors. After a server restart, a long job the agent
+marked as durable is still running and a check it marked as restartable starts
+again. Any other monitor ends, and the agent is told.
+
+A monitor that keeps printing wakes a waiting agent less and less often, with up to
+10 minutes between wakes. Ask for a wake on certain lines to hear about those sooner.
 
 Pasting 32 KiB or more of text adds that fragment as a text-file attachment so
 the agent can inspect it without filling the model context. A smaller paste also
@@ -279,7 +283,10 @@ restoring would erase their changes. Completed subagents belonging to the revert
 thread do not block restoring that same worktree, provided they have no queued or
 active work, pending requests, or background tasks. A thread that works in the project
 directory rewinds the conversation only. In a folder that is not a Git repository there is
-nothing to restore, so the edit always leaves files as they are. The selected prompt and its attachments return to the composer for editing and
+nothing to restore, so the edit always leaves files as they are. After a thread moves to another
+worktree, files go back no further than where it started there. If you reverted files you still
+need, they are in a Git ref as they were before the latest revert there. Its name starts with
+`refs/t3/before-rewind/<worktree folder>`; `git for-each-ref refs/t3/before-rewind` lists them. The selected prompt and its attachments return to the composer for editing and
 resending. Any unsent draft stays above the restored prompt.
 
 If you stop a run and it changed no files, editing that latest message skips the
@@ -287,10 +294,10 @@ confirmation. On mobile, the same action is **Edit and resend** in a message's
 menu, and a pencil appears under your latest message after you stop its run.
 
 This removes the selected message and later conversation from the active thread
-and provider history. It does not undo external actions or separate provider
-memory. The action is available only when the provider supports rewind.
-Some agents can only rewind by starting a new session, which forgets the whole
-earlier conversation; their confirmation says so and is never skipped.
+and provider history, and stops subagents those messages started. It does not undo
+external actions or separate provider memory. The action is available only when the provider supports rewind.
+Some agents can only rewind by starting a new session, which gets the earlier
+messages as text; their confirmation says so and is never skipped.
 
 ## Prompt stash
 
@@ -426,7 +433,7 @@ file attachment limits apply.
 
 Images keep their thumbnail shelf above the text and also get a chip at your cursor, so you can
 say exactly which image you mean. Deleting an image chip leaves the image on the shelf; removing
-the thumbnail asks first when the image is still mentioned in your text, then removes both. Files
+the thumbnail asks first when your text mentions the image more than once, then removes them all. Files
 exist only as chips: deleting a file's last chip removes the file from the message.
 
 Copy text that holds chips and paste it into another draft, in the same thread or another one,
@@ -493,6 +500,16 @@ can break the preview, so save a copy if you need to keep it.
 Follow an agent's file link to read a report or other file outside the workspace.
 These files open read-only. An HTML file outside the workspace cannot load scripts,
 styles, or images from neighboring files.
+
+## Save a linked file
+
+Choose **Save file** in the file viewer to copy a linked file from the environment's
+machine to the device you are using. This is also how you open a spreadsheet, an archive,
+or any other file without a preview. On an iPhone, following a link to such a file opens
+the share sheet; a file over 50 MB waits until you choose **Save file**.
+
+Only your own sign-in can save files. Devices paired with standard access do not see the
+option.
 
 ## HTML and PDF files in the file viewer
 

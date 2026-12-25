@@ -71,7 +71,13 @@ export function make(
       setTimeout(keepFine, FIRST_SUBAGENT_ASK_MS).unref();
     });
   const threads = new Map<string, ChatControlRecord>();
-  let onChange: (() => void) | null = null;
+  /**
+   * Each chat's part of the file, and the chats whose part is out of date. Every new turn saves
+   * the file, which after years holds many thousands of chats: only the changed ones are encoded.
+   */
+  const savedText = new Map<string, string>();
+  const changedSinceSave = new Set<string>();
+  let onChange: ((options?: { readonly canWait?: boolean }) => void) | null = null;
   let hydrated = false;
   /** True once past runs were scanned into `days`; the scan runs once per state dir. */
   let activityIndexed = false;
@@ -127,7 +133,8 @@ export function make(
     return created;
   }
 
-  function touch() {
+  function touch(...changed: ReadonlyArray<string>) {
+    for (const threadId of changed) changedSinceSave.add(threadId);
     onChange?.();
   }
 
@@ -192,7 +199,8 @@ export function make(
     threads: Schema.Record(Schema.String, ThreadFile),
   });
   const decodeControls = Schema.decodeUnknownEffect(Schema.fromJsonString(ControlsFile));
-  const encodeControls = Schema.encodeEffect(Schema.fromJsonString(ControlsFile));
+  const encodeThread = Schema.encodeSync(Schema.fromJsonString(ThreadFile));
+  const encodeThreadId = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 
   function recordFromFile(value: typeof ThreadFile.Type): ChatControlRecord {
     const record = emptyRecord();
@@ -283,7 +291,9 @@ export function make(
       }
       if (!changed) return;
       threads.set(threadId, record);
-      touch();
+      // Every turn of every agent ends up here, and the next read of the chat finds it again.
+      changedSinceSave.add(threadId);
+      onChange?.({ canWait: true });
     },
     /** Unions timestamp history. Returns thread ids whose shell fields changed. */
     mergeActivity(
@@ -294,6 +304,7 @@ export function make(
         const before = viewOf(threads.get(row.threadId));
         const record = ensure(row.threadId);
         if (!addActivity(record, row.at)) continue;
+        changedSinceSave.add(row.threadId);
         if (!sameView(before, viewOf(record))) changed.add(row.threadId);
       }
       const ids = [...changed];
@@ -309,6 +320,10 @@ export function make(
      * is still consumed so it cannot fire on a later turn.
      */
     consumeSubagentNotice(threadId: string, sessionLive: boolean): boolean {
+      return chatControls.takeSubagentNotice(threadId, sessionLive) !== null;
+    },
+    /** `consumeSubagentNotice`, answering with a way to put a due notice back untold. */
+    takeSubagentNotice(threadId: string, sessionLive: boolean): (() => void) | null {
       const record = threads.get(threadId);
       const offInSettings = subagentsOffInSettings();
       const nowEffective =
@@ -322,11 +337,20 @@ export function make(
           return !initialSettingsOff && initialOwn && botAllowsSubagents(threadId);
         })();
       seenEffective.set(threadId, nowEffective);
-      if (record?.notice === true) {
+      const ownSwitch = record?.notice === true;
+      if (ownSwitch) {
         record.notice = false;
-        touch();
+        touch(threadId);
       }
-      return sessionLive && nowEffective !== prevEffective;
+      if (!sessionLive || nowEffective === prevEffective) return null;
+      return () => {
+        if (seenEffective.has(threadId)) seenEffective.set(threadId, prevEffective);
+        const current = threads.get(threadId);
+        if (!ownSwitch || current === undefined) return;
+        // The switch can have flipped again meanwhile, back to what the agent knows.
+        current.notice = !current.notice;
+        touch(threadId);
+      };
     },
     command(command: ChatControlsCommand): Effect.Effect<void, ChatControlsError> {
       return Effect.sync(() => {
@@ -334,7 +358,7 @@ export function make(
           const record = ensure(command.threadId);
           if (record.override === command.placement) return;
           record.override = command.placement;
-          touch();
+          touch(command.threadId);
           announce([command.threadId]);
           return;
         }
@@ -358,7 +382,7 @@ export function make(
       const existing = threads.get(threadId);
       if (existing?.answered === true || (existing?.ask ?? null) === taskId) return;
       ensure(threadId).ask = taskId;
-      touch();
+      touch(threadId);
       announce([threadId]);
       if (taskId === null) return;
       // No answer within the minute keeps things as they are: the same as "Fine".
@@ -367,7 +391,7 @@ export function make(
         if (record === undefined || record.answered || record.ask !== taskId) return;
         record.answered = true;
         record.ask = null;
-        touch();
+        touch(threadId);
         announce([threadId]);
       });
     },
@@ -381,10 +405,19 @@ export function make(
       record.answered = true;
       record.ask = null;
       firstSubagentChecked.add(threadId);
-      touch();
+      touch(threadId);
       announce([threadId]);
       if (verdict === "solo") setSubagents(threadId, false);
       return true;
+    },
+    /** Drops everything kept for chats that were deleted, here and in the saved file. */
+    forget(threadIds: ReadonlyArray<string>) {
+      const known = threadIds.filter((threadId) => threads.delete(threadId));
+      for (const threadId of threadIds) {
+        firstSubagentChecked.delete(threadId);
+        seenEffective.delete(threadId);
+      }
+      if (known.length > 0) touch(...known);
     },
   };
 
@@ -394,7 +427,7 @@ export function make(
     record.subagents = enabled;
     // Flipping back before the agent saw the first change leaves it with nothing to learn.
     record.notice = record.notice !== true;
-    touch();
+    touch(threadId);
     announce([threadId]);
     notifySubagents(threadId);
   }
@@ -437,12 +470,16 @@ export function make(
       if (merged !== undefined && isStored(merged)) threads.set(threadId, merged);
       if (!sameView(previous, viewOf(threads.get(threadId)))) announceIds.push(threadId);
     }
+    for (const threadId of threads.keys()) changedSinceSave.add(threadId);
     hydrated = true;
-    const encode = Effect.suspend(() => {
-      const encodedThreads: Record<string, typeof ThreadFile.Type> = {};
-      for (const [threadId, record] of threads) {
-        if (!isStored(record)) continue;
-        encodedThreads[threadId] = {
+    const encode = Effect.sync(() => {
+      for (const threadId of changedSinceSave) {
+        const record = threads.get(threadId);
+        if (record === undefined || !isStored(record)) {
+          savedText.delete(threadId);
+          continue;
+        }
+        const text = encodeThread({
           ...(record.override === null ? {} : { override: record.override }),
           ...(record.days.size === 0 ? {} : { days: [...record.days].toSorted() }),
           ...(record.lastActiveAt === null ? {} : { lastActiveAt: record.lastActiveAt }),
@@ -450,13 +487,12 @@ export function make(
           ...(record.notice ? { notice: true } : {}),
           ...(record.ask === null ? {} : { ask: record.ask }),
           ...(record.answered ? { answered: true } : {}),
-        };
+        });
+        savedText.set(threadId, `${encodeThreadId(threadId)}:${text}`);
       }
-      return encodeControls({
-        version: 1,
-        ...(activityIndexed ? { activityIndexed: true } : {}),
-        threads: encodedThreads,
-      });
+      changedSinceSave.clear();
+      const indexed = activityIndexed ? '"activityIndexed":true,' : "";
+      return `{"version":1,${indexed}"threads":{${[...savedText.values()].join(",")}}}`;
     });
     onChange = yield* saveOnChange({ file, what: "chat controls", encode });
     if (announceIds.length > 0 || before.size > 0) touch();

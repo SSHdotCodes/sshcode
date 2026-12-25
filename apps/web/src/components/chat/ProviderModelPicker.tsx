@@ -322,7 +322,9 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
           <ComposerControl
             ref={onAutoModelAnchor}
             aria-label={
-              props.triggerAriaLabel ??
+              // What the model is for, and which one it is: the label replaces the words shown.
+              (props.triggerAriaLabel &&
+                `${props.triggerAriaLabel}: ${props.triggerLabel ?? triggerTitle}`) ??
               allModelNames ??
               (triggerDetail.length > 0 ? [triggerTitle, ...triggerDetail].join(", ") : undefined)
             }
@@ -450,6 +452,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         ) : null}
       </PopoverTrigger>
       <PopoverPopup
+        aria-label={props.selectedModels !== undefined ? "Compare models" : "Choose a model"}
         data-model-picker-popup
         {...(props.isComposerOwned ? composerFloatingLayerProps : {})}
         align={props.popupAlign ?? "start"}

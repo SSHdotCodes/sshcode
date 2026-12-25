@@ -16,6 +16,7 @@ import {
   scheduledComposerMessageReason,
 } from "./scheduledComposerMessage";
 import { clearDraftIfSubmittedTextMatches } from "./sideChatPresentation";
+import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
 import { scheduledMessageUnavailableReason } from "@t3tools/client-runtime/scheduled-message";
 import { ScheduleMessageSheet } from "./ScheduleMessageSheet";
 import { serverEnvironment } from "../../state/server";
@@ -820,7 +821,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
           environmentId: props.environmentId,
           input: {
             commandId,
-            title: draft.text.trim().slice(0, 80),
+            title: deriveThreadTitleSeed({ text: draft.text, attachments: [] }),
             prompt: draft.text.trim(),
             enabled: true,
             schedule: { type: "once", runAt },

@@ -602,13 +602,14 @@ describe("SEC-14 end-to-end: ordinary unshared chats keep every gated MCP tool w
               ),
               Layer.provide(
                 Layer.mock(ThreadSearch.ThreadSearch)({
-                  search: () =>
+                  said: () =>
                     Effect.succeed({
                       matches: [
                         {
                           threadId: privateTargetId,
                           projectId: projectA,
                           source: "user" as const,
+                          by: "user" as const,
                           title: "Private Target",
                           snippet: "private note",
                           messageCreatedAt: null,
@@ -617,6 +618,7 @@ describe("SEC-14 end-to-end: ordinary unshared chats keep every gated MCP tool w
                           threadId: otherProjectChatId,
                           projectId: projectB,
                           source: "assistant" as const,
+                          by: "assistant" as const,
                           title: "Other Project Chat",
                           snippet: "project b note",
                           messageCreatedAt: null,
@@ -1031,6 +1033,14 @@ describe("SEC-14 end-to-end: ordinary unshared chats keep every gated MCP tool w
                 JSON.stringify(searchedB.structuredContent),
                 `${label}: search projectB sees otherProject`,
               ).toContain(otherProjectChatId);
+
+              const searchedAll = yield* invoke(id, "t3_thread_search", { query: "note" });
+              expect(
+                (
+                  searchedAll.structuredContent as { matches: ReadonlyArray<{ threadId: string }> }
+                ).matches.map(({ threadId }) => threadId),
+                `${label}: search without a project sees every project`,
+              ).toEqual([privateTargetId, otherProjectChatId]);
 
               const pendingReqs = yield* invoke(id, "t3_pending_request_list", {
                 threadId: privateTargetId,

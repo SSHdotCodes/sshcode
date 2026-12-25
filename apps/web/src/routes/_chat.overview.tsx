@@ -47,6 +47,7 @@ import {
   useConnectedEnvironmentIds,
   useEnvironment,
   usePrimaryEnvironmentId,
+  usePrimaryEnvironmentPending,
 } from "../state/environments";
 import { useEnvironmentScope } from "../state/session";
 
@@ -168,6 +169,7 @@ function OverviewConversation({
   const answering =
     working && !overview.briefingWorking && !(last?.role === "assistant" && last.streaming);
   const followAnswer = useRef(false);
+  const scrolledTo = useRef(0);
 
   // Open at what needs the owner, then the live jobs. Follow the conversation after the user
   // sends a question.
@@ -185,6 +187,15 @@ function OverviewConversation({
         className="min-h-0 flex-1 overflow-y-auto scrollbar-gutter-both"
         onWheel={() => {
           followAnswer.current = false;
+        }}
+        onScroll={(event) => {
+          // A finger, a key or the scrollbar sends no wheel. Following itself only scrolls down,
+          // and a shorter answer leaves the page at its end.
+          const { scrollTop, scrollHeight, clientHeight } = event.currentTarget;
+          if (scrollTop < scrolledTo.current && scrollHeight - clientHeight - scrollTop > 4) {
+            followAnswer.current = false;
+          }
+          scrolledTo.current = scrollTop;
         }}
       >
         <div
@@ -335,6 +346,7 @@ function OverviewConversation({
 
 function OverviewPage() {
   const environmentId = usePrimaryEnvironmentId();
+  const primaryPending = usePrimaryEnvironmentPending();
   const [enabled, setEnabled] = useOverviewEnabled();
   const configs = useServerConfigs();
   const config = environmentId === null ? undefined : configs.get(environmentId);
@@ -360,7 +372,7 @@ function OverviewPage() {
             Turn it on
           </Button>
         </div>
-      ) : environmentId === null ? (
+      ) : primaryPending ? null : environmentId === null ? (
         <div className="flex flex-1 items-center justify-center p-6 text-center">
           <p className="text-sm text-muted-foreground">
             Connect to your Mac to see what your chats are doing.

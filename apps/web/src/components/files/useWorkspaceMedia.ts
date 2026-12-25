@@ -35,11 +35,18 @@ export function useWorkspaceMedia(
         .catch(() => undefined);
     },
   });
-  const revision = retry.version === version ? JSON.stringify([version, retry.id]) : version;
+  // Someone pressed "Try again": also a new address, as one that failed is not loaded again.
+  const [attempt, setAttempt] = useState(0);
+  const again = () =>
+    void refresh()
+      .catch(() => undefined)
+      .then(() => setAttempt((last) => last + 1));
+  const known = retry.version === version ? JSON.stringify([version, retry.id]) : version;
+  const revision = attempt === 0 ? known : JSON.stringify([known, attempt]);
   const url = asset._tag === "Success" ? asset.url : null;
   const src =
     url === null || revision === null
       ? url
       : `${url}${url.includes("?") ? "&" : "?"}${fileRevision === undefined ? "workspace" : "file"}-revision=${encodeURIComponent(revision)}`;
-  return { src, revision, failed: asset._tag === "Failure", refresh };
+  return { src, revision, failed: asset._tag === "Failure", refresh, again };
 }

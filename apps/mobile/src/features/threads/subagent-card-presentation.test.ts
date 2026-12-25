@@ -64,6 +64,9 @@ describe("subagent card", () => {
         "- Updated `app.ts` with [the fix](https://example.com).\n- Checked tests.",
       ),
     ).toBe("Updated app.ts with the fix. Checked tests.");
+    expect(subagentCardDetail("Fixed [page.tsx](app/(auth)/[id]/page.tsx) and [b](b.ts).")).toBe(
+      "Fixed page.tsx and b.",
+    );
     expect(subagentCardDetail("Child task ended with status failed.")).toBeNull();
     expect(subagentCardDetail("  ")).toBeNull();
   });

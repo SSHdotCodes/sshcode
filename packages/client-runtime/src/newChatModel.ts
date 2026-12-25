@@ -16,7 +16,7 @@ import { usedModels } from "@t3tools/shared/continueOnModel";
 import { rememberedOptionsForModel } from "@t3tools/shared/harnessDefaults";
 
 export function findCatalogModel(
-  provider: T3ServerConfig["providers"][number] | undefined,
+  provider: Pick<T3ServerConfig["providers"][number], "models"> | undefined,
   slug: string,
 ) {
   return provider?.models.find(
@@ -74,12 +74,15 @@ export function matchNewTaskModelOnComputer(
       !isProviderEnabledForProject(config, provider, projectId) ||
       !provider.installed ||
       provider.auth.status === "unauthenticated" ||
-      provider.availability === "unavailable"
+      provider.availability === "unavailable" ||
+      // A draft's own model stays chosen, with the reason beside it. A usual one has to start.
+      (source === "history" && provider.status === "error" && provider.refreshing !== true)
     ) {
       return null;
     }
     const model = findCatalogModel(provider, selection.model);
-    return model ? { provider, model } : null;
+    // The provider refused this model on this account: the first message would fail.
+    return model && model.unavailableReason === undefined ? { provider, model } : null;
   };
   const exact = config.providers.find((provider) => provider.instanceId === selection.instanceId);
   let target = exact ? match(exact) : null;

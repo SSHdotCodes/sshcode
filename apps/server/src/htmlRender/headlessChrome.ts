@@ -312,6 +312,11 @@ const launchBrowser = Effect.fnUntraced(function* (input: {
     if (message.method === "Page.loadEventFired") {
       return page.loaded ? Deferred.succeed(page.loaded, undefined) : Effect.void;
     }
+    // An open dialog holds the page until it is answered. Readers' frames show none, which a page
+    // sees as cancelled.
+    if (message.method === "Page.javascriptDialogOpening") {
+      return post("Page.handleJavaScriptDialog", { accept: false }, sessionId);
+    }
     if (message.method === "Fetch.requestPaused") {
       const paused = Option.getOrUndefined(decodeRequestPaused(message.params));
       if (!paused) return Effect.void;
@@ -319,6 +324,14 @@ const launchBrowser = Effect.fnUntraced(function* (input: {
       const url = paused.request.url.split("#", 1)[0]!;
       if (url === PAGE_URL && body !== undefined) {
         return fulfillPage(sessionId, paused.requestId, body);
+      }
+      // The browser asks for an icon by itself; refusing it would show up as the page's own error.
+      if (url === `${PAGE_ORIGIN}/favicon.ico`) {
+        return post(
+          "Fetch.fulfillRequest",
+          { requestId: paused.requestId, responseCode: 204 },
+          sessionId,
+        );
       }
       // A frame inside the page may show another site; Local Network Access
       // still covers it. The main frame and T3's own origin serve nothing else.

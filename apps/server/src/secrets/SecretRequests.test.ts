@@ -689,6 +689,113 @@ it.effect("drops values nobody used once they expire, and keeps the rest", () =>
   ),
 );
 
+it.effect("a secret whose save was cut off leaves the disk after 24 hours", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const { directory } = yield* ServerSecretStore.ServerSecretStore;
+    const cutOff = yield* ServerSecretStore.make.pipe(
+      Effect.provideService(FileSystem.FileSystem, { ...fs, rename: () => Effect.interrupt }),
+    );
+    const names = fs
+      .readDirectory(directory!)
+      .pipe(Effect.map((all) => all.filter((name) => name.startsWith("secret-request-"))));
+    const save = (letter: string, savedAt: number) =>
+      Effect.gen(function* () {
+        const before = yield* names;
+        const secret = new TextEncoder().encode("fake-secret");
+        yield* cutOff.set(`secret-request-${letter.repeat(32)}`, secret).pipe(Effect.exit);
+        const left = (yield* names).find((name) => !before.includes(name))!;
+        const time = DateTime.toDateUtc(DateTime.makeUnsafe(savedAt));
+        yield* fs.utimes(`${directory}/${left}`, time, time);
+        return left;
+      });
+    const old = yield* save("a", 0);
+    // Another save may still be writing this one.
+    const recent = yield* save("b", 2 * SECRET_FILE_TTL_MS);
+    yield* TestClock.adjust("2 days");
+
+    // Building the service runs the first sweep.
+    yield* Layer.build(
+      SecretRequests.layer.pipe(
+        Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({})),
+        Layer.provide(Layer.mock(ThreadManagementService.ThreadManagementService)({})),
+      ),
+    );
+
+    const after = yield* names;
+    assert.notInclude(after, old);
+    assert.include(after, recent);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      ServerSecretStore.layer.pipe(
+        Layer.provideMerge(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-secret-requests-" }),
+        ),
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    ),
+  ),
+);
+
+it.effect("a sweep that cannot read a value keeps it for its 24 hours", () =>
+  Effect.gen(function* () {
+    const store = yield* ServerSecretStore.ServerSecretStore;
+    const fs = yield* FileSystem.FileSystem;
+    yield* TestClock.adjust("2 days");
+    const now = yield* Clock.currentTimeMillis;
+    const names = {
+      fresh: `secret-request-${"a".repeat(32)}`,
+      old: `secret-request-${"b".repeat(32)}`,
+    };
+    for (const [name, savedAt] of [
+      [names.fresh, now],
+      [names.old, now - 25 * 60 * 60 * 1000],
+    ] as const) {
+      yield* store.set(
+        name,
+        new TextEncoder().encode(
+          `{"projectId":"project-1","value":"fake-secret","savedAt":${savedAt}}`,
+        ),
+      );
+      const time = DateTime.toDateUtc(DateTime.makeUnsafe(savedAt));
+      yield* fs.utimes(`${store.directory}/${name}.bin`, time, time);
+    }
+    // Every read fails, as when the server has no file handles left.
+    const failing = ServerSecretStore.ServerSecretStore.of({
+      ...store,
+      get: (name) =>
+        Effect.fail(
+          new ServerSecretStore.SecretStoreReadError({
+            resource: name,
+            cause: new Error("EMFILE"),
+          }),
+        ),
+    });
+    yield* SecretRequests.SecretRequests.pipe(
+      Effect.provide(
+        SecretRequests.layer.pipe(
+          Layer.provide(Layer.succeed(ServerSecretStore.ServerSecretStore, failing)),
+          Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({})),
+          Layer.provide(Layer.mock(ThreadManagementService.ThreadManagementService)({})),
+        ),
+      ),
+      Effect.scoped,
+    );
+    assert.isTrue(Option.isSome(yield* store.get(names.fresh)));
+    assert.isTrue(Option.isNone(yield* store.get(names.old)));
+  }).pipe(
+    Effect.provide(
+      ServerSecretStore.layer.pipe(
+        Layer.provideMerge(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-secret-requests-" }),
+        ),
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    ),
+  ),
+);
+
 it.effect("a used value that cannot be deleted is not handed out", () =>
   withService(
     ({ service }) =>

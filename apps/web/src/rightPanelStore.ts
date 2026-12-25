@@ -201,7 +201,6 @@ interface RightPanelStoreState {
     open: boolean,
   ) => void;
   toggleThreadPanel: (ref: ScopedThreadRef, presentation: ThreadPanelPresentation) => void;
-  removeThread: (ref: ScopedThreadRef) => void;
 }
 
 const EMPTY_THREAD_STATE: ThreadRightPanelState = {
@@ -256,13 +255,30 @@ const attachmentSurface = (attachment: ChatFileAttachment): RightPanelSurface =>
   attachment,
 });
 
-const terminalSurface = (terminalId: string): RightPanelSurface => ({
-  id: `terminal:${terminalId}`,
+const terminalSurface = (terminalId: string, resourceId = terminalId): RightPanelSurface => ({
+  id: `terminal:${resourceId}`,
   kind: "terminal",
-  resourceId: terminalId,
+  resourceId,
   terminalIds: [terminalId],
   activeTerminalId: terminalId,
 });
+
+/**
+ * A split tab keeps the id of its first terminal after that pane closes. A new terminal that
+ * gets the freed id needs a tab of its own.
+ */
+const newTerminalSurface = (
+  surfaces: readonly RightPanelSurface[],
+  terminalId: string,
+): RightPanelSurface => {
+  let surface = terminalSurface(terminalId);
+  const isTaken = (entry: RightPanelSurface) =>
+    entry.id === surface.id && entry.kind === "terminal" && !entry.terminalIds.includes(terminalId);
+  for (let copy = 2; surfaces.some(isTaken); copy += 1) {
+    surface = terminalSurface(terminalId, `${terminalId}#${copy}`);
+  }
+  return surface;
+};
 
 export type PullRequestSurface = Extract<RightPanelSurface, { kind: "pull-request" }>;
 
@@ -754,7 +770,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
       openTerminal: (ref, terminalId) =>
         set((state) =>
           userAction(state, scopedThreadKey(ref), (current) =>
-            upsertSurface(current, terminalSurface(terminalId)),
+            upsertSurface(current, newTerminalSurface(current.surfaces, terminalId)),
           ),
         ),
       splitTerminal: (ref, surfaceId, terminalId, direction = "horizontal") =>
@@ -944,8 +960,13 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             (surface) => surface.id === current.activeSurfaceId,
           );
           const fallbackBrowser = surfaces.find((surface) => surface.kind === "preview");
+          // As after closing the last tab by hand. An empty panel would take the keyboard.
+          const lastTabClosed =
+            surfaces.length === 0 &&
+            current.surfaces.some((surface) => surface.kind === "preview" && surface.resourceId);
           return {
             ...current,
+            isOpen: current.isOpen && !lastTabClosed,
             surfaces,
             activeSurfaceId: activeStillExists
               ? current.activeSurfaceId
@@ -1043,31 +1064,6 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
                 : { ...visibility, popoverOpen: !visibility.popoverOpen },
           ),
         })),
-      removeThread: (ref) =>
-        set((state) => {
-          const threadKey = scopedThreadKey(ref);
-          if (
-            !(threadKey in state.byThreadKey) &&
-            !(threadKey in state.threadPanelVisibilityByThreadKey) &&
-            !(threadKey in state.userActionRevisionByThreadKey) &&
-            !(threadKey in state.closeRevisionByThreadKey)
-          ) {
-            return state;
-          }
-          const { [threadKey]: _removed, ...byThreadKey } = state.byThreadKey;
-          const { [threadKey]: _visibility, ...threadPanelVisibilityByThreadKey } =
-            state.threadPanelVisibilityByThreadKey;
-          const { [threadKey]: _revision, ...userActionRevisionByThreadKey } =
-            state.userActionRevisionByThreadKey;
-          const { [threadKey]: _closeRevision, ...closeRevisionByThreadKey } =
-            state.closeRevisionByThreadKey;
-          return {
-            byThreadKey,
-            threadPanelVisibilityByThreadKey,
-            userActionRevisionByThreadKey,
-            closeRevisionByThreadKey,
-          };
-        }),
     }),
     {
       name: RIGHT_PANEL_STORAGE_KEY,

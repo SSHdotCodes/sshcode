@@ -28,11 +28,8 @@ import {
   OrchestratorMcpCreateThreadsResult,
   OrchestratorMcpDelegateTaskResult,
   OrchestratorMcpTaskCancelResult,
-  OrchestratorMcpThreadInterruptResult,
-  OrchestratorMcpThreadListResult,
   OrchestratorMcpThreadReadResult,
   OrchestratorMcpThreadSendResult,
-  OrchestratorMcpThreadWaitResult,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -49,8 +46,11 @@ import {
   ThreadMetadataMcpUpdateResult,
   TurnItemId,
 } from "@t3tools/contracts";
+import { ThreadInterruptAnswer, ThreadListAnswer, ThreadWaitAnswer } from "./agentAnswers.ts";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -143,13 +143,11 @@ const queuedFollowupResult = "Queued delegated follow-up completed.";
 const decodeCreateThreadsResult = Schema.decodeUnknownEffect(OrchestratorMcpCreateThreadsResult);
 const decodeDelegateTaskResult = Schema.decodeUnknownEffect(OrchestratorMcpDelegateTaskResult);
 const decodeTaskCancelResult = Schema.decodeUnknownEffect(OrchestratorMcpTaskCancelResult);
-const decodeThreadInterruptResult = Schema.decodeUnknownEffect(
-  OrchestratorMcpThreadInterruptResult,
-);
-const decodeThreadListResult = Schema.decodeUnknownEffect(OrchestratorMcpThreadListResult);
+const decodeThreadInterruptResult = Schema.decodeUnknownEffect(ThreadInterruptAnswer);
+const decodeThreadListResult = Schema.decodeUnknownEffect(ThreadListAnswer);
 const decodeThreadReadResult = Schema.decodeUnknownEffect(OrchestratorMcpThreadReadResult);
 const decodeThreadSendResult = Schema.decodeUnknownEffect(OrchestratorMcpThreadSendResult);
-const decodeThreadWaitResult = Schema.decodeUnknownEffect(OrchestratorMcpThreadWaitResult);
+const decodeThreadWaitResult = Schema.decodeUnknownEffect(ThreadWaitAnswer);
 const decodeThreadUpdateResultUnion = Schema.decodeUnknownEffect(ThreadMetadataMcpUpdateResult);
 const decodeThreadUpdateResult = (input: unknown) =>
   decodeThreadUpdateResultUnion(input).pipe(
@@ -1199,11 +1197,7 @@ describe("orchestrator MCP toolkit", () => {
             const directChildWait = yield* decodeThreadWaitResult(
               directChildWaitCall.structuredContent,
             ).pipe(Effect.orDie);
-            expect(directChildWait).toMatchObject({
-              threadId: directChildThreadId,
-              status: "completed",
-              timedOut: false,
-            });
+            expect(directChildWait).toEqual({ status: "completed" });
             const pendingAfterWait = yield* orchestrator.getThreadProjection(parentThreadId);
             expect(
               pendingAfterWait.subagents.find((task) => task.id === directRead.task.id)
@@ -1387,6 +1381,46 @@ describe("orchestrator MCP toolkit", () => {
             expect(agentPage.items.map((item) => item.text)).toEqual(
               defaultPage.items.map((item) => item.text),
             );
+            // t3_thread_search names messages; reading one by that id opens its item, and the
+            // turn it started when it has none, like the app's note that a monitor ended.
+            const briefing = childProjection.messages.find((item) => item.role === "user")!;
+            const answer = childProjection.turnItems.find(
+              (item) => item.type === "assistant_message" && item.runId === briefing.runId,
+            );
+            if (answer?.type !== "assistant_message") return expect.unreachable("no answer");
+            const note = MessageId.make("message:monitor:ended");
+            const noteTime = yield* DateTime.now;
+            yield* (yield* EventSink.EventSinkV2).write({
+              events: [
+                {
+                  ...briefing,
+                  id: answer.messageId,
+                  role: "assistant" as const,
+                  text: answer.text,
+                },
+                { ...briefing, id: note, runId: answer.runId, text: "A monitor ended." },
+              ].map((payload) => ({
+                id: EventId.make(`event:${payload.id}`),
+                type: "message.updated" as const,
+                threadId: directChildThreadId,
+                occurredAt: noteTime,
+                payload,
+              })),
+            });
+            for (const [messageId, itemId] of [
+              [briefing.id, sourceItem.id],
+              [answer.messageId, answer.id],
+              [note, sourceItem.id],
+            ] as const) {
+              const found = yield* decodeThreadReadResult(
+                (yield* invoke("t3_thread_read", {
+                  threadId: directChildThreadId,
+                  itemId: messageId,
+                  includeDetails: true,
+                })).structuredContent,
+              ).pipe(Effect.orDie);
+              expect(found.items.map((item) => item.itemId)).toEqual([itemId]);
+            }
             const contractMaxCall = yield* invoke("t3_thread_read", {
               threadId: directChildThreadId,
               limit: 100,
@@ -2450,11 +2484,7 @@ describe("orchestrator MCP toolkit", () => {
             const childFollowupWait = yield* decodeThreadWaitResult(
               childFollowupWaitCall.structuredContent,
             ).pipe(Effect.orDie);
-            expect(childFollowupWait).toMatchObject({
-              runId: childFollowupRunId,
-              status: "completed",
-              timedOut: false,
-            });
+            expect(childFollowupWait).toEqual({ status: "completed" });
             expect(
               (yield* Ref.get(capturedTurns)).find(
                 (turn) => turn.text === "Confirm the delegated API boundary remains inspected.",
@@ -2772,6 +2802,7 @@ describe("orchestrator MCP toolkit", () => {
             expect(emptyThread).toMatchObject({
               startup: "still starting",
               status: "idle",
+              notice: "Empty: it runs once you send it a message.",
               createdBy: "agent",
               creationSource: "mcp",
               providerInstanceId: codexInstanceId,
@@ -2906,23 +2937,34 @@ describe("orchestrator MCP toolkit", () => {
             ).toMatchObject({
               title: "Metadata-managed thread",
               linkedPullRequest: linked.linkedPullRequest,
-              settled: false,
             });
             expect(
               metadataList.threads.find((thread) => thread.threadId === emptyThread.threadId)
                 ?.settledAt,
             ).toBeUndefined();
+            const metadataRow = metadataList.threads.find(
+              (thread) => thread.threadId === emptyThread.threadId,
+            );
+            expect(metadataRow?.runtimeMode).toBeUndefined();
+            expect(metadataRow?.settled).toBeUndefined();
+            // One's own subagent goes by the handle its lead has, which reads it like a thread id.
+            const ownRow = metadataList.threads.find((thread) => thread.taskId !== undefined);
+            expect(ownRow).not.toHaveProperty("threadId");
+            expect(ownRow).not.toHaveProperty("parentThreadId");
             expect(
-              metadataList.threads.find((thread) => thread.threadId === emptyThread.threadId)
-                ?.runtimeMode,
-            ).toBeUndefined();
+              (yield* invoke("t3_thread_read", { threadId: ownRow!.taskId!, limit: 1 })).isError,
+            ).toBe(false);
             const metadataDetailList = yield* invoke("t3_thread_list", {
               titleContains: "Metadata-managed thread",
               includeDetails: true,
             });
             expect(metadataDetailList.structuredContent).toMatchObject({
               threads: [
-                { threadId: emptyThread.threadId, runtimeMode: metadataRead.thread.runtimeMode },
+                {
+                  threadId: emptyThread.threadId,
+                  runtimeMode: metadataRead.thread.runtimeMode,
+                  settled: false,
+                },
               ],
             });
             expect(metadataRead.thread).toMatchObject({ settled: false });
@@ -3251,11 +3293,7 @@ describe("orchestrator MCP toolkit", () => {
             const waited = yield* decodeThreadWaitResult(waitCall.structuredContent).pipe(
               Effect.orDie,
             );
-            expect(waited).toMatchObject({
-              runId: sent.runId,
-              status: "completed",
-              timedOut: false,
-            });
+            expect(waited).toEqual({ status: "completed" });
             const repeatedSendCall = yield* invoke("t3_thread_send", {
               threadId: emptyThread.threadId,
               message: ordinaryLoopPrompt,
@@ -3310,7 +3348,7 @@ describe("orchestrator MCP toolkit", () => {
               timeoutMs: 10_000,
             });
             const linkedWait = yield* decodeThreadWaitResult(linkedWaitCall.structuredContent);
-            expect(linkedWait).toMatchObject({ status: "completed", timedOut: false });
+            expect(linkedWait).toEqual({ status: "completed" });
             yield* worker.drain();
             expect(
               (yield* orchestrator.getThreadProjection(emptyThread.threadId)).messages.find(
@@ -3389,10 +3427,23 @@ describe("orchestrator MCP toolkit", () => {
             expect(replayedThreads.threads[0]?.runId).toBeNull();
             expect(replayedThreads.threads[1]?.runId).toBe(promptedThread.runId);
 
+            // This agent never says a word. The tool waits 20 seconds for the first one, which
+            // ThreadManagementService.test.ts checks; here the time runs a hundred times as fast.
+            const clock = yield* Clock.Clock;
             const activeThreadCall = yield* invoke("create_threads", {
               threads: [{ prompt: cancellationPrompt, title: "Managed active thread" }],
               clientRequestId: "managed-active-thread-1",
-            });
+            }).pipe(
+              Effect.provideService(Clock.Clock, {
+                currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
+                currentTimeMillis: clock.currentTimeMillis,
+                currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+                currentTimeNanos: clock.currentTimeNanos,
+                monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+                monotonicTimeNanos: clock.monotonicTimeNanos,
+                sleep: (duration) => clock.sleep(Duration.divideUnsafe(duration, 100)),
+              }),
+            );
             const activeThread = (yield* decodeCreateThreadsResult(
               activeThreadCall.structuredContent,
             ).pipe(Effect.orDie)).threads[0]!;
@@ -3428,7 +3479,7 @@ describe("orchestrator MCP toolkit", () => {
             const activeTimeout = yield* decodeThreadWaitResult(
               activeTimeoutCall.structuredContent,
             ).pipe(Effect.orDie);
-            expect(activeTimeout).toMatchObject({
+            expect(activeTimeout).toEqual({
               runId: activeRun.id,
               status: "running",
               timedOut: true,
@@ -3702,10 +3753,7 @@ describe("orchestrator MCP toolkit", () => {
             const interrupted = yield* decodeThreadInterruptResult(
               interruptCall.structuredContent,
             ).pipe(Effect.orDie);
-            expect(interrupted).toMatchObject({
-              runId: activeRun.id,
-              status: "interrupt_requested",
-            });
+            expect(interrupted).toEqual({ status: "interrupt_requested" });
             const interruptedWaitCall = yield* invoke("t3_thread_wait", {
               threadId: activeThread.threadId,
               runId: activeRun.id,
@@ -5650,10 +5698,7 @@ describe("orchestrator MCP toolkit", () => {
           const interrupt = yield* decodeThreadInterruptResult(
             interruptCall.structuredContent,
           ).pipe(Effect.orDie);
-          expect(interrupt).toMatchObject({
-            runId: runningFollowupRunId,
-            status: "interrupt_requested",
-          });
+          expect(interrupt).toEqual({ status: "interrupt_requested" });
           yield* orchestrator
             .streamStoredEventsFrom({
               threadId: delegatedChildThreadId,

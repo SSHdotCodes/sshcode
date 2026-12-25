@@ -3,6 +3,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { afterEach, assert, expect, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -405,6 +406,8 @@ const checkContextsPage = (
 
 /** A pull request's base and head, as the REST read a file expansion starts from answers them. */
 const pullRequestRefs = encodeJson({ base: { sha: "a1b2c3d" }, head: { sha: "b1c2d3e" } });
+/** Where that pull request's branch left its base, as the comparison of the two answers it. */
+const pullRequestMergeBase = encodeJson({ merge_base_commit: { sha: "c1d2e3f" } });
 
 /** A cross-repository pull request whose head waits on a maintainer to run its workflows. */
 const crossRepositoryDetail = (headRefOid = "abc123") =>
@@ -1324,6 +1327,48 @@ layer("GitHubPullRequestApi.layer", (it) => {
     }),
   );
 
+  it.effect("reads past one page only to carry on behind rows already sent", () =>
+    Effect.gen(function* () {
+      const at = "2026-07-02T00:00:00Z";
+      const page = (from: number, endCursor: string | null) =>
+        output(
+          encodeJson({
+            data: {
+              search: {
+                pageInfo: { hasNextPage: endCursor !== null, endCursor },
+                nodes: Array.from({ length: 100 }, (_, index) =>
+                  searchItem(from + index, "acme/web", at),
+                ),
+              },
+            },
+          }),
+        );
+      mockedExecute
+        .mockReturnValueOnce(Effect.succeed(page(1, "second")))
+        .mockReturnValueOnce(Effect.succeed(page(101, null)))
+        .mockReturnValueOnce(Effect.succeed(page(1, "second")));
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const search = {
+        cwd: "/w",
+        host: "github.com",
+        repositories: ["acme/web"],
+        state: "open",
+        involvement: "all",
+        viewer: "bilal",
+        limit: 198,
+      } as const;
+      const carriedOn = yield* cli.searchPullRequests({
+        ...search,
+        cursor: { updatedBefore: at, delivered: 99 },
+      });
+      assert.lengthOf(carriedOn.items, 198);
+      assert.isTrue(carriedOn.truncated);
+      const first = yield* cli.searchPullRequests(search);
+      assert.lengthOf(first.items, 100);
+      assert.isTrue(first.truncated);
+    }),
+  );
+
   it.effect("files each searched row under the repository it came from", () =>
     Effect.gen(function* () {
       mockedExecute.mockReturnValue(
@@ -1669,6 +1714,34 @@ layer("GitHubPullRequestApi.layer", (it) => {
       expect(searchOfCall(0)).toBe(
         'is:pr is:open label:"needs design" label:"quote" -label:"wip" author:"octocat" ' +
           "draft:false review:changes_requested status:failure sort:updated-desc repo:acme/web",
+      );
+    }),
+  );
+
+  it.effect("asks for an app's pull requests under the name GitHub's search knows", () =>
+    Effect.gen(function* () {
+      mockedExecute.mockImplementation((call) =>
+        Effect.succeed(
+          call.kind === "graphql" && call.query.includes("pullRequests(")
+            ? emptyList()
+            : emptySearch(),
+        ),
+      );
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+
+      yield* cli.listPullRequests({
+        cwd: "/w",
+        repository: "acme/web",
+        host: "github.com",
+        state: "open",
+        involvement: "all",
+        viewer: "bilal",
+        limit: 10,
+        filters: { author: "app/dependabot" },
+      });
+
+      expect(searchOfCall(0)).toBe(
+        "is:pr is:open author:app/dependabot sort:updated-desc repo:acme/web",
       );
     }),
   );
@@ -2598,6 +2671,43 @@ layer("GitHubPullRequestApi.layer", (it) => {
     }),
   );
 
+  it.effect.each([
+    // Sent to GitHub, which refuses the merge when the branch has other commits by then.
+    { action: "merge", status: "CLEAN", pinned: true },
+    { action: "enable-auto-merge", status: "CLEAN", pinned: true },
+    // A merge that waits is meant to take the commits that still come.
+    { action: "enable-auto-merge", status: "BLOCKED", pinned: false },
+  ] as const)("merges the commits the reader saw: $action while $status", (scenario) =>
+    Effect.gen(function* () {
+      route([
+        "query PullRequestActionState",
+        actionState({ mergeStateStatus: scenario.status, headRefOid: "pushed-since" }),
+      ]);
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      yield* cli.runPullRequestAction({
+        cwd: "/w",
+        repository: "acme/web",
+        host: "github.com",
+        number: 7,
+        action: scenario.action,
+        mergeMethod: "squash",
+        expectedHeadSha: "seen",
+      });
+      expect([
+        ...variablesOf("mergePullRequest("),
+        ...variablesOf("enablePullRequestAutoMerge("),
+      ]).toEqual([
+        {
+          input: {
+            pullRequestId: "PR_7",
+            mergeMethod: "SQUASH",
+            ...(scenario.pinned ? { expectedHeadOid: "seen" } : {}),
+          },
+        },
+      ]);
+    }),
+  );
+
   it.effect("does not fetch a message for rebase merges", () =>
     Effect.gen(function* () {
       route(["query PullRequestActionState", actionState()]);
@@ -2693,10 +2803,13 @@ layer("GitHubPullRequestApi.layer", (it) => {
 
   it.effect("takes auto-merge back off without naming a strategy", () =>
     Effect.gen(function* () {
-      route([NODE_ID_QUERY, nodeIdAnswer("PR_7")]);
+      const queued = (isInMergeQueue: boolean) =>
+        route([
+          "PullRequestMergeQueueState",
+          { data: { repository: { pullRequest: { id: "PR_7", isInMergeQueue } } } },
+        ]);
       const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
-
-      yield* cli.runPullRequestAction({
+      const takeOff = cli.runPullRequestAction({
         cwd: "/w",
         repository: "acme/web",
         host: "github.com",
@@ -2705,7 +2818,16 @@ layer("GitHubPullRequestApi.layer", (it) => {
         mergeMethod: "squash",
       });
 
+      queued(false);
+      yield* takeOff;
       expect(variablesOf("disablePullRequestAutoMerge(")).toEqual([{ pullRequestId: "PR_7" }]);
+      expect(variablesOf("dequeuePullRequest(")).toEqual([]);
+
+      // In the queue there is nothing armed any more: it is taken out of the line instead.
+      queued(true);
+      yield* takeOff;
+      expect(variablesOf("disablePullRequestAutoMerge(")).toHaveLength(1);
+      expect(variablesOf("dequeuePullRequest(")).toEqual([{ pullRequestId: "PR_7" }]);
     }),
   );
 
@@ -2856,6 +2978,30 @@ layer("GitHubPullRequestApi.layer", (it) => {
         number: 7,
       });
       assert.strictEqual(detailReads, 2);
+      expect(restCallsTo("/approve")).toEqual([]);
+    }),
+  );
+
+  it.effect("approves no workflow of a commit pushed after the one on screen", () =>
+    Effect.gen(function* () {
+      workflowApprovalRoutes(() => crossRepositoryDetail("def456"), heads([7]), workflowRuns([10]));
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+
+      const error = yield* Effect.flip(
+        cli.runPullRequestAction({
+          cwd: "/w",
+          repository: "acme/web",
+          host: "github.com",
+          number: 7,
+          action: "approve-workflows",
+          expectedHeadSha: "abc123",
+        }),
+      );
+
+      expect(error).toMatchObject({
+        _tag: "GitHubWorkflowApprovalHeadChangedError",
+        number: 7,
+      });
       expect(restCallsTo("/approve")).toEqual([]);
     }),
   );
@@ -3339,6 +3485,70 @@ layer("GitHubPullRequestApi.layer", (it) => {
     }),
   );
 
+  it.effect("expands a pull request's file from where the branch left a base that moved on", () =>
+    Effect.gen(function* () {
+      mockedExecute.mockImplementation((call) => {
+        assert(call.kind === "rest");
+        return Effect.succeed(
+          output(
+            call.path === "repos/acme/web/pulls/7"
+              ? pullRequestRefs
+              : call.path.startsWith("repos/acme/web/compare/a1b2c3d...b1c2d3e?")
+                ? pullRequestMergeBase
+                : call.path,
+          ),
+        );
+      });
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+
+      const contents = yield* cli.getPullRequestDiffFileContents({
+        cwd: "/w",
+        repository: "acme/web",
+        host: "github.com",
+        number: 7,
+        changeType: "change",
+        oldPath: "src/a.ts",
+        newPath: "src/a.ts",
+      });
+
+      expect(contents).toEqual({
+        oldContents: "repos/acme/web/contents/src/a.ts?ref=c1d2e3f",
+        newContents: "repos/acme/web/contents/src/a.ts?ref=b1c2d3e",
+      });
+    }),
+  );
+
+  it.effect("still expands a pull request's file when GitHub cannot compare the two commits", () =>
+    Effect.gen(function* () {
+      mockedExecute.mockImplementation((call) => {
+        assert(call.kind === "rest");
+        return call.path.includes("/compare/")
+          ? Effect.fail(
+              new GitHubApi.GitHubApiNotFoundError({
+                host: "github.com",
+                operation: "getPullRequestDiffFileContents",
+              }),
+            )
+          : Effect.succeed(
+              output(call.path === "repos/acme/web/pulls/7" ? pullRequestRefs : call.path),
+            );
+      });
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+
+      const contents = yield* cli.getPullRequestDiffFileContents({
+        cwd: "/w",
+        repository: "acme/web",
+        host: "github.com",
+        number: 7,
+        changeType: "deleted",
+        oldPath: "src/a.ts",
+        newPath: "src/a.ts",
+      });
+
+      assert.strictEqual(contents.oldContents, "repos/acme/web/contents/src/a.ts?ref=a1b2c3d");
+    }),
+  );
+
   it.effect("reports unusable diff revisions as a structured error", () =>
     Effect.gen(function* () {
       mockedExecute.mockReturnValueOnce(Effect.succeed(output("not-a-sha\tstill-not-a-sha\n")));
@@ -3368,6 +3578,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
   it.effect("reports an oversized diff file with its path and reason", () =>
     Effect.gen(function* () {
       mockedExecute.mockReturnValueOnce(Effect.succeed(output(pullRequestRefs)));
+      mockedExecute.mockReturnValueOnce(Effect.succeed(output(pullRequestMergeBase)));
       mockedExecute.mockReturnValueOnce(Effect.succeed(output("partial", true)));
       const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
 
@@ -3388,14 +3599,15 @@ layer("GitHubPullRequestApi.layer", (it) => {
         assert.strictEqual(error.path, "src/large.ts");
         assert.strictEqual(error.reason, "oversized");
       }
-      // A deleted file is read at the base revision only.
-      assert.strictEqual(pathAt(1), "repos/acme/web/contents/src/large.ts?ref=a1b2c3d");
+      // A deleted file is read where the branch left the base only.
+      assert.strictEqual(pathAt(2), "repos/acme/web/contents/src/large.ts?ref=c1d2e3f");
     }),
   );
 
   it.effect("reports undecodable diff file contents as binary", () =>
     Effect.gen(function* () {
       mockedExecute.mockReturnValueOnce(Effect.succeed(output(pullRequestRefs)));
+      mockedExecute.mockReturnValueOnce(Effect.succeed(output(pullRequestMergeBase)));
       mockedExecute.mockReturnValueOnce(Effect.succeed(output("binary�contents", false, true)));
       const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
 
@@ -3422,6 +3634,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
   it.effect("returns valid text containing a literal replacement character", () =>
     Effect.gen(function* () {
       mockedExecute.mockReturnValueOnce(Effect.succeed(output(pullRequestRefs)));
+      mockedExecute.mockReturnValueOnce(Effect.succeed(output(pullRequestMergeBase)));
       mockedExecute.mockReturnValueOnce(Effect.succeed(output("before�after")));
       const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
 
@@ -3909,8 +4122,11 @@ layer("GitHubPullRequestApi.layer", (it) => {
                   pullRequest: {
                     author: { __typename: "User", login: "octocat", avatarUrl: "https://a/o" },
                     commits: { nodes: [] },
-                    comments: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-                    reviews: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+                    comments: {
+                      pageInfo: { hasPreviousPage: false, startCursor: null },
+                      nodes: [],
+                    },
+                    reviews: { pageInfo: { hasPreviousPage: false, startCursor: null }, nodes: [] },
                   },
                 },
               },
@@ -3944,6 +4160,123 @@ layer("GitHubPullRequestApi.layer", (it) => {
       expect(queryAt(1)).toContain("reviews(");
       expect(varsAt(1)).toMatchObject({ head: true, withComments: true, withReviews: true });
       assert.strictEqual(mockedExecute.mock.calls.length, 2);
+    }),
+  );
+
+  it.effect("keeps the newest comments of a conversation too long to read whole", () =>
+    Effect.gen(function* () {
+      // 1,205 comments as GitHub pages them from either end, a hundred at a time.
+      const total = 1205;
+      const at = (minute: number) => DateTime.formatIso(DateTime.makeUnsafe(minute * 60_000));
+      mockedExecute.mockImplementation((request) => {
+        const variables = request.kind === "graphql" ? (request.variables ?? {}) : {};
+        const newestFirst = !("commentsAfter" in variables);
+        const cursor = newestFirst ? variables.commentsBefore : variables.commentsAfter;
+        const edge = cursor === null ? (newestFirst ? total : 0) : Number(cursor);
+        const start = newestFirst ? Math.max(0, edge - 100) : edge;
+        const end = newestFirst ? edge : Math.min(total, edge + 100);
+        return Effect.succeed(
+          output(
+            encodeJson({
+              data: {
+                viewer: null,
+                repository: {
+                  pullRequest: {
+                    author: null,
+                    commits: { nodes: [] },
+                    comments: {
+                      totalCount: total,
+                      pageInfo: {
+                        hasNextPage: end < total,
+                        endCursor: String(end),
+                        hasPreviousPage: start > 0,
+                        startCursor: String(start),
+                      },
+                      nodes: Array.from({ length: end - start }, (_, index) => ({
+                        id: `IC_${start + index + 1}`,
+                        body: "Words",
+                        createdAt: at(start + index + 1),
+                        author: null,
+                      })),
+                    },
+                    reviews: { totalCount: 0, pageInfo: {}, nodes: [] },
+                  },
+                },
+              },
+            }),
+          ),
+        );
+      });
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+
+      const activity = yield* cli.getPullRequestActivity({
+        cwd: "/w",
+        repository: "acme/web",
+        host: "github.com",
+        number: 7,
+      });
+
+      expect(activity.comments).toHaveLength(1000);
+      expect(activity.comments[0]!.id).toBe("IC_206");
+      expect(activity.comments.at(-1)!.id).toBe("IC_1205");
+      expect(activity.unreadCount).toBe(205);
+    }),
+  );
+
+  it.effect("keeps the reactions of comments past the newest hundred", () =>
+    Effect.gen(function* () {
+      const remark = (id: string, reacted: boolean) => ({
+        id,
+        body: id,
+        createdAt: `2026-07-0${id}T00:00:00Z`,
+        author: { __typename: "User", login: "hubot" },
+        ...(reacted
+          ? {
+              reactionGroups: [
+                {
+                  content: "HEART",
+                  viewerHasReacted: true,
+                  reactors: { totalCount: 2, nodes: [{ login: "octocat" }, { login: "hubot" }] },
+                },
+              ],
+            }
+          : {}),
+      });
+      const page = (nodes: ReadonlyArray<unknown>, startCursor: string | null) =>
+        Effect.succeed(
+          output(
+            encodeJson({
+              data: {
+                viewer: { login: "octocat" },
+                repository: {
+                  pullRequest: {
+                    comments: {
+                      pageInfo: { hasPreviousPage: startCursor !== null, startCursor },
+                      nodes,
+                    },
+                  },
+                },
+              },
+            }),
+          ),
+        );
+      mockedExecute.mockReturnValueOnce(page([remark("2", false)], "c1"));
+      mockedExecute.mockReturnValueOnce(page([remark("1", true)], null));
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+
+      const activity = yield* cli.getPullRequestActivity({
+        cwd: "/w",
+        repository: "acme/web",
+        host: "github.com",
+        number: 7,
+      });
+
+      // The newest hundred get theirs from the review thread read, which asks for no more.
+      expect(queryAt(1)).toContain("reactionGroups");
+      expect(activity.comments.map((comment) => comment.reactions)).toEqual([
+        [{ content: "heart", count: 2, actors: ["hubot"], viewerHasReacted: true }],
+        undefined,
+      ]);
     }),
   );
 
@@ -4728,10 +5061,21 @@ layer("GitHubPullRequestApi.layer", (it) => {
             output(encodeJson({ data: { repository: { pullRequest: { id: "PR_1" } } } })),
           ),
         )
-        .mockReturnValueOnce(Effect.succeed(output("{}")));
+        .mockReturnValueOnce(
+          Effect.succeed(
+            output(
+              encodeJson({
+                data: {
+                  f0: { pullRequest: { headRefOid: "head-sha" } },
+                  f1: { pullRequest: { headRefOid: "head-sha" } },
+                },
+              }),
+            ),
+          ),
+        );
       const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
 
-      yield* cli.setPullRequestFilesViewed({
+      const headSha = yield* cli.setPullRequestFilesViewed({
         cwd: "/w",
         repository: "acme/web",
         host: "github.com",
@@ -4751,6 +5095,8 @@ layer("GitHubPullRequestApi.layer", (it) => {
         f0_path: "src/a.ts",
         f1_path: "src/b.ts",
       });
+      // Which version of the files the marks count for.
+      assert.strictEqual(headSha, "head-sha");
     }),
   );
 

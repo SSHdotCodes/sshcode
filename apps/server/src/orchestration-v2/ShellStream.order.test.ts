@@ -155,6 +155,41 @@ it.effect("a delayed decoration cannot overwrite a newer delta", () =>
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
+it.effect("a name read while an update was still being read reaches the client", () =>
+  Effect.gen(function* () {
+    const { state, connect, collect, publish } = yield* fixture;
+    const update = yield* Deferred.make<void>();
+    const decoration = yield* Deferred.make<void>();
+    const waits = [update, decoration];
+    state.read = () =>
+      Effect.suspend(() => {
+        const found = state.current;
+        const wait = waits.shift();
+        return wait === undefined
+          ? Effect.succeed(found)
+          : Deferred.await(wait).pipe(Effect.as(found));
+      });
+    const { q } = yield* collect(yield* connect());
+    yield* publish("one");
+    yield* TestClock.adjust(300);
+    assert.lengthOf(waits, 1);
+    state.current = { ...state.current, boxName: "new" };
+    announceBoxChange(row.id);
+    yield* TestClock.adjust(300);
+    assert.lengthOf(waits, 0);
+    yield* Deferred.succeed(update, undefined);
+    yield* TestClock.adjust(300);
+    yield* Deferred.succeed(decoration, undefined);
+    yield* TestClock.adjust(300);
+    const result = reduce(yield* Queue.clear(q));
+    assert.deepEqual(
+      [result.row?.title, result.row?.boxName],
+      ["one", "new"],
+      JSON.stringify(result.seen),
+    );
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
 it.effect("a re-read cannot cause dedupe to hide the final title", () =>
   Effect.gen(function* () {
     const { state, connect, collect, publish } = yield* fixture;

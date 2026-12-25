@@ -159,8 +159,8 @@ cannot drag or move threads within it. Your saved order returns when you turn it
 Choose **Settle chat** from its menu to move finished work out of the active list
 without deleting the conversation. **Un-settle chat** restores it to active work
 and prevents automatic settlement until new activity resumes the usual rules.
-Manually settling an idle thread dismisses unanswered async questions without
-sending an answer or restarting the agent. Settling also closes the thread's
+Manually settling an idle thread dismisses unanswered async questions and open
+secret cards without sending an answer or restarting the agent. Settling also closes the thread's
 terminals that wait at an idle prompt, and keeps their output. A terminal that
 runs a command, such as a dev server, stays open.
 
@@ -216,11 +216,11 @@ across connected environments. Sidebar search on web, desktop, and mobile starts
 message search after two characters. It combines keywords and meaning, includes
 archived chats, and opens results at the matching message.
 
-Use remembered title words, a model or harness name, or part of a file name.
-You can enter words in any order, and search can recover a small typo in a chat
-title. Select **More results** when a search has more history to check. Open
-**Find in chat** from the iPhone chat header to search the conversation you are
-reading, including older messages.
+Use remembered title words, a model or harness name, or part of a file name. You
+can enter words in any order or ask a short question. When nothing has a word as
+you typed it, search looks for the closest one. Select **More results** when a
+search has more history to check. Open **Find in chat** from the iPhone chat
+header to search the conversation you are reading, including older messages.
 
 Search stays on the connected machine. If its local embedding model is unavailable,
 keyword search still works. Check progress or rebuild the index in **Settings →
@@ -251,8 +251,8 @@ the continuation finishes. If the queue was held by a restart, resume it then.
 
 When the provider reports a reset time, choose **Resume at reset** to schedule a
 continuation. You can cancel it from the thread. Enable **Continue stopped
-chats** in **Settings → Chats** on web and desktop, or **Auto-resume limited threads**
-in **Settings → Chats** on mobile, to schedule limit stops by default.
+chats** in **Settings → Chats** to schedule limit stops by default. It also continues
+chats that stopped because an account was signed out, once you sign in again.
 The environment must be running when the reset arrives; it resumes overdue
 continuations after a restart. Sending a new message, archiving, or settling the
 thread prevents a pending continuation from starting.

@@ -72,10 +72,7 @@ it("folds the chat's totals into one line and keeps the fold open for the next c
     expect(labels()).toEqual(["Context: 402K / 512K", "Usage: 38.5B · $10,147.67 +"]);
     state.usage = { ...(state.usage as object), refreshing: true };
     await render("megathread");
-    expect(labels()).toEqual([
-      "Context: 402K / 512K",
-      "Usage: 38.5B · $10,147.67 + · updating…",
-    ]);
+    expect(labels()).toEqual(["Context: 402K / 512K", "Usage: 38.5B · $10,147.67 + · updating…"]);
     state.usage = { ...(state.usage as object), refreshing: undefined };
     await render("megathread");
     const fold = host.querySelector<HTMLButtonElement>('[aria-label^="Usage:"]')!;

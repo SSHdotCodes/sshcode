@@ -4,6 +4,7 @@ import {
   isProviderNativeSubagentThread,
   MessageId,
   OrchestrationV2DispatchCommandError,
+  SECRET_REQUEST_TURN_ITEM_ID_PREFIX,
   type EnvironmentId,
   type ProviderDriverKind,
   type ProviderInstanceId,
@@ -102,7 +103,10 @@ function activityOf(
         ? "user_input"
         : null;
   if (waitsOn === "approval") return { state: "needs-you", stateLabel: "Needs your approval" };
-  if (waitsOn === "user_input") return { state: "needs-you", stateLabel: "Needs your answer" };
+  if (waitsOn === "user_input") {
+    const forKey = source.pendingRuntimeRequest?.id.startsWith(SECRET_REQUEST_TURN_ITEM_ID_PREFIX);
+    return { state: "needs-you", stateLabel: forKey ? "Needs a key" : "Needs your answer" };
+  }
   if (waitsOn === "lead") return { state: "waiting", stateLabel: SUBAGENT_WAITS_ON_LEAD };
   const status = resolveChatStatus({
     runtime: thread.runtime,
@@ -499,7 +503,36 @@ export interface Broadcast {
   readonly run: () => Promise<BroadcastResult>;
 }
 
-/** Enough to be quick with 150 chats without a burst the server has to queue anyway. */
+/** One chat's message of a broadcast. */
+interface BroadcastSend {
+  readonly target: BroadcastTarget;
+  messageId: MessageId;
+  /** How often the server refused it. Each try after a refusal takes a new command id. */
+  refusals: number;
+  /** The id in use went out before, and the server has not said what became of it. */
+  unanswered: boolean;
+  outcome: "sent" | "finished" | { readonly reason: string } | null;
+}
+
+const sendsOf = new WeakMap<Broadcast, ReadonlyArray<BroadcastSend>>();
+
+/**
+ * The same words sent again as a new broadcast. A chat whose answer was lost may have them
+ * already, so its message keeps the id the server knows.
+ */
+function keepUnansweredIds(next: Broadcast, before: Broadcast) {
+  const sends = sendsOf.get(before)?.filter((send) => send.unanswered) ?? [];
+  const byChat = new Map(sends.map((send) => [send.target.key, send]));
+  for (const send of sendsOf.get(next) ?? []) {
+    const known = byChat.get(send.target.key);
+    if (known === undefined) continue;
+    send.messageId = known.messageId;
+    send.refusals = known.refusals;
+    send.unanswered = true;
+  }
+}
+
+/** For each computer: quick with 150 chats, without a burst its server has to queue anyway. */
 const SENDS_AT_ONCE = 8;
 
 const isDispatchError = Schema.is(OrchestrationV2DispatchCommandError);
@@ -547,17 +580,15 @@ export function createBroadcast(input: {
   };
   const targets = [...new Map(input.targets.map((target) => [target.key, target])).values()];
   const count = targets.filter((target) => active(target) !== null).length;
-  const entries = targets.map((target, index) => ({
+  const entries = targets.map((target, index): BroadcastSend => ({
     target,
     messageId: MessageId.make(`broadcast:${count}:${id}:${index}`),
     refusals: 0,
-    /** The id in use went out before, and the server has not said what became of it. */
     unanswered: false,
-    outcome: null as "sent" | "finished" | { readonly reason: string } | null,
+    outcome: null,
   }));
-  type Entry = (typeof entries)[number];
 
-  const dispatch = async (entry: Entry, thread: EnvironmentThreadShell) => {
+  const dispatch = async (entry: BroadcastSend, thread: EnvironmentThreadShell) => {
     entry.unanswered = true;
     const result = await input.send({
       environmentId: entry.target.environmentId,
@@ -583,7 +614,7 @@ export function createBroadcast(input: {
     return result;
   };
 
-  const deliver = async (entry: Entry) => {
+  const deliver = async (entry: BroadcastSend) => {
     const thread = active(entry.target);
     if (thread === null) {
       entry.outcome = "finished";
@@ -600,11 +631,18 @@ export function createBroadcast(input: {
     const waiting = entries.filter(
       (entry) => entry.outcome !== "sent" && entry.outcome !== "finished",
     );
-    const sendNext = async () => {
-      for (let entry = waiting.shift(); entry !== undefined; entry = waiting.shift())
+    const sendNext = async (line: BroadcastSend[]) => {
+      for (let entry = line.shift(); entry !== undefined; entry = line.shift())
         await deliver(entry);
     };
-    await Promise.all(Array.from({ length: SENDS_AT_ONCE }, sendNext));
+    // A send waits minutes for a computer that is away, so nobody elsewhere stands behind it.
+    const computers = new Set(waiting.map((entry) => entry.target.environmentId));
+    await Promise.all(
+      [...computers].flatMap((environmentId) => {
+        const line = waiting.filter((entry) => entry.target.environmentId === environmentId);
+        return Array.from({ length: SENDS_AT_ONCE }, () => sendNext(line));
+      }),
+    );
     return {
       sent: entries.filter((entry) => entry.outcome === "sent").length,
       finished: entries.flatMap((entry) => (entry.outcome === "finished" ? [entry.target] : [])),
@@ -615,13 +653,15 @@ export function createBroadcast(input: {
   };
 
   let running: Promise<BroadcastResult> | null = null;
-  return {
+  const broadcast: Broadcast = {
     text,
     run: () =>
       (running ??= runOnce().finally(() => {
         running = null;
       })),
   };
+  sendsOf.set(broadcast, entries);
+  return broadcast;
 }
 
 /** `Skipped “Fix login”: it had finished.` for the toast, or null when nobody was. */
@@ -697,6 +737,12 @@ export interface BroadcastNotice {
   readonly show: (() => void) | null;
 }
 
+export interface BroadcastDrafts {
+  get(key: string): string | undefined;
+  set(key: string, text: string): void;
+  delete(key: string): void;
+}
+
 /**
  * The one open broadcast of an app: what was typed, what is on its way and how it went. The app
  * keeps the request where its dialog can watch it.
@@ -707,18 +753,25 @@ export function createBroadcastDesk(input: {
   readonly notify: (notice: BroadcastNotice) => void;
   /** The open dialog shows that it was sent and closes itself, in place of a notice. */
   readonly dialogSaysSent?: boolean;
+  /** Where what was typed is kept. In memory when absent. */
+  readonly drafts?: BroadcastDrafts;
 }) {
-  const drafts = new Map<string, string>();
+  const drafts: BroadcastDrafts = input.drafts ?? new Map<string, string>();
   const draftKey = (lead: ScopedThreadRef | null) => (lead === null ? "" : threadKey(lead));
+  /** The broadcast nobody was heard to get, while its words are back in the box unchanged. */
+  const givenBack = new Map<string, Broadcast>();
   const setDraft = (lead: ScopedThreadRef | null, text: string) => {
-    if (text === "") drafts.delete(draftKey(lead));
-    else drafts.set(draftKey(lead), text);
+    const key = draftKey(lead);
+    if (givenBack.get(key)?.text !== text.trim()) givenBack.delete(key);
+    if (text === "") drafts.delete(key);
+    else drafts.set(key, text);
   };
+  const draft = (lead: ScopedThreadRef | null) => drafts.get(draftKey(lead)) ?? "";
   return {
     open: (lead: ScopedThreadRef | null) => input.write({ lead, run: null }),
     close: () => input.write(null),
     /** What was typed and not sent. Closing the dialog does not lose it. */
-    draft: (lead: ScopedThreadRef | null) => drafts.get(draftKey(lead)) ?? "",
+    draft,
     setDraft,
     /**
      * Sends the open dialog's broadcast, or tries its failures again, and reports how it went.
@@ -733,9 +786,16 @@ export function createBroadcastDesk(input: {
       if (request === null || (request.run !== null && request.run.result === null)) return;
       const { lead } = request;
       const sending: BroadcastRequest = { lead, run: { broadcast, result: null } };
+      const before = givenBack.get(draftKey(lead));
+      if (before?.text === broadcast.text) keepUnansweredIds(broadcast, before);
       input.write(sending);
+      // It can take minutes. A dialog opened again meanwhile must not offer the same words again.
+      if (draft(lead).trim() === broadcast.text.trim()) setDraft(lead, "");
       const result = await broadcast.run();
-      if (result.sent > 0) setDraft(lead, "");
+      if (result.sent === 0 && draft(lead) === "") {
+        givenBack.set(draftKey(lead), broadcast);
+        setDraft(lead, broadcast.text);
+      }
       const isOpen = input.read() === sending;
       if (result.failed.length > 0) {
         const show = () => input.write({ lead, run: { broadcast, result } });

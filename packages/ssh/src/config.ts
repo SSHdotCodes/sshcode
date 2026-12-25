@@ -16,18 +16,12 @@ function stripInlineComment(line: string): string {
   return (hashIndex >= 0 ? line.slice(0, hashIndex) : line).trim();
 }
 
+/** Words of a line; one in double quotes may hold spaces, as in OpenSSH. */
 function splitDirectiveArgs(value: string): ReadonlyArray<string> {
-  const args: Array<string> = [];
-  for (const rawEntry of value
-    .replace(/=(?!=)/gu, " ")
-    .trim()
-    .split(/\s+/u)) {
-    const entry = rawEntry.trim();
-    if (entry.length > 0) {
-      args.push(entry);
-    }
-  }
-  return args;
+  return Array.from(
+    value.replace(/=(?!=)/gu, " ").matchAll(/"([^"]*)"|[^\s"]+/gu),
+    ([word, quoted]) => quoted ?? word,
+  ).filter((word) => word.length > 0);
 }
 
 function expandHomePath(input: string, homeDir: string): string {
@@ -78,7 +72,8 @@ const expandGlob = Effect.fnUntraced(function* (pattern: string) {
   const entries = yield* fs.readDirectory(directory);
   const matchedPaths: string[] = [];
   for (const entry of entries) {
-    if (!matcher.test(entry)) {
+    // As in a shell, a wildcard leaves hidden files out.
+    if (!matcher.test(entry) || (entry.startsWith(".") && !basePattern.startsWith("."))) {
       continue;
     }
     const entryPath = path.join(directory, entry);
@@ -127,11 +122,12 @@ const collectSshConfigAliasesFromFile = Effect.fnUntraced(function* (
         );
         const includedPaths = yield* expandGlob(resolvedPattern);
         for (const includedPath of includedPaths) {
+          // ssh reads past a folder the pattern matches, so it must not cost the other hosts.
           const includedAliases = yield* collectSshConfigAliasesFromFile(
             includedPath,
             visited,
             homeDir,
-          );
+          ).pipe(Effect.orElseSucceed(() => NO_HOSTS));
           for (const alias of includedAliases) {
             aliases.add(alias);
           }
@@ -262,7 +258,7 @@ export const discoverSshHosts = Effect.fnUntraced(
   Effect.mapError(
     (cause) =>
       new SshHostDiscoveryError({
-        message: "Failed to discover SSH hosts.",
+        message: "The SSH hosts on this computer could not be read.",
         cause,
       }),
   ),

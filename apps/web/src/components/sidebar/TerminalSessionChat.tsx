@@ -34,9 +34,12 @@ import {
 } from "../chat/MessagesTimeline";
 import { singleToolCallLabel } from "../chat/MessagesTimeline.logic";
 import { ToolOutputText } from "../chat/ToolOutputText";
-import { cn } from "../../lib/utils";
+import { ignoreSecondClick } from "../../lib/secondClick";
+import { cn, randomUUID } from "../../lib/utils";
 import { UserMessageBubble } from "../chat/UserMessageBubble";
 import { TimelineSystemDivider } from "../chat/TimelineSystemDivider";
+import { useKeptText } from "../../hooks/useKeptText";
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useUiMode } from "../../hooks/useTheme";
 import "../chat/discordChat.css";
 import { useEnvironmentQuery } from "../../state/query";
@@ -47,6 +50,7 @@ import {
   TERMINAL_SESSION_LABEL,
   composerTextAfterSend,
   terminalCommandFailure,
+  terminalReplyIds,
   terminalSessionRows,
   terminalToolDetails,
   terminalToolEntry,
@@ -68,12 +72,15 @@ export function TerminalSessionChat(props: {
   );
   const allowed = useAtomValue(claudeRcEnvironment.command.permissionAtom(props.environmentId));
   const run = useAtomCommand(claudeRcEnvironment.command, { reportFailure: false });
-  const [text, setText] = useState("");
+  const [text, setText] = useKeptText(
+    `terminal-session:${props.environmentId}:${props.session.id}`,
+  );
   const [sendError, setSendError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [interrupting, setInterrupting] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
+  const privateLabel = usePrivacyLabel();
   const [uiMode] = useUiMode();
   const discord = uiMode === "discord";
   const state = watch.data;
@@ -97,10 +104,16 @@ export function TerminalSessionChat(props: {
     setSendError(null);
     const result = await run({
       environmentId: props.environmentId,
-      input: { action: "send", sessionId: props.session.id, text: draft },
+      input: {
+        action: "send",
+        sessionId: props.session.id,
+        text: draft,
+        requestId: terminalReplyIds.forSend(props.session.id, draft, randomUUID),
+      },
     });
     setSending(false);
     if (result._tag === "Success") {
+      terminalReplyIds.sent(props.session.id);
       setText((current) => composerTextAfterSend(current, draft, true));
       return;
     }
@@ -148,9 +161,15 @@ export function TerminalSessionChat(props: {
           <TerminalIcon className="size-4 shrink-0 text-muted-foreground" />
           <div className="min-w-0 flex-1">
             <h2 className="truncate text-sm font-medium">
-              {props.session.title || TERMINAL_SESSION_LABEL}
+              {privateLabel(
+                "Chat",
+                props.session.id,
+                props.session.title || TERMINAL_SESSION_LABEL,
+              )}
             </h2>
-            <p className="truncate text-xs text-muted-foreground">{props.machineLabel}</p>
+            <p className="truncate text-xs text-muted-foreground">
+              {privateLabel("Computer", props.environmentId, props.machineLabel)}
+            </p>
           </div>
           <span className="shrink-0 rounded border px-1.5 py-0.5 text-2xs text-muted-foreground">
             {TERMINAL_SESSION_LABEL}
@@ -188,7 +207,11 @@ export function TerminalSessionChat(props: {
             );
           })}
           {(state?.permissions ?? []).map((permission) => (
-            <div key={permission.requestId} data-dc-timeline-row={discord || undefined}>
+            <div
+              key={permission.requestId}
+              data-dc-timeline-row={discord || undefined}
+              onClickCapture={ignoreSecondClick}
+            >
               <div className="rounded-xl border border-border bg-card px-4 py-3">
                 <p className="text-sm font-medium text-foreground">{permission.toolName}</p>
                 <p className="mt-1 text-sm text-muted-foreground">{permission.description}</p>
@@ -259,7 +282,10 @@ export function TerminalSessionChat(props: {
                   rows={2}
                   placeholder="Message the terminal session"
                   className="max-h-40 min-h-12 w-full resize-none bg-transparent px-1 py-1 text-sm text-foreground outline-none"
-                  onChange={(event) => setText(event.target.value)}
+                  onChange={(event) => {
+                    terminalReplyIds.edited(props.session.id, event.target.value);
+                    setText(event.target.value);
+                  }}
                   onKeyDown={(event) => {
                     if (
                       event.key === "Enter" &&

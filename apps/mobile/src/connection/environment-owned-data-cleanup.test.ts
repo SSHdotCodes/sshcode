@@ -12,8 +12,10 @@ const harness = vi.hoisted(() => ({
   clearPendingSends: vi.fn<(environmentId: string) => Promise<void>>(),
   clearRecentShortcuts: vi.fn<(environmentId: string) => Promise<void>>(),
   clearComposerErrors: vi.fn(),
+  removeItemSync: vi.fn<(key: string) => void>(),
 }));
 
+vi.mock("expo-sqlite/kv-store", () => ({ default: { removeItemSync: harness.removeItemSync } }));
 vi.mock("../persistence/imperative", () => ({
   removeRecentThreadShortcutsForEnvironment: harness.clearRecentShortcuts,
 }));
@@ -52,6 +54,8 @@ describe("EnvironmentOwnedDataCleanup", () => {
         new Promise<void>((resolve) => {
           releaseDrafts = resolve;
         }).then(() => {
+          // Their receipts go last: without them, missing drafts were never here.
+          expect(harness.removeItemSync).not.toHaveBeenCalled();
           draftsCleared = true;
         }),
       );
@@ -60,6 +64,9 @@ describe("EnvironmentOwnedDataCleanup", () => {
       yield* cleanup.clear(ENVIRONMENT_ID);
 
       expect(draftsCleared).toBe(true);
+      expect(harness.removeItemSync).toHaveBeenCalledExactlyOnceWith(
+        "sshcode:draft-receipts:v1:environment-1",
+      );
       expect(harness.clearRecentShortcuts).toHaveBeenCalledWith(ENVIRONMENT_ID);
       expect(harness.clearComposerErrors).toHaveBeenCalledWith(ENVIRONMENT_ID);
       expect(warnings).toEqual([

@@ -70,6 +70,8 @@ export interface ThreadRuntimeSummary {
   /** The record `lastError` came from, with its change time so a repeated failure differs. */
   readonly lastErrorSource?: string | null;
   readonly usageLimitResetAt?: string | null;
+  /** The failed turn is tried again by itself then. */
+  readonly retryAt?: string;
   readonly updatedAt: string;
 }
 
@@ -228,7 +230,9 @@ function shellRuntime(thread: OrchestrationV2ThreadShell): ThreadRuntimeSummary 
   ) {
     return null;
   }
-  const status = parkAtIdle ? "idle" : (thread.activityRunStatus ?? thread.status);
+  // Lists read "idle" as Waiting. A session continued from elsewhere has no run yet either.
+  const restingStatus = thread.status === "idle" ? "completed" : thread.status;
+  const status = parkAtIdle ? "idle" : (thread.activityRunStatus ?? restingStatus);
   const waitingOnBackgroundWork =
     parkAtIdle && thread.activeRunId !== null && thread.activityRunStatus === "running";
   return {
@@ -245,6 +249,7 @@ function shellRuntime(thread: OrchestrationV2ThreadShell): ThreadRuntimeSummary 
     lastError: thread.lastError ?? null,
     lastErrorClass: thread.lastErrorClass ?? null,
     usageLimitResetAt: thread.usageLimitResetAt ?? null,
+    ...(thread.providerRetryAt === undefined ? {} : { retryAt: thread.providerRetryAt }),
     updatedAt: iso(thread.updatedAt),
   };
 }

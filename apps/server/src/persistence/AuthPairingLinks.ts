@@ -10,6 +10,7 @@ import * as SqlSchema from "effect/sql/SqlSchema";
 
 import { AuthEnvironmentScopes } from "@t3tools/contracts";
 
+import { ListedEnd, listedOr, ListedScopes, ListedStart } from "./AuthSessions.ts";
 import {
   type AuthPairingLinkRepositoryError,
   PersistenceDecodeError,
@@ -87,6 +88,15 @@ const AuthPairingLinkRawDbRow = Schema.Struct({
 });
 
 const decodeAuthPairingLinkDbRow = Schema.decodeUnknownEffect(AuthPairingLinkRecord);
+const decodeListedPairingLinkRow = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    ...AuthPairingLinkRecord.fields,
+    method: listedOr(AuthPairingLinkRecord.fields.method, "one-time-token"),
+    scopes: ListedScopes,
+    createdAt: ListedStart,
+    expiresAt: ListedEnd,
+  }),
+);
 
 export class AuthPairingLinkRepository extends Context.Service<
   AuthPairingLinkRepository,
@@ -353,7 +363,7 @@ export const make = Effect.gen(function* () {
       ),
       Effect.flatMap((rows) =>
         Effect.forEach(rows, (row) =>
-          decodeAuthPairingLinkDbRow(row).pipe(
+          decodeListedPairingLinkRow(row).pipe(
             Effect.mapError((cause) =>
               PersistenceDecodeError.fromSchemaError(
                 "AuthPairingLinkRepository.listActive:decodeRows",

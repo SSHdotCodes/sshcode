@@ -86,6 +86,8 @@ export interface RemoteLinkLocalState {
   /** Times (ms) of accepted incoming messages within the last day. */
   readonly received: ReadonlyArray<number>;
   readonly nextMessage: number;
+  /** The frame or held id `nextMessage` was given to, while its delivery is not known to be done. */
+  readonly delivering?: string;
   readonly factsRev: number;
   readonly held: ReadonlyArray<ThreadLinkHeldMessage>;
 }
@@ -98,6 +100,12 @@ const emptyState: RemoteLinkLocalState = {
   held: [],
 };
 
+type RedeemedInvite = (input: {
+  readonly linkId: CommandId;
+  readonly threadId: ThreadId;
+  readonly facts: FactsFrame;
+}) => Effect.Effect<{ readonly origin: string; readonly matchCode?: string }, ThreadLinkError>;
+
 export interface RemoteLinkTransportShape {
   /** L3: a single-use 24-hour invite on this computer's guest address. */
   readonly createInvite: (input: {
@@ -108,16 +116,16 @@ export interface RemoteLinkTransportShape {
     { readonly inviteUrl: string; readonly inviteExpiresAt: string; readonly shareId: string },
     ThreadLinkError
   >;
-  readonly revokeInvite: (input: { readonly linkId: CommandId }) => Effect.Effect<void>;
-  readonly approve: (input: { readonly linkId: CommandId }) => Effect.Effect<void, ThreadLinkError>;
-  readonly decline: (input: { readonly linkId: CommandId }) => Effect.Effect<void>;
-  /** L4: check, redeem and dial; `facts` goes out right after `hello`. */
-  readonly pasteInvite: (input: {
+  readonly revokeInvite: (input: {
     readonly linkId: CommandId;
-    readonly threadId: ThreadId;
-    readonly inviteUrl: string;
-    readonly facts: FactsFrame;
-  }) => Effect.Effect<{ readonly origin: string; readonly matchCode?: string }, ThreadLinkError>;
+  }) => Effect.Effect<void, ThreadLinkError>;
+  readonly approve: (input: { readonly linkId: CommandId }) => Effect.Effect<void, ThreadLinkError>;
+  readonly decline: (input: { readonly linkId: CommandId }) => Effect.Effect<void, ThreadLinkError>;
+  /**
+   * L4: check and redeem, which waits for the other computer. The answered function stores the
+   * link and starts dialing; `facts` goes out right after `hello`.
+   */
+  readonly pasteInvite: (inviteUrl: string) => Effect.Effect<RedeemedInvite, ThreadLinkError>;
   /** L4: onto the socket, or into the link's outbox while it is down. */
   readonly send: (input: {
     readonly linkId: CommandId;
@@ -172,7 +180,12 @@ export interface RemoteLinkServiceShape {
     /** Stable per send, so a retried call reuses the frame id the peer dedupes on. */
     readonly key: string;
   }) => Effect.Effect<
-    { readonly delivery: "sent" | "queued"; readonly frameId: string },
+    {
+      readonly delivery: "sent" | "queued";
+      readonly frameId: string;
+      /** Queued because the other computer is away, not because it takes no more for now. */
+      readonly offline: boolean;
+    },
     ThreadLinkError
   >;
   /** One decoded frame from the peer; a `msg` gets its answer back, every other frame none. */
@@ -180,11 +193,11 @@ export interface RemoteLinkServiceShape {
     linkId: CommandId,
     frame: LinkFrame,
   ) => Effect.Effect<RemoteLinkAnswer | undefined>;
-  /** Queued messages to the peer were dropped (7 days old or over the outbox limit). */
+  /** Queued messages to the peer were dropped (7 days old). */
   readonly outboxDropped: (
     linkId: CommandId,
     count: number,
-    reason: "expired" | "overflow",
+    reason: "expired",
   ) => Effect.Effect<void>;
   /** Host: the other computer redeemed the invite; waiting for approval. */
   readonly requested: (input: {
@@ -233,6 +246,8 @@ const changed = new ThreadLinkError({ message: "This link has changed." });
 /** Retried create and paste replies: at most this many, for at most this long (H5). */
 const REPLY_CACHE_ENTRIES = 64;
 const REPLY_CACHE_MS = 10 * 60 * 1000;
+/** A socket that is back sooner was no absence: the chat never says "offline" for it. */
+const OFFLINE_AFTER_MS = 5_000;
 
 export interface RemoteLinkServiceOptions {
   readonly journal?: LinkEditJournal;
@@ -252,6 +267,8 @@ export interface RemoteLinkServiceOptions {
   readonly enableRemoteLinks?: Effect.Effect<void, ThreadLinkError>;
   /** Owner-only rollback to persist `remoteLinks: false` if one-step paste fails to redeem. */
   readonly disableRemoteLinks?: Effect.Effect<void, ThreadLinkError>;
+  /** How long a link's socket may be down before the chat shows it offline. */
+  readonly offlineAfterMs?: number;
 }
 
 export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
@@ -280,6 +297,8 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
     );
     const lock = yield* Semaphore.make(1);
     const serial = <A, E>(effect: Effect.Effect<A, E>) => lock.withPermits(1)(effect);
+    // One paste at a time, so a retried one finds the first one's answer.
+    const pasting = yield* Semaphore.make(1);
 
     const resolveApprovalWorkspace = (thread: OrchestrationV2AppThread) =>
       Effect.gen(function* () {
@@ -300,7 +319,9 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
         return yield* resolveFolderRealPath(thread.id, candidate);
       });
 
-    // Which chat holds each remote link, and which links each chat holds, kept from the stream.
+    // Which chat holds each remote link, and which links each chat holds, kept from the stream
+    // alone: a change made here ahead of it would hide a removal the stream still brings, or
+    // make a new link look removed to an older event.
     const chatOfLink = new Map<string, ThreadId>();
     const linksOfChat = new Map<ThreadId, Set<string>>();
     // Links this service removed itself (revoke, decline): the transport already knows.
@@ -368,7 +389,6 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
             });
           },
         });
-        if (thread !== undefined) remember(thread);
         return thread;
       });
 
@@ -398,7 +418,7 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
             ? listed
             : undefined;
         const { runs } = yield* orchestrator
-          .getThreadRecords(thread.id, ["runs"])
+          .getThreadRecords(thread.id, ["runs"], { activeRunsOnly: true })
           .pipe(Effect.orElseSucceed(() => ({ runs: [] })));
         // The chat's folder: its worktree, else its project's checkout (§8.2).
         const directory =
@@ -431,6 +451,9 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
     // The peer drops `facts` closer than 2 s apart (§10), so each link's facts are paced, and
     // facts equal to the last ones sent are not sent again.
     const factsGapMs = LINK_LIMITS.factsIntervalMs + 250;
+    // Links whose socket is down, and since when.
+    const awaySince = new Map<string, DateTime.Utc>();
+    const offlineAfterMs = options.offlineAfterMs ?? OFFLINE_AFTER_MS;
     const factsPace = new Map<
       string,
       { at: number; due: boolean; last?: string; working?: boolean }
@@ -534,6 +557,7 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
         forgetLink(linkId);
       });
     const forgetLink = (linkId: string) => {
+      awaySince.delete(linkId);
       unsettled.delete(linkId);
       factsPace.delete(linkId);
       dropCachedReplies(CommandId.make(linkId));
@@ -602,7 +626,6 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
                   ...(notices === undefined ? {} : { notices }),
                 }),
         });
-        if (thread !== undefined) remember(thread);
         // The command id was used before: the chat kept the first link, not this one.
         if (linkById(thread ?? (yield* readThread(threadId)), link.id) === undefined)
           return yield* changed;
@@ -631,14 +654,18 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
             },
       );
 
-    /** Dispatches one peer message into its chat as the linked chat's agent, never the user. */
-    const dispatchIncoming = (link: RemoteThreadLink, text: string) =>
+    /**
+     * Dispatches one peer message into its chat as the linked chat's agent, never the user. A
+     * message that comes again after a crash (`key` is its frame or held id) keeps its number, so
+     * the orchestrator knows it: the chat gets it once.
+     */
+    const dispatchIncoming = (link: RemoteThreadLink, text: string, key: string) =>
       Effect.gen(function* () {
         const threadId = chatOfLink.get(link.id);
         if (threadId === undefined) return yield* changed;
         const state = yield* loadState(link.id);
-        const n = state.nextMessage + 1;
-        yield* transport.saveState(link.id, { ...state, nextMessage: n });
+        const n = state.delivering === key ? state.nextMessage : state.nextMessage + 1;
+        yield* transport.saveState(link.id, { ...state, nextMessage: n, delivering: key });
         const id = `link-msg:${link.id}:${n}`;
         yield* orchestrator
           .dispatch({
@@ -655,7 +682,18 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
             // The orchestrator takes provenance from the stored link record again.
             linkedPeer: remoteLinkPeer(link),
           })
-          .pipe(Effect.mapError(() => changed));
+          .pipe(
+            // A refused command stays refused under its id: the next try gets a new number.
+            Effect.tapError(() =>
+              loadState(link.id).pipe(
+                Effect.flatMap(({ delivering: _refused, ...rest }) =>
+                  transport.saveState(link.id, rest),
+                ),
+                Effect.ignore,
+              ),
+            ),
+            Effect.mapError(() => changed),
+          );
       });
 
     const receiveMessage = (link: RemoteThreadLink, frame: Extract<LinkFrame, { t: "msg" }>) =>
@@ -681,6 +719,8 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
         const seen = (status: "held") =>
           [...state.seen, { id: frame.id, status }].slice(-LINK_LIMITS.messageDedupeIds);
         if (link.remote.policy.incoming === "hold") {
+          // Killed after this one was saved and before the link remembered it: held once.
+          if (state.held.some((entry) => entry.heldId === frame.id)) return "held" as const;
           const bytes = state.held.reduce((sum, entry) => sum + Buffer.byteLength(entry.text), 0);
           if (
             state.held.length >= LINK_LIMITS.heldMessages ||
@@ -690,7 +730,7 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
           const held = [
             ...state.held,
             {
-              heldId: NodeCrypto.randomUUID(),
+              heldId: frame.id,
               text: frame.text,
               receivedAt: DateTime.formatIso(now),
             },
@@ -704,13 +744,15 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
           yield* setHeldCount(linkId, held.length).pipe(Effect.ignore);
           return "held" as const;
         }
-        const delivered = yield* Effect.exit(dispatchIncoming(link, frame.text));
+        const delivered = yield* Effect.exit(dispatchIncoming(link, frame.text, frame.id));
         if (delivered._tag === "Failure") {
           // Only a link that is gone answers `ended`, which ends it for good on the sender; a
           // failed save or dispatch on a live link is `busy`, and the sender retries (M2).
           const threadId = chatOfLink.get(linkId);
-          const current =
-            threadId === undefined ? undefined : linkById(yield* readThread(threadId), linkId);
+          if (threadId === undefined) return refuse("ended");
+          const thread = yield* readThread(threadId);
+          if (thread === undefined) return refuse("busy");
+          const current = linkById(thread, linkId);
           return isRemoteLink(current) && current.remote.state === "active"
             ? refuse("busy")
             : refuse("ended");
@@ -740,6 +782,9 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
           if (yield* enforceRequire) return ended;
           const threadId = chatOfLink.get(linkId);
           const thread = threadId === undefined ? undefined : yield* readThread(threadId);
+          // The link's chat can't be read right now: `ended` would end the link for good.
+          if (threadId !== undefined && thread === undefined && ended !== undefined)
+            return { refused: "busy" };
           const link = linkById(thread, linkId);
           if (!isRemoteLink(link) || link.remote.state === "ended") return ended;
           switch (frame.t) {
@@ -845,12 +890,48 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
         return entry.result;
       });
     const command: RemoteLinkServiceShape["command"] = (input, caller) =>
+      input.action === "paste-invite"
+        ? pasting.withPermits(1)(
+            Effect.flatMap(redeemFirst(input, caller), (redeemed) =>
+              commandSerial(input, caller, redeemed),
+            ),
+          )
+        : commandSerial(input, caller);
+    /**
+     * Redeems a pasted invite before the paste takes its turn: the other computer may answer
+     * slowly or never, and every other link would wait for it. Nothing to redeem yet when the
+     * paste still has to turn links on; there are no other links then.
+     */
+    const redeemFirst = (
+      input: Extract<ThreadRemoteLinkCommand, { action: "paste-invite" }>,
+      caller: Parameters<RemoteLinkServiceShape["command"]>[1],
+    ) =>
+      serial(
+        Effect.gen(function* () {
+          if (!(yield* switchedOn)) return false;
+          if (yield* enforceRequire) return yield* encryptionRequired;
+          if ((yield* cachedReply(input, caller?.sessionId)) !== undefined) return false;
+          yield* linkableThread(input.threadId);
+          return true;
+        }),
+      ).pipe(
+        Effect.flatMap((redeem) =>
+          redeem ? transport.pasteInvite(input.inviteUrl) : Effect.succeed(undefined),
+        ),
+      );
+    const commandSerial = (
+      input: ThreadRemoteLinkCommand,
+      caller: Parameters<RemoteLinkServiceShape["command"]>[1],
+      redeemed?: RedeemedInvite,
+    ) =>
       serial(
         Effect.gen(function* () {
           let turnedOnForPaste = false;
           if (!(yield* switchedOn)) {
             const canTurnOn =
               input.action === "paste-invite" &&
+              // Switched off while the invite was redeemed: it stays off.
+              redeemed === undefined &&
               input.enableRemoteLinks === true &&
               caller?.allowEnableRemoteLinks === true &&
               options.enableRemoteLinks !== undefined;
@@ -878,7 +959,7 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
             if (yield* enforceRequire) return yield* encryptionRequired;
             const earlier = yield* cachedReply(input, caller?.sessionId);
             if (earlier !== undefined) return earlier;
-            const result = yield* commandOnce(input);
+            const result = yield* commandOnce(input, redeemed);
             if (input.action === "create-invite" || input.action === "paste-invite") {
               const now = yield* Clock.currentTimeMillis;
               madeBy.delete(input.commandId);
@@ -901,7 +982,7 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
           );
         }),
       );
-    const commandOnce = (input: ThreadRemoteLinkCommand) =>
+    const commandOnce = (input: ThreadRemoteLinkCommand, redeemed?: RedeemedInvite) =>
       Effect.gen(function* () {
         {
           switch (input.action) {
@@ -926,7 +1007,9 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
                 { inviteExpiresAt: invite.inviteExpiresAt, shareId: invite.shareId },
               );
               yield* addLink(input.commandId, thread.id, link).pipe(
-                Effect.tapError(() => transport.revokeInvite({ linkId: link.id })),
+                Effect.tapError(() =>
+                  transport.revokeInvite({ linkId: link.id }).pipe(Effect.ignore),
+                ),
               );
               return {
                 linkId: link.id,
@@ -945,20 +1028,18 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
                 state: "active",
               });
               const facts = yield* ownFacts(thread, draft, 1);
-              const dialed = yield* transport.pasteInvite({
-                linkId: draft.id,
-                threadId: thread.id,
-                inviteUrl: input.inviteUrl,
-                facts,
-              });
-              yield* transport.saveState(draft.id, { ...emptyState, factsRev: 1 });
-              yield* factsSentWithHello(draft.id);
+              const accept = redeemed ?? (yield* transport.pasteInvite(input.inviteUrl));
+              const dialed = yield* accept({ linkId: draft.id, threadId: thread.id, facts });
               const link = withRemote(draft, {
                 state: "pending",
                 origin: dialed.origin,
                 ...(dialed.matchCode === undefined ? {} : { matchCode: dialed.matchCode }),
               });
-              yield* addLink(input.commandId, thread.id, link, [REMOTE_LINK_PENDING_NOTICE]).pipe(
+              yield* transport.saveState(link.id, { ...emptyState, factsRev: 1 }).pipe(
+                Effect.andThen(factsSentWithHello(link.id)),
+                Effect.andThen(
+                  addLink(input.commandId, thread.id, link, [REMOTE_LINK_PENDING_NOTICE]),
+                ),
                 Effect.tapError(() => transport.end({ linkId: link.id, reason: "unlinked" })),
               );
               return {
@@ -1042,7 +1123,8 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
               if (entry === undefined)
                 return yield* new ThreadLinkError({ message: "This message is no longer held." });
               // Delivered first: a failed dispatch leaves the message held, not lost.
-              if (input.action === "deliver-held") yield* dispatchIncoming(link, entry.text);
+              if (input.action === "deliver-held")
+                yield* dispatchIncoming(link, entry.text, entry.heldId);
               const after = yield* loadState(link.id);
               const next = {
                 ...after,
@@ -1082,8 +1164,9 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
             return yield* new ThreadLinkError({
               message: "A linked chat on another computer takes text up to 16 KiB.",
             });
+          // The peer drops an id it has seen, so other words under a used key get their own.
           const id = NodeCrypto.createHash("sha256")
-            .update(`${link.id}\n${input.key}`)
+            .update(`${link.id}\n${input.key}\n${input.text}`)
             .digest("hex")
             .slice(0, 32);
           const delivery = yield* transport.send({
@@ -1101,7 +1184,7 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
           if (waiting.size > LINK_LIMITS.outboxMessages)
             waiting.delete(waiting.values().next().value!);
           unsettled.set(link.id, waiting);
-          return { delivery, frameId: id };
+          return { delivery, frameId: id, offline: link.remote.offlineSince !== undefined };
         }),
       );
 
@@ -1117,7 +1200,8 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
             forgetLink(linkId);
             if (closedHere.delete(linkId)) continue;
             yield* transport.end({ linkId: CommandId.make(linkId), reason: "unlinked" });
-            yield* transport.saveState(CommandId.make(linkId), undefined);
+            // Not saved: the next link removed is still told to the other computer.
+            yield* transport.saveState(CommandId.make(linkId), undefined).pipe(Effect.ignore);
           }
         }),
       ),
@@ -1203,34 +1287,53 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
         ),
       connection: (linkId, online) =>
         whileOn(
-          serial(
-            Effect.gen(function* () {
-              // Facts follow a reconnect only; the store writes that sending facts causes report
-              // the link online again and must not send facts again (a loop the peer closes on).
-              let reconnected = false;
-              yield* changeLink(nextKey(linkId, "connection"), linkId, (link, _thread, now) => {
-                if (link.remote.state !== "active") return undefined;
-                if (online) {
-                  if (link.remote.offlineSince === undefined) return undefined;
-                  reconnected = true;
-                  return { link: without(link, "offlineSince") };
-                }
-                return link.remote.offlineSince !== undefined
-                  ? undefined
-                  : { link: withRemote(link, { offlineSince: DateTime.formatIso(now) }) };
-              }).pipe(Effect.ignore);
-              if (reconnected) yield* sendFacts(linkId);
-            }),
-          ),
+          online
+            ? serial(
+                Effect.gen(function* () {
+                  // Facts follow a reconnect only; the store writes that sending facts causes report
+                  // the link online again and must not send facts again (a loop the peer closes on).
+                  let reconnected = awaySince.delete(linkId);
+                  yield* changeLink(nextKey(linkId, "connection"), linkId, (link) => {
+                    if (link.remote.state !== "active" || link.remote.offlineSince === undefined)
+                      return undefined;
+                    reconnected = true;
+                    return { link: without(link, "offlineSince") };
+                  }).pipe(Effect.ignore);
+                  if (reconnected) yield* sendFacts(linkId);
+                }),
+              )
+            : Effect.gen(function* () {
+                if (awaySince.has(linkId)) return;
+                const since = yield* DateTime.now;
+                awaySince.set(linkId, since);
+                const showOffline = serial(
+                  Effect.suspend(() =>
+                    awaySince.get(linkId) !== since
+                      ? Effect.void
+                      : changeLink(nextKey(linkId, "connection"), linkId, (link) =>
+                          link.remote.state !== "active" || link.remote.offlineSince !== undefined
+                            ? undefined
+                            : {
+                                link: withRemote(link, { offlineSince: DateTime.formatIso(since) }),
+                              },
+                        ).pipe(Effect.ignore),
+                  ),
+                );
+                if (offlineAfterMs === 0) return yield* showOffline;
+                yield* Effect.sleep(offlineAfterMs).pipe(
+                  Effect.andThen(showOffline),
+                  Effect.forkIn(scope),
+                );
+              }),
         ),
       ended: (linkId, reason, notice) => serial(endLink(linkId, reason, notice)),
-      outboxDropped: (linkId, count, reason) =>
+      outboxDropped: (linkId, count) =>
         whileOn(
           serial(
             changeLink(nextKey(linkId, "dropped"), linkId, (link) => ({
               link,
               notices: [
-                `${count === 1 ? "A message" : `${count} messages`} to “${linkPeerTitle(link.remote.peerName)}” could not be delivered (${reason === "expired" ? "7 days without contact" : "too many waiting"})`,
+                `${count === 1 ? "A message" : `${count} messages`} to “${linkPeerTitle(link.remote.peerName)}” could not be delivered (7 days without contact)`,
               ],
             })).pipe(Effect.ignore),
           ),
@@ -1350,5 +1453,5 @@ export const layer = (options: RemoteLinkServiceOptions = {}) =>
   Layer.effect(RemoteLinkService, makeRemoteLinkService(options));
 
 export const unavailable = new ThreadLinkError({
-  message: "Linking to another computer is not available on this server yet.",
+  message: "Links to other computers are off in this computer’s settings.",
 });

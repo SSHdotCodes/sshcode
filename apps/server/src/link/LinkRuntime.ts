@@ -32,7 +32,12 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import type * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
 import { parseLinkInviteUrlEffect, type InvalidLinkInviteError } from "./inviteUrl.ts";
 import { RemoteLinksSwitch, type RemoteLinksState } from "./RemoteLinksSwitch.ts";
-import type { LinkDialError, LinkDialerTransport, LinkWireSocket } from "./LinkDialerTransport.ts";
+import type {
+  LinkDialError,
+  LinkDialerTransport,
+  LinkRedeemResult,
+  LinkWireSocket,
+} from "./LinkDialerTransport.ts";
 import {
   appendSeenMessageId,
   compactEndedLink,
@@ -56,6 +61,7 @@ import {
   type LinkMessageDisposition,
   type LinkMsgFrame,
   type LinkRefusedReason,
+  type LinkSocketSessionHandle,
 } from "./LinkSocketSession.ts";
 
 const encodeFileFrame = Schema.encodeEffect(Schema.fromJsonString(LinkFrameSchema));
@@ -87,6 +93,7 @@ export class LinkRuntimeError extends Schema.TaggedError<LinkRuntimeError>()("Li
     "link-not-found",
     "link-ended",
     "invalid-message",
+    "outbox-full",
     "store-error",
   ]),
   message: Schema.String,
@@ -126,7 +133,7 @@ export interface LinkMessageSeam {
   readonly onOutboxDropped?: (
     linkId: string,
     droppedCount: number,
-    reason: "expired" | "overflow",
+    reason: "expired",
   ) => Effect.Effect<void>;
   readonly onFacts?: (
     linkId: string,
@@ -149,6 +156,12 @@ export const LINK_RECONNECT_INITIAL_MS = 1_000;
 export const LINK_RECONNECT_MAX_MS = 5 * 60 * 1_000;
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const MINUTE_MS = 60 * 1_000;
+/** A computer gone for less than a day mostly sleeps or restarts: ask at least once a minute. */
+const RECONNECT_RECENT_MAX_MS = MINUTE_MS;
+/** A connection that held this long starts the waits over once it drops. */
+const RECONNECT_RESET_AFTER_MS = 30_000;
+/** The wait left once somebody here uses an offline link. */
+const RECONNECT_WANTED_MS = 1_000;
 const ACTIVITY_STORE_MS = MINUTE_MS;
 /** Facts on one socket at least this far apart: the peer's interval plus a margin (M3). */
 const FACTS_GAP_MS = LINK_LIMITS.factsIntervalMs + 250;
@@ -168,10 +181,14 @@ const MAX_CREDENTIAL_BYTES = 16 * 1024;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 
-/** Jittered exponential backoff from 1 s to 5 min (§6.8). */
-export const computeReconnectDelayMs = (attempt: number, randomUnit: number): number => {
+/** Jittered exponential backoff from 1 s to a minute, and to 5 min after a day offline (§6.8). */
+export const computeReconnectDelayMs = (
+  attempt: number,
+  randomUnit: number,
+  offlineMs = Number.POSITIVE_INFINITY,
+): number => {
   const base = Math.min(
-    LINK_RECONNECT_MAX_MS,
+    offlineMs < DAY_MS ? RECONNECT_RECENT_MAX_MS : LINK_RECONNECT_MAX_MS,
     LINK_RECONNECT_INITIAL_MS * 2 ** Math.max(0, attempt),
   );
   const clamped = Math.min(1, Math.max(0, randomUnit));
@@ -205,6 +222,19 @@ export type LinkFileRequestInput =
 
 export interface LinkRuntimeService {
   readonly stateDir: string;
+  /**
+   * The network half of `acceptInvite`, which can take long: nothing is stored until the answered
+   * function is called, and that one waits on no other computer.
+   */
+  readonly redeemInvite: (
+    inviteUrl: string,
+  ) => Effect.Effect<
+    (input: {
+      readonly linkId: string;
+      readonly localFacts: LinkFactsFrame;
+    }) => Effect.Effect<StoredRemoteLink, LinkRuntimeError | LinkRemoteStoreError>,
+    InvalidLinkInviteError | LinkDialError | LinkRuntimeError
+  >;
   readonly acceptInvite: (input: {
     readonly linkId: string;
     readonly inviteUrl: string;
@@ -321,11 +351,41 @@ export const makeLinkRuntime = (
       ((_linkId, _attempt, delayMs) => Effect.sleep(Duration.millis(delayMs)));
 
     const dialFibers = new Map<string, Fiber.Fiber<void, never>>();
+    /** Links waiting to dial again; succeeding one shortens its wait. */
+    const dialWaits = new Map<string, Deferred.Deferred<void>>();
+    /** An agent or a person here uses this link now: an offline one is dialed soon. */
+    const dialSoon = (linkId: string) =>
+      Effect.suspend(() => {
+        const wait = dialWaits.get(linkId);
+        return wait === undefined ? Effect.void : Deferred.succeed(wait, undefined);
+      }).pipe(Effect.asVoid);
+    const waitToRedial = (linkId: string, attempt: number, offlineSince: number, nowMs: number) =>
+      Effect.gen(function* () {
+        const delayMs = computeReconnectDelayMs(attempt, yield* Random.next, nowMs - offlineSince);
+        const wanted = yield* Deferred.make<void>();
+        dialWaits.set(linkId, wanted);
+        yield* Effect.raceFirst(
+          waitBeforeReconnect(linkId, attempt + 1, delayMs),
+          Deferred.await(wanted).pipe(Effect.andThen(Effect.sleep(RECONNECT_WANTED_MS))),
+        ).pipe(Effect.ensuring(Effect.sync(() => dialWaits.delete(linkId))));
+      });
     const hostFibers = new Map<string, Fiber.Fiber<void, never>>();
     const outboxFlushes = new Map<
       string,
       { readonly handleId: number; fiber?: Fiber.Fiber<void, never> }
     >();
+    /**
+     * The socket whose outbox went out, or began to, per link. A new message goes straight onto
+     * that one only: on a socket still greeting the peer it would overtake the ones that wait.
+     */
+    const outboxFlushedOn = new Map<string, number>();
+    /** Whether a message written now may go straight out, with nothing older before it. */
+    const goesStraightOut = (linkId: string, handle: LinkSocketSessionHandle) =>
+      handle.isOpen() &&
+      linksCache.get(linkId)?.state === "active" &&
+      outboxFlushedOn.get(linkId) === handle.id &&
+      !outboxWaits.has(linkId) &&
+      outboxFlushes.get(linkId)?.handleId !== handle.id;
     /** Links whose peer takes no more messages for now; the fiber asks again with the oldest one. */
     const outboxWaits = new Map<string, Fiber.Fiber<void, never>>();
     /** Links that said so already; the next message taken clears it. */
@@ -404,10 +464,11 @@ export const makeLinkRuntime = (
           ),
         );
 
+    /** Undefined when there is none, or a damaged one; fails while the disk would not say. */
     const loadCredential = (linkId: string) =>
       secrets.get(linkCredentialSecretName(linkId), { privateMaxBytes: MAX_CREDENTIAL_BYTES }).pipe(
         Effect.map((opt) => (Option.isSome(opt) ? textDecoder.decode(opt.value) : undefined)),
-        Effect.catchCause(() => Effect.succeed(undefined)),
+        Effect.catchDefect(() => Effect.succeed(undefined)),
       );
 
     const hasConnectionStateChange = (
@@ -435,10 +496,24 @@ export const makeLinkRuntime = (
     const mutateLink = (linkId: string, fn: (current: StoredRemoteLink) => StoredRemoteLink) =>
       Effect.gen(function* () {
         let previous: StoredRemoteLink | undefined;
-        const updated = yield* store.updateLink(linkId, (current) => {
-          previous = current;
-          return fn(current);
-        });
+        const updated = yield* store
+          .updateLink(linkId, (current) => {
+            previous = current;
+            return fn(current);
+          })
+          .pipe(
+            // An end holds in the store also when the disk refused it, so it holds here too.
+            Effect.tapError(() =>
+              store.getLink(linkId).pipe(
+                Effect.tap((stored) =>
+                  Effect.sync(() => {
+                    if (stored) linksCache.set(linkId, stored);
+                  }),
+                ),
+                Effect.ignore,
+              ),
+            ),
+          );
         if (!updated) return undefined;
         linksCache.set(linkId, updated);
         if (hasConnectionStateChange(previous, updated)) {
@@ -510,7 +585,14 @@ export const makeLinkRuntime = (
         // ended, and the host revokes the invitation first (M1).
         const updated = yield* mutateLink(linkId, (existing) =>
           compactEndedLink(existing, reason, nowMs),
-        ).pipe(Effect.catchCause(() => Effect.succeed(undefined)));
+        ).pipe(
+          Effect.catchCause(() =>
+            Effect.sync(() => {
+              const kept = linksCache.get(linkId);
+              return kept?.state === "ended" ? kept : undefined;
+            }),
+          ),
+        );
         // Nothing is kept for an ended link but its compacted record, which refuses a new socket
         // until the store prunes it; older ended records leave the cache too (L2).
         hostEndHooks.delete(linkId);
@@ -518,6 +600,7 @@ export const makeLinkRuntime = (
         factsSentAt.delete(linkId);
         factsDue.delete(linkId);
         hostFibers.delete(linkId);
+        outboxFlushedOn.delete(linkId);
         outboxWaitTold.delete(linkId);
         for (const [id, cached] of linksCache)
           if (
@@ -634,7 +717,10 @@ export const makeLinkRuntime = (
               .pipe(Effect.catchCause(() => Effect.void));
           }
         }
-        if (pruned.outbox.length === 0) return;
+        // Read again: a message may have joined while the expired ones were removed.
+        const { outbox } = pruneExpiredOutbox(linksCache.get(linkId)?.outbox ?? [], nowMs);
+        outboxFlushedOn.set(linkId, handle.id);
+        if (outbox.length === 0) return;
 
         // Track active flush on this socket so concurrent `sendMessage` calls stay behind older
         // queued entries in FIFO order instead of overtaking the paced batches.
@@ -674,7 +760,7 @@ export const makeLinkRuntime = (
           );
         };
 
-        const firstBatch = pruned.outbox.slice(0, OUTBOX_FLUSH_BATCH_SIZE);
+        const firstBatch = outbox.slice(0, OUTBOX_FLUSH_BATCH_SIZE);
         const ok = yield* sendBatch(firstBatch);
         const needsPacing = yield* Effect.sync(() => {
           if (!ok || !hasUnsent()) {
@@ -841,6 +927,8 @@ export const makeLinkRuntime = (
               if (input.onRegistered) {
                 yield* input.onRegistered;
               }
+              // What ran on a socket this one replaced gets no answer any more.
+              yield* failPendingFileOps(input.linkId);
               const current = linksCache.get(input.linkId);
               if (!current) return;
               if (input.role === "dialer") {
@@ -1067,7 +1155,16 @@ export const makeLinkRuntime = (
                 { closeCode: 1000 },
               ),
           },
-        }).pipe(Effect.ensuring(failPendingFileOps(input.linkId)));
+        }).pipe(
+          // A replaced socket can end long after its successor began, which has its own work.
+          Effect.ensuring(
+            Effect.suspend(() =>
+              registry.get(input.linkId) === undefined
+                ? failPendingFileOps(input.linkId)
+                : Effect.void,
+            ),
+          ),
+        );
       });
 
     const startDialLoop = (linkId: string) =>
@@ -1075,6 +1172,21 @@ export const makeLinkRuntime = (
         yield* stopDialFiber(linkId);
         const loop = Effect.gen(function* () {
           let attempt = 0;
+          /** Waits for the next try; false when the link ended meanwhile. */
+          const waitOffline = (nowMs: number) =>
+            Effect.gen(function* () {
+              const latest = linksCache.get(linkId);
+              if (!latest || latest.state === "ended") return false;
+              if (latest.offlineSince === undefined) {
+                yield* mutateLink(linkId, (existing) => ({
+                  ...existing,
+                  offlineSince: nowMs,
+                })).pipe(Effect.catchCause(() => Effect.void));
+              }
+              yield* waitToRedial(linkId, attempt, latest.offlineSince ?? nowMs, nowMs);
+              attempt += 1;
+              return true;
+            });
           while (true) {
             const current = linksCache.get(linkId);
             if (
@@ -1114,7 +1226,14 @@ export const makeLinkRuntime = (
               yield* endLink(linkId, "local-unlinked");
               break;
             }
-            const token = yield* loadCredential(linkId);
+            const credential = yield* loadCredential(linkId).pipe(Effect.result);
+            if (credential._tag === "Failure") {
+              // Too many open files, or a disk that is away: the link is fine, so try again.
+              yield* Effect.logWarning("Could not read a link's credential; trying again later");
+              if (!(yield* waitOffline(nowMs))) break;
+              continue;
+            }
+            const token = credential.success;
             if (!token) {
               yield* endLink(linkId, "missing-credential");
               break;
@@ -1136,22 +1255,11 @@ export const makeLinkRuntime = (
                 yield* endLink(linkId, reason);
                 break;
               }
-              const latest = linksCache.get(linkId);
-              if (!latest || latest.state === "ended") break;
-              if (latest.offlineSince === undefined) {
-                yield* mutateLink(linkId, (existing) => ({
-                  ...existing,
-                  offlineSince: nowMs,
-                })).pipe(Effect.catchCause(() => Effect.void));
-              }
-              const delayMs = computeReconnectDelayMs(attempt, yield* Random.next);
-              attempt += 1;
-              yield* waitBeforeReconnect(linkId, attempt, delayMs);
+              if (!(yield* waitOffline(nowMs))) break;
               continue;
             }
 
-            // Connected! Reset backoff and clear offline marker.
-            attempt = 0;
+            // Connected! Clear offline marker.
             factsSentAt.delete(linkId);
             const connectedAt = yield* Clock.currentTimeMillis;
             yield* mutateLink(linkId, (existing) => {
@@ -1168,15 +1276,16 @@ export const makeLinkRuntime = (
             const afterClose = linksCache.get(linkId);
             if (!afterClose || afterClose.state === "ended") break;
             const closedAt = yield* Clock.currentTimeMillis;
+            // One that takes the connection and hangs up at once is as good as offline.
+            if (closedAt - connectedAt >= RECONNECT_RESET_AFTER_MS) attempt = 0;
             if (afterClose.offlineSince === undefined) {
               yield* mutateLink(linkId, (existing) => ({
                 ...existing,
                 offlineSince: closedAt,
               })).pipe(Effect.catchCause(() => Effect.void));
             }
-            const delayMs = computeReconnectDelayMs(attempt, yield* Random.next);
+            yield* waitToRedial(linkId, attempt, closedAt, closedAt);
             attempt += 1;
-            yield* waitBeforeReconnect(linkId, attempt, delayMs);
           }
         }).pipe(
           Effect.catchCause(() => Effect.void),
@@ -1199,6 +1308,13 @@ export const makeLinkRuntime = (
     );
     for (const link of initialLinks) {
       linksCache.set(link.linkId, link);
+      // A killed host never wrote that its links went offline. Nobody is connected at start, so
+      // each is offline since it was last heard from until the other computer comes back.
+      if (link.role === "host" && link.state === "active" && link.offlineSince === undefined)
+        yield* mutateLink(link.linkId, (current) => ({
+          ...current,
+          offlineSince: current.lastSeenAt,
+        })).pipe(Effect.ignore);
     }
 
     // Watch dialer require gate (§11): immediately end all remote links when `on` or `locked`.
@@ -1258,7 +1374,7 @@ export const makeLinkRuntime = (
       }),
     );
 
-    const acceptInvite: LinkRuntimeService["acceptInvite"] = (input) =>
+    const redeemInvite: LinkRuntimeService["redeemInvite"] = (inviteUrl) =>
       Effect.gen(function* () {
         if (!(yield* linksOn)) return yield* Effect.fail(linksOffError);
         // §11: Refuse paste when require is `on` or `locked` before any network call.
@@ -1272,9 +1388,25 @@ export const makeLinkRuntime = (
           );
         }
 
-        const parsed = yield* parseLinkInviteUrlEffect(input.inviteUrl);
-        const { accessToken, matchCode } = yield* options.transport.redeemInvite(parsed);
+        const parsed = yield* parseLinkInviteUrlEffect(inviteUrl);
+        const redeemed = yield* options.transport.redeemInvite(parsed);
+        return (input) => acceptRedeemed({ ...input, ...redeemed, origin: parsed.origin });
+      });
 
+    const acceptInvite: LinkRuntimeService["acceptInvite"] = ({ inviteUrl, ...input }) =>
+      Effect.flatMap(redeemInvite(inviteUrl), (accept) => accept(input));
+
+    const acceptRedeemed = ({
+      accessToken,
+      matchCode,
+      origin,
+      ...input
+    }: LinkRedeemResult & {
+      readonly linkId: string;
+      readonly localFacts: LinkFactsFrame;
+      readonly origin: string;
+    }) =>
+      Effect.gen(function* () {
         // Re-check require state after async network call before persisting credential.
         const reqAfter = yield* requireGate.requireState;
         if (isRequireBlocked(reqAfter)) {
@@ -1293,7 +1425,7 @@ export const makeLinkRuntime = (
         const record: StoredRemoteLink = {
           linkId: input.linkId,
           role: "dialer",
-          origin: parsed.origin,
+          origin,
           state: "pending",
           ...(matchCode !== undefined ? { matchCode } : {}),
           createdAt: nowMs,
@@ -1304,7 +1436,7 @@ export const makeLinkRuntime = (
           seenMessageIds: [],
           counters: emptyLinkCounters(),
         };
-        yield* persistLink(record);
+        yield* persistLink(record).pipe(Effect.tapError(() => deleteCredential(input.linkId)));
         yield* startDialLoop(input.linkId);
         return record;
       });
@@ -1324,7 +1456,10 @@ export const makeLinkRuntime = (
         const current = linksCache.get(linkId);
         if (!current) {
           return yield* Effect.fail(
-            new LinkRuntimeError({ reason: "link-not-found", message: "Link not found." }),
+            new LinkRuntimeError({
+              reason: "link-not-found",
+              message: "This link is gone. It may have been removed on the other computer.",
+            }),
           );
         }
         if (current.state === "ended" || current.state === "unlinking") {
@@ -1360,10 +1495,7 @@ export const makeLinkRuntime = (
         const waiting = current.outbox.find((queued) => queued.id === id);
         if (waiting !== undefined) {
           const open = registry.get(linkId);
-          const flushingOnOpen =
-            outboxWaits.has(linkId) ||
-            (open !== undefined && outboxFlushes.get(linkId)?.handleId === open.id);
-          if (open?.isOpen() && current.state === "active" && !flushingOnOpen) {
+          if (open !== undefined && goesStraightOut(linkId, open)) {
             const resent = yield* open
               .sendFrame({ t: "msg", id, text: waiting.text, sentAt: waiting.sentAt })
               .pipe(
@@ -1375,39 +1507,51 @@ export const makeLinkRuntime = (
           return { id, delivery: "queued" as const };
         }
         const entry: OutboxEntry = { id, text, sentAt, queuedAt: nowMs, bytes };
-
         let expiredDropped = 0;
-        let overflowDropped = 0;
+        let full = false;
+        let ended = false;
+        // Decided on the stored record: another message may have been written meanwhile, or the
+        // link ended.
         yield* mutateLink(linkId, (existing) => {
+          ended = existing.state === "ended" || existing.state === "unlinking";
+          if (ended) return existing;
           const result = enqueueOutboxEntry(existing.outbox, entry, nowMs);
+          full = result.overflowDropped > 0;
+          if (full) return existing;
           expiredDropped = result.expiredDropped;
-          overflowDropped = result.overflowDropped;
           return { ...existing, outbox: result.outbox };
         });
+        if (ended) {
+          return yield* Effect.fail(
+            new LinkRuntimeError({ reason: "link-ended", message: "Link has ended." }),
+          );
+        }
+        // The sender hears of a full outbox now. Making room would lose an older message whose
+        // sender was told it arrives.
+        if (full) {
+          return yield* Effect.fail(
+            new LinkRuntimeError({
+              reason: "outbox-full",
+              message: "Too many messages wait for the other computer.",
+            }),
+          );
+        }
 
         if (expiredDropped > 0 && options.messageSeam.onOutboxDropped) {
           yield* options.messageSeam
             .onOutboxDropped(linkId, expiredDropped, "expired")
             .pipe(Effect.catchCause(() => Effect.void));
         }
-        if (overflowDropped > 0 && options.messageSeam.onOutboxDropped) {
-          yield* options.messageSeam
-            .onOutboxDropped(linkId, overflowDropped, "overflow")
-            .pipe(Effect.catchCause(() => Effect.void));
-        }
 
         const handle = registry.get(linkId);
-        const latest = linksCache.get(linkId);
-        const flushingOnHandle =
-          outboxWaits.has(linkId) ||
-          (handle !== undefined && outboxFlushes.get(linkId)?.handleId === handle.id);
-        if (handle && handle.isOpen() && latest?.state === "active" && !flushingOnHandle) {
+        if (handle !== undefined && goesStraightOut(linkId, handle)) {
           const sent = yield* handle.sendFrame({ t: "msg", id, text, sentAt }).pipe(
             Effect.as(true),
             Effect.catchCause(() => Effect.succeed(false)),
           );
           if (sent) return { id, delivery: "sent" as const };
         }
+        yield* dialSoon(linkId);
         return { id, delivery: "queued" as const };
       });
 
@@ -1446,6 +1590,7 @@ export const makeLinkRuntime = (
         const handle = registry.get(linkId);
         // §6.8: File request while offline returns immediate `offline`; never queued.
         if (!current || current.state !== "active" || !handle || !handle.isOpen()) {
+          yield* dialSoon(linkId);
           return { ok: false as const, error: "offline" as const };
         }
         if (request.op === "write" && !current.peerCaps?.includes(LINK_CAPABILITIES.filesWrite)) {
@@ -1522,7 +1667,10 @@ export const makeLinkRuntime = (
           // Unlinked before the dialer ever connected: its early facts go too (review 3 L3).
           earlyFacts.delete(linkId);
           return yield* Effect.fail(
-            new LinkRuntimeError({ reason: "link-not-found", message: "Link not found." }),
+            new LinkRuntimeError({
+              reason: "link-not-found",
+              message: "This link is gone. It may have been removed on the other computer.",
+            }),
           );
         }
         if (current.state === "ended") return;
@@ -1571,7 +1719,7 @@ export const makeLinkRuntime = (
               ...(reason !== undefined ? { reason } : {}),
               queuedAt: nowMs,
             },
-          }));
+          })).pipe(Effect.ignore);
           if (options.messageSeam.onLinkEnded) {
             yield* options.messageSeam
               .onLinkEnded(linkId, "local-unlinked")
@@ -1742,6 +1890,7 @@ export const makeLinkRuntime = (
       });
 
     return {
+      redeemInvite,
       acceptInvite,
       sendMessage,
       sendFacts,

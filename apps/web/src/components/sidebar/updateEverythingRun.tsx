@@ -68,6 +68,13 @@ export function settleUpdateRunMachine(
   );
 }
 
+/** What a server's row says went wrong, or null when it updated. */
+export function serverUpdateFailure(outcome: ServerUpdateOutcome): string | null {
+  if (outcome.status === "failed") return outcome.message;
+  // A skipped update (no permission, disconnected, interrupted) did not happen.
+  return outcome.status === "updated" ? null : "Could not start the update";
+}
+
 /** Retries each failed server update in the run. */
 export function retryFailedUpdateRunServers(
   update: (
@@ -93,12 +100,7 @@ export function retryFailedUpdateRunServers(
     void update(target, { quiet: true }).then((outcome) =>
       settleUpdateRunMachine(
         target.environmentId,
-        // A skipped retry (no permission, disconnected, interrupted) did not update.
-        outcome.status === "updated"
-          ? providerFailure
-          : outcome.status === "failed"
-            ? outcome.message
-            : "Could not start the update",
+        serverUpdateFailure(outcome) ?? providerFailure,
         { serverUpdated: outcome.status === "updated" },
       ),
     );

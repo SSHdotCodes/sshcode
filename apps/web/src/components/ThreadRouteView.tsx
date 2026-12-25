@@ -24,6 +24,7 @@ import {
   useBackgroundDraftSubmissionPending,
   useComposerDraftStore,
 } from "../composerDraftStore";
+import { handBackWordsOfVanishedChat } from "../lib/vanishedChat";
 import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
 import {
   useEnvironmentThreadRefs,
@@ -205,7 +206,8 @@ export function ThreadRouteView({
     void navigate({ to: "/", replace: true });
   }, [canonicalThreadRef, draftSession, navigate, target.kind]);
 
-  // A chat that was on screen and got deleted needs no word about it; a link to none does.
+  // A chat that was on screen and got deleted needs a word only for unsent text; a link to none
+  // always does.
   const shownThreadKey = useRef<string | null>(null);
   const threadIsShown = serverThreadShell !== null && serverThreadShell.deletedAt === null;
   useEffect(() => {
@@ -224,7 +226,9 @@ export function ThreadRouteView({
       clearPendingFileDropsForThread(target.threadRef);
       // Its own window has nothing else to show and closes, however few chats are left.
       if (environmentHasAnyThreads || isChatWindow()) {
-        if (shownThreadKey.current !== serverThreadKey && !isChatWindow()) {
+        if (shownThreadKey.current === serverThreadKey) {
+          handBackWordsOfVanishedChat(target.threadRef);
+        } else if (!isChatWindow()) {
           toastManager.add({
             type: "info",
             title: "That chat isn't here",

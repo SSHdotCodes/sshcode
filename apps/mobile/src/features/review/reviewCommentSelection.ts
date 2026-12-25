@@ -276,6 +276,30 @@ export function formatReviewCommentContext(target: ReviewCommentTarget, comment:
   ].join("\n");
 }
 
+/** The commented lines as a patch of their file, so the card can draw them as a diff. */
+export function buildReviewCommentPatch(comment: ReviewInlineComment): string {
+  if ((comment.fenceLanguage ?? "diff") !== "diff") {
+    return "";
+  }
+  // Only line breaks: a comment can be on a blank line, which the diff holds as one space.
+  const diff = comment.diff.replace(/^\s*\n|\n+$/g, "");
+  if (!diff.trim()) {
+    return "";
+  }
+
+  if (diff.startsWith("diff --git ")) {
+    return diff;
+  }
+
+  const normalizedPath = comment.filePath.replaceAll("\\", "/");
+  return [
+    `diff --git a/${normalizedPath} b/${normalizedPath}`,
+    `--- a/${normalizedPath}`,
+    `+++ b/${normalizedPath}`,
+    diff,
+  ].join("\n");
+}
+
 export function countReviewCommentContexts(value: string): number {
   return Array.from(value.matchAll(/<review_comment\b/g)).length;
 }

@@ -1,3 +1,4 @@
+import { settleStreamingMarkdown } from "@t3tools/shared/streamingMarkdown";
 import {
   buildEnrichedModelReferences,
   enrichedModelReference,
@@ -23,6 +24,14 @@ describe("Enriched link presentation", () => {
       "/tmp/report.md",
       "C:\\repo\\app.tsx",
       "app.tsx:12:3",
+      // As web frameworks name them, and names beyond ASCII: the same as on the Mac.
+      "app/(auth)/page.tsx:12",
+      "app/[id]/page.tsx",
+      "app/shop/[[...slug]]/page.tsx",
+      "app/@modal/page.tsx",
+      "routes/posts.$id.tsx",
+      "src/routes/+page.svelte",
+      "docs/übung/erklärung.md",
     ]) {
       expect(ENRICHED_INLINE_FILE_LINK_REGEX.test(path), path).toBe(true);
     }
@@ -35,6 +44,14 @@ describe("Enriched link presentation", () => {
       "x + y",
       "README.md",
       "/app/settings",
+      "--out=dist/app.js",
+      "FOO=bar/baz.ts",
+      "$HOME/.zshrc",
+      "@/ui/button.tsx",
+      "read(src/a.ts)",
+      "app/(auth)/page",
+      "git@github.com:me/shop.git",
+      "packages/client-runtime/src/authentication/**/*.test.ts",
     ]) {
       expect(ENRICHED_INLINE_FILE_LINK_REGEX.test(text), text).toBe(false);
     }
@@ -211,4 +228,14 @@ it("draws model links with provider artwork and retains missing model names", ()
     label: "Retired Ember",
     driver: "",
   });
+});
+
+it("never makes a file pill out of a path that is still being typed", () => {
+  const text = "See `apps/web/src/read.ts:14` and `~/notes/plan.md`.";
+  const pills = new Set<string>();
+  for (let end = 1; end <= text.length; end++) {
+    for (const [, code] of settleStreamingMarkdown(text.slice(0, end), " ").matchAll(/`([^`]*)`/g))
+      if (ENRICHED_INLINE_FILE_LINK_REGEX.test(code!)) pills.add(code!);
+  }
+  expect([...pills]).toEqual(["apps/web/src/read.ts:14", "~/notes/plan.md"]);
 });

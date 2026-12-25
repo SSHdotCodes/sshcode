@@ -3,6 +3,7 @@ import { act, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "./menu";
 import {
   dismissActiveTooltip,
   Tooltip,
@@ -629,5 +630,52 @@ describe("Tooltip lazy mounting", () => {
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
     expect(document.querySelector('[data-slot="tooltip-popup"]')).toBeNull();
+  });
+
+  it("leaves a menu's button marked as open while the menu is, whichever wraps the other", async () => {
+    function Harness({ open }: { readonly open: boolean }) {
+      return (
+        <>
+          <Menu open={open}>
+            <Tooltip>
+              <TooltipTrigger
+                render={<MenuTrigger render={<button type="button" data-testid="inside" />} />}
+              >
+                More
+              </TooltipTrigger>
+              <TooltipPopup>More</TooltipPopup>
+            </Tooltip>
+            <MenuPopup>
+              <MenuItem>One</MenuItem>
+            </MenuPopup>
+          </Menu>
+          <Menu open={open}>
+            <Tooltip>
+              <MenuTrigger
+                render={<TooltipTrigger render={<button type="button" data-testid="outside" />} />}
+              >
+                More
+              </MenuTrigger>
+              <TooltipPopup>More</TooltipPopup>
+            </Tooltip>
+            <MenuPopup>
+              <MenuItem>Two</MenuItem>
+            </MenuPopup>
+          </Menu>
+        </>
+      );
+    }
+    const marked = () =>
+      ["inside", "outside"].map((id) =>
+        document.querySelector(`[data-testid="${id}"]`)!.hasAttribute("data-popup-open"),
+      );
+
+    await act(async () => root.render(<Harness open={false} />));
+    expect(marked()).toEqual([false, false]);
+    await act(async () => {
+      root.render(<Harness open />);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(marked()).toEqual([true, true]);
   });
 });

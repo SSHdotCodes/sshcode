@@ -540,6 +540,9 @@ export const make = Effect.gen(function* () {
             status: "cancelled",
             queuePosition: null,
             completedAt: now,
+            // The turn had begun: a message that came from the queue stays in the chat.
+            // A notice still waiting in the queue was never shown there.
+            ...(run.status === "queued" ? {} : { retainQueuedMessage: true as const }),
             // App-side running/startedAt precede provider admission. Only an
             // explicit not-requested marker makes a running retry safe to re-arm.
             ...(retryNotRequested &&
@@ -735,11 +738,41 @@ export const make = Effect.gen(function* () {
       // cancellation events.
       const recoveredNonterminalRunIds = new Set(runs.map((run) => run.id));
       const cancelledStaleNodeIds = new Set<string>();
-      for (const item of projection.turnItems ?? []) {
+      // Background work also asks after its run settled. Its card closes with its request.
+      const requestIds = new Set(requests.map((request) => request.id));
+      const requestCards =
+        requests.length === 0
+          ? undefined
+          : yield* projections
+              .getThreadRecords(projection.thread.id, ["nodes", "turnItems"], {
+                pendingRuntimeRequestControls: true,
+                turnItemTypes: ["approval_request", "user_input_request"],
+              })
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderRuntimeRecoveryError({
+                      operation: "read-projections",
+                      threadId: projection.thread.id,
+                      cause,
+                    }),
+                ),
+              );
+      const isRequestCard = (item: OrchestrationV2ThreadProjection["turnItems"][number]) =>
+        (item.type === "approval_request" || item.type === "user_input_request") &&
+        requestIds.has(item.requestId);
+      const openNodes = [...projection.nodes, ...(requestCards?.nodes ?? [])];
+      for (const item of [
+        ...(projection.turnItems ?? []).filter((candidate) => !isRequestCard(candidate)),
+        ...(requestCards?.turnItems ?? []).filter(isRequestCard),
+      ]) {
         if (item.runId !== null && recoveredNonterminalRunIds.has(item.runId)) {
           continue;
         }
-        if (item.type === "secret_request" || !isBackgroundCapableTurnItemType(item.type)) {
+        if (
+          item.type === "secret_request" ||
+          !(isBackgroundCapableTurnItemType(item.type) || isRequestCard(item))
+        ) {
           continue;
         }
         if (!isNonterminalTurnItemStatus(item.status) || isAppOwnedDelegationItem(item)) {
@@ -758,7 +791,7 @@ export const make = Effect.gen(function* () {
           payload: cancelledItem(item, now),
         });
         if (item.nodeId !== null && item.nodeId !== undefined) {
-          const staleItemNode = projection.nodes.find(
+          const staleItemNode = openNodes.find(
             (candidate) =>
               candidate.id === item.nodeId && isNonterminalNodeStatus(candidate.status),
           );

@@ -112,7 +112,7 @@ export class BrowserSessionStorageClearError extends Schema.TaggedError<BrowserS
   },
 ) {
   override get message(): string {
-    return `Failed to clear desktop preview browser storage for partition ${this.partition}.`;
+    return "This browser profile's data could not be deleted. Close its tabs, then try again.";
   }
 }
 
@@ -124,7 +124,7 @@ export class BrowserSessionCacheClearError extends Schema.TaggedError<BrowserSes
   },
 ) {
   override get message(): string {
-    return `Failed to clear the desktop preview browser cache for partition ${this.partition}.`;
+    return "This browser profile's cache could not be cleared. Close its tabs, then try again.";
   }
 }
 

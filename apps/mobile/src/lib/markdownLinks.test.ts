@@ -148,6 +148,15 @@ describe("resolveMarkdownLinkPresentation", () => {
     });
   });
 
+  it("gives a file named like a built-in object member the default icon", () => {
+    for (const path of ["src/constructor", "src/this.constructor", "src/__proto__"]) {
+      expect(resolveMarkdownLinkPresentation(path)).toMatchObject({
+        kind: "file",
+        icon: "default",
+      });
+    }
+  });
+
   it("does not style app routes as file links", () => {
     expect(resolveMarkdownLinkPresentation("/chat/settings")).toEqual({
       kind: "link",

@@ -16,11 +16,15 @@ import { activeSubagentProgress, monitorReport } from "./state/threadExecution.t
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
-/** Keep old requests reachable without treating them as this morning's decisions. */
-export function overviewAttention<T extends Pick<NeedsYouRow, "kind" | "since">>(
-  rows: readonly T[],
-  now: number,
-) {
+/**
+ * Keep old requests reachable without treating them as this morning's decisions. A chat that
+ * failed since it was last opened leads too, as in the chat list and on the Board; a subagent's
+ * failure is its lead's to handle first. A sign-in that stopped chats stands for their failures.
+ */
+export function overviewAttention<
+  T extends Pick<NeedsYouRow, "kind" | "since"> &
+    Partial<Pick<NeedsYouRow, "shell" | "stoppedChats">>,
+>(rows: readonly T[], now: number) {
   const current: T[] = [];
   const earlier: T[] = [];
   for (const row of rows) {
@@ -31,7 +35,9 @@ export function overviewAttention<T extends Pick<NeedsYouRow, "kind" | "since">>
       row.kind === "secret" ||
       row.kind === "outside-agent" ||
       row.kind === "remote-link-request" ||
-      row.kind === "remote-held";
+      row.kind === "remote-held" ||
+      row.stoppedChats !== undefined ||
+      (row.kind === "failed" && row.shell?.lineage.relationshipToParent !== "subagent");
     (request && row.since > now - DAY ? current : earlier).push(row);
   }
   const newest = (a: T, b: T) => b.since - a.since;
@@ -178,7 +184,7 @@ export function overviewWork(
       status.push("ETA " + formatLocalClockTime(progress.etaAt));
     if (children) {
       if (agents.done && !agents.issues && agents.running === children) {
-        status.push(agents.done + "/" + (agents.done + children) + " subagents finished");
+        status.push(agents.done + "/" + (agents.done + children) + " subagents done");
       } else {
         status.push(children === 1 ? "1 subagent running" : children + " subagents running");
         if (agents.issues) status.push(agents.outcomes);
@@ -239,7 +245,10 @@ export function overviewJob(
   const work = hidden ? null : overviewWork(row.shell, working, now, history);
   const latest = work?.latest ?? null;
   const age = latest?.at ? updateAge(latest.at, now) : null;
-  const changed = since !== null && (working ? (latest?.at ?? 0) : row.at) > since;
+  const visitedAt = row.shell.lastVisitedAt;
+  // A result already read in its chat is not new here either, as in the chat list.
+  const seenAt = Math.max(since ?? 0, visitedAt ? DateTime.toEpochMillis(visitedAt) : 0);
+  const changed = since !== null && (working ? (latest?.at ?? 0) : row.at) > seenAt;
   const computer = machine && privacyLabel(hidden, "Computer", row.environmentId, machine);
   const updated = working && age ? (changed ? "New update " : "Updated ") + age : null;
   const isNew = changed && updated === null;
@@ -265,6 +274,8 @@ export function overviewJob(
     /** The same without "New", for a row that marks new results beside their time. */
     note: line(computer, updated, hidden && "Preview hidden"),
     isNew,
+    /** Something came that was not seen yet, here or in the chat. */
+    changed,
     earlier,
     latest,
     excerpt,

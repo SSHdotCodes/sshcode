@@ -58,8 +58,10 @@ export function parseChangeRequestUrl(targetUrl: string): ChangeRequestLink | nu
     const match = /^\/([^/]+\/[^/]+)\/pull\/(\d+)(?:\/|$)/u.exec(url.pathname);
     if (match) return claim(host, match);
   }
-  // Forgejo and Gitea use /pulls/ on arbitrary self-hosted domains.
-  const forgejo = /^\/([^/]+(?:\/[^/]+)+)\/pulls\/(\d+)(?:\/|$)/u.exec(url.pathname);
+  // Forgejo and Gitea use /pulls/ on arbitrary self-hosted domains. So do GitHub's and their own
+  // APIs, whose addresses `gh api` prints as a pull request's `url`: those are no page to link.
+  const api = host.startsWith("api.") || /^\/api\/v\d+\//u.test(url.pathname);
+  const forgejo = api ? null : /^\/([^/]+(?:\/[^/]+)+)\/pulls\/(\d+)(?:\/|$)/u.exec(url.pathname);
   if (forgejo) {
     const link = claim(host, forgejo);
     return link === null ? null : { ...link, authority: url.host.toLowerCase() };

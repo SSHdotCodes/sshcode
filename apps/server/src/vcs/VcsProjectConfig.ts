@@ -4,6 +4,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { VcsDriverKind, type VcsDriverKind as VcsDriverKindType } from "@t3tools/contracts";
@@ -70,33 +71,32 @@ export const make = Effect.gen(function* () {
   const path = yield* Path.Path;
 
   const findConfigPath = Effect.fn("VcsProjectConfig.findConfigPath")(function* (cwd: string) {
-    let current = cwd;
-    while (true) {
-      const candidate = path.join(current, ".t3code", "vcs.json");
-      const exists = yield* fileSystem.exists(candidate).pipe(
-        Effect.mapError(
-          (cause) =>
-            new VcsProjectConfigError({
-              operation: "inspect",
-              cwd,
-              configPath: candidate,
-              cause,
-            }),
-        ),
-        Effect.catchTags({
-          VcsProjectConfigError: (error) => logVcsProjectConfigError(error).pipe(Effect.as(false)),
-        }),
-      );
-      if (exists) {
-        return Option.some(candidate);
-      }
-
-      const parent = path.dirname(current);
-      if (parent === current) {
-        return Option.none();
-      }
-      current = parent;
+    const candidates: Array<string> = [];
+    for (let current = cwd; ; current = path.dirname(current)) {
+      candidates.push(path.join(current, ".t3code", "vcs.json"));
+      if (path.dirname(current) === current) break;
     }
+    // All at once: one after the other, each folder above costs a round of the event loop, and
+    // every checkpoint asks this several times.
+    const found = yield* Effect.forEach(
+      candidates,
+      (candidate) => Effect.result(fileSystem.exists(candidate)),
+      { concurrency: "unbounded" },
+    );
+    for (const [index, configPath] of candidates.entries()) {
+      const exists = found[index]!;
+      if (Result.isFailure(exists)) {
+        yield* logVcsProjectConfigError(
+          new VcsProjectConfigError({
+            operation: "inspect",
+            cwd,
+            configPath,
+            cause: exists.failure,
+          }),
+        );
+      } else if (exists.success) return Option.some(configPath);
+    }
+    return Option.none<string>();
   });
 
   const readConfiguredKind = Effect.fn("VcsProjectConfig.readConfiguredKind")(function* (

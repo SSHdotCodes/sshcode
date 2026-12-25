@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { ThreadId } from "./baseSchemas.ts";
+import { ClientRequestId, ThreadId } from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
 
 /**
@@ -198,6 +198,7 @@ export const BotOperation = Schema.Union([
     botId: Schema.String,
     threadId: ThreadId,
     note: Schema.optionalKey(Schema.String),
+    clientRequestId: ClientRequestId,
   }),
 ]);
 export type BotOperation = typeof BotOperation.Type;

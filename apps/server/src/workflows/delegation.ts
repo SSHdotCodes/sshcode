@@ -1,12 +1,53 @@
 import { isReasoningOptionId } from "@t3tools/shared/model";
+import { titleFromText } from "@t3tools/shared/secretText";
 import type {
   ModelSelection,
   OrchestratorMcpDelegateTaskInput,
   WorkflowRun,
+  WorkflowAgentNode,
   WorkflowRunAgent,
   WorkflowNodeId,
 } from "@t3tools/contracts";
 import { compactWorkflowPlan, workflowChildren, workflowLabelKey } from "@t3tools/shared/workflows";
+
+/** What one box hands to the next, over all agents before it. */
+const PRECEDING_RESULTS_CHARS = 16_000;
+
+/**
+ * The results a box starts from, each under its agent's title. Together they stay short: a long
+ * one is cut so that every agent's result is there, and says where the whole of it is.
+ */
+export function precedingResults(
+  agents: ReadonlyArray<Pick<WorkflowRunAgent, "threadId" | "title">>,
+  results: ReadonlyMap<WorkflowRunAgent["threadId"], string>,
+): string | undefined {
+  if (agents.length === 0) return undefined;
+  // Short results leave their share to the long ones.
+  let left = PRECEDING_RESULTS_CHARS;
+  const share = new Map<WorkflowRunAgent["threadId"], number>();
+  const bySize = [...agents].sort(
+    (a, b) => (results.get(a.threadId)?.length ?? 0) - (results.get(b.threadId)?.length ?? 0),
+  );
+  for (const [index, { threadId }] of bySize.entries()) {
+    const size = Math.min(
+      results.get(threadId)?.length ?? 0,
+      Math.floor(left / (bySize.length - index)),
+    );
+    share.set(threadId, size);
+    left -= size;
+  }
+  return [
+    "Preceding results:",
+    ...agents.map(({ threadId, title }) => {
+      const result = results.get(threadId);
+      if (!result) return `${title}: read thread ${threadId}.`;
+      const size = share.get(threadId)!;
+      return result.length <= size
+        ? `${title}:\n${result}`
+        : `${title} (first ${size} of ${result.length} characters; the rest is in thread ${threadId}):\n${result.slice(0, size).replace(/[\uD800-\uDBFF]$/, "")}`;
+    }),
+  ].join("\n\n");
+}
 
 /** Policy is scoped to the invoking parent instance, including counts and sibling sequencing. */
 export function planWorkflowDelegation(
@@ -63,23 +104,29 @@ export function planWorkflowDelegation(
   const agents = all.filter((a) => !replaced.has(a.threadId) && a.threadId !== replacement);
   const siblings = agents.filter((a) => a.parentThreadId === parentThreadId);
   const count = siblings.filter((a) => a.nodeId === node.id).length;
+  // A box whose agent ended without a result stays filled: that agent can still go on.
+  const goOn = (box: WorkflowAgentNode) =>
+    siblings.some(
+      (a) => a.nodeId === box.id && ["failed", "cancelled", "interrupted"].includes(a.status),
+    )
+      ? ` ${box.label} did not finish; continue it with t3_thread_send and its taskId.`
+      : "";
   if (count >= (node.count.kind === "exact" ? node.count.n : node.count.max))
-    return denied(`${node.label} count is full.`);
+    return denied(`${node.label} count is full.${goOn(node)}`);
   if (
     run.snapshot.edges.some(
       (e) => e.kind === "then" && e.from === node.id && siblings.some((a) => a.nodeId === e.to),
     )
   )
     return denied(`${node.label} already has a started successor.`);
-  const results: string[] = [];
+  const predecessors: WorkflowRunAgent[] = [];
   for (const edge of run.snapshot.edges.filter((e) => e.kind === "then" && e.to === node.id)) {
     const previous = children.find((n) => n.id === edge.from)!;
     const instances = siblings.filter((a) => a.nodeId === previous.id);
     const minimum = previous.count.kind === "exact" ? previous.count.n : 1;
     if (instances.length < minimum || instances.some((a) => a.status !== "completed"))
-      return denied(`Wait for ${previous.label} to complete.`);
-    for (const a of instances)
-      results.push(`Read ${previous.label}'s result in thread ${a.threadId} before starting.`);
+      return denied(goOn(previous).trim() || `Wait for ${previous.label} to complete.`);
+    for (const a of instances) predecessors.push(a);
   }
   const slots = new Set(agents.filter((a) => a.nodeId === node.id).map((a) => a.slot));
   let slot = 0;
@@ -96,11 +143,12 @@ export function planWorkflowDelegation(
   return {
     node,
     slot,
+    predecessors,
     input: {
       ...input,
       title: (input.title && title.startsWith(workflowLabelKey(node.label))
         ? input.title
-        : `${node.label}: ${input.title ?? input.task.slice(0, 80)}`
+        : `${node.label}: ${input.title ?? titleFromText(input.task, 80)}`
       ).slice(0, 200),
       isolation: node.isolation,
       target: {
@@ -109,7 +157,7 @@ export function planWorkflowDelegation(
         ...(options ? { options } : {}),
         userNamedModel: true,
       },
-      task: [input.task, ...results, compactWorkflowPlan(run.snapshot, node.id)].join("\n\n"),
+      task: [input.task, compactWorkflowPlan(run.snapshot, node.id)].join("\n\n"),
     } satisfies OrchestratorMcpDelegateTaskInput,
   };
 }

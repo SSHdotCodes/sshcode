@@ -1197,7 +1197,8 @@ const AssistantMarkdownContent = memo(function AssistantMarkdownContent(props: {
         key={segment.key}
         markdown={segment.markdown}
         displayOnly={props.displayOnly}
-        isStreaming={props.isStreaming}
+        // Text before an image or a card is finished; only the last piece still grows.
+        isStreaming={props.isStreaming === true && segment === segments.at(-1)}
         plainValues={props.plainValues ?? false}
         skills={props.skills}
         models={models}
@@ -3119,6 +3120,8 @@ function ThreadFeedContent(props: ThreadFeedProps) {
   const disclosureSettleSecondFrameRef = useRef<number | null>(null);
   const disclosureAnchorKeyRef = useRef<string | null>(null);
   const previousLatestTurnRef = useRef(props.latestRun);
+  /** The turn that a stop left open, which the next one closes. One opened by hand stays open. */
+  const openedByInterruptRef = useRef<RunId | null>(null);
   const userScrollSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const headerMaterialVisibleRef = useRef(false);
   const { width: windowWidth, fontScale } = useWindowDimensions();
@@ -4186,8 +4189,13 @@ function ThreadFeedContent(props: ThreadFeedProps) {
       return;
     }
     if (props.latestRun.runId === previous.runId) {
-      if (previous.status === "running" && props.latestRun.status === "interrupted") {
+      if (
+        previous.status === "running" &&
+        props.latestRun.status === "interrupted" &&
+        !expandedTurnIds.has(props.latestRun.runId)
+      ) {
         const interruptedTurnId = props.latestRun.runId;
+        openedByInterruptRef.current = interruptedTurnId;
         setInteractionState((current) => ({
           ...current,
           expandedTurnIds: new Set(current.expandedTurnIds).add(interruptedTurnId),
@@ -4195,6 +4203,9 @@ function ThreadFeedContent(props: ThreadFeedProps) {
       }
       return;
     }
+    const openedByInterrupt = openedByInterruptRef.current;
+    openedByInterruptRef.current = null;
+    if (openedByInterrupt !== previous.runId) return;
     setInteractionState((current) => {
       if (!current.expandedTurnIds.has(previous.runId)) {
         return current;
@@ -4203,7 +4214,7 @@ function ThreadFeedContent(props: ThreadFeedProps) {
       next.delete(previous.runId);
       return { ...current, expandedTurnIds: next };
     });
-  }, [props.latestRun]);
+  }, [expandedTurnIds, props.latestRun]);
 
   useEffect(() => {
     return () => {

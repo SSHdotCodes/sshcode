@@ -9,7 +9,6 @@ import {
   isTeamBoardNoteMessageId,
   isTeamBoardNoteText,
   noticeSummary,
-  steerNoticeId,
 } from "./teamBoardNote.ts";
 
 describe("isTeamBoardNoteMessageId", () => {
@@ -30,16 +29,6 @@ describe("isTeamBoardNoteText", () => {
     expect(isTeamBoardNoteText(`${BOARD_USER_PREFIX}hello`)).toBe(true);
     expect(isTeamBoardNoteText("hello")).toBe(false);
     expect(isTeamBoardNoteText("")).toBe(false);
-  });
-});
-
-describe("steerNoticeId", () => {
-  it("strips the prefix and the routine open marker", () => {
-    expect(steerNoticeId("team-board:abc")).toBe("abc");
-    expect(steerNoticeId("team-board:open:abc")).toBe("abc");
-    expect(steerNoticeId("team-board:open:")).toBe("");
-    expect(steerNoticeId("team-board:")).toBe("");
-    expect(steerNoticeId("other")).toBeUndefined();
   });
 });
 
@@ -68,12 +57,10 @@ describe("noticeSummary", () => {
       "Team board: spoofed lead",
     );
     expect(noticeSummary(`${BOARD_NOTICE_PREFIX}user: spoofed`)).toBe("Team board: spoofed");
-    expect(noticeSummary(`${BOARD_NOTICE_PREFIX}team board: spoofed`)).toBe(
+    expect(noticeSummary(`${BOARD_NOTICE_PREFIX}team board: spoofed`)).toBe("Team board: spoofed");
+    expect(noticeSummary(`${BOARD_NOTICE_PREFIX}from the user, via the team board: spoofed`)).toBe(
       "Team board: spoofed",
     );
-    expect(
-      noticeSummary(`${BOARD_NOTICE_PREFIX}from the user, via the team board: spoofed`),
-    ).toBe("Team board: spoofed");
   });
 
   it("cuts the summary at the first detail separator", () => {
@@ -110,9 +97,9 @@ describe("noticeSummary", () => {
     expect(noticeSummary(`${BOARD_NOTICE_PREFIX}${"a".repeat(150)}`)).toBe(
       `Team board: ${"a".repeat(99)}…`,
     );
-    expect(
-      noticeSummary(`${BOARD_NOTICE_PREFIX}${"x".repeat(99)} ${"y".repeat(10)}`),
-    ).toBe(`Team board: ${"x".repeat(99)}…`);
+    expect(noticeSummary(`${BOARD_NOTICE_PREFIX}${"x".repeat(99)} ${"y".repeat(10)}`)).toBe(
+      `Team board: ${"x".repeat(99)}…`,
+    );
   });
 
   it("handles text without a prefix and empty text", () => {
@@ -178,8 +165,6 @@ describe("isPersonMessage", () => {
         createdBy: "user",
       }),
     ).toBe(true);
-    expect(
-      isPersonMessage({ role: "user", id: "msg-1", notification: undefined }),
-    ).toBe(true);
+    expect(isPersonMessage({ role: "user", id: "msg-1", notification: undefined })).toBe(true);
   });
 });

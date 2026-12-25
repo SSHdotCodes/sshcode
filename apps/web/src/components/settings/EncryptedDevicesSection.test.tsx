@@ -27,6 +27,8 @@ const state = vi.hoisted(() => ({
   refresh: vi.fn(),
   remove: vi.fn(),
   toast: vi.fn(),
+  // A closed dialog stays on screen for a moment while it fades out.
+  fading: false,
 }));
 
 vi.mock("@effect/atom-react", () => ({
@@ -85,7 +87,7 @@ vi.mock("./settingsLayout", () => ({
 }));
 
 vi.mock("../ui/alert-dialog", async () => {
-  const { createContext, useCallback, useContext } = await import("react");
+  const { createContext, useCallback, useContext, useState } = await import("react");
   const CloseContext = createContext<() => void>(() => undefined);
   return {
     AlertDialog: ({
@@ -98,7 +100,9 @@ vi.mock("../ui/alert-dialog", async () => {
       children: ReactNode;
     }) => {
       const close = useCallback(() => onOpenChange?.(false), [onOpenChange]);
-      return open ? (
+      const [opened, setOpened] = useState(open);
+      if (open && !opened) setOpened(true);
+      return open || (opened && state.fading) ? (
         <CloseContext value={close}>
           <div role="alertdialog">{children}</div>
         </CloseContext>
@@ -168,6 +172,7 @@ beforeEach(() => {
   state.unreadable.clear();
   state.isPending = false;
   state.canRemove = true;
+  state.fading = false;
   state.refresh.mockReset();
   state.remove.mockReset();
   state.toast.mockReset();
@@ -273,6 +278,24 @@ describe("EncryptedDevicesSection (web)", () => {
       environmentId: "workstation",
       input: { id: "BBBBBBBBBBBBBBBBBBBBB0" },
     });
+  });
+
+  it("keeps naming the device while the question fades out", () => {
+    state.fading = true;
+    state.devices = [device("AAAAAAAAAAAAAAAAAAAAA0", "Old iPhone")];
+    render();
+    act(() =>
+      buttons()
+        .find((button) => button.textContent === "Remove")!
+        .click(),
+    );
+    act(() =>
+      buttons()
+        .find((button) => button.textContent === "Cancel")!
+        .click(),
+    );
+
+    expect(host.querySelector('[role="alertdialog"] h3')?.textContent).toBe("Remove Old iPhone?");
   });
 
   it("renders nothing when the caller lacks access", () => {

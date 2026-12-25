@@ -10,6 +10,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { watchSqliteWorkerReads } from "@t3tools/shared/testing/sqliteWorkerReads";
 
 import { openCodeUsageReader, readOpenCodeUsage } from "./usage.ts";
 
@@ -112,24 +113,13 @@ describe("readOpenCodeUsage", () => {
       yield* insert(303, "msg-0", data);
 
       let largestRawResult = 0;
-      const originalAll = NodeSqlite.StatementSync.prototype.all;
-      yield* Effect.acquireRelease(
-        Effect.sync(() =>
-          vi.spyOn(NodeSqlite.StatementSync.prototype, "all").mockImplementation(function (
-            this: NodeSqlite.StatementSync,
-            ...params
-          ) {
-            const rows = originalAll.apply(this, params);
-            const rawSize = rows.reduce(
-              (size, row) => size + (typeof row.data === "string" ? row.data.length : 0),
-              0,
-            );
-            largestRawResult = Math.max(largestRawResult, rawSize);
-            return rows;
-          }),
-        ),
-        (spy) => Effect.sync(() => spy.mockRestore()),
-      );
+      yield* watchSqliteWorkerReads((_sql, rows) => {
+        const rawSize = rows.reduce(
+          (size, row) => size + (typeof row.data === "string" ? row.data.length : 0),
+          0,
+        );
+        largestRawResult = Math.max(largestRawResult, rawSize);
+      });
       const result = yield* readOpenCodeUsage(dir, sinceMs);
       assert.isFalse(result.error);
       const records = result.files.flatMap((file) => file.records);
@@ -175,29 +165,12 @@ describe("readOpenCodeUsage", () => {
         yield* db.unsafe("COMMIT");
 
         let pageReads = 0;
-        let pendingPage = false;
-        let backToBack = false;
-        const originalAll = NodeSqlite.StatementSync.prototype.all;
-        yield* Effect.acquireRelease(
-          Effect.sync(() =>
-            vi.spyOn(NodeSqlite.StatementSync.prototype, "all").mockImplementation(function (
-              this: NodeSqlite.StatementSync,
-              ...params
-            ) {
-              const rows = originalAll.apply(this, params);
-              if (this.sourceSQL.includes("SELECT id, session_id, data,")) {
-                pageReads++;
-                // The reader declines non-WAL databases. A synchronous fallback
-                // still needs to let pending server work run between pages.
-                if (pendingPage) backToBack = true;
-                pendingPage = true;
-                queueMicrotask(() => {
-                  pendingPage = false;
-                });
-              }
-              return rows;
-            }),
-          ),
+        yield* watchSqliteWorkerReads((sql) => {
+          if (sql.includes("SELECT id, session_id, data,")) pageReads++;
+        });
+        // This store is not in WAL mode. Its pages still never hold up the main thread.
+        const mainThreadStatements = yield* Effect.acquireRelease(
+          Effect.sync(() => vi.spyOn(NodeSqlite.DatabaseSync.prototype, "prepare")),
           (spy) => Effect.sync(() => spy.mockRestore()),
         );
         const result = yield* readOpenCodeUsage(dir, sinceMs);
@@ -207,7 +180,7 @@ describe("readOpenCodeUsage", () => {
           Array.from({ length: 5 }, (_, index) => `opencode:msg-${index + 300}`),
         );
         assert.strictEqual(pageReads, 5, "each page seeks to 64 existing messages");
-        assert.isFalse(backToBack);
+        assert.deepStrictEqual(mainThreadStatements.mock.calls, []);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -238,19 +211,9 @@ describe("readOpenCodeUsage", () => {
         ]);
         yield* other.unsafe("INSERT INTO message VALUES ('shared', 's', ?, 20)", [message(2, 20)]);
         let pageReads = 0;
-        const originalAll = NodeSqlite.StatementSync.prototype.all;
-        yield* Effect.acquireRelease(
-          Effect.sync(() =>
-            vi.spyOn(NodeSqlite.StatementSync.prototype, "all").mockImplementation(function (
-              this: NodeSqlite.StatementSync,
-              ...params
-            ) {
-              if (this.sourceSQL.includes("SELECT id, session_id, data,")) pageReads++;
-              return originalAll.apply(this, params);
-            }),
-          ),
-          (spy) => Effect.sync(() => spy.mockRestore()),
-        );
+        yield* watchSqliteWorkerReads((sql) => {
+          if (sql.includes("SELECT id, session_id, data,")) pageReads++;
+        });
         const values = (since: number) =>
           readOpenCodeUsage(dir, since).pipe(
             Effect.map((result) =>

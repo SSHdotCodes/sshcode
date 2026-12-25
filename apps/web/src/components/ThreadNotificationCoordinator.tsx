@@ -30,6 +30,7 @@ import {
   useThreadNativeNotification,
   type ThreadNotificationHandle,
 } from "../hooks/useThreadNativeNotification";
+import { announce } from "../lib/announce";
 import { splitPaneIndex, useSplitChatStore } from "../splitChatStore";
 import { useEnvironmentIds } from "../state/environments";
 import { environmentShell } from "../state/shell";
@@ -48,9 +49,6 @@ import { toastManager } from "./ui/toast";
 export function ThreadNotificationCoordinator() {
   const environmentIds = useEnvironmentIds();
   const mode = useClientSettings((settings) => settings.notificationMode);
-  const inAppNotificationsEnabled = useClientSettings(
-    (settings) => settings.inAppNotificationsEnabled,
-  );
   const pending = useRef(
     new Map<string, { environmentId: EnvironmentId; notification: ThreadNotificationHandle }>(),
   );
@@ -124,8 +122,7 @@ export function ThreadNotificationCoordinator() {
     [closeNotification],
   );
 
-  if (mode === "off" && !inAppNotificationsEnabled) return null;
-
+  // Mounted with alerts off, too: a screen reader still hears what changes in the list.
   return environmentIds.map((environmentId) => (
     <EnvironmentNotifications
       key={environmentId}
@@ -262,6 +259,8 @@ function EnvironmentNotifications({
       const thread = presentThreadShell(environmentId, rawThread, subagentRequest);
       let status = resolveSidebarThreadStatus(thread);
       if (status === "ready" && thread.latestRun?.status === "failed") status = "failed";
+      // A failed try that is followed by another one by itself is still work in progress.
+      if (status === "failed" && rawThread.providerRetryAt !== undefined) status = "working";
       const alertStatus = status === "ready" && thread.hasActionableProposedPlan ? "plan" : status;
       const requestId = rawThread.pendingRuntimeRequest?.id;
       const visitedAt = Date.parse(thread.lastVisitedAt ?? "");
@@ -311,15 +310,22 @@ function EnvironmentNotifications({
       ) {
         retract(thread.id);
       }
-      if (!prior) continue;
+      // A question or approval that came up while this computer was away, such as asleep, still
+      // waits. Whatever else happened meanwhile is history.
+      const waitsSinceAway =
+        resumed &&
+        previous.current.size > 0 &&
+        (alertStatus === "input" || alertStatus === "approval");
       const kind =
-        attention && attention !== prior.attention
+        attention && (prior || waitsSinceAway) && attention !== last?.attention
           ? "input"
-          : completion !== null && (prior.completion === null || completion > prior.completion)
+          : prior &&
+              completion !== null &&
+              (prior.completion === null || completion > prior.completion)
             ? "completion"
             : null;
       if (!kind) continue;
-      if (kind === "completion") {
+      if (kind === "completion" && prior) {
         if (Number.isFinite(visitedAt) && completion !== null && visitedAt >= completion) continue;
         // Keep the last announced completion until this run stays ready. Leaving ready
         // drops its deadline, so even a late wake on the same run starts a fresh wait.
@@ -393,11 +399,11 @@ function EnvironmentNotifications({
         );
         continue;
       }
-      if (
-        !hasDesktopNotifications(mode) ||
-        (document.visibilityState === "visible" && document.hasFocus())
-      )
+      if (isFocusedMainWindow) {
+        announce(`${title}: ${body}`);
         continue;
+      }
+      if (!hasDesktopNotifications(mode)) continue;
       const openChat = () => {
         if (bringChatWindowForward(threadRef)) return;
         window.focus();

@@ -955,12 +955,6 @@ describe("rightPanelStore", () => {
     expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, refA)).toBe("device");
   });
 
-  it("removeThread clears persisted state", () => {
-    useRightPanelStore.getState().open(refA, "device");
-    useRightPanelStore.getState().removeThread(refA);
-    expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, refA)).toBeNull();
-  });
-
   it("close on never-opened thread is a no-op", () => {
     useRightPanelStore.getState().close(refA);
     expect(useRightPanelStore.getState().byThreadKey).toEqual({});
@@ -1124,6 +1118,27 @@ describe("rightPanelStore", () => {
     });
   });
 
+  it("opens a tab for a new terminal that got the id of a closed split pane", () => {
+    const store = useRightPanelStore.getState();
+    store.openTerminal(refA, "term-1");
+    store.splitTerminal(refA, "terminal:term-1", "term-2");
+    store.closeTerminal(refA, "terminal:term-1", "term-1");
+
+    store.openTerminal(refA, "term-1");
+
+    expect(
+      selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, refA),
+    ).toMatchObject({ kind: "terminal", terminalIds: ["term-1"], activeTerminalId: "term-1" });
+    const { surfaces } = selectThreadRightPanelState(
+      useRightPanelStore.getState().byThreadKey,
+      refA,
+    );
+    expect(
+      surfaces.map((surface) => (surface.kind === "terminal" ? surface.terminalIds : [])),
+    ).toEqual([["term-2"], ["term-1"]]);
+    expect(new Set(surfaces.map((surface) => surface.id)).size).toBe(2);
+  });
+
   it("tracks vertical layout for a terminal surface", () => {
     useRightPanelStore.getState().openTerminal(refA, "term-1");
     useRightPanelStore.getState().splitTerminal(refA, "terminal:term-1", "term-2", "vertical");
@@ -1279,6 +1294,22 @@ describe("rightPanelStore", () => {
     expect(surfaceIds()).toEqual(["browser:tab-a", "terminal:term-1", "diff", "browser:tab-b"]);
     // Reordering is not a choice about what the panel shows.
     expect(store.getUserActionRevision(refA)).toBe(revision);
+  });
+
+  it("closes the panel when its last tab was a browser tab that an agent closed", () => {
+    const store = useRightPanelStore.getState();
+    store.openBrowser(refA, "tab-1");
+    store.reconcileBrowserSurfaces(refA, []);
+    expect(
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA),
+    ).toMatchObject({ isOpen: false, surfaces: [], activeSurfaceId: null });
+
+    // A panel somebody opened empty, to pick something, stays.
+    store.show(refA);
+    store.reconcileBrowserSurfaces(refA, []);
+    expect(
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA).isOpen,
+    ).toBe(true);
   });
 
   it("skips the store write when browser reconciliation changes nothing", () => {

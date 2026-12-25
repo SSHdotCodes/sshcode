@@ -56,6 +56,79 @@ it.effect("maps GitLab MR summaries into provider-neutral change requests", () =
   }),
 );
 
+it.effect("a renamed project's merge request keeps the path the checkout knows", () =>
+  Effect.gen(function* () {
+    const paths: Record<string, string> = { "acme/old": "acme/new", "me/web": "me/web" };
+    const summary = (project: string) => ({
+      number: 7,
+      title: "Page",
+      url: `https://gitlab.com/${project}/-/merge_requests/7`,
+      baseRefName: "main",
+      headRefName: "feat/page",
+      headRepositoryNameWithOwner: project,
+      headRepositoryOwnerLogin: "acme",
+    });
+    const looked: Array<string> = [];
+    const provider = yield* makeProvider({
+      // GitLab sends the old path on and answers with the present one.
+      listMergeRequests: ({ cwd }) =>
+        Effect.succeed([summary(cwd === "/renamed" ? "acme/new" : "acme/web")]),
+      getMergeRequest: () => Effect.succeed(summary("acme/new")),
+      getProjectPath: ({ repository }) => {
+        looked.push(repository);
+        return Effect.succeed(paths[repository] ?? null);
+      },
+    });
+    const context = (repository: string) => ({
+      provider: {
+        kind: SourceControlProviderKind.make("gitlab"),
+        name: "GitLab",
+        baseUrl: "https://gitlab.com",
+      },
+      remoteName: "origin",
+      remoteUrl: `git@gitlab.com:${repository}.git`,
+    });
+    const list = (cwd: string, repository: string) =>
+      provider
+        .listChangeRequests({
+          cwd,
+          context: context(repository),
+          headSelector: "feat/page",
+          state: "open",
+        })
+        .pipe(Effect.map(([item]) => [item?.url, item?.headRepositoryNameWithOwner]));
+
+    const renamed = ["https://gitlab.com/acme/old/-/merge_requests/7", "acme/old"];
+    assert.deepStrictEqual(yield* list("/renamed", "acme/old"), renamed);
+    const opened = yield* provider.getChangeRequest({
+      cwd: "/renamed",
+      context: context("acme/old"),
+      reference: "7",
+    });
+    assert.deepStrictEqual([opened.url, opened.headRepositoryNameWithOwner], renamed);
+
+    // The clone of a fork: its merge request is in the project it was forked from.
+    const parent = ["https://gitlab.com/acme/web/-/merge_requests/7", "acme/web"];
+    assert.deepStrictEqual(yield* list("/fork", "me/web"), parent);
+    assert.deepStrictEqual(looked, ["acme/old", "acme/old", "me/web"]);
+    assert.deepStrictEqual(yield* list("/web", "Acme/web"), parent);
+    assert.strictEqual(looked.length, 3);
+  }),
+);
+
+it.effect("asks for a branch once, with room for other forks that use its name", () =>
+  Effect.gen(function* () {
+    const provider = yield* makeProvider({});
+    assert.deepStrictEqual(
+      provider.headBranchProbe?.({
+        headSelectors: ["octocat:feature/x", "fork:feature/x", "feature/x"],
+        state: "open",
+      }),
+      { headSelectors: ["feature/x"], limit: 20 },
+    );
+  }),
+);
+
 it.effect("adds repository context while retaining GitLab CLI causes", () =>
   Effect.gen(function* () {
     const cause = new GitLabCli.GitLabCliCommandError({
@@ -91,7 +164,8 @@ it.effect("adds repository context while retaining GitLab CLI causes", () =>
         command: "glab",
         cwd: "/repo",
         repository: "owner/repo",
-        detail: "GitLab CLI command failed.",
+        detail:
+          "GitLab's glab stopped with an error. Run `glab auth status` in a terminal to check it.",
       },
     );
     assert.strictEqual(error.cause, cause);

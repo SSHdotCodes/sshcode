@@ -11,7 +11,7 @@ import { AppText as Text } from "../../components/AppText";
 import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
 import { relativeTime } from "../../lib/time";
 import { PullRequestAvatar } from "./PullRequestPresentation";
-import { PullRequestMarkdown } from "./PullRequestMarkdown";
+import { PullRequestMarkdown, usePullRequestText } from "./PullRequestMarkdown";
 import { collapsedTimelineCommentMarkdown } from "./PullRequestTimeline.logic";
 import { pullRequestDescriptionContent } from "./pullRequestDescriptionContent";
 import type { PullRequestParams } from "./usePullRequestDiff";
@@ -62,10 +62,8 @@ function TimelineComment({ comment }: { comment: PullRequestComment }) {
   const [expanded, setExpanded] = useState(false);
   const { themeVariables: colors } = useAppearancePreferences();
   const long = comment.body.length > 450 || comment.body.split("\n").length > 8;
-  const content = useMemo(
-    () => pullRequestDescriptionContent(parseMarkdownDocument(comment.body)),
-    [comment.body],
-  );
+  const body = usePullRequestText(comment.body);
+  const content = useMemo(() => pullRequestDescriptionContent(parseMarkdownDocument(body)), [body]);
   const preview = content.preview;
   const approved = comment.reviewState === "APPROVED";
   const changes = comment.reviewState === "CHANGES_REQUESTED";

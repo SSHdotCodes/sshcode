@@ -136,6 +136,39 @@ describe("LinkFolderReader", () => {
         }),
       );
 
+      it.effect(
+        "a rewrite keeps the file's byte-order mark, and undo gives the old file back",
+        () =>
+          Effect.gen(function* () {
+            const folder = yield* makeFolder();
+            const reader = yield* makeReader();
+            const bytes = () =>
+              Effect.promise(() => NodeFSP.readFile(NodePath.join(folder, "setup.ps1"), "utf8"));
+            yield* write(folder, "setup.ps1", "\uFEFFold é");
+            const read = yield* reader.read({ folder, args: { path: "setup.ps1" } });
+            const edit = yield* reader.write({
+              folder,
+              linkId: "peer",
+              args: { path: "setup.ps1", content: "new é", baseVersion: read.version },
+            });
+            expect(yield* bytes()).toBe("\uFEFFnew é");
+            const again = yield* reader.write({
+              folder,
+              linkId: "peer",
+              args: { path: "setup.ps1", content: "newer é", baseVersion: edit.version },
+            });
+            expect(yield* bytes()).toBe("\uFEFFnewer é");
+
+            const undone = yield* reader.restore({
+              folder,
+              edits: [{ path: "setup.ps1", before: "plain", afterVersion: again.version }],
+              afterCommit: () => Effect.void,
+            });
+            expect(undone).toEqual([]);
+            expect(yield* bytes()).toBe("plain");
+          }),
+      );
+
       it.effect("charges saved preimages for deletes and shrinking replacements", () =>
         Effect.gen(function* () {
           const folder = yield* makeFolder();
@@ -1579,6 +1612,69 @@ describe("LinkFolderReader", () => {
             yield* reader.read({ folder, args: { path: "a.txt" } });
             expect(listings).toBe(2);
           }),
+      );
+
+      it.effect(
+        "reads a file made here since the last listing, and takes as long for one that is not",
+        () =>
+          Effect.gen(function* () {
+            const root = yield* makeFolder();
+            yield* gitInit(root);
+            yield* write(root, ".gitignore", "ignored.txt\n");
+            yield* write(root, "old.txt", "old");
+            let listings = 0;
+            const reader = yield* makeReader({
+              wrapGit: (real) => ({
+                ...real,
+                run: (input) =>
+                  Effect.suspend(() => {
+                    if (input.args.includes("ls-files")) listings += 1;
+                    return real.run(input);
+                  }),
+              }),
+            });
+            const read = (path: string) => reader.read({ folder: root, args: { path } });
+            yield* read("old.txt");
+            expect(listings).toBe(1);
+
+            yield* write(root, "docs/new.txt", "new");
+            yield* TestClock.adjust("10 seconds");
+            expect((yield* read("docs/new.txt")).text).toBe("new");
+            expect(listings).toBe(2);
+
+            // What stays refused is looked up again just as often, whether it exists or not.
+            yield* write(root, "ignored.txt", "ignored");
+            for (const path of ["ignored.txt", "absent.txt", "absent/absent.txt"]) {
+              yield* TestClock.adjust("10 seconds");
+              const before = listings;
+              expect(yield* errorCode(read(path))).toBe("denied");
+              expect(yield* errorCode(read(path))).toBe("denied");
+              expect(listings - before).toBe(1);
+            }
+          }),
+      );
+
+      it.effect("a hit far into a long line shows the words around it", () =>
+        Effect.gen(function* () {
+          const root = yield* makeFolder();
+          yield* write(root, "bundle.js", `${"a".repeat(5_000)} needle ${"b".repeat(5_000)}\n`);
+          yield* write(root, "faces.txt", `${"😀".repeat(500)}needle`);
+          yield* write(root, "short.txt", `${"c".repeat(LINK_LIMITS.searchLineChars - 6)}needle`);
+          const reader = yield* makeReader();
+          const { matches } = yield* reader.search({ folder: root, args: { query: "NEEDLE" } });
+          expect(matches.map((match) => [match.path, match.line])).toEqual([
+            ["bundle.js", 1],
+            ["faces.txt", 1],
+            ["short.txt", 1],
+          ]);
+          for (const { text } of matches) {
+            expect(text).toContain("needle");
+            expect(text.length).toBeLessThanOrEqual(LINK_LIMITS.searchLineChars);
+            expect(text.isWellFormed()).toBe(true);
+          }
+          expect(matches[0]!.text).toMatch(/^…a+ needle b+$/u);
+          expect(matches[2]!.text).toMatch(/^c+needle$/u);
+        }),
       );
 
       it.effect("drops a folder's caches after 5 minutes without a request", () =>

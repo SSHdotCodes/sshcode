@@ -1,5 +1,6 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
 import * as Result from "effect/Result";
@@ -7,6 +8,7 @@ import * as Schema from "effect/Schema";
 import {
   NonNegativeInt,
   TrimmedNonEmptyString,
+  VcsProcessExitError,
   type SourceControlRepositoryVisibility,
   type VcsError,
 } from "@t3tools/contracts";
@@ -47,7 +49,7 @@ export class AzureDevOpsCliAuthenticationError extends Schema.TaggedError<AzureD
   azureDevOpsCommandErrorFields,
 ) {
   get detail(): string {
-    return "Azure DevOps CLI is not authenticated. Run `az devops login` and retry.";
+    return "Azure DevOps CLI is not authenticated. Run `az devops login` and try again.";
   }
 
   override get message(): string {
@@ -60,7 +62,7 @@ export class AzureDevOpsCliRateLimitError extends Schema.TaggedError<AzureDevOps
   azureDevOpsCommandErrorFields,
 ) {
   get detail(): string {
-    return "Azure DevOps API rate limit exceeded.";
+    return "Azure DevOps takes no more requests for now. Try again in a few minutes.";
   }
 
   override get message(): string {
@@ -81,12 +83,28 @@ export class AzureDevOpsPullRequestNotFoundError extends Schema.TaggedError<Azur
   }
 }
 
+/** The longest description Azure takes. `az` only says that the command failed. */
+const LONGEST_DESCRIPTION = 4_000;
+
+export class AzureDevOpsDescriptionTooLongError extends Schema.TaggedError<AzureDevOpsDescriptionTooLongError>()(
+  "AzureDevOpsDescriptionTooLongError",
+  { ...azureDevOpsCommandErrorFields, descriptionLength: NonNegativeInt },
+) {
+  get detail(): string {
+    return `The description has ${this.descriptionLength.toLocaleString("en-US")} characters, and Azure DevOps takes ${LONGEST_DESCRIPTION.toLocaleString("en-US")} at most. Shorten it and try again.`;
+  }
+
+  override get message(): string {
+    return `Azure DevOps CLI failed in ${this.operation}: ${this.detail}`;
+  }
+}
+
 export class AzureDevOpsCommandFailedError extends Schema.TaggedError<AzureDevOpsCommandFailedError>()(
   "AzureDevOpsCommandFailedError",
   azureDevOpsCommandErrorFields,
 ) {
   get detail(): string {
-    return "Azure DevOps CLI command failed.";
+    return "Azure's az stopped with an error. Run `az account show` in a terminal to check it.";
   }
 
   override get message(): string {
@@ -196,12 +214,32 @@ export const AzureDevOpsCliError = Schema.Union([
   AzureDevOpsCliAuthenticationError,
   AzureDevOpsCliRateLimitError,
   AzureDevOpsPullRequestNotFoundError,
+  AzureDevOpsDescriptionTooLongError,
   AzureDevOpsCommandFailedError,
   AzureDevOpsPullRequestListDecodeError,
   AzureDevOpsPullRequestDecodeError,
   AzureDevOpsRepositoryDecodeError,
 ]);
 export type AzureDevOpsCliError = typeof AzureDevOpsCliError.Type;
+
+const isExit = Schema.is(VcsProcessExitError);
+
+/** Names a too long description as the reason, when Azure refused a pull request with one. */
+export const namingLongDescription =
+  (description: string) =>
+  (error: AzureDevOpsCliError): AzureDevOpsCliError =>
+    error._tag === "AzureDevOpsCommandFailedError" &&
+    isExit(error.cause) &&
+    description.length > LONGEST_DESCRIPTION
+      ? new AzureDevOpsDescriptionTooLongError({
+          operation: error.operation,
+          command: error.command,
+          cwd: error.cwd,
+          argumentCount: error.argumentCount,
+          cause: error.cause,
+          descriptionLength: description.length,
+        })
+      : error;
 
 export interface AzureDevOpsRepositoryCloneUrls {
   readonly nameWithOwner: string;
@@ -353,6 +391,7 @@ function decodeAzureDevOpsJson<S extends Schema.Top>(
 /** @public Service construction is part of the canonical Effect module API. */
 export const make = Effect.gen(function* () {
   const { process } = yield* SourceControlHost.SourceControlHost;
+  const fileSystem = yield* FileSystem.FileSystem;
 
   const execute: AzureDevOpsCli["Service"]["execute"] = (input) =>
     process
@@ -460,10 +499,20 @@ export const make = Effect.gen(function* () {
           ),
         ),
       ),
-    getRepositoryCloneUrls: (input) =>
-      executeJson({
+    getRepositoryCloneUrls: (input) => {
+      // `--repository` takes a bare name or an id, never `project/name`.
+      const repository = parseRepositorySpecifier(input.repository);
+      return executeJson({
         cwd: input.cwd,
-        args: ["repos", "show", "--detect", "true", "--repository", input.repository],
+        args: [
+          "repos",
+          "show",
+          "--detect",
+          "true",
+          "--repository",
+          repository.name,
+          ...(repository.project ? ["--project", repository.project] : []),
+        ],
       }).pipe(
         Effect.map((result) => result.stdout.trim()),
         Effect.flatMap((raw) =>
@@ -475,7 +524,8 @@ export const make = Effect.gen(function* () {
           ),
         ),
         Effect.map(normalizeRepositoryCloneUrls),
-      ),
+      );
+    },
     createRepository: (input) => {
       const repository = parseRepositorySpecifier(input.repository);
       // Azure Repos access is governed by project/organization permissions.
@@ -520,7 +570,15 @@ export const make = Effect.gen(function* () {
           "--description",
           `@${input.bodyFile}`,
         ],
-      }).pipe(Effect.asVoid),
+      }).pipe(
+        Effect.asVoid,
+        Effect.catch((error) =>
+          fileSystem.readFileString(input.bodyFile).pipe(
+            Effect.orElseSucceed(() => ""),
+            Effect.flatMap((description) => Effect.fail(namingLongDescription(description)(error))),
+          ),
+        ),
+      ),
     getDefaultBranch: (input) =>
       executeJson({
         cwd: input.cwd,

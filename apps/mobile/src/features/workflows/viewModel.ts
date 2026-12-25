@@ -10,6 +10,7 @@ import {
   type WorkflowDefinition,
   type WorkflowNode,
   type WorkflowRun,
+  type WorkflowRunAgent,
 } from "@t3tools/contracts";
 
 export const CARD_WIDTH = 232;
@@ -185,6 +186,38 @@ export function workflowCards(
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0] ?? null,
   }));
 }
+
+// Work still going outranks a failure, which outranks a finish (as on the Mac).
+const STATUS_WEIGHT: Record<WorkflowAgentStatus, number> = {
+  running: 7,
+  waiting: 6,
+  pending: 5,
+  failed: 4,
+  interrupted: 3,
+  cancelled: 2,
+  completed: 1,
+  planned: 0,
+};
+
+function boxStatus(agents: ReadonlyArray<WorkflowRunAgent>): WorkflowAgentStatus {
+  let status: WorkflowAgentStatus = "planned";
+  for (const agent of agents)
+    if (STATUS_WEIGHT[agent.status] > STATUS_WEIGHT[status]) status = agent.status;
+  return status;
+}
+
+/** Each box of a run with the most urgent state of its agents. */
+export function runStatuses(run: WorkflowRun) {
+  const statuses = new Map<string, WorkflowAgentStatus>();
+  const agents = currentWorkflowAgents(run.agents);
+  for (const node of run.snapshot.nodes)
+    if (node.kind === "agent")
+      statuses.set(node.id, boxStatus(agents.filter((agent) => agent.nodeId === node.id)));
+  return statuses;
+}
+
+/** An agent that was tried again counts once. */
+export const runAgentCount = (run: WorkflowRun) => currentWorkflowAgents(run.agents).length;
 
 export function runTree(run: WorkflowRun) {
   const tree = layoutWorkflow(run.snapshot);

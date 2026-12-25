@@ -3,6 +3,7 @@ import { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
 
 import { ProviderSettingsPanel } from "../components/settings/ProviderSettingsPanel";
 import { useSettingsScope } from "../components/settings/SettingsScopeContext";
+import { usePrimaryEnvironmentPending } from "../state/environments";
 
 /**
  * Providers are machine state, so the page shows one environment at a time:
@@ -12,6 +13,8 @@ import { useSettingsScope } from "../components/settings/SettingsScopeContext";
 function SettingsProvidersRoute() {
   const target = Route.useSearch();
   const { environment, scope } = useSettingsScope();
+  const primaryPending = usePrimaryEnvironmentPending();
+  if (!environment && primaryPending) return null;
   if (!environment) {
     return (
       <p className="p-8 text-sm text-muted-foreground">

@@ -216,9 +216,15 @@ describe("DesktopLifecycle", () => {
             isDestroyed: () => false,
             webContents: {
               isDestroyed: () => false,
-              executeJavaScript: async (script: string) => {
-                assert.include(script, "t3code:flush-pending-storage");
-                events.push("renderer flush");
+              executeJavaScript: (script: string) => {
+                const page = new EventTarget();
+                page.addEventListener("t3code:flush-pending-storage", (event) => {
+                  events.push("renderer flush");
+                  // Such as an edit in an open file that is on its way to its computer.
+                  const save = Promise.resolve().then(() => events.push("file saved"));
+                  (event as CustomEvent).detail.waitUntil(save);
+                });
+                return new Function("window", `return ${script}`)(page);
               },
               session: { flushStorageData: () => events.push("storage flush") },
             },
@@ -246,6 +252,7 @@ describe("DesktopLifecycle", () => {
           assert.deepEqual(eventsBeforeCleanup, [
             "flush",
             "renderer flush",
+            "file saved",
             "storage flush",
             "destroy",
             "request",
@@ -253,6 +260,7 @@ describe("DesktopLifecycle", () => {
           assert.deepEqual(events, [
             "flush",
             "renderer flush",
+            "file saved",
             "storage flush",
             "destroy",
             "request",
@@ -340,25 +348,29 @@ describe("DesktopLifecycle", () => {
       }),
   );
 
-  it.effect("does not wait indefinitely for an unresponsive renderer", () =>
+  it.effect("does not wait indefinitely for a page, and still puts its drafts on disk", () =>
     Effect.gen(function* () {
-      let storageFlushed = false;
+      const events: string[] = [];
       const window = {
         isDestroyed: () => false,
         webContents: {
           isDestroyed: () => false,
-          executeJavaScript: () => new Promise(() => {}),
-          session: {
-            flushStorageData: () => {
-              storageFlushed = true;
-            },
+          executeJavaScript: (script: string) => {
+            const page = new EventTarget();
+            page.addEventListener("t3code:flush-pending-storage", (event) => {
+              events.push("drafts stored");
+              // An edited file on a computer that is away.
+              (event as CustomEvent).detail.waitUntil(new Promise(() => {}));
+            });
+            return new Function("window", `return ${script}`)(page);
           },
+          session: { flushStorageData: () => events.push("storage flush") },
         },
       } as unknown as Electron.BrowserWindow;
       const fiber = yield* DesktopLifecycle.flushRendererStorage(window).pipe(Effect.forkChild);
       yield* TestClock.adjust("750 millis");
       yield* Fiber.join(fiber);
-      assert.isFalse(storageFlushed);
+      assert.deepEqual(events, ["drafts stored", "storage flush"]);
     }),
   );
 

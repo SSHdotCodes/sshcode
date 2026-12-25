@@ -85,16 +85,17 @@ import {
   antigravityCommandWaitMinutes,
   presentPendingBackgroundWork,
   presentProviderGoal,
-  providerSubagentRelayText,
 } from "@t3tools/client-runtime/state/thread-execution";
-import { resolveSubagentPillSegment } from "@t3tools/client-runtime/state/thread-subagents";
+import {
+  isWorkingSubagent,
+  resolveSubagentPillSegment,
+} from "@t3tools/client-runtime/state/thread-subagents";
 import {
   formatModelSelectionEffort,
   type ProviderSubagentStatus,
 } from "@t3tools/client-runtime/state/thread-execution";
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
 import {
-  isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
   MessageId,
   sideChatKindForDriver,
@@ -177,7 +178,6 @@ import {
   threadComposerErrorsAtom,
 } from "../../state/thread-composer-error";
 import { threadEnvironment } from "../../state/threads";
-import { uuidv4 } from "../../lib/uuid";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useDelayedStatus } from "../../lib/useDelayedStatus";
 import { useShownConnectionPhase } from "../../state/presentation";
@@ -195,11 +195,9 @@ import { ComposerUsageLimits, ProviderCreditNotice } from "./ComposerUsageLimits
 import { PendingUserInputCard } from "./PendingUserInputCard";
 import { DelegatedQuestionBar } from "./DelegatedQuestionBar";
 import { ProviderSubagentBar } from "./ProviderSubagentBar";
-import {
-  rememberRelayedSubagentMessage,
-  useRelayedSubagentMessages,
-} from "./relayedSubagentMessages";
+import { useRelayedSubagentMessages } from "./relayedSubagentMessages";
 import { ThreadCreationFailedCard } from "./ThreadCreationFailedCard";
+import { useSendThroughParent } from "./useSendThroughParent";
 import {
   FLOATING_WORKING_CONTROL_COVERAGE,
   FloatingWorkingControl,
@@ -728,8 +726,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
       : {
           ...turnSubagents,
           subagents: visibleAgents,
-          liveCount: visibleAgents.filter((agent) => isOrchestrationV2WorkActive(agent.status))
-            .length,
+          liveCount: visibleAgents.filter(isWorkingSubagent).length,
         },
   );
   const openAgentsSheet = () => {
@@ -852,7 +849,8 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     `${props.environmentId}:${props.selectedThread.id}`,
     props.activeWorkStartedAt !== null,
     props.activePendingApproval !== null || props.activePendingUserInput !== null,
-    props.activityRun?.status,
+    // A failed try is no end of the turn while the next one is on its way.
+    props.selectedThread.runtime?.retryAt !== undefined ? undefined : props.activityRun?.status,
     props.activityRun?.runId,
   );
   const threadMascot = harnessMascotIdentity({
@@ -1283,44 +1281,10 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   }, [selectedThreadKey, showContent]);
 
   const visitThread = useAtomCommand(threadEnvironment.visit, { reportFailure: false });
-  // The provider runs a native subagent, so its parent passes a message on,
-  // steering in when it's working, as a typed message would.
-  const startParentTurn = useAtomCommand(threadEnvironment.startTurn, "send to the subagent");
+  const throughParent = useSendThroughParent(props.selectedThread);
   const subagentParentThreadId = props.selectedThread.lineage.parentThreadId;
   const subagentParentEnvironmentId =
     props.selectedThread.lineage.parentEnvironmentId ?? props.environmentId;
-  const sendThroughParent = useCallback(
-    async (text: string) => {
-      if (subagentParentThreadId === null) return false;
-      const result = await startParentTurn({
-        environmentId: subagentParentEnvironmentId,
-        input: {
-          threadId: subagentParentThreadId,
-          message: {
-            messageId: MessageId.make(uuidv4()),
-            role: "user",
-            text: providerSubagentRelayText(props.selectedThread.title, text),
-            attachments: [],
-          },
-          runtimeMode: props.selectedThread.runtimeMode,
-          interactionMode: props.selectedThread.interactionMode,
-          dispatchMode: "auto",
-        },
-      });
-      if (result._tag !== "Success") return false;
-      rememberRelayedSubagentMessage(props.selectedThread.id, text);
-      return true;
-    },
-    [
-      subagentParentEnvironmentId,
-      props.selectedThread.id,
-      props.selectedThread.interactionMode,
-      props.selectedThread.runtimeMode,
-      props.selectedThread.title,
-      startParentTurn,
-      subagentParentThreadId,
-    ],
-  );
   const relayedSubagentMessages = useRelayedSubagentMessages(
     isProviderSubagent ? props.selectedThread.id : null,
   );
@@ -1909,6 +1873,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   {!usageLimitsReport ? (
                     <ProviderCreditNotice
                       provider={agentProvider}
+                      model={props.selectedThread.modelSelection.model}
                       environmentId={props.environmentId}
                     />
                   ) : null}
@@ -1947,6 +1912,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                       <ComposerUsageLimits
                         report={usageLimitsReport}
                         provider={agentProvider}
+                        model={props.selectedThread.modelSelection.model}
                         threadId={props.selectedThread.id}
                         context={props.usageContext}
                         environmentId={props.environmentId}
@@ -2070,9 +2036,10 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                           status={props.providerSubagentStatus ?? null}
                           onSendThroughParent={
                             subagentParentThreadId !== null && props.canOperateThread
-                              ? sendThroughParent
+                              ? throughParent.send
                               : null
                           }
+                          onEditMessage={throughParent.edited}
                           sentThroughParent={relayedSubagentMessages}
                           onOpenParent={
                             props.selectedThread.lineage.parentThreadId === null

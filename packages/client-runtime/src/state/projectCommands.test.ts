@@ -1,6 +1,8 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
   AuthFilesystemWriteScope,
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   EnvironmentId,
   ProjectId,
   ThreadId,
@@ -9,6 +11,7 @@ import {
   WS_METHODS,
 } from "@t3tools/contracts";
 import { vi } from "vite-plus/test";
+import * as Cause from "effect/Cause";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
@@ -31,7 +34,7 @@ vi.mock("./session.ts", () => ({
   createEnvironmentSessionAtoms: () => ({ sessionStateAtom: sessions }),
 }));
 const sessions = Atom.family((_id: EnvironmentId) =>
-  Atom.make<AsyncResult.AsyncResult<AuthSessionState>>(AsyncResult.initial()),
+  Atom.make<AsyncResult.AsyncResult<AuthSessionState>>(AsyncResult.initial()).pipe(Atom.keepAlive),
 );
 const PROJECT_ID = ProjectId.make("scratch");
 const PROJECT = {
@@ -42,6 +45,7 @@ const PROJECT = {
 
 const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
   const metadataRequests: string[][] = [];
+  let ensureScratchCalls = 0;
   const file = { byteLength: 5 };
   const readResponse = { wait: Effect.void as Effect.Effect<void>, contents: "old" };
   const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
@@ -49,7 +53,11 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
     session: yield* SubscriptionRef.make(
       Option.some({
         client: {
-          [WS_METHODS.projectsEnsureScratch]: () => Effect.succeed({ projectId: PROJECT_ID }),
+          [WS_METHODS.projectsEnsureScratch]: () =>
+            Effect.sync(() => {
+              ensureScratchCalls++;
+              return { projectId: PROJECT_ID };
+            }),
           [WS_METHODS.projectsReadFile]: () =>
             Effect.gen(function* () {
               const byteLength = file.byteLength;
@@ -120,8 +128,8 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
         sessionMethods: [],
         sessionCookieName: "test",
       },
-      scopes: [AuthFilesystemWriteScope],
-      permissions: [AuthFilesystemWriteScope],
+      scopes: [AuthFilesystemWriteScope, AuthOrchestrationOperateScope],
+      permissions: [AuthFilesystemWriteScope, AuthOrchestrationOperateScope],
     }),
   );
   const openScratch = Effect.promise(() =>
@@ -133,6 +141,9 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
     openScratch,
     commands,
     metadataRequests,
+    get ensureScratchCalls() {
+      return ensureScratchCalls;
+    },
     readResponse,
     supervisor,
   };
@@ -319,6 +330,32 @@ describe("openScratch", () => {
       registry.set(storedProject, PROJECT);
       const result = yield* Fiber.join(opening);
       expect(result).toMatchObject({ _tag: "Success", value: PROJECT });
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("does not call projects.ensureScratch on a read-only session", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness();
+      harness.registry.set(
+        sessions(ENVIRONMENT_ID),
+        AsyncResult.success({
+          authenticated: true,
+          auth: {
+            policy: "remote-reachable" as const,
+            bootstrapMethods: [],
+            sessionMethods: [],
+            sessionCookieName: "test",
+          },
+          scopes: [AuthOrchestrationReadScope],
+          permissions: [AuthOrchestrationReadScope],
+        }),
+      );
+      const result = yield* harness.openScratch;
+      expect(harness.ensureScratchCalls).toBe(0);
+      expect(result._tag === "Failure" && Cause.squash(result.cause)).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthOrchestrationOperateScope,
+      });
     }).pipe(Effect.scoped),
   );
 });

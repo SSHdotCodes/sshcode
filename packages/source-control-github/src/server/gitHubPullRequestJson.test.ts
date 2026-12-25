@@ -341,6 +341,9 @@ describe("pull request detail decoding", () => {
     expect(detail.checks.map((check) => check.required)).toEqual([true, false, undefined]);
     expect(pullRequestCoreGraphQlQuery("github.com")).toContain("isRequired");
     expect(pullRequestCoreGraphQlQuery("github.example.com")).not.toContain("isRequired");
+    // An older Enterprise server would refuse the whole read over a field it does not know.
+    expect(pullRequestCoreGraphQlQuery("github.com")).toContain("isInMergeQueue");
+    expect(pullRequestCoreGraphQlQuery("github.example.com")).not.toContain("isInMergeQueue");
   });
 
   it("keeps a workflow waiting for approval out of the passing state", () => {
@@ -393,6 +396,10 @@ describe("pull request detail decoding", () => {
       armed({ autoMergeRequest: { enabledBy: { login: "octocat" }, mergeMethod: "SQUASH" } }),
     ).toMatchObject({ autoMergeEnabled: true, autoMergeMethod: "squash" });
     expect(armed({ autoMergeRequest: null }).autoMergeEnabled).toBe(false);
+    // Waiting in the merge queue: GitHub drops the request and still merges it on its own.
+    expect(
+      armed({ autoMergeRequest: null, isMergeQueueEnabled: true, isInMergeQueue: true }),
+    ).toMatchObject({ autoMergeEnabled: true, mergeQueueEnabled: true });
     // `gh` not answering for the field at all is not GitHub saying the merge is unarmed.
     expect(armed({}).autoMergeEnabled).toBeUndefined();
   });
@@ -433,6 +440,30 @@ describe("pull request detail decoding", () => {
       ["Prepare PR size config", "pending"],
     ]);
     expect(detail.checksState).toBe("pending");
+  });
+
+  it("counts a check GitHub gave up on as one that did not pass", () => {
+    // GitHub closes a run that has not finished after 14 days as `STALE`. It does not count as
+    // passed, and a required one keeps the merge blocked.
+    const stale = {
+      __typename: "CheckRun",
+      name: "deploy",
+      status: "COMPLETED",
+      conclusion: "STALE",
+      startedAt: "2026-10-01T04:06:10Z",
+      completedAt: "2026-10-15T04:06:10Z",
+    };
+    const passed = { ...stale, name: "test", conclusion: "SUCCESS" };
+    const raw = JSON.parse(detailJson) as Record<string, unknown>;
+    const detail = expectSuccess(
+      decodePullRequestDetailJson(JSON.stringify({ ...raw, statusCheckRollup: [stale, passed] })),
+    );
+
+    expect(detail.checks.map((check) => [check.name, check.status])).toEqual([
+      ["deploy", "cancelled"],
+      ["test", "success"],
+    ]);
+    expect(detail.checksState).toBe("failing");
   });
 
   it("keeps a check pending while another run of it on the same commit is still going", () => {
@@ -1431,7 +1462,7 @@ describe("REVIEW_THREADS_GRAPHQL_QUERY", () => {
   it("asks for reactionGroups on the pull request itself, its comments, its reviews and each thread's comments", () => {
     expect(REVIEW_THREADS_GRAPHQL_QUERY.match(/reactionGroups/g)).toHaveLength(4);
     // The reviews connection is new: only reactions were ever wanted off it.
-    expect(REVIEW_THREADS_GRAPHQL_QUERY).toContain("reviews(first:");
+    expect(REVIEW_THREADS_GRAPHQL_QUERY).toContain("reviews(last:");
   });
 });
 
@@ -1562,6 +1593,7 @@ describe("review submission payload", () => {
   it("sends the verdict, the summary and every line comment in one body", () => {
     const payload = buildReviewSubmission({
       verdict: "request-changes",
+      headSha: "abc123",
       body: "Two things.",
       comments: [
         {
@@ -1577,6 +1609,7 @@ describe("review submission payload", () => {
       ],
     });
     expect(payload).toEqual({
+      commit_id: "abc123",
       event: "REQUEST_CHANGES",
       body: "Two things.",
       comments: [

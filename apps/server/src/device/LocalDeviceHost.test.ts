@@ -1,7 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -37,15 +39,21 @@ const processOutput = (code: number, stdout = "", stderr = "", timedOut = false)
 // Obviously fake, padded to the hub's 43-character token length.
 const HUB_TOKEN = "test-hub-token-0001".padEnd(43, "0");
 
+const hubReady = (token: string) => `Device hub ready: http://localhost:1/?token=${token}\n`;
+
 const hostFixture = Effect.fn("hostFixture")(function* (
   startup: (
     stateDir: string,
   ) => Effect.Effect<ProcessRunner.ProcessRunOutput, ProcessRunner.ProcessRunError>,
-  hubOutput = `Device hub ready: http://localhost:1/?token=${HUB_TOKEN}\n`,
-  hubExit: Effect.Effect<ChildProcessSpawner.ExitCode> = Effect.never,
+  hubOutput: string | ((start: number) => string) = hubReady(HUB_TOKEN),
+  hubExit:
+    | Effect.Effect<ChildProcessSpawner.ExitCode>
+    | ((start: number) => Effect.Effect<ChildProcessSpawner.ExitCode>) = Effect.never,
   hubAnswers = true,
+  daemonAnswers: () => boolean = () => true,
 ) {
   const spawned: Array<ReadonlyArray<string>> = [];
+  const ran: Array<ProcessRunner.ProcessRunInput> = [];
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-device-agent-start-" });
@@ -69,15 +77,18 @@ const hostFixture = Effect.fn("hostFixture")(function* (
       ChildProcessSpawner.ChildProcessSpawner,
       ChildProcessSpawner.make((command) => {
         if (command._tag === "StandardCommand") spawned.push(command.args);
+        const start = spawned.filter((args) => args.includes("--require-token")).length;
+        const output = typeof hubOutput === "string" ? hubOutput : hubOutput(start);
+        const exit = typeof hubExit === "function" ? hubExit(start) : hubExit;
         return Effect.succeed(
           ChildProcessSpawner.makeHandle({
-            pid: ChildProcessSpawner.ProcessId(123),
+            pid: ChildProcessSpawner.ProcessId(122 + start),
             stdout: Stream.empty,
             stderr: Stream.empty,
-            all: Stream.make(new TextEncoder().encode(hubOutput)),
+            all: Stream.make(new TextEncoder().encode(output)),
             exitCode: Effect.never,
             ...(command._tag === "StandardCommand" && command.args.includes("--require-token")
-              ? { exitCode: hubExit }
+              ? { exitCode: exit }
               : {}),
             isRunning: Effect.succeed(true),
             kill: () => Effect.void,
@@ -90,8 +101,12 @@ const hostFixture = Effect.fn("hostFixture")(function* (
       }),
     ),
     Effect.provideService(ProcessRunner.ProcessRunner, {
-      run: (input) =>
-        input.args.includes("devices") ? startup(stateDir) : Effect.succeed(processOutput(0)),
+      run: (input) => {
+        ran.push(input);
+        return input.args.includes("devices")
+          ? startup(stateDir)
+          : Effect.succeed(processOutput(0));
+      },
     }),
     Effect.provideService(
       HttpClient.HttpClient,
@@ -100,14 +115,14 @@ const hostFixture = Effect.fn("hostFixture")(function* (
           HttpClientResponse.fromWeb(
             request,
             new Response("ok", {
-              status: request.url.endsWith("/readyz") && !hubAnswers ? 503 : 200,
+              status: (request.url.endsWith("/readyz") ? hubAnswers : daemonAnswers()) ? 200 : 503,
             }),
           ),
         ),
       ),
     ),
   );
-  return { host, fs, stateDir, spawned };
+  return { host, fs, baseDir, stateDir, spawned, ran };
 });
 
 const agentFixture = Effect.fn("agentFixture")(function* (
@@ -160,6 +175,62 @@ describe("device hub session token", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
+
+it.live("tries again when a hub that died does not come back at once", () =>
+  Effect.gen(function* () {
+    const died = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+    const third = yield* Deferred.make<void>();
+    const token = (start: number) => `test-hub-token-000${start}`.padEnd(43, "0");
+    const { host } = yield* hostFixture(
+      () => Effect.succeed(processOutput(0)),
+      // The second start fails: it prints no token.
+      (start) => (start === 2 ? "Out of memory\n" : hubReady(token(start))),
+      (start) => {
+        if (start === 3) Deferred.doneUnsafe(third, Exit.void);
+        return start === 1 ? Deferred.await(died) : Effect.never;
+      },
+    );
+    yield* host.ensureReady(() => Effect.void);
+    yield* Deferred.succeed(died, ChildProcessSpawner.ExitCode(1));
+    yield* Deferred.await(third);
+    // Waits for the start in progress.
+    const ready = yield* host.ensureReady(() => Effect.void);
+    expect(Redacted.value(ready.hub.token)).toBe(token(3));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.timeout("10 seconds")),
+);
+
+it.effect("tells a device command that ran out of time from one that worked", () =>
+  Effect.gen(function* () {
+    let timedOut = false;
+    const { host } = yield* agentFixture(() =>
+      Effect.succeed({ ...processOutput(0), ...(timedOut ? { code: null, timedOut } : {}) }),
+    );
+    const ready = (yield* host.current)!;
+    expect((yield* ready.run("adb", ["devices"])).code).toBe(0);
+    timedOut = true;
+    expect((yield* ready.run("adb", ["devices"])).code).not.toBe(0);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("uses an Android SDK that was installed while the server runs", () =>
+  Effect.gen(function* () {
+    const { host, fs, baseDir, ran } = yield* hostFixture(() => Effect.succeed(processOutput(0)));
+    const ready = yield* host.ensureReady(() => Effect.void);
+    const sdk = `${baseDir}/Library/Android/sdk`;
+    for (const file of [
+      "platform-tools/adb",
+      "emulator/emulator",
+      "cmdline-tools/latest/bin/avdmanager",
+    ]) {
+      yield* fs.makeDirectory(`${sdk}/${file}`, { recursive: true });
+    }
+    yield* ready.run("emulator", ["-list-avds"]);
+    expect(ran.at(-1)).toMatchObject({
+      command: `${sdk}/emulator/emulator`,
+      env: { ANDROID_HOME: sdk },
+    });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
 describe("AgentDevice startup", () => {
   it.effect("reports an incompatible lock immediately and retains it for manual repair", () =>
@@ -271,6 +342,43 @@ describe("AgentDevice startup", () => {
         ready.agentDevice,
       );
       expect(attempts).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("starts the agent tools again once their daemon has died", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      let starts = 0;
+      let running = true;
+      const { host } = yield* hostFixture(
+        (stateDir) =>
+          Effect.gen(function* () {
+            starts++;
+            running = true;
+            yield* fs
+              .writeFileString(
+                `${stateDir}/daemon.json`,
+                JSON.stringify({ httpPort: 12000 + starts, token: `token-${starts}` }),
+              )
+              .pipe(Effect.orDie);
+            return processOutput(0);
+          }),
+        undefined,
+        undefined,
+        undefined,
+        () => running,
+      );
+      const first = yield* host.ensureAgentReady(() => Effect.void);
+      expect((yield* host.ensureAgentReady(() => Effect.void)).agentDevice).toEqual(
+        first.agentDevice,
+      );
+      expect(starts).toBe(1);
+      running = false;
+      expect((yield* host.ensureAgentReady(() => Effect.void)).agentDevice).toMatchObject({
+        baseUrl: "http://127.0.0.1:12002",
+        token: "token-2",
+      });
+      expect(starts).toBe(2);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

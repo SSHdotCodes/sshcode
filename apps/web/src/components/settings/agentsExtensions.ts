@@ -25,9 +25,11 @@ interface AgentsSettingsExtensionModule {
   readonly extension?: AgentsSettingsExtension;
 }
 
-const modules = import.meta.glob<AgentsSettingsExtensionModule>("./private/*.tsx", {
-  eager: true,
-});
+// A test beside them must not reach the app.
+const modules = import.meta.glob<AgentsSettingsExtensionModule>(
+  ["./private/*.tsx", "!./private/*.test.tsx"],
+  { eager: true },
+);
 
 export const AGENTS_SETTINGS_EXTENSIONS: ReadonlyArray<AgentsSettingsExtension> = Object.values(
   modules,

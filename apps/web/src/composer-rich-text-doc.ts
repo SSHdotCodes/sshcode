@@ -274,7 +274,13 @@ const ComposerBlockquoteExtension = Blockquote.extend({
     return { ...this.parent?.(), prefix: { default: "> " } };
   },
   addKeyboardShortcuts() {
-    return withoutBlockChords(this.parent?.(), ["Mod-Shift-b"]);
+    const shortcuts = withoutBlockChords(this.parent?.(), ["Mod-Shift-b"]);
+    return {
+      ...shortcuts,
+      // Tiptap joins any block after a quote onto it, a fence's code included.
+      Backspace: (props) =>
+        unwrapCodeBlockAtStart(this.editor) || (shortcuts?.Backspace?.(props) ?? false),
+    };
   },
 });
 
@@ -891,6 +897,48 @@ function pushBreakRun(acc: RichAccumulator, position?: number): void {
   acc.md += 1;
 }
 
+/**
+ * The styles of each piece of a line, outermost first. Longer shared marks
+ * surround shorter ones, which keeps both nested formatting and formatting
+ * across chips inside a single delimiter pair. Code is always the innermost:
+ * between backticks the markers of any other style would be read as code.
+ */
+function orderMarks(children: readonly ProseMirrorNode[]): RichTextMark[][] {
+  const markEnds = new Map<RichTextMark, number>();
+  const orderedMarks: RichTextMark[][] = [];
+  for (let index = children.length - 1; index >= 0; index -= 1) {
+    const child = children[index]!;
+    const marks =
+      child.type.name === "hardBreak"
+        ? []
+        : child.marks
+            .map((mark) => TIPTAP_TO_MARK[mark.type.name])
+            .filter((mark): mark is RichTextMark => Boolean(mark));
+    for (const mark of MARK_NESTING_ORDER) {
+      if (!marks.includes(mark)) markEnds.delete(mark);
+      else if (!markEnds.has(mark)) markEnds.set(mark, index);
+    }
+    orderedMarks[index] = marks.sort(
+      (a, b) =>
+        Number(a === "code") - Number(b === "code") ||
+        markEnds.get(b)! - markEnds.get(a)! ||
+        MARK_NESTING_ORDER.indexOf(a) - MARK_NESTING_ORDER.indexOf(b),
+    );
+  }
+  for (let index = 1; index < orderedMarks.length; index += 1) {
+    const marks = orderedMarks[index]!;
+    const retained: RichTextMark[] = [];
+    for (const mark of orderedMarks[index - 1]!) {
+      if (!marks.includes(mark)) break;
+      // A style that starts here has to open outside the code.
+      if (mark === "code" && retained.length + 1 < marks.length) break;
+      retained.push(mark);
+    }
+    orderedMarks[index] = [...retained, ...marks.filter((mark) => !retained.includes(mark))];
+  }
+  return orderedMarks;
+}
+
 function appendInlineRuns(
   container: ProseMirrorNode,
   contentStart: number,
@@ -913,72 +961,37 @@ function appendInlineRuns(
       offset = boundary;
     }
   });
-  // Emphasis cannot open or close next to whitespace. Retain a whitespace
-  // mark only when its range has visible content on both sides.
-  for (const mark of MARK_NESTING_ORDER) {
-    if (mark === "code") continue;
-    for (const direction of [1, -1]) {
-      let hasContent = false;
-      for (
-        let index = direction === 1 ? 0 : children.length - 1;
-        index >= 0 && index < children.length;
-        index += direction
-      ) {
-        const child = children[index]!;
-        if (
-          child.type.name === "hardBreak" ||
-          !child.marks.some((item) => item.type.name === mark)
-        ) {
-          hasContent = false;
-        } else if (
-          child.isText &&
-          !child.marks.some((item) => item.type.name === "code") &&
-          /^\s+$/.test(child.text!)
-        ) {
-          if (!hasContent)
-            children[index] = child.mark(child.marks.filter((item) => item.type.name !== mark));
-        } else {
-          hasContent = true;
-        }
-      }
-    }
-  }
-  // Longer shared marks surround shorter ones. This keeps both nested
-  // formatting and formatting across chips inside a single delimiter pair.
-  const markEnds = new Map<RichTextMark, number>();
-  const orderedMarks: RichTextMark[][] = [];
-  for (let index = children.length - 1; index >= 0; index -= 1) {
-    const child = children[index]!;
-    const marks =
-      child.type.name === "hardBreak"
-        ? []
-        : child.marks
-            .map((mark) => TIPTAP_TO_MARK[mark.type.name])
-            .filter((mark): mark is RichTextMark => Boolean(mark));
-    for (const mark of MARK_NESTING_ORDER) {
-      if (!marks.includes(mark)) markEnds.delete(mark);
-      else if (!markEnds.has(mark)) markEnds.set(mark, index);
-    }
-    orderedMarks[index] = marks.sort(
-      (a, b) =>
-        markEnds.get(b)! - markEnds.get(a)! ||
-        MARK_NESTING_ORDER.indexOf(a) - MARK_NESTING_ORDER.indexOf(b),
-    );
-  }
-  for (let index = 1; index < orderedMarks.length; index += 1) {
-    const marks = orderedMarks[index]!;
-    const retained: RichTextMark[] = [];
-    for (const mark of orderedMarks[index - 1]!) {
-      if (!marks.includes(mark)) break;
-      retained.push(mark);
-    }
-    orderedMarks[index] = [...retained, ...marks.filter((mark) => !retained.includes(mark))];
-  }
-  const commonLength = (left: RichTextMark[], right: RichTextMark[]) => {
+  const commonLength = (left: RichTextMark[], right: RichTextMark[] = []) => {
     let index = 0;
     while (index < left.length && left[index] === right[index]) index += 1;
     return index;
   };
+  // Emphasis cannot open or close next to whitespace, so a mark that would
+  // leaves the whitespace, which can change how the marks around it nest.
+  let orderedMarks = orderMarks(children);
+  for (let settled = false; !settled;) {
+    settled = true;
+    for (const [index, child] of children.entries()) {
+      const marks = orderedMarks[index]!;
+      if (!child.isText || marks.includes("code") || !/^\s+$/.test(child.text!)) continue;
+      const kept = marks.slice(
+        0,
+        Math.min(
+          commonLength(marks, orderedMarks[index - 1]),
+          commonLength(marks, orderedMarks[index + 1]),
+        ),
+      );
+      if (kept.length === marks.length) continue;
+      children[index] = child.mark(
+        child.marks.filter((mark) => {
+          const name = TIPTAP_TO_MARK[mark.type.name];
+          return !name || kept.includes(name);
+        }),
+      );
+      settled = false;
+    }
+    if (!settled) orderedMarks = orderMarks(children);
+  }
   let inlineOffset = 0;
   children.forEach((child, index) => {
     const pmPos = contentStart + inlineOffset;
@@ -989,11 +1002,11 @@ function appendInlineRuns(
     }
     const marks = orderedMarks[index]!;
     const open = marks
-      .slice(commonLength(marks, orderedMarks[index - 1] ?? []))
+      .slice(commonLength(marks, orderedMarks[index - 1]))
       .map((mark) => RICH_TEXT_DELIMITERS[mark])
       .join("");
     const close = marks
-      .slice(commonLength(marks, orderedMarks[index + 1] ?? []))
+      .slice(commonLength(marks, orderedMarks[index + 1]))
       .toReversed()
       .map((mark) => RICH_TEXT_DELIMITERS[mark])
       .join("");
@@ -1284,12 +1297,13 @@ function walkList(list: ProseMirrorNode, listStart: number, acc: RichAccumulator
 }
 
 /**
- * A fence becomes one run whose open and close lengths are the delimiters, so
- * every cursor rule that already clamps out of a style marker clamps out of a
- * fence too. `nodeName` keeps the marker decorations off it: a code block is
- * drawn as a block, not revealed a character at a time.
+ * A fence's opening line is a prefix, like a list marker, and its code one run
+ * whose close length is the closing line, so every cursor rule that already
+ * clamps out of a marker clamps out of a fence too. `nodeName` keeps the marker
+ * decorations off it: a code block is drawn as a block, not revealed a
+ * character at a time.
  *
- * The code is literal text in the editor, but the draft store still counts a
+ * All of it is literal text in the editor, but the draft store still counts a
  * chip's source in it as one cursor position, as it does everywhere. So the
  * run splits at each chip source, which spans its characters in the document
  * and one position in the collapsed space.
@@ -1301,27 +1315,50 @@ function appendCodeBlockRun(
   acc: RichAccumulator,
 ): void {
   const { open, content, close } = codeBlockSource(block, followed);
-  // The whole prompt's parse skips URLs inside fences, so the fence's own content must too.
-  const pieces = content
-    ? splitPromptIntoComposerSegments(content, { githubLinks: false }).map((segment) =>
-        segment.type === "text"
-          ? { length: segment.text.length, collapsedLen: segment.text.length }
-          : { length: segment.source.length, collapsedLen: 1 },
-      )
-    : [{ length: 0, collapsedLen: 0 }];
+  const source = open + content + close;
+  const contentEnd = open.length + content.length;
+  let openCollapsedLen = 0;
+  const pieces: { length: number; collapsedLen: number }[] = [];
+  // Read with its fence and the line break after it, as the whole prompt is: both decide what
+  // is a chip there.
+  let start = 0;
+  for (const segment of splitPromptIntoComposerSegments(followed ? `${source}\n` : source)) {
+    const isText = segment.type === "text";
+    const end = start + (isText ? segment.text : segment.source).length;
+    const inOpen = Math.max(0, Math.min(end, open.length) - start);
+    openCollapsedLen += isText ? inOpen : Math.min(inOpen, 1);
+    const length = Math.min(end, contentEnd) - Math.max(start, open.length);
+    if (length > 0) pieces.push({ length, collapsedLen: isText ? length : inOpen > 0 ? 0 : 1 });
+    start = end;
+  }
+  // An empty block still holds the caret.
+  if (pieces.length === 0) pieces.push({ length: 0, collapsedLen: 0 });
+  acc.runs.push({
+    kind: "prefix",
+    flatStart: acc.flat,
+    docLen: 0,
+    collapsedLen: openCollapsedLen,
+    mdLen: open.length,
+    openLen: 0,
+    closeLen: 0,
+    pmPos,
+    mdStart: acc.md,
+    collapsedStart: acc.collapsed,
+  });
+  acc.collapsed += openCollapsedLen;
+  acc.md += open.length;
   let offset = 0;
   pieces.forEach((piece, index) => {
-    const openLen = index === 0 ? open.length : 0;
     const closeLen = index === pieces.length - 1 ? close.length : 0;
-    const collapsedLen = openLen + piece.collapsedLen + closeLen;
-    const mdLen = openLen + piece.length + closeLen;
+    const collapsedLen = piece.collapsedLen + closeLen;
+    const mdLen = piece.length + closeLen;
     acc.runs.push({
       kind: "text",
       flatStart: acc.flat,
       docLen: piece.length,
       collapsedLen,
       mdLen,
-      openLen,
+      openLen: 0,
       closeLen,
       pmPos: pmPos + offset,
       mdStart: acc.md,
@@ -1333,7 +1370,7 @@ function appendCodeBlockRun(
     acc.collapsed += collapsedLen;
     acc.md += mdLen;
   });
-  acc.value += open + content + close;
+  acc.value += source;
 }
 
 /** Each paragraph of a quote is one source line behind the quote's prefix. */

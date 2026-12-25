@@ -57,6 +57,7 @@ export class PullRequestProviderError extends Schema.TaggedError<PullRequestProv
       "unauthenticated",
       "rate-limited",
       "not-found",
+      "changed",
       "failed",
     ]),
     detail: Schema.String,
@@ -68,6 +69,28 @@ export class PullRequestProviderError extends Schema.TaggedError<PullRequestProv
     return `${this.provider} failed in ${this.operation}: ${this.detail}`;
   }
 }
+
+/**
+ * Refuses a merge, an approval or line comments for a commit that is no longer the newest one, for
+ * hosts that cannot check it themselves or would only refuse it once the rest of a review is
+ * posted. Passes where either side is unknown.
+ */
+export const requireUnmovedHead = (input: {
+  readonly provider: typeof SourceControlProviderKindSchema.Type;
+  readonly operation: string;
+  readonly expected: string | undefined;
+  readonly current: string | null | undefined;
+}): Effect.Effect<void, PullRequestProviderError> =>
+  !input.expected || !input.current || input.expected === input.current
+    ? Effect.void
+    : Effect.fail(
+        new PullRequestProviderError({
+          provider: input.provider,
+          operation: input.operation,
+          reason: "changed",
+          detail: "New commits were pushed after the ones you saw. Look at them, then try again.",
+        }),
+      );
 
 /**
  * `status` moves with the state, mergeability, head, or checks, which the detail read reports;
@@ -245,6 +268,8 @@ export interface ProviderChangeRequestDetail extends ProviderChangeRequest {
   readonly autoMergeEnabled?: boolean;
   /** The strategy stored with an armed auto-merge, where the host reports it. */
   readonly autoMergeMethod?: PullRequestMergeMethod;
+  /** A merge only puts this in line behind others; absent where the host does not say. */
+  readonly mergeQueueEnabled?: boolean;
   /** Workflow runs on this head commit that still need a maintainer's approval. */
   readonly workflowApprovalsRequired?: number;
 }
@@ -301,6 +326,12 @@ export interface ProviderFilesViewed {
  */
 export interface ProviderFileRevisions {
   readonly revisions: ReadonlyMap<string, string>;
+  /**
+   * The head commit these are the versions of. A provider that reads the two apart reads this one
+   * last: a push in between then names a commit too new, which gets a tick refused rather than
+   * kept for a version nobody saw.
+   */
+  readonly headSha?: string | null | undefined;
   /**
    * Whether these are every file the change request carries rather than only the paths asked
    * about. A host with no per-file version reads the whole change to answer for one file, and
@@ -592,6 +623,8 @@ export interface PullRequestProviderApi {
     input: ProviderRepositoryRef & {
       readonly number: number;
       readonly files: ReadonlyArray<{ readonly path: string; readonly viewed: boolean }>;
+      /** Refuse to clear files when the head is another commit by now. */
+      readonly expectedHeadSha?: string | undefined;
     },
   ) => Effect.Effect<void, PullRequestProviderError>;
 
@@ -606,6 +639,8 @@ export interface PullRequestProviderApi {
     input: ProviderRepositoryRef & {
       readonly number: number;
       readonly paths: ReadonlyArray<string>;
+      /** Whether `headSha` is needed, for a host that has to be asked for it separately. */
+      readonly withHeadSha?: boolean | undefined;
     },
   ) => Effect.Effect<ProviderFileRevisions, PullRequestProviderError>;
 
@@ -619,6 +654,11 @@ export interface PullRequestProviderApi {
       readonly removeAgentCreditsOnMerge?: boolean;
       /** Meaningful for `merge` and `enable-auto-merge`; absent takes the host's own default. */
       readonly mergeMethod?: PullRequestMergeMethod;
+      /**
+       * Refuse a merge or a workflow approval when the head is another commit by now; ignored by
+       * hosts that cannot tell.
+       */
+      readonly expectedHeadSha?: string;
       /** Only meaningful for `update-branch`; absent takes the host's own default. */
       readonly updateMethod?: PullRequestUpdateMethod;
     },
@@ -667,6 +707,8 @@ export interface PullRequestProviderApi {
     input: ProviderRepositoryRef & {
       readonly number: number;
       readonly verdict: PullRequestReviewVerdict;
+      /** The commit the review was written on: an approval of an older one is refused. */
+      readonly headSha?: string;
       readonly body: string;
       readonly comments: ReadonlyArray<PullRequestReviewCommentDraft>;
     },

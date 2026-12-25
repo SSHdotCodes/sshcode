@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import { getStandardThemeColors, updateThemeColorFamily } from "../../themePalette";
 import { ThemeColorField } from "./ThemeColorPicker";
 
 let root: Root;
@@ -39,3 +40,34 @@ it.each(["#11223380", "oklch(30% 0 0 / 50%)"])(
     expect(change).toHaveBeenLastCalledWith("canvas", "#abcdef80");
   },
 );
+
+function AccentField() {
+  const [colors, setColors] = useState(() => getStandardThemeColors("light"));
+  return (
+    <ThemeColorField
+      role="accent"
+      label="Accent"
+      value={colors.accent}
+      onChange={(role, value) =>
+        setColors((current) => updateThemeColorFamily("light", current, role, value))
+      }
+    />
+  );
+}
+
+it("takes a hex color typed key by key", async () => {
+  act(() => root.render(<AccentField />));
+  const input = container.querySelector<HTMLInputElement>('[aria-label="Accent hex value"]')!;
+  const enter = async (value: string) =>
+    act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  await act(async () => input.focus());
+  await enter("");
+  // Each key lands on whatever the field shows by then.
+  for (const character of "#1f6e4a") await enter(input.value + character);
+  expect(input.value).toBe("#1f6e4a");
+  await act(async () => input.blur());
+  expect(input.value).toBe("#1f6e4a");
+});

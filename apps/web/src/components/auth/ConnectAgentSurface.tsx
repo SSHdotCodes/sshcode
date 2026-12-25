@@ -137,7 +137,8 @@ export function ConnectAgentSurface() {
           window.location.replace(answer.url);
           return;
         }
-        if (answer.kind === "error") {
+        // A question that got no answer says nothing about the sign-in; ask again.
+        if (answer.kind === "error" && answer.message !== UNREACHABLE) {
           setLoaded({ status: "invalid", message: answer.message });
           return;
         }
@@ -209,6 +210,7 @@ export function ConnectAgentSurface() {
         />
         <p
           className="mt-6 text-center font-mono text-5xl font-semibold tracking-widest tabular-nums"
+          role="group"
           aria-label="Sign-in code"
         >
           {details.pendingApproval.code}

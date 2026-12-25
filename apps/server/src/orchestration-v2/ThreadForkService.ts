@@ -90,10 +90,26 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
           // Muting belongs to the chat it was chosen for.
           notificationsMuted: _notificationsMuted,
           autoModel: _autoModel,
+          // What the source is in the middle of, or was told about, is its own too.
+          createdChat: _createdChat,
+          agentSelectionAfterRunId: _agentSelectionAfterRunId,
+          agentSelectionAt: _agentSelectionAt,
+          pendingAccountMove: _pendingAccountMove,
+          limitRecovery: _limitRecovery,
+          delegatedLimitWaits: _delegatedLimitWaits,
+          titleRegeneration: _titleRegeneration,
+          rollbackRequestId: _rollbackRequestId,
+          rollbackFailure: _rollbackFailure,
+          lastSnoozeWakeAt: _lastSnoozeWakeAt,
+          pullRequests,
           ...sourceThread
         } = input.sourceProjection.thread;
         const targetThread: OrchestrationV2AppThread = {
           ...sourceThread,
+          // One agent answers for a watched pull request, not every copy of its chat.
+          ...(pullRequests === undefined
+            ? {}
+            : { pullRequests: pullRequests.map(({ watch: _watch, ...link }) => link) }),
           appearance: undefined,
           detectedPicture: undefined,
           createdBy: input.createdBy,

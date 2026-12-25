@@ -57,6 +57,35 @@ const excerpt = (path: string, start: number, end: number, side: "new" | "old" =
 });
 
 describe("parseReviewGuideChange", () => {
+  it("finds the changed lines of a file whose name git writes with a tab or in quotes", () => {
+    // As git 2.53 prints them: a tab behind a name with a space, and quotes around one with a quote.
+    const named = [
+      "diff --git a/docs/my notes.md b/docs/my notes.md",
+      "--- a/docs/my notes.md\t",
+      "+++ b/docs/my notes.md\t",
+      "@@ -2,0 +3 @@",
+      "+added",
+      'diff --git "a/say \\"hi\\".ts" "b/say \\"hi\\".ts"',
+      '--- "a/say \\"hi\\".ts"\t',
+      '+++ "b/say \\"hi\\".ts"\t',
+      "@@ -7 +7 @@",
+      "-old",
+      "+new",
+      "diff --git a/old notes.md b/old notes.md",
+      "--- a/old notes.md\t",
+      "+++ /dev/null",
+      "@@ -1,2 +0,0 @@",
+      "-gone",
+      "",
+    ].join("\n");
+    const parsed = parseReviewGuideChange("", named);
+    expect([...parsed.hunks]).toEqual([
+      ["docs/my notes.md", { new: [{ start: 3, end: 3 }], old: [] }],
+      ['say "hi".ts', { new: [{ start: 7, end: 7 }], old: [{ start: 7, end: 7 }] }],
+      ["old notes.md", { new: [], old: [{ start: 1, end: 2 }] }],
+    ]);
+  });
+
   it("reads a removed or added line that looks like a file header as a source line", () => {
     const tricky = [
       "diff --git a/notes.md b/notes.md",
@@ -79,6 +108,28 @@ describe("parseReviewGuideChange", () => {
       ],
       old: [{ start: 3, end: 3 }],
     });
+  });
+
+  it("names a file as the list of changed files does when its path holds a space or a quote", () => {
+    const parsed = parseReviewGuideChange(
+      'my docs/read me.md\0src/say "hi".ts\0my docs/gone.md\0',
+      [
+        "diff --git a/my docs/read me.md b/my docs/read me.md",
+        "--- a/my docs/read me.md\t",
+        "+++ b/my docs/read me.md\t",
+        "@@ -2 +2 @@ a",
+        'diff --git "a/src/say \\"hi\\".ts" "b/src/say \\"hi\\".ts"',
+        '--- "a/src/say \\"hi\\".ts"',
+        '+++ "b/src/say \\"hi\\".ts"',
+        "@@ -0,0 +1 @@",
+        "diff --git a/my docs/gone.md b/my docs/gone.md",
+        "--- a/my docs/gone.md\t",
+        "+++ /dev/null",
+        "@@ -1 +0,0 @@",
+        "",
+      ].join("\n"),
+    );
+    expect([...parsed.hunks.keys()].toSorted()).toEqual([...parsed.files].toSorted());
   });
 
   it("reads each side's hunks, keying a deleted file by its old path", () => {

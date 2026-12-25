@@ -289,6 +289,12 @@ export interface DeviceAuthorizationPrompt {
 const isTransportError = (error: unknown) =>
   HttpClientError.isHttpClientError(error) && error.reason._tag === "TransportError";
 
+const isCredentialRefreshError = Schema.is(CloudCliCredentialRefreshError);
+/** Whether the stored sign-in was not renewed because nobody answered, as without internet. */
+export const isCredentialRefreshUnanswered = (error: unknown): boolean =>
+  isCredentialRefreshError(error) &&
+  (isTransportError(error.cause) || Cause.isTimeoutError(error.cause));
+
 /**
  * Polls Clerk's token endpoint until the user approves or denies the device
  * request in the browser (RFC 8628 §3.4/3.5). `authorization_pending` keeps
@@ -407,9 +413,11 @@ export const make = Effect.gen(function* () {
     return token;
   });
 
-  const clear = secrets
-    .remove(CLOUD_CLI_OAUTH_TOKEN_SECRET)
-    .pipe(Effect.mapError((cause) => new CloudCliCredentialRemovalError({ cause })));
+  const clear = semaphore.withPermits(1)(
+    secrets
+      .remove(CLOUD_CLI_OAUTH_TOKEN_SECRET)
+      .pipe(Effect.mapError((cause) => new CloudCliCredentialRemovalError({ cause }))),
+  );
 
   const read = Effect.fn("cloud.cli_token.read")(function* () {
     const encoded = yield* secrets.get(CLOUD_CLI_OAUTH_TOKEN_SECRET);
@@ -503,7 +511,11 @@ export const make = Effect.gen(function* () {
     if (token.value.expiresAtEpochMs - CLOUD_CLI_OAUTH_REFRESH_EARLY_MS > now) {
       return token;
     }
-    return Option.some(yield* refresh(token.value).pipe(Effect.flatMap(persist)));
+    // Clerk replaces the refresh token on every use, and an old one coming back signs the client
+    // out. A caller that stops halfway (a server shutting down) must not lose the new one.
+    return Option.some(
+      yield* refresh(token.value).pipe(Effect.flatMap(persist), Effect.uninterruptible),
+    );
   });
 
   const getExisting = semaphore.withPermits(1)(

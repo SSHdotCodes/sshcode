@@ -1,9 +1,21 @@
-import { CommandId, RunId, ThreadId } from "@t3tools/contracts";
-import { describe, expect, it } from "@effect/vitest";
+import {
+  CommandId,
+  DEFAULT_SERVER_SETTINGS,
+  type OrchestrationV2ServerCommand,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
+import { assert, describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 
+import * as ServerSettings from "../serverSettings.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import type { ProjectionLimitRecoveryCandidate } from "./ProjectionStore.ts";
-import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
+import * as ThreadManagementService from "./ThreadManagementService.ts";
+import { limitRecoveryCommand, makeSweep } from "./UsageLimitRecoveryWorker.ts";
 
 const HOUR = 3_600_000;
 const now = Date.parse("2026-10-30T16:40:00.000Z");
@@ -82,6 +94,69 @@ describe("usage-limit recovery", () => {
       "message.dispatch",
     );
   });
+
+  it.effect.each([
+    ["resumes once", true],
+    ["stays stopped, as the setting was off then,", false],
+  ] as const)(
+    "a chat that hit its limit just before the computer slept past the reset %s",
+    ([, wasOn]) =>
+      Effect.gen(function* () {
+        const sleepsAt = Date.parse("2026-10-30T01:00:00.000Z");
+        const at = (ms: number) => DateTime.makeUnsafe(ms);
+        const resetAt = DateTime.formatIso(at(sleepsAt + 4 * HOUR));
+        let chat: ProjectionLimitRecoveryCandidate | null = null;
+        let settings = { ...DEFAULT_SERVER_SETTINGS, autoResumeLimitedThreads: wasOn };
+        const commands: OrchestrationV2ServerCommand[] = [];
+        const sweep = yield* makeSweep.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              // The query itself is covered in ProjectionStore.test.ts.
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getLimitRecoveryCandidates: () => Effect.succeed(chat === null ? [] : [chat]),
+              }),
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                dispatch: (command) =>
+                  Effect.sync(() => {
+                    commands.push(command);
+                    return { sequence: 1, storedEvents: [] };
+                  }),
+              }),
+              Layer.mock(ServerSettings.ServerSettingsService)({
+                getSettings: Effect.sync(() => settings),
+              }),
+            ),
+          ),
+        );
+        yield* TestClock.setTime(sleepsAt - 3_000);
+        yield* sweep();
+        const stoppedAt = at(sleepsAt - 1_000);
+        chat = { ...stopped(resetAt), latestRunCompletedAt: stoppedAt, updatedAt: stoppedAt };
+        settings = { ...settings, autoResumeLimitedThreads: true };
+        // Awake again an hour after the reset.
+        yield* TestClock.setTime(sleepsAt + 5 * HOUR);
+        yield* sweep();
+        if (!wasOn) {
+          yield* sweep();
+          assert.deepEqual(commands, []);
+          return;
+        }
+        const [arm] = commands;
+        assert.strictEqual(arm?.type, "thread.metadata.update");
+        if (arm?.type !== "thread.metadata.update" || !arm.limitRecovery) return;
+        assert.isTrue(arm.limitRecovery.autoResume);
+        assert.isFalse(arm.limitRecovery.snooze);
+        const { runId } = arm.limitRecovery;
+        const recovery = { runId, resetAt, autoResume: true, requestId: arm.commandId };
+        chat = { ...chat, limitRecovery: recovery };
+        yield* TestClock.adjust("5 seconds");
+        yield* sweep();
+        assert.deepEqual(
+          commands.map(({ type }) => type),
+          ["thread.metadata.update", "message.dispatch"],
+        );
+      }),
+  );
 
   it("arms a chat that is still waiting for its reset", () => {
     const resetAt = DateTime.formatIso(DateTime.makeUnsafe(now + 2 * HOUR));

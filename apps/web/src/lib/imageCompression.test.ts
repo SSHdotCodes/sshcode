@@ -691,6 +691,27 @@ describe("attachment max edge", () => {
     expect(result.ok && result.imageSize).toEqual({ width: 1500, height: 2000 });
   });
 
+  it("turns a small photo upright that is stored on its side, since models ignore the note", async () => {
+    // An EXIF segment whose only entry is orientation 6: turn 90° to show.
+    const exif = [
+      0x45, 0x78, 0x69, 0x66, 0, 0, 0x4d, 0x4d, 0, 0x2a, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0,
+      1, 0, 6, 0, 0, 0, 0, 0, 0,
+    ];
+    const [soi, marker, ...frame] = jpegHeader(1600, 1200);
+    const header = [soi!, marker!, 0xff, 0xe1, ...u16(2 + exif.length), ...exif, ...frame];
+    const { decode, canvases, encodes } = stubDecoder({ width: 1200, height: 1600 });
+    const original = image(header, "photo.jpg", "image/jpeg");
+
+    const result = await prepareImageForAttachment(original, 10 * 1024 * 1024);
+
+    expect(decode).toHaveBeenCalledExactlyOnceWith(original, { imageOrientation: "from-image" });
+    expect(canvases).toEqual([{ width: 1200, height: 1600 }]);
+    expect(encodes).toEqual([{ type: "image/jpeg", quality: 0.92 }]);
+    expect(result.ok && result.imageSize).toEqual({ width: 1200, height: 1600 });
+    // Saving still gives the photo as it was.
+    expect(result.ok && result.originalFile).toBe(original);
+  });
+
   it.each([
     { label: "a 2000px PNG", header: pngHeader(2000, 1200), type: "image/png" },
     {

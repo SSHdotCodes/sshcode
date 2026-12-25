@@ -10,6 +10,7 @@ import {
   presentCommandPaletteItem,
   type CommandPaletteActionItem,
   type CommandPaletteGroup,
+  type CommandPaletteItem,
   type CommandPaletteRow,
   type CommandPaletteSubmenuItem,
 } from "./CommandPalette.logic";
@@ -158,19 +159,30 @@ export function CommandPaletteVirtualizedResults(props: CommandPaletteVirtualize
   );
 }
 
+/** What replaces the words of an action that name the open project or pull request. */
+const PRIVATE_ACTION_WORDS: Partial<
+  Record<string, Pick<Partial<CommandPaletteItem>, "title" | "description">>
+> = {
+  "action:new-thread": { title: "New chat in this project" },
+  "action:project-settings": { description: null },
+  "action:copy-thread-reference": { description: null },
+};
+
 function usePrivatePaletteItem(item: CommandPaletteActionItem | CommandPaletteSubmenuItem) {
   const privateLabel = usePrivacyLabel();
   const privacy = usePrivacyMode();
   const kind =
-    item.value.startsWith("thread:") || item.threadSearchKey !== undefined
+    /^(thread|open-beside):/.test(item.value) || item.threadSearchKey !== undefined
       ? "Chat"
-      : /^(project|new-thread-in):/.test(item.value)
+      : /^(project|new-thread-in):(?!no-project)/.test(item.value)
         ? "Project"
         : null;
-  if (!privacy || kind === null) return presentCommandPaletteItem(item);
+  if (!privacy) return presentCommandPaletteItem(item);
+  if (kind === null) return { ...item, ...PRIVATE_ACTION_WORDS[item.value] };
   return {
     ...item,
-    title: privateLabel(kind, item.value, ""),
+    // The sidebar's name for the same chat, which it makes from the chat's ID.
+    title: privateLabel(kind, item.value.replace(/^(?:thread|open-beside:[^:]+):/, ""), ""),
     description: null,
     threadContentMatch: undefined,
     titleLeadingContent: null,

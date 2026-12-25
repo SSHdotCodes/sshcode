@@ -8,9 +8,11 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -479,6 +481,23 @@ describe("LinkDialer negative tests (§6.5, §11, §13 L4)", () => {
         expect(LINK_BEARER_TOKEN_PATTERN.test("has\r\nnewline")).toBe(false);
         expect(LINK_BEARER_TOKEN_PATTERN.test("has\u0000nul")).toBe(false);
       }).pipe(Effect.scoped),
+  );
+
+  it.effect("gives up on a pasted invite whose address never finishes answering", () =>
+    Effect.gen(function* () {
+      const asked = yield* Deferred.make<void>();
+      const transport = makeLiveLinkDialerTransport({
+        addressChecker: () => {
+          Deferred.doneUnsafe(asked, Effect.void);
+          return new Promise(() => {});
+        },
+      });
+      const invite = parseLinkInviteUrl(`https://${TEST_HOST_NAME}/link#v=1&s=invite-secret-1`)!;
+      const redeeming = yield* Effect.forkChild(Effect.flip(transport.redeemInvite(invite)));
+      yield* Deferred.await(asked);
+      yield* TestClock.adjust("30 seconds");
+      expect((yield* Fiber.join(redeeming)).reason).toBe("network");
+    }),
   );
 
   it.live("L3: IP-literal invite hosts omit TLS SNI servername (no RFC 6066 warning)", () =>

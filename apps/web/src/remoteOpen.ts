@@ -10,6 +10,7 @@
  */
 import type { ConnectionTarget } from "@t3tools/client-runtime/connection";
 import {
+  buildRemoteOpenUrl,
   REMOTE_CAPABLE_EDITOR_IDS,
   type EditorId,
   type EnvironmentId,
@@ -22,7 +23,7 @@ import { useEffect, useMemo, useState } from "react";
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
 import { isLoopbackHostname } from "~/environments/primary/target";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
-import { useEnvironmentPresentation } from "~/state/presentation";
+import { useEnvironmentPresentationValue } from "~/state/presentation";
 
 export interface RemoteOpenHost {
   readonly kind: "ssh-alias" | RemoteOpenTarget["kind"];
@@ -97,25 +98,32 @@ export function resolveRemoteOpenState(input: {
 }
 
 export function useRemoteOpenResolution(environmentId: EnvironmentId | null): RemoteOpenResolution {
-  const { presentation } = useEnvironmentPresentation(environmentId);
+  const entry = useEnvironmentPresentationValue(
+    environmentId,
+    (presentation) => presentation?.entry ?? null,
+  );
+  const remoteOpenTargets = useEnvironmentPresentationValue(
+    environmentId,
+    (presentation) => presentation?.serverConfig?.remoteOpenTargets,
+  );
 
   return useMemo(() => {
-    if (presentation === null) {
+    if (entry === null) {
       return UNRESOLVED_REMOTE_OPEN;
     }
-    const profile = Option.getOrNull(presentation.entry.profile);
+    const profile = Option.getOrNull(entry.profile);
     const sshAlias =
       profile !== null && profile._tag === "SshConnectionProfile" ? profile.target.alias : null;
     return {
       state: resolveRemoteOpenState({
-        target: presentation.entry.target,
+        target: entry.target,
         sshAlias,
-        remoteOpenTargets: presentation.serverConfig?.remoteOpenTargets,
+        remoteOpenTargets,
         isDesktopRenderer: window.desktopBridge !== undefined,
       }),
       isResolved: true,
     };
-  }, [presentation]);
+  }, [entry, remoteOpenTargets]);
 }
 
 export function useRemoteOpenState(environmentId: EnvironmentId | null): RemoteOpenState {
@@ -186,6 +194,14 @@ export async function openRemoteEditorUrl(url: string): Promise<boolean> {
   }
   window.location.assign(url);
   return true;
+}
+
+/** Opens a path of another computer in an editor here, over SSH. False when that did not start. */
+export async function openPathOverSsh(
+  input: Parameters<typeof buildRemoteOpenUrl>[0],
+): Promise<boolean> {
+  const url = buildRemoteOpenUrl(input);
+  return url !== undefined && (await openRemoteEditorUrl(url));
 }
 
 /**

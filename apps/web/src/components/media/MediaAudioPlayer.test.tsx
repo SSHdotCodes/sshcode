@@ -23,7 +23,7 @@ describe("MediaAudioPlayer", () => {
   it("says so in one row when the recording cannot be read", () => {
     const html = player({ src: null, sourceFailed: true });
     expect(html).toContain("Audio unavailable · Forest Rain");
-    expect(html).toContain("Retry");
+    expect(html).toContain("Try again");
   });
 
   it("writes times as a clock", () => {

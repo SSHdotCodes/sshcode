@@ -28,6 +28,10 @@ vi.mock("../rpc/atomRegistry", () => ({
     return state.registry;
   },
 }));
+vi.mock("../remoteOpen", () => ({
+  useRemoteOpenState: () => ({ mode: "local-exec" }),
+  useRemoteCapableEditors: () => [],
+}));
 vi.mock("../state/shell", () => ({ shellEnvironment: { openInEditor: "openInEditor" } }));
 vi.mock("../state/use-atom-command", () => ({ useAtomCommand: () => state.run }));
 vi.mock("../hooks/useLocalStorage", () => ({
@@ -100,7 +104,7 @@ it("updates a visible warning on revocation and blocks its retained action until
   expect(state.run).not.toHaveBeenCalled();
   expect(state.toast).toHaveBeenCalledWith(
     expect.objectContaining({
-      title: "Unable to open keybindings file",
+      title: "Could not open keybindings file",
     }),
   );
 

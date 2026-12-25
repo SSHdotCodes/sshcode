@@ -42,7 +42,7 @@ import { MergeTaskToolkit, OrchestratorToolkit } from "./toolkits/orchestrator/t
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
 import { McpServerManagementToolkit } from "./toolkits/environment/tools.ts";
 import { ProjectListToolkit } from "./toolkits/project/tools.ts";
-import { PendingRequestToolkit } from "./toolkits/thread/tools.ts";
+import { PendingRequestToolkit, ThreadSearchToolkit } from "./toolkits/thread/tools.ts";
 import { TEAM_BOARD_TOOL } from "../teamBoard/model.ts";
 import type { ThreadId } from "@t3tools/contracts";
 import { LINK_FILES_TOOL } from "../orchestration-v2/ThreadLinks.ts";
@@ -57,6 +57,7 @@ import { LINK_FILES_TOOL } from "../orchestration-v2/ThreadLinks.ts";
 const AGENT_TOOL_GROUPS = [
   ["orchestration", OrchestratorToolkit],
   ["orchestration", MergeTaskToolkit],
+  ["orchestration", ThreadSearchToolkit],
   ["cards", CardToolkit],
   ["workflows", WorkflowToolkit],
   ["models", ModelPreferencesToolkit],
@@ -141,7 +142,7 @@ export const toolPurposes: Readonly<Record<string, string>> = {
   council: "Compare subagent answers",
   create_threads: "Create top-level chats",
   debug_log: "Read chat runtime logs",
-  delegate_task: "Start an owned subagent",
+  delegate_task: "Start a subagent",
   delete_scheduled_task: "Delete a schedule",
   device_close: "Close a device panel",
   device_list: "List device hosts and sims",
@@ -175,7 +176,7 @@ export const toolPurposes: Readonly<Record<string, string>> = {
   read_x_post: "Read an X post",
   report_progress: "Update live progress card",
   request_api_key: "Default or key card",
-  request_secret: "Ask for a private secret",
+  request_secret: "Ask for a secret",
   schedule_task: "Create or edit a schedule",
   scheduled_task_runs: "List schedule outcomes",
   search_x: "Search X posts",
@@ -189,7 +190,8 @@ export const toolPurposes: Readonly<Record<string, string>> = {
   t3_project_list: "List registered projects",
   t3_thread_interrupt: "Interrupt a running turn",
   t3_thread_list: "List chats and task IDs",
-  t3_thread_read: "Read chat history/activity",
+  t3_thread_read: "Read chat history",
+  t3_thread_search: "Search all chats",
   t3_thread_send: "Message a chat or subagent",
   t3_thread_update: "Edit chat metadata & queue, next model",
   t3_thread_wait: "Wait for a run to finish",

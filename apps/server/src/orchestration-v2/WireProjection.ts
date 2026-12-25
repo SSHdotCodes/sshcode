@@ -46,7 +46,7 @@ function projectSubagentActivity<
   };
 }
 
-function projectSubagentForWire(subagent: OrchestrationV2Subagent): OrchestrationV2Subagent {
+export function projectSubagentForWire(subagent: OrchestrationV2Subagent): OrchestrationV2Subagent {
   const projected = projectSubagentActivity(subagent);
   const { childActivity, completedAt, seen } = subagent;
   // The original task's check, files and commits describe work up to its completion.
@@ -324,7 +324,7 @@ export function projectTurnItemForWire(item: OrchestrationV2TurnItem): Orchestra
         item.outputIndicatesFailure === true ||
         (item.exitCode !== undefined && item.exitCode !== 0) ||
         (output !== undefined &&
-          toolOutputIndicatesFailure(output.slice(0, COMMAND_OUTPUT_FAILURE_SCAN_CHARS)));
+          toolOutputIndicatesFailure(output, COMMAND_OUTPUT_FAILURE_SCAN_CHARS));
       return {
         ...projected,
         ...(failed ? { outputIndicatesFailure: true } : {}),
@@ -629,6 +629,9 @@ export function makeLiveBodyDeduper(options?: {
         return payload === event.payload ? item : { ...item, event: { ...event, payload } };
       }
       case "turn-item.updated": {
+        // The client drops subagents that moved to another chat, and they can come back.
+        if (event.payload.type === "system_notice")
+          for (const id of event.payload.movedSubagents?.taskIds ?? []) subagents.delete(id);
         const payload = dedupeTurnItemBodies(event.payload, source);
         return payload === event.payload ? item : { ...item, event: { ...event, payload } };
       }

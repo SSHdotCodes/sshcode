@@ -176,7 +176,7 @@ describe.runIf(binaryPath !== undefined)("OpenCode2Server live", () => {
           environment,
         });
         const rejected = yield* external.withConnection(() => Effect.void).pipe(Effect.flip);
-        assert.include(rejected.detail, "rejected the server password");
+        assert.include(rejected.detail, "did not accept the password");
         const ambient = yield* OpenCode2Server.make({
           binaryPath: binaryPath!,
           serverUrl: spawned.url,
@@ -185,7 +185,7 @@ describe.runIf(binaryPath !== undefined)("OpenCode2Server live", () => {
           environment,
         });
         const ambientRejected = yield* ambient.withConnection(() => Effect.void).pipe(Effect.flip);
-        assert.include(ambientRejected.detail, "rejected the server password");
+        assert.include(ambientRejected.detail, "did not accept the password");
 
         // An external server whose password is not ASCII: OpenCode decodes Basic
         // credentials as UTF-8, so the configured password must be sent that way.
@@ -214,7 +214,7 @@ describe.runIf(binaryPath !== undefined)("OpenCode2Server live", () => {
           environment,
         });
         const asciiRejected = yield* asciiOnly.withConnection(() => Effect.void).pipe(Effect.flip);
-        assert.include(asciiRejected.detail, "rejected the server password");
+        assert.include(asciiRejected.detail, "did not accept the password");
 
         // Closing the instance stops the server it spawned.
         yield* Scope.close(instanceScope, Exit.void);

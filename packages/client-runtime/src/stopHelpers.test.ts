@@ -23,16 +23,23 @@ describe("describeThreadHelpers", () => {
     ).toBeNull();
   });
 
-  it("counts children, monitors, durable jobs and PR watches with a short roster", () => {
+  it("names children, monitors, durable jobs and PR watches in a short roster", () => {
     expect(
       describeThreadHelpers({
         subagents: [child, { ...child, status: "waiting", title: "Check tests" }],
         monitors: [{ description: "Build" }, { description: "Watch checks" }],
       }),
-    ).toBe("Keeps 4 subagents running: Review, Check tests, +2 more");
+    ).toBe("Keeps 4 tasks running: Review, Check tests, +2 more");
   });
 
-  it("counts active PR watches and ignores unwatched links", () => {
+  it("calls a subagent without a title or brief a subagent", () => {
+    const subagents = [{ ...child, title: null, prompt: "" }];
+    expect(describeThreadHelpers({ subagents, monitors: [] })).toBe(
+      "Keeps 1 subagent running: Subagent",
+    );
+  });
+
+  it("names active PR watches and ignores unwatched links", () => {
     expect(
       describeThreadHelpers({
         subagents: [],
@@ -55,17 +62,20 @@ describe("describeThreadHelpers", () => {
           { number: 8 },
         ],
       }),
-    ).toBe("Keeps 1 subagent running: PR #7");
+    ).toBe("Keeps 1 task running: PR #7");
   });
 
   it("normalizes long task names and uses singular for one helper", () => {
     expect(
       describeThreadHelpers({ subagents: [], monitors: [{ description: "Build\n  app" }] }),
-    ).toBe("Keeps 1 subagent running: Build app");
+    ).toBe("Keeps 1 task running: Build app");
     const result = describeThreadHelpers({
       subagents: [{ ...child, title: "x".repeat(100) }],
       monitors: [],
     });
     expect(result).toBe(`Keeps 1 subagent running: ${"x".repeat(39)}…`);
+    expect(describeThreadHelpers({ subagents: [child, child, child], monitors: [] })).toBe(
+      "Keeps 3 subagents running: Review, Review, +1 more",
+    );
   });
 });

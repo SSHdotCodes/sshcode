@@ -1,5 +1,5 @@
 import {
-  rememberedAccountFailure,
+  lastingFailure,
   type ProviderInstanceId,
   type ServerProvider,
   ServerProvider as ServerProviderSchema,
@@ -20,7 +20,8 @@ const decodeProviderStatusCache = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ProviderStatusCache),
 );
 
-const MAX_PROVIDER_STATUS_CACHE_BYTES = 512 * 1024;
+/** Room for a program that lists some thousand models, as OpenCode does with a few gateway keys. */
+const MAX_PROVIDER_STATUS_CACHE_BYTES = 4 * 1024 * 1024;
 
 const mergeProviderModels = (
   fallbackModels: ReadonlyArray<ServerProvider["models"][number]>,
@@ -94,7 +95,7 @@ export const hydrateCachedProvider = (input: {
   ) {
     return {
       ...input.fallbackProvider,
-      ...(rememberedAccountFailure(input.cachedProvider)
+      ...(lastingFailure(input.cachedProvider)
         ? { recentFailure: input.cachedProvider.recentFailure }
         : {}),
     };
@@ -118,7 +119,7 @@ export const hydrateCachedProvider = (input: {
   const { action: _authAction, ...auth } = input.cachedProvider.auth;
   const hydratedProvider: ServerProvider = {
     ...fallbackWithoutMessage,
-    ...(rememberedAccountFailure(input.cachedProvider)
+    ...(lastingFailure(input.cachedProvider)
       ? { recentFailure: input.cachedProvider.recentFailure }
       : {}),
     models,
@@ -241,7 +242,12 @@ export const writeProviderStatusCache = (input: {
       : {}),
   };
   const contents = `${JSON.stringify(cacheableProvider)}\n`;
-  if (Buffer.byteLength(contents) > MAX_PROVIDER_STATUS_CACHE_BYTES) return Effect.void;
+  const bytes = Buffer.byteLength(contents);
+  if (bytes > MAX_PROVIDER_STATUS_CACHE_BYTES)
+    return Effect.logWarning("provider status is too large to save, keeping the older one", {
+      path: input.filePath,
+      bytes,
+    });
   return writeFileStringAtomically({
     filePath: input.filePath,
     contents,

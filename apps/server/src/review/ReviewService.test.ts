@@ -225,7 +225,7 @@ describe("ReviewService", () => {
       if (error._tag !== "VcsRepositoryDetectionError") return;
       assert.strictEqual(error.operation, "ReviewService.assertWorkspaceBoundCwd.canonicalizePath");
       assert.strictEqual(error.cwd, invalidCwd);
-      assert.match(error.detail, /Failed to resolve a path/);
+      assert.match(error.detail, /project folder could not be read/);
       assert.instanceOf(error.cause, PlatformError.PlatformError);
       assert.deepStrictEqual(detectCalls, []);
     }).pipe(Effect.provide(NodeServices.layer)),

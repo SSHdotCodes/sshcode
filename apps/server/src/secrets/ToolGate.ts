@@ -97,6 +97,22 @@ export function resource(base: string, path: string) {
 }
 
 type Send = (url: URL, init: RequestInit) => Promise<Response>;
+
+/** The provider never answered, which says nothing about the key. */
+class ProviderUnreachable extends Error {
+  override readonly name = "ProviderUnreachable";
+  constructor(host: string) {
+    super(`SSHCode could not reach ${host}. This is a network problem, not the key.`);
+  }
+}
+
+/** Only a failed connection has a code here; a refused redirect has none. */
+const isNetworkFailure = (error: unknown) =>
+  error instanceof Error &&
+  error.cause instanceof Error &&
+  "code" in error.cause &&
+  typeof error.cause.code === "string";
+
 async function model(
   request: NodeHttp.IncomingMessage,
   response: NodeHttp.ServerResponse,
@@ -162,7 +178,9 @@ async function model(
   let failed = true;
   let usage: ReturnType<typeof observeCost>;
   try {
-    const upstream = await send(url, init);
+    const upstream = await send(url, init).catch((error: unknown) => {
+      throw isNetworkFailure(error) ? new ProviderUnreachable(url.hostname) : error;
+    });
     if (upstream.redirected || (upstream.status >= 300 && upstream.status < 400)) throw new Error();
     response.statusCode = upstream.status;
     response.setHeader("cache-control", "no-store");
@@ -303,8 +321,12 @@ export function makeToolGate(transport?: Send, now = () => performance.now()) {
       entry.responses.delete(res);
       if (entry.once) forgetModel(auth.token, entry);
     });
-    void model(req, res, entry, auth.header, entry.command ? sendCommand : send).catch(() => {
+    void model(req, res, entry, auth.header, entry.command ? sendCommand : send).catch((error) => {
       if (res.headersSent) res.destroy();
+      else if (error instanceof ProviderUnreachable)
+        res
+          .writeHead(502, { "content-type": "application/json", "cache-control": "no-store" })
+          .end(JSON.stringify({ error: { message: error.message } }));
       else res.writeHead(403).end();
     });
   });
@@ -374,6 +396,11 @@ export function makeToolGate(transport?: Send, now = () => performance.now()) {
       };
     },
     needsRefresh: (thread: string) => refresh.has(thread),
+    /** The chat let go of its old tools. A program it shares with other chats runs on, so no
+     * `beginSession` says so. */
+    refreshed: (thread: string) => {
+      refresh.delete(thread);
+    },
     guard(stream: NodeStream.Duplex, grant: Grant) {
       pipes.set(stream, grant);
       stream.once("close", () => pipes.delete(stream));

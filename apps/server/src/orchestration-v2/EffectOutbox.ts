@@ -20,6 +20,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import { RUNTIME_MODE_CHANGED } from "@t3tools/provider-core/server/failure";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -100,6 +101,8 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     providerSessionId: ProviderSessionId,
     providerThreadId: ProviderThreadId,
     runtimeMode: RuntimeMode,
+    /** Stricter than the mode before it: an agent that does not take it is stopped. */
+    stricter: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({
     type: Schema.Literal("provider-turn.start"),
@@ -110,6 +113,7 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     providerSessionId: ProviderSessionId,
     providerThreadId: ProviderThreadId,
     providerTurnId: ProviderTurnId,
+    cancelsWakes: Schema.optional(Schema.Boolean),
     subagent: Schema.optional(Schema.Struct({ id: NodeId, nativeTaskId: Schema.String })),
   }),
   Schema.Struct({
@@ -149,6 +153,16 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("provider-thread.rollback"),
     restoreFiles: Schema.optional(Schema.Boolean),
+    /** The files are back already, so another attempt must not restore them over newer edits. */
+    filesRestored: Schema.optional(Schema.Boolean),
+    /** The server ended before the files were back. It is reported, never run again. */
+    interrupted: Schema.optional(Schema.Boolean),
+    /** The account selected at the request, when the last answer came from another one. */
+    selectedInstanceId: Schema.optional(ProviderInstanceId),
+    /** The messages the chat held at the request. Those sent since are not taken back. */
+    asked: Schema.optional(
+      Schema.Struct({ lastRunOrdinal: Schema.Int, queuedRunIds: Schema.Array(RunId) }),
+    ),
     providerThreadId: ProviderThreadId,
     checkpointId: CheckpointId,
     scopeId: CheckpointScopeId,
@@ -182,6 +196,8 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     reason: Schema.optional(Schema.String),
     /** Delete the stopped threads as well as stopping them; set only by thread.delete. */
     deleteSubagentThreads: Schema.optionalKey(Schema.Literal(true)),
+    /** Stop only the tasks of turns that were taken back; the chat itself goes on. */
+    undoneTurnsOnly: Schema.optionalKey(Schema.Literal(true)),
   }),
 ]);
 export type OrchestrationEffectRequestV2 = typeof OrchestrationEffectRequestV2.Type;
@@ -352,6 +368,12 @@ export interface EffectOutboxV2Shape extends EffectAvailability {
     readonly effectId: string;
     readonly workerId: string;
   }) => Effect.Effect<boolean, EffectOutboxError>;
+  /** Notes on a running rewind whether its files are back, for a retry or the next start. */
+  readonly setFilesRestored: (input: {
+    readonly effectId: string;
+    readonly workerId: string;
+    readonly restored: boolean;
+  }) => Effect.Effect<void, EffectOutboxError>;
   readonly retry: (input: {
     readonly effectId: string;
     readonly workerId: string;
@@ -512,6 +534,20 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             )`;
       }
     };
+    /** Stop, a permission mode, the answer to a request and the end of a deleted or archived chat. */
+    const passesHeldSteer = (row: "candidate" | "active") => {
+      const effect = sql.literal(row);
+      return sql`(
+        ${effect}.effect_type IN (
+          'provider-turn.interrupt', 'runtime-request.respond', 'delegated-tasks.stop',
+          'provider-session.runtime-mode.apply'
+        )
+        OR (${effect}.effect_type = 'provider-session.detach' AND (
+          COALESCE(json_extract(${effect}.payload_json, '$.revokeMcpCredential'), 0) = 1
+          OR COALESCE(json_extract(${effect}.payload_json, '$.detail'), '') = ${RUNTIME_MODE_CHANGED}
+        ))
+      )`;
+    };
     // Each thread runs its effects one at a time, in enqueue (rowid) order. An earlier
     // effect waiting out a retry backoff still blocks later ones, so a turn
     // cannot start while a failed rollback is about to restore files. Recovery skips
@@ -571,11 +607,30 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                   AND captured.status IN ('interrupted', 'cancelled', 'failed')
               )
             )
-            -- The provider can hold a steer while native children run. Stop must
-            -- still reach the provider. Keep every other ordering constraint.
+            -- The provider can hold a steer while native children run, or while it waits for
+            -- an approval. What controls it must still get through, also past other work that
+            -- waits behind that steer. A session that has to go passes the steer alone. Keep
+            -- every other ordering constraint.
             AND NOT (
-              candidate.effect_type = 'provider-turn.interrupt'
-              AND active.effect_type = 'provider-turn.steer'
+              active.effect_type = 'provider-turn.steer'
+              AND candidate.effect_type = 'provider-session.detach'
+            )
+            AND NOT (
+              ${passesHeldSteer("candidate")}
+              AND (
+                active.effect_type = 'provider-turn.steer'
+                OR (
+                  active.status = 'pending'
+                  AND NOT ${passesHeldSteer("active")}
+                  AND EXISTS (
+                    SELECT 1 FROM orchestration_v2_effect_outbox AS steer
+                    WHERE steer.thread_id = active.thread_id
+                      AND steer.status IN ('pending', 'running')
+                      AND steer.effect_type = 'provider-turn.steer'
+                      AND steer.rowid < active.rowid
+                  )
+                )
+              )
             )
             AND (
               CASE candidate.effect_type
@@ -726,22 +781,22 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           if (providerTurnIds.length === 0) return 0;
           // The thread/status/type index orders equal keys by rowid, so this
           // reads only the latest 100 failed steers without sorting history.
-          const candidates = yield* sql<EffectRow>`
-            SELECT * FROM orchestration_v2_effect_outbox
+          // Not decoded: a steer another build wrote must not stop the chat's recovery.
+          const candidates = yield* sql<{
+            readonly effect_id: string;
+            readonly provider_turn_id: unknown;
+          }>`
+            SELECT effect_id, json_extract(payload_json, '$.providerTurnId') AS provider_turn_id
+            FROM orchestration_v2_effect_outbox
             WHERE thread_id = ${threadId} AND status = 'failed'
               AND effect_type = 'provider-turn.steer'
             ORDER BY rowid DESC
             LIMIT 100
           `;
-          const targets = new Set(providerTurnIds);
-          const effects = yield* decodeRows("recover-steers", candidates);
-          const ids = effects
-            .filter(
-              (effect) =>
-                effect.request.type === "provider-turn.steer" &&
-                targets.has(effect.request.providerTurnId),
-            )
-            .map((effect) => effect.id);
+          const targets = new Set<unknown>(providerTurnIds);
+          const ids = candidates
+            .filter((candidate) => targets.has(candidate.provider_turn_id))
+            .map((candidate) => candidate.effect_id);
           if (ids.length === 0) return 0;
           const now = DateTime.formatIso(yield* DateTime.now);
           const rows = yield* sql<{ effect_id: string }>`
@@ -859,6 +914,15 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             AND effect_type IN ${sql.in(PROCESS_LOSS_EFFECT_TYPES)}
           RETURNING effect_id
         `;
+        // Files may have been edited since, so a rewind that has yet to restore them stops here.
+        yield* sql`
+          UPDATE orchestration_v2_effect_outbox
+          SET payload_json = json_set(payload_json, '$.interrupted', json('true'))
+          WHERE status IN ('pending', 'running')
+            AND effect_type = 'provider-thread.rollback'
+            AND COALESCE(json_extract(payload_json, '$.restoreFiles'), 1) != 0
+            AND COALESCE(json_extract(payload_json, '$.filesRestored'), 0) = 0
+        `;
         const requeuedRows = yield* sql<{ readonly effect_id: string }>`
           UPDATE orchestration_v2_effect_outbox
           SET
@@ -968,6 +1032,19 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         }).pipe(
           Effect.mapError(
             (cause) => new EffectOutboxError({ operation: "succeed", effectId, cause }),
+          ),
+        ),
+      setFilesRestored: ({ effectId, workerId, restored }) =>
+        sql`
+          UPDATE orchestration_v2_effect_outbox
+          SET payload_json = json_set(payload_json, '$.filesRestored', json(${restored ? "true" : "false"}))
+          WHERE effect_id = ${effectId}
+            AND status = 'running'
+            AND lease_owner = ${workerId}
+        `.pipe(
+          Effect.asVoid,
+          Effect.mapError(
+            (cause) => new EffectOutboxError({ operation: "files-restored", effectId, cause }),
           ),
         ),
       retry: ({ effectId, workerId, error, delayMs }) =>

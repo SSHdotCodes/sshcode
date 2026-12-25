@@ -18,8 +18,6 @@ import type {
 import { TrimmedNonEmptyString } from "@t3tools/contracts";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 
-import { dedupeChecks } from "@t3tools/source-control-core/server/pullRequestChecks";
-
 /**
  * Bitbucket's enums are decoded as plain strings and normalized here, in the same tolerant
  * style as the GitHub and GitLab decoders: a new pull request state or build status must not
@@ -51,7 +49,11 @@ const RawUserSchema = Schema.Struct({
  * it travels in.
  */
 const RawBranchSchema = Schema.Struct({
-  branch: Schema.Struct({ name: TrimmedNonEmptyString }),
+  branch: Schema.Struct({
+    name: TrimmedNonEmptyString,
+    /** On the branch a pull request goes to: how it may be merged there. */
+    merge_strategies: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+  }),
   commit: Schema.optional(
     Schema.NullOr(Schema.Struct({ hash: Schema.optional(Schema.NullOr(Schema.String)) })),
   ),
@@ -145,6 +147,8 @@ const RawStatusSchema = Schema.Struct({
   state: Schema.optional(Schema.NullOr(Schema.String)),
   description: Schema.optional(Schema.NullOr(Schema.String)),
   url: Schema.optional(Schema.NullOr(Schema.String)),
+  created_on: Schema.optional(Schema.NullOr(Schema.String)),
+  updated_on: Schema.optional(Schema.NullOr(Schema.String)),
 });
 
 const RawDiffstatSchema = Schema.Struct({
@@ -183,6 +187,8 @@ export interface BitbucketPullRequest {
   readonly headSha: string | null;
   readonly headRepositoryNameWithOwner: string | null;
   readonly baseBranch: string;
+  /** How the target branch may be merged into, in Bitbucket's own names. Empty when it is unsaid. */
+  readonly mergeStrategies: ReadonlyArray<string>;
   readonly state: PullRequestState;
   readonly isDraft: boolean;
   /**
@@ -267,8 +273,10 @@ function toReviews(
   return (raw.participants ?? []).flatMap((participant): ReadonlyArray<PullRequestComment> => {
     const author = toActor(participant.user);
     const votedAt = trimmed(participant.participated_on);
+    // In capitals, as the other hosts say it: the phone app compares the word as it stands.
     const reviewState =
-      trimmed(participant.state) ?? (participant.approved === true ? "approved" : null);
+      trimmed(participant.state)?.toUpperCase() ??
+      (participant.approved === true ? "APPROVED" : null);
     if (author === null || votedAt === null || reviewState === null) return [];
     return [
       {
@@ -299,6 +307,7 @@ function toPullRequest(raw: Schema.Schema.Type<typeof RawPullRequestSchema>): Bi
     headSha: trimmed(raw.source.commit?.hash),
     headRepositoryNameWithOwner: raw.source.repository?.full_name ?? null,
     baseBranch: raw.destination.branch.name,
+    mergeStrategies: raw.destination.branch.merge_strategies ?? [],
     state: toState(raw),
     isDraft: raw.draft ?? false,
     mergeability: "unknown",
@@ -549,29 +558,35 @@ export function decodeCommitsJson(
   return Result.succeed({ items: commits.toReversed(), next: trimmed(decoded.success.next) });
 }
 
+/** One build result, with what `dedupeChecks` needs to tell a run from an older one of the same. */
+export interface BitbucketStatus {
+  readonly check: PullRequestCheck;
+  readonly workflowName: string | null;
+  readonly at: string | null;
+}
+
+/**
+ * The results as Bitbucket lists them. A check that ran again is in there twice, and the second
+ * can be on a later page, so the caller folds them when it has every page.
+ */
 export function decodeStatusesJson(
   raw: string,
-): Result.Result<BitbucketPage<PullRequestCheck>, DecodeFailure> {
+): Result.Result<BitbucketPage<BitbucketStatus>, DecodeFailure> {
   const decoded = decodePage(raw);
   if (!Result.isSuccess(decoded)) {
     return Result.fail(decoded.failure);
   }
-  const checks: Array<{
-    readonly check: PullRequestCheck;
-    readonly workflowName: string | null;
-    readonly at: string | null;
-  }> = [];
+  const items: BitbucketStatus[] = [];
   for (const entry of decoded.success.values) {
     const decodedStatus = decodeStatusEntry(entry);
     if (Exit.isFailure(decodedStatus)) continue;
     const status = decodedStatus.value;
     const name = trimmed(status.name) ?? trimmed(status.key);
     if (name === null) continue;
-    // Bitbucket re-uses a status key when a pipeline is run again, so the same check can appear
-    // twice on one page. Nothing decoded here says which copy is newer, so the later one wins,
-    // which is the order Bitbucket writes an update in. The key is kept as the workflow name so
-    // two different pipelines that display the same name are not folded into one.
-    checks.push({
+    const at = trimmed(status.updated_on) ?? trimmed(status.created_on);
+    // The key is kept as the workflow name so two different pipelines that display the same name
+    // are not folded into one.
+    items.push({
       check: {
         name,
         status: toBuildStatus(status.state),
@@ -579,10 +594,10 @@ export function decodeStatusesJson(
         url: trimmed(status.url),
       },
       workflowName: trimmed(status.key),
-      at: null,
+      at: at === null ? null : toIsoUtc(at),
     });
   }
-  return Result.succeed({ items: dedupeChecks(checks), next: trimmed(decoded.success.next) });
+  return Result.succeed({ items, next: trimmed(decoded.success.next) });
 }
 
 export interface BitbucketDiffStat {

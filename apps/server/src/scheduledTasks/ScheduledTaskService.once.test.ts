@@ -40,6 +40,8 @@ const makeHarness = (
     readonly raceAtClaim?: boolean;
     readonly targetAlreadyUsed?: boolean;
     readonly nonGit?: boolean;
+    /** What the project calls its main branch. */
+    readonly mainBranch?: string;
     /** Runs in place of a send until it is cleared, like a dispatch the server is still working on. */
     readonly holdSend?: Ref.Ref<Effect.Effect<void> | null>;
     /** What the target chat holds, for the look at its queue before a repeating send. */
@@ -100,6 +102,7 @@ const makeHarness = (
       }),
       Layer.mock(ThreadLaunch.ThreadLaunchService)({
         isNonGitProject: () => Effect.succeed(options.nonGit === true),
+        mainBranch: () => Effect.succeed(options.mainBranch ?? "main"),
         launch: (launch) =>
           Effect.sync(() => {
             launches.push(launch);
@@ -338,6 +341,45 @@ it.effect("runs a task saved with a worktree in a non-Git project at its folder"
   }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
 );
 
+it.effect("starts a task saved from main in a project whose main branch has another name", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2027-01-15T12:00:00.000Z"));
+    const h = yield* makeHarness({ mainBranch: "master" });
+    yield* Effect.gen(function* () {
+      const tasks = yield* ScheduledTasks.ScheduledTaskService;
+      const schedule = {
+        type: "once" as const,
+        runAt: "2027-01-15T14:30:00.000Z",
+        prepareWorkspace: true,
+      };
+      const save = (baseRef: string) =>
+        tasks.upsert({
+          ...input,
+          schedule,
+          workspaceStrategy: { type: "worktree", baseRef, startFromOrigin: true },
+        });
+      // A branch somebody picked stays as it is.
+      const picked = yield* save("release");
+      expect(picked.task.workspaceStrategy).toMatchObject({ baseRef: "release" });
+      yield* tasks.delete({ id: picked.task.id });
+      const saved = yield* save("main");
+      expect(saved.task.workspaceStrategy).toEqual({
+        type: "worktree",
+        baseRef: "master",
+        startFromOrigin: true,
+      });
+      // A task stored with "main" before this rule still finds the branch.
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE scheduled_tasks SET workspace_strategy_json = ${JSON.stringify({ type: "worktree", baseRef: "main" })}`;
+      yield* TestClock.setTime(Date.parse("2027-01-15T14:30:05.000Z"));
+      yield* h.tick;
+      expect(h.launches.map((launch) => launch.workspaceStrategy)).toEqual([
+        { type: "worktree", baseRef: "master" },
+      ]);
+    }).pipe(Effect.provide(h.layer));
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
 it.effect(
   "rejects past delivery times, honors edits and cancellations, and keeps failed prompts visible",
   () =>
@@ -516,6 +558,38 @@ it.effect("records the scheduled time and skipped outcome for a missed fixed-tim
       });
       expect(h.launches).toHaveLength(0);
       expect(h.sends).toHaveLength(0);
+      const missedRunAt = Effect.map(service.list(), ({ tasks }) => tasks[0]?.missedRunAt);
+      expect(yield* missedRunAt).toBe(DateTime.formatIso(DateTime.toUtc(due)));
+      yield* service.runNow({ id: task.id });
+      expect(yield* missedRunAt).toBeUndefined();
+    }).pipe(Effect.provide(h.layer));
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
+it.effect("a schedule that keeps skipping never pushes its real runs out of the list", () =>
+  Effect.gen(function* () {
+    const late = DateTime.makeZonedUnsafe(
+      { year: 2027, month: 1, day: 15, hour: 12, minute: 20, second: 0, millisecond: 0 },
+      { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+    );
+    yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.subtract(late, { days: 1 })));
+    const h = yield* makeHarness();
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTasks.ScheduledTaskService;
+      const { task } = yield* service.upsert({
+        ...input,
+        threadId: undefined,
+        schedule: { type: "fixed_time", timeOfDay: "12:00" },
+      });
+      yield* service.runNow({ id: task.id });
+      for (let day = 0; day < 52; day += 1) {
+        yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.add(late, { days: day })));
+        yield* h.tick;
+      }
+      const { runs } = yield* service.listRuns({ id: task.id });
+      const statuses = runs.map((run) => run.dispatchStatus);
+      expect(statuses.filter((status) => status === "skipped")).toHaveLength(10);
+      expect(statuses.at(-1)).toBe("dispatched");
     }).pipe(Effect.provide(h.layer));
   }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
 );

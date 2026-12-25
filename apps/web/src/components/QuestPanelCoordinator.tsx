@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../hooks/usePrivacyMode";
 import { useLocation, useParams } from "@tanstack/react-router";
 import { useEffect, useEffectEvent } from "react";
 
@@ -25,10 +26,14 @@ export function QuestPanelCoordinator() {
   const threads = useThreadShells(feed);
   const ownThread = useThreadShell(role === "thread" ? threadRef : null);
   const configs = useServerConfigs();
+  const privateLabel = usePrivacyLabel();
   const snapshot = questThreadSnapshot(
     threads,
     (id) => [...configs].find(([environmentId]) => environmentId === id)?.[1].providers ?? [],
-  );
+  ).map((thread) => ({
+    ...thread,
+    title: privateLabel("Chat", thread.threadId, thread.title),
+  }));
   const snapshotKey = JSON.stringify(snapshot);
   const ownState = ownThread
     ? questThread(ownThread, configs.get(ownThread.environmentId)?.providers ?? [])
@@ -38,7 +43,7 @@ export function QuestPanelCoordinator() {
         v: 1 as const,
         environmentId: ownState.environmentId,
         threadId: ownState.threadId,
-        title: ownState.title,
+        title: privateLabel("Chat", ownState.threadId, ownState.title),
         harness: ownState.harness,
         state: ownState.state,
         needsUser: ownState.needsUser,

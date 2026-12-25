@@ -1,3 +1,4 @@
+import { usePrivateComputers } from "../hooks/usePrivacyMode";
 import type { ConnectionCatalogEntry } from "@t3tools/client-runtime/connection";
 import type { ServerConfig } from "@t3tools/contracts";
 import { useMemo } from "react";
@@ -52,7 +53,7 @@ export function useLocalEnvironmentUpdateGroups(): {
   readonly groups: LocalEnvironmentUpdateGroup[];
   readonly isAnySettling: boolean;
 } {
-  const { environments } = useEnvironments();
+  const environments = usePrivateComputers(useEnvironments().environments);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
 
   return useMemo(() => {

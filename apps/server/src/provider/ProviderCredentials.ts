@@ -26,6 +26,7 @@ import * as Settings from "../serverSettings.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as Registry from "./ProviderInstanceRegistry.ts";
+import { deriveProviderInstanceConfigMap } from "./ProviderInstanceRegistryHydration.ts";
 import * as RegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import {
   affectedCredentialInstances,
@@ -337,7 +338,14 @@ const make = Effect.gen(function* () {
           yield* settings
             .withSettingsSnapshot((current) =>
               Option.isSome(mutator)
-                ? mutator.value.patch(current.providerInstances)
+                ? mutator.value.patch(
+                    // Only the accounts on this key, with what a project turned on.
+                    Object.fromEntries(
+                      Object.entries(deriveProviderInstanceConfigMap(current, {}, false)).filter(
+                        ([id]) => updatedInstanceIds.includes(id as ProviderInstanceId),
+                      ),
+                    ) as ProviderInstanceConfigMap,
+                  )
                 : Effect.fail(new ProviderCredentialReplaceError({ reason: "refresh" })),
             )
             .pipe(Effect.mapError(() => new ProviderCredentialReplaceError({ reason: "refresh" })));

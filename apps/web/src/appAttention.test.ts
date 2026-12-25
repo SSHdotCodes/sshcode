@@ -66,6 +66,54 @@ describe("app attention", () => {
     dispose();
   });
 
+  it("lets go of rows that left the page while nobody was watching", () => {
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    stubAnimations([]);
+    const dispose = installAppAttentionMotionPause();
+    // An agent's row starts to shimmer, and leaves the page once its work is done.
+    const startRow = () => {
+      let playState: AnimationPlayState = "running";
+      let reads = 0;
+      const row = document.createElement("div");
+      const animation = {
+        animationName: "working",
+        effect: { getTiming: () => ({ iterations: Infinity }) },
+        get playState() {
+          reads += 1;
+          return playState;
+        },
+        pause: () => {
+          playState = "paused";
+        },
+        play: () => {
+          playState = "running";
+        },
+      };
+      Object.assign(row, { getAnimations: () => [animation] });
+      document.body.append(row);
+      row.dispatchEvent(
+        Object.assign(new Event("animationstart", { bubbles: true }), { animationName: "working" }),
+      );
+      return {
+        state: () => playState,
+        reads: () => reads,
+        leave: () => {
+          row.remove();
+          playState = "idle";
+        },
+      };
+    };
+    const finished = startRow();
+    expect(finished.state()).toBe("paused");
+    finished.leave();
+    const working = startRow();
+    const readsOnceLeft = finished.reads();
+    // Resuming visits every animation still held.
+    dispose();
+    expect(working.state()).toBe("running");
+    expect(finished.reads()).toBe(readsOnceLeft);
+  });
+
   it("rests a window nobody touched for five minutes, until the first input", () => {
     vi.useFakeTimers();
     try {
@@ -149,9 +197,11 @@ describe("app attention", () => {
       };
       const glow = loop("row-glow-breathe", 1011, 4000);
       const sway = loop("aura-sway", 1490, 8100);
+      const stroke = loop("session-box-wet-paint", 1490, 2600);
+      const spinner = loop("working-strip", 1011, 9600);
       const sheen = loop("aura-sheen", 1011, 9700);
       const other = loop("spin", 1011, 1000);
-      stubAnimations([glow, sway, sheen, other].map(({ animation }) => animation));
+      stubAnimations([glow, sway, stroke, spinner, sheen, other].map(({ animation }) => animation));
       vi.spyOn(document, "hasFocus").mockReturnValue(true);
       const dispose = installAppAttentionMotionPause();
       document.dispatchEvent(
@@ -161,11 +211,15 @@ describe("app attention", () => {
 
       expect(glow.timing.easing).toBe("steps(120)");
       expect(sway.timing.easing).toBe("steps(243)");
+      expect(stroke.timing.easing).toBe("steps(78)");
       const step = 1000 / 30;
       const offStep = (time: number) => Math.abs(time / step - Math.round(time / step));
       expect(offStep(glow.animation.startTime)).toBeLessThan(0.001);
       expect(offStep(sway.animation.startTime)).toBeLessThan(0.001);
       expect(Math.abs(glow.animation.startTime - 1011)).toBeLessThanOrEqual(step / 2);
+      // The spinner's strip has steps of its own: stepped twice, it would show a picture twice.
+      expect(offStep(spinner.animation.startTime)).toBeLessThan(0.001);
+      expect(spinner.timing.easing).toBe("linear");
       // A sheen crosses fast and then rests; other loops are not the working chats'.
       expect(sheen.timing.easing).toBe("linear");
       expect(other.timing.easing).toBe("linear");

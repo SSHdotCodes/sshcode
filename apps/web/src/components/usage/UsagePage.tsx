@@ -1,3 +1,4 @@
+import { usePrivacyLabel, usePrivateComputers } from "../../hooks/usePrivacyMode";
 import { ChatGptUsageButton } from "../settings/ChatGptUsageButton";
 import { usesChatGptSharing } from "@t3tools/shared/usageLimits";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
@@ -33,12 +34,14 @@ import {
 
 import { isElectron } from "../../env";
 import { cn } from "../../lib/utils";
+import { usePrimaryEnvironmentPending } from "../../state/environments";
 import { environmentPresentations } from "../../state/presentation";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "../../state/server";
 import { isCommandPaletteOpen } from "../../commandPaletteBus";
 import { isModelPickerOpen } from "../../modelPickerVisibility";
 import { shortcutLabelForCommand } from "../../keybindings";
 import { useUsage, type EnvironmentUsageStatus } from "../../state/usage";
+import { toastCommandFailure } from "../../state/commandFailureToast";
 import { useAtomCommand } from "../../state/use-atom-command";
 import {
   enumerateDays,
@@ -80,7 +83,7 @@ import { WorkspacePageContainer } from "../WorkspacePageContainer";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { UsageBestModels } from "./UsageBestModels";
 import { UsageLimitsSection } from "./UsageLimits";
-import { useUsageLimitsFocus } from "./usageLimitsFocus";
+import { clearUsageLimitsFocus, useUsageLimitsFocus } from "./usageLimitsFocus";
 import { UsagePriceOverrides } from "./UsagePriceOverrides";
 import { UsageProviderChart } from "./UsageProviderChart";
 import { SpeedPremium, UsageModelDialog } from "./UsageModelDialog";
@@ -121,6 +124,7 @@ const providerLabel = (provider: UsageProviderKind) => PROVIDER_PRESENTATION[pro
 export function UsagePage() {
   const [preferences, setPreferences] = useState(readUsagePagePreferences);
   useEscapeToGoBack();
+  const primaryPending = usePrimaryEnvironmentPending();
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const shortcutTitle = (
     option: (typeof METRIC_OPTIONS)[number] | (typeof WINDOW_OPTIONS)[number],
@@ -145,6 +149,22 @@ export function UsagePage() {
   if (focusedLimitsPlan !== null && preferences.metric !== "limits") {
     setPreferences({ ...preferences, metric: "limits" });
   }
+  // Its plan may belong to a computer that is filtered out. The saved choice stays.
+  if (focusedLimitsPlan && preferences.environmentIds) {
+    setPreferences({ ...preferences, metric: "limits", environmentIds: null });
+  }
+  // So may its agent: a plan's key starts with its driver.
+  const focusedDriver = focusedLimitsPlan?.split(":")[0];
+  const isFocusedProvider = (provider: UsageProviderKind) =>
+    String(PROVIDER_PRESENTATION[provider].driverKind) === focusedDriver;
+  if (preferences.hiddenProviders?.some(isFocusedProvider)) {
+    setPreferences({
+      ...preferences,
+      metric: "limits",
+      environmentIds: null,
+      hiddenProviders: preferences.hiddenProviders.filter((entry) => !isFocusedProvider(entry)),
+    });
+  }
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [limitsNow, setLimitsNow] = useState(() => Date.now());
   useEffect(() => {
@@ -162,11 +182,21 @@ export function UsagePage() {
   }, [showingLimits]);
   const refreshingRef = useRef(false);
   const [showSmallProviders, setShowSmallProviders] = useState(false);
-  const [breakdown, setBreakdown] = useState<"model" | "time">("model");
+  const breakdown = preferences.breakdown ?? "model";
   const [priceDialog, setPriceDialog] = useState<{ readonly model?: string } | null>(null);
   const [selectedModelKey, setSelectedModelKey] = useState<string | null>(null);
-  const [selectedEnvironmentIds, setSelectedEnvironmentIds] =
-    useState<ReadonlySet<EnvironmentId> | null>(null);
+  const presentations = useAtomValue(environmentPresentations.presentationsAtom);
+  const chosenEnvironmentIds = preferences.environmentIds ?? null;
+  // Once every chosen computer is removed, the page shows the others instead of nothing.
+  const chosenAreGone =
+    chosenEnvironmentIds !== null &&
+    chosenEnvironmentIds.length > 0 &&
+    presentations.size > 0 &&
+    !chosenEnvironmentIds.some((environmentId) => presentations.has(environmentId));
+  const selectedEnvironmentIds = useMemo(
+    () => (chosenEnvironmentIds === null || chosenAreGone ? null : new Set(chosenEnvironmentIds)),
+    [chosenEnvironmentIds, chosenAreGone],
+  );
   const hiddenProviders = useMemo(
     () => new Set(preferences.hiddenProviders),
     [preferences.hiddenProviders],
@@ -175,12 +205,14 @@ export function UsagePage() {
   const isPast24Hours = windowDays === 1;
   const {
     merged: answeredUsage,
-    environments,
-    selectedEnvironments,
+    environments: usageEnvironments,
+    selectedEnvironments: selectedUsageEnvironments,
     shown,
     isPartial,
     refresh,
   } = useUsage(window, selectedEnvironmentIds, hiddenProviders);
+  const environments = usePrivateComputers(usageEnvironments);
+  const selectedEnvironments = usePrivateComputers(selectedUsageEnvironments);
   // Until a new window's first answer, the previous one stays on screen, muted.
   const merged = shown?.merged ?? answeredUsage;
   const shownWindow = shown?.window ?? window;
@@ -210,7 +242,6 @@ export function UsagePage() {
     : selectedEnvironments.filter(
         (environment) => usageEnvironmentProgress(environment).phase === "loading",
       );
-  const presentations = useAtomValue(environmentPresentations.presentationsAtom);
   const cursorAccessEnvironments = hiddenProviders.has("cursor")
     ? []
     : cursorKeychainAccessEnvironments(selectedEnvironments);
@@ -314,14 +345,23 @@ export function UsagePage() {
     0,
     ...cursorAccessEnvironments.map((environment) => ({ kind: "enable" as const, environment })),
   );
+  // Without a price for any of its models, an account's cost is unknown, not zero.
+  const isCostUnknown = (totals: InstanceTotals | undefined) => {
+    if (totals === undefined) return false;
+    const key = usageInstanceKey(totals);
+    const models = merged.models.filter((model) => usageInstanceKey(model) === key);
+    return models.length > 0 && models.every(isModelCostUnknown);
+  };
   // Long lists fold the providers under one percent behind one line, so the totals that
   // matter and the picks below stay on the first screen.
   const rowShare = (row: (typeof summaryRows)[number]) =>
     row.kind !== "usage" || row.totals === undefined
       ? null
-      : metric === "cost"
-        ? row.totals.costShare
-        : row.totals.tokenShare;
+      : metric !== "cost"
+        ? row.totals.tokenShare
+        : isCostUnknown(row.totals)
+          ? null
+          : row.totals.costShare;
   const { shown: mainRows, folded: smallRows } = foldSmallUsageRows(summaryRows, (row) =>
     row.kind === "usage" && isProviderLoading(row.provider) ? null : rowShare(row),
   );
@@ -330,9 +370,9 @@ export function UsagePage() {
   const timeValueColumnWidth = `${60 / (activeProviders.length + 2)}%`;
 
   const updatePreferences = (patch: Partial<UsagePagePreferences>) => {
-    const nextPreferences = { ...preferences, ...patch };
-    setPreferences(nextPreferences);
-    saveUsagePagePreferences(nextPreferences);
+    setPreferences({ ...preferences, ...patch });
+    // Another tab may have saved its own choices since this page opened.
+    saveUsagePagePreferences({ ...readUsagePagePreferences(), ...patch });
   };
   const selectWindow = (days: number) => {
     if (!isUsageWindowDays(days)) return;
@@ -342,13 +382,36 @@ export function UsagePage() {
       window: makeWindow(days, undefined, days === 1 ? "hour" : "day"),
     });
   };
+  // The period ends when it was chosen. Hours later, "Past 24h" would leave out the hours since.
+  const catchUpWindow = () => {
+    const nextWindow = makeWindow(windowDays, undefined, isPast24Hours ? "hour" : "day");
+    if (
+      nextWindow.untilDay !== window.untilDay ||
+      nextWindow.sinceDay !== window.sinceDay ||
+      nextWindow.sinceTime !== window.sinceTime
+    ) {
+      setWindowSelection({ days: windowDays, window: nextWindow });
+    }
+  };
+  const onUsageVisible = useEffectEvent(() => {
+    if (document.visibilityState === "visible" && !showingLimits) catchUpWindow();
+  });
+  useEffect(() => {
+    document.addEventListener("visibilitychange", onUsageVisible);
+    return () => document.removeEventListener("visibilitychange", onUsageVisible);
+  }, []);
   const selectMetric = (nextMetric: UsageMetric) => {
     if (nextMetric === "limits") setLimitsNow(Date.now());
+    else {
+      // With no computer selected the plan never comes into view, and would hold this tab.
+      clearUsageLimitsFocus();
+      catchUpWindow();
+    }
     updatePreferences({ metric: nextMetric });
   };
   const refreshLimits = async (automatic = false, afterPending = false) => {
     try {
-      await Promise.all(
+      return await Promise.all(
         Array.from(presentations, ([environmentId, presentation]) => {
           if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(environmentId)) return;
           if (presentation.connection.phase === "connected" && presentation.serverConfig !== null) {
@@ -401,10 +464,15 @@ export function UsagePage() {
     if (showingLimits) {
       refreshingRef.current = true;
       setIsRefreshing(true);
-      void refreshLimits().finally(() => {
-        refreshingRef.current = false;
-        setIsRefreshing(false);
-      });
+      void refreshLimits()
+        .then((results) => {
+          const failed = results.find((result) => result?._tag === "Failure");
+          if (failed) toastCommandFailure(failed, "Could not refresh limits", { cutOffToo: true });
+        })
+        .finally(() => {
+          refreshingRef.current = false;
+          setIsRefreshing(false);
+        });
       return;
     }
     const nextWindow = makeWindow(windowDays, undefined, isPast24Hours ? "hour" : "day");
@@ -448,18 +516,19 @@ export function UsagePage() {
   const topbarContent = (
     <div className="grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 py-2 xl:flex">
       <WorkspaceBreadcrumb ariaLabel="Usage breadcrumb" className="min-w-0">
-        <WorkspaceBreadcrumbItem>
+        {/* The narrowest windows, or 400% zoom, have no room for the word beside the filters. */}
+        <WorkspaceBreadcrumbItem className="max-[24rem]:sr-only">
           <WorkspaceBreadcrumbText>
             <h1>Usage</h1>
           </WorkspaceBreadcrumbText>
         </WorkspaceBreadcrumbItem>
-        <WorkspaceBreadcrumbSeparator />
-        <WorkspaceBreadcrumbItem className="min-w-10 shrink">
+        <WorkspaceBreadcrumbSeparator className="max-[24rem]:hidden" />
+        <WorkspaceBreadcrumbItem className="min-w-10 shrink max-[24rem]:min-w-7">
           <UsageEnvironmentFilter
             environments={environments}
             selectedEnvironments={selectedEnvironments}
             selectedEnvironmentIds={selectedEnvironmentIds}
-            onSelectionChange={setSelectedEnvironmentIds}
+            onSelectionChange={(ids) => updatePreferences({ environmentIds: ids && [...ids] })}
             showUsageStatus={!showingLimits}
             refreshing={refreshingUsage}
             isPartial={isPartial}
@@ -469,7 +538,7 @@ export function UsagePage() {
           />
         </WorkspaceBreadcrumbItem>
         <WorkspaceBreadcrumbSeparator />
-        <WorkspaceBreadcrumbItem current className="min-w-10">
+        <WorkspaceBreadcrumbItem current className="min-w-10 max-[24rem]:min-w-7">
           <UsageProviderFilter
             hiddenProviders={hiddenProviders}
             onChange={(next) => updatePreferences({ hiddenProviders: next })}
@@ -562,7 +631,7 @@ export function UsagePage() {
             aria-label="Usage period"
             size="compact"
             variant="ghost"
-            className={cn("w-auto min-w-0", showingLimits && "invisible")}
+            className={cn("w-auto min-w-0", showingLimits && "invisible max-sm:hidden")}
           >
             <SelectValue>
               {WINDOW_OPTIONS.find((option) => option.days === windowDays)?.label}
@@ -604,7 +673,8 @@ export function UsagePage() {
             width="wide"
             className={showingLimits ? "max-w-[88rem]" : undefined}
           >
-            {selectedEnvironments.length === 0 ? (
+            {environments.length === 0 && primaryPending ? null : selectedEnvironments.length ===
+              0 ? (
               <p className="text-sm text-muted-foreground">
                 {environments.length === 0
                   ? `Connect a computer to see ${showingLimits ? "limits" : "usage"}.`
@@ -663,10 +733,16 @@ export function UsagePage() {
                           figureClass(loading.partial),
                         )}
                       >
-                        <CountedFigure
-                          value={metric === "cost" ? merged.costUsd : merged.totalTokens}
-                          format={metric === "cost" ? formatUsd : formatTokens}
-                        />
+                        {metric === "cost" &&
+                        merged.models.length > 0 &&
+                        merged.models.every(isModelCostUnknown) ? (
+                          "Unpriced"
+                        ) : (
+                          <CountedFigure
+                            value={metric === "cost" ? merged.costUsd : merged.totalTokens}
+                            format={metric === "cost" ? formatUsd : formatTokens}
+                          />
+                        )}
                       </span>
                       <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
                         <span>
@@ -692,7 +768,7 @@ export function UsagePage() {
                           <Popover>
                             <PopoverTrigger
                               openOnHover
-                              render={<InlineButton tone="muted" />}
+                              render={<InlineButton icon tone="muted" />}
                               aria-label="Unpriced usage details"
                             >
                               <InfoIcon className="size-3" aria-hidden />
@@ -740,6 +816,8 @@ export function UsagePage() {
                           totals?.displayName ?? totals?.instanceId ?? providerLabel(provider);
                         const share =
                           metric === "cost" ? (totals?.costShare ?? 0) : (totals?.tokenShare ?? 0);
+                        const costUnknown = isCostUnknown(totals);
+                        const cost = costUnknown ? "Unpriced" : formatUsd(totals?.costUsd ?? 0);
                         const providerSessions = totals?.sessions ?? 0;
                         const sessionLabel = `${formatCount(providerSessions)} ${
                           providerSessions === 1 ? "session" : "sessions"
@@ -785,7 +863,7 @@ export function UsagePage() {
                                 {awaitingData
                                   ? "—"
                                   : metric === "cost"
-                                    ? formatUsd(totals?.costUsd ?? 0)
+                                    ? cost
                                     : formatTokens(totals?.totalTokens ?? 0)}
                               </span>
                             </div>
@@ -798,12 +876,12 @@ export function UsagePage() {
                               )}
                             >
                               {/* A lone provider skips its share: it is the whole total. */}
-                              {!soleUsageRow
+                              {!soleUsageRow && !(metric === "cost" && costUnknown)
                                 ? `${formatPercent(share)} of ${metric === "cost" ? "cost" : "tokens"} · `
                                 : null}
                               {metric === "cost"
                                 ? `${formatTokens(totals?.totalTokens ?? 0)} tokens`
-                                : formatUsd(totals?.costUsd ?? 0)}
+                                : cost}
                             </span>
                           </div>
                         );
@@ -952,7 +1030,8 @@ export function UsagePage() {
                       value={[breakdown]}
                       onValueChange={(next) => {
                         const value = next[0];
-                        if (value === "model" || value === "time") setBreakdown(value);
+                        if (value === "model" || value === "time")
+                          updatePreferences({ breakdown: value });
                       }}
                     >
                       {(
@@ -1056,7 +1135,9 @@ export function UsagePage() {
                                     className={cn("hidden py-2.5 pl-6 sm:table-cell", rowFigures)}
                                   >
                                     {share === null ? (
-                                      <span aria-label="No share">–</span>
+                                      <span role="img" aria-label="No share">
+                                        –
+                                      </span>
                                     ) : (
                                       formatPercent(share)
                                     )}
@@ -1411,6 +1492,7 @@ function UsageCoverageNotice({
   readonly duplicateSources: readonly string[];
   readonly contractMismatches: MergedUsage["contractMismatches"];
 }) {
+  const privateLabel = usePrivacyLabel();
   const failed = environments.filter((environment) => environment.error !== null);
   const mismatchByEnvironment = new Map(
     contractMismatches.map((mismatch) => [mismatch.environmentId, mismatch]),
@@ -1426,7 +1508,7 @@ function UsageCoverageNotice({
   return (
     <div className="flex flex-col gap-1 border-t border-border px-2 py-2 text-xs text-muted-foreground">
       {failed.map((environment) => (
-        <span key={environment.label}>
+        <span key={environment.environmentId}>
           {environment.label}: {environment.error}
         </span>
       ))}
@@ -1438,7 +1520,7 @@ function UsageCoverageNotice({
       {duplicateSources.length > 0 ? (
         <span>
           Counted once across computers sharing a transcript directory:{" "}
-          {duplicateSources.join(", ")}
+          {duplicateSources.map((source) => privateLabel("Folder", source, source)).join(", ")}
         </span>
       ) : null}
     </div>

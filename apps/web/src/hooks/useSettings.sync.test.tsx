@@ -60,7 +60,12 @@ vi.mock("~/components/ui/toast", () => ({ toastManager: { add: state.toast } }))
 vi.mock("~/themePalette", () => ({}));
 vi.mock("./useTheme", () => ({}));
 
-import { useUpdatePrimarySettings } from "./useSettings";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import {
+  __resetClientSettingsPersistenceForTests,
+  __setClientSettingsForTests,
+  useUpdatePrimarySettings,
+} from "./useSettings";
 
 const primaryId = EnvironmentId.make("primary");
 const remoteId = EnvironmentId.make("remote");
@@ -146,6 +151,29 @@ describe("shared settings writes", () => {
       title: "Setting saved on some computers",
       description: "Could not save on primary: Permission denied\nSaved on remote.",
     });
+  });
+
+  it("shows no real computer name in a failed save while names are hidden", async () => {
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: true });
+    try {
+      state.environments = state.environments.map((environment) => ({
+        ...environment,
+        label: `Real name ${environment.environmentId}`,
+      }));
+      state.persist.mockResolvedValueOnce(
+        AsyncResult.failure(Cause.fail(new Error("Permission denied"))),
+      );
+      await mountEditor();
+      await act(async () => saveSharedSettings());
+      state.registry!.set(state.sessions.get(primaryId)!, AsyncResult.success(session([])));
+      state.registry!.set(state.sessions.get(remoteId)!, AsyncResult.success(session([])));
+      await act(async () => saveSharedSettings());
+      expect(state.toast.mock.calls.length).toBeGreaterThan(1);
+      expect(JSON.stringify(state.toast.mock.calls)).toContain("Computer ");
+      expect(JSON.stringify(state.toast.mock.calls)).not.toContain("Real name");
+    } finally {
+      __resetClientSettingsPersistenceForTests();
+    }
   });
 
   it("keeps a single-target failure specific to that environment", async () => {

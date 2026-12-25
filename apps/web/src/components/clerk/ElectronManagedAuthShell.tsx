@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 
 import { ManagedRelayAuthProvider } from "../../cloud/managedAuth";
 import { clerkAppearance } from "./clerkAppearance";
+import { ClerkLoadRetry } from "./ClerkLoadRetry";
 
 const nativePasskeys = createPasskeys({ mode: "native" });
 
@@ -55,6 +56,7 @@ export default function ElectronManagedAuthShell({
       publishableKey={publishableKey}
       passkeys={disabledElectronPasskeys}
     >
+      <ClerkLoadRetry publishableKey={publishableKey} />
       <ManagedRelayAuthProvider>{children}</ManagedRelayAuthProvider>
     </ClerkProvider>
   );

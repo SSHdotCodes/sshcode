@@ -272,7 +272,7 @@ it.effect(
       for (const id of ["due-healthy", "due-huge", "due-second", "stuck-valid", "stuck-huge"]) {
         const row = byId.get(id);
         assert.equal(row?.last_run_status, "failed");
-        assert.equal(row?.last_run_error, "The message failed to dispatch.");
+        assert.equal(row?.last_run_error, "Could not send the message.");
         assert.equal(row?.run_count, 1);
       }
       assert.isAbove(Date.parse(byId.get("stuck-valid")?.next_run_at ?? ""), Date.parse(now));

@@ -1020,7 +1020,7 @@ describe("prepareTurnAttachments", () => {
     mocks.upload.mockResolvedValue({ status: 500, body: "failed", headers: {} });
 
     await expect(prepareTurnAttachments({ environmentId, attachments: [file] })).rejects.toThrow(
-      "Attachment upload failed (500).",
+      "The computer did not take the file (error 500). Try again.",
     );
     expect(removeCallsFor(MINTED_ID)).toBe(1);
   });
@@ -1036,7 +1036,7 @@ describe("prepareTurnAttachments", () => {
 
     await expect(
       prepareTurnAttachments({ environmentId, attachments: [previouslyUploaded, file] }),
-    ).rejects.toThrow("Attachment upload failed (500).");
+    ).rejects.toThrow("The computer did not take the file (error 500). Try again.");
 
     expect(removeCallsFor("pending-existing-pdf")).toBe(0);
   });

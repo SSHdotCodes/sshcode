@@ -7,6 +7,7 @@ import {
   type ModelComparison,
   type ThreadId,
 } from "@t3tools/contracts";
+import { comparisonMemberStatus } from "@t3tools/client-runtime/state/model-comparison";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { AppText as Text } from "../../components/AppText";
 import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
@@ -67,10 +68,6 @@ export function ComparisonMembers({
           const instanceLabel = provider
             ? resolveProviderInstanceDisplayName(provider)
             : member?.modelSelection.instanceId;
-          const attention =
-            member?.hasPendingApprovals ||
-            member?.hasPendingUserInput ||
-            member?.pendingSubagentRequest;
           return (
             <Pressable
               key={id}
@@ -84,7 +81,7 @@ export function ComparisonMembers({
               </Text>
               <Text className="text-xs text-foreground-muted">
                 {instanceLabel ? `${instanceLabel} · ` : ""}
-                {attention ? "Needs you" : (member?.runtime?.status ?? "Ready")}
+                {member ? comparisonMemberStatus(member) : "Ready"}
               </Text>
             </Pressable>
           );

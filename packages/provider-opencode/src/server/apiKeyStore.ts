@@ -36,7 +36,7 @@ export const openCodeApiKeyStoreId = Effect.fn("openCodeApiKeyStoreId")(function
         (cause) =>
           new OpenCodeRuntimeError({
             operation: "apiKeyStoreId",
-            detail: "Could not identify the OpenCode server credential store.",
+            detail: "The saved OpenCode keys could not be found.",
             cause,
           }),
       ),
@@ -51,7 +51,8 @@ export const openCodeApiKeyStoreId = Effect.fn("openCodeApiKeyStoreId")(function
   ) {
     return yield* new OpenCodeRuntimeError({
       operation: "apiKeyStoreId",
-      detail: "OpenCode is using a credential override that cannot be replaced persistently.",
+      detail:
+        "OpenCode takes this key from its environment, so it cannot be replaced here. Change it there.",
     });
   }
   const path = yield* Path.Path;

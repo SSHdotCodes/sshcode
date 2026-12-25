@@ -277,12 +277,6 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
         // boundary first sorts the message bodies into a temporary B-tree.
         let after = firstRowId - 1;
         while (after < lastRowId) {
-          // Worker reads already return to the event loop. Only a synchronous
-          // fallback (including non-WAL stores) needs a yield between pages.
-          let inline = true;
-          queueMicrotask(() => {
-            inline = false;
-          });
           const rows = yield* sql
             .unsafe<{
               readonly cursor: number;
@@ -328,7 +322,6 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
               });
             }
           }
-          if (inline) yield* Effect.yieldNow;
         }
       }
     }).pipe(
@@ -462,10 +455,7 @@ const resolveOpenCodeDataDirs = Effect.fn("resolveOpenCodeDataDirs")(function* (
 
 export type OpenCodeUsageReaderEnv = FileSystem.FileSystem | Path.Path;
 
-const inFlightOpenCodeRefreshes = new Map<
-  string,
-  Deferred.Deferred<OpenCodeUsageReadResult>
->();
+const inFlightOpenCodeRefreshes = new Map<string, Deferred.Deferred<OpenCodeUsageReadResult>>();
 
 const runSingleFlightOpenCodeRead = (dir: string, sinceMs: number) =>
   Effect.uninterruptibleMask((restore) =>

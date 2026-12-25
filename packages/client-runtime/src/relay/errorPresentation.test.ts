@@ -17,7 +17,7 @@ describe("relayProtectedErrorMessage", () => {
     });
 
     expect(relayProtectedErrorMessage(error)).toBe(
-      `Relay rejected the DPoP proof. ${DPOP_UNKNOWN_HINT}`,
+      `T3 Connect did not accept this device's sign-in. ${DPOP_UNKNOWN_HINT}`,
     );
   });
 
@@ -41,7 +41,7 @@ describe("relayProtectedErrorMessage", () => {
     });
 
     expect(relayProtectedErrorMessage(error)).toBe(
-      `Relay rejected the DPoP proof. ${DPOP_RETRY_HINT}`,
+      `T3 Connect did not accept this device's sign-in. ${DPOP_RETRY_HINT}`,
     );
   });
 
@@ -52,6 +52,8 @@ describe("relayProtectedErrorMessage", () => {
       traceId: "trace-1",
     });
 
-    expect(relayProtectedErrorMessage(error)).toBe("Relay rejected the cloud session token.");
+    expect(relayProtectedErrorMessage(error)).toBe(
+      "Your T3 Connect sign-in is no longer valid. Sign in again.",
+    );
   });
 });

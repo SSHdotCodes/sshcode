@@ -7,18 +7,21 @@ import {
   ThreadId,
   type OrchestrationProjectShell,
   type OrchestrationV2ShellStreamItem,
+  type OrchestrationV2SubscribeShellInput,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import { v2ThreadShell } from "../../../packages/client-runtime/src/state/orchestrationV2TestFixtures.ts";
 import * as EventLogCompaction from "./orchestration-v2/EventLogCompaction.ts";
+import { ProjectionStoreReadError } from "./orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
 import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
@@ -42,6 +45,7 @@ const makeServer = Effect.gen(function* () {
   const updates = yield* PubSub.unbounded();
   const rows = new Map<ThreadId, OrchestrationV2ThreadShell>();
   const reads: string[] = [];
+  const damaged = new Set<ThreadId>();
   let setReads = 0;
   let version = 0;
 
@@ -58,8 +62,12 @@ const makeServer = Effect.gen(function* () {
         });
       }),
     getThreadShell: (threadId: ThreadId) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         reads.push(threadId);
+        if (damaged.has(threadId))
+          yield* Schema.decodeUnknownEffect(Schema.Literal("known"))("of-2027").pipe(
+            Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })),
+          );
         return rows.get(threadId) ?? null;
       }),
   } as unknown as ThreadManagement.ThreadManagementService["Service"];
@@ -88,9 +96,25 @@ const makeServer = Effect.gen(function* () {
       yield* store.publishCommitted(events);
     });
 
-  /** Connects a client, and returns once its live tail runs. */
-  const connect = Effect.gen(function* () {
-    const stream = yield* subscribeOrchestrationV2Shell({}).pipe(
+  /** Leaves a chat's row as deleting it does: marked, with the deletion as its newest event. */
+  const remove = (name: string, state: "archived" | "deleted") =>
+    Effect.gen(function* () {
+      const threadId = chat(name);
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_threads (
+          thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+          created_at, updated_at, archived_at, deleted_at, payload_json
+        ) VALUES (
+          ${threadId}, 'project:a', ${name}, 'codex', 'full-access', 'default', ${NOW}, ${NOW},
+          ${state === "archived" ? NOW : null}, ${state === "deleted" ? NOW : null}, '{}'
+        )
+      `;
+      return yield* insertEvent("thread", threadId, `thread.${state}`);
+    });
+
+  /** Opens a client's subscription, and returns what gives its next chunk. */
+  const subscribe = Effect.fnUntraced(function* (input: OrchestrationV2SubscribeShellInput) {
+    const stream = yield* subscribeOrchestrationV2Shell(input).pipe(
       Effect.provideService(ThreadManagement.ThreadManagementService, threadManagement),
       Effect.provideService(ProjectStore.ProjectStoreV2, {
         listShells: () => Effect.succeed([]),
@@ -120,6 +144,12 @@ const makeServer = Effect.gen(function* () {
         return yield* Fiber.join(pending);
       },
     ).pipe(Effect.orDie);
+    return next;
+  });
+
+  /** Connects a client, and returns once its live tail runs. */
+  const connect = Effect.gen(function* () {
+    const next = yield* subscribe({});
     assert.equal((yield* next)[0]?.kind, "snapshot");
     yield* insertEvent("project", `project:start:${version}`, "project.deleted");
     const [started] = yield* next;
@@ -127,7 +157,7 @@ const makeServer = Effect.gen(function* () {
     return next;
   });
 
-  return { change, connect, rows, reads, setReads: () => setReads };
+  return { change, connect, remove, subscribe, rows, reads, damaged, setReads: () => setReads };
 });
 
 const titles = (items: ReadonlyArray<OrchestrationV2ShellStreamItem>) =>
@@ -145,6 +175,19 @@ it.effect("reads a changed row once and gives every client the same one", () =>
     // The same object, so its size and its JSON are worked out once too.
     assert.strictEqual(onPhone[0], inWindow[0]);
     assert.deepEqual(server.reads, [chat("a")]);
+  }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
+
+it.effect("a chat that cannot be read costs the live list only that chat", () =>
+  Effect.gen(function* () {
+    const server = yield* makeServer;
+    const window = yield* server.connect;
+    server.damaged.add(chat("damaged"));
+    yield* server.change("damaged");
+    yield* TestClock.adjust("1 second");
+    yield* server.change("damaged", "a");
+    assert.deepEqual(titles(yield* window), [server.rows.get(chat("a"))!.title]);
+    assert.include(server.reads, chat("damaged"));
   }).pipe(Effect.scoped, Effect.provide(TestLayer)),
 );
 
@@ -234,5 +277,41 @@ it.effect("goes back to single reads when most running chats are long", () =>
     }
     assert.equal(server.setReads(), 1);
     assert.lengthOf(server.reads, 15);
+  }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
+
+it.effect("a client that was away too long for a replay still hears which chats were deleted", () =>
+  Effect.gen(function* () {
+    const server = yield* makeServer;
+    const seen = yield* server.remove("deleted before", "deleted");
+    const gone = yield* server.remove("deleted", "deleted");
+    yield* server.remove("archived", "archived");
+    // The events in between are gone, as after two days.
+    const cursor = yield* EventLogCompaction.EventLogCursor;
+    yield* cursor.save({ retainedFrom: gone + 1 });
+
+    const items = yield* yield* server.subscribe({
+      afterSequence: seen,
+      requestCompletionMarker: true,
+    });
+    // Before the list: what is not newer than a client's list does not count for it.
+    assert.deepEqual(
+      items.map((item) => item.kind),
+      ["thread.removed", "snapshot", "synchronized"],
+    );
+    assert.deepEqual(items[0], {
+      kind: "thread.removed",
+      sequence: gone,
+      location: "active",
+      threadId: chat("deleted"),
+      deleted: true,
+    });
+
+    // One without a list has nothing left of them.
+    const fresh = yield* yield* server.subscribe({ requestCompletionMarker: true });
+    assert.deepEqual(
+      fresh.map((item) => item.kind),
+      ["snapshot", "synchronized"],
+    );
   }).pipe(Effect.scoped, Effect.provide(TestLayer)),
 );

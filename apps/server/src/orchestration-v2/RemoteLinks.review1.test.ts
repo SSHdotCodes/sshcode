@@ -15,7 +15,6 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -537,13 +536,11 @@ describe("L5 & L4+L5 independent security & correctness review (failing reproduc
           }).pipe(Effect.provideService(ServerSecretStore.ServerSecretStore, secrets.service));
 
           const pair = makeInMemoryWirePair();
-          const wireIds = yield* Queue.unbounded<string>();
+          const wireIds: Array<string> = [];
           pair.b.socket.onMessage((data) => {
             if (typeof data !== "string") return;
             const parsed = JSON.parse(data) as { readonly t?: string; readonly id?: string };
-            if (parsed.t === "msg" && parsed.id) {
-              Queue.offerUnsafe(wireIds, parsed.id);
-            }
+            if (parsed.t === "msg" && parsed.id) wireIds.push(parsed.id);
           });
 
           const linkId = CommandId.make("0b7f3c1e-4d2a-4f6b-9c8d-1a2b3c4d5e6f");
@@ -552,6 +549,16 @@ describe("L5 & L4+L5 independent security & correctness review (failing reproduc
             socket: pair.a.socket,
             initialState: "active",
           });
+          // Messages wait until the other computer has said hello.
+          yield* pair.b.socket.send(
+            JSON.stringify({
+              t: "hello",
+              proto: "sshcode-link",
+              versions: [1],
+              caps: [],
+              build: "test",
+            }),
+          );
 
           const transport = RemoteLinkRuntime.makeRuntimeTransport({
             runtime,
@@ -563,13 +570,13 @@ describe("L5 & L4+L5 independent security & correctness review (failing reproduc
             text: "Do this once",
             sentAt,
           };
-          yield* transport.send({ linkId, frame: stableFrame });
-          yield* transport.send({ linkId, frame: stableFrame });
-
-          const id1 = yield* Queue.take(wireIds);
-          const id2 = yield* Queue.take(wireIds);
-          assert.equal(id1, stableFrame.id);
-          assert.equal(id2, stableFrame.id);
+          yield* transport
+            .send({ linkId, frame: stableFrame })
+            .pipe(
+              Effect.andThen(Effect.sleep("5 millis")),
+              Effect.repeat({ until: () => wireIds.length >= 2 }),
+            );
+          assert.deepEqual([...new Set(wireIds)], [stableFrame.id]);
         }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, linksOn))),
       ),
   );
@@ -695,8 +702,14 @@ describe("L5 & L4+L5 independent security & correctness review (failing reproduc
 
               yield* Effect.gen(function* () {
                 const orchestrator = yield* Orchestrator.OrchestratorV2;
-                const shell = yield* orchestrator.getThreadShell(ids.a);
-                const link = shell?.threadLinks?.find((entry) => entry.id === invitedLinkId);
+                // Ended from a queue right after the start, so a quick first read can still be ahead.
+                const link = yield* orchestrator.getThreadShell(ids.a).pipe(
+                  Effect.map((shell) =>
+                    shell?.threadLinks?.find((entry) => entry.id === invitedLinkId),
+                  ),
+                  Effect.tap(() => Effect.sleep("5 millis")),
+                  Effect.repeat({ until: (entry) => entry?.remote?.state === "ended", times: 600 }),
+                );
                 assert.equal(link?.remote?.state, "ended");
                 assert.equal(link?.remote?.endedReason, "encryption");
               }).pipe(Effect.provide(layer2));

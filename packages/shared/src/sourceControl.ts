@@ -144,9 +144,23 @@ export function isSshRemoteUrl(remoteUrl: string): boolean {
   return SCP_SSH_REMOTE_PATTERN.test(trimmed) || trimmed.toLowerCase().startsWith("ssh://");
 }
 
+/** Second names the big hosts take SSH under, for networks that block its usual port. */
+const SSH_ONLY_HOSTS: Readonly<Record<string, string>> = {
+  "ssh.github.com": "github.com",
+  "altssh.gitlab.com": "gitlab.com",
+  "altssh.bitbucket.org": "bitbucket.org",
+};
+/** `Host github.com-work` in `~/.ssh/config`: how one computer uses two accounts of a host. */
+const SSH_ACCOUNT_ALIAS = /^(github\.com|gitlab\.com|bitbucket\.org|codeberg\.org)[-_][^.]+$/u;
+
+/** The host whose pages and API belong to the lowercase host an SSH remote names. */
+export function webHostOfSshRemote(host: string): string {
+  return SSH_ONLY_HOSTS[host] ?? SSH_ACCOUNT_ALIAS.exec(host)?.[1] ?? host;
+}
+
 /**
  * Extracts the normalized host used for provider detection. SCP-style and SSH remotes return the
- * hostname only, while other URL schemes retain explicit ports for non-default web endpoints.
+ * web hostname only, while other URL schemes retain explicit ports for non-default web endpoints.
  */
 function parseRemoteHost(remoteUrl: string): string | null {
   const trimmed = remoteUrl.trim();
@@ -156,12 +170,14 @@ function parseRemoteHost(remoteUrl: string): string | null {
 
   const scpMatch = SCP_SSH_REMOTE_PATTERN.exec(trimmed);
   if (scpMatch?.[1]) {
-    return scpMatch[1].toLowerCase();
+    return webHostOfSshRemote(scpMatch[1].toLowerCase());
   }
 
   try {
     const url = new URL(trimmed);
-    return (url.protocol === "ssh:" ? url.hostname : url.host).toLowerCase();
+    return url.protocol === "ssh:"
+      ? webHostOfSshRemote(url.hostname.toLowerCase())
+      : url.host.toLowerCase();
   } catch {
     return null;
   }
@@ -244,22 +260,19 @@ export function detectSourceControlProviderFromRemoteUrl(
   }
 
   if (isGitHubHost(hostname)) {
+    const isGitHubDotCom = hostname === "github.com";
     return {
       kind: SourceControlProviderKind.make("github"),
-      name: hostname === "github.com" ? "GitHub" : "GitHub Self-Hosted",
+      name: isGitHubDotCom ? "GitHub" : "GitHub Self-Hosted",
       baseUrl: toBaseUrl(host),
     };
   }
 
   if (isGitLabHost(hostname)) {
-    const webHost = hostname === "altssh.gitlab.com" ? "gitlab.com" : host;
     return {
       kind: SourceControlProviderKind.make("gitlab"),
-      name:
-        hostname === "gitlab.com" || hostname === "altssh.gitlab.com"
-          ? "GitLab"
-          : "GitLab Self-Hosted",
-      baseUrl: toBaseUrl(webHost),
+      name: hostname === "gitlab.com" ? "GitLab" : "GitLab Self-Hosted",
+      baseUrl: toBaseUrl(host),
     };
   }
 

@@ -19,6 +19,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as T3ProjectFileLoader from "./T3ProjectFileLoader.ts";
@@ -84,6 +85,10 @@ const ICON_SOURCE_FILES = [
   "src/root.tsx",
   "src/index.html",
 ] as const;
+
+// A page declares its icon near the top. A generated report can be hundreds of megabytes,
+// and searching all of it would stop the server meanwhile.
+const ICON_SOURCE_MAX_BYTES = 1024 * 1024;
 
 // Matches <link ...> tags or object-like icon metadata where rel/href can appear in any order.
 // The tag pattern is anchored on `<link`, so it only starts at real candidates. Object metadata
@@ -238,7 +243,11 @@ export const make = Effect.gen(function* () {
             }),
         ),
       );
-    const source = yield* optionOnNotFound(fileSystem.readFileString(sourcePath.absolutePath)).pipe(
+    const source = yield* optionOnNotFound(
+      fileSystem
+        .stream(sourcePath.absolutePath, { bytesToRead: ICON_SOURCE_MAX_BYTES })
+        .pipe(Stream.decodeText, Stream.mkString),
+    ).pipe(
       Effect.mapError(
         (cause) =>
           new ProjectFaviconResolutionError({

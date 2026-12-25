@@ -21,6 +21,7 @@ const NameSearchPosition = Schema.Struct({
   score: Schema.Int,
   literal: Schema.optionalKey(Schema.Boolean),
   matchStrength: Schema.optionalKey(Schema.Int),
+  closeness: Schema.optionalKey(Schema.Int),
   archived: Schema.Int,
   updatedAt: Schema.String.check(Schema.isMaxLength(32)),
   threadId: ThreadId,
@@ -62,8 +63,16 @@ export const OrchestrationThreadSearchMatch = Schema.Struct({
   about: Schema.optionalKey(Schema.Boolean),
   /** All query terms appear in the title or chat messages, including typing prefixes. */
   literal: Schema.optionalKey(Schema.Boolean),
-  /** Keyword hits start at one, plus any title strength. Semantic-only hits have zero. */
+  /**
+   * Keyword hits start at one, plus any title strength and how well the words belong together.
+   * Zero means the words alone say little: `closeness` orders those.
+   */
   matchStrength: Schema.optionalKey(Schema.Int),
+  /**
+   * For hits of strength zero, across computers. Above zero, how close the meaning is; zero, all
+   * words are somewhere in a large chat; below zero, how many of the words are missing.
+   */
+  closeness: Schema.optionalKey(Schema.Int),
 });
 export type OrchestrationThreadSearchMatch = typeof OrchestrationThreadSearchMatch.Type;
 

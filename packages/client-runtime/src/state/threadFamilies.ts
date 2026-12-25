@@ -4,6 +4,7 @@ import {
   isHelperThreadId,
   isLiveSubagentShell,
   type OrchestrationV2ShellSnapshot,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadFamily,
   type OrchestrationV2ThreadShell,
   ThreadId,
@@ -35,9 +36,10 @@ import {
 /**
  * The whole family of a thread, that thread with only the parents above it, or what a view of it
  * starts with: the parents, its working subagents, the newest finished ones and the others' ids.
+ * Or no rows but the thread's own records of every finished subagent (`finished`).
  * Of every family together: when each subagent ran in the last day, or each project's newest rows.
  */
-const FamilyPart = Schema.Literals(["all", "parents", "newest", "day", "projects"]);
+const FamilyPart = Schema.Literals(["all", "parents", "newest", "finished", "day", "projects"]);
 export type FamilyPart = typeof FamilyPart.Type;
 const FamilyKeyJson = Schema.fromJsonString(
   Schema.Tuple([EnvironmentId, Schema.NullOr(ThreadId), FamilyPart]),
@@ -48,6 +50,7 @@ const encodeFamilyKey = Schema.encodeSync(FamilyKeyJson);
 const EMPTY_FAMILY: OrchestrationV2ThreadFamily = { snapshotSequence: 0, threads: [] };
 const EMPTY_MOUNTS: ReadonlyMap<string, number> = new Map();
 const NO_THREAD_IDS: ReadonlyArray<ThreadId> = [];
+const NO_SUBAGENTS: ReadonlyArray<OrchestrationV2Subagent> = [];
 const AUTOMATIC_RETRY_DELAYS = ["1 second", "3 seconds", "10 seconds"] as const;
 // Generation 0 is the cached shell from before this session's first authoritative snapshot. A read
 // for it would be thrown away once that snapshot lands, so it waits instead.
@@ -258,7 +261,12 @@ export function createThreadFamilyAtoms<R, ER, E>(
                   ? { newestOfProjects: true }
                   : {}),
             }
-          : { threadId: input.threadId, ...(input.part === "newest" ? { newest: true } : {}) },
+          : {
+              threadId: input.threadId,
+              ...(input.part === "newest" || input.part === "finished"
+                ? { [input.part]: true }
+                : {}),
+            },
       );
       const snapshot = currentShell ? Option.getOrNull(currentShell.snapshot) : null;
       const family = yield* input.part === "parents" && input.threadId !== null
@@ -578,6 +586,21 @@ export function createThreadFamilyAtoms<R, ER, E>(
     }).pipe(Atom.withLabel(`environment-thread-older-finished:${key}`));
   });
 
+  const finishedSubagentsAtom = Atom.family((key: string) => {
+    const [environmentId] = decodeFamilyKey(key);
+    return Atom.make((get): ReadonlyArray<OrchestrationV2Subagent> => {
+      const family: OrchestrationV2ThreadFamily | null = Option.getOrNull(
+        AsyncResult.value(get(familyAtom(key))),
+      );
+      const subagents = family?.finishedSubagents;
+      if (family === null || subagents === undefined) return NO_SUBAGENTS;
+      const removedAt = get(removedAtAtom(environmentId));
+      const gone = ({ childThreadId }: OrchestrationV2Subagent) =>
+        childThreadId !== null && (removedAt?.get(childThreadId) ?? -1) >= family.snapshotSequence;
+      return subagents.some(gone) ? subagents.filter((subagent) => !gone(subagent)) : subagents;
+    }).pipe(Atom.withLabel(`environment-thread-finished-subagents:${key}`));
+  });
+
   return {
     /** The shell snapshot plus the rows of every mounted family. */
     snapshotAtom,
@@ -597,6 +620,12 @@ export function createThreadFamilyAtoms<R, ER, E>(
     /** Finished subagents of a chat that its `newest` part only names. */
     olderFinishedIdsAtom: (environmentId: EnvironmentId, threadId: ThreadId) =>
       olderFinishedIdsAtom(familyKey(environmentId, threadId, "newest")),
+    /**
+     * A chat's own records of all its finished subagents, also on another computer: the chat
+     * itself comes with only the ones of its newest turns. Empty from servers that lack the read.
+     */
+    finishedSubagentsAtom: (environmentId: EnvironmentId, threadId: ThreadId) =>
+      finishedSubagentsAtom(familyKey(environmentId, threadId, "finished")),
     mount,
     refresh,
   };

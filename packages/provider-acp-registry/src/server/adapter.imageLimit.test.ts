@@ -38,7 +38,7 @@ const imageLimit = {
     'API error occurred: Status 400. Body: {"object":"error","message":"Total number of images exceeds the maximum allowed of 8.","code":"3051","raw_status_code":400}',
 };
 const failureSummary =
-  "This chat exceeds Mistral’s 8-image limit, so remove images or start a new chat before retrying.";
+  "This chat exceeds Mistral’s 8-image limit, so remove images or start a new chat, then try again.";
 const attemptedRecoverySummary =
   "SSHCode couldn’t recover from Mistral’s 8-image limit, so start a new chat with fewer images.";
 const notice = "Mistral’s 8-image limit was reached. Continued with text history.";

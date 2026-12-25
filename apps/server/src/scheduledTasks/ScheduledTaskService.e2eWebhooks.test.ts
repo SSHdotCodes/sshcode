@@ -10,6 +10,7 @@ import {
   ScheduledTaskUpsertInput,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -126,12 +127,18 @@ const withE7bService = <A, E>(
     readonly sql: SqlClient.SqlClient;
     readonly setRequire: (mode: RequireMode) => Effect.Effect<void>;
     readonly state: ScheduledTaskState.ScheduledTaskState["Service"];
+    readonly poll: Effect.Effect<void>;
+    /** The next server on the same files, once it looked at what the last one left. */
+    readonly restart: Effect.Effect<ScheduledTaskService.ScheduledTaskService["Service"]>;
   }) => Effect.Effect<A, E, never>,
   options: {
     readonly require?: RequireMode;
     readonly gate?: Deferred.Deferred<void>;
     readonly onDeliveriesDrained?: Deferred.Deferred<void>;
+    readonly onDeliveryAppended?: Effect.Effect<void>;
     readonly launch?: ThreadLaunchService.ThreadLaunchService["Service"]["launch"];
+    /** Where the first server is killed while it saves a delivery. */
+    readonly killed?: { readonly at: "before" | "after"; readonly there: Deferred.Deferred<void> };
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -146,18 +153,35 @@ const withE7bService = <A, E>(
         ));
     const state = yield* ScheduledTaskState.ScheduledTaskState;
     const drained = options.onDeliveriesDrained;
+    const polls: Effect.Effect<void>[] = [];
+    let starts = 0;
     const layerDependencies = Layer.mergeAll(
       Layer.succeed(ScheduledTaskState.ScheduledTaskState, {
         ...state,
         update: (f) => {
           let removedLast = false;
+          const { killed } = options;
+          if (killed !== undefined && starts === 1)
+            return Effect.gen(function* () {
+              const before = yield* state.read;
+              if (f(before).deliveries.length <= before.deliveries.length)
+                return yield* state.update(f);
+              if (killed.at === "after") yield* state.update(f);
+              yield* Deferred.succeed(killed.there, undefined);
+              return yield* Effect.never;
+            });
+          let appended = false;
           return state
             .update((previous) => {
               const next = f(previous);
+              appended = next.deliveries.length > previous.deliveries.length;
               removedLast = previous.deliveries.length > 0 && next.deliveries.length === 0;
               return next;
             })
             .pipe(
+              Effect.tap(() =>
+                appended && options.onDeliveryAppended ? options.onDeliveryAppended : Effect.void,
+              ),
               Effect.tap(() =>
                 removedLast && drained ? Deferred.succeed(drained, undefined) : Effect.void,
               ),
@@ -166,7 +190,12 @@ const withE7bService = <A, E>(
       }),
       NodePlatformCrypto.layer,
       Layer.mock(Scheduler.Scheduler)({
-        register: () => Effect.void,
+        register: <E, R>(_name: string, poll: Effect.Effect<void, E, R>) =>
+          Effect.contextWith((context: Context.Context<R>) =>
+            Effect.sync(() => {
+              polls.push(poll.pipe(Effect.ignore, Effect.provideContext(context)));
+            }),
+          ),
       }),
       Layer.mock(E2eDeviceStore.E2eDeviceStore)({
         requireState: Ref.get(requireRef),
@@ -175,19 +204,27 @@ const withE7bService = <A, E>(
       Layer.mock(ThreadManagementService.ThreadManagementService)({}),
       Layer.mock(SecretRequests.SecretRequests)({}),
     );
-    return yield* Effect.gen(function* () {
-      const service = yield* ScheduledTaskService.ScheduledTaskService;
-      const sql = yield* SqlClient.SqlClient;
-      const state = yield* ScheduledTaskState.ScheduledTaskState;
-      return yield* body({
-        service,
-        launches,
-        sql,
-        state,
-        setRequire: (mode) => Ref.set(requireRef, mode),
-      });
-    }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(layerDependencies))));
+    const sql = yield* SqlClient.SqlClient;
+    const start = Effect.suspend(() => {
+      starts += 1;
+      return Layer.build(ScheduledTaskService.layer.pipe(Layer.provide(layerDependencies)));
+    }).pipe(Effect.map(Context.get(ScheduledTaskService.ScheduledTaskService)));
+    const context = yield* Effect.context<Effect.Services<typeof start>>();
+    return yield* body({
+      service: yield* start,
+      launches,
+      sql,
+      state,
+      poll: Effect.suspend(() => polls.at(-1)!),
+      setRequire: (mode) => Ref.set(requireRef, mode),
+      restart: start.pipe(
+        Effect.tap(() => polls.at(-1)!),
+        Effect.provideContext(context),
+        Effect.orDie,
+      ),
+    });
   }).pipe(
+    Effect.scoped,
     Effect.provide(Layer.mergeAll(SqlitePersistence.layerMemory, ScheduledTaskStateTest.layer)),
   );
 
@@ -593,6 +630,79 @@ describe("E7b webhooks negative tests", () => {
                 return { threadId: ThreadId.make("thread-ok"), resumed: false } as never;
               }),
           },
+        );
+      }),
+  );
+
+  it.effect.each(["before", "after"] as const)(
+    "a kill %s a signed delivery is saved loses it as little as it runs it twice",
+    (at) =>
+      Effect.gen(function* () {
+        const there = yield* Deferred.make<void>();
+        yield* withE7bService(
+          ({ service, launches, restart }) =>
+            Effect.gen(function* () {
+              const { task } = yield* service.upsert(
+                yield* webhookTaskInput({ schedule: signedSchedule() }),
+              );
+              yield* service.triggerWebhook(requestFor(task)).pipe(Effect.forkDetach);
+              yield* Deferred.await(there);
+              const next = yield* restart;
+              // The sender never got an answer, so it sends the request again.
+              const retry = yield* next.triggerWebhook(requestFor(task));
+              assert.equal(retry._tag, "accepted");
+              yield* Queue.take(launches).pipe(Effect.timeout("1 second"), TestClock.withLive);
+              yield* next.triggerWebhook(requestFor(task));
+              for (let i = 0; i < 100; i++) yield* Effect.yieldNow;
+              assert.equal(yield* Queue.size(launches), 0);
+            }).pipe(Effect.orDie),
+          { killed: { at, there } },
+        );
+      }),
+  );
+
+  it.effect(
+    "recovery poll during a failing sig claim never runs a signed delivery that is rolled back",
+    () =>
+      Effect.gen(function* () {
+        let triggerPoll: Effect.Effect<void> = Effect.void;
+        let fired = false;
+        yield* withE7bService(
+          ({ service, launches, sql, poll }) =>
+            Effect.gen(function* () {
+              const { task } = yield* service.upsert(
+                yield* webhookTaskInput({ schedule: signedSchedule() }),
+              );
+              triggerPoll = Effect.suspend(() => {
+                if (fired) return Effect.void;
+                fired = true;
+                return Effect.forkDetach(poll).pipe(
+                  Effect.andThen(Effect.yieldNow),
+                  Effect.andThen(Effect.yieldNow),
+                );
+              });
+              // Force the sig claim insert to fail once after durableState.update succeeds.
+              yield* sql`
+                CREATE TRIGGER fail_sig_claim
+                BEFORE INSERT ON scheduled_task_webhook_relay_deliveries
+                BEGIN
+                  SELECT RAISE(ABORT, 'simulated claim write failure');
+                END
+              `;
+              const failed = yield* service.triggerWebhook(requestFor(task)).pipe(Effect.result);
+              assert.equal(failed._tag, "Failure");
+              yield* sql`DROP TRIGGER fail_sig_claim`;
+              // The rolled-back delivery must NOT have been launched by the concurrent poll.
+              for (let i = 0; i < 50; i++) yield* Effect.yieldNow;
+              assert.equal(yield* Queue.size(launches), 0);
+              // Sender retries once the claim store recovers: it runs exactly once.
+              const retry = yield* service.triggerWebhook(requestFor(task));
+              assert.equal(retry._tag, "accepted");
+              yield* Queue.take(launches).pipe(Effect.timeout("1 second"), TestClock.withLive);
+              for (let i = 0; i < 50; i++) yield* Effect.yieldNow;
+              assert.equal(yield* Queue.size(launches), 0);
+            }).pipe(Effect.orDie),
+          { onDeliveryAppended: Effect.suspend(() => triggerPoll) },
         );
       }),
   );

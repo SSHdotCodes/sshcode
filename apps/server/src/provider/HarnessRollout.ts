@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import * as NodeTimersPromises from "node:timers/promises";
 import {
   providerSourceChecks,
   type ProviderSourceCheck,
@@ -9,13 +10,28 @@ import {
 } from "@t3tools/provider-core/server/maintenance";
 import { object } from "./NativePreferences.ts";
 
-/** Thrown when staging hits a transient lock or busy condition and should retry later without recording a failure. */
+/**
+ * Thrown when staging hits a transient lock or busy condition, or the server stops, and should retry
+ * later without recording a failure.
+ */
 export class HarnessUpdateDeferredError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "HarnessUpdateDeferredError";
   }
 }
+/**
+ * A step ran out of time. That says how busy the computer is, not that the release is bad, so the
+ * release is tried again later.
+ */
+export class HarnessTimeoutError extends Error {
+  constructor(message = "It took too long.") {
+    super(message);
+    this.name = "HarnessTimeoutError";
+  }
+}
+/** Long enough for a small folder. The server that is stopping must not wait for a large one. */
+const STOPPED_CLEANUP_MS = 1000;
 
 type Phase = "checking" | "updated" | "undone" | "restored" | "failed" | "blocked";
 export interface RecordOfUpdate {
@@ -26,7 +42,12 @@ export interface RecordOfUpdate {
   readonly to: string;
   readonly before: string;
   readonly backup?: string;
+  /** The release itself was never found bad: the download failed or a step took too long. */
   readonly retryFetch?: true;
+  /** Not the first such failure of this release. */
+  readonly again?: true;
+  /** An Undo that is still being checked. */
+  readonly undo?: true;
   readonly sourceChecks?: ReadonlyArray<ProviderSourceCheck>;
   readonly sourceRefused?: true;
   /** Why a failed, restored or blocked update stopped, short enough for a status row. */
@@ -47,6 +68,10 @@ export function sourceCheckLabel(record: RecordOfUpdate) {
 }
 
 const REASON_MAX = 240;
+const TOO_SLOW = "it took too long and is tried again later";
+const CUT = "it was cut off and is tried again later";
+/** For a version that is already switched on. Going back, or giving up on it, costs more than waiting. */
+const CHECK_MS = 7 * 60_000;
 /** One printable line from a thrown error, for the record and the status row. */
 export function failureReason(error: unknown): string | undefined {
   const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
@@ -191,7 +216,15 @@ async function keepPrevious(entry: string, old: string, before: string) {
   check((await NodeFSP.readlink(old)) === target);
   return backup;
 }
-async function restore(inst: ProviderInstallation, rec: RecordOfUpdate, undo: boolean) {
+const within = (ms: number, stop: AbortSignal | undefined) =>
+  AbortSignal.any([AbortSignal.timeout(ms), ...(stop ? [stop] : [])]);
+async function restore(
+  inst: ProviderInstallation,
+  { undo, ...rec }: RecordOfUpdate,
+  stop: AbortSignal | undefined,
+  /** Retries this release later instead of refusing it: untouched or only timed out. */
+  retry?: { readonly reason?: string; readonly again?: boolean },
+) {
   const prior = previous(inst, rec.id);
   const now = await selected(inst.entry);
   // A process can die after rename has consumed the backup but before
@@ -203,11 +236,18 @@ async function restore(inst: ProviderInstallation, rec: RecordOfUpdate, undo: bo
     await NodeFSP.rename(prior, inst.entry);
   }
   check((await stamp(inst.entry)) === (now === rec.before ? rec.before : backup));
-  await inst.check(inst.entry, rec.from, AbortSignal.timeout(65000));
-  await inst.restorePreferences?.(AbortSignal.timeout(15000));
-  const next = {
+  await inst.check(inst.entry, rec.from, within(CHECK_MS, stop));
+  await inst.restorePreferences?.(within(15000, stop));
+  const next: RecordOfUpdate = {
     ...rec,
-    phase: undo ? ("undone" as const) : ("restored" as const),
+    ...(retry
+      ? {
+          phase: "failed",
+          retryFetch: true,
+          ...(retry.again ? { again: true } : {}),
+          ...(retry.reason ? { reason: retry.reason } : {}),
+        }
+      : { phase: undo ? "undone" : "restored" }),
     at: new Date().toISOString(),
   };
   await save(inst, next);
@@ -217,34 +257,81 @@ export function skipRelease(record: RecordOfUpdate | undefined, next: string, no
   if (!record) return false;
   if (record.phase === "blocked" || record.phase === "checking") return true;
   if (record.to !== next || record.phase === "updated") return false;
-  // Give a failed download one more chance on a later pass. A failed
-  // startup or a deliberate Undo never causes an automatic reinstall.
-  return !(record.retryFetch && now - Date.parse(record.at) >= 30 * 60_000);
+  // Try a failed download, or one that took too long, again on a later pass: once soon, then once
+  // a day. A failed startup or a deliberate Undo never causes an automatic reinstall.
+  const wait = (record.again ? 24 * 60 : 30) * 60_000;
+  return !(record.retryFetch && now - Date.parse(record.at) >= wait);
 }
-export async function undoUpdate(inst: ProviderInstallation, receipt: string) {
+/** Cut by `stop`, the switch stays recorded and `recoverUpdate` finishes its check. */
+export async function undoUpdate(inst: ProviderInstallation, receipt: string, stop?: AbortSignal) {
   await anchor(inst);
   const rec = await lastUpdate(inst);
   check(
     rec && rec.phase === "updated" && receipt === rec.id && (await stamp(inst.entry)) === rec.after,
   );
   // Record intent before switching so a restart finishes verification.
-  const pending = { ...rec, phase: "checking" as const };
+  const pending = { ...rec, phase: "checking" as const, undo: true as const };
   await save(inst, pending);
-  return restore(inst, pending, true);
+  return restore(inst, pending, stop);
 }
-export async function recoverUpdate(inst: ProviderInstallation) {
+/**
+ * Finishes a switch whose check was cut, by a stop or a crash. One that could be neither kept nor put
+ * back is looked at again as well: both checks can fail because the computer was busy.
+ */
+export async function recoverUpdate(inst: ProviderInstallation, stop?: AbortSignal) {
   const rec = await lastUpdate(inst);
-  if (rec?.phase !== "checking") return rec;
+  if (rec?.phase !== "checking" && rec?.phase !== "blocked") return rec;
   await anchor(inst);
-  return restore(inst, rec, false);
+  const now = await selected(inst.entry);
+  // Installed by hand since. That is what the person wants: nothing to finish, nothing to put back.
+  if (now && rec.after && now !== rec.before && now !== rec.backup && now !== rec.after) {
+    await NodeFSP.unlink(filename(inst));
+    return;
+  }
+  try {
+    return await settle(inst, rec, stop);
+  } catch (error) {
+    if (rec.phase === "checking" || stop?.aborted) throw error;
+    return rec;
+  }
 }
+async function settle(
+  inst: ProviderInstallation,
+  rec: RecordOfUpdate,
+  stop: AbortSignal | undefined,
+) {
+  // The release had passed its checks when it was switched on. Going back would refuse it for good.
+  if (!rec.undo && rec.after && (await selected(inst.entry)) === rec.after) {
+    try {
+      await inst.check(inst.entry, rec.to, within(CHECK_MS, stop));
+      const done = { ...rec, phase: "updated" as const, at: new Date().toISOString() };
+      await save(inst, done);
+      return done;
+    } catch (error) {
+      if (stop?.aborted) throw error;
+    }
+  }
+  // Going back uses up the kept link. Still there next to the old version, there was no switch.
+  const untouched =
+    !rec.undo &&
+    (await selected(inst.entry)) === rec.before &&
+    (await selected(previous(inst, rec.id))) !== "";
+  const slow = rec.phase === "blocked" && rec.reason === TOO_SLOW;
+  return restore(inst, rec, stop, untouched ? { reason: CUT } : slow ? {} : undefined);
+}
+/**
+ * `stop` ends it at once when the server stops: a release that is not switched on yet leaves no trace,
+ * one that is keeps its record for `recoverUpdate`.
+ */
 export async function installRelease(
   inst: ProviderInstallation,
   from: string,
   to: string,
   runPointer: () => Promise<void>,
-  signal: AbortSignal,
+  limit: AbortSignal,
+  stop?: AbortSignal,
 ) {
+  const signal = stop ? AbortSignal.any([limit, stop]) : limit;
   check(versionFormat.test(from) && versionFormat.test(to) && from !== to);
   await anchor(inst);
   const last = await lastUpdate(inst);
@@ -270,7 +357,9 @@ export async function installRelease(
     rec = { ...rec, sourceChecks: [...proof] };
   };
   let verifying = false;
-  let committed = false,
+  let saved = false,
+    committed = false,
+    passed = false,
     fetching = false;
   try {
     if (inst.stage) {
@@ -295,6 +384,7 @@ export async function installRelease(
     check((await stamp(inst.entry)) === before);
     rec = { ...rec, backup: await keepPrevious(inst.entry, old, before) };
     await save(inst, rec);
+    saved = true;
     check((await stamp(inst.entry)) === before);
     if (inst.stage) await NodeFSP.rename(link, inst.entry);
     else {
@@ -311,35 +401,60 @@ export async function installRelease(
     await inst.restorePreferences?.(signal);
     signal.throwIfAborted();
     check((await stamp(inst.entry)) === after);
+    passed = true;
     const done = { ...rec, phase: "updated" as const, at: new Date().toISOString() };
     await save(inst, done);
     return done;
   } catch (error) {
-    if (error instanceof HarnessUpdateDeferredError && !committed && (await selected(inst.entry)) === before) {
-      if (inst.stage) await NodeFSP.rm(folder, { force: true, recursive: true }).catch(() => {});
+    // Only this note didn't fit on the disk. `recoverUpdate` writes it later.
+    if (passed) throw error;
+    const deferred = stop?.aborted
+      ? new HarnessUpdateDeferredError("SSHCode stopped. The update starts again afterwards.")
+      : error instanceof HarnessUpdateDeferredError
+        ? error
+        : undefined;
+    if (deferred && committed) throw deferred;
+    if (deferred && (await selected(inst.entry)) === before) {
       await NodeFSP.unlink(link).catch(() => {});
-      await NodeFSP.unlink(old).catch(() => {});
-      throw error;
+      // Once the checking record is on disk, keeping the backup tells recovery no switch ran.
+      if (!saved) await NodeFSP.unlink(old).catch(() => {});
+      if (inst.stage) {
+        // Under this name the retention pass finishes what is left of it.
+        const doomed = NodePath.join(inst.root, ".removing-" + id);
+        await NodeFSP.rename(folder, doomed).catch(() => {});
+        const removed = NodeFSP.rm(doomed, { force: true, recursive: true }).catch(() => {});
+        await (stop?.aborted
+          ? Promise.race([
+              removed,
+              NodeTimersPromises.setTimeout(STOPPED_CLEANUP_MS, undefined, { ref: false }),
+            ])
+          : removed);
+      }
+      throw deferred;
     }
-    const reason = failureReason(error);
+    const slow = limit.aborted || error instanceof HarnessTimeoutError;
+    const reason = slow ? TOO_SLOW : failureReason(error);
     if (reason) rec = { ...rec, reason };
     if (!committed && (await selected(inst.entry)) === before) {
       if (inst.stage) await NodeFSP.rm(folder, { force: true, recursive: true }).catch(() => {});
       await NodeFSP.unlink(link).catch(() => {});
       await NodeFSP.unlink(old).catch(() => {});
+      const untested = fetching || slow || inst.retryLater?.(error) === true;
       const unchanged = {
         ...rec,
         phase: "failed" as const,
         at: new Date().toISOString(),
         ...(verifying && inst.sourceChecks ? { sourceRefused: true as const } : {}),
-        ...(fetching && last?.to !== to ? { retryFetch: true as const } : {}),
+        ...(untested ? { retryFetch: true as const } : {}),
+        ...(untested && last?.to === to ? { again: true as const } : {}),
       };
       await save(inst, unchanged);
       return unchanged;
     }
     try {
-      return await restore(inst, rec, false);
-    } catch {
+      return await restore(inst, rec, stop, slow ? { again: last?.to === to } : undefined);
+    } catch (cause) {
+      if (stop?.aborted) throw cause;
       const blocked = { ...rec, phase: "blocked" as const, at: new Date().toISOString() };
       await save(inst, blocked);
       return blocked;

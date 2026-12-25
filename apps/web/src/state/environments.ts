@@ -19,7 +19,7 @@ import {
 } from "./presentation";
 import { primaryEnvironmentIdAtom, primaryEnvironmentPendingAtom } from "./primaryEnvironment";
 import { relayEnvironmentDiscovery } from "./relay";
-import { usePreparedConnection } from "./session";
+import { usePreparedConnection, usePreparedHttpBaseUrl } from "./session";
 import { useEnvironmentQuery } from "./query";
 
 export interface EnvironmentPresentation extends BaseEnvironmentPresentation {
@@ -65,6 +65,12 @@ export function useEnvironments() {
   };
 }
 
+/** Whether the list of computers is known, without following what any of them is doing. */
+export function useEnvironmentsReady(): boolean {
+  const catalog = useEnvironmentQuery(environmentCatalog.catalogAtom);
+  return catalog.data?.isReady === true || catalog.error !== null;
+}
+
 export function usePrimaryEnvironmentId(): EnvironmentId | null {
   return useAtomValue(primaryEnvironmentIdAtom);
 }
@@ -96,8 +102,7 @@ export function usePrimaryEnvironment(): EnvironmentPresentation | null {
 }
 
 export function useEnvironmentHttpBaseUrl(environmentId: EnvironmentId | null): string | null {
-  const prepared = usePreparedConnection(environmentId);
-  return Option.isSome(prepared) ? prepared.value.httpBaseUrl : null;
+  return usePreparedHttpBaseUrl(environmentId);
 }
 
 /** The environment's real address, for what users see and identity keys (§8.4). */

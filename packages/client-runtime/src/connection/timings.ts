@@ -51,8 +51,9 @@ export interface ConnectionTimingsShape {
    */
   readonly redialAfterMs?: number;
   /**
-   * While waiting to retry, ask every direct address this often, without credentials, whether the
-   * computer is back, and retry as soon as one says so. T3 Connect keeps to the retry waits.
+   * While waiting to retry, or beside a try that hears nothing (`redialAfterMs`), ask every direct
+   * address this often, without credentials, whether the computer is back, and dial as soon as one
+   * says so. T3 Connect keeps to the retry waits.
    */
   readonly lookAgainAfterMs?: number;
   /** Optional acknowledgment deadline for replayable sends; other RPCs are unchanged. */
@@ -71,7 +72,8 @@ export const DEFAULT_CONNECTION_TIMINGS: ConnectionTimingsShape = {
 /**
  * For a phone on cellular. A 20-second stall no longer drops a socket that is
  * still delivering, and a link that keeps failing is retried at least every
- * 30 seconds while the app is open rather than after up to 5 minutes.
+ * 30 seconds while the app is open rather than after up to 5 minutes. A computer
+ * that was asleep is found within seconds of waking (`lookAgainAfterMs`).
  */
 export const MOBILE_CONNECTION_TIMINGS: ConnectionTimingsShape = {
   pingTimeout: "40 seconds",
@@ -80,6 +82,7 @@ export const MOBILE_CONNECTION_TIMINGS: ConnectionTimingsShape = {
   quickProbeTimeout: "8 seconds",
   connectRequestTimeoutMs: 20_000,
   retryMaxDelayMs: 30_000,
+  lookAgainAfterMs: 5_000,
   routeFallbackDelayMs: 500,
   commandAckTimeout: "30 seconds",
 };

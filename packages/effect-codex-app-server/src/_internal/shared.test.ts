@@ -149,3 +149,68 @@ it.effect("retains the full notification payload decode cause chain", () =>
     assert.isTrue(Schema.isSchemaError(error.cause.cause));
   }),
 );
+
+const TurnFinished = Schema.Struct({
+  turn: Schema.Struct({
+    id: Schema.String,
+    status: Schema.Literals(["completed", "failed"]),
+    items: Schema.Array(
+      Schema.Union([
+        Schema.Struct({
+          type: Schema.Literal("answer"),
+          text: Schema.String,
+          note: Schema.optional(Schema.Literals(["short", "long"])),
+          source: Schema.optional(Schema.Struct({ kind: Schema.Literals(["file"]) })),
+        }),
+        Schema.Struct({ type: Schema.Literal("command"), command: Schema.String }),
+      ]),
+    ),
+  }),
+});
+const decodeTurnFinished = (items: ReadonlyArray<unknown>, status = "completed") =>
+  Shared.decodeNotificationPayload("turn/completed", TurnFinished, {
+    turn: { id: "turn-1", status, items },
+  }).pipe(Effect.map(({ turn }) => turn.items));
+
+it.effect("a notification keeps what it can read when Codex adds something new to it", () =>
+  Effect.gen(function* () {
+    const answer = { type: "answer", text: "Done." } as const;
+    const command = { type: "command", command: "ls" } as const;
+    assert.deepEqual(yield* decodeTurnFinished([{ ...answer, note: "medium" }]), [answer]);
+    // `kind` must be there, so what holds it goes.
+    assert.deepEqual(yield* decodeTurnFinished([{ ...answer, source: { kind: "web" } }]), [answer]);
+    assert.deepEqual(
+      yield* decodeTurnFinished([{ type: "picture" }, { type: "sound" }, command, { type: "map" }]),
+      [command],
+    );
+    assert.deepEqual(yield* decodeTurnFinished([{ type: "answer" }, command]), [command]);
+    // Without a status it can read, the message says nothing it may act on.
+    const error = yield* decodeTurnFinished([answer], "paused").pipe(Effect.flip);
+    assert.equal(error.operation, "decode-notification-payload");
+  }),
+);
+
+const Listing = Schema.Struct({
+  data: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      reads: Schema.optional(Schema.Array(Schema.Literals(["text", "image"]))),
+    }),
+  ),
+  account: Schema.optional(Schema.Struct({ type: Schema.Literals(["apiKey"]) })),
+});
+
+it.effect("a list from Codex survives an entry with something new in it", () =>
+  Effect.gen(function* () {
+    const answer = { data: [{ id: "a", reads: ["text", "video"] }, { id: "b" }, { name: "c" }] };
+    assert.deepEqual(yield* Shared.decodeResponsePayload("model/list", Listing, answer), {
+      data: [{ id: "a", reads: ["text"] }, { id: "b" }],
+    });
+    // Without its account an answer would say that nobody is signed in.
+    const error = yield* Shared.decodeResponsePayload("account/read", Listing, {
+      data: [],
+      account: { type: "cloud" },
+    }).pipe(Effect.flip);
+    assert.equal(error.operation, "decode-payload");
+  }),
+);

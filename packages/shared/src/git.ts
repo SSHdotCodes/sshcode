@@ -9,7 +9,7 @@ import type {
 } from "@t3tools/contracts";
 import * as Arr from "effect/Array";
 import * as Result from "effect/Result";
-import { detectSourceControlProviderFromRemoteUrl } from "./sourceControl.ts";
+import { detectSourceControlProviderFromRemoteUrl, webHostOfSshRemote } from "./sourceControl.ts";
 
 export const WORKTREE_BRANCH_PREFIX = "t3";
 // Canonical form is `t3/<8 hex>`. `t3-<8 hex>` is the fallback when a plain `sshcode`
@@ -175,9 +175,10 @@ function azureDevOpsRepositoryKey(host: string, segments: ReadonlyArray<string>)
     : `${organization}.visualstudio.com/${project}/_git/${repository}`;
 }
 
-function repositoryKeyForRemote(host: string, segments: ReadonlyArray<string>): string {
-  const webHost = host === "altssh.gitlab.com" ? "gitlab.com" : host;
-  return azureDevOpsRepositoryKey(host, segments) ?? `${webHost}/${segments.join("/")}`;
+function repositoryKeyForSshRemote(host: string, segments: ReadonlyArray<string>): string {
+  return (
+    azureDevOpsRepositoryKey(host, segments) ?? `${webHostOfSshRemote(host)}/${segments.join("/")}`
+  );
 }
 
 /**
@@ -195,7 +196,9 @@ export function normalizeGitRemoteUrl(value: string): string {
       const url = new URL(normalized);
       const repositorySegments = url.pathname.split("/").filter((segment) => segment.length > 0);
       if (url.hostname && repositorySegments.length > 1) {
-        return repositoryKeyForRemote(url.hostname, repositorySegments);
+        return url.protocol === "ssh:"
+          ? repositoryKeyForSshRemote(url.hostname, repositorySegments)
+          : `${url.hostname}/${repositorySegments.join("/")}`;
       }
     } catch {
       // Keep handling URL-shaped fallbacks below.
@@ -208,7 +211,7 @@ export function normalizeGitRemoteUrl(value: string): string {
   const scpHost = scpStyleHostAndPath?.[1];
   const scpPath = scpStyleHostAndPath?.[2];
   if (scpHost && scpPath) {
-    return repositoryKeyForRemote(scpHost, scpPath.split("/"));
+    return repositoryKeyForSshRemote(scpHost, scpPath.split("/"));
   }
 
   // Fallback keys reach clients too. Keep the SSH login, hostname and repository path.

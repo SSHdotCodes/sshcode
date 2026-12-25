@@ -172,6 +172,50 @@ it.effect("keeps directed notes for a follow-up with handoffs off", () =>
   }).pipe(Effect.provide(fixture)),
 );
 
+it.effect("a note that went out with a prompt the agent never read is owed again", () =>
+  Effect.gen(function* () {
+    const board = yield* TeamBoard.TeamBoard;
+    yield* board.updateTeam(team);
+    const ask = (text: string) =>
+      board.access(sol.threadId, { post: { kind: "question", to: neon.name, text } });
+    yield* ask("First question");
+    const receipt = board.reserveNotices(neon.threadId, neon.runId)!;
+    expect(receipt.text).toContain("First question");
+    yield* receipt.finish(true);
+    yield* ask("Second question");
+    yield* receipt.takeBack;
+    yield* board.endRun(neon);
+    const next = { ...neon, runId: RunId.make("review1-after-drop") };
+    yield* board.updateTeam({ ...team, members: [sol, next] });
+    // The second question came inside the first one's batch window.
+    yield* TestClock.adjust("2 minutes");
+    yield* board.tick;
+    let told = "";
+    for (;;) {
+      const owed = board.reserveNotices(next.threadId, next.runId);
+      if (owed === undefined) break;
+      told += `${owed.text}\n`;
+      yield* owed.finish(true);
+    }
+    expect(told).toMatch(/First question[^]*Second question/u);
+    expect(told.match(/First question/gu)).toHaveLength(1);
+  }).pipe(Effect.provide(plain)),
+);
+
+it.effect("a note taken back before its prompt was accepted stays owed", () =>
+  Effect.gen(function* () {
+    const board = yield* TeamBoard.TeamBoard;
+    yield* board.updateTeam(team);
+    yield* board.access(sol.threadId, {
+      post: { kind: "question", to: neon.name, text: "Early question" },
+    });
+    const receipt = board.reserveNotices(neon.threadId, neon.runId)!;
+    yield* receipt.takeBack;
+    yield* receipt.finish(true);
+    expect(board.reserveNotices(neon.threadId, neon.runId)?.text).toContain("Early question");
+  }).pipe(Effect.provide(plain)),
+);
+
 it.effect("carries only the newest three notes, including a person note sent while idle", () =>
   Effect.gen(function* () {
     const board = yield* TeamBoard.TeamBoard;

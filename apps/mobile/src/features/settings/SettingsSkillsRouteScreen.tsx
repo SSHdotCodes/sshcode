@@ -60,7 +60,11 @@ export function SettingsSkillsRouteScreen(_props: StaticScreenProps<undefined>) 
     const title = "Remove skill?";
     const message = `Remove ${skill.name} from the shared library?`;
     const go = () => {
-      void command({ type: "remove", name: skill.name });
+      void command({
+        type: "remove",
+        name: skill.name,
+        directoryName: skill.directoryName,
+      });
     };
     if (Platform.OS === "ios") {
       Alert.alert(title, message, [
@@ -133,7 +137,13 @@ export function SettingsSkillsRouteScreen(_props: StaticScreenProps<undefined>) 
                         style={{ minHeight: 44, minWidth: 44, justifyContent: "center" }}
                         accessibilityRole="button"
                         disabled={busy}
-                        onPress={() => void command({ type: "update", name: skill.name })}
+                        onPress={() =>
+                          void command({
+                            type: "update",
+                            name: skill.name,
+                            directoryName: skill.directoryName,
+                          })
+                        }
                       >
                         <Text className="text-sm text-foreground">Update</Text>
                       </Pressable>

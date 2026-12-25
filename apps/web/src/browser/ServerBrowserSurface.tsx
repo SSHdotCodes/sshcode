@@ -9,6 +9,7 @@ import {
   type PreviewStreamControl,
   type PreviewStreamDownload,
   type PreviewStreamFileChooser,
+  renewPreviewStreamFileUrl,
   uploadPreviewStreamFiles,
   type PreviewStreamInput,
   type PreviewStreamMouseButton,
@@ -39,8 +40,13 @@ import { CommandBlock } from "~/components/CommandBlock";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { toastManager } from "~/components/ui/toast";
+import { ignoreSecondClick } from "~/lib/secondClick";
 import { cn } from "~/lib/utils";
-import { refreshPreviewStreamAccess, usePreviewStreamAccess } from "~/state/previewStream";
+import {
+  mintPreviewStreamAccess,
+  refreshPreviewStreamAccess,
+  usePreviewStreamAccess,
+} from "~/state/previewStream";
 import { observeResize } from "~/lib/observeResize";
 
 /** Chrome-row controls for a server tab; commands require current ownership. */
@@ -125,18 +131,27 @@ async function copyPageText(text: string) {
 }
 
 /** The download happens on the environment; this hands the finished file to this device. */
-function offerDownload(download: PreviewStreamDownload) {
+function offerDownload(
+  environmentId: EnvironmentId,
+  download: PreviewStreamDownload,
+  failed = false,
+) {
+  const save = async () => {
+    const access = await mintPreviewStreamAccess(environmentId);
+    const anchor = document.createElement("a");
+    anchor.href = renewPreviewStreamFileUrl(download.url, access);
+    anchor.download = download.fileName;
+    anchor.click();
+  };
   const id = toastManager.add({
-    type: "info",
-    title: `Downloaded ${download.fileName}`,
+    type: failed ? "error" : "info",
+    title: failed ? `Could not save ${download.fileName}` : `Downloaded ${download.fileName}`,
+    description: failed ? "The computer could not be reached." : undefined,
     actionProps: {
-      children: "Save",
+      children: failed ? "Try again" : "Save",
       onClick: () => {
         toastManager.close(id);
-        const anchor = document.createElement("a");
-        anchor.href = download.url;
-        anchor.download = download.fileName;
-        anchor.click();
+        void save().catch(() => offerDownload(environmentId, download, true));
       },
     },
   });
@@ -177,6 +192,8 @@ export function ServerBrowserSurface(props: {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const keySentRef = useRef(false);
+  /** Keys the page was told are down and not yet that they are up. */
+  const heldKeysRef = useRef(new Map<string, { key: string; code: string; keyCode: number }>());
   const clientRef = useRef<PreviewStreamClient | null>(null);
   const viewportRef = useRef<PreviewStreamViewport | null>(null);
   const sizeRef = useRef<{ width: number; height: number } | null>(null);
@@ -191,7 +208,12 @@ export function ServerBrowserSurface(props: {
     const chooser = fileChooser;
     if (!chooser) return;
     setFileChooser(null);
-    void uploadPreviewStreamFiles(chooser, files).catch((cause: unknown) =>
+    const upload = async () => {
+      const access = await mintPreviewStreamAccess(environmentId);
+      const uploadUrl = renewPreviewStreamFileUrl(chooser.uploadUrl, access);
+      await uploadPreviewStreamFiles({ ...chooser, uploadUrl }, files);
+    };
+    void upload().catch((cause: unknown) =>
       toastManager.add({
         type: "error",
         title: "Could not send the files to the page",
@@ -200,7 +222,10 @@ export function ServerBrowserSurface(props: {
     );
   };
   const unauthorizedRef = useRef(0);
-  const [accessDenied, setAccessDenied] = useState(false);
+  // The access that kept being refused. A new connection to the environment brings new access,
+  // so a panel refused during an outage connects again on its own.
+  const [refusedAccess, setRefusedAccess] = useState<typeof access>(null);
+  const accessDenied = access !== null && access === refusedAccess;
   const [hostSetup, setHostSetup] = useState<PreviewStreamHostSetup | null>(null);
   const pendingMoveRef = useRef<MouseInput | null>(null);
   const pendingWheelRef = useRef<WheelInput | null>(null);
@@ -413,7 +438,7 @@ export function ServerBrowserSurface(props: {
           if (placed) setAgentCursor(placed);
         },
         onClipboard: (text) => void copyPageText(text),
-        onDownload: offerDownload,
+        onDownload: (download) => offerDownload(environmentId, download),
         onPopup: popupOpened,
         onFileChooser: setFileChooser,
         onViewport: (viewport) => {
@@ -451,7 +476,8 @@ export function ServerBrowserSurface(props: {
           const refusals = ++unauthorizedRef.current;
           if (refusals >= MAX_UNAUTHORIZED_REFUSALS) {
             inputRef.current?.blur();
-            setAccessDenied(true);
+            unauthorizedRef.current = 0;
+            setRefusedAccess(access);
             return;
           }
           refreshTimer = setTimeout(
@@ -469,6 +495,9 @@ export function ServerBrowserSurface(props: {
       if (clientRef.current === client) clientRef.current = null;
       controlRef.current = null;
       setControl(null);
+      // A picker is offered to one connection only; the next one gets its own offer.
+      setFileChooser(null);
+      setAgentCursor(null);
       controlChanged(null);
       clearInput();
     };
@@ -668,6 +697,13 @@ export function ServerBrowserSurface(props: {
     send({ type: "key", action: "up", ...key, modifiers: 0 });
   };
 
+  /** The page keeps a key pressed until it hears the release, which goes elsewhere from here on. */
+  const releaseHeldKeys = () => {
+    for (const key of heldKeysRef.current.values())
+      send({ type: "key", action: "up", ...key, modifiers: 0 });
+    heldKeysRef.current.clear();
+  };
+
   const handleKey = (action: "down" | "up", event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (controlRef.current?.controller !== "you") return;
     keySentRef.current = false;
@@ -700,13 +736,19 @@ export function ServerBrowserSurface(props: {
         : event.key === "Enter"
           ? "\r"
           : undefined;
+    const key = { key: event.key, code: event.code, keyCode: event.keyCode };
+    if (action === "down") heldKeysRef.current.set(event.code || event.key, key);
+    else {
+      heldKeysRef.current.delete(event.code || event.key);
+      // macOS never says that a key pressed together with Cmd was let go of.
+      if (event.key === "Meta") releaseHeldKeys();
+    }
     send({
       type: "key",
       action,
-      key: event.key,
-      code: event.code,
-      keyCode: event.keyCode,
+      ...key,
       ...(action === "down" && text !== undefined ? { text } : {}),
+      ...(event.repeat ? { repeat: true } : {}),
       modifiers: previewStreamModifiers(event),
     });
     // Some Android keyboards edit the textarea even when keydown is prevented.
@@ -794,6 +836,7 @@ export function ServerBrowserSurface(props: {
           defaultValue={INPUT_SENTINEL}
           // The caret must sit after the sentinel for a deletion to have something to delete.
           onFocus={(event) => resetInput(event.currentTarget)}
+          onBlur={releaseHeldKeys}
           className="sr-only top-0 left-0 text-base"
           onKeyDown={(event) => handleKey("down", event)}
           onKeyUp={(event) => handleKey("up", event)}
@@ -859,7 +902,7 @@ export function ServerBrowserSurface(props: {
                     onChange={(event) => setPromptText(event.target.value)}
                   />
                 ) : null}
-                <div className="flex justify-end gap-2">
+                <div className="flex justify-end gap-2" onClickCapture={ignoreSecondClick}>
                   <Button
                     variant="outline"
                     size="sm"
@@ -908,8 +951,7 @@ export function ServerBrowserSurface(props: {
             variant="outline"
             size="sm"
             onClick={() => {
-              unauthorizedRef.current = 0;
-              setAccessDenied(false);
+              setRefusedAccess(null);
               refreshPreviewStreamAccess(environmentId);
             }}
           >

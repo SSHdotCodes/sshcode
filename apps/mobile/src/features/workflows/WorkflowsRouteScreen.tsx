@@ -1,9 +1,5 @@
-import {
-  agentChatTarget,
-  layoutWorkflow,
-  rollupWorkflowRun,
-  validateWorkflow,
-} from "@t3tools/shared/workflows";
+import { agentChatTarget } from "@t3tools/client-runtime/workflow-run";
+import { layoutWorkflow, rollupWorkflowRun, validateWorkflow } from "@t3tools/shared/workflows";
 import { useAtomValue } from "@effect/atom-react";
 import {
   StackActions,
@@ -39,6 +35,7 @@ import { uuidv4 } from "../../lib/uuid";
 import { useEnvironmentServerConfig } from "../../state/entities";
 import { useWorkflowRunTitle } from "./useWorkflowRunTitle";
 import { useEnvironmentQuery } from "../../state/query";
+import { sendOnce } from "../../state/sendOnce";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { useWorkspaceState } from "../../state/workspace";
@@ -282,10 +279,11 @@ function WorkflowEditor({
         return;
       }
       if (!(await save())) return;
-      const result = await start({
-        environmentId,
-        input: { workflowId: draft.id, task: task.trim() },
-      });
+      const input = { workflowId: draft.id, task: task.trim() };
+      // Pressed again after no answer it is the same run, not a second team on the same task.
+      const result = await sendOnce(["workflow", environmentId, input], (startKey) =>
+        start({ environmentId, input: { ...input, startKey } }),
+      );
       if (result._tag === "Success") {
         setSheet(null);
         navigation.dispatch(

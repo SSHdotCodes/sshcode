@@ -7,6 +7,7 @@ import {
   RuntimeRequestId,
   ThreadId,
   type OrchestrationV2ShellSnapshot,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadFamily,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
@@ -774,6 +775,55 @@ describe("createThreadFamilyAtoms", () => {
       expect(ids()).toEqual([lead.id, newest.id]);
       release();
       expect(ids()).toEqual([lead.id]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("reads a lead's records of all its finished subagents, without their rows", () =>
+    Effect.gen(function* () {
+      const { runtime, replies, requests } = yield* makeFamilyRuntime(true);
+      const lead = row("lead", "Lead", undefined, "lead");
+      const shell = (removedAt: ReadonlyMap<ThreadId, number>) =>
+        AsyncResult.success<EnvironmentShellState>({
+          ...EMPTY_SHELL_STATE,
+          status: "live",
+          generation: 1,
+          removedAt,
+          snapshot: Option.some({
+            schemaVersion: 1,
+            snapshotSequence: 10,
+            idleAppOwnedSubagentsOmitted: true,
+            projects: [],
+            threads: [lead],
+            archivedThreads: [],
+          } as OrchestrationV2ShellSnapshot),
+        });
+      const source = Atom.make(shell(new Map()));
+      const families = createThreadFamilyAtoms(runtime, () => source);
+      const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (reg) =>
+        Effect.sync(() => reg.dispose()),
+      );
+      const finished = families.finishedSubagentsAtom(TARGET.environmentId, lead.id);
+      registry.mount(finished);
+      expect(registry.get(finished)).toEqual([]);
+      const record = (child: string) =>
+        ({ id: `task:${child}`, childThreadId: ThreadId.make(child) }) as OrchestrationV2Subagent;
+      yield* Queue.offer(
+        replies,
+        Effect.succeed({
+          snapshotSequence: 10,
+          threads: [],
+          finishedSubagents: [record("here"), record("on tower")],
+        }),
+      );
+      yield* AtomRegistry.getResult(
+        registry,
+        families.familyAtom(TARGET.environmentId, lead.id, "finished"),
+        { suspendOnWaiting: true },
+      );
+      expect(requests).toEqual([{ threadId: lead.id, finished: true }]);
+      expect(registry.get(finished)).toEqual([record("here"), record("on tower")]);
+      registry.set(source, shell(new Map([[ThreadId.make("here"), 11]])));
+      expect(registry.get(finished)).toEqual([record("on tower")]);
     }).pipe(Effect.scoped),
   );
 

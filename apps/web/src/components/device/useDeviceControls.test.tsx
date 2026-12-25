@@ -81,21 +81,23 @@ it("serializes rapid actions and retains confirmed settings while pending or aft
   await mount();
   const response = deferred();
   action.mockReturnValueOnce(response.promise);
-  let pending!: Promise<void>;
+  let pending!: Promise<unknown>;
   await act(async () => {
     pending = controls.act({ type: "setAppearance", value: "dark" });
-    await controls.act({ type: "setAppearance", value: "light" });
+    expect(await controls.act({ type: "setAppearance", value: "light" })).toBe(false);
   });
   expect(action).toHaveBeenCalledOnce();
   expect(controls.disabled).toBe(true);
   expect(controls.detail?.settings.appearance).toBe("light");
   await act(async () => {
     response.resolve(snapshot("dark"));
-    await pending;
+    expect(await pending).toBe(true);
   });
   expect(controls.detail?.settings.appearance).toBe("dark");
   action.mockResolvedValueOnce({ _tag: "Failure", cause: "offline" });
-  await act(async () => controls.act({ type: "setAppearance", value: "light" }));
+  await act(async () => {
+    expect(await controls.act({ type: "setAppearance", value: "light" })).toBe(false);
+  });
   expect(controls.detail?.settings.appearance).toBe("dark");
   expect(controls.error).toBe("Device action failed");
   expect(controls.disabled).toBe(false);
@@ -105,7 +107,7 @@ it("serializes host actions across hide/reopen and discards detached results", a
   await mount();
   const response = deferred();
   action.mockReturnValueOnce(response.promise);
-  let pending!: Promise<void>;
+  let pending!: Promise<unknown>;
   await act(async () => {
     pending = controls.act({ type: "setAppearance", value: "dark" });
   });
@@ -139,7 +141,7 @@ it("keeps actions disabled when settings cannot be confirmed after a detached co
   await mount();
   const response = deferred();
   action.mockReturnValueOnce(response.promise);
-  let pending!: Promise<void>;
+  let pending!: Promise<unknown>;
   await act(async () => {
     pending = controls.act({ type: "setAppearance", value: "dark" });
   });
@@ -230,3 +232,18 @@ it.each(["hidden", "access renewed"] as const)(
     expect(controls.foregroundApp?.id).toBe("current.live.app");
   },
 );
+
+it("says whether the device did it", async () => {
+  await mount();
+  action.mockResolvedValueOnce({ _tag: "Failure", cause: "refused" });
+  let done: boolean | undefined;
+  await act(async () => {
+    done = await controls.act({ type: "openUrl", url: "myapp://" });
+  });
+  expect(done).toBe(false);
+  action.mockResolvedValueOnce(snapshot("light"));
+  await act(async () => {
+    done = await controls.act({ type: "openUrl", url: "myapp://order" });
+  });
+  expect(done).toBe(true);
+});

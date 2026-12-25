@@ -213,11 +213,14 @@ it("copies the /ws RPC composition token for token, except the declared differen
       "canManageApiKeys(session,httpRequestProvenance(request))",
       "context.trustedOwnerPhone===false?false:canManageApiKeys(session,httpRequestProvenance(outer),{encrypted:true})",
     ],
+    // An encrypted socket's session alone allows large uploads.
+    [
+      "serverScope,isDirectNetworkRequest(request),yield*Effect.scope)",
+      "serverScope,undefined,yield*Effect.scope)",
+    ],
     // §5.4: plain JSON; compression and framing live in the record layer.
     ["withChunkedMessages(request,requestUrl.value)", "inner"],
     ["ownerRpcSerializationLayerFor(requestUrl.value)", "layerSharedUpdatesJson"],
-    // Encrypted sessions carry large files on every route without a directNetwork flag.
-    ["serverScope,isDirectNetworkRequest(request))", "serverScope)"],
   ];
   let ws = composition(read("../ws.ts"), "return yield* Effect.acquireUseRelease");
   for (const [from, to] of DIFFERENCES) {

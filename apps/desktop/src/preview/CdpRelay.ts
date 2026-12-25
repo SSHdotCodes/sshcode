@@ -27,6 +27,7 @@ export interface CdpRelayTarget {
    * Playwright reads the file where it asked for it.
    */
   readonly setDownloadDirectory: (directory: string | null) => void;
+  readonly cancelDownload: (guid: unknown) => void;
 }
 
 export interface CdpRelayConnection {
@@ -81,7 +82,6 @@ const ACKNOWLEDGED = new Set([
   "Target.setDiscoverTargets",
   "Browser.grantPermissions",
   "Browser.resetPermissions",
-  "Browser.cancelDownload",
 ]);
 
 export function createCdpRelayConnection(
@@ -145,6 +145,9 @@ export function createCdpRelayConnection(
         const { browserContextId: _ignored, ...params } = command.params ?? {};
         return target.send("Browser.setDownloadBehavior", params, undefined);
       }
+      case "Browser.cancelDownload":
+        target.cancelDownload(command.params?.["guid"]);
+        return {};
       case "Browser.getVersion":
         return {
           protocolVersion: "1.3",

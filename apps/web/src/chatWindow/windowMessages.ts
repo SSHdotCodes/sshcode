@@ -12,6 +12,7 @@ export type WindowMessage =
       readonly environmentId: string;
       readonly threadId: string;
       readonly focused: boolean;
+      readonly place: { readonly left: number; readonly top: number };
     }
   | { readonly type: "chat-popup-gone"; readonly name: string }
   | { readonly type: "chat-popup-who" }

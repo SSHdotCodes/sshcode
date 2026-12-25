@@ -47,7 +47,7 @@ function recoveryHint(error: RelayProtectedError): string {
     case "RelayEnvironmentLinkProofInvalidError":
       return "Check this machine's date and time, update SSHCode, then restart it.";
     default:
-      return "Retry when the relay is available. If this continues, include the trace ID when reporting it.";
+      return "Try again when T3 Connect is available. If this goes on, include the trace ID when you report it.";
   }
 }
 

@@ -17,11 +17,14 @@ import { Atom, AsyncResult } from "effect/reactivity";
 import * as Option from "effect/Option";
 
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { requestConfirmDialog } from "../../confirmDialog";
 import { serverEnvironment } from "../../state/server";
+import { useOwnerActionsRefused } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { ApiKeyExpiryPicker } from "../chat/ApiKeyExpiryPicker";
 import { Button } from "../ui/button";
 import { useNowMinuteMs } from "../../hooks/useNowMinute";
+import { usePrivateComputers } from "../../hooks/usePrivacyMode";
 import { DefaultKeys, ProjectActivity } from "./DefaultKeys";
 import {
   Dialog,
@@ -214,7 +217,7 @@ export function ApiKeysSettings({
       ),
     [registry, connectedEnvironments],
   );
-  const hosts = useAtomValue(queries);
+  const hosts = usePrivateComputers(useAtomValue(queries));
   const grouped = new Map<
     string,
     { item: ApiKeyMetadata; environmentId: EnvironmentId; label: string }
@@ -298,15 +301,11 @@ export function ApiKeysSettings({
       {hosts
         .filter((h) => h.failed)
         .map((h) => (
-          <SettingsRow
+          <UnreadKeysRow
             key={h.environmentId}
-            title={`Keys on ${h.label} are unavailable`}
-            description="Use a direct owner connection to manage these keys."
-            control={
-              <Button size="sm" variant="outline" onClick={h.refresh}>
-                Retry
-              </Button>
-            }
+            environmentId={h.environmentId}
+            label={h.label}
+            retry={h.refresh}
           />
         ))}
       {target?.data && canAdd ? (
@@ -351,6 +350,28 @@ export function ApiKeysSettings({
   );
 }
 
+/** Keys a computer did not hand over: refused to anything but the owner's app, or not read. */
+function UnreadKeysRow(props: { environmentId: EnvironmentId; label: string; retry: () => void }) {
+  const refused = useOwnerActionsRefused(props.environmentId);
+  return (
+    <SettingsRow
+      title={`Keys on ${props.label} are unavailable`}
+      description={
+        refused
+          ? "Only the SSHCode desktop app can manage these keys, not a browser."
+          : "Could not read these keys. Try again."
+      }
+      control={
+        refused ? null : (
+          <Button size="sm" variant="outline" onClick={props.retry}>
+            Try again
+          </Button>
+        )
+      }
+    />
+  );
+}
+
 function ApiKeyRow(props: {
   readonly replace: () => void;
   readonly item: ApiKeyMetadata;
@@ -389,6 +410,13 @@ function ApiKeyRow(props: {
     } finally {
       setBusy(false);
     }
+  };
+  /** Nothing brings a deleted key back. */
+  const confirmDelete = async () => {
+    const message = `Delete ${item.label}?\n${apiKeyRemovalNote(item)}`;
+    const confirmed =
+      (await requestConfirmDialog(message, { variant: "destructive" })) ?? window.confirm(message);
+    if (confirmed) await act("delete");
   };
   return (
     <SettingsRow
@@ -439,7 +467,7 @@ function ApiKeyRow(props: {
               variant="ghost-destructive"
               aria-label={`Delete ${item.label} key`}
               disabled={busy}
-              onClick={() => void act("delete")}
+              onClick={() => void confirmDelete()}
             >
               <Trash2Icon />
             </Button>

@@ -10,6 +10,7 @@ import {
   linkWriteWarning,
   pendingRemoteLinkMatchCode,
   remoteLinkErrorText,
+  remoteLinkOutcomeText,
 } from "@t3tools/client-runtime/thread-links";
 import { randomUUID } from "~/lib/utils";
 import { serverEnvironment } from "~/state/server";
@@ -85,6 +86,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
     readonly url: string;
     readonly expiresAt: string | null;
   } | null>(null);
+  const inviteOutcome = remoteLinkOutcomeText(source, invite?.linkId);
   const [showQr, setShowQr] = useState(false);
   const [copied, setCopied] = useState(false);
   const [inviteUrl, setInviteUrl] = useState("");
@@ -95,6 +97,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
   // Older hosts send the code a moment later, on the link itself.
   const matchCode =
     pasted === null ? null : pendingRemoteLinkMatchCode(source, pasted.linkId, pasted.matchCode);
+  const pastedOutcome = remoteLinkOutcomeText(source, pasted?.linkId);
   const [busy, setBusy] = useState<"create" | "revoke" | "paste" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const remoteCommand = useAtomCommand(serverEnvironment.threadLinksRemote);
@@ -197,7 +200,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
         {invites !== "ok" ? (
           <p className="text-xs text-muted-foreground">
             {invites === "encryption-required"
-              ? 'Turn off "require end-to-end encryption" to link with another computer.'
+              ? remoteLinkErrorText({ message: "", reason: "encryption-required" })
               : "Sign in to T3 Connect in Settings › Connections to create invites here. Or paste their invite below."}
           </p>
         ) : invite === null ? (
@@ -206,6 +209,10 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
               {busy === "create" ? "Creating…" : "Create invite"}
             </Button>
           </div>
+        ) : inviteOutcome !== null ? (
+          <p role="status" className="text-sm">
+            {inviteOutcome}
+          </p>
         ) : (
           <div className="grid gap-2">
             <Input readOnly value={invite.url} font="mono" aria-label="Invite link" />
@@ -265,6 +272,10 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
               </Button>
             </div>
           </div>
+        ) : pastedOutcome !== null ? (
+          <p role="status" className="text-sm">
+            {pastedOutcome}
+          </p>
         ) : (
           <div className="grid gap-1 text-sm">
             <p>

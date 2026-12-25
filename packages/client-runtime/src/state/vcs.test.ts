@@ -9,6 +9,7 @@ import {
   type VcsStatusStreamEvent,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -38,9 +39,11 @@ import {
   createVcsEnvironmentAtoms,
   makeCachedVcsRefsChanges,
 } from "./vcs.ts";
+import { atomWhileHidden } from "./runtime.ts";
 import {
   invalidateCachedVcsRefs,
   invalidateVcsRefs,
+  vcsGitChangesAtom,
   vcsRefsCacheStateAtom,
 } from "./vcsRefInvalidation.ts";
 
@@ -335,6 +338,9 @@ describe("cached VCS refs", () => {
         expect(AsyncResult.isFailure(result)).toBe(true);
         expect(yield* Ref.get(clears)).toBe(1);
         expect(registry.get(vcsRefsCacheStateAtom(TARGET)).revision).toBe(1);
+        const gitChanges = (cwd: string) =>
+          registry.get(vcsGitChangesAtom({ environmentId: TARGET.environmentId, cwd }));
+        expect([gitChanges("/repo"), gitChanges("/other")]).toEqual([1, 0]);
 
         const refreshResult = yield* Effect.promise(() =>
           atoms.refreshStatus.run(registry, {
@@ -346,6 +352,8 @@ describe("cached VCS refs", () => {
         expect(AsyncResult.isSuccess(refreshResult)).toBe(true);
         expect(yield* Ref.get(clears)).toBe(2);
         expect(registry.get(vcsRefsCacheStateAtom(TARGET)).revision).toBe(2);
+        // Only looking at the status changed no file.
+        expect(gitChanges("/repo")).toBe(1);
       }),
     ),
   );
@@ -703,9 +711,11 @@ describe("shared VCS status streams", () => {
             followStream,
           } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
           const runtime = Atom.runtime(
-            Layer.merge(
+            Layer.mergeAll(
               Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry),
               Layer.succeed(Persistence.EnvironmentCacheStore, cacheWithRefs(Option.none())),
+              // The feeds run outside this test's fiber and would wait on the real clock.
+              Layer.succeed(Clock.Clock, yield* Clock.Clock),
             ),
           );
           const atoms = createVcsEnvironmentAtoms(runtime);
@@ -738,6 +748,9 @@ describe("shared VCS status streams", () => {
             input: { cwd: "/repo", includeRemote: false },
           });
           expect(explicitFullAtom).toBe(fullAtom);
+          // A chat kept behind the open one follows local changes only: nothing is fetched for it.
+          expect(atomWhileHidden(fullAtom)).toBe(localAtom);
+          expect(atomWhileHidden(localAtom)).toBe(localAtom);
 
           const waitForStatus = (
             atom: typeof localAtom,
@@ -780,6 +793,24 @@ describe("shared VCS status streams", () => {
           expect(subscriptions).toEqual([{ cwd: "/repo", includeRemote: false }]);
           expect(liveStreams).toBe(1);
 
+          // The same status again, as after a tool call that changed nothing, reaches no reader.
+          const settle = Effect.repeat(Effect.yieldNow, { times: 20 });
+          yield* settle;
+          const seen: Array<string | null> = [];
+          const unsubscribe = registry.subscribe(localAtom, (result) => {
+            if (AsyncResult.isSuccess(result)) seen.push(result.value.refName);
+          });
+          for (const refName of ["feature/row", "feature/row", "feature/next"]) {
+            yield* Queue.offer(localEvents, {
+              _tag: "snapshot",
+              local: localSnapshot(refName),
+              remote: null,
+            });
+            yield* settle;
+          }
+          expect(seen).toEqual(["feature/next"]);
+          unsubscribe();
+
           const unmountFull = registry.mount(fullAtom);
           expect(AsyncResult.isSuccess(registry.get(fullAtom))).toBe(true);
           yield* Queue.offer(fullEvents, {
@@ -797,12 +828,19 @@ describe("shared VCS status streams", () => {
           expect(liveStreams).toBe(1);
           expect(maxLiveStreams).toBe(1);
 
+          // Left and taken again, as when a page covers the chat for a moment: nothing is asked anew.
           unmountFull();
-          yield* Effect.promise(() =>
-            Promise.resolve()
-              .then(() => Promise.resolve())
-              .then(() => Promise.resolve()),
-          );
+          yield* settle;
+          yield* TestClock.adjust("4 seconds");
+          const unmountFullSoon = registry.mount(fullAtom);
+          yield* settle;
+          yield* TestClock.adjust("10 seconds");
+          expect(subscriptions).toHaveLength(2);
+          unmountFullSoon();
+          yield* settle;
+          expect(subscriptions).toHaveLength(2);
+          yield* TestClock.adjust("5 seconds");
+          yield* settle;
           expect(AsyncResult.isSuccess(registry.get(localAtom))).toBe(true);
           yield* Queue.offer(localEvents, {
             _tag: "snapshot",
@@ -847,6 +885,8 @@ describe("shared VCS status streams", () => {
           expect(maxLiveStreams).toBe(1);
         }),
       ),
+    // The full stream lingers for five real seconds after its last reader.
+    20_000,
   );
 });
 

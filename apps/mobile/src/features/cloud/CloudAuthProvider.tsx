@@ -12,6 +12,7 @@ import * as SecureStore from "expo-secure-store";
 import { type ReactNode, useEffect, useRef } from "react";
 
 import { clearEncryptedFileCache } from "../../lib/environmentFileCache";
+import { whenProtectedDataAvailable } from "../../lib/protectedData";
 import { runtime } from "../../lib/runtime";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -24,6 +25,7 @@ import {
   setAgentAwarenessRelayTokenProvider,
   unregisterAgentAwarenessDeviceForCurrentUser,
 } from "../agent-awareness/remoteRegistration";
+import { ClerkLoadRetry } from "./ClerkLoadRetry";
 import { clearConnectOnboardingRequest, requestConnectOnboarding } from "./connectOnboarding";
 import { resolveCloudPublicConfig, resolveRelayClerkTokenOptions } from "./publicConfig";
 import { removeCloudEnvironments } from "./cloud-drafts";
@@ -53,14 +55,16 @@ export function createDeviceOnlyClerkTokenCache(
   } catch {
     options = undefined;
   }
+  const read = (key: string) =>
+    options ? secureStore.getItemAsync(key, options) : secureStore.getItemAsync(key);
   return {
     getToken: async (key) => {
       try {
-        return await (options
-          ? secureStore.getItemAsync(key, options)
-          : secureStore.getItemAsync(key));
+        return await read(key);
       } catch {
-        return null;
+        // Started before the phone's first unlock: null would sign the user out.
+        await whenProtectedDataAvailable();
+        return await read(key).catch(() => null);
       }
     },
     saveToken: (key, token) =>
@@ -279,6 +283,7 @@ export function CloudAuthProvider(props: { readonly children: ReactNode }) {
 
   return (
     <ClerkProvider publishableKey={publishableKey} tokenCache={deviceOnlyClerkTokenCache}>
+      <ClerkLoadRetry />
       <CloudAuthBridge>{props.children}</CloudAuthBridge>
     </ClerkProvider>
   );

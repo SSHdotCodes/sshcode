@@ -35,17 +35,17 @@ describe("connectionWakeups", () => {
 
   it("ignores ephemeral IPv6-only ULA utun and peer-to-peer interfaces while keeping Tailscale and VPNs", () => {
     const base = {
-      en0: [{ address: "192.168.4.35", family: "IPv4", internal: false }],
+      en0: [{ address: "192.168.50.35", family: "IPv4", internal: false }],
       utun4: [
-        { address: "100.107.153.115", family: "IPv4", internal: false },
-        { address: "fd7a:115c:a1e0::237:9973", family: "IPv6", internal: false },
+        { address: "100.90.80.71", family: "IPv4", internal: false },
+        { address: "fd7a:115c:a1e0::50:7071", family: "IPv6", internal: false },
       ],
     };
     const withEphemeralUtun = {
       ...base,
       utun8: [
-        { address: "fe80::2e0:4dff:fe02:468a", family: "IPv6", internal: false },
-        { address: "fd20:ccc0:c573::2", family: "IPv6", internal: false },
+        { address: "fe80::1234:56ff:fe78:9abc", family: "IPv6", internal: false },
+        { address: "fd20:1111:2222::2", family: "IPv6", internal: false },
       ],
       awdl0: [{ address: "fd11:2233:4455::1", family: "IPv6", internal: false }],
       llw0: [{ address: "fd11:2233:4455::2", family: "IPv6", internal: false }],
@@ -53,8 +53,8 @@ describe("connectionWakeups", () => {
     const withRotatedUtun = {
       ...base,
       utun8: [
-        { address: "fe80::2e0:4dff:fe02:468a", family: "IPv6", internal: false },
-        { address: "fdb8:399a:4d4d::2", family: "IPv6", internal: false },
+        { address: "fe80::1234:56ff:fe78:9abc", family: "IPv6", internal: false },
+        { address: "fd20:3333:4444::2", family: "IPv6", internal: false },
       ],
     };
     const withGlobalIpv6Vpn = {
@@ -63,7 +63,7 @@ describe("connectionWakeups", () => {
     };
     const withIpv6OnlyTailscale = {
       en0: base.en0,
-      utun4: [{ address: "fd7a:115c:a1e0::237:9973", family: "IPv6", internal: false }],
+      utun4: [{ address: "fd7a:115c:a1e0::50:7071", family: "IPv6", internal: false }],
     };
 
     assert.equal(
@@ -80,7 +80,7 @@ describe("connectionWakeups", () => {
     );
     assert.include(
       networkInterfacesFingerprint(withIpv6OnlyTailscale),
-      "utun4:IPv6:fd7a:115c:a1e0::237:9973",
+      "utun4:IPv6:fd7a:115c:a1e0::50:7071",
     );
   });
 

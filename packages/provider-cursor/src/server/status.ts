@@ -328,7 +328,7 @@ export const checkCursorProviderStatus = Effect.fn("checkCursorProviderStatus")(
         status: "error",
         auth: { status: "unknown" },
         refreshing: true,
-        message: `Cursor SDK catalog request timed out after ${CURSOR_SDK_CATALOG_TIMEOUT_MS}ms.`,
+        message: "Cursor took too long to list its models. SSHCode checks it again by itself.",
       },
     });
   }

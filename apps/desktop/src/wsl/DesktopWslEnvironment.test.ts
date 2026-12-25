@@ -140,7 +140,7 @@ describe("probeWslDistros", () => {
     Effect.gen(function* () {
       const error = yield* probeWslDistros.pipe(Effect.flip);
       expect(error).toBeInstanceOf(DesktopWslDistroListError);
-      expect(error.message).toContain("exited with code 1");
+      expect(error.message).toContain("stopped with an error (code 1)");
     }).pipe(
       Effect.provideService(
         ChildProcessSpawner.ChildProcessSpawner,
@@ -160,7 +160,7 @@ describe("probeWslDistros", () => {
       yield* TestClock.adjust(Duration.seconds(8));
       const error = yield* Fiber.join(fiber);
       expect(error).toBeInstanceOf(DesktopWslDistroListError);
-      expect(error.message).toContain("timed out");
+      expect(error.message).toContain("took too long");
     }).pipe(Effect.provide(layer));
   });
 });

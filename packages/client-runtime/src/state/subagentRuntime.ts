@@ -7,9 +7,11 @@ import * as DateTime from "effect/DateTime";
 import type {
   OrchestrationV2Subagent,
   OrchestrationV2SubagentWorkflow,
+  OrchestrationV2ThreadShell,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import { isOrchestrationV2WorkActive } from "@t3tools/contracts";
+import { shownRunStatus } from "@t3tools/shared/orchestrationV2ThreadError";
 
 export type RuntimeSubagentStatus =
   | "pending"
@@ -102,6 +104,55 @@ export function isActiveSubagentStatus(status: RuntimeSubagentStatus): boolean {
 
 export function isLiveSubagentTurnItem(item: OrchestrationV2TurnItem): boolean {
   return item.type === "subagent" && isOrchestrationV2WorkActive(item.status);
+}
+
+/** Set while a subagent waits for its plan's limit to reset, by its lead's record or its own chat. */
+export const subagentPause = (
+  agent: Pick<RuntimeSubagent, "usageLimitPause"> | undefined,
+  childThread: Pick<OrchestrationV2ThreadShell, "limitRecovery"> | null | undefined,
+): RuntimeSubagent["usageLimitPause"] =>
+  agent?.usageLimitPause ??
+  (childThread?.limitRecovery?.autoResume ? childThread.limitRecovery.delegated : undefined);
+
+/**
+ * A subagent as it is now. The lead's record stops at the task it gave; the subagent's own chat
+ * knows of work since, such as a message the user sent it, also before its turn has started.
+ */
+export function currentSubagent<Agent extends RuntimeSubagent>(
+  recorded: Agent | undefined,
+  childThread: OrchestrationV2ThreadShell | null | undefined,
+): Agent | undefined {
+  if (!recorded || !childThread) return recorded;
+  const agent = { ...recorded, usageLimitPause: subagentPause(recorded, childThread) };
+  const shown = shownRunStatus(childThread);
+  const triesAgain = shown === "running" && childThread.status === "failed";
+  const liveStatus =
+    childThread.activityRunStatus ?? (childThread.status === "queued" || triesAgain ? shown : null);
+  const newerRun =
+    childThread.latestRunRequestedAt &&
+    DateTime.toEpochMillis(childThread.latestRunRequestedAt) >
+      Date.parse(agent.completedAt ?? agent.startedAt ?? agent.updatedAt);
+  // A task that still works after its chat's turn ended waits on background work or its own tasks.
+  if (!liveStatus && (!newerRun || isActiveSubagentStatus(agent.status))) return agent;
+  const status = liveStatus ?? childThread.status;
+  const startedAt =
+    liveStatus && !triesAgain ? childThread.activityRunStartedAt : childThread.latestRunStartedAt;
+  const completedAt = liveStatus ? null : childThread.latestRunCompletedAt;
+  return {
+    ...agent,
+    status:
+      status === "preparing" || status === "starting" || status === "queued"
+        ? "pending"
+        : status === "rolled_back"
+          ? "interrupted"
+          : status,
+    startedAt: startedAt ? DateTime.formatIso(startedAt) : null,
+    completedAt: completedAt ? DateTime.formatIso(completedAt) : null,
+    // The task's output belongs to its recorded run, not newer child work.
+    progress: null,
+    result: null,
+    error: null,
+  };
 }
 
 /** A workflow coordinator with its members grouped by phase, as Lineage renders it. */

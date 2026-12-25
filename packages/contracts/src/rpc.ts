@@ -5,7 +5,7 @@ import {
   AutoModelFeedback,
   AutoModelReport,
 } from "./autoModel.ts";
-import { XPostPreview } from "./xPostPreview.ts";
+import { XPostPreview, XPostUnreachableError } from "./xPostPreview.ts";
 import { BenchmarkFeed } from "./benchmarkFeed.ts";
 import {
   ReplaceProviderCredentialInput,
@@ -1027,7 +1027,7 @@ const WsServerGetStorageCleanupReportRpc = Rpc.make(WS_METHODS.serverGetStorageC
 const WsServerGetXPostPreviewRpc = Rpc.make(WS_METHODS.serverGetXPostPreview, {
   payload: Schema.Struct({ url: Schema.String.check(Schema.isMaxLength(300)) }),
   success: Schema.NullOr(XPostPreview),
-  error: EnvironmentAuthorizationError,
+  error: Schema.Union([EnvironmentAuthorizationError, XPostUnreachableError]),
 });
 
 /** Current public model figures for the Usage picks. Null without a saved key or before the first read. */

@@ -27,7 +27,7 @@ export class RuntimePolicyResolveError extends Schema.TaggedError<RuntimePolicyR
   },
 ) {
   override get message(): string {
-    return `Failed to resolve runtime policy for provider instance ${this.providerInstanceId} in project ${this.projectId}.`;
+    return "The settings of this project and its provider could not be read. Try again.";
   }
 }
 

@@ -30,6 +30,7 @@ import {
   gitHubRoutingConnectionKey,
   gitHubRoutingPermissionFor,
 } from "@t3tools/client-runtime/connection";
+import { makeFastEffectDecoder } from "@t3tools/client-runtime/rpc/fast-codec";
 import { EnvironmentId, ServerConfig, ThreadId, VcsListRefsResult } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -59,7 +60,6 @@ const SERVER_CONFIG_STORE_NAME = "server-config";
 const VCS_REFS_STORE_NAME = "vcs-refs";
 const CATALOG_KEY = "document";
 const StoredShellSnapshot = StoredOrchestrationShellSnapshot;
-const StoredShellSnapshotJson = Schema.fromJsonString(StoredShellSnapshot);
 const StoredServerConfig = Schema.Struct({
   schemaVersion: Schema.Literal(1),
   environmentId: EnvironmentId,
@@ -76,7 +76,11 @@ const StoredVcsRefsJson = Schema.fromJsonString(StoredVcsRefs);
 const ConnectionCatalogDocumentJson = Schema.fromJsonString(ConnectionCatalogDocument);
 const decodeConnectionCatalogDocument = Schema.decodeUnknownEffect(ConnectionCatalogDocumentJson);
 const encodeConnectionCatalogDocument = Schema.encodeEffect(ConnectionCatalogDocumentJson);
-const decodeStoredShellSnapshot = Schema.decodeUnknownEffect(StoredShellSnapshotJson);
+const parseJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+// The sidebar's first row waits for this list of every chat, so it takes the compiled decoder.
+const decodeShellRecord = makeFastEffectDecoder(StoredShellSnapshot);
+const decodeStoredShellSnapshot = (raw: string) =>
+  parseJson(raw).pipe(Effect.flatMap((record) => decodeShellRecord(record)));
 const decodeStoredServerConfig = Schema.decodeUnknownEffect(StoredServerConfigJson);
 const decodeStoredVcsRefs = Schema.decodeUnknownEffect(StoredVcsRefsJson);
 const encodeStoredVcsRefs = Schema.encodeEffect(StoredVcsRefsJson);
@@ -109,7 +113,7 @@ const encodeStoredServerConfig = makeStoredServerConfigEncoder(StoredServerConfi
 function catalogError(operation: string, cause: unknown) {
   return new ConnectionTransientError({
     reason: "remote-unavailable",
-    detail: `Could not ${operation} the local connection catalog: ${String(cause)}`,
+    detail: `The list of your computers could not be read or saved in this app. Reload the window, then try again. (${operation}: ${String(cause)})`,
   });
 }
 
@@ -666,13 +670,17 @@ export interface CatalogBackend {
   readonly read: Effect.Effect<string | null, ConnectionTransientError>;
   readonly write: (raw: string) => Effect.Effect<void, ConnectionTransientError>;
   readonly quarantine?: (raw: string) => Effect.Effect<void, ConnectionTransientError>;
+  /** Changes last as long as this window: `write` does nothing, so `read` never shows them. */
+  readonly keepsChangesInWindow?: true;
 }
 
 export function makeCatalogBackend(database: DatabaseHandle): CatalogBackend {
   const saved = makeSavedCatalogBackend(database);
   // The list of computers is the main window's. A chat window reads it and keeps what it learns,
   // such as a renewed token, to itself: saving the whole list could undo a change made there.
-  if (isChatWindow()) return { read: saved.read, write: () => Effect.void };
+  if (isChatWindow()) {
+    return { read: saved.read, write: () => Effect.void, keepsChangesInWindow: true };
+  }
   return {
     ...saved,
     write: (raw) =>
@@ -788,7 +796,10 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
         Effect.gen(function* () {
           // The whole list is written back, so start from what another tab may have saved since.
           const loaded = yield* loadUnlocked();
-          const saved = yield* readSaved().pipe(Effect.orElseSucceed(() => Option.none()));
+          // A window that saves nothing would lose its own earlier changes that way.
+          const saved = backend.keepsChangesInWindow
+            ? Option.none()
+            : yield* readSaved().pipe(Effect.orElseSucceed(() => Option.none()));
           const next = transform(Option.getOrElse(saved, () => loaded));
           yield* backend.write(yield* encodeCatalog(next));
           yield* Ref.set(state, Option.some(next));
@@ -883,7 +894,8 @@ export function makeBrowserGitHubRoutingPermissions(
         return Effect.fail(
           new ConnectionBlockedError({
             reason: "configuration",
-            detail: "This computer does not have a saved connection endpoint.",
+            detail:
+              "No address is saved for this computer. Add it again in Settings › Connections.",
           }),
         );
       return write(
@@ -1282,24 +1294,10 @@ export const layer = Layer.effectContext(
       removeThread: (environmentId, threadId) =>
         Effect.suspend(() => {
           writeOrder.removeThread(environmentId, threadId);
-          return Effect.all(
-            [
-              removeDatabaseValue(
-                database,
-                THREAD_STORE_NAME,
-                threadCacheKey(environmentId, threadId),
-              ),
-              removeDatabaseValue(
-                database,
-                THREAD_STORE_NAME,
-                threadPreviewKey(environmentId, threadId),
-              ),
-              // Rebuild accounting on the next save rather than walking all old
-              // snapshots just to remove a single thread.
-              removeDatabaseValue(database, THREAD_STORE_NAME, threadCacheIndexKey(environmentId)),
-            ],
-            { discard: true },
-          ).pipe(Effect.mapError((cause) => persistenceError("remove-thread", cause)));
+          return Effect.tryPromise({
+            try: () => threadCache.remove(environmentId, threadId),
+            catch: (cause) => persistenceError("remove-thread", cause),
+          });
         }),
       loadLastRoute: (environmentId) =>
         readDatabaseValue(

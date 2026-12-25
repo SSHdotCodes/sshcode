@@ -19,24 +19,20 @@ interface Props {
 export function ZoomIndicator({ zoomFactor }: Props) {
   const [visible, setVisible] = useState(false);
   const lastFactorRef = useRef(zoomFactor);
-  const timerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (Math.abs(lastFactorRef.current - zoomFactor) < ZOOM_EPSILON) return;
     lastFactorRef.current = zoomFactor;
     setVisible(true);
-    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-    timerRef.current = window.setTimeout(() => {
-      setVisible(false);
-      timerRef.current = null;
-    }, HIDE_AFTER_MS);
-    return () => {
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-    };
   }, [zoomFactor]);
+
+  // Apart from the change itself: leaving a kept chat stops this timer, and coming back
+  // has to start it again without a new zoom.
+  useEffect(() => {
+    if (!visible) return;
+    const timer = window.setTimeout(() => setVisible(false), HIDE_AFTER_MS);
+    return () => window.clearTimeout(timer);
+  }, [visible, zoomFactor]);
 
   const percent = `${Math.round(zoomFactor * 100)}%`;
 

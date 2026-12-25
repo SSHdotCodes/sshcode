@@ -33,6 +33,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.serverUpdateSettings]: AuthSettingsWriteScope,
   // Shared-key and provider environment settings use the provider-management grant.
   [WS_METHODS.serverReplaceProviderCredential]: AuthProvidersManageScope,
+  [WS_METHODS.providerAuthLogout]: AuthProvidersManageScope,
   [WS_METHODS.computerStop]: AuthOrchestrationOperateScope,
   [WS_METHODS.computerResume]: AuthOrchestrationOperateScope,
   [WS_METHODS.computerSetup]: AuthSettingsWriteScope,
@@ -63,6 +64,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.shellOpenMacApp]: AuthSettingsWriteScope,
   // The owner's own vocabulary, read from their messages: owner devices only.
   [WS_METHODS.composerPersonalWords]: AuthSettingsWriteScope,
+  [WS_METHODS.projectsEnsureScratch]: AuthOrchestrationOperateScope,
   [WS_METHODS.notesMutate]: AuthOrchestrationOperateScope,
   [WS_METHODS.subagentRankingsToggleThumb]: AuthOrchestrationOperateScope,
   [WS_METHODS.teamBoardSubscribe]: AuthOrchestrationReadScope,
@@ -122,11 +124,14 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
 } as const;
 export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 
+// Asked before the RPC layer writes the payload, so a duration in it is not yet the wire's number.
 const decodeSettingsUpdate = Schema.decodeUnknownSync(
-  Schema.Struct({
-    patch: ServerSettingsPatch,
-    providerInstanceMutation: Schema.optionalKey(ProviderInstanceMutation),
-  }),
+  Schema.toType(
+    Schema.Struct({
+      patch: ServerSettingsPatch,
+      providerInstanceMutation: Schema.optionalKey(ProviderInstanceMutation),
+    }),
+  ),
 );
 
 const decodePrepareThread = Schema.decodeUnknownSync(GitPreparePullRequestThreadInput);

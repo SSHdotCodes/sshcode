@@ -2,6 +2,7 @@ import {
   ConnectionCatalogDocument,
   type ConnectionCatalogDocument as ConnectionCatalogDocumentType,
   EMPTY_CONNECTION_CATALOG_DOCUMENT,
+  salvageConnectionCatalog,
 } from "@t3tools/client-runtime/platform";
 import { ConnectionTransientError } from "@t3tools/client-runtime/connection";
 import * as Effect from "effect/Effect";
@@ -89,12 +90,19 @@ export const make = Effect.fn("mobile.connectionStorage.makeCatalogStore")(funct
     let catalog: ConnectionCatalogDocumentType;
     if (raw !== null && raw.trim() !== "") {
       catalog = yield* decodeCatalog(raw).pipe(
-        Effect.catch((error) =>
-          Effect.logWarning("Discarding corrupt mobile connection catalog", error).pipe(
+        Effect.catch((error) => {
+          // As on the Mac: the saved list stays until a real change.
+          const salvaged = salvageConnectionCatalog(raw);
+          if (salvaged !== null)
+            return Effect.logWarning(
+              "Leaving out the unreadable part of the mobile connection catalog",
+              error,
+            ).pipe(Effect.as(salvaged));
+          return Effect.logWarning("Discarding corrupt mobile connection catalog", error).pipe(
             Effect.andThen(deleteItem(CONNECTION_CATALOG_KEY)),
             Effect.andThen(loadLegacyCatalog()),
-          ),
-        ),
+          );
+        }),
       );
     } else {
       catalog = yield* loadLegacyCatalog();

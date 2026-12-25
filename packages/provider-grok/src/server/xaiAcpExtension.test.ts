@@ -3,6 +3,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 import { describe, expect } from "vite-plus/test";
 
 import {
@@ -24,6 +25,7 @@ import {
   makeXAiAskUserQuestionResponse,
   makeXAiPromptCompletionRuntime,
   normalizeXAiAcpToolCallState,
+  registerXAiMcpServerStatus,
   registerXAiBackgroundTaskTracking,
   registerXAiSessionUpdates,
   resolveXAiAcpToolTitle,
@@ -910,6 +912,34 @@ describe("XAiAcpExtension", () => {
     ]);
   });
 
+  it("learns nothing about a task from a poll that was refused", () => {
+    const child = "019f44b8-8e98-7c80-a40e-df1e26a5f9e3";
+    const poll = (rawOutput?: unknown) => ({
+      toolCallId: "call-poll",
+      title: "get_command_or_subagent_output",
+      status: "failed" as const,
+      data: {
+        rawInput: { variant: "TaskOutput", task_ids: [child] },
+        ...(rawOutput === undefined ? {} : { rawOutput }),
+        content: [{ type: "content", content: { type: "text", text: "invalid arguments" } }],
+      },
+    });
+    const broken = poll({ error: "tool_execution_failed", message: "invalid arguments" });
+    for (const refused of [poll(), broken]) {
+      expect(extractXAiBackgroundTaskCompletion(refused)).toEqual([]);
+      expect(extractXAiAcpSubagentUpdate(refused)).toBeUndefined();
+    }
+    // Grok no longer has this task: nothing will ever report on it.
+    const gone = poll({ type: "TaskOutput", TaskNotFound: `Task ${child} not found.` });
+    expect(extractXAiBackgroundTaskCompletion(gone)).toMatchObject([
+      { taskId: child, status: "failed" },
+    ]);
+    expect(extractXAiAcpSubagentUpdate(gone)).toMatchObject({
+      childSessionId: child,
+      status: "failed",
+    });
+  });
+
   it("tombstones confirmed kills and ignores failed kill calls", () => {
     expect(
       extractXAiKilledBackgroundTasks({
@@ -1048,6 +1078,91 @@ describe("XAiAcpExtension", () => {
     ]);
   });
 
+  // Grok answers one call about several tasks with one entry per task and no text
+  // (grok-build `MultiTaskOutputResult`).
+  const pollOfSeveral = (results: ReadonlyArray<Record<string, unknown>>): AcpToolCallState => ({
+    toolCallId: "call-poll-several",
+    title: "multi-wait (wait_all)",
+    status: "completed",
+    data: {
+      rawInput: { variant: "TaskOutput", task_ids: results.map((result) => result.task_id) },
+      rawOutput: {
+        type: "TaskOutput",
+        MultiResult: { mode: "wait_all", results, summary: "tasks completed (wait_all)" },
+      },
+    },
+  });
+
+  it("gives each task of one poll its own status and output", () => {
+    const [done, failed, running, gone] = [1, 2, 3, 4].map(
+      (n) => `019f44a6-4820-7402-925d-bc862ee711d${n}`,
+    );
+    expect(
+      extractXAiBackgroundTaskCompletion(
+        pollOfSeveral([
+          { task_id: done, status: "completed", exit_code: 0, output: "built\n" },
+          { task_id: failed, status: "failed", exit_code: 2, output: "broken\n" },
+          { task_id: running, status: "running", exit_code: null, output: "" },
+          {
+            task_id: gone,
+            status: "not_found",
+            exit_code: null,
+            output: `Task ${gone} not found.`,
+          },
+        ]),
+      ),
+    ).toEqual([
+      { taskId: done, status: "completed", appendOutput: "built" },
+      { taskId: failed, status: "failed", appendOutput: "broken" },
+      { taskId: running, status: "running", appendOutput: "" },
+    ]);
+  });
+
+  it("ends the subagent that a poll of several reports as finished", () => {
+    const working = "019f44a6-4820-7402-925d-bc862ee711d1";
+    const finished = "019f44a6-4820-7402-925d-bc862ee711d2";
+    expect(
+      extractXAiAcpSubagentUpdate(
+        pollOfSeveral([
+          { task_id: working, status: "running", output: "Subagent is still running." },
+          { task_id: finished, status: "completed", exit_code: 0, output: "All good." },
+        ]),
+      ),
+    ).toMatchObject({ childSessionId: finished, status: "completed", result: "All good." });
+  });
+
+  it("knows Grok's words for a stopped and a timed out task", () => {
+    const taskId = "019f44a6-4820-7402-925d-bc862ee711dd";
+    const poll = (result: Record<string, unknown>): AcpToolCallState => ({
+      toolCallId: "call-poll-one",
+      title: "[subagent:explore] Look around (019f44a6)",
+      status: "completed",
+      data: {
+        rawInput: { variant: "TaskOutput", task_ids: [taskId] },
+        rawOutput: { type: "TaskOutput", Result: { task_id: taskId, exit_code: null, ...result } },
+      },
+    });
+    const stopped = poll({ status: "cancelled", output: "Subagent was cancelled" });
+    expect(extractXAiAcpSubagentUpdate(stopped)?.status).toBe("cancelled");
+    // A command the agent stopped itself is no failure, as when it kills one.
+    expect(extractXAiBackgroundTaskCompletion(stopped)[0]?.status).toBe("completed");
+    const late = poll({ status: "timed_out", output: "partial" });
+    expect(extractXAiBackgroundTaskCompletion(late)[0]?.status).toBe("failed");
+    // A message sent meanwhile ends only the wait. Grok words that as a cancelled task.
+    const interrupted = poll({
+      status: "cancelled",
+      output:
+        "Wait interrupted: the user sent a message.\n\nIf you choose to wait on these tasks again, resume with the called task_ids only.",
+    });
+    expect(extractXAiAcpSubagentUpdate(interrupted)).toMatchObject({
+      status: "running",
+      result: null,
+    });
+    expect(extractXAiBackgroundTaskCompletion(interrupted)).toEqual([
+      { taskId, status: "running", appendOutput: "" },
+    ]);
+  });
+
   it("tombstones Grok 1.0.62 KillTask results", () => {
     const killed = "call-3644bf87-3339-4141-b5b9-719847725432-22";
     const kill = (outcome: string) =>
@@ -1136,6 +1251,28 @@ describe("XAiAcpExtension", () => {
         "completed",
       ),
     ).toBeNull();
+  });
+
+  it("fails a background task that Grok cut off, which has a signal and no exit code", () => {
+    const ended = (task_snapshot: object) =>
+      xAiBackgroundTaskLifecycleMutation(
+        {
+          sessionId: "session-1",
+          update: {
+            sessionUpdate: "task_completed",
+            task_snapshot: { task_id: "call-bg-1", exit_code: null, ...task_snapshot },
+          },
+        },
+        "completed",
+      )?.status;
+    // grok-build `terminal.rs`: 10 hours, 5 GB of output, or a crash.
+    for (const signal of ["max_runtime", "output_limit", "signal 11"]) {
+      expect(ended({ signal, explicitly_killed: false })).toBe("failed");
+    }
+    // Stopped on purpose, or left over from a program that ended before.
+    expect(ended({ signal: "signal 15", explicitly_killed: true })).toBe("completed");
+    expect(ended({ signal: "session_restart", explicitly_killed: false })).toBe("completed");
+    expect(ended({ signal: null, explicitly_killed: false })).toBe("completed");
   });
 
   it.effect("tracks canonical Grok task lifecycle notifications", () =>
@@ -1372,6 +1509,18 @@ describe("XAiAcpExtension", () => {
     });
   });
 
+  it("reads a subagent's outcome from its own sentence, not from what it wrote", () => {
+    // grok-build `outcome_words` and `format_subagent_completion`.
+    const notice = (outcome: string, output: string) =>
+      extractXAiAcpSubagentEndNotice(
+        `<system-reminder>\nBackground subagent "019f5470-bf92-7a90-afb3-5a6cea5b34a3" (general-purpose: "Build") ${outcome}.\n${output}\n</system-reminder>`,
+      )?.status;
+    expect(notice("completed with failure", "The build stopped.")).toBe("failed");
+    expect(notice("completed with failure", "Step 1 completed successfully.")).toBe("failed");
+    expect(notice("was cancelled", "Step 1 completed successfully.")).toBe("failed");
+    expect(notice("completed successfully", "0 tests failed")).toBe("completed");
+  });
+
   it("ignores prompt text that merely mentions subagents", () => {
     expect(
       extractXAiAcpSubagentEndNotice("Live-test post-settle subagent completion."),
@@ -1494,6 +1643,36 @@ describe("XAiAcpExtension", () => {
         ],
       },
     ]);
+  });
+
+  it("keeps a question with blank or padded text answerable", () => {
+    const params = {
+      sessionId: "session-1",
+      toolCallId: "tool-call-1",
+      mode: "default" as const,
+      questions: [
+        {
+          question: "Which target? ",
+          options: [
+            { label: "Production ", description: "" },
+            { label: "Staging", description: " " },
+          ],
+        },
+      ],
+    };
+    const [question] = extractXAiAskUserQuestions(params);
+    expect(question).toMatchObject({
+      id: "Which target?",
+      question: "Which target?",
+      options: [
+        { label: "Production", description: "Production" },
+        { label: "Staging", description: "Staging" },
+      ],
+    });
+    expect(makeXAiAskUserQuestionResponse(params, { "Which target?": "Production" })).toEqual({
+      outcome: "accepted",
+      answers: { "Which target? ": ["Production "] },
+    });
   });
 
   it("maps UI question ids back to xAI question text in accepted responses", () => {
@@ -1672,6 +1851,53 @@ describe("XAiAcpExtension", () => {
     }),
   );
 
+  it.effect("lists Grok's own schedules in every state update and again at a prompt", () =>
+    Effect.gen(function* () {
+      const handlers = new Map<string, (notification: unknown) => Effect.Effect<void>>();
+      const listed: unknown[] = [];
+      let update: ((notification: unknown) => Effect.Effect<void>) | undefined;
+      const runtime = yield* makeXAiPromptCompletionRuntime({
+        start: () => Effect.succeed({ sessionId: "root-session" }),
+        prompt: () => Effect.succeed({ stopReason: "end_turn" }),
+        handleExtNotification: (
+          method: string,
+          _schema: unknown,
+          handler: (notification: unknown) => Effect.Effect<void>,
+        ) => Effect.sync(() => handlers.set(method, handler)),
+        handleSessionUpdate: (handler: (notification: unknown) => Effect.Effect<void>) =>
+          Effect.sync(() => {
+            update = handler;
+          }),
+      } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"]);
+      yield* runtime.handleSessionUpdate(({ update }) =>
+        Effect.sync(() => {
+          listed.push(update.sessionUpdate === "state_update" ? update.background : "other");
+        }),
+      );
+      const change = (method: string, task_id: string) =>
+        handlers.get(method)!({ sessionId: "root-session", update: { task_id } });
+      const idle = Effect.suspend(() =>
+        update!({
+          sessionId: "root-session",
+          update: { sessionUpdate: "state_update", state: "idle" },
+        }),
+      );
+      const prompt = runtime.prompt({ prompt: [{ type: "text", text: "hi" }] });
+      const schedule = [{ type: "scheduled_task", taskId: "hourly" }];
+
+      yield* prompt;
+      yield* idle;
+      expect(listed.splice(0)).toEqual([undefined]);
+      yield* change("_x.ai/scheduled_task_created", "hourly");
+      yield* prompt;
+      yield* idle;
+      expect(listed.splice(0)).toEqual([schedule, schedule, schedule]);
+      yield* change("_x.ai/scheduled_task_deleted", "hourly");
+      yield* idle;
+      expect(listed).toEqual([[], undefined]);
+    }),
+  );
+
   it.effect("fails a hung prompt from an xAI rate-limit completion (#8358)", () =>
     Effect.gen(function* () {
       const handlers = new Map<string, (notification: unknown) => Effect.Effect<void>>();
@@ -1787,6 +2013,7 @@ describe("XAiAcpExtension", () => {
       // the wrapper's prompt completion on the shared method.
       yield* registerXAiSessionUpdates({
         runtime,
+        endOwnTurn: () => Effect.void,
         endReply: () => Effect.void,
         finishSubagent: (notice) => Effect.sync(() => void notices.push(notice)),
         reportCompaction: () => Effect.void,
@@ -1834,6 +2061,7 @@ describe("XAiAcpExtension", () => {
     Effect.gen(function* () {
       let notify: ((notification: unknown) => Effect.Effect<void>) | undefined;
       const ended: Array<string> = [];
+      const ownTurns: Array<string> = [];
       yield* registerXAiSessionUpdates({
         runtime: {
           handleExtNotification: (_method, _schema, handler) =>
@@ -1841,6 +2069,7 @@ describe("XAiAcpExtension", () => {
               notify = handler as (notification: unknown) => Effect.Effect<void>;
             }),
         },
+        endOwnTurn: ({ sessionId }) => Effect.sync(() => void ownTurns.push(sessionId)),
         endReply: ({ sessionId }) => Effect.sync(() => void ended.push(sessionId)),
         finishSubagent: () => Effect.void,
         reportCompaction: () => Effect.void,
@@ -1849,6 +2078,13 @@ describe("XAiAcpExtension", () => {
       });
       yield* notify!({ sessionId: "session", update: { sessionUpdate: "response_completed" } });
       expect(ended).toEqual(["session"]);
+      // A turn Grok opened itself ends under its own id, the user's prompt under another.
+      for (const prompt_id of ["t3-xai-prompt-1", "subagent-completed-1"])
+        yield* notify!({
+          sessionId: "session",
+          update: { sessionUpdate: "turn_completed", prompt_id, stop_reason: "end_turn" },
+        });
+      expect(ownTurns).toEqual(["session"]);
     }),
   );
 
@@ -2022,6 +2258,121 @@ describe("XAiAcpExtension", () => {
       yield* Effect.yieldNow;
       expect(promptFiber.pollUnsafe()).toBeUndefined();
       yield* Fiber.interrupt(promptFiber);
+    }),
+  );
+
+  it.effect(
+    "holds a prompt while SSHCode's tools connect, for a while, and for no other server",
+    () =>
+      Effect.gen(function* () {
+        const handlers = new Map<string, (notification: unknown) => Effect.Effect<void>>();
+        const sent: string[] = [];
+        const baseRuntime = {
+          start: () =>
+            Effect.succeed({
+              sessionId: "root-session",
+              initializeResult: {},
+              sessionSetupResult: {},
+              modelConfigId: undefined,
+            }),
+          prompt: (payload: { readonly prompt: ReadonlyArray<{ readonly text: string }> }) =>
+            Effect.sync(() => {
+              sent.push(payload.prompt[0]!.text);
+              return { stopReason: "end_turn" };
+            }),
+          cancel: Effect.void,
+          handleExtNotification: (
+            method: string,
+            _schema: unknown,
+            handler: (notification: unknown) => Effect.Effect<void>,
+          ) => {
+            handlers.set(method, handler);
+            return Effect.void;
+          },
+          handleExtRequest: () => Effect.void,
+        } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+        const runtime = yield* makeXAiPromptCompletionRuntime(baseRuntime, {
+          waitForServer: "t3-code",
+        });
+        // The chat names servers that failed, from the same notification.
+        const reported: Array<readonly [string, string | null]> = [];
+        yield* registerXAiMcpServerStatus(runtime, ({ name, error }) =>
+          Effect.sync(() => {
+            reported.push([name, error]);
+          }),
+        );
+        const notice = (method: string, params: object) =>
+          handlers.get(method)!({ sessionId: "root-session", ...params });
+        const prompt = (text: string) =>
+          runtime.prompt({ prompt: [{ type: "text", text }] }).pipe(Effect.forkChild);
+
+        // As Grok 1.0 reports a new session with three servers.
+        yield* notice("_x.ai/mcp/init_progress", { total: 3, connected: 0 });
+        const first = yield* prompt("first");
+        yield* TestClock.adjust("5 seconds");
+        expect(sent).toEqual([]);
+        yield* notice("_x.ai/mcp/init_progress", { total: 3, connected: 1 });
+        yield* notice("_x.ai/mcp/server_status", { name: "other", status: "unavailable" });
+        yield* notice("_x.ai/mcp/server_status", { name: "t3-code", status: "ready" });
+        yield* TestClock.adjust("1 second");
+        // Ready, but its tools are not listed yet.
+        expect(sent).toEqual([]);
+        yield* notice("_x.ai/mcp/init_progress", { total: 3, connected: 2 });
+        yield* Fiber.join(first);
+        expect(sent).toEqual(["first"]);
+        expect(reported).toEqual([
+          ["other", ""],
+          ["t3-code", null],
+        ]);
+
+        // Once they are there, a server that still connects holds nothing up.
+        yield* Fiber.join(yield* prompt("second"));
+        expect(sent).toEqual(["first", "second"]);
+
+        // A server that never answers costs a bounded wait.
+        yield* notice("_x.ai/mcp/init_progress", { total: 1, connected: 0 });
+        const third = yield* prompt("third");
+        yield* TestClock.adjust("29 seconds");
+        expect(sent).toHaveLength(2);
+        yield* TestClock.adjust("1 second");
+        yield* Fiber.join(third);
+        yield* Fiber.join(yield* prompt("fourth"));
+        expect(sent).toHaveLength(4);
+      }),
+  );
+
+  it.effect("does not report an MCP server that was switched off or removed as failed", () =>
+    Effect.gen(function* () {
+      const handlers = new Map<string, (notification: unknown) => Effect.Effect<void>>();
+      const reported: Array<readonly [string, string | null]> = [];
+      yield* registerXAiMcpServerStatus(
+        {
+          handleExtNotification: (method, schema, handler) =>
+            Effect.sync(() => {
+              handlers.set(method, (params) =>
+                Schema.decodeUnknownEffect(schema)(params).pipe(
+                  Effect.flatMap(handler),
+                  Effect.orDie,
+                ),
+              );
+            }),
+        },
+        ({ name, error }) => Effect.sync(() => void reported.push([name, error])),
+      );
+      // Grok watches its config: these are grok-build's `McpServerStatusReason` words.
+      for (const reason of ["config_removed", "disabled", "transport_closed"]) {
+        yield* handlers.get("x.ai/mcp/server_status")!({
+          sessionId: "root-session",
+          name: reason,
+          status: "unavailable",
+          reason,
+        });
+      }
+      expect(reported).toEqual([
+        ["config_removed", null],
+        ["disabled", null],
+        ["transport_closed", ""],
+      ]);
     }),
   );
 

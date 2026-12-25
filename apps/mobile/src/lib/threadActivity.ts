@@ -393,6 +393,25 @@ export function workEntryRowLabel(entry: WorkLogPresentationEntry, expanded = fa
 
 type ThreadFeedActivityGroup = Extract<ThreadFeedEntry, { readonly type: "activity-group" }>;
 
+const rowsByItem = new WeakMap<OrchestrationV2TurnItem, OrchestrationV2ProjectedTurnItem>();
+/**
+ * The row an item came with first, while it says the same. Loading older messages numbers every
+ * later row again, and nothing here shows that number: without this, each page of a long chat
+ * worked out and drew all of its loaded history anew.
+ */
+function steadyRow(row: OrchestrationV2ProjectedTurnItem): OrchestrationV2ProjectedTurnItem {
+  const known = rowsByItem.get(row.item);
+  if (
+    known !== undefined &&
+    known.visibility === row.visibility &&
+    known.sourceThreadId === row.sourceThreadId &&
+    known.sourceItemId === row.sourceItemId
+  )
+    return known;
+  rowsByItem.set(row.item, row);
+  return row;
+}
+
 // Immutable source rows let retained history keep its identities while the active item streams.
 const boardNoteRows = new WeakMap<
   OrchestrationV2ProjectedTurnItem,
@@ -583,6 +602,8 @@ function itemIsProminent(item: OrchestrationV2TurnItem): boolean {
     item.type === "run_interrupt_result" ||
     (item.type === "file_change" && item.linkedEdit !== undefined) ||
     item.type === "todo_list" ||
+    // What a turn in Plan mode was for. Folded away, the chat would only say that it worked.
+    item.type === "proposed_plan" ||
     // An answerable card: it must stand alone and never fold away with the run.
     item.type === "secret_request"
   );
@@ -1281,9 +1302,13 @@ export function failedFeedRunIds(
   runs?: ReadonlyArray<Pick<ThreadFeedRunTiming, "id" | "status">>,
 ) {
   const failed = new Set<RunId>();
+  // An error that did not end its turn, such as a Pi extension's, leaves it a normal one.
+  const completed = new Set<RunId>();
   if (latestRun?.status === "failed") failed.add(latestRun.runId);
+  if (latestRun?.status === "completed") completed.add(latestRun.runId);
   for (const run of runs ?? []) {
     if (run.status === "failed") failed.add(run.id);
+    if (run.status === "completed") completed.add(run.id);
   }
   for (const entry of feed) {
     if (entry.type !== "activity-group") continue;
@@ -1293,7 +1318,8 @@ export function failedFeedRunIds(
         item.type === "error" &&
         item.status === "failed" &&
         item.parentItemId === null &&
-        item.runId !== null
+        item.runId !== null &&
+        !completed.has(item.runId)
       )
         failed.add(item.runId);
     }
@@ -1520,6 +1546,8 @@ export function deriveThreadFeedPresentation(
   runs?: ReadonlyArray<ThreadFeedRunTiming>,
   /** A bot's home chat: each finished turn's tools fold into one plain line, cards stay out. */
   botChat = false,
+  /** The rows of the entries before `from`, when all that changed is work of the active run. */
+  earlier?: { readonly from: number; readonly rows: ReadonlyArray<ThreadFeedEntry> },
 ): ThreadFeedEntry[] {
   const sourceFeed = feed.filter(
     (entry) =>
@@ -1528,7 +1556,7 @@ export function deriveThreadFeedPresentation(
       entry.type !== "thinking" &&
       entry.type !== "viewed-images",
   );
-  const failedRunIds = failedFeedRunIds(sourceFeed, latestRun, runs);
+  const failedRunIds = earlier ? new Set<RunId>() : failedFeedRunIds(sourceFeed, latestRun, runs);
   const activeTailGroup = sourceFeed.at(-1);
   const activeRunId = unsettledRunId(latestRun);
   const isWorking = activeWorkStartedAt !== null && latestRun?.status !== "preparing";
@@ -1573,24 +1601,27 @@ export function deriveThreadFeedPresentation(
       }
     }
   }
-  const foldsByAnchorId = deriveThreadFeedRunFolds(
-    sourceFeed,
-    latestRun,
-    isWorking && runlessWorkActive,
-    failedRunIds,
-    runs,
-    botChat,
-  );
+  const foldsByAnchorId: ReadonlyMap<string, ThreadFeedRunFold> = earlier
+    ? new Map()
+    : deriveThreadFeedRunFolds(
+        sourceFeed,
+        latestRun,
+        isWorking && runlessWorkActive,
+        failedRunIds,
+        runs,
+        botChat,
+      );
   const collapsedEntryIds = new Set<string>();
   for (const fold of foldsByAnchorId.values()) {
     if (!expandedRunIds.has(fold.runId)) {
       for (const entryId of fold.hiddenEntryIds) collapsedEntryIds.add(entryId);
     }
   }
-  const result: ThreadFeedEntry[] = [];
+  const result: ThreadFeedEntry[] = earlier ? [...earlier.rows] : [];
   const tailEntryId = sourceFeed.at(-1)?.id ?? null;
   let tailRowsStart = 0;
-  for (const [entryIndex, entry] of sourceFeed.entries()) {
+  for (let entryIndex = earlier?.from ?? 0; entryIndex < sourceFeed.length; entryIndex += 1) {
+    const entry = sourceFeed[entryIndex]!;
     if (entryIndex === sourceFeed.length - 1) tailRowsStart = result.length;
     // A provider-native subagent works without a run: its null-run tail is
     // live only while that runless work is active.
@@ -1663,7 +1694,13 @@ export function deriveThreadFeedPresentation(
   // If the current tool's group is above later content, keep its status at the tail,
   // unless that tool is already on screen as its own row.
   const runningToolShown =
-    runningTool !== undefined && result.some((row) => feedRowShowsRunningTool(row, runningTool));
+    runningTool !== undefined &&
+    result.some(
+      (row) =>
+        row.type !== "message" &&
+        row.runId === activeRunId &&
+        feedRowShowsRunningTool(row, runningTool),
+    );
   const tail = result.at(-1);
   // Keep the same live slot as the reply starts streaming. Once the reply
   // settles, leave its end layout to the footer without an idle Thinking row.
@@ -1708,7 +1745,10 @@ export function deriveThreadFeedPresentation(
   }
   const thinkingRowCount =
     result.length - tailRowsStart > 0 && result.at(-1)?.type === "thinking" ? 1 : 0;
-  const rows = applyContinuedWorkLogRows(result);
+  // The earlier rows are marked already, and end with a message.
+  const rows = earlier
+    ? [...earlier.rows, ...applyContinuedWorkLogRows(result.slice(earlier.rows.length))]
+    : applyContinuedWorkLogRows(result);
   presentationMetaByRows.set(rows, {
     tailEntryId,
     tailRowsStart,
@@ -1949,6 +1989,9 @@ function appendActivityGroupRows(
   runningTool: ThreadFeedActivity | undefined,
 ): void {
   const groupAnchorIdByActivityId = new Map<string, string>();
+  // An open group keeps the id it was opened under, since loading the earlier part of its turn
+  // puts more activities in front.
+  const openedIdByGroupAnchorId = new Map<string, string>();
   let groupAnchorId: string | null = null;
   for (const activity of entry.activities) {
     const item = activity.projectedItem.item;
@@ -1958,6 +2001,9 @@ function appendActivityGroupRows(
     }
     groupAnchorId ??= activity.id;
     groupAnchorIdByActivityId.set(activity.id, groupAnchorId);
+    if (expandedWorkGroupIds.has(`work-group:${activity.id}`)) {
+      openedIdByGroupAnchorId.set(groupAnchorId, activity.id);
+    }
   }
   const activities = entry.activities.filter(
     (activity) =>
@@ -1971,11 +2017,12 @@ function appendActivityGroupRows(
   let groupableRun: ThreadFeedActivity[] = [];
   const flushGroupableRun = (isTrailingRun: boolean) => {
     if (groupableRun.length === 0) return;
+    const anchorId = groupAnchorIdByActivityId.get(groupableRun[0]!.id) ?? groupableRun[0]!.id;
     appendToolGroupRows(
       result,
       entry,
       groupableRun,
-      `work-group:${groupAnchorIdByActivityId.get(groupableRun[0]!.id) ?? groupableRun[0]!.id}`,
+      `work-group:${openedIdByGroupAnchorId.get(anchorId) ?? anchorId}`,
       expandedWorkGroupIds,
       activeRunId,
       isWorking,
@@ -2363,7 +2410,8 @@ export function buildThreadFeed(
   // A cut notice is persisted before its reply, so it moves to just after the reply.
   const cutNoticeIndexByReplyId = new Map<string, number>();
   const cutReplyEndByReplyId = new Map<string, number>();
-  for (const sourceRow of visibleTurnItems) {
+  for (const visibleRow of visibleTurnItems) {
+    const sourceRow = steadyRow(visibleRow);
     // A team board note is never something the person said; older chats recorded it as one.
     const boardNote = teamBoardNote(sourceRow.item);
     if (boardNote?.routine) continue;

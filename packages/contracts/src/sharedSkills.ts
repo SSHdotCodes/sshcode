@@ -30,6 +30,12 @@ const SkillName = TrimmedNonEmptyString.check(Schema.isMaxLength(80));
 const FolderPath = TrimmedNonEmptyString.check(Schema.isMaxLength(4_096));
 const GitUrl = TrimmedNonEmptyString.check(Schema.isMaxLength(2_048));
 
+const SkillRow = {
+  name: SkillName,
+  /** The folder of the row, which tells two skills of one name apart. */
+  directoryName: Schema.optional(TrimmedNonEmptyString),
+};
+
 export const SharedSkillsCommand = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("setSharing"),
@@ -38,8 +44,8 @@ export const SharedSkillsCommand = Schema.Union([
   }),
   Schema.Struct({ type: Schema.Literal("addFolder"), path: FolderPath }),
   Schema.Struct({ type: Schema.Literal("addGit"), url: GitUrl }),
-  Schema.Struct({ type: Schema.Literal("update"), name: SkillName }),
-  Schema.Struct({ type: Schema.Literal("remove"), name: SkillName }),
+  Schema.Struct({ type: Schema.Literal("update"), ...SkillRow }),
+  Schema.Struct({ type: Schema.Literal("remove"), ...SkillRow }),
 ]);
 export type SharedSkillsCommand = typeof SharedSkillsCommand.Type;
 

@@ -331,7 +331,7 @@ it.each([1, 2])(
     bus.extensionVersion = 1;
     bus.status = status;
     await expect(captureLinuxWindow(appId)).rejects.toThrow(
-      status === 1 ? "cancelled" : "did not allow",
+      status === 1 ? "was stopped" : "did not allow",
     );
     expect(bus.calls.some((call) => call.member === "Capture")).toBe(false);
     expect(bus.disconnect).toHaveBeenCalledOnce();
@@ -351,7 +351,7 @@ it.each([false, true])(
     vi.useFakeTimers();
     bus.sendResponse = wrongSender;
     bus.wrongSender = wrongSender;
-    const capture = expect(captureLinuxWindow(appId)).rejects.toThrow("timed out");
+    const capture = expect(captureLinuxWindow(appId)).rejects.toThrow("took too long");
     await vi.advanceTimersByTimeAsync(120_001);
     await capture;
     expect(bus.send).toHaveBeenCalledWith(expect.objectContaining({ member: "Close" }));
@@ -403,7 +403,7 @@ it("reads only local PNG files without removing the portal file", async () => {
   await expect(readPortalPng("https://example.com/image.png")).rejects.toThrow();
   await expect(readPortalPng("file://remote/image.png")).rejects.toThrow();
   await NodeFSP.writeFile(NodePath.join(directory, "image.png"), "not a PNG");
-  await expect(readPortalPng(bus.uri)).rejects.toThrow("Invalid");
+  await expect(readPortalPng(bus.uri)).rejects.toThrow("could not be read");
 });
 
 it("bounds large images without distorting their aspect ratio", () => {

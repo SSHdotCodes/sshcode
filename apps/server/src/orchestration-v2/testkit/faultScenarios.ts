@@ -153,6 +153,24 @@ export const faultScenarios: ReadonlyArray<FaultScenario> = [
     }),
   },
   {
+    // The other subagent ends while the lead still works on the first one's result.
+    name: "sibling-during-wake",
+    jobs: {
+      lead: [{ delegate: "quick" }, { delegate: "slow" }, { say: "waiting for them" }],
+      quick: [{ say: `${resultOf("quick")} ${ask("after")}` }],
+      slow: [{ gate: "slow" }, { say: resultOf("slow") }],
+      after: [{ tool: "read" }, { gate: "after" }, { tool: "edit" }, { say: "merged" }],
+    },
+    drive: Effect.fnUntraced(function* (server) {
+      yield* start(server, "lead");
+      yield* working(server, "after");
+      yield* server.settle(5);
+      yield* server.openGate("slow");
+      yield* server.settle(10);
+      yield* server.openGate("after");
+    }),
+  },
+  {
     name: "grandchild",
     jobs: {
       lead: [{ delegate: "mid" }, { say: "waiting" }],
@@ -309,6 +327,27 @@ export const faultScenarios: ReadonlyArray<FaultScenario> = [
     }),
   },
   {
+    // The lead heard a result in the turn that the server then retries.
+    name: "result-retry",
+    jobs: {
+      lead: [
+        { delegate: "child", wake: "always" },
+        { gate: "lead" },
+        { fail: "busy" },
+        { say: "bye" },
+      ],
+      child: [{ say: resultOf("child") }],
+    },
+    drive: Effect.fnUntraced(function* (server) {
+      yield* start(server, "lead");
+      yield* server.until("the result", () =>
+        Effect.sync(() => promptsWith(server.world.state, resultOf("child")).length > 0),
+      );
+      yield* server.settle(3);
+      yield* server.openGate("lead");
+    }),
+  },
+  {
     // The same for a subagent, whose lead must hear one result.
     name: "child-retry",
     jobs: {
@@ -344,7 +383,7 @@ export const faultScenarios: ReadonlyArray<FaultScenario> = [
             const told = timesHeard(
               state,
               state.prompts.filter(
-                (prompt) => prompt.threadId === chat && prompt.text.includes("Subagent task"),
+                (prompt) => prompt.threadId === chat && prompt.text.includes('Subagent "'),
               ),
             );
             return told === 1 ? [] : [`the lead heard about its failed child ${told} times`];

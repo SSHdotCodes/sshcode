@@ -12,6 +12,7 @@ import {
   THEME_COLOR_ROLES,
   THEME_FILE_VERSION,
   createVividThemeColors,
+  freeThemeId,
   getCustomThemes,
   getStandardThemeColors,
   getThemeColorsForMode,
@@ -20,7 +21,6 @@ import {
   isThemeColor,
   parseThemeFile,
   removeCustomTheme,
-  themeIdFromName,
   updateThemeColorFamily,
   updateCustomTheme,
   type ThemeAppearance,
@@ -314,7 +314,7 @@ export function ThemeEditorPanel({
 }) {
   const isEditing = editingTheme !== null;
   const [name, setName] = useState("");
-  const [activeAppearance, setActiveAppearance] = useState<ThemeAppearance>(initialAppearance);
+  const [pickedAppearance, setPickedAppearance] = useState<ThemeAppearance>(initialAppearance);
   const [isAdvanced, setIsAdvanced] = useState(false);
   const [colorsByAppearance, setColorsByAppearance] = useState<ThemeEditorColorsByAppearance>(() =>
     getThemeEditorColorsByAppearance(),
@@ -323,6 +323,12 @@ export function ThemeEditorPanel({
     Record<ThemeAppearance, boolean>
   >({ light: false, dark: false });
   const [shouldRegenerateGuidedColors, setShouldRegenerateGuidedColors] = useState(false);
+  // The sides a new theme gets beside the one on screen: those whose colors
+  // were changed here, and both sides of a duplicated theme.
+  const [chosenByAppearance, setChosenByAppearance] = useState<Record<ThemeAppearance, boolean>>({
+    light: false,
+    dark: false,
+  });
   const [error, setError] = useState<string | null>(null);
   const [isMinimized, setIsMinimized] = useState(false);
   const [roleQuery, setRoleQuery] = useState("");
@@ -408,7 +414,7 @@ export function ThemeEditorPanel({
       }
 
       setName(editingTheme?.label ?? seedName ?? "");
-      setActiveAppearance(nextAppearance);
+      setPickedAppearance(nextAppearance);
       // Themes saved by the guided editor carry the managed flag; anything
       // else (imports, hand-edited files, older saves) opens in advanced mode
       // so guided regeneration cannot silently discard hand-tuned colors. A
@@ -416,6 +422,11 @@ export function ThemeEditorPanel({
       // regenerate when the guided editor produced it.
       setIsAdvanced(sourceTheme !== null && sourceTheme.managed !== true);
       setSimpleColorsDirtyByAppearance({ light: false, dark: false });
+      const duplicatedModes = seedName && seedTheme ? getThemeModes(seedTheme) : [];
+      setChosenByAppearance({
+        light: duplicatedModes.includes("light"),
+        dark: duplicatedModes.includes("dark"),
+      });
       // An unmanaged palette needs conversion when the user opts into the
       // guided editor. Merely revealing Advanced for a managed/default draft
       // must stay read-only until a color changes.
@@ -435,20 +446,28 @@ export function ThemeEditorPanel({
   // creating adds the new palette to that theme, and renaming an existing
   // theme onto it folds the edited palette in and retires the old entry —
   // light "My Theme" plus a dark "My Theme" become one theme with both modes.
-  // Labels are matched as well as derived ids: a rename keeps a theme's
-  // original id, so its label is the only name a user can see and retype.
-  const nameTargetId = themeIdFromName(name);
+  // Names are matched, not stored ids: a rename keeps a theme's original id,
+  // so its label is the only name a user can see and retype.
   const normalizedName = name.trim().toLowerCase();
   const mergeTarget =
     normalizedName === ""
       ? null
       : (getCustomThemes().find(
           (theme) =>
-            theme.id !== editingTheme?.id &&
-            (theme.id === nameTargetId || theme.label.trim().toLowerCase() === normalizedName),
+            theme.id !== editingTheme?.id && theme.label.trim().toLowerCase() === normalizedName,
         ) ?? null);
   const takenAppearances = mergeTarget ? getThemeModes(mergeTarget) : [];
   const editableAppearances = editingTheme ? getThemeModes(editingTheme) : null;
+  // A name whose theme already owns the picked side shows the free one, so the
+  // merge affordance works without a manual toggle. Only while that is the
+  // name: typing "Test 2" passes through "Test". With both sides taken the pick
+  // stands; save is blocked with an explanation instead.
+  const activeAppearance: ThemeAppearance =
+    !isEditing && takenAppearances.length === 1 && takenAppearances[0] === pickedAppearance
+      ? pickedAppearance === "light"
+        ? "dark"
+        : "light"
+      : pickedAppearance;
 
   // The appearance a mode button would produce can be blocked two ways: the
   // merge target already has that palette, or the theme being edited never
@@ -462,22 +481,6 @@ export function ThemeEditorPanel({
     }
     return null;
   };
-
-  // Typing a name whose theme already owns the selected appearance flips the
-  // draft to the free side, so the merge affordance works without a manual
-  // toggle. Both sides taken leaves the selection alone; save is blocked with
-  // an explanation instead.
-  const mergeTargetId = mergeTarget?.id ?? null;
-  const takenAppearancesKey = takenAppearances.join(",");
-  useEffect(() => {
-    if (isEditing || mergeTargetId === null) return;
-    const taken = takenAppearancesKey.split(",").filter(Boolean) as ThemeAppearance[];
-    if (taken.length !== 1) return;
-    setActiveAppearance((current) => {
-      if (!taken.includes(current)) return current;
-      return taken[0] === "light" ? "dark" : "light";
-    });
-  }, [isEditing, mergeTargetId, takenAppearancesKey]);
 
   // The whole app wears the draft while the editor is open, so a role change
   // is judged on the real interface rather than a miniature. The stored theme
@@ -496,6 +499,7 @@ export function ThemeEditorPanel({
 
   const updateColor = useCallback(
     (role: ThemeColorRole, value: string) => {
+      setChosenByAppearance((current) => ({ ...current, [activeAppearance]: true }));
       setColorsByAppearance((current) => {
         const nextColors = { ...current[activeAppearance], [role]: value };
         const shouldManageColors =
@@ -531,9 +535,10 @@ export function ThemeEditorPanel({
     if (!reveal) return;
 
     requestAnimationFrame(() => {
-      panelRef.current
-        ?.querySelector(`[data-theme-color-role="${visibleRole}"]`)
-        ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      panelRef.current?.querySelector(`[data-theme-color-role="${visibleRole}"]`)?.scrollIntoView({
+        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+        block: "nearest",
+      });
     });
   }, []);
 
@@ -759,10 +764,13 @@ export function ThemeEditorPanel({
 
       // Regenerate every appearance the theme will save, not just the visible
       // one, so the palettes shown after toggling match what gets saved.
-      const managedAppearances: ReadonlyArray<ThemeAppearance> =
-        editingTheme && getThemeModes(editingTheme).length > 1
+      const managedAppearances: ReadonlyArray<ThemeAppearance> = editingTheme
+        ? getThemeModes(editingTheme).length > 1
           ? ["light", "dark"]
-          : [activeAppearance];
+          : [activeAppearance]
+        : (["light", "dark"] as const).filter(
+            (appearance) => appearance === activeAppearance || chosenByAppearance[appearance],
+          );
       setSimpleColorsDirtyByAppearance((current) => {
         const next = { ...current };
         for (const appearance of managedAppearances) next[appearance] = true;
@@ -777,12 +785,33 @@ export function ThemeEditorPanel({
       });
       setShouldRegenerateGuidedColors(false);
     },
-    [activeAppearance, editingTheme, selectedRole, shouldRegenerateGuidedColors],
+    [
+      activeAppearance,
+      chosenByAppearance,
+      editingTheme,
+      selectedRole,
+      shouldRegenerateGuidedColors,
+    ],
   );
 
   const handleSubmit = () => {
     if (!name.trim()) {
       setError("Name your theme first.");
+      return;
+    }
+
+    // Two-color mode would quietly put a standard color where the text is not one.
+    const typedRoles = isAdvanced ? THEME_COLOR_ROLES : THEME_EDITOR_SIMPLE_ROLES;
+    for (const appearance of [
+      activeAppearance,
+      activeAppearance === "light" ? "dark" : "light",
+    ] as const) {
+      const colors = colorsByAppearance[appearance];
+      const role = typedRoles.find((candidate) => !isThemeEditorColor(colors[candidate]));
+      if (!role) continue;
+      const field = getThemeEditorColorFamily(role)?.label ?? role;
+      const side = appearance === activeAppearance ? "" : ` (${appearance})`;
+      setError(`${field}${side} needs a color like #1b4ed8.`);
       return;
     }
 
@@ -889,12 +918,17 @@ export function ThemeEditorPanel({
           ...(mergeTarget.collection ? { collection: mergeTarget.collection } : {}),
         });
       } else {
+        const otherAppearance = activeAppearance === "light" ? "dark" : "light";
         savedTheme = installCustomTheme(
           parseThemeFile({
             version: THEME_FILE_VERSION,
+            id: freeThemeId(name),
             name,
             appearance: activeAppearance,
             colors: colorsForSave[activeAppearance],
+            ...(chosenByAppearance[otherAppearance]
+              ? { variants: { [otherAppearance]: colorsForSave[otherAppearance] } }
+              : {}),
             ...(isAdvanced ? {} : { managed: true }),
           }),
         );
@@ -922,7 +956,11 @@ export function ThemeEditorPanel({
             // Storage is failing wholesale; the error below covers it.
           }
         }
-        setError("Theme saved, but it could not be made active. Try again.");
+        setError(
+          editingTheme
+            ? "Theme saved, but it could not be made active. Try again."
+            : "The theme could not be made active, so it was not saved. Try again.",
+        );
         return;
       }
       onOpenChange(false);
@@ -986,7 +1024,7 @@ export function ThemeEditorPanel({
             (appearance === "light" || appearance === "dark") &&
             appearanceLockReason(appearance) === null
           ) {
-            setActiveAppearance(appearance);
+            setPickedAppearance(appearance);
           }
         }}
       >

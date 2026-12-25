@@ -1,3 +1,4 @@
+import { canPerformPullRequestAction } from "@t3tools/client-runtime/pull-request-actions";
 import { pullRequestTabOffset } from "./pullRequestTabScroll";
 import { guideFocusedRows, type GuideDiffFocus } from "./guide/guideDiffFocus";
 import { PullRequestGuideContent } from "./guide/PullRequestGuideScreen";
@@ -17,12 +18,7 @@ import {
   PR_ROW_EXIT,
   PR_POSITION_LAYOUT,
 } from "./pullRequestAnimations";
-import {
-  canPerformPullRequestAction,
-  openOnProviderLabel,
-  PR_ACTION_ICONS,
-  PR_ACTION_LABELS,
-} from "./pullRequestActions";
+import { openOnProviderLabel, PR_ACTION_ICONS, PR_ACTION_LABELS } from "./pullRequestActions";
 import * as Clipboard from "expo-clipboard";
 import { ControlPillMenu } from "../../components/ControlPillMenu";
 import { MaterialIconButton } from "../../components/MaterialIconButton";
@@ -385,6 +381,7 @@ export function PullRequestRouteScreen({ route }: StaticScreenProps<PullRequestP
     <PullRequestMarkdownRepository
       params={params}
       value={pr?.provider === "github" ? pr.url : null}
+      url={pr?.url}
     >
       <View className={Platform.OS === "android" ? "flex-1 bg-header" : "flex-1 bg-screen"}>
         <NativeStackScreenOptions
@@ -777,13 +774,16 @@ export function PullRequestFileRouteScreen({
   const { loadMore } = result;
   const parsed = filter.parsed;
   const reviewDraft = usePullRequestReviewDraft(route.params);
-  const viewed = usePullRequestFilesViewed(route.params, commit ? null : detail.data);
   const [commitViewedPaths, setCommitViewedPaths] = useState<ReadonlySet<string>>(() => new Set());
   const permissions = usePullRequestPermissions(route.params, detail.data);
   const scopeKey = pullRequestReviewKey(route.params);
   const [diffHead, setDiffHead] = useState({ scopeKey, sha: detail.data?.headSha ?? null });
   if (diffHead.scopeKey !== scopeKey || (!diffHead.sha && detail.data?.headSha))
     setDiffHead({ scopeKey, sha: detail.data?.headSha ?? null });
+  const viewed = usePullRequestFilesViewed(route.params, commit ? null : detail.data, {
+    headSha: diffHead.sha,
+    onOutdated: refreshDetail,
+  });
   const staleDiff = Boolean(
     !commit && diffHead.sha && detail.data?.headSha && diffHead.sha !== detail.data.headSha,
   );
@@ -1120,7 +1120,10 @@ export function PullRequestFileRouteScreen({
               initialRowIndex={focusIndex >= 0 ? Math.max(0, focusIndex - 3) : undefined}
               nativeViewRef={nativeView}
               refreshing={result.refreshing}
-              onPullToRefresh={result.onPullRefresh}
+              onPullToRefresh={() => {
+                result.onPullRefresh();
+                setDiffHead({ scopeKey, sha: detail.data?.headSha ?? null });
+              }}
               style={StyleSheet.absoluteFill}
               rowsJson={bridge.rowsJson}
               themeJson={bridge.themeJson}

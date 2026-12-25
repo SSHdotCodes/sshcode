@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { BOT_SEND_NOTE_MAX } from "@t3tools/contracts";
 import { useId, useState } from "react";
 
@@ -44,9 +45,12 @@ function SendToBotDialog({ request }: { readonly request: SendToBotRequest }) {
   const bot = appAtomRegistry
     .get(environmentBotsAtom(request.environmentId))
     .list.find((candidate) => candidate.id === request.botId);
-  const chatTitle =
+  const chatTitle = usePrivacyLabel()(
+    "Chat",
+    request.threadId,
     readThreadShell({ environmentId: request.environmentId, threadId: request.threadId })?.title ??
-    "this chat";
+      "this chat",
+  );
   if (!bot) return null;
 
   const send = async () => {

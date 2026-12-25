@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { Tooltip, TooltipTrigger, TooltipPopup } from "../ui/tooltip";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, PullRequestRef, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
@@ -185,6 +186,7 @@ function ThreadPicker({
   onSelect: (threadId: ThreadId) => void;
 }) {
   const threads = useThreadShells(true, true);
+  const privateLabel = usePrivacyLabel();
   const linking = usePullRequestLinking(environmentId);
   const projects = useProjects();
   const [query, setQuery] = useState("");
@@ -224,9 +226,15 @@ function ThreadPicker({
               >
                 <MessageSquareIcon aria-hidden className="size-4 shrink-0" />
                 <span className="flex min-w-0 flex-1 flex-col">
-                  <span className="truncate">{thread.title || "Untitled chat"}</span>
+                  <span className="truncate">
+                    {privateLabel("Chat", thread.id, thread.title || "Untitled chat")}
+                  </span>
                   <span className="truncate text-xs text-muted-foreground">
-                    {projectNames.get(thread.projectId)}
+                    {privateLabel(
+                      "Project",
+                      thread.projectId,
+                      projectNames.get(thread.projectId) ?? "",
+                    )}
                   </span>
                 </span>
                 {linked ? (

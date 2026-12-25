@@ -158,13 +158,30 @@ export function isUnusedClaudeCompaction(text: string, interruptedCut?: string) 
   });
 }
 
+// The field in a tool's stored result that names the background work it started or resumed.
+const backgroundWorkField = (result: unknown) => {
+  if (typeof field(result, "backgroundTaskId") === "string") return "backgroundTaskId";
+  if (typeof field(result, "resumedAgentId") === "string") return "resumedAgentId";
+  if (typeof field(result, "agentId") === "string" && field(result, "status") === "async_launched")
+    return "agentId";
+  // Workflows and monitors. The to-do tools' results have a taskId too.
+  return typeof field(result, "taskId") === "string" &&
+    (field(result, "status") === "async_launched" || field(result, "persistent") !== undefined)
+    ? "taskId"
+    : undefined;
+};
+
+/** Whether a transcript, or one line of it, can hold a result `backgroundWorkField` knows. */
+export const mayStartClaudeBackgroundWork = (transcript: string) =>
+  /"(backgroundTaskId|resumedAgentId|async_launched|persistent)"/.test(transcript);
+
 // On resume Claude queues a notification for inherited background tasks. Its result can
 // arrive before /compact's boundary. Only the parent session owns those tasks.
 export function detachClaudeCompactionTasks(copy: string, sourceSessionId: string) {
   if (!isUnusedClaudeCompaction(copy)) return undefined;
   const lines = copy.split("\n");
   for (const [index, line] of lines.entries()) {
-    if (!line.includes('"backgroundTaskId"')) continue;
+    if (!mayStartClaudeBackgroundWork(line)) continue;
     const entry: unknown = JSON.parse(line);
     if (
       field(entry, "type") !== "user" ||
@@ -172,16 +189,52 @@ export function detachClaudeCompactionTasks(copy: string, sourceSessionId: strin
     )
       continue;
     const result = field(entry, "toolUseResult");
-    if (
-      typeof result !== "object" ||
-      result === null ||
-      typeof field(result, "backgroundTaskId") !== "string"
-    )
-      continue;
-    Reflect.deleteProperty(result, "backgroundTaskId");
+    const work = backgroundWorkField(result);
+    if (work === undefined) continue;
+    Reflect.deleteProperty(result as object, work);
     lines[index] = JSON.stringify(entry);
   }
   return lines.join("\n");
+}
+
+/**
+ * Whether Claude has read every report queued for this background task, inside its turn or as a
+ * turn of its own. False while one still waits, or when the transcript names none.
+ */
+export function claudeReadTaskReports(transcript: string, taskId: string) {
+  let queued = 0;
+  let read = 0;
+  for (const line of transcript.split("\n")) {
+    if (!line.includes(`<task-id>${taskId}</task-id>`)) continue;
+    const [entry] = parseTranscript(line, true) ?? [];
+    if (entry === undefined || field(entry, "isSidechain") === true) continue;
+    const report = queuedCommand(entry)
+      ? field(field(entry, "attachment"), "prompt")
+      : field(entry, "type") === "user"
+        ? field(field(entry, "message"), "content")
+        : undefined;
+    if (isEnqueue(entry)) queued += 1;
+    else if (startsWithTaskNotification(report)) read += 1;
+  }
+  return read > 0 && read >= queued;
+}
+
+/** These entries from the end of a transcript, or undefined when one of them is not there. */
+export function claudeEntriesByUuid(transcriptEnd: string, uuids: ReadonlyArray<unknown>) {
+  const entries: Array<Entry> = [];
+  for (const uuid of new Set(uuids)) {
+    const at = transcriptEnd.lastIndexOf(`"uuid":${JSON.stringify(uuid)}`);
+    if (at < 0) return undefined;
+    const end = transcriptEnd.indexOf("\n", at);
+    const line = transcriptEnd.slice(
+      transcriptEnd.lastIndexOf("\n", at) + 1,
+      end < 0 ? undefined : end,
+    );
+    const [entry] = parseTranscript(line) ?? [];
+    if (entry === undefined || uuidOf(entry) !== uuid) return undefined;
+    entries.push(entry);
+  }
+  return entries;
 }
 
 /** The active branch from its first entry to the newest one, following `parentUuid`. */
@@ -485,7 +538,7 @@ export function claudePreparedCompactionTail(input: {
   // Older versions only identify a segment, so keep the source's conservative budget there.
   const metadata = field(copyEntries[boundary], "compactMetadata");
   const preserved = field(metadata, "preservedMessages");
-  const ids = field(preserved, "allUuids") ?? field(preserved, "uuids");
+  const ids = field(preserved, "uuids");
   if (Array.isArray(ids)) {
     const keep = new Set<unknown>(ids);
     const retained = copyEntries.filter((entry) => keep.has(uuidOf(entry)));
@@ -517,6 +570,32 @@ export function claudeCursorInTranscript(
     if (uuid !== undefined && field(forkedFrom, "messageUuid") === cursor) copied ??= uuid;
   }
   return { uuid: copied, sources: [...sources] };
+}
+
+/**
+ * The last answer the session already held at `since`, walking back from its newest entry: where
+ * a moved, imported or forked chat picked it up. Undefined when the session began after that.
+ */
+export function claudeAnswerBefore(transcript: string, since: number): string | undefined {
+  const chain = new Map(
+    (parseTranscript(transcript, true) ?? [])
+      .filter(isChainEntry)
+      .map((entry) => [uuidOf(entry), entry] as const),
+  );
+  let uuid = [...chain.keys()].at(-1);
+  for (let entry = chain.get(uuid); entry !== undefined; entry = chain.get(uuid)) {
+    const timestamp = field(entry, "timestamp");
+    if (
+      field(entry, "type") === "assistant" &&
+      typeof timestamp === "string" &&
+      Date.parse(timestamp) < since
+    )
+      return uuid;
+    chain.delete(uuid);
+    const parent = field(entry, "parentUuid") ?? field(entry, "logicalParentUuid");
+    uuid = typeof parent === "string" ? parent : undefined;
+  }
+  return undefined;
 }
 
 /** The entry copied from `sourceUuid` of `sourceSessionId`, when this transcript holds one. */

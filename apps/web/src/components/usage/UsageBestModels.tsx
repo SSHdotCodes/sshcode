@@ -199,7 +199,7 @@ function HowPicked({ table }: { readonly table: ModelBenchmarkTable }) {
     <Popover>
       <PopoverTrigger
         openOnHover
-        render={<InlineButton tone="muted" />}
+        render={<InlineButton icon tone="muted" />}
         aria-label="How the best models are picked"
       >
         <InfoIcon className="size-3.5" aria-hidden />

@@ -359,7 +359,7 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
                   <p>
                     {openOriginalLink
                       ? "This image could not be loaded."
-                      : "Image unavailable. The file may have been moved or deleted."}
+                      : "Image unavailable. The file may be damaged, moved or deleted."}
                   </p>
                   {openOriginalLink}
                 </ExpandedMediaFailure>

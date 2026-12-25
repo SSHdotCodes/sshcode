@@ -5,6 +5,7 @@ import {
   EnvironmentId,
   ForwardCompatibleOptional,
   ProjectId,
+  StoredWord,
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
@@ -65,8 +66,9 @@ export type EnvironmentMachineKind = typeof EnvironmentMachineKind.Type;
 export const isEnvironmentMachineKind = Schema.is(EnvironmentMachineKind);
 
 export const ExecutionEnvironmentPlatform = Schema.Struct({
-  os: ExecutionEnvironmentPlatformOs,
-  arch: ExecutionEnvironmentPlatformArch,
+  // A newer server may name one this build does not know.
+  os: StoredWord(ExecutionEnvironmentPlatformOs, "unknown"),
+  arch: StoredWord(ExecutionEnvironmentPlatformArch, "other"),
   /** Hardware shape detected at startup. Absent when the host gives no usable
       signal (containers, Windows, unknown DMI), on servers that predate it, or
       when a newer server names a kind this build cannot draw. */
@@ -130,6 +132,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   sharedChoices: Schema.optionalKey(Schema.Boolean),
   /** Uploaded files may accompany question answers. */
   questionAttachments: Schema.optionalKey(Schema.Boolean),
+  /** Accepts `thread.user-input.keep-open` while the user works on a question. */
+  questionKeepOpen: Schema.optionalKey(Schema.Boolean),
   /** Missing on servers that only accept image attachments. */
   fileAttachments: Schema.optionalKey(
     Schema.Struct({
@@ -230,7 +234,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Can grant write access and undo edits made through Link. */
   threadLinksWrite: Schema.optionalKey(Schema.Boolean),
   /** Whether this server can make link invites now; read beside `threadLinksRemote`. */
-  threadLinksRemoteInvites: Schema.optionalKey(
+  threadLinksRemoteInvites: ForwardCompatibleOptional(
     Schema.Literals(["ok", "no-guest-address", "encryption-required"]),
   ),
   /** Server resolves message delivery and model-selection context and validates
@@ -244,7 +248,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** The update path clients should offer for this server. Absent on
       servers that must be relaunched manually (dev checkouts, Windows
       foreground runs, pre-update servers). */
-  serverSelfUpdate: Schema.optionalKey(ServerSelfUpdateCapability),
+  serverSelfUpdate: ForwardCompatibleOptional(ServerSelfUpdateCapability),
   /** Manual commands must update this install, not the host's default global prefix. */
   serverInstallation: ForwardCompatibleOptional(ServerInstallation),
   /** Server can stream self-update progress before acknowledging the
@@ -286,6 +290,9 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** This computer receives the owner's phone from a primary Mac (`ownerPhones.sync`), never by a
       code of its own. Absent on computers that manage their own phone list. */
   ownerPhoneSync: Schema.optionalKey(Schema.Boolean),
+  /** A git action goes on when its client disconnects, and the client can ask for it again
+      (`GitRunStackedActionInput.resume`). Older servers stop it, and would run it twice. */
+  gitActionResume: Schema.optionalKey(Schema.Boolean),
   /** Server keeps its host awake while runs are active (`keepAwakeWhileAgentsWork`). Absent on
       desktop-hosted servers, whose app keeps the computer awake itself. */
   serverKeepAwake: Schema.optionalKey(Schema.Boolean),

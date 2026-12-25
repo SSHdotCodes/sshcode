@@ -24,6 +24,7 @@ import type {
 import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 import * as Context from "effect/Context";
+import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
 import * as Layer from "effect/Layer";
 import * as Clock from "effect/Clock";
@@ -59,6 +60,8 @@ import {
   realWorktreesDirectory,
   WARM_WORKTREES_DIRECTORY,
 } from "./worktreesDirectory.ts";
+import { cleanGitLeftovers } from "./retention/gitLeftovers.ts";
+import { branchNameFromHeadRef } from "./vcs/gitRefs.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import { isUncPath } from "@t3tools/shared/path";
 import { resolveDeepestRealPath } from "./workspace/WorkspaceScope.ts";
@@ -66,6 +69,7 @@ import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
 import * as WarmWorktreePool from "./project/WarmWorktreePool.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { formatStorageBytes } from "@t3tools/shared/storageUsage";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { databaseStoragePreview, reclaimDatabaseSpace } from "./storageDatabase.ts";
 
@@ -88,10 +92,20 @@ const REPORT_ENTRY_LIMIT = 200;
 const isGitCommandError = Schema.is(GitCommandError);
 const isStorageMaintenanceError = Schema.is(StorageMaintenanceError);
 
-function cleanupFailureReason(error: { readonly message: string }) {
-  return isGitCommandError(error)
-    ? `${error.command}: ${error.detail.split(/\r?\n/)[0]}${error.reason ? ` (${error.reason})` : ""}`
-    : (error.message.split(/\r?\n/)[0] ?? error.message);
+/** Git's own words stay; the names of file system and database calls do not. */
+export function cleanupFailureReason(error: { readonly _tag?: string; readonly message: string }) {
+  if (isGitCommandError(error))
+    return `${error.command}: ${error.detail.split(/\r?\n/)[0]}${error.reason ? ` (${error.reason})` : ""}`;
+  switch (error._tag) {
+    case "PlatformError":
+      return "SSHCode could not read or remove a file here. Check who may change this folder.";
+    case "SqlError":
+      return "The chat history could not be read. Try again.";
+    case "OrchestratorProjectionError":
+      return "The chat could not be read. Try again.";
+    default:
+      return error.message.split(/\r?\n/)[0] ?? error.message;
+  }
 }
 
 const worktreeCleanupEnabled = (rules: WorktreeCleanupRules) =>
@@ -132,6 +146,7 @@ export function storageCleanupThreadIdle(thread: OrchestrationV2ThreadShell, now
   return (
     thread.worktreePath !== null &&
     thread.activeRunId === null &&
+    thread.providerRetryAt === undefined &&
     (thread.status === "idle" ||
       thread.status === "completed" ||
       thread.status === "interrupted" ||
@@ -317,6 +332,15 @@ const make = Effect.gen(function* () {
       .pipe(Effect.map((resources) => resources.length > 0));
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const cleanGit = cleanGitLeftovers.pipe(
+    Effect.provideService(SqlClient.SqlClient, sql),
+    Effect.provideService(GitVcsDriver.GitVcsDriver, git),
+    Effect.provideService(FileSystem.FileSystem, fs),
+    Effect.provideService(Path.Path, path),
+    Effect.provideService(Crypto.Crypto, yield* Crypto.Crypto),
+  );
+  // Once a day, and at every sweep while a pass left something for the next one.
+  let cleanGitAt = 0;
   // Turn startup leases a checkout's stored path; Git mutations lease its canonical path,
   // which differs under a linked worktrees folder. Removal holds both, stored path first.
   const withRemovalLease = <A, E, R>(worktreePath: string, effect: Effect.Effect<A, E, R>) =>
@@ -541,8 +565,8 @@ const make = Effect.gen(function* () {
           kind: "worktree",
           outcome: "kept",
           reason: linked
-            ? "No thread uses this worktree"
-            : "No thread uses this folder, and it isn't a git worktree",
+            ? "No chat uses this worktree"
+            : "No chat uses this folder, and it is not a Git worktree",
           path: worktreePath,
           threadId: null,
           threadTitle: null,
@@ -660,7 +684,7 @@ const make = Effect.gen(function* () {
       ],
       maxOutputBytes: 64 * 1024,
     });
-    if (status.stdoutTruncated) return "local changes exceed the inspection limit";
+    if (status.stdoutTruncated) return "it has too many local changes to check";
     const records = status.stdout.split("\0").filter(Boolean);
     let count = 0;
     for (let i = 0; i < records.length; i++) {
@@ -675,7 +699,7 @@ const make = Effect.gen(function* () {
       args: ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
       maxOutputBytes: 64 * 1024,
     });
-    if (ignored.stdoutTruncated) return "ignored files exceed the inspection limit";
+    if (ignored.stdoutTruncated) return "it has too many ignored files to check";
     const file = ignored.stdout
       .split("\0")
       .find((entry) => entry !== "" && !/(^|\/)node_modules\/$/.test(entry));
@@ -691,18 +715,24 @@ const make = Effect.gen(function* () {
       operation: "StorageCleanup.cleanupGit",
       cwd,
       args,
+      // Its words are matched below, so they must not be translated.
+      env: { LC_ALL: "C" },
       allowNonZeroExit: true,
       timeoutMs: 300_000,
     });
-    if (result.exitCode !== 0)
+    if (result.exitCode !== 0) {
+      const lines = result.stderr.trim().split(/\r?\n/);
+      // Warnings can come before the reason.
+      const reason = lines.find((line) => /^(?:fatal|error):/.test(line)) ?? lines[0];
       return yield* Effect.fail(
         new GitCommandError({
           operation: "StorageCleanup.cleanupGit",
           command,
           cwd,
-          detail: result.stderr.trim().split(/\r?\n/)[0]?.slice(0, 1000) || "command failed",
+          detail: reason?.slice(0, 1000) || "command failed",
         }),
       );
+    }
   });
 
   const cleanWorktrees = Effect.fn("StorageCleanup.cleanWorktrees")(function* (
@@ -733,9 +763,13 @@ const make = Effect.gen(function* () {
         `;
     const deletedThreads = (yield* Effect.forEach(deletedRows, (row) =>
       decodeCleanupThread(row.payload_json).pipe(
-        Effect.map((thread) => ({ ...thread, workspaceRoot: row.workspaceRoot })),
+        Effect.map((thread) => [{ ...thread, workspaceRoot: row.workspaceRoot }]),
+        // A record that cannot be read names no folder to remove. The other chats still do.
+        Effect.orElseSucceed(() => []),
       ),
-    )).filter((thread) => thread.worktreePath !== null && thread.branch !== null);
+    ))
+      .flat()
+      .filter((thread) => thread.worktreePath !== null && thread.branch !== null);
     const snapshot = yield* readThreads();
     const refreshedDefaultRefs = new Map<string, Set<string>>();
     const groups = Map.groupBy(
@@ -745,9 +779,17 @@ const make = Effect.gen(function* () {
     // Resolve ordinary paths once per sweep. Recheck aliases after measurement,
     // since a link can change targets without a new binding in the database.
     const canonicalBindings = new Set<string>();
+    // A deleted chat's subagents worked in its folder, so one answer covers them all.
+    const answered = new Set<string>();
     const candidates = [
       ...[...groups.values()].map((group) => worktreeOwner(group) ?? group[0]!),
-      ...deletedThreads.filter((thread) => !groups.has(path.resolve(thread.worktreePath!))),
+      ...deletedThreads.filter((thread) => {
+        const folder = path.resolve(thread.worktreePath!);
+        const key = [folder, thread.branch, thread.projectId].join("\0");
+        if (groups.has(folder) || answered.has(key)) return false;
+        answered.add(key);
+        return true;
+      }),
     ];
     for (const thread of candidates) {
       const settings = resolveWorktreeCleanup(serverSettings, thread.projectId);
@@ -775,33 +817,33 @@ const make = Effect.gen(function* () {
         if (yield* privateWorktree(worktreePath)) return;
         if (deleted && !settings.worktreeOnDelete) return keep("no rules apply");
         if (group.length > 1 && worktreeOwner(group) === undefined)
-          return keep(`shared by ${group.length} threads`);
-        if (project === undefined) return keep("project is unavailable");
+          return keep(`shared by ${group.length} chats`);
+        if (project === undefined) return keep("its project is gone");
         if (
           thread.branch === null ||
           (!deleted && !group.every((member) => storageCleanupThreadIdle(member, now)))
         )
-          return keep("thread is running or has pending work");
+          return keep("its chat is still working or has work waiting");
         if (group.some((member) => member.branch !== thread.branch))
-          return keep("a subagent thread's branch differs from this worktree's branch");
-        if (hasTerminal(worktreePath)) return keep("open terminal");
+          return keep("a subagent's chat is on another branch");
+        if (hasTerminal(worktreePath)) return keep("a terminal is open in it");
         // Roots are canonical, so compare canonical paths. A symlinked parent
         // (a linked drive) is fine; a symlinked worktree directory is not.
         const realPath = yield* fs.realPath(worktreePath);
         const realParent = yield* fs.realPath(path.dirname(worktreePath));
         if (realPath !== path.join(realParent, path.basename(worktreePath)))
-          return keep("worktree is a symbolic link");
+          return keep("this folder is only a link to another folder");
         if (!roots.some((root) => inside(root, realPath)))
-          return keep("outside the managed worktree folder");
+          return keep("it is not in the folder where SSHCode keeps worktrees");
         if (yield* containsProjectRoot(worktreePath, [project, ...snapshot.projects], realPath))
-          return keep("contains a project checkout");
+          return keep("a project is inside it");
         // A linked worktree has a .git file. Never remove a main checkout.
         const gitLink = yield* fs
           .stat(path.join(worktreePath, ".git"))
           .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
-        if (gitLink?.type !== "File") return keep("not a linked worktree");
+        if (gitLink?.type !== "File") return keep("it is not a Git worktree");
         if (yield* branchChanged(worktreePath, thread.branch))
-          return keep("repository or branch changed");
+          return keep("its repository or branch changed");
         const changes = yield* localChangesReason(worktreePath, settings);
         if (changes !== null) return keep(changes);
         // The project's settle script starts in the worktree right after a
@@ -833,7 +875,7 @@ const make = Effect.gen(function* () {
           settledFor >= settings.worktreeSettledAfterDays * DAY_MS;
         let eligible = deleted || old || settled;
         let removalReason = deleted
-          ? "thread was deleted"
+          ? "its chat was deleted"
           : old
             ? `inactive for ${Math.floor((now - activityAt) / DAY_MS)} days`
             : `settled for ${settledDays} days`;
@@ -841,7 +883,7 @@ const make = Effect.gen(function* () {
           const repositoryCwd = path.resolve(project.workspaceRoot);
           const remote = yield* git.resolvePrimaryRemoteName(repositoryCwd);
           const branch = yield* git.resolveDefaultBranchName(repositoryCwd, remote);
-          if (branch === null) return keep("default branch is unavailable");
+          if (branch === null) return keep("the default branch was not found");
           const defaultRef = `refs/remotes/${remote}/${branch}`;
           const refreshed = refreshedDefaultRefs.get(repositoryCwd) ?? new Set<string>();
           if (!refreshed.has(defaultRef)) {
@@ -897,10 +939,10 @@ const make = Effect.gen(function* () {
         // the removal. Read only this path's threads: a full snapshot per
         // worktree takes seconds on large databases.
         const blockedSinceCheck = Effect.fnUntraced(function* () {
-          if (yield* ownsCwd(worktreePath)) return "owned execution is still using this checkout";
+          if (yield* ownsCwd(worktreePath)) return "an agent or a command is still using it";
           const latestProjects = yield* projectStore.listShells();
           if (yield* containsProjectRoot(worktreePath, [project, ...latestProjects], realPath))
-            return "contains a project checkout";
+            return "a project is inside it";
           const bindings = yield* projections.getThreadWorktreePaths();
           const latest = [];
           for (const entry of bindings) {
@@ -916,23 +958,23 @@ const make = Effect.gen(function* () {
               pathKey(real) === pathKey(realPath) ||
               inside(realPath, real)
             )
-              return "contains another thread's workspace";
+              return "another chat works inside it";
           }
-          if (hasTerminal(worktreePath)) return "open terminal";
+          if (hasTerminal(worktreePath)) return "a terminal is open in it";
           if (deleted) {
             if (
               latest.length > 0 ||
               !resolveWorktreeCleanup(yield* settingsService.getSettings, thread.projectId)
                 .worktreeOnDelete
             )
-              return "thread or cleanup settings changed since check";
+              return "its chat or the cleanup settings just changed";
             // V2 deletion queues durable cleanup. Do not remove its checkout until
             // every effect has finished successfully or was explicitly cancelled.
             const pendingCleanup = yield* sql`
               SELECT 1 FROM orchestration_v2_effect_outbox
               WHERE thread_id = ${thread.id} AND status NOT IN ('succeeded', 'cancelled') LIMIT 1
             `;
-            if (pendingCleanup.length > 0) return "thread deletion is still pending";
+            if (pendingCleanup.length > 0) return "its chat is still being deleted";
           } else {
             const latestShells = yield* Effect.forEach(latest, (entry) =>
               projections.getThreadShell(entry.threadId),
@@ -957,7 +999,7 @@ const make = Effect.gen(function* () {
                 );
               })
             )
-              return "thread activity or shared worktree changed since check";
+              return "its chat was just used or changed";
           }
           // Sessions can outlive their run and can be shared across app threads.
           const sessionRows = yield* sql<{ payload_json: string }>`
@@ -975,7 +1017,7 @@ const make = Effect.gen(function* () {
               (cwd === worktreePath || inside(worktreePath, cwd)) &&
               (yield* providerSessions.isLive(session.id))
             )
-              return "provider session is still open";
+              return "an agent is still open in it";
           }
           return null;
         });
@@ -992,7 +1034,7 @@ const make = Effect.gen(function* () {
             path: worktreePath,
             expectedHead: head.commitSha,
           });
-          if (outcome === "in-use") return keep("worktree is still in use or changed since check");
+          if (outcome === "in-use") return keep("it is in use or just changed");
           if (outcome === "recycled") {
             entries.push({ ...entry, outcome: "removed", reason: sentence(removalReason) });
             yield* gitManager.invalidateStatus(project.workspaceRoot);
@@ -1004,12 +1046,12 @@ const make = Effect.gen(function* () {
         const blockedWhileMeasuring = yield* blockedSinceCheck();
         if (blockedWhileMeasuring !== null) return keep(blockedWhileMeasuring);
         if (yield* branchChanged(worktreePath, thread.branch))
-          return keep("repository or branch changed since check");
+          return keep("its repository or branch just changed");
         if (
           (yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" })).commitSha !==
           head.commitSha
         )
-          return keep("commit changed since check");
+          return keep("it just got a new commit");
         const finalChanges = yield* localChangesReason(worktreePath, settings);
         if (finalChanges !== null) return keep(finalChanges);
         const current = resolveWorktreeCleanup(
@@ -1022,18 +1064,30 @@ const make = Effect.gen(function* () {
               current[key as keyof typeof settings] !== settings[key as keyof typeof settings],
           )
         )
-          return keep("settings changed since check");
+          return keep("the cleanup settings just changed");
         // Clean only untracked files; Git must still refuse removal if a tracked
         // edit arrives after our last status check.
-        if (yield* ownsCwd(worktreePath))
-          return keep("owned execution is still using this checkout");
-        if (settings.worktreeKeepWhen === "tracked-changes")
-          yield* cleanupGit(worktreePath, ["clean", "-ffdx"], "git clean");
-        yield* cleanupGit(
+        if (yield* ownsCwd(worktreePath)) return keep("an agent or a command is still using it");
+        const remove = cleanupGit(
           project.workspaceRoot,
           ["-c", "status.showUntrackedFiles=normal", "worktree", "remove", worktreePath],
           "git worktree remove",
         );
+        yield* settings.worktreeKeepWhen === "tracked-changes"
+          ? remove.pipe(
+              // Git asks about untracked files last. A worktree that stays for another reason,
+              // locked or with submodules, keeps its files too.
+              Effect.catchIf(
+                (error) =>
+                  isGitCommandError(error) &&
+                  error.detail.includes("contains modified or untracked files"),
+                () =>
+                  cleanupGit(worktreePath, ["clean", "-ffdx"], "git clean").pipe(
+                    Effect.andThen(remove),
+                  ),
+              ),
+            )
+          : remove;
         entries.push({ ...entry, outcome: "removed", reason: sentence(removalReason), bytes });
         yield* gitManager.invalidateStatus(project.workspaceRoot);
         // Preserve branch and path: ProviderTurnStartService recreates the checkout
@@ -1079,29 +1133,44 @@ const make = Effect.gen(function* () {
     const realBaseDir = yield* fs.realPath(baseDir);
     // Allow aliases in the configured base path while keeping cleanup within its own directories.
     if (realRoot !== path.join(realBaseDir, path.relative(baseDir, configuredRoot))) return removed;
+    // The first file that could not be read or removed. The others go all the same.
+    let failure: PlatformError | undefined;
     const visit = Effect.fn("StorageCleanup.visitFiles")(function* (
       directory: string,
     ): Effect.fn.Return<void, PlatformError | ServerSettingsError> {
       for (const name of yield* fs.readDirectory(directory)) {
-        const target = path.join(directory, name);
-        if ((yield* fs.realPath(target)) !== target || !inside(realRoot, target)) continue;
-        const stat = yield* fs.stat(target);
-        if (stat.type === "Directory" && rotatedLogs) {
-          yield* visit(target);
-        } else if (stat.type === "File" && (!rotatedLogs || /\.(?:log|ndjson)\.\d+$/.test(name))) {
-          const modified = Option.getOrNull(stat.mtime);
-          if (modified !== null && modified.getTime() < now - days * DAY_MS) {
-            const current = (yield* settingsService.getSettings).storageCleanup;
-            if ((rotatedLogs ? current.logsAfterDays : current.browserArtifactsAfterDays) !== days)
-              return;
-            yield* fs.remove(target);
-            removed.files++;
-            removed.bytes += Number(stat.size);
-          }
-        }
+        const rulesChanged = yield* visitEntry(path.join(directory, name), name).pipe(
+          Effect.catchTags({
+            PlatformError: (error) => {
+              // Gone meanwhile, or a link to nothing.
+              if (error.reason._tag !== "NotFound") failure ??= error;
+              return Effect.succeed(false);
+            },
+          }),
+        );
+        if (rulesChanged) return;
       }
     });
+    const visitEntry = Effect.fnUntraced(function* (target: string, name: string) {
+      if ((yield* fs.realPath(target)) !== target || !inside(realRoot, target)) return false;
+      const stat = yield* fs.stat(target);
+      if (stat.type === "Directory" && rotatedLogs) {
+        yield* visit(target);
+      } else if (stat.type === "File" && (!rotatedLogs || /\.(?:log|ndjson)\.\d+$/.test(name))) {
+        const modified = Option.getOrNull(stat.mtime);
+        if (modified !== null && modified.getTime() < now - days * DAY_MS) {
+          const current = (yield* settingsService.getSettings).storageCleanup;
+          if ((rotatedLogs ? current.logsAfterDays : current.browserArtifactsAfterDays) !== days)
+            return true;
+          yield* fs.remove(target);
+          removed.files++;
+          removed.bytes += Number(stat.size);
+        }
+      }
+      return false;
+    });
     yield* visit(realRoot);
+    if (failure !== undefined) return yield* Effect.fail(failure);
     return removed;
   });
 
@@ -1137,28 +1206,27 @@ const make = Effect.gen(function* () {
     const projects = yield* projectStore.list({ includeDeleted: true });
     const keep = (reason: string) => ({ reason, identity: null });
     const canonical = yield* fs.realPath(target);
-    if (yield* privateWorktree(canonical)) return keep("Checkout belongs to the warm pool");
+    if (yield* privateWorktree(canonical))
+      return keep("SSHCode keeps this copy ready for new chats");
     if (canonical !== target)
-      return keep(
-        "Path uses a symbolic link or filesystem alias; inspect the canonical checkout path first",
-      );
+      return keep("Its path goes through a link. Look at the real folder first.");
     const parent = yield* fs.realPath(path.dirname(target));
     if (canonical !== path.join(parent, path.basename(target)))
-      return keep("Worktree is a symbolic link");
+      return keep("This folder is only a link to another folder");
     if (!roots.some((root) => inside(root, canonical)))
-      return keep("Outside the managed worktree folder");
-    if (yield* containsProjectRoot(canonical, projects)) return keep("Contains a project checkout");
+      return keep("It is not in the folder where SSHCode keeps worktrees");
+    if (yield* containsProjectRoot(canonical, projects)) return keep("A project is inside it");
     if ((yield* fs.stat(path.join(canonical, ".git"))).type !== "File")
-      return keep("Not a linked worktree");
+      return keep("It is not a Git worktree");
     if (hasTerminal(canonical) || (yield* ownsCwd(canonical)))
-      return keep("Live execution or terminal is using this worktree");
+      return keep("An agent, a command or a terminal is using it");
     const canonicalCwd = (cwd: string) =>
       fs.realPath(cwd).pipe(Effect.orElseSucceed(() => path.resolve(cwd)));
     for (const resource of yield* ownership.query({ pinsOnly: true })) {
       if (resource.workspace.type !== "local" || resource.workspace.cwd === null) continue;
       const cwd = yield* canonicalCwd(resource.workspace.cwd);
       if (cwd === canonical || inside(canonical, cwd))
-        return keep("Live execution is using this worktree");
+        return keep("An agent or a command is still using it");
     }
     for (const terminals of liveTerminals.values())
       for (const terminal of terminals.values()) {
@@ -1166,8 +1234,7 @@ const make = Effect.gen(function* () {
         for (const raw of [terminal.cwd, terminal.worktreePath]) {
           if (raw === null) continue;
           const cwd = yield* canonicalCwd(raw);
-          if (cwd === canonical || inside(canonical, cwd))
-            return keep("Open terminal is using this worktree");
+          if (cwd === canonical || inside(canonical, cwd)) return keep("A terminal is open in it");
         }
       }
     const allRows = yield* sql<{
@@ -1190,28 +1257,27 @@ const make = Effect.gen(function* () {
         continue;
       }
       const folder = yield* localFolder(ownerPath);
-      if (pathKey(folder) === pathKey(canonical))
-        return keep("A thread uses this worktree through a filesystem alias");
+      if (pathKey(folder) === pathKey(canonical)) return keep("A chat uses it through a link");
       if (
         (!row.deleted || row.pendingCleanup) &&
         (inside(canonical, ownerPath) || inside(canonical, folder))
       )
-        return keep("Contains another thread's workspace");
+        return keep("Another chat works inside it");
     }
     const now = yield* Clock.currentTimeMillis;
     const owners: OrchestrationV2ThreadShell[] = [];
     for (const row of rows) {
       if (row.deleted) {
-        if (row.pendingCleanup) return keep("Thread deletion is still pending");
+        if (row.pendingCleanup) return keep("Its chat is still being deleted");
         continue;
       }
       const shell = yield* projections.getThreadShell(ThreadId.make(row.threadId));
       if (shell === null || !storageCleanupThreadIdle(shell, now))
-        return keep("Thread is running or has pending work");
+        return keep("Its chat is still working or has work waiting");
       owners.push(shell);
     }
     if (owners.length > 1 && worktreeOwner(owners) === undefined)
-      return keep(`Shared by ${owners.length} unrelated threads`);
+      return keep(`Shared by ${owners.length} separate chats`);
     const sessionRows = yield* sql<{ payload_json: string }>`
       SELECT payload_json FROM orchestration_v2_projection_provider_sessions WHERE status NOT IN ('stopped', 'error')
     `;
@@ -1222,7 +1288,7 @@ const make = Effect.gen(function* () {
         (cwd === canonical || inside(canonical, cwd)) &&
         (yield* providerSessions.isLive(session.id))
       )
-        return keep("Provider session is still open");
+        return keep("An agent is still open in it");
     }
     const changes = yield* localChangesReason(canonical, {
       ...resolveWorktreeCleanup(yield* settingsService.getSettings, null),
@@ -1238,15 +1304,15 @@ const make = Effect.gen(function* () {
     const branchResult = yield* git.execute({
       operation: "StorageCleanup.branch",
       cwd: canonical,
-      args: ["symbolic-ref", "--short", "-q", "HEAD"],
+      args: ["symbolic-ref", "--quiet", "HEAD"],
       allowNonZeroExit: true,
     });
     if (branchResult.exitCode !== 0 && branchResult.exitCode !== 1)
-      return keep("Could not inspect the branch");
-    const branch = branchResult.exitCode === 0 ? branchResult.stdout.trim() : null;
+      return keep("Its branch could not be read");
+    const branch = branchNameFromHeadRef(branchResult.stdout);
     const head = (yield* git.resolveCommit({ cwd: canonical, revision: "HEAD" })).commitSha;
     return {
-      reason: "Clean, pushed worktree. Removing it keeps the conversation and branch.",
+      reason: "Clean and pushed. Removing it keeps the chat and the branch.",
       identity: {
         branch,
         head,
@@ -1280,7 +1346,9 @@ const make = Effect.gen(function* () {
     `;
     for (const row of rows) {
       const target = path.resolve(row.worktreePath);
-      if (entries.some((entry) => entry.path === target) || !(yield* fs.exists(target))) continue;
+      if (entries.some((entry) => entry.path === target)) continue;
+      // A folder that cannot be looked at says nothing about the others.
+      if (!(yield* fs.exists(target).pipe(Effect.orElseSucceed(() => false)))) continue;
       entries.push({
         kind: "worktree",
         outcome: "kept",
@@ -1351,36 +1419,46 @@ const make = Effect.gen(function* () {
             selected.expiresAt < (yield* Clock.currentTimeMillis)
           )
             return yield* new StorageMaintenanceError({
-              message: "Refresh the storage preview before running maintenance.",
+              message: "This preview is out of date. Choose Review storage again.",
             });
           let message: string;
           let database: import("@t3tools/contracts").StorageDatabaseReport | undefined;
           if (input.action === "cancel-stale-queued-runs") {
             const current = yield* staleQueuedRuns;
             let cancelled = 0;
+            const refused: Array<{ readonly _tag?: string; readonly message: string }> = [];
             for (const run of selected.runs) {
               if (!current.some((row) => row.runId === run.runId && row.threadId === run.threadId))
                 continue;
               // The orchestrator rechecks status while serializing the command. Never delete messages.
-              yield* engine.dispatch({
-                type: "queued-run.cancel",
-                retainMessage: true,
-                commandId: CommandId.make(`storage-cancel:${selected.id}:${run.runId}`),
-                threadId: ThreadId.make(run.threadId),
-                runId: RunId.make(run.runId),
-              });
-              cancelled++;
+              yield* engine
+                .dispatch({
+                  type: "queued-run.cancel",
+                  retainMessage: true,
+                  commandId: CommandId.make(`storage-cancel:${selected.id}:${run.runId}`),
+                  threadId: ThreadId.make(run.threadId),
+                  runId: RunId.make(run.runId),
+                })
+                .pipe(
+                  Effect.match({
+                    onSuccess: () => cancelled++,
+                    onFailure: (error) => refused.push(error),
+                  }),
+                );
             }
-            message = `Cancelled ${cancelled} stale queued runs. Their messages remain in conversation history.`;
+            // One chat that cannot be read must not keep the queues of all the others.
+            if (cancelled === 0 && refused.length > 0) return yield* Effect.fail(refused[0]!);
+            message = `Cancelled ${cancelled} queued ${cancelled === 1 ? "run" : "runs"}. Their messages stay in the chats.${refused.length > 0 ? ` ${refused.length} could not be cancelled: ${cleanupFailureReason(refused[0]!)}` : ""}`;
           } else if (input.action === "reclaim-space") {
             database = yield* reclaimDatabase;
-            message = `Reclaimed ${database.reclaimedBytes ?? 0} bytes. Conversation history is unchanged.${database.checkpointBusy ? " Active readers kept the WAL open; retry after their reads finish to reclaim the remaining WAL." : ""}`;
+            message = `Reclaimed ${formatStorageBytes(database.reclaimedBytes ?? 0)}. No chats were changed.${database.checkpointBusy ? " The database was in use, so some space is left. Try again later." : ""}`;
           } else if (input.action === "remove-worktree" && input.path !== undefined) {
             const target = path.resolve(input.path);
             const identity = selected.worktrees.get(target);
             if (!identity)
               return yield* new StorageMaintenanceError({
-                message: "This worktree was not eligible in the preview.",
+                message:
+                  "This worktree could not be removed when it was checked. Choose Review storage again.",
               });
             yield* withRemovalLease(
               target,
@@ -1393,7 +1471,7 @@ const make = Effect.gen(function* () {
                   current.identity.owners !== identity.owners
                 )
                   return yield* new StorageMaintenanceError({
-                    message: `Worktree changed since preview: ${current.reason}`,
+                    message: `This worktree changed since the preview: ${current.reason}`,
                   });
                 const common = yield* git.execute({
                   operation: "StorageCleanup.commonDirectory",
@@ -1403,20 +1481,29 @@ const make = Effect.gen(function* () {
                 const gitDirectory = path.resolve(target, common.stdout.trim());
                 if (yield* ownsCwd(target))
                   return yield* new StorageMaintenanceError({
-                    message: "Execution started since the preview.",
+                    message:
+                      "An agent or a command started in this worktree. Wait until it is done, then try again.",
                   });
                 yield* cleanupGit(
                   path.dirname(gitDirectory),
-                  ["--git-dir", gitDirectory, "worktree", "remove", target],
+                  [
+                    "-c",
+                    "status.showUntrackedFiles=normal",
+                    "--git-dir",
+                    gitDirectory,
+                    "worktree",
+                    "remove",
+                    target,
+                  ],
                   "git worktree remove",
                 );
                 yield* gitManager.invalidateStatus(path.dirname(gitDirectory));
               }),
             );
-            message = `Removed ${target}. Conversation history and the branch are preserved.`;
+            message = `Removed ${target}. Its chats and branch are kept.`;
           } else
             return yield* new StorageMaintenanceError({
-              message: "Choose a storage maintenance action.",
+              message: "This cleanup is not known here. Update SSHCode on both computers.",
             });
           preview = undefined;
           const report = yield* maintenancePreview;
@@ -1434,19 +1521,22 @@ const make = Effect.gen(function* () {
           isStorageMaintenanceError(cause)
             ? cause
             : new StorageMaintenanceError({
-                message: `Storage maintenance failed: ${String(cause)}`,
+                message: cleanupFailureReason(cause),
               }),
         ),
       );
+  const sweepChatTemp = Effect.gen(function* () {
+    if (Option.isNone(chatTemp)) return;
+    const states = yield* readTempStates.pipe(Effect.orElseSucceed(() => null));
+    // A failed activity read cannot authorize deletion. ChatTemp rechecks its leases and identities.
+    if (states !== null) yield* chatTemp.value.sweep(states, yield* Clock.currentTimeMillis);
+  });
   const sweep = Effect.fn("StorageCleanup.sweep")(function* (
     trigger: StorageCleanupReport["trigger"],
   ) {
     const now = yield* Clock.currentTimeMillis;
-    if (Option.isSome(chatTemp)) {
-      const states = yield* readTempStates.pipe(Effect.orElseSucceed(() => null));
-      // A failed activity read cannot authorize deletion. ChatTemp rechecks its leases and identities.
-      if (states !== null) yield* chatTemp.value.sweep(states, now);
-    }
+    yield* sweepChatTemp;
+    if (now >= cleanGitAt) cleanGitAt = (yield* cleanGit) ? now : now + DAY_MS;
     const serverSettings = yield* settingsService.getSettings;
     const settings = serverSettings.storageCleanup;
     const entries: StorageCleanupReportEntry[] = [];
@@ -1536,35 +1626,40 @@ const make = Effect.gen(function* () {
       bytesFreed,
       omittedCount: Math.max(0, entries.length - REPORT_ENTRY_LIMIT),
     };
-    yield* SubscriptionRef.set(reportRef, latestReport);
+    // Someone may be reading a review and choosing what to remove, with buttons that still work.
+    if (trigger === "manual" || preview === undefined || preview.expiresAt < now)
+      yield* SubscriptionRef.set(reportRef, latestReport);
     return latestReport;
   });
   // At most one automatic sweep waits at a time. An automatic request made
   // while one is waiting joins it, since that sweep has not read any state yet.
-  // Each manual run still gets its own sweep and report.
-  const automaticSweepQueued = yield* Ref.make(false);
+  // Each manual run still gets its own sweep and report. The end of an agent process, several a
+  // minute with many agents, asks for its scratch folder alone and not for a look at every worktree.
+  const automaticSweepQueued = yield* Ref.make<"all" | "chat-temp" | null>(null);
+  const automaticSweep = Ref.getAndSet(automaticSweepQueued, null).pipe(
+    Effect.flatMap((asked) =>
+      asked === "chat-temp" ? sweepChatTemp : Effect.asVoid(sweep("automatic")),
+    ),
+  );
   const worker = yield* makeDrainableWorker(
     (completion: Deferred.Deferred<StorageCleanupReport, ServerSettingsError> | undefined) =>
-      (completion === undefined ? Ref.set(automaticSweepQueued, false) : Effect.void).pipe(
-        Effect.andThen(
-          sweep(completion === undefined ? "automatic" : "manual").pipe(sweepGate.withPermits(1)),
-        ),
-        Effect.exit,
-        Effect.flatMap((exit) =>
-          completion === undefined
-            ? exit.pipe(
-                Effect.asVoid,
-                Effect.catchCause((cause) =>
-                  Effect.logWarning("storage cleanup failed", { cause }),
-                ),
-              )
-            : Deferred.done(completion, exit).pipe(Effect.asVoid),
-        ),
-      ),
+      completion === undefined
+        ? automaticSweep.pipe(
+            sweepGate.withPermits(1),
+            Effect.catchCause((cause) => Effect.logWarning("storage cleanup failed", { cause })),
+          )
+        : sweep("manual").pipe(
+            sweepGate.withPermits(1),
+            Effect.exit,
+            Effect.flatMap((exit) => Deferred.done(completion, exit)),
+            Effect.asVoid,
+          ),
   );
-  const requestSweep = Ref.getAndSet(automaticSweepQueued, true).pipe(
-    Effect.flatMap((queued) => (queued ? Effect.void : worker.enqueue(undefined))),
-  );
+  const requestSweep = (kind: "all" | "chat-temp") =>
+    Ref.modify(automaticSweepQueued, (queued) => [
+      queued === null,
+      kind === "all" ? kind : (queued ?? kind),
+    ]).pipe(Effect.flatMap((first) => (first ? worker.enqueue(undefined) : Effect.void)));
   const runNow = Effect.gen(function* () {
     const completion = yield* Deferred.make<StorageCleanupReport, ServerSettingsError>();
     yield* worker.enqueue(completion);
@@ -1593,10 +1688,12 @@ const make = Effect.gen(function* () {
     });
     let lastSettings = yield* settingsService.getSettings.pipe(Effect.orDie);
     if (Option.isSome(chatTemp)) {
-      yield* forkParked(Stream.runForEach(chatTemp.value.released, () => requestSweep));
+      yield* forkParked(
+        Stream.runForEach(chatTemp.value.released, () => requestSweep("chat-temp")),
+      );
     }
     yield* forkParkedChore(
-      requestSweep.pipe(
+      requestSweep("all").pipe(
         Effect.andThen(worker.drain),
         Effect.repeat(Schedule.spaced("1 hour")),
         Effect.asVoid,
@@ -1611,22 +1708,26 @@ const make = Effect.gen(function* () {
         )
           return Effect.void;
         lastSettings = settings;
-        return requestSweep;
+        return requestSweep("all");
       }),
     );
     yield* forkParked(
       // A deleted thread's worktree waits for its sessions to end. Moving
       // between live statuses, such as running to ready, cannot free one.
-      Stream.runForEach(events, (event) =>
-        (event.type === "thread.deleted" ||
-          event.type === "thread.archived" ||
-          (event.type === "provider-session.updated" &&
-            (event.payload.status === "stopped" || event.payload.status === "error"))) &&
-        (Option.isSome(chatTemp) ||
-          anyWorktreePolicy(lastSettings, (rules) => rules.worktreeOnDelete))
-          ? requestSweep
-          : Effect.void,
-      ).pipe(
+      Stream.runForEach(events, (event) => {
+        if (
+          event.type !== "thread.deleted" &&
+          event.type !== "thread.archived" &&
+          !(
+            event.type === "provider-session.updated" &&
+            (event.payload.status === "stopped" || event.payload.status === "error")
+          )
+        )
+          return Effect.void;
+        if (anyWorktreePolicy(lastSettings, (rules) => rules.worktreeOnDelete))
+          return requestSweep("all");
+        return Option.isSome(chatTemp) ? requestSweep("chat-temp") : Effect.void;
+      }).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("Storage cleanup event stream failed", { cause }),
         ),

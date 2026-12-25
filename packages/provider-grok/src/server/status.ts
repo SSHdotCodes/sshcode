@@ -8,6 +8,8 @@ import {
 } from "@t3tools/contracts";
 import type { GrokSettings } from "../settings.ts";
 import type * as EffectAcpSchema from "effect-acp/compat";
+import { agentInstallCommand } from "@t3tools/shared/agentInstallCommands";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
@@ -480,8 +482,10 @@ export const checkGrokProviderStatus = Effect.fn("checkGrokProviderStatus")(func
         status: "error",
         auth: { status: "unknown" },
         message: isCommandMissingCause(error)
-          ? "Grok CLI (`grok`) is not installed or not on PATH."
-          : "Failed to execute Grok CLI health check.",
+          ? grokSettings.binaryPath === "grok"
+            ? `Grok is not installed on this computer. In a terminal here, run \`${agentInstallCommand("grok", (yield* HostProcess.Platform) === "win32")}\`, then refresh.`
+            : `Could not find Grok at \`${grokSettings.binaryPath}\`. Check its binary path in Settings › Providers.`
+          : "Grok could not be started. Check its path in Settings › Providers.",
       },
     });
   }
@@ -498,7 +502,7 @@ export const checkGrokProviderStatus = Effect.fn("checkGrokProviderStatus")(func
         status: "error",
         auth: { status: "unknown" },
         refreshing: true,
-        message: "Grok CLI is installed but timed out while running `grok --version`.",
+        message: "Grok is installed, but `grok --version` took too long to answer.",
       },
     });
   }
@@ -521,7 +525,7 @@ export const checkGrokProviderStatus = Effect.fn("checkGrokProviderStatus")(func
         version,
         status: "error",
         auth: { status: "unknown" },
-        message: "Grok CLI is installed but failed to run.",
+        message: "Grok is installed, but it did not start. Run it in a terminal to see why.",
       },
     });
   }
@@ -617,14 +621,15 @@ export const checkGrokProviderStatus = Effect.fn("checkGrokProviderStatus")(func
         version,
         status: "error",
         auth,
-        message: "Grok CLI is installed but not logged in. Run `grok login`.",
+        message:
+          "Grok is signed out. In a terminal on this computer, run `grok login`, then refresh.",
       },
     });
   }
 
   // A ready inventory replaces the previous one, so fallback models are never authoritative.
   const incompleteMessage = acpFailed
-    ? "Grok CLI is installed but ACP initialize failed. Model options may be incomplete."
+    ? "Grok is installed, but it did not list its models. Some may be missing."
     : discoveredModels.length === 0
       ? "Grok CLI did not list any models. Model options may be incomplete."
       : undefined;

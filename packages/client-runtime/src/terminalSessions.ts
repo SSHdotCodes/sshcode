@@ -23,6 +23,20 @@ export const TERMINAL_HOST_UPDATE_MESSAGE =
   "Update SSHCode on this computer to use Terminal sessions.";
 export const TERMINAL_MESSAGE_MAX_LENGTH = 100_000;
 
+/** The question before terminals are closed by hand: their programs end with them. */
+export const closeTerminalWords = (labels: readonly [string, ...string[]]) =>
+  labels.length === 1
+    ? {
+        title: `Close terminal "${labels[0]}"?`,
+        effect: "This stops the running process and clears its history.",
+      }
+    : {
+        title: `Close ${labels.length} terminals?`,
+        effect: `This stops their running processes and clears their histories: ${labels
+          .map((label) => `"${label}"`)
+          .join(", ")}.`,
+      };
+
 export type TerminalHostPhase =
   | "ready"
   | "loading"
@@ -123,6 +137,26 @@ export function composerTextAfterSend(current: string, draft: string, success: b
   if (!success) return current;
   return current.trim() === draft ? "" : current;
 }
+
+const unansweredReplies = new Map<string, { readonly text: string; readonly requestId: string }>();
+
+/** The ids of replies whose answer is still missing, by session: sending one again reuses its id. */
+export const terminalReplyIds = {
+  forSend(sessionId: string, text: string, newId: () => string): string {
+    const unanswered = unansweredReplies.get(sessionId);
+    if (unanswered?.text === text) return unanswered.requestId;
+    const requestId = newId();
+    unansweredReplies.set(sessionId, { text, requestId });
+    return requestId;
+  },
+  sent(sessionId: string): void {
+    unansweredReplies.delete(sessionId);
+  },
+  /** Once its text is gone from the message box, the same words typed again are a new reply. */
+  edited(sessionId: string, text: string): void {
+    if (unansweredReplies.get(sessionId)?.text !== text.trim()) unansweredReplies.delete(sessionId);
+  },
+};
 
 export function terminalCommandFailure(error: unknown, fallback: string): string {
   return error instanceof Error && error.message.trim().length > 0 ? error.message : fallback;

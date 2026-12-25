@@ -95,6 +95,9 @@ describe("describeScheduledTask", () => {
     expect(describeAt({})).toBe("Every 15 minutes · Next run in 10 minutes");
     expect(describeAt({ enabled: false })).toBe("Every 15 minutes · Paused");
     expect(describeAt({ nextRunAt: null })).toBe("Every 15 minutes · Not scheduled");
+    expect(describeAt({ missedRunAt: at })).toBe(
+      "Every 15 minutes · Next run in 10 minutes · Missed 8 AM",
+    );
     expect(
       describeAt({
         schedule: { type: "webhook", signature: null, maxDeliveryAgeMinutes: null },

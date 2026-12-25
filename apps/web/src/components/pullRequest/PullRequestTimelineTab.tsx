@@ -24,7 +24,7 @@ import { RelativeTimeLabel } from "~/components/RelativeTimeLabel";
 import { Button } from "../ui/button";
 import { PullRequestEditButton } from "./PullRequestEditButton";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
-import { toastManager } from "../ui/toast";
+import { toastCommandFailure } from "~/state/commandFailureToast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
   buildPullRequestTimeline,
@@ -37,6 +37,13 @@ import {
   type PullRequestTimelineEvent,
 } from "./pullRequestDetail.logic";
 import { canEditPullRequestComment } from "./pullRequestEditing.logic";
+import {
+  commentChangedMeanwhile,
+  commentEditFrom,
+  dropPullRequestEdit,
+  pullRequestEditKey,
+  usePullRequestEdits,
+} from "./pullRequestEdits";
 import { PullRequestMarkdown } from "./PullRequestMarkdown";
 import { PullRequestMarkdownEditor } from "./PullRequestMarkdownEditor";
 import { PullRequestReactionBar } from "./PullRequestReactions";
@@ -194,7 +201,14 @@ function ConversationCard({
   onOpen: OpenOnHost;
   reactions: ReactionSurface;
 }) {
-  const [editing, setEditing] = useState(false);
+  const editKey = pullRequestEditKey(reactions.environmentId, reactions.reference, {
+    commentId: editable?.id ?? "",
+  });
+  const halfWrittenFrom = usePullRequestEdits((edits) =>
+    editable === null ? undefined : commentEditFrom(edits[editKey], editable.body),
+  );
+  const [opened, setEditing] = useState(false);
+  const editing = editable !== null && (opened || halfWrittenFrom !== undefined);
   const [saving, setSaving] = useState(false);
   const updateComment = useAtomCommand(pullRequestEnvironment.updateComment, {
     reportFailure: false,
@@ -204,6 +218,7 @@ function ConversationCard({
     // A review's own summary is not a kind any host rewrites, which is why `editable` is never
     // one; the check is here because the comment's own type still allows it.
     if (editable === null || saving || editable.kind === "review") return;
+    if (commentChangedMeanwhile(editKey, editable.body, body)) return;
     setSaving(true);
     const result = await updateComment({
       environmentId: reactions.environmentId,
@@ -211,9 +226,10 @@ function ConversationCard({
     });
     setSaving(false);
     if (result._tag === "Failure") {
-      toastManager.add({ type: "error", title: "Could not save the comment" });
+      toastCommandFailure(result, "Could not save the comment", { cutOffToo: true });
       return;
     }
+    dropPullRequestEdit(editKey);
     setEditing(false);
     reactions.onRefresh();
   };
@@ -264,7 +280,8 @@ function ConversationCard({
       {editing && editable !== null ? (
         <div className="px-2 pb-2 pt-3">
           <PullRequestMarkdownEditor
-            value={editable.body}
+            editKey={editKey}
+            value={halfWrittenFrom ?? editable.body}
             cwd={cwd}
             environmentId={reactions.environmentId}
             threadRef={reactions.threadRef}
@@ -592,7 +609,11 @@ export function PullRequestTimelineTab({
   };
 
   const rowKey = (row: PullRequestTimelineRow) => {
-    if (row.kind === "comments") return `comments:${row.events[0]?.id ?? "empty"}`;
+    // By its oldest comment, whichever end that is: a new one joins the group at the other end,
+    // and must not close it on a reader or take away the comment they are editing.
+    if (row.kind === "comments") {
+      return `comments:${row.events.at(order === "newest" ? -1 : 0)?.id ?? "empty"}`;
+    }
     const event = row.event;
     return event.id;
   };

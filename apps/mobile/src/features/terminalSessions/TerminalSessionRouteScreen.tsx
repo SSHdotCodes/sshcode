@@ -10,6 +10,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { claudeRcEnvironment } from "../../state/claudeRc";
 import { useEnvironmentPresentation } from "../../state/presentation";
+import { usePrivacyLabel } from "../../state/use-privacy-mode";
 import { TerminalSessionChat } from "./TerminalSessionChat";
 import {
   TERMINAL_SESSION_LABEL,
@@ -62,12 +63,15 @@ function ReadyTerminalSession(props: {
     updatedAt: "",
     working: false,
   };
+  const privateLabel = usePrivacyLabel();
+  const title = privateLabel("Chat", props.sessionId, session.title || TERMINAL_SESSION_LABEL);
+  const computer = privateLabel("Computer", props.environmentId, props.label);
   useLayoutEffect(() => {
     navigation.setOptions({
-      title: session.title || TERMINAL_SESSION_LABEL,
-      headerSubtitle: `${TERMINAL_SESSION_LABEL} · ${props.label}`,
+      title,
+      headerSubtitle: `${TERMINAL_SESSION_LABEL} · ${computer}`,
     });
-  }, [navigation, session.title, props.label]);
+  }, [navigation, title, computer]);
   return (
     <TerminalSessionChat
       key={`${props.environmentId}:${props.sessionId}`}

@@ -990,6 +990,14 @@ describe("provider-reported model selection", () => {
 });
 
 describe("presentProviderGoal", () => {
+  it("never reads 1000k tokens just under a million", () => {
+    const usage = (tokensUsed: number) =>
+      presentProviderGoal({ objective: "All tests pass", status: "active", tokensUsed }, true)
+        .usage;
+    expect(usage(999_499)).toBe("999k tokens");
+    expect(usage(999_600)).toBe("1m tokens");
+  });
+
   it("summarizes Codex accounting and offers resume once the goal stops short", () => {
     expect(
       presentProviderGoal(
@@ -1107,6 +1115,16 @@ describe("held background presentation", () => {
       running: false,
     });
     expect(
+      presentPendingBackgroundWork([
+        held,
+        {
+          taskId: "paused",
+          kind: "subagent",
+          usageLimitPause: { resetAt: "2026-10-27T22:00:00.000Z", planName: "Claude" },
+        },
+      ])?.title,
+    ).toBe("Held: 1 message · 1 subagent paused");
+    expect(
       presentPendingBackgroundWork([held, { taskId: "watch", kind: "monitor" }]),
     ).toMatchObject({
       title: "Waiting on 1 monitor · 1 held",
@@ -1222,6 +1240,17 @@ describe("waiting chat progress", () => {
     expect(
       waitingChatProgress([{ ...monitor, description: "Monitor disk and network" }], nowMs)?.line,
     ).toBe("Watching disk and network");
+  });
+
+  it("never cuts an emoji in a monitor's name in half", () => {
+    const description = "abcdefghijklmnopqrst🚀 to the moon and back";
+    const lastEventAt = "2026-07-28T12:10:00Z";
+    expect(
+      waitingChatProgress(
+        [{ ...monitor, description, lastEventAt, lastEventSummary: "ready" }],
+        nowMs,
+      )?.line,
+    ).toBe("Watching abcdefghijklmnopqrst… · ready · 12m ago");
   });
 
   it("counts running agents directly before the first completion and skips a zero-minute clock", () => {

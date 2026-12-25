@@ -1,4 +1,4 @@
-import type { XPostPreview } from "@t3tools/contracts";
+import { type XPostPreview, XPostUnreachableError } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 
@@ -54,7 +54,8 @@ export function xPostPreviewFrom(post: Post): XPostPreview {
 /**
  * A linked post's card. Free: it reads X's public embed data, the same the
  * `read_x_post` tool uses, never the paid API. Null when the link is not a
- * post or X will not show it.
+ * post or X will not show it, which is remembered; an X that could not be
+ * reached is not, so the card can come once it is.
  */
 export const getXPostPreview = (url: string) =>
   Effect.gen(function* () {
@@ -64,12 +65,15 @@ export const getXPostPreview = (url: string) =>
     const hit = cache.get(parsed.id);
     if (hit && now - hit.at < (hit.value ? FOUND_TTL_MS : MISSING_TTL_MS)) return hit.value;
     const reader = yield* XPostReader.XPostReader;
-    const value = yield* reader
-      .read({ url, thread: false, includeImages: false })
-      .pipe(
-        Effect.map(xPostPreviewFrom),
-        Effect.catchTags({ XPostReadError: () => Effect.succeed(null) }),
-      );
+    const value = yield* reader.read({ url, thread: false, includeImages: false }).pipe(
+      Effect.map(xPostPreviewFrom),
+      Effect.catchTags({
+        XPostReadError: (error) =>
+          error.reason === "unreachable" || error.reason === "timeout"
+            ? Effect.fail(new XPostUnreachableError())
+            : Effect.succeed(null),
+      }),
+    );
     cache.delete(parsed.id);
     cache.set(parsed.id, { at: now, value });
     if (cache.size > MAX_CACHED) cache.delete(cache.keys().next().value!);

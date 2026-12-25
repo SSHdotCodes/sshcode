@@ -6,6 +6,7 @@ import {
   linkPathIsSecret,
   linkPathIsVersionControl,
 } from "./linkFolderSecrets.ts";
+import { startCpuTimer } from "./testing/cpuTime.ts";
 
 const secret = (path: string, extra?: ReadonlyArray<string>) =>
   linkPathIsSecret(path.split("/"), extra);
@@ -164,10 +165,10 @@ describe("linkPathIsSecret: matching cost (H1)", () => {
   it("stays linear on a long name that almost matches *token*.json", () => {
     // Bug this covers: the patterns compiled to backtracking expressions, 2 s for 110 KB.
     const name = `${"token".repeat(40_000)}x`;
-    const startedAt = performance.now();
+    const spent = startCpuTimer();
     expect(secret(name)).toBe(false);
     expect(secret(`${name}.json`)).toBe(true);
-    expect(performance.now() - startedAt).toBeLessThan(100);
+    expect(spent()).toBeLessThan(100);
   });
 
   it("matches `*` pieces in order, anywhere in one segment", () => {

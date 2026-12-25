@@ -206,7 +206,10 @@ const makeFixture = Effect.gen(function* () {
 
   const makeClient = (
     scopes: ReadonlyArray<AuthEnvironmentScope>,
-    options?: { readonly workspaceScope?: WorkspaceScope.WorkspaceScope["Service"] },
+    options?: {
+      readonly workspaceScope?: WorkspaceScope.WorkspaceScope["Service"];
+      readonly isOwner?: boolean;
+    },
   ) =>
     Effect.gen(function* () {
       const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
@@ -214,6 +217,7 @@ const makeFixture = Effect.gen(function* () {
       const workspaceScope = options?.workspaceScope ?? (yield* WorkspaceScope.WorkspaceScope);
       const handlers = workspaceFileRpcHandlers({
         sessionScopes: scopes,
+        isOwner: options?.isOwner === true,
         workspaceScope,
         workspaceEntries,
         workspaceFileSystem,
@@ -238,6 +242,7 @@ const makeFixture = Effect.gen(function* () {
               } as never),
             ),
         },
+        vcsStatus: { refreshLocalStatus: () => Effect.never },
       });
       return yield* RpcTest.makeClient(FileScopeRpcGroup).pipe(
         Effect.provide(
@@ -573,6 +578,68 @@ describe("Workspace file-scope confinement", () => {
         }).pipe(Effect.flip);
         assert.strictEqual(draftAbsError._tag, "EnvironmentAuthorizationError");
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("gives a ticket to save any file to the owner's own login alone", () =>
+    Effect.gen(function* () {
+      const fx = yield* makeFixture;
+      const ask = (path: string, save: boolean) => ({
+        resource: {
+          _tag: "media-file" as const,
+          threadId: fx.threadId,
+          path,
+          ...(save ? { save: true as const } : {}),
+        },
+      });
+      const others = [
+        // A device with fewer rights.
+        ["read-only", yield* fx.makeClient(READ_ONLY_SCOPES)],
+        ["read and write", yield* fx.makeClient(RESTRICTED_READ_WRITE_SCOPES)],
+        // A linked computer, an agent's login or a paired client: full scopes, not the owner.
+        ["full scopes", yield* fx.makeClient(FULL_SCOPES)],
+        // Even the owner's login gets nothing new without the operate scope.
+        ["owner, read-only", yield* fx.makeClient(READ_ONLY_SCOPES, { isOwner: true })],
+      ] as const;
+      for (const [name, client] of others) {
+        // Neither a secret outside, nor a file inside the project they may preview.
+        for (const path of [fx.secretKeyPath, fx.projectFilePath, fx.projectPdfPath]) {
+          const error = yield* client[WS_METHODS.assetsCreateUrl](ask(path, true)).pipe(
+            Effect.flip,
+          );
+          assert.include(
+            ["EnvironmentAuthorizationError", "AssetFileSaveError"],
+            error._tag,
+            `${name}: ${path}`,
+          );
+          if (error._tag === "AssetFileSaveError") assert.strictEqual(error.reason, "not_owner");
+        }
+        // What they could open before still opens, and nothing else does.
+        const preview = yield* client[WS_METHODS.assetsCreateUrl](ask(fx.projectPdfPath, false));
+        assert.match(preview.relativeUrl, /^\/api\/assets\//);
+        const key = yield* client[WS_METHODS.assetsCreateUrl](ask(fx.secretKeyPath, false)).pipe(
+          Effect.flip,
+        );
+        assert.include(
+          ["EnvironmentAuthorizationError", "AssetPreviewTypeValidationError"],
+          key._tag,
+        );
+      }
+      // Asked for together with others, it is refused the same way.
+      const linked = yield* fx.makeClient(FULL_SCOPES);
+      const { answers } = yield* linked[WS_METHODS.assetsCreateUrls]({
+        resources: [ask(fx.secretKeyPath, true).resource, ask(fx.projectPdfPath, false).resource],
+      });
+      assert.deepStrictEqual(
+        answers.map((answer) => (answer._tag === "url" ? "url" : answer.error._tag)),
+        ["AssetFileSaveError", "url"],
+      );
+
+      const owner = yield* fx.makeClient(FULL_SCOPES, { isOwner: true });
+      for (const path of [fx.secretKeyPath, fx.projectFilePath, "src/app.ts"]) {
+        const ticket = yield* owner[WS_METHODS.assetsCreateUrl](ask(path, true));
+        assert.match(ticket.relativeUrl, /^\/api\/assets\/.+\/download$/);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect(

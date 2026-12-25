@@ -23,6 +23,7 @@ import { ComposerBanner } from "./ComposerBanner";
 import ChatMarkdown from "../ChatMarkdown";
 import { isInsideComposerFloatingLayer } from "./composerEventScope";
 import type { ExpandedImagePreview } from "./ExpandedImagePreview";
+import { useSplitChatPane } from "./SplitChatPaneContext";
 import {
   buildQuestionImagePreview,
   QUESTION_TILE_GRID_CLASS_NAME,
@@ -34,6 +35,23 @@ import {
 
 const NO_IMAGE_RESOURCES: ReadonlyArray<AssetResource> = [];
 
+/**
+ * A number in the middle of a sentence is part of it and never picks an answer: a question can
+ * turn the message box off under someone typing, and the rest of their keys then go to the page.
+ * Listens from the start, because the keys right before the question came up count too.
+ */
+const TYPING_PAUSE_MS = 1_000;
+let lastTypedAt = -Infinity;
+if (typeof document !== "undefined") {
+  document.addEventListener(
+    "keydown",
+    ({ key, metaKey, ctrlKey, timeStamp }) => {
+      if (key.length === 1 && !/[1-9]/.test(key) && !metaKey && !ctrlKey) lastTypedAt = timeStamp;
+    },
+    true,
+  );
+}
+
 const RECOMMENDED_SUFFIX = /\s*\(Recommended\)\s*$/i;
 
 function splitRecommendedOptionLabel(label: string): { text: string; recommended: boolean } {
@@ -42,6 +60,22 @@ function splitRecommendedOptionLabel(label: string): { text: string; recommended
   }
   const text = label.replace(RECOMMENDED_SUFFIX, "").trim();
   return text.length > 0 ? { text, recommended: true } : { text: label, recommended: false };
+}
+
+/**
+ * Compared chats stand side by side, each with its own card. A number pressed in one column is
+ * for that column, and one pressed outside of them only counts while a single card is open.
+ */
+function numberIsForOtherColumn(card: Element | null, target: EventTarget | null): boolean {
+  const column = card?.closest("[data-comparison-member]");
+  if (!column) return false;
+  const pressedIn = target instanceof Element && target.closest("[data-comparison-member]");
+  if (pressedIn) return pressedIn !== column;
+  return (
+    document.querySelectorAll(
+      '[data-comparison-member] [data-pending-user-input-toggle="expanded"]',
+    ).length > 1
+  );
 }
 
 interface PendingUserInputPanelProps {
@@ -132,6 +166,8 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   // Message-mode requests remain answerable after their provider turn ends.
   const canRespond = prompt.responseCapability !== "not_resumable";
   const responseDisabled = disabled || isResponding || !canRespond;
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const paneFocused = useSplitChatPane()?.focused ?? true;
   const progress = derivePendingUserInputProgress(prompt.questions, answers, questionIndex);
   const activeQuestion = progress.activeQuestion;
   // The question's picture first, then its options', in card order.
@@ -234,10 +270,12 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   // Keyboard shortcut: number keys 1-9 select corresponding options when focus is
   // outside editable fields. Multi-select prompts toggle options in place; single-
   // select prompts keep the existing auto-advance behavior. Collapsed prompts opt
-  // out, since the numbers they refer to are not on screen.
+  // out, since the numbers they refer to are not on screen, and so does the half of a
+  // split view that is not in use.
   useEffect(() => {
-    if (!activeQuestion || responseDisabled || isCollapsed) return;
+    if (!activeQuestion || responseDisabled || isCollapsed || !paneFocused) return;
     const handler = (event: globalThis.KeyboardEvent) => {
+      if (event.timeStamp - lastTypedAt < TYPING_PAUSE_MS) return;
       if (
         event.defaultPrevented ||
         event.repeat ||
@@ -259,6 +297,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
       }
       const digit = Number.parseInt(event.key, 10);
       if (Number.isNaN(digit) || digit < 1 || digit > 9) return;
+      if (numberIsForOtherColumn(toggleRef.current, target)) return;
       const optionIndex = digit - 1;
       if (optionIndex >= activeQuestion.options.length) return;
       const option = activeQuestion.options[optionIndex];
@@ -268,7 +307,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
     };
     document.addEventListener("keydown", handler);
     return () => document.removeEventListener("keydown", handler);
-  }, [activeQuestion, handleOptionSelection, isCollapsed, responseDisabled]);
+  }, [activeQuestion, handleOptionSelection, isCollapsed, paneFocused, responseDisabled]);
 
   const customAnswerActive = progress.customAnswer.trim().length > 0;
 
@@ -295,6 +334,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
     >
       <div className="flex items-center px-1.5 pt-1">
         <CollapsibleTrigger
+          ref={toggleRef}
           render={<ComposerBanner.Row render={<button type="button" />} />}
           className="min-w-0 flex-1"
           title={

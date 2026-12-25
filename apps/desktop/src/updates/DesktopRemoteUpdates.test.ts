@@ -602,7 +602,7 @@ describe("DesktopRemoteUpdates", () => {
           (report) => report.requestId === "req-overlap",
         );
         assert.equal(overlap?.outcome, "failed");
-        assert.equal(overlap?.reason, "A prepared desktop update is already in progress.");
+        assert.equal(overlap?.reason, "This computer is already being updated.");
 
         yield* Deferred.succeed(releaseInstall, undefined);
         yield* settle;

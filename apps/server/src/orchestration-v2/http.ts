@@ -108,6 +108,7 @@ export const layer = HttpApiBuilder.group(
           readThreads: threadManagement.readShellSnapshot({
             location: "active",
             omitIdleSubagents,
+            leaveOutUnreadable: true,
           }),
           listProjects: projectStore.listShells(),
           latestSequence: applicationEvents.latestApplicationSequence,

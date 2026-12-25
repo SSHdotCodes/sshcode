@@ -1,6 +1,9 @@
+import * as DateTime from "effect/DateTime";
+
 import type { EnvironmentThreadShell } from "./models.ts";
 import { failureNeedsYou } from "./threadInbox.ts";
 import { resolveThreadSearchActivityAt } from "./threadSearch.ts";
+import { effectiveSnoozed } from "./threadSettled.ts";
 import { toSortableTimestamp } from "./threadSort.ts";
 
 /**
@@ -40,6 +43,8 @@ export function resolveChatStatus(thread: ChatStatusInput): ChatStatus {
     return "waiting";
   }
   if (thread.runtime?.status === "failed") {
+    // The agent goes on by itself in a moment, so for everybody else it is still at work.
+    if (thread.runtime.retryAt !== undefined) return "working";
     return thread.runtime.lastErrorClass === "usage_limit" ? "limited" : "failed";
   }
   return "ready";
@@ -160,12 +165,51 @@ export function chatWaitsOnYou(
       nowMs ?? failedAt,
     );
   }
-  if (status === "working" || status === "waiting") return false;
+  if (status === "working") return false;
   if (thread.hasActionableProposedPlan === true) return true;
+  if (status === "waiting") return false;
   return (
     hasUnseenCompletion({ latestRun: thread.latestRun, lastVisitedAt }) &&
     (nowMs === undefined || chatSettlesAt(thread, nowMs) === null)
   );
+}
+
+/**
+ * What "Needs you" means, everywhere it is counted or listed (chat list, Board, Overview, New chat,
+ * menu bar): an approval or a question, its own or a subagent's, a plan to review once the agent
+ * has stopped, and a failure or usage limit until the chat is opened. A finished turn nobody has
+ * read is unread, not this. Put-away chats never ask.
+ */
+export function chatNeedsYou(
+  thread: ChatStatusInput &
+    Pick<EnvironmentThreadShell, "latestRun" | "updatedAt" | "lineage"> & {
+      readonly hasActionableProposedPlan?: boolean | undefined;
+      readonly lastVisitedAt?: string | null | undefined;
+      readonly archivedAt?: string | null | undefined;
+      readonly deletedAt?: string | null | undefined;
+      readonly snoozedUntil?: string | null | undefined;
+    },
+  localLastVisitedAt: string | undefined,
+  nowMs: number,
+): boolean {
+  if (
+    thread.archivedAt != null ||
+    thread.deletedAt != null ||
+    (thread.snoozedUntil != null &&
+      effectiveSnoozed(
+        { snoozedUntil: thread.snoozedUntil },
+        { now: DateTime.formatIso(DateTime.makeUnsafe(nowMs)) },
+      ))
+  )
+    return false;
+  const status = resolveChatStatus(thread);
+  if (status === "approval" || status === "input") return true;
+  if (status === "working") return false;
+  if (thread.hasActionableProposedPlan === true) return true;
+  // Asked of every chat at once; nearly all of them never failed.
+  if (status !== "failed" && status !== "limited") return false;
+  const lastVisitedAt = resolveThreadLastVisitedAt(thread.lastVisitedAt, localLastVisitedAt);
+  return failureNeedsYou({ ...thread, lastVisitedAt }, nowMs);
 }
 
 /** What the user last asked, so agent-started turns don't reshuffle the working chats. */

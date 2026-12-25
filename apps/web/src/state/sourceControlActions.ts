@@ -5,6 +5,7 @@ import type {
   AtomCommandSuccess,
 } from "@t3tools/client-runtime/state/runtime";
 import {
+  gitFailureDescription,
   VcsActionUnavailableError,
   type VcsActionOperation,
   type RunVcsStackedActionInput,
@@ -375,7 +376,7 @@ export function usePullRequestResolutionState(target: PullRequestResolutionTarge
 
   return {
     data: query.data ?? cached,
-    error: query.error,
+    error: query.failure === null ? query.error : gitFailureDescription(query.failure),
     isPending: query.isPending && cached === null,
     isFetching: query.isPending,
     refresh: query.refresh,

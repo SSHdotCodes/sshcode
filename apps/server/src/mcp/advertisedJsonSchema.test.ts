@@ -336,7 +336,7 @@ it("does not advertise null for optional parameters that reject null at decode t
   const schema = advertisedJsonSchema(threadList) as JsonSchemaType;
   const validate = new AjvJsonSchemaValidator().getValidator(schema);
   const withNullProjectId = {
-    titleContains: "Train Inkling 2 Mini",
+    titleContains: "Tune Sparrow 2 Mini",
     includeDetails: true,
     limit: 3,
     projectId: null,
@@ -345,7 +345,7 @@ it("does not advertise null for optional parameters that reject null at decode t
   expect(validate(withNullProjectId).valid).toBe(false);
   expect(
     validate({
-      titleContains: "Train Inkling 2 Mini",
+      titleContains: "Tune Sparrow 2 Mini",
       includeDetails: true,
       limit: 3,
     }).valid,

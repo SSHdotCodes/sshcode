@@ -4,7 +4,7 @@ import {
   ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
   collectComposerContextReferences,
 } from "@t3tools/shared/composerContextReferences";
-import { PLAN_IMPLEMENTATION_PROMPT_PREFIX } from "../../proposedPlan";
+import { PLAN_IMPLEMENTATION_PROMPT_PREFIX } from "@t3tools/shared/proposedPlanText";
 
 /**
  * Terminal-style prompt recall for the composer. ArrowUp on an empty
@@ -184,7 +184,7 @@ export function recallableComposerPrompt(
  * are skipped.
  */
 /** A sent message's text as the composer can hold it, with the mention records its chips need. */
-export function recallComposerMessage(
+function recallComposerMessage(
   message: Pick<ComposerPromptHistoryMessage, "text" | "context">,
 ): Pick<ComposerPromptHistoryEntry, "prompt" | "mentions"> {
   const threadRecords = (message.context?.records ?? []).filter(isThreadContextRecord);

@@ -24,6 +24,7 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     | "runs"
     | "attempts"
     | "nodes"
+    | "providerThreads"
     | "providerTurns"
     | "runtimeRequests"
     | "subagents"
@@ -230,8 +231,18 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     },
   });
 
+  // A session detached before the delete, as the web app does, leaves the thread's record but can
+  // still run its background commands, so it is told about the delete too.
+  const detachIds = new Set(
+    projection.providerThreads.flatMap((providerThread) =>
+      providerThread.appThreadId === command.threadId && providerThread.providerSessionId !== null
+        ? [providerThread.providerSessionId]
+        : [],
+    ),
+  );
   for (const session of projection.providerSessions) {
     if (session.status === "stopped" || session.status === "error") continue;
+    detachIds.add(session.id);
     yield* emitEvent({
       type: "provider-session.detached",
       threadId: command.threadId,
@@ -244,13 +255,15 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
         reason: "Thread deleted.",
       },
     });
+  }
+  for (const providerSessionId of detachIds) {
     effects.push({
-      id: `effect:${command.commandId}:provider-session.detach:${session.id}`,
+      id: `effect:${command.commandId}:provider-session.detach:${providerSessionId}`,
       commandId: command.commandId,
       threadId: command.threadId,
       request: {
         type: "provider-session.detach",
-        providerSessionId: session.id,
+        providerSessionId,
         detail: "Thread deleted.",
         revokeMcpCredential: true,
       },

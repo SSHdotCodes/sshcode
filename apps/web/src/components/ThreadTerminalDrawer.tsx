@@ -29,8 +29,10 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { getTerminalLabel } from "@t3tools/shared/terminalLabels";
+import { lacksStartOfFullScreen } from "@t3tools/shared/terminalModes";
 import * as Schema from "effect/Schema";
 import {
+  type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type SetStateAction,
@@ -98,6 +100,8 @@ import {
 
 const MIN_DRAWER_HEIGHT = 180;
 const MAX_DRAWER_HEIGHT_RATIO = 0.75;
+/** Long enough for a program to notice; two sizes at once look to it like none. */
+const SMALLER_SIZE_MS = 100;
 
 function maxDrawerHeight(): number {
   if (typeof window === "undefined") return DEFAULT_THREAD_TERMINAL_HEIGHT;
@@ -136,11 +140,16 @@ export function synchronizeTerminalOutput(
   terminal: Pick<GhosttyTerminalSurface, "resetAndWrite" | "write" | "clearSelection">,
   session: Pick<TerminalSessionState, "output" | "version">,
   cursor: TerminalOutputCursor,
+  onDrawnAnew?: (output: string) => void,
 ): TerminalOutputCursor {
   if (session.version === 0) return cursor;
   const update = readTerminalOutputUpdate(session.output, cursor);
   writeTerminalOutputUpdate(terminal, update);
-  terminal.clearSelection();
+  // Marked words move along with new output; only a terminal drawn anew loses them.
+  if (update.type === "reset") {
+    terminal.clearSelection();
+    onDrawnAnew?.(update.data);
+  }
   return update.cursor;
 }
 
@@ -520,6 +529,19 @@ export function TerminalViewport({
       input: { threadId, terminalId, cols, rows },
     });
   });
+  const gridRef = useRef<{ readonly cols: number; readonly rows: number } | null>(null);
+  /**
+   * A full-screen program draws the parts that stay the same only once, so a terminal drawn anew from the
+   * end of its output has gaps. It draws all of it when its size changes: one row less, and back again.
+   */
+  const fillFullScreenGaps = useEffectEvent(async (output: string) => {
+    const grid = gridRef.current;
+    if (grid === null || grid.rows < 2 || !lacksStartOfFullScreen(output)) return;
+    await resizeTerminal(grid.cols, grid.rows - 1);
+    await new Promise((resolve) => window.setTimeout(resolve, SMALLER_SIZE_MS));
+    const now = gridRef.current ?? grid;
+    await resizeTerminal(now.cols, now.rows);
+  });
   const terminalOutput = terminalSession.output;
   const terminalError = terminalSession.error;
   const terminalStatus = terminalSession.status;
@@ -611,7 +633,10 @@ export function TerminalViewport({
           return visibleRef.current;
         },
         onData: (data) => handleData(data),
-        onResize: (cols, rows) => void resizeTerminal(cols, rows),
+        onResize: (cols, rows) => {
+          gridRef.current = { cols, rows };
+          void resizeTerminal(cols, rows);
+        },
         onSelectionChange: () => handleSelectionChange(),
         beforeKey: (event) => handleBeforeKey(event),
         onLinkActivate: (text, event) => handleLinkActivate(text, event),
@@ -650,6 +675,7 @@ export function TerminalViewport({
       );
       if (initialOutput.type === "reset" && initialOutput.data.length > 0) {
         writeTerminalOutputUpdate(terminal, initialOutput);
+        void fillFullScreenGaps(initialOutput.data);
       }
       outputCursorRef.current = initialOutput.cursor;
       if (latestSession.error !== null) writeSystemMessage(terminal, latestSession.error);
@@ -746,7 +772,7 @@ export function TerminalViewport({
         try {
           await writeTextToClipboard(text, "terminal selection");
         } catch (error) {
-          reportIfCurrent(requestId, error, "Unable to copy terminal selection");
+          reportIfCurrent(requestId, error, "Could not copy terminal selection");
         }
         focusIfCurrent(requestId);
       };
@@ -764,7 +790,7 @@ export function TerminalViewport({
             () => requestId === selectionActionRequestIdRef.current,
           );
         } catch (error) {
-          reportIfCurrent(requestId, error, "Unable to read the clipboard");
+          reportIfCurrent(requestId, error, "Could not read the clipboard");
           return;
         }
         focusIfCurrent(requestId);
@@ -791,7 +817,7 @@ export function TerminalViewport({
             { x: event.clientX, y: event.clientY },
           );
         } catch (error) {
-          reportIfCurrent(requestId, error, "Unable to open the terminal context menu");
+          reportIfCurrent(requestId, error, "Could not open the terminal context menu");
           focusIfCurrent(requestId);
           return;
         }
@@ -896,7 +922,8 @@ export function TerminalViewport({
         if (navigationData !== null) {
           event.preventDefault();
           event.stopPropagation();
-          void sendTerminalInput(navigationData, "Failed to move cursor");
+          activeTerminal?.revealPrompt();
+          void sendTerminalInput(navigationData, "Could not move cursor");
           return false;
         }
 
@@ -904,14 +931,16 @@ export function TerminalViewport({
         if (deleteData !== null) {
           event.preventDefault();
           event.stopPropagation();
-          void sendTerminalInput(deleteData, "Failed to delete terminal input");
+          activeTerminal?.revealPrompt();
+          void sendTerminalInput(deleteData, "Could not delete terminal input");
           return false;
         }
 
         if (!isTerminalClearShortcut(event)) return true;
         event.preventDefault();
         event.stopPropagation();
-        void sendTerminalInput("\u000c", "Failed to clear terminal");
+        activeTerminal?.revealPrompt();
+        void sendTerminalInput("\u000c", "Could not clear terminal");
         return false;
       }
 
@@ -928,7 +957,7 @@ export function TerminalViewport({
             void localApi.shell.openExternal(text).catch((error: unknown) => {
               writeSystemMessage(
                 latestTerminal,
-                error instanceof Error ? error.message : "Unable to open link",
+                error instanceof Error ? error.message : "Could not open link",
               );
             });
           };
@@ -946,7 +975,7 @@ export function TerminalViewport({
             toastManager.add(
               stackedThreadToast({
                 type: "error",
-                title: "Unable to open link",
+                title: "Could not open link",
                 description: error instanceof Error ? error.message : "An error occurred.",
               }),
             );
@@ -962,7 +991,7 @@ export function TerminalViewport({
           const error = squashAtomCommandFailure(result);
           writeSystemMessage(
             latestTerminal,
-            error instanceof Error ? error.message : "Unable to open path",
+            error instanceof Error ? error.message : "Could not open path",
           );
         })();
       }
@@ -1049,9 +1078,8 @@ export function TerminalViewport({
         setupTerminal?.dispose();
         setupTerminal = null;
         if (cancelled) return;
-        const message =
-          error instanceof Error ? error.message : "Unable to initialize libghostty-vt";
-        mount.textContent = `${message} — close and reopen the terminal to retry.`;
+        mount.textContent = "The terminal could not be shown. Close it and open it again.";
+        if (error instanceof Error) mount.title = error.message;
       });
 
     return () => {
@@ -1079,12 +1107,15 @@ export function TerminalViewport({
 
     const previous = previousSessionRef.current;
     synchronizeTerminalStatus(terminal, current.status, current.version);
-    if (current.version === previous.version && current.output === previous.output) {
-      return;
+    if (current.version !== previous.version || current.output !== previous.output) {
+      outputCursorRef.current = synchronizeTerminalOutput(
+        terminal,
+        current,
+        outputCursorRef.current,
+        (output) => void fillFullScreenGaps(output),
+      );
     }
-
-    outputCursorRef.current = synchronizeTerminalOutput(terminal, current, outputCursorRef.current);
-
+    // One that never opened has an error and nothing else, so its version stays the same.
     if (current.error !== null && current.error !== previous.error) {
       writeSystemMessage(terminal, current.error);
     }
@@ -1564,6 +1595,34 @@ export default function ThreadTerminalDrawer({
     };
   }, [syncHeight]);
 
+  const handleResizeKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const direction = event.key === "ArrowUp" ? 1 : event.key === "ArrowDown" ? -1 : 0;
+    if (direction === 0 || resizeStateRef.current) return;
+    event.preventDefault();
+    const height = clampDrawerHeight(drawerHeight + direction * (event.shiftKey ? 96 : 24));
+    setDrawerHeight(height);
+    syncHeight(height);
+    setResizeEpoch((value) => value + 1);
+  };
+  const resizeHandle = isPanel ? null : (
+    <div
+      role="separator"
+      tabIndex={0}
+      aria-label="Resize terminal"
+      aria-orientation="horizontal"
+      aria-valuemin={MIN_DRAWER_HEIGHT}
+      aria-valuemax={windowMaxDrawerHeight}
+      aria-valuenow={drawerHeight}
+      className="absolute inset-x-0 top-0 z-20 h-1.5 cursor-row-resize outline-none transition-colors hover:bg-primary/25 focus-visible:bg-ring"
+      onKeyDown={handleResizeKeyDown}
+      onPointerDown={handleResizePointerDown}
+      onPointerMove={handleResizePointerMove}
+      onPointerUp={handleResizePointerEnd}
+      onPointerCancel={handleResizePointerEnd}
+      onLostPointerCapture={handleResizePointerEnd}
+    />
+  );
+
   if (normalizedTerminalIds.length === 0) {
     return (
       <aside
@@ -1575,16 +1634,7 @@ export default function ThreadTerminalDrawer({
         )}
         style={isPanel ? undefined : { height: `${drawerHeight}px` }}
       >
-        {!isPanel ? (
-          <div
-            className="absolute inset-x-0 top-0 z-20 h-1.5 cursor-row-resize transition-colors hover:bg-primary/25"
-            onPointerDown={handleResizePointerDown}
-            onPointerMove={handleResizePointerMove}
-            onPointerUp={handleResizePointerEnd}
-            onPointerCancel={handleResizePointerEnd}
-            onLostPointerCapture={handleResizePointerEnd}
-          />
-        ) : null}
+        {resizeHandle}
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-4 py-6 text-center text-sm text-muted-foreground">
           <p>No terminal sessions for this chat yet.</p>
           <Button
@@ -1612,16 +1662,7 @@ export default function ThreadTerminalDrawer({
       )}
       style={isPanel ? undefined : { height: `${drawerHeight}px` }}
     >
-      {!isPanel ? (
-        <div
-          className="absolute inset-x-0 top-0 z-20 h-1.5 cursor-row-resize transition-colors hover:bg-primary/25"
-          onPointerDown={handleResizePointerDown}
-          onPointerMove={handleResizePointerMove}
-          onPointerUp={handleResizePointerEnd}
-          onPointerCancel={handleResizePointerEnd}
-          onLostPointerCapture={handleResizePointerEnd}
-        />
-      ) : null}
+      {resizeHandle}
 
       {!hasTerminalSidebar && (
         // Over the first lines, so only while the mouse is in the terminal.

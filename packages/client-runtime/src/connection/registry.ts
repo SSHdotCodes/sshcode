@@ -10,6 +10,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
@@ -98,7 +99,7 @@ export class EnvironmentNotRegisteredError extends Schema.TaggedError<Environmen
   },
 ) {
   override get message(): string {
-    return `Environment ${this.environmentId} is not registered.`;
+    return "This computer is not connected here.";
   }
 }
 
@@ -109,12 +110,17 @@ export class PlatformEnvironmentRemovalError extends Schema.TaggedError<Platform
   },
 ) {
   override get message(): string {
-    return `Platform-managed environment ${this.environmentId} cannot be removed.`;
+    return "This computer belongs to this app, so it cannot be removed.";
   }
 }
 
 /** How long a T3 Connect addition waits for the platform's computers before it is refused. */
 const PLATFORM_SETTLE_WAIT = Duration.seconds(10);
+const SAVED_LIST_RETRY = Schedule.exponential("1 second").pipe(
+  Schedule.modifyDelay(({ duration }) =>
+    Effect.succeed(Duration.min(duration, Duration.seconds(30))),
+  ),
+);
 
 export class EnvironmentRegistry extends Context.Service<
   EnvironmentRegistry,
@@ -124,8 +130,9 @@ export class EnvironmentRegistry extends Context.Service<
     >;
     readonly networkStatus: SubscriptionRef.SubscriptionRef<NetworkStatus>;
     /**
-     * True once the platform's computers were first reconciled, or its source ended, or there
-     * is none. Until then the local computer may be missing from `entries` (rule K).
+     * True once the saved list was read, and the platform's computers were first reconciled, or
+     * its source ended, or there is none. Until then a computer may be missing from `entries`
+     * (rule K).
      */
     readonly platformSettled: SubscriptionRef.SubscriptionRef<boolean>;
     /**
@@ -282,19 +289,24 @@ export const make = Effect.gen(function* () {
   const e2e = yield* Effect.serviceOption(E2eClient);
   const platformSource = yield* Effect.serviceOption(PlatformConnectionSource);
   /**
-   * True once the platform's computers were first reconciled, or its source ended without any.
-   * Until then the local computer may be missing from `entries`, so rule K's "nothing saved
-   * yet" cannot be decided.
+   * True once the saved list was read and the platform's computers were first reconciled, or its
+   * source ended without any. Until then a computer may be missing from `entries`, so rule K's
+   * "nothing saved yet" cannot be decided.
    */
-  const platformSettled = yield* SubscriptionRef.make(Option.isNone(platformSource));
+  const platformSettled = yield* SubscriptionRef.make(false);
+  const unsettled = new Set<"saved" | "platform">(["saved", "platform"]);
+  const settle = (part: "saved" | "platform") =>
+    Effect.suspend(() => {
+      unsettled.delete(part);
+      return SubscriptionRef.set(platformSettled, unsettled.size === 0);
+    });
+  if (Option.isNone(platformSource)) yield* settle("platform");
   const introductionServices = {
     e2e,
     service: yield* Effect.serviceOption(Introductions),
   };
   /** Relay additions decide rule K one at a time, so two cannot both count as the first. */
   const relayAdmission = yield* Semaphore.make(1);
-  const persistedTargets = yield* storage.list;
-  const disabledEnvironmentIds = new Set(yield* storage.listDisabled);
   const loadRoute = Effect.fn("EnvironmentRegistry.loadRoute")(function* (
     target: ConnectionTarget,
   ) {
@@ -304,43 +316,60 @@ export const make = Effect.gen(function* () {
         : Option.none();
     return { target, profile } satisfies ConnectionRoute;
   });
-  const persistedRoutesByEnvironment = new Map<EnvironmentId, Array<ConnectionTarget>>();
-  for (const target of persistedTargets) {
-    const routes = persistedRoutesByEnvironment.get(target.environmentId) ?? [];
-    routes.push(target);
-    persistedRoutesByEnvironment.set(target.environmentId, routes);
-  }
-  const initialEntries = new Map(
-    yield* Effect.forEach(
-      persistedRoutesByEnvironment,
-      Effect.fn("EnvironmentRegistry.loadCatalogEntry")(function* ([environmentId, targets]) {
-        const loaded = yield* Effect.forEach(targets, loadRoute, { concurrency: "unbounded" });
-        // A learned route without its profile has no address to reach; it is
-        // learned again on the next connection. A paired route keeps its slot
-        // so its missing profile still surfaces as a connection error.
-        const seen = new Set<string>();
-        const usable = loaded.filter((route) => {
-          const id = connectionRouteId(route.target);
-          if (seen.has(id)) return false;
-          seen.add(id);
-          return !(id.startsWith("learned:") && Option.isNone(route.profile));
-        });
-        const routes = usable.length > 0 ? usable : loaded.slice(0, 1);
-        const first = routes[0]!;
-        return [
-          environmentId,
-          entryWithRoutes(
-            {
-              target: first.target,
-              profile: first.profile,
-              enabled: !disabledEnvironmentIds.has(environmentId),
-            },
-            routes,
-          ),
-        ] as const;
-      }),
-      { concurrency: "unbounded" },
+  const loadSaved = Effect.gen(function* () {
+    const disabledEnvironmentIds = new Set(yield* storage.listDisabled);
+    const persistedRoutesByEnvironment = new Map<EnvironmentId, Array<ConnectionTarget>>();
+    for (const target of yield* storage.list) {
+      const routes = persistedRoutesByEnvironment.get(target.environmentId) ?? [];
+      routes.push(target);
+      persistedRoutesByEnvironment.set(target.environmentId, routes);
+    }
+    return new Map<EnvironmentId, ConnectionCatalogEntry>(
+      yield* Effect.forEach(
+        persistedRoutesByEnvironment,
+        Effect.fn("EnvironmentRegistry.loadCatalogEntry")(function* ([environmentId, targets]) {
+          const loaded = yield* Effect.forEach(targets, loadRoute, { concurrency: "unbounded" });
+          // A learned route without its profile has no address to reach; it is
+          // learned again on the next connection. A paired route keeps its slot
+          // so its missing profile still surfaces as a connection error.
+          const seen = new Set<string>();
+          const usable = loaded.filter((route) => {
+            const id = connectionRouteId(route.target);
+            if (seen.has(id)) return false;
+            seen.add(id);
+            return !(id.startsWith("learned:") && Option.isNone(route.profile));
+          });
+          const routes = usable.length > 0 ? usable : loaded.slice(0, 1);
+          const first = routes[0]!;
+          return [
+            environmentId,
+            entryWithRoutes(
+              {
+                target: first.target,
+                profile: first.profile,
+                enabled: !disabledEnvironmentIds.has(environmentId),
+              },
+              routes,
+            ),
+          ] as const;
+        }),
+        { concurrency: "unbounded" },
+      ),
+    );
+  }).pipe(Effect.withSpan("EnvironmentRegistry.loadSaved"));
+  // A list that cannot be read hides the other computers for now, never the platform's own one.
+  const savedAtStart = yield* loadSaved.pipe(
+    Effect.asSome,
+    Effect.catch((error) =>
+      Effect.logWarning("Could not read the saved computers. Trying again.", { error }).pipe(
+        Effect.as(Option.none<Map<EnvironmentId, ConnectionCatalogEntry>>()),
+      ),
     ),
+  );
+  if (Option.isSome(savedAtStart)) yield* settle("saved");
+  const initialEntries = Option.getOrElse(
+    savedAtStart,
+    () => new Map<EnvironmentId, ConnectionCatalogEntry>(),
   );
   const entries =
     yield* SubscriptionRef.make<ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>>(initialEntries);
@@ -350,7 +379,7 @@ export const make = Effect.gen(function* () {
   >(new Map());
   const platformEnvironmentIds = yield* Ref.make<ReadonlySet<EnvironmentId>>(new Set());
   const persistedEnvironmentIds = yield* Ref.make<ReadonlySet<EnvironmentId>>(
-    new Set(persistedRoutesByEnvironment.keys()),
+    new Set(initialEntries.keys()),
   );
   interface LeaseLock {
     readonly semaphore: Semaphore.Semaphore;
@@ -452,13 +481,16 @@ export const make = Effect.gen(function* () {
           Effect.andThen(refreshIntroductions(introductionServices)),
         );
 
+  const removedScopes = new WeakSet<Scope.Closeable>();
   const closeServiceScope = Effect.fn("EnvironmentRegistry.closeServiceScope")(function* (
     environmentId: EnvironmentId,
+    removed = false,
   ) {
     const lease = (yield* SubscriptionRef.get(serviceScopes)).get(environmentId);
     if (lease === undefined) {
       return;
     }
+    if (removed) removedScopes.add(lease.scope);
     yield* SubscriptionRef.update(serviceScopes, (current) => {
       const next = new Map(current);
       next.delete(environmentId);
@@ -474,7 +506,11 @@ export const make = Effect.gen(function* () {
           const environmentId = entry.target.environmentId;
           const scope = yield* Scope.fork(registryScope);
           const supervisor = yield* EnvironmentSupervisor.make(entry, {
-            initiallyDesired: entry.enabled && entry.unsupportedReason === undefined,
+            initiallyDesired:
+              entry.enabled &&
+              entry.unsupportedReason === undefined &&
+              (entry.target._tag !== "BearerConnectionTarget" || Option.isSome(entry.profile)),
+            isRemoved: () => removedScopes.has(scope),
             learnRoutes: (input) => learnRoutes({ environmentId, ...input }),
             learnIntroductions: (input) =>
               SubscriptionRef.get(entries).pipe(
@@ -603,12 +639,13 @@ export const make = Effect.gen(function* () {
     if (Option.isSome(platformSource)) {
       yield* platformSource.value.registrations.pipe(
         Stream.runForEach(reconcilePlatform),
-        Effect.ensuring(SubscriptionRef.set(platformSettled, true)),
+        Effect.ensuring(settle("platform")),
         Effect.forkIn(registryScope),
       );
     }
+    if (Option.isNone(savedAtStart)) yield* restoreSaved.pipe(Effect.forkIn(registryScope));
     yield* Effect.forEach(
-      persistedRoutesByEnvironment.keys(),
+      initialEntries.keys(),
       (environmentId) =>
         acquireSupervisor(environmentId).pipe(
           Effect.catchTags({ EnvironmentNotRegisteredError: () => Effect.void }),
@@ -645,6 +682,29 @@ export const make = Effect.gen(function* () {
     });
     yield* createServiceScope(entry);
   });
+
+  /** Adds the saved computers once their list can be read, after it could not be at the start. */
+  const restoreSaved = loadSaved.pipe(
+    Effect.retry(SAVED_LIST_RETRY),
+    Effect.flatMap(
+      Effect.forEach(
+        ([environmentId, entry]) =>
+          withLeaseLock(
+            environmentId,
+            Effect.gen(function* () {
+              // This computer, or one that was added meanwhile: what runs now is newer.
+              if ((yield* SubscriptionRef.get(entries)).has(environmentId)) return;
+              yield* Ref.update(persistedEnvironmentIds, (current) =>
+                new Set(current).add(environmentId),
+              );
+              yield* installEntryLocked(entry);
+            }),
+          ),
+        { concurrency: "unbounded", discard: true },
+      ),
+    ),
+    Effect.andThen(settle("saved")),
+  );
 
   const forgetRoutingTrust = (
     environmentId: EnvironmentId,
@@ -836,7 +896,11 @@ export const make = Effect.gen(function* () {
           // token instead of the primary's same-origin cookie. Stash it where
           // the resolver's bearer broker looks it up.
           let bearerReplaced = false;
-          if (registration._tag === "BearerConnectionRegistration") {
+          if (registration._tag === "OfflinePlatformRegistration") {
+            // The backend has left its previous address; drop the cached bearer so
+            // nothing can send it to an abandoned loopback port while it restarts.
+            yield* credentials.remove(registration.target.connectionId).pipe(Effect.ignore);
+          } else if (registration._tag === "BearerConnectionRegistration") {
             const stored = yield* credentials
               .get(registration.target.connectionId)
               .pipe(Effect.orElseSucceed(() => Option.none<ConnectionCredential>()));
@@ -964,7 +1028,7 @@ export const make = Effect.gen(function* () {
             next.delete(environmentId);
             return next;
           });
-          yield* closeServiceScope(environmentId);
+          yield* closeServiceScope(environmentId, true);
           yield* forgetSessionMode(environmentId, { forgetKey: true });
           // What it vouched for leaves with it, as for a user-saved computer.
           yield* forgetIntroductions(introductionServices, environmentId);
@@ -1028,7 +1092,7 @@ export const make = Effect.gen(function* () {
       ],
       { concurrency: "unbounded", discard: true },
     );
-    yield* SubscriptionRef.set(platformSettled, true);
+    yield* settle("platform");
   });
 
   /** Forgets a user-saved environment. Callers hold its lease lock. */
@@ -1050,7 +1114,7 @@ export const make = Effect.gen(function* () {
       next.delete(environmentId);
       return next;
     });
-    yield* closeServiceScope(environmentId);
+    yield* closeServiceScope(environmentId, true);
     // Frees its pseudo-origin label and fails requests still waiting for its session.
     if (Option.isSome(e2e)) e2e.value.sessions.forget(environmentId);
     yield* forgetSessionMode(environmentId, { forgetKey: true, forgetPin });

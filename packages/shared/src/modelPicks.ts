@@ -32,6 +32,7 @@
 import type { UsageTokenTotals } from "@t3tools/contracts";
 
 import { memoizeText } from "./memoizeText.ts";
+import { limitPool } from "./usageLimits.ts";
 
 export type ModelPickKind = "quality" | "value" | "speed" | "frugal";
 export const MODEL_PICK_KINDS = ["quality", "value", "speed", "frugal"] as const;
@@ -207,6 +208,8 @@ export interface ModelPicksInput {
   readonly routes: ReadonlyArray<PickRoute>;
   /** All usage before candidate eligibility and version substitutions. */
   readonly usage?: ReadonlyArray<PickRoute>;
+  /** The same usage as limits count it: an older version's work under the one that replaced it. */
+  readonly work?: ReadonlyArray<PickRoute>;
   readonly grades: ReadonlyArray<PickGrades>;
   readonly limits: ReadonlyArray<PickLimitWindow>;
   /** Plans with a known price. A limited instance without one has an unknown real cost. */
@@ -349,6 +352,10 @@ export interface ModelPicks {
 
 const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+// Settings nobody publishes figures for, and the one the model really runs at: Claude's
+// Ultracode is xhigh with workflows, and nothing is measured past max.
+const RUNS_AT: Readonly<Record<string, string>> = { ultra: "max", ultracode: "xhigh", off: "none" };
+
 // A score from further away than this says little about the effort wanted.
 const MAX_EFFORT_DISTANCE = 2;
 
@@ -359,7 +366,7 @@ const MAX_EFFORT_DISTANCE = 2;
  */
 function closestEffort(available: ReadonlyArray<string>, wanted: string): string | undefined {
   if (available.includes(wanted)) return wanted;
-  const rank = EFFORT_ORDER.indexOf(wanted);
+  const rank = EFFORT_ORDER.indexOf(RUNS_AT[wanted] ?? wanted);
   let best: string | undefined;
   let bestDistance = Infinity;
   if (rank >= 0) {
@@ -382,8 +389,9 @@ function closestEffort(available: ReadonlyArray<string>, wanted: string): string
  * The table as it applies to someone who runs models at `effort`: every score
  * and speed comes from that effort where the publisher lists it, else from the
  * closest one, and each row says which. A top-effort score flatters a model
- * for anyone who does not run it that way. Without an effort, or for rows that
- * list none, the headline figures stand.
+ * for anyone who does not run it that way. Without an effort, for one that is
+ * no step on the scale (a "persistent" mode), or for rows that list none, the
+ * headline figures stand.
  */
 export function benchmarksAtEffort<
   Table extends Omit<PickBenchmarks, "models"> & {
@@ -391,12 +399,14 @@ export function benchmarksAtEffort<
   },
 >(table: Table, effort: string | undefined): PickBenchmarks {
   const wanted = effort?.toLowerCase();
+  const onScale = wanted !== undefined && EFFORT_ORDER.includes(RUNS_AT[wanted] ?? wanted);
   return {
     asOf: table.asOf,
     metrics: table.metrics,
     models: table.models.map((row) => {
       const { efforts, ...base } = row;
       if (wanted === undefined || efforts === undefined) return base;
+      if (!onScale && efforts[wanted] === undefined) return base;
       const scores: Record<string, number> = {};
       const scoreEfforts: Record<string, string> = {};
       const metrics = new Set(Object.keys(row.scores));
@@ -455,13 +465,23 @@ export function benchmarksAtEffort<
   };
 }
 
+const MODEL_ID_TAG =
+  /(?::(?:free|beta|exacto|extended|floor|latest|nitro|online|tee|thinking|cloud|none|minimal|low|medium|high|xhigh|max|\d+))+$/;
+/** A colon before one build of the model: a size (`gpt-oss:20b`, `gemma4:e4b`) or a quantization. */
+const MODEL_BUILD_COLON = /:(?=(?:e|\d+x)?\d+(?:\.\d+)?[bm]\b|instruct\b|q\d+_|fp\d+\b|bf16\b)/;
+
 /** Lower-case id without harness prefixes, account suffixes or punctuation variants. */
 export const normalizeModelId = memoizeText((id) => {
-  let value = id.toLowerCase();
+  let value = id.trim().toLowerCase();
   // Some harnesses key a model as a JSON pair: ["machine","model"].
-  value = value.replace(/[[\]"]/g, "").replace(/,/g, "/");
-  value = value.replace(/\([^)]*\)/g, "").replace(/@.*$/, "");
+  if (value.startsWith("[")) value = value.replace(/[[\]]/g, "");
+  value = value.replace(/"/g, "").replace(/,/g, "/");
+  // `claude-opus-5-5[1m]`: how much context the run had, not another model.
+  value = value.replace(/\([^)]*\)|\[[^\]]*\]/g, "").replace(/@.*$/, "");
   value = value.slice(value.lastIndexOf("/") + 1);
+  // What follows the last colon is the model (`custom:relay:model`), unless it is a gateway's
+  // tag (`model:free`), an effort (`model:high`), a build (`gpt-oss:20b`) or a revision (`-v1:0`).
+  value = value.replace(MODEL_ID_TAG, "").replace(MODEL_BUILD_COLON, "-");
   value = value.slice(value.lastIndexOf(":") + 1);
   return value
     .replace(/[._\s]+/g, "-")
@@ -476,10 +496,21 @@ function containsAtBoundary(haystack: string, needle: string): boolean {
     if (at < 0) return false;
     const before = at === 0 ? "" : haystack[at - 1]!;
     const after = at + needle.length >= haystack.length ? "" : haystack[at + needle.length]!;
-    if (!/[a-z0-9]/.test(before) && !/[a-z0-9]/.test(after)) return true;
+    if (
+      !/[a-z0-9]/.test(before) &&
+      !/[a-z0-9]/.test(after) &&
+      !namesNewerVersion(needle, haystack.slice(at + needle.length))
+    ) {
+      return true;
+    }
     from = at + 1;
   }
   return false;
+}
+
+/** `claude-opus-5` is not the name of `claude-opus-5-6`, though `5-0` and a dated `5-20261101` are 5. */
+function namesNewerVersion(name: string, rest: string): boolean {
+  return /\d$/.test(name) && /^-(?!0+(?![a-z0-9]))\d{1,2}(?![a-z0-9])/.test(rest);
 }
 
 /** Each table's names, normalized once, and the row every asked model id found. */
@@ -543,12 +574,14 @@ const GENERIC_WINDOW_WORDS = new Set([
  * Whether a limit window counts a model. Providers name model-specific
  * windows after the model line (`seven_day_<line>`), so a window whose id
  * carries such a word applies only to models whose id carries it too. Explicit
- * server coverage takes precedence over that legacy naming convention.
+ * server coverage takes precedence over that legacy naming convention, and so does
+ * a label that names no model line ("Weekly", not "Weekly · Fable"): it counts them all,
+ * whatever words the id has (`general:weekly`).
  */
 export function limitWindowApplies(
   windowId: string,
   model: string,
-  coverage?: Pick<PickLimitWindow, "modelIds" | "providerIds">,
+  coverage?: Pick<PickLimitWindow, "modelIds" | "providerIds"> & { readonly label?: string },
 ): boolean {
   if (coverage?.modelIds !== undefined || coverage?.providerIds !== undefined) {
     return (
@@ -557,6 +590,9 @@ export function limitWindowApplies(
         coverage.providerIds.includes(model.split("/")[0] ?? ""))
     );
   }
+  const pool = limitPool(windowId);
+  if (pool !== undefined) return pool(model);
+  if (coverage?.label !== undefined && !coverage.label.includes(" · ")) return true;
   const modelWords = new Set(model.toLowerCase().split(/[^a-z0-9]+/));
   for (const word of windowId.toLowerCase().split(/[^a-z0-9]+/)) {
     if (word === "" || /^\d+$/.test(word) || GENERIC_WINDOW_WORDS.has(word)) continue;
@@ -769,22 +805,11 @@ function windowBurns(
     )
     .map((window) => {
       const remainingPercent = Math.max(0, window.limited ? 0 : 100 - window.usedPercent);
-      let doneUsd = 0;
-      for (const route of input.routes) {
-        if (
-          accountOf(route) === instanceId &&
-          route.costKnown &&
-          limitWindowApplies(window.id, route.model, window)
-        ) {
-          doneUsd += route.costUsd;
-        }
-      }
       const spentIn = (routes: ReadonlyArray<PickRoute>) => {
         let spent = 0;
         for (const used of routes) {
           if (
             accountOf(used) === accountOf(window) &&
-            used.costKnown &&
             limitWindowApplies(window.id, used.model, window)
           ) {
             spent += used.costUsd;
@@ -792,6 +817,7 @@ function windowBurns(
         }
         return spent;
       };
+      const doneUsd = spentIn(input.work ?? input.routes);
       const usdPerPercent =
         window.dailyRise !== undefined
           ? riseRate(window.dailyRise, input.usageSinceDay, spentIn)
@@ -1325,7 +1351,13 @@ export function pickBestModels(input: ModelPicksInput): ModelPicks {
       route.local || route.instanceId === undefined
         ? []
         : windowBurns(accountOf(route)!, route.model, input);
-    const limit = limitOf(burns, costPerMOutput);
+    // Like Auto: once its reset has passed, a reading no longer says what is left.
+    const limit = limitOf(
+      burns.filter(
+        ({ window }) => window.resetsAtMs === undefined || window.resetsAtMs > input.now,
+      ),
+      costPerMOutput,
+    );
     const plan = paidFor && {
       label: paidFor.label,
       monthlyUsd: paidFor.monthlyUsd,
@@ -1333,7 +1365,7 @@ export function pickBestModels(input: ModelPicksInput): ModelPicks {
     };
     const subscription =
       plan !== undefined ||
-      limit !== undefined ||
+      burns.length > 0 ||
       (accountPlan?.providerIds !== undefined && !route.model.includes("/")) ||
       input.subscriptionAccounts?.has(accountOf(route) ?? "");
     let paidPerMOutput: number | undefined;

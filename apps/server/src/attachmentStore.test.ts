@@ -174,6 +174,21 @@ describe("attachmentStore", () => {
     }
   });
 
+  it("finds a picture whose id says jpeg while its file is a .jpg", () => {
+    const attachmentsDir = NodeFS.mkdtempSync(
+      NodePath.join(NodeOS.tmpdir(), "t3code-jpeg-attachment-"),
+    );
+    try {
+      const attachmentId = "thread-1-00000000-0000-4000-8000-000000000001-jpeg";
+      const picturePath = NodePath.join(attachmentsDir, `${attachmentId}.jpg`);
+      NodeFS.writeFileSync(picturePath, "pixels");
+
+      expect(resolveAttachmentPathById({ attachmentsDir, attachmentId })).toBe(picturePath);
+    } finally {
+      NodeFS.rmSync(attachmentsDir, { recursive: true, force: true });
+    }
+  });
+
   it("plans pending attachment claims with direct filename lookups", () => {
     const attachmentsDir = NodeFS.mkdtempSync(
       NodePath.join(NodeOS.tmpdir(), "t3code-attachment-claim-"),
@@ -417,7 +432,9 @@ describe("classifyAttachmentStoreRelativeSegments", () => {
       threadSegment: "tree-root",
     });
     expect(
-      classifyAttachmentStoreRelativeSegments([`workstation-5b82343a79938425482e381a-${uuid}-md.md`]),
+      classifyAttachmentStoreRelativeSegments([
+        `workstation-5b82343a79938425482e381a-${uuid}-md.md`,
+      ]),
     ).toEqual({
       kind: "thread",
       threadSegment: "workstation-5b82343a79938425482e381a",

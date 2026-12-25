@@ -33,6 +33,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { claudeRcEnvironment } from "../../state/claudeRc";
 import { deriveThreadWorkLogSizing } from "../../lib/layout";
+import { uuidv4 } from "../../lib/uuid";
 import { workEntryRowLabel, type ThreadFeedActivity } from "../../lib/threadActivity";
 // oxlint-disable-next-line t3code/no-mobile-uniwind-theme-escape-hatches -- Native SF Symbols in the work-log rows take their tint as a prop.
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
@@ -54,6 +55,7 @@ import {
   TERMINAL_MESSAGE_MAX_LENGTH,
   composerTextAfterSend,
   terminalCommandFailure,
+  terminalReplyIds,
   terminalSessionRows,
   terminalToolDetails,
   terminalToolEntry,
@@ -116,10 +118,16 @@ export function TerminalSessionChat(props: {
     setSendError(null);
     const result = await run({
       environmentId: props.environmentId,
-      input: { action: "send", sessionId: props.session.id, text: draft },
+      input: {
+        action: "send",
+        sessionId: props.session.id,
+        text: draft,
+        requestId: terminalReplyIds.forSend(props.session.id, draft, uuidv4),
+      },
     });
     setSending(false);
     if (result._tag === "Success") {
+      terminalReplyIds.sent(props.session.id);
       setText((current) => composerTextAfterSend(current, draft, true));
       return;
     }
@@ -262,7 +270,10 @@ export function TerminalSessionChat(props: {
                 multiline
                 value={text}
                 placeholder="Message the terminal session"
-                onChangeText={setText}
+                onChangeText={(next) => {
+                  terminalReplyIds.edited(props.session.id, next);
+                  setText(next);
+                }}
                 onSubmit={() => void send()}
                 enterBehavior="send"
                 submitTitle="Send"

@@ -47,8 +47,8 @@ export function attachmentUploadBlockReason(input: {
 
   if (failed > 0) {
     return failed === 1
-      ? "Retry or remove the failed attachment"
-      : "Retry or remove the failed attachments";
+      ? "Try the failed attachment again or remove it"
+      : "Try the failed attachments again or remove them";
   }
   if (pending > 0) {
     return pending === 1 ? "Attachment still uploading" : "Attachments still uploading";

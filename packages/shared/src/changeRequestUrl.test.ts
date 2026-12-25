@@ -88,6 +88,10 @@ describe("parseChangeRequestUrl", () => {
       "https://github.com/t3tools/t3code/commit/0a1b2c3",
       "https://github.com/t3tools/t3code",
       "https://github.com/t3tools/t3code/pull/abc",
+      // What `gh api` and Gitea's API call a pull request's `url`.
+      "https://api.github.com/repos/t3tools/t3code/pulls/123",
+      "https://github.acme.test/api/v3/repos/platform/api/pulls/7",
+      "https://git.acme.test/api/v1/repos/platform/api/pulls/7",
       "https://gitlab.com/t3tools/t3code/-/issues/12",
       "https://blog.example.test/2026/updates/pull/3",
       "javascript:alert(1)//github.com/t3tools/t3code/pull/1",

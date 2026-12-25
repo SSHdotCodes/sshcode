@@ -82,7 +82,7 @@ export const make = Effect.gen(function* () {
         new VcsUnsupportedOperationError({
           operation: "VcsDriverRegistry.get",
           kind,
-          detail: `No ${kind} VCS driver is registered.`,
+          detail: `SSHCode cannot use ${kind} here.`,
         }),
       );
     }
@@ -118,19 +118,26 @@ export const make = Effect.gen(function* () {
     );
   };
 
-  // What `detect` re-checks on every cache hit, using stats instead of git.
+  // What `detect` re-checks on every cache hit, using stats instead of git. All at once: each
+  // stat on its own is a round of the event loop, and one checkpoint asks this several times.
   const readDiskState = (cwd: string, repository: VcsRepositoryIdentity) =>
-    Effect.all({
-      gitEntries: Effect.forEach(foldersBelowRoot(cwd, repository.rootPath), (folder) =>
-        fileSystem.exists(path.join(folder, ".git")),
-      ),
-      repositoryOnDisk: Effect.forEach(
-        repository.metadataPath === null
-          ? [cwd]
-          : [cwd, path.resolve(cwd, repository.metadataPath)],
-        (target) => fileSystem.exists(target),
-      ).pipe(Effect.map((results) => results.every(Boolean))),
-    }).pipe(Effect.orElseSucceed(() => null));
+    Effect.all(
+      {
+        gitEntries: Effect.forEach(
+          foldersBelowRoot(cwd, repository.rootPath),
+          (folder) => fileSystem.exists(path.join(folder, ".git")),
+          { concurrency: "unbounded" },
+        ),
+        repositoryOnDisk: Effect.forEach(
+          repository.metadataPath === null
+            ? [cwd]
+            : [cwd, path.resolve(cwd, repository.metadataPath)],
+          (target) => fileSystem.exists(target),
+          { concurrency: "unbounded" },
+        ).pipe(Effect.map((results) => results.every(Boolean))),
+      },
+      { concurrency: "unbounded" },
+    ).pipe(Effect.orElseSucceed(() => null));
 
   const detectionCache = yield* Cache.makeWith<
     string,
@@ -190,8 +197,8 @@ export const make = Effect.gen(function* () {
         kind: requestedKind === "auto" ? "unknown" : requestedKind,
         detail:
           requestedKind === "auto"
-            ? `No supported VCS repository was detected at ${input.cwd}.`
-            : `No ${requestedKind} repository was detected at ${input.cwd}.`,
+            ? "This folder is not a Git repository."
+            : `This folder is not a ${requestedKind} repository.`,
       });
     },
   );

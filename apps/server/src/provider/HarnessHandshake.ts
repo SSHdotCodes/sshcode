@@ -4,7 +4,9 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
 import * as DateTime from "effect/DateTime";
+import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import { vibeSessionLaunch } from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
+import { HarnessTimeoutError } from "./HarnessRollout.ts";
 import type { HarnessTool } from "./InstalledHarness.ts";
 import { object } from "./NativePreferences.ts";
 
@@ -26,7 +28,24 @@ const acpArgs: Partial<Record<ProbeKind, string[]>> = {
   "@qwen-code/qwen-code": ["--acp"],
 };
 
-export function handshake(kind: ProbeKind) {
+/** Not signed in is as far as a check without the owner's accounts can get. */
+const SIGN_IN =
+  /\b(?:auth\w*|unauthori[sz]ed|credentials?|log[\s-]?in|sign[\s-]?in|api[\s_-]?key)\b/iu;
+
+/**
+ * Why a program that starts can't open a chat, or null when it can. A release with a missing part,
+ * such as MiniMax without its database module, says hello like a whole one and fails every chat.
+ */
+export function sessionProblem(answer: Record<string, unknown>) {
+  if (!answer.error) return null;
+  const { code, message, data } = object(answer.error);
+  const details = typeof data === "string" ? data : object(data).details;
+  const said = [message, details].filter((text) => typeof text === "string" && text !== "");
+  if (code === -32000 || SIGN_IN.test(said.join(" "))) return null;
+  return "It can't open a chat: " + (said.at(-1) ?? "no reason given");
+}
+
+export function handshake(kind: ProbeKind, home = "/") {
   if (kind === "@anthropic-ai/claude-code")
     return {
       args: [
@@ -95,11 +114,32 @@ export function handshake(kind: ProbeKind) {
       (codex
         ? typeof object(v.result).userAgent === "string"
         : object(v.result).protocolVersion === 1),
+    /** Then an empty chat, without a message. The others open theirs before they answer. */
+    session: codex
+      ? [
+          { jsonrpc: "2.0", method: "initialized" },
+          {
+            id: 2,
+            jsonrpc: "2.0",
+            method: "thread/start",
+            params: { cwd: home, ephemeral: true },
+          },
+        ]
+      : [
+          {
+            id: 2,
+            jsonrpc: "2.0",
+            method: "session/new",
+            params: { cwd: home, mcpServers: [] },
+          },
+        ],
   };
 }
 
 const HOME_PREFIX = "sshcode-handshake-";
-/** Well past the 35 seconds a check may take. */
+/** On a busy server healthy programs needed up to two minutes, most of it before their first answer. */
+const START_MS = 5 * 60_000;
+/** Well past the time a check may take. */
 const LEFTOVER_MS = 10 * 60_000;
 
 /** A helper the probe started can outlive it and write its home back after we removed it. */
@@ -116,8 +156,11 @@ async function removeLeftoverHomes(root: string) {
   }
 }
 
-/** Never send a prompt. Ignore unrelated notifications, noise, provider output
- * and stderr. Limit bytes as well as time, including when a probe spawns helpers. */
+/**
+ * Starts the program and opens an empty chat, never with a prompt. Ignores unrelated notifications,
+ * noise, provider output and stderr. Limits bytes as well as time, including when a probe spawns
+ * helpers.
+ */
 export async function verifyStartup(
   kind: ProbeKind,
   executable: string,
@@ -125,9 +168,9 @@ export async function verifyStartup(
   hermesOwner?: string,
   machine?: "Mac" | "Remote",
 ) {
-  const spec = handshake(kind);
   await removeLeftoverHomes(NodeOS.tmpdir());
   const home = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), HOME_PREFIX));
+  const spec = handshake(kind, home);
   try {
     let hermesTools = {};
     if (kind === "hermes" && hermesOwner) {
@@ -190,7 +233,7 @@ export async function verifyStartup(
             spec.args,
           )
         : { command: executable, args: spec.args };
-    signal = AbortSignal.any([signal, AbortSignal.timeout(35000)]);
+    signal = AbortSignal.any([signal, AbortSignal.timeout(START_MS)]);
     await new Promise<void>((resolve, reject) => {
       signal.throwIfAborted();
       const proc = NodeChildProcess.spawn(launcher.command, launcher.args, {
@@ -201,22 +244,26 @@ export async function verifyStartup(
       });
       let buffer = "",
         size = 0,
+        opening = false,
         done = false;
-      const stop = (success: boolean) => {
+      const stop = (problem?: Error) => {
         if (done) return;
         done = true;
         signal.removeEventListener("abort", abort);
         if (proc.pid && proc.exitCode === null && proc.signalCode === null) {
           try {
-            process.kill(-proc.pid, "SIGKILL");
+            signalProcessGroup(proc.pid, "SIGKILL");
           } catch {
             /* exited */
           }
         }
-        if (success) resolve();
-        else reject(new Error("Harness handshake failed."));
+        if (problem) reject(problem);
+        else resolve();
       };
-      const abort = () => stop(false);
+      const abort = () =>
+        stop(signal.aborted ? new HarnessTimeoutError() : new Error("Harness handshake failed."));
+      const send = (messages: ReadonlyArray<object>) =>
+        proc.stdin.write(messages.map((message) => JSON.stringify(message) + "\n").join(""));
       signal.addEventListener("abort", abort, { once: true });
       proc.on("error", abort);
       proc.on("close", abort);
@@ -224,18 +271,29 @@ export async function verifyStartup(
       proc.stdin.on("error", abort);
       proc.stdout.setEncoding("utf8").on("data", (chunk: string) => {
         size += chunk.length;
-        if (size > 1024 * 1024) return abort();
+        // An opened chat lists every model.
+        if (size > 4 * 1024 * 1024) return abort();
         const lines = (buffer + chunk).split("\n");
         buffer = lines.pop() ?? "";
         for (const raw of lines) {
+          let message;
           try {
-            if (spec.accepts(object(JSON.parse(raw)))) return stop(true);
+            message = object(JSON.parse(raw));
           } catch {
-            /* not a reply */
+            continue; // not a reply
           }
+          if (opening) {
+            if (message.id !== 2 || message.method !== undefined) continue;
+            const problem = sessionProblem(message);
+            return stop(problem === null ? undefined : new Error(problem));
+          }
+          if (!spec.accepts(message)) continue;
+          if (!("session" in spec)) return stop();
+          opening = true;
+          send(spec.session);
         }
       });
-      proc.stdin.write(JSON.stringify(spec.input) + "\n");
+      send([spec.input]);
     });
   } finally {
     await NodeFSP.rm(home, { recursive: true, force: true, maxRetries: 2 });

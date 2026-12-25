@@ -2,6 +2,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import * as NodeTimersPromises from "node:timers/promises";
 import type { ProviderInstanceConfig, ProviderDriverKind } from "@t3tools/contracts";
 import type {
   ProviderMaintenanceCapabilities,
@@ -16,7 +17,7 @@ import type {
 import { npmTrustScript } from "@t3tools/provider-core/server/HarnessNpmTrust";
 import { verifyMacHarnessIdentity } from "./MacHarnessIdentity.ts";
 import { execFailure, stageMacSteering } from "./MacSteeringTrust.ts";
-import { HarnessUpdateDeferredError } from "./HarnessRollout.ts";
+import { HarnessTimeoutError, HarnessUpdateDeferredError } from "./HarnessRollout.ts";
 import { verifyStartup } from "./HarnessHandshake.ts";
 import { hermesLauncher, refreshHermesLauncher } from "./hermesLauncher.ts";
 import { macArtifact, macNpmStage } from "./MacHarnessArtifact.ts";
@@ -204,6 +205,9 @@ async function readVersionRecord(file: string) {
   return object(JSON.parse(await readRecord(file)));
 }
 
+const ABORTED_EXIT_MS = 1500;
+/** Long, because a healthy program can need half a minute to start on a busy computer. */
+const PROBE_MS = 60_000;
 async function run(
   target: InstalledHarness,
   executable: string,
@@ -214,6 +218,7 @@ async function run(
   cwd = target.home,
   raw = false,
 ) {
+  const limit = probe ? PROBE_MS : 20 * 60_000;
   return await new Promise<string>((resolve, reject) => {
     const child = NodeChildProcess.execFile(
       executable,
@@ -221,7 +226,7 @@ async function run(
       {
         signal,
         cwd,
-        timeout: probe ? 15000 : 20 * 60_000,
+        timeout: limit,
         maxBuffer: 4 * 1024 * 1024,
         env: {
           HOME: target.home,
@@ -233,12 +238,35 @@ async function run(
           ...env,
         },
       },
-      (error, out, err) =>
-        error
-          ? reject(new Error(execFailure(executable, error, String(out), String(err))))
-          : resolve(raw ? out : out.trim()),
+      (error, out, err) => {
+        if (!error) return resolve(raw ? out : out.trim());
+        const timedOut = error.killed && typeof error.code !== "string" && !signal.aborted;
+        const failed = () =>
+          reject(
+            timedOut
+              ? new HarnessTimeoutError()
+              : new Error(execFailure(executable, error, String(out), String(err))),
+          );
+        if (!signal.aborted || child.exitCode !== null || child.signalCode !== null)
+          return failed();
+        // An aborted program is told to end, and first ends what it started itself.
+        void Promise.race([
+          new Promise((exited) => child.once("exit", exited)),
+          NodeTimersPromises.setTimeout(ABORTED_EXIT_MS, undefined, { ref: false }),
+        ]).then(failed, failed);
+      },
     );
     child.stdin?.end();
+    // Node only asks it to end at the limit, and waits for good if it does not.
+    const ended = new AbortController();
+    child.once("exit", () => ended.abort());
+    void NodeTimersPromises.setTimeout(limit + ABORTED_EXIT_MS, undefined, {
+      ref: false,
+      signal: ended.signal,
+    }).then(
+      () => child.kill("SIGKILL"),
+      () => {},
+    );
   });
 }
 async function trustedExecutable(file: string) {
@@ -825,7 +853,8 @@ export function maintenanceForInstalled(
     lockKey: "installed:" + machine + ":" + tool,
     installation: protectedInstall(target),
     allowDuringUse: true,
-    timeoutMs: 21 * 60_000,
+    // A build may take 20 minutes, and its two checks up to 6 each.
+    timeoutMs: 35 * 60_000,
   };
   return {
     provider,

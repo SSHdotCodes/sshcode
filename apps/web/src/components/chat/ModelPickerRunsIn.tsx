@@ -86,6 +86,7 @@ function RouteRow(props: {
               "size-1.5 shrink-0 rounded-full",
               route.health.kind === "usage_limit" ? "bg-warning" : "bg-destructive",
             )}
+            role="img"
             aria-label={route.health.title}
           />
         ) : null}

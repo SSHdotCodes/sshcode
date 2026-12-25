@@ -29,13 +29,17 @@ export interface WrappedTerminalLinkLine {
 const URL_PATTERN = /https?:\/\/[^\s"'`<>]+/giu;
 const PARENTHESIZED_LOCATION = String.raw`\((\d+)(?:,(\d+))?\)`;
 const COMPILER_DIAGNOSTIC = String.raw`:\s+(?:fatal\s+)?(?:error|warning)\s+[A-Za-z]+\d+:`;
+// Below the first folder a name may also be a router's: `(auth)`, `[id]`, `@modal`, `$id`, `+page`.
+// Letters stop at Latin ones: Chinese or Japanese text stands next to a path without a space.
+const PATH_WORD = String.raw`[\w.\p{sc=Latin}\p{M}-]`;
+const PATH_SEGMENT = String.raw`(?:\([\w.-]+\)|\[{1,2}[\w.=-]+\]{1,2}|[@$+]?${PATH_WORD})(?:[@$+]?${PATH_WORD})*`;
 const FILE_PATH_PATTERN = new RegExp(
   [
-    String.raw`(?:~\/|\.{1,2}\/|\/|[A-Za-z]:[\\/]|\\\\)[^\s"'\`<>]+`,
-    String.raw`[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+(?:${PARENTHESIZED_LOCATION}(?=:)|(?::\d+){0,2})`,
+    String.raw`(?:~\/|\.{1,2}\/|\/|[A-Za-z]:[\\/]|\\\\)[^\s"'\x60<>]+`,
+    String.raw`${PATH_WORD}+(?:\/${PATH_SEGMENT})+(?:${PARENTHESIZED_LOCATION}(?=:)|(?::\d+){0,2})`,
     String.raw`(?<![\w.-])[A-Za-z0-9._-]+\.[A-Za-z][A-Za-z0-9_-]*${PARENTHESIZED_LOCATION}(?=${COMPILER_DIAGNOSTIC})`,
   ].join("|"),
-  "g",
+  "gu",
 );
 const PARENTHESIZED_POSITION = new RegExp(String.raw`(?<![\\/])${PARENTHESIZED_LOCATION}$`, "u");
 const COMPILER_DIAGNOSTIC_SUFFIX = new RegExp(`^${COMPILER_DIAGNOSTIC}`, "u");

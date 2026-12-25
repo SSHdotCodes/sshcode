@@ -386,7 +386,7 @@ it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
         const error = yield* fixture.textGeneration
           .generateThreadTitle(fixture.titleInput)
           .pipe(Effect.flip);
-        expect(error.detail).toContain("tool work");
+        expect(error.detail).toContain("used a tool");
         expect(fixture.state.cancellations).toBe(1);
         yield* fixture.assertCleaned;
       }).pipe(Effect.scoped),
@@ -412,7 +412,7 @@ it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
       );
       const error = yield* Fiber.join(child).pipe(Effect.flip);
       expect(reply).toEqual({ outcome: { outcome: "cancelled" } });
-      expect(error.detail).toContain("permission or user input");
+      expect(error.detail).toContain("permission or an answer");
       yield* fixture.assertCleaned;
     }).pipe(Effect.scoped),
   );
@@ -435,7 +435,7 @@ it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
       );
       const error = yield* Fiber.join(child).pipe(Effect.flip);
       expect(reply).toEqual({ action: "decline" });
-      expect(error.detail).toContain("user input");
+      expect(error.detail).toContain("asked a question");
       yield* fixture.assertCleaned;
     }).pipe(Effect.scoped),
   );
@@ -464,16 +464,16 @@ it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
         const denied = yield* request.pipe(Effect.exit);
         expect(Exit.isFailure(denied)).toBe(true);
         const error = yield* Fiber.join(child).pipe(Effect.flip);
-        expect(error.detail).toContain("tool or user input");
+        expect(error.detail).toContain("a tool or an answer");
         yield* fixture.assertCleaned;
       }).pipe(Effect.scoped),
   );
 
   it.effect.each([
     { output: "   ", detail: "empty" },
-    { output: "No JSON here", detail: "invalid structured output" },
-    { output: '{"title":42}', detail: "invalid structured output" },
-    { output: "x".repeat(128_001), detail: "output limit" },
+    { output: "No JSON here", detail: "could not be used" },
+    { output: '{"title":42}', detail: "could not be used" },
+    { output: "x".repeat(128_001), detail: "too long" },
   ])("rejects $detail output and closes the runtime", ({ output, detail }) =>
     Effect.gen(function* () {
       const fixture = yield* makeFixture({ outputs: [output] });
@@ -497,7 +497,7 @@ it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
       const error = yield* fixture.textGeneration
         .generateThreadTitle(fixture.titleInput)
         .pipe(Effect.flip);
-      expect(error.detail).toContain("cancelled");
+      expect(error.detail).toContain("stopped before");
       yield* fixture.assertCleaned;
     }).pipe(Effect.scoped),
   );
@@ -507,7 +507,7 @@ it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
       code: -32000,
       detail: "Sign in to Antigravity in Settings before you continue.",
     },
-    { code: -32603, detail: "Antigravity text generation failed." },
+    { code: -32603, detail: "Antigravity could not write this text. Try again." },
   ])("maps ACP error $code from the prompt request to a fixed detail", ({ code, detail }) =>
     Effect.gen(function* () {
       const fixture = yield* makeFixture({
@@ -579,7 +579,7 @@ it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
           modelSelection: { ...modelSelection, model: "not-in-the-account" },
         })
         .pipe(Effect.flip);
-      expect(error.detail).toContain("select the Antigravity model");
+      expect(error.detail).toContain("could not use this model");
       expect(fixture.state.prompts).toEqual([]);
       yield* fixture.assertCleaned;
     }).pipe(Effect.scoped),
@@ -667,7 +667,7 @@ it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
       yield* Deferred.await(fixture.enteredPrompt);
       yield* TestClock.adjust(180_000);
       const error = yield* Fiber.join(child).pipe(Effect.flip);
-      expect(error.detail).toContain("timed out");
+      expect(error.detail).toContain("too long");
       expect(fixture.state.cancellations).toBe(1);
       yield* fixture.assertCleaned;
     }).pipe(Effect.scoped),
@@ -700,7 +700,7 @@ it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
       const error = yield* fixture.textGeneration
         .generateThreadTitle(fixture.titleInput)
         .pipe(Effect.flip);
-      expect(error.detail).toContain("invalid text helper session ID");
+      expect(error.detail).toContain("did not start correctly");
       expect(fixture.state.prompts).toEqual([]);
       expect(yield* fixture.fs.readFileString(`${fixture.sessionBase}.db`)).toBe("helper session");
       expect(fixture.state.closed).toEqual(fixture.state.workspaces);

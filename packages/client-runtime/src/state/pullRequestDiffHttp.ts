@@ -2,6 +2,8 @@ import {
   EnvironmentAuthInvalidError,
   type PullRequestDiffInput,
   type PullRequestDiffResult,
+  PullRequestOperationError,
+  PullRequestUnavailableError,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -32,8 +34,14 @@ export class PullRequestDiffCredentialRejectedError extends Schema.TaggedError<P
   }
 }
 
+const isPullRequestError = Schema.is(
+  Schema.Union([PullRequestOperationError, PullRequestUnavailableError]),
+);
+
 export type PullRequestDiffLoadError =
   | RemoteEnvironmentRequestError
+  | PullRequestOperationError
+  | PullRequestUnavailableError
   | PullRequestDiffCredentialRejectedError;
 
 export const fetchEnvironmentPullRequestDiff = Effect.fn(
@@ -55,16 +63,20 @@ export const fetchEnvironmentPullRequestDiff = Effect.fn(
     timeoutMs: input.timeoutMs ?? DEFAULT_PULL_REQUEST_DIFF_TIMEOUT_MS,
     request: ({ client, headers }) => client.diff({ payload: input.diff, headers }),
   }).pipe(
-    Effect.mapError((error) =>
-      error._tag === "EnvironmentAuthInvalidError" && error.reason === "invalid_credential"
+    Effect.mapError((error) => {
+      // The computer was reached and said why the host gave no diff, which is the whole answer.
+      if (error._tag === "RemoteEnvironmentAuthFetchError" && isPullRequestError(error.cause)) {
+        return error.cause;
+      }
+      return error._tag === "EnvironmentAuthInvalidError" && error.reason === "invalid_credential"
         ? new PullRequestDiffCredentialRejectedError({
             repository: input.diff.repository,
             number: input.diff.number,
             traceId: error.traceId,
             cause: error,
           })
-        : error,
-    ),
+        : error;
+    }),
   );
 });
 

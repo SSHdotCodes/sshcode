@@ -202,9 +202,36 @@ describe("fileCommentsAfterReload", () => {
     metadata: { entries: [{ id: `${kind}-${endLine}`, kind, startLine, endLine, text: "Why?" }] },
   });
 
-  it("drops a comment whose lines an agent moved or changed", () => {
-    expect(fileCommentsAfterReload([at("comment", 2, 3)], before, `new\n${before}`)).toEqual([]);
+  const linesOf = (annotations: FileCommentLineAnnotation[]) =>
+    annotations.flatMap(({ lineNumber, metadata }) =>
+      metadata.entries.map(({ kind, startLine, endLine }) => {
+        expect(lineNumber).toBe(endLine);
+        return `${kind} ${startLine}-${endLine}`;
+      }),
+    );
+
+  it("drops a comment whose lines an agent changed", () => {
     expect(fileCommentsAfterReload([at("comment", 2, 3)], before, "one\ntwo\n3\nfour")).toEqual([]);
+    expect(fileCommentsAfterReload([at("comment", 4, 4)], before, "one\ntwo")).toEqual([]);
+  });
+
+  it("follows the lines when an agent adds or removes some above them", () => {
+    const annotations = [at("comment", 2, 3), at("draft", 4, 4)];
+    expect(linesOf(fileCommentsAfterReload(annotations, before, `new\nnew\n${before}`))).toEqual([
+      "comment 4-5",
+      "draft 6-6",
+    ]);
+    expect(linesOf(fileCommentsAfterReload(annotations, before, "two\nthree\nfour"))).toEqual([
+      "comment 1-2",
+      "draft 3-3",
+    ]);
+    // Changes on both sides of them, and lines that read the same elsewhere.
+    expect(linesOf(fileCommentsAfterReload(annotations, before, `new\n${before}\nend`))).toEqual([
+      "comment 3-4",
+      "draft 5-5",
+    ]);
+    expect(fileCommentsAfterReload([at("comment", 2, 2)], "a\n}\nb", "x\n}\n}\ny")).toHaveLength(1);
+    expect(fileCommentsAfterReload([at("comment", 2, 2)], "a\n}\nb", "x\ny\n}\n}\nz")).toEqual([]);
   });
 
   it("keeps a comment whose lines are the same, and one that is being written", () => {
@@ -214,8 +241,10 @@ describe("fileCommentsAfterReload", () => {
     );
   });
 
-  it("drops what sat on a line that no longer exists", () => {
-    const annotations = [at("comment", 1, 1), at("comment", 4, 4), at("draft", 4, 4)];
-    expect(fileCommentsAfterReload(annotations, before, "one\ntwo")).toEqual([annotations[0]]);
+  it("keeps a half-written comment at the end of a file that got shorter", () => {
+    const annotations = [at("comment", 2, 2), at("draft", 3, 4)];
+    const kept = fileCommentsAfterReload(annotations, before, "one\ntwo");
+    expect(linesOf(kept)).toEqual(["comment 2-2", "draft 2-2"]);
+    expect(kept).toHaveLength(1);
   });
 });

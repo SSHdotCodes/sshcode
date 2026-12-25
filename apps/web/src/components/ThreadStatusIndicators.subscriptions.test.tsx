@@ -6,9 +6,13 @@ import { afterEach, expect, it, vi } from "vite-plus/test";
 import { AppAtomRegistryProvider } from "../rpc/atomRegistry";
 import { makeThreadFixture } from "../test-fixtures";
 
-const state = vi.hoisted(() => ({ queries: [] as string[] }));
+const state = vi.hoisted(() => ({ queries: [] as string[], configs: new Map<string, unknown>() }));
 
-vi.mock("../state/entities", () => ({ useProject: () => null, useServerConfigs: () => new Map() }));
+vi.mock("../state/entities", () => ({
+  useProject: () => null,
+  useServerConfigs: () => state.configs,
+  useServerConfigsValue: (select: (configs: unknown) => unknown) => select(state.configs),
+}));
 vi.mock("../uiStateStore", () => ({ useUiStateStore: () => undefined }));
 vi.mock("../state/vcs", async () => {
   const { AsyncResult, Atom } = await import("effect/reactivity");
@@ -84,6 +88,7 @@ vi.mock("./ui/tooltip", async () => {
 import { ThreadRowLeadingStatus } from "./ThreadStatusIndicators";
 
 afterEach(() => {
+  state.configs.clear();
   vi.unstubAllGlobals();
 });
 
@@ -174,6 +179,66 @@ it("leases only visible palette results while retaining observed and cached PR b
     });
     expect(state.queries).toHaveLength(16);
     expect(badgeCount()).toBe(17);
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+});
+
+it("shows the known state of a chat's linked pull request, also with none on its branch", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const link = {
+    host: "github.com",
+    repository: "example/repo",
+    number: 7,
+    url: "https://github.com/example/repo/pull/7",
+    source: "agent" as const,
+    linkedAt: "2026-01-01T00:00:00Z",
+    stack: null,
+    snapshot: {
+      state: "merged" as const,
+      title: "Merged earlier",
+      headBranch: "feature/seven",
+      baseBranch: "main",
+      isDraft: false,
+      updatedAt: null,
+      syncedAt: "2026-01-02T00:00:00Z",
+    },
+  };
+  const legacy = { projectId: ProjectId.make("project-test"), ...link };
+  const threads = [
+    makeThreadFixture({ id: ThreadId.make("linked"), pullRequests: [link] }),
+    makeThreadFixture({
+      id: ThreadId.make("linked-twice"),
+      pullRequests: [link],
+      linkedPullRequest: legacy,
+    }),
+    makeThreadFixture({
+      id: ThreadId.make("not-read-yet"),
+      pullRequests: [{ ...link, snapshot: null }],
+    }),
+  ];
+  state.configs.set(threads[0]!.environmentId, {
+    environment: { capabilities: { threadPullRequests: true } },
+  });
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        <AppAtomRegistryProvider>
+          {threads.map((thread) => (
+            <ThreadRowLeadingStatus key={thread.id} thread={thread} />
+          ))}
+        </AppAtomRegistryProvider>,
+      );
+    });
+    const labels = renderer!.root
+      .findAll((node) => typeof node.type === "string" && node.props["aria-label"] !== undefined)
+      .map((node) => String(node.props["aria-label"]));
+    expect(labels).toEqual([
+      "PR #7 - Merged: Merged earlier",
+      "PR #7 - Merged: Merged earlier",
+      "PR #7, status pending",
+    ]);
   } finally {
     await act(async () => renderer?.unmount());
   }

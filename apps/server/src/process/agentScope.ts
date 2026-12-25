@@ -12,10 +12,12 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import * as Clock from "effect/Clock";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
 
 import { launcherPid } from "./SpawnLauncher.ts";
 import * as ServerConfig from "../config.ts";
@@ -229,6 +231,11 @@ function parseCgroupCounter(text: string, key: string): number | undefined {
 // would outlast the wait for a previous server's agents below.
 const STOP_TIMEOUT_OPTION = "--property=TimeoutStopSec=10s";
 const OOM_POLICY_OPTION = "--property=OOMPolicy=continue";
+/**
+ * The first launch asks once whether scopes work here, and its answer holds until the server
+ * restarts. A server often starts on a busy computer, next to the agents its predecessor left.
+ */
+const SETUP_TIMEOUT = "30 seconds";
 const STOPPING_POLL_INTERVAL = "100 millis";
 const STOPPING_POLL_ATTEMPTS = 20;
 // A stopping scope can wait out its TimeoutStopSec for a stuck process.
@@ -363,15 +370,30 @@ const makeDarwin = Effect.gen(function* () {
   const available = yield* fileSystem.exists(DARWIN_NICE).pipe(Effect.orElseSucceed(() => false));
   if (!available) return fallback;
 
+  // Hundreds of processes, each with its whole environment, pass the runner's usual 8 MB.
+  const listProcesses = (timeout: Duration.Input) =>
+    runner
+      .run({
+        command: "/bin/ps",
+        args: DARWIN_PROCESS_LIST_ARGS,
+        timeout,
+        maxOutputBytes: 64 * 1024 * 1024,
+        outputMode: "error",
+      })
+      .pipe(Effect.option);
+
   // Claude starts in its own session, so it outlives a server that quits or crashes, and
   // its background waiters keep waking it. The restarted server resumes the same chat, and
   // two copies would act on it at once. Stop the old ones before the first agent starts.
   const stopLeftoverAgents = yield* Effect.cached(
     Effect.gen(function* () {
-      const listed = yield* runner
-        .run({ command: "/bin/ps", args: DARWIN_PROCESS_LIST_ARGS, timeout: "10 seconds" })
-        .pipe(Effect.option);
-      if (listed._tag === "None" || listed.value.code !== 0) return;
+      const listed = yield* listProcesses("30 seconds");
+      if (listed._tag === "None" || listed.value.code !== 0) {
+        yield* Effect.logWarning("Could not look for agents left by a previous server", {
+          stderr: listed._tag === "Some" ? listed.value.stderr.trim() : undefined,
+        });
+        return;
+      }
       const leftovers = parseDarwinProcessList(listed.value.stdout).filter(isLeftoverDarwinAgent);
       if (leftovers.length === 0) return;
       yield* Effect.logWarning("Stopping agents left by a previous server", {
@@ -400,15 +422,7 @@ const makeDarwin = Effect.gen(function* () {
     }),
     hasExtraLiveProcesses: (threadId) =>
       Effect.gen(function* () {
-        const listed = yield* runner
-          .run({
-            command: "/bin/ps",
-            args: DARWIN_PROCESS_LIST_ARGS,
-            timeout: "5 seconds",
-            maxOutputBytes: 16 * 1024 * 1024,
-            outputMode: "error",
-          })
-          .pipe(Effect.option);
+        const listed = yield* listProcesses("5 seconds");
         // Fail closed if ps fails or cannot list processes cleanly.
         if (listed._tag === "None" || listed.value.code !== 0) return true;
         return hasExtraDarwinProcessesForThread(listed.value.stdout, threadId, process.pid);
@@ -448,8 +462,11 @@ export const make = Effect.gen(function* () {
     ? "/usr/bin/env"
     : yield* resolve("env", hostEnvironment);
 
-  const run = (command: string, args: ReadonlyArray<string>) =>
-    runner.run({ command, args, timeout: "5 seconds" }).pipe(Effect.option);
+  const run = (
+    command: string,
+    args: ReadonlyArray<string>,
+    timeout: Duration.Input = "5 seconds",
+  ) => runner.run({ command, args, timeout }).pipe(Effect.option);
 
   const readCgroupFile = (controlGroup: string, file: string) =>
     fileSystem
@@ -458,22 +475,21 @@ export const make = Effect.gen(function* () {
 
   // Old agents keep their scopes when the server is killed, and the restarted
   // server resumes their sessions. Stop them first, so two copies of one
-  // session never work in the same worktree.
+  // session never work in the same worktree. False when the user manager never answered.
   const stopLeftoverAgents = (systemctl: string) =>
     Effect.gen(function* () {
-      const shown = yield* run(systemctl, [
-        "--user",
-        "show",
-        ownedSlice,
-        "--property=ActiveState,ControlGroup",
-      ]);
-      if (shown._tag === "None") return;
+      const shown = yield* run(
+        systemctl,
+        ["--user", "show", ownedSlice, "--property=ActiveState,ControlGroup"],
+        SETUP_TIMEOUT,
+      );
+      if (shown._tag === "None") return false;
       const values = parseKeyValues(shown.value.stdout);
-      if (values.get("ActiveState") !== "active") return;
+      if (values.get("ActiveState") !== "active") return true;
       // An active slice can be empty once its last agent exited.
       const controlGroup = values.get("ControlGroup") ?? "";
       const events = controlGroup ? yield* readCgroupFile(controlGroup, "cgroup.events") : "";
-      if (parseCgroupCounter(events, "populated") === 0) return;
+      if (parseCgroupCounter(events, "populated") === 0) return true;
       yield* Effect.logWarning("Stopping agents left by a previous server", { slice: ownedSlice });
       // Agents get SIGTERM, then SIGKILL after their stop timeout.
       const stopped = yield* runner
@@ -485,6 +501,7 @@ export const make = Effect.gen(function* () {
           stderr: stopped._tag === "Some" ? stopped.value.stderr.trim() : undefined,
         });
       }
+      return true;
     });
 
   // Runs once, on the first agent or terminal launch. It proves this process
@@ -497,18 +514,25 @@ export const make = Effect.gen(function* () {
       const systemdRun = yield* resolve("systemd-run", hostEnvironment);
       const systemctl = yield* resolve("systemctl", hostEnvironment);
       if (systemdRun === null || systemctl === null) return undefined;
-      yield* stopLeftoverAgents(systemctl);
+      if (!(yield* stopLeftoverAgents(systemctl))) {
+        yield* Effect.logWarning("Agent scopes are off: the systemd user manager does not answer");
+        return undefined;
+      }
       const probe = (options: ReadonlyArray<string>) =>
-        run(systemdRun, [
-          "--user",
-          "--scope",
-          "--quiet",
-          "--collect",
-          `--slice=${AGENT_SLICE}`,
-          ...options,
-          "--",
-          "true",
-        ]).pipe(Effect.map((result) => result._tag === "Some" && result.value.code === 0));
+        run(
+          systemdRun,
+          [
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            `--slice=${AGENT_SLICE}`,
+            ...options,
+            "--",
+            "true",
+          ],
+          SETUP_TIMEOUT,
+        ).pipe(Effect.map((result) => result._tag === "Some" && result.value.code === 0));
       // Older managers reject OOMPolicy on scopes. Keep their supported options.
       const stopOptions = [STOP_TIMEOUT_OPTION];
       const oomOptions = [...stopOptions, OOM_POLICY_OPTION];
@@ -527,14 +551,18 @@ export const make = Effect.gen(function* () {
         Effect.orElseSucceed(() => true),
       );
       const limits = agentSliceMemoryLimits(NodeOS.totalmem(), hasSwap);
-      const limited = yield* run(systemctl, [
-        "--user",
-        "set-property",
-        "--runtime",
-        AGENT_SLICE,
-        `MemoryHigh=${limits.high}`,
-        `MemoryMax=${limits.max}`,
-      ]);
+      const limited = yield* run(
+        systemctl,
+        [
+          "--user",
+          "set-property",
+          "--runtime",
+          AGENT_SLICE,
+          `MemoryHigh=${limits.high}`,
+          `MemoryMax=${limits.max}`,
+        ],
+        SETUP_TIMEOUT,
+      );
       if (limited._tag === "None" || limited.value.code !== 0) {
         yield* Effect.logWarning("Could not set memory limits on the agents slice", {
           stderr: limited._tag === "Some" ? limited.value.stderr.trim() : undefined,
@@ -725,11 +753,7 @@ export const make = Effect.gen(function* () {
       if (scope !== undefined) yield* track(scope.systemctl, threadId, undefined);
     });
 
-  const isNotFound = (error: unknown): boolean =>
-    typeof error === "object" &&
-    error !== null &&
-    "reason" in error &&
-    (error as { readonly reason?: unknown }).reason === "NotFound";
+  const isNotFound = (error: PlatformError.PlatformError) => error.reason._tag === "NotFound";
 
   const collectCgroupPids = (controlGroup: string): Effect.Effect<ReadonlyArray<number> | null> =>
     Effect.gen(function* () {

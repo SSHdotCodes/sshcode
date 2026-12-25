@@ -35,6 +35,15 @@ const popoverViewportPaddingClassName = {
   none: "rounded-[calc(var(--radius-lg)-1px)] py-0 [--viewport-inline-padding:0px]",
 } as const;
 
+/** A popup without a title of its own is called what the control that opened it is called. */
+function nameAfterTrigger(content: HTMLElement | null) {
+  const popup = content?.closest('[data-slot="popover-popup"]');
+  if (!popup || popup.hasAttribute("aria-label") || popup.hasAttribute("aria-labelledby")) return;
+  const trigger = document.querySelector(`[aria-controls="${CSS.escape(popup.id)}"]`);
+  if (trigger?.id) popup.setAttribute("aria-labelledby", trigger.id);
+}
+
+/** Give it an `aria-label` when it has neither a `PopoverTitle` nor a `PopoverTrigger`. */
 function PopoverPopup({
   children,
   className,
@@ -112,6 +121,7 @@ function PopoverPopup({
           {...props}
         >
           <Viewport
+            ref={nameAfterTrigger}
             className={cn(
               "relative size-full max-h-(--available-height) overflow-clip px-(--viewport-inline-padding) has-data-[slot=calendar]:p-2 data-instant:transition-none **:data-current:data-ending-style:opacity-0 **:data-current:data-starting-style:opacity-0 **:data-previous:data-ending-style:opacity-0 **:data-previous:data-starting-style:opacity-0 **:data-current:w-[calc(var(--popup-width)-2*var(--viewport-inline-padding)-2px)] **:data-previous:w-[calc(var(--popup-width)-2*var(--viewport-inline-padding)-2px)] **:data-current:opacity-100 **:data-previous:opacity-100 **:data-current:transition-opacity **:data-previous:transition-opacity",
               tooltipStyle && padding === "default"

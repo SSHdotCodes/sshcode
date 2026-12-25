@@ -131,7 +131,7 @@ function showWorkspaceContextMenu(event: ReactMouseEvent, workspacePath: string,
           toastManager.add(
             stackedThreadToast({
               type: "error",
-              title: "Failed to copy path",
+              title: "Could not copy path",
               description: error instanceof Error ? error.message : "An error occurred.",
             }),
           );
@@ -203,7 +203,16 @@ const RunContextSelector = memo(function RunContextSelector({
         : effectiveEnvMode === "worktree"
           ? resolveEnvModeLabel("worktree")
           : resolveCurrentWorkspaceLabel(activeWorktreePath);
+  const computerLabel =
+    autoEnvironmentLabel ??
+    (activeEnvironment
+      ? privateLabel("Computer", environmentId, activeEnvironment.label)
+      : "Run on");
   const isPanel = displayMode === "panel";
+  // The row shows the computer and only an icon for the folder; spoken, it says both.
+  const spokenLabel = isPanel
+    ? `Run context: ${showEnvironmentIndicator ? `${computerLabel}, ` : ""}${workspaceLabel}`
+    : undefined;
   const isLocked = envLocked || (envModeLocked && (!isPanel || !showEnvironmentPicker));
   const workspacePath =
     forceNewWorktree || (effectiveEnvMode === "worktree" && !activeWorktreePath)
@@ -251,12 +260,7 @@ const RunContextSelector = memo(function RunContextSelector({
           />
         )}
       </TooltipTrigger>
-      <TooltipPopup>
-        {autoEnvironmentLabel ??
-          (activeEnvironment
-            ? privateLabel("Computer", environmentId, activeEnvironment.label)
-            : "Run on")}
-      </TooltipPopup>
+      <TooltipPopup>{computerLabel}</TooltipPopup>
     </Tooltip>
   );
   // In the details panel every row has one leading icon, so the folder goes to the row's
@@ -280,12 +284,7 @@ const RunContextSelector = memo(function RunContextSelector({
     <>
       {icon}
       <ComposerContextLabel displayMode={displayMode}>
-        {autoEnvironmentLabel ??
-          (showEnvironmentIndicator
-            ? activeEnvironment
-              ? privateLabel("Computer", environmentId, activeEnvironment.label)
-              : "Run on"
-            : workspaceLabel)}
+        {autoEnvironmentLabel ?? (showEnvironmentIndicator ? computerLabel : workspaceLabel)}
       </ComposerContextLabel>
       {workspaceIconTrails ? (
         <span className="inline-flex shrink-0 opacity-70">{workspaceIcon}</span>
@@ -302,7 +301,8 @@ const RunContextSelector = memo(function RunContextSelector({
           isPanel && THREAD_DETAILS_PANEL_LOCKED_ROW_CLASS,
         )}
         onContextMenu={handleContextMenu}
-        aria-label={isPanel ? "Run context" : undefined}
+        role={spokenLabel && "group"}
+        aria-label={spokenLabel}
         data-composer-context-control
       >
         {triggerContent}
@@ -323,7 +323,7 @@ const RunContextSelector = memo(function RunContextSelector({
               }
             : undefined
         }
-        aria-label={isPanel ? "Run context" : undefined}
+        aria-label={spokenLabel}
         data-composer-context-control
         data-composer-shortcut={[
           showEnvironmentPicker && !envLocked ? "composer.host" : "",
@@ -675,8 +675,10 @@ export const BranchToolbar = memo(function BranchToolbar({
   const activeWorktreePath = forceNewWorktree
     ? null
     : (serverThread?.worktreePath ?? draftThread?.worktreePath ?? null);
-  const effectiveEnvMode = forceNewWorktree ? "worktree" : envMode;
-  const envModeLocked = envLocked || (serverThread !== null && activeWorktreePath !== null);
+  // A folder without Git has no worktrees: a chat there starts in the folder, whatever the default.
+  const effectiveEnvMode = forceNewWorktree ? "worktree" : showGitControls ? envMode : "local";
+  const envModeLocked =
+    envLocked || !showGitControls || (serverThread !== null && activeWorktreePath !== null);
 
   // "Previous worktree" hops a draft into the most recently active worktree
   // of this project — the "keep going where I just was" follow-up flow. Only
@@ -698,8 +700,12 @@ export const BranchToolbar = memo(function BranchToolbar({
         : null,
     [activeWorktreePath, canUsePreviousWorktree, projectThreads],
   );
+  const privateLabel = usePrivacyLabel();
+  const previousWorktreeBranch = previousWorktreeSeed?.branch
+    ? privateLabel("Branch", previousWorktreeSeed.branch, previousWorktreeSeed.branch)
+    : null;
   const previousWorktreeLabel = previousWorktreeSeed
-    ? resolvePreviousWorktreeLabel(previousWorktreeSeed)
+    ? resolvePreviousWorktreeLabel({ ...previousWorktreeSeed, branch: previousWorktreeBranch })
     : null;
   const onUsePreviousWorktree = useCallback(() => {
     if (!previousWorktreeSeed || !activeProjectRef) return;
@@ -767,7 +773,7 @@ export const BranchToolbar = memo(function BranchToolbar({
             activeWorktreePath={activeWorktreePath}
             onEnvModeChange={onEnvModeChange}
             previousWorktreeLabel={previousWorktreeLabel}
-            previousWorktreeBranch={previousWorktreeSeed?.branch ?? null}
+            previousWorktreeBranch={previousWorktreeBranch}
             onUsePreviousWorktree={onUsePreviousWorktree}
           />
         ) : null}
@@ -821,7 +827,7 @@ export const BranchToolbar = memo(function BranchToolbar({
             activeWorktreePath={activeWorktreePath}
             onEnvModeChange={onEnvModeChange}
             previousWorktreeLabel={previousWorktreeLabel}
-            previousWorktreeBranch={previousWorktreeSeed?.branch ?? null}
+            previousWorktreeBranch={previousWorktreeBranch}
             onUsePreviousWorktree={onUsePreviousWorktree}
           />
         </div>
@@ -861,7 +867,7 @@ export const BranchToolbar = memo(function BranchToolbar({
               activeWorktreePath={activeWorktreePath}
               onEnvModeChange={onEnvModeChange}
               previousWorktreeLabel={previousWorktreeLabel}
-              previousWorktreeBranch={previousWorktreeSeed?.branch ?? null}
+              previousWorktreeBranch={previousWorktreeBranch}
               onUsePreviousWorktree={onUsePreviousWorktree}
             />
           ) : null}

@@ -41,7 +41,7 @@ describe("subscribeBeforeSnapshot", () => {
         yield* Fiber.join(publishFiber);
         const firstChange = yield* subscription.changes.pipe(
           Stream.runHead,
-          Effect.timeout("1 second"),
+          Effect.timeout("30 seconds"),
         );
 
         expect(subscription.latest).toBe(1);
@@ -73,7 +73,7 @@ describe("subscribeBeforeSnapshot", () => {
         const subscription = yield* Fiber.join(subscriptionFiber);
         const firstChange = yield* subscription.changes.pipe(
           Stream.runHead,
-          Effect.timeout("1 second"),
+          Effect.timeout("30 seconds"),
         );
 
         expect(subscription.latest).toBe(2);

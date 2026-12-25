@@ -662,6 +662,43 @@ describe("DesktopBackendManager", () => {
     ),
   );
 
+  it.effect("records which signal ended the server", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const recorded = yield* Deferred.make<string>();
+        const instance = yield* makeTestInstance({
+          spawnerLayer: Layer.succeed(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make(() =>
+              Effect.succeed(
+                makeProcess({
+                  // As the spawner reports a process that did not exit by itself.
+                  exitCode: Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "Unknown",
+                      module: "ChildProcess",
+                      method: "exitCode",
+                      cause: new Error("Process interrupted due to receipt of signal: 'SIGKILL'"),
+                    }),
+                  ),
+                }),
+              ),
+            ),
+          ),
+          httpClientLayer: layerHttpClient(() => Effect.never),
+          backendOutputLog: {
+            persistFailure: ({ details }) =>
+              Deferred.succeed(recorded, details).pipe(Effect.asVoid),
+          },
+        });
+
+        yield* instance.start;
+
+        assert.equal(yield* Deferred.await(recorded), "pid=123 signal=SIGKILL");
+      }).pipe(Effect.provide(TestClock.layer())),
+    ),
+  );
+
   it.effect("retries HTTP readiness before reporting the backend ready", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1126,7 +1163,7 @@ describe("DesktopBackendManager", () => {
         yield* Deferred.succeed(finishTeardown, undefined);
         yield* TestClock.adjust(Duration.millis(500));
 
-        assert.equal(yield* Queue.take(starts).pipe(Effect.timeout("1 second")), 2);
+        assert.equal(yield* Queue.size(starts), 1);
       }).pipe(Effect.provide(TestClock.layer())),
     ),
   );
@@ -1210,6 +1247,38 @@ describe("DesktopBackendManager", () => {
         assert.equal(yield* Queue.size(starts), 0);
         yield* TestClock.adjust(Duration.millis(1));
         assert.equal(yield* Queue.take(starts), 3);
+      }).pipe(Effect.provide(TestClock.layer())),
+    ),
+  );
+
+  // Node throws some spawn errors (no memory, too large an environment) instead of
+  // reporting them, and Effect's spawner passes that on as a defect.
+  it.effect("tries again when Node throws while starting the server", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const starts = yield* Queue.unbounded<number>();
+        let startCount = 0;
+        const instance = yield* makeTestInstance({
+          spawnerLayer: Layer.succeed(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make(() => {
+              startCount += 1;
+              return Queue.offer(starts, startCount).pipe(
+                Effect.andThen(
+                  startCount === 1
+                    ? Effect.die(new Error("spawn ENOMEM"))
+                    : Effect.succeed(makeProcess({ exitCode: Effect.never })),
+                ),
+              );
+            }),
+          ),
+          httpClientLayer: layerHttpClient(() => Effect.never),
+        });
+
+        yield* instance.start;
+        assert.equal(yield* Queue.take(starts), 1);
+        yield* TestClock.adjust(Duration.millis(500));
+        assert.equal(yield* Queue.size(starts), 1);
       }).pipe(Effect.provide(TestClock.layer())),
     ),
   );
@@ -1477,7 +1546,10 @@ describe("DesktopBackendManager", () => {
           spawnerLayer: layerSpawner,
           config: {
             ...baseConfig,
-            preflightFailure: Option.some({ reason: "wslpath conversion failed", fatal: false }),
+            preflightFailure: Option.some({
+              reason: "WSL could not find the folder",
+              fatal: false,
+            }),
           },
           onPreflightFailed: (failure) =>
             Effect.sync(() => {

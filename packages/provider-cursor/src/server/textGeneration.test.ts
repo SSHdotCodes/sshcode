@@ -300,7 +300,7 @@ describe("CursorTextGeneration", () => {
         }),
       );
 
-      expect(error.detail).toBe("Cursor SDK text generation failed.");
+      expect(error.detail).toBe("Cursor could not write this text. Try again.");
       expect(cursorSdkMock.create).toHaveBeenCalledTimes(1);
     }).pipe(Effect.provide(layerTest)),
   );
@@ -384,8 +384,8 @@ describe("CursorTextGeneration", () => {
         expect(failure.operation).toBe("generateThreadTitle");
         expect(failure.detail).toBe(
           status === "cancelled"
-            ? "Cursor SDK request was cancelled."
-            : "Cursor SDK request finished with an error.",
+            ? "Cursor stopped before it was done. Try again."
+            : "Cursor stopped with an error. Try again.",
         );
         expect(cursorSdkMock.close).toHaveBeenCalledOnce();
       }).pipe(Effect.provide(layerTest)),
@@ -427,7 +427,7 @@ describe("CursorTextGeneration", () => {
         .pipe(Effect.flip, Effect.forkScoped);
       yield* Effect.promise(() => called);
       yield* TestClock.adjust("180 seconds");
-      expect((yield* Fiber.join(result)).detail).toContain("timed out");
+      expect((yield* Fiber.join(result)).detail).toContain("too long");
       expect(cursorSdkMock.cancel).toHaveBeenCalledOnce();
       expect(cursorSdkMock.close).toHaveBeenCalledOnce();
     }).pipe(Effect.provide(layerTest), Effect.scoped),
@@ -475,7 +475,7 @@ describe("CursorTextGeneration", () => {
           .pipe(Effect.flip, Effect.forkScoped);
         yield* Effect.promise(() => called);
         yield* TestClock.adjust("180 seconds");
-        expect((yield* Fiber.join(result)).detail).toContain("timed out");
+        expect((yield* Fiber.join(result)).detail).toContain("too long");
         let cleanup!: () => void;
         const cleaned = new Promise<void>((resolve) => {
           cleanup = resolve;

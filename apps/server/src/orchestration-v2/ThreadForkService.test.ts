@@ -217,6 +217,61 @@ it.effect("creates a fork without the source's move metadata", () =>
   }),
 );
 
+it.effect("leaves what the source is in the middle of to the source", () =>
+  Effect.gen(function* () {
+    const at = DateTime.formatIso(snoozedAt);
+    const link = {
+      host: "github.com",
+      repository: "example/project",
+      number: 7,
+      url: "https://github.com/example/project/pull/7",
+      source: "agent" as const,
+      linkedAt: at,
+      snapshot: null,
+      stack: null,
+    };
+    const requestId = CommandId.make("source-request");
+    const { targetThread } = yield* planFork(makeSourceRun("failed"), {
+      ...makeSourceThread(),
+      pullRequests: [
+        {
+          ...link,
+          watch: {
+            startedAt: at,
+            headSha: null,
+            failedChecks: [],
+            passed: false,
+            passedChecks: [],
+            remarksThrough: at,
+            remarkIds: [],
+            conflicting: false,
+            wakes: 0,
+          },
+        },
+      ],
+      pendingAccountMove: {
+        requestId,
+        sourceRunId,
+        modelSelection,
+        accountName: "Other account",
+        requestedAtMs: 0,
+        waitingForCommand: true,
+      },
+      limitRecovery: { runId: sourceRunId, resetAt: at, autoResume: true, snooze: false },
+      titleRegeneration: { requestId, startedAt: snoozedAt },
+      rollbackRequestId: requestId,
+      rollbackFailure: { requestId, message: "Couldn't undo." },
+    });
+    // The link stays: the fork works on the same pull request, but only the source is woken.
+    assert.deepEqual(targetThread.pullRequests, [link]);
+    assert.isUndefined(targetThread.pendingAccountMove);
+    assert.isUndefined(targetThread.limitRecovery);
+    assert.isUndefined(targetThread.titleRegeneration);
+    assert.isUndefined(targetThread.rollbackRequestId);
+    assert.isUndefined(targetThread.rollbackFailure);
+  }),
+);
+
 it.effect("rejects in-progress and rolled-back fork sources", () =>
   Effect.gen(function* () {
     for (const status of ["running", "rolled_back"] as const) {

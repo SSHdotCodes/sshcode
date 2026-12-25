@@ -87,7 +87,7 @@ export function planTipCopy(providers: ReadonlyArray<ServerProvider>, model: str
 
 /**
  * The chat's own model on the user's other plan, when this plan is at or near
- * its limit for that model and the other has room. Both plans keep the same
+ * its limit for that model, signed out or out of credit, and the other has room. Both plans keep the same
  * chats, so it is the closest way for a stopped chat to carry on.
  */
 export function continueOnOtherPlan(
@@ -101,8 +101,15 @@ export function continueOnOtherPlan(
     ...(now === undefined ? {} : { now }),
     newSession: false,
   });
-  if (tip === null) return null;
-  return { instanceId: tip.toInstanceId, label: planTipCopy(providers, selection.model, tip).to };
+  if (tip !== null)
+    return { instanceId: tip.toInstanceId, label: planTipCopy(providers, selection.model, tip).to };
+  if (now === undefined) return null;
+  // Trouble with the account itself, such as a sign-out, is in no reading of its limits.
+  const nameOf = planLabels(providers, selection.model);
+  const refused = accountSwitchTip(providers, selection, { now, nameOf });
+  return refused === null
+    ? null
+    : { instanceId: refused.toInstanceId, label: nameOf(refused.toInstanceId) };
 }
 
 /**

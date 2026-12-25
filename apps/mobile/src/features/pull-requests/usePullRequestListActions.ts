@@ -1,3 +1,4 @@
+import { canPerformPullRequestAction } from "@t3tools/client-runtime/pull-request-actions";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { useNavigation } from "@react-navigation/native";
 import { executeAtomQuery, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
@@ -9,14 +10,11 @@ import { Alert, Linking, Platform, Share } from "react-native";
 import type { ControlPillMenuProps } from "../../components/ControlPillMenu.types";
 import { composerPullRequests } from "../../state/pull-requests";
 import { useAtomCommand } from "../../state/use-atom-command";
-import {
-  canPerformPullRequestAction,
-  openOnProviderLabel,
-  PR_ACTION_LABELS,
-} from "./pullRequestActions";
+import { openOnProviderLabel, PR_ACTION_LABELS } from "./pullRequestActions";
 import { scopedPullRequestListKey, type EnvironmentPullRequestListEntry } from "./pullRequestList";
 import { pullRequestTarget } from "./usePullRequestDiff";
 import { useAndroidWorkspaceSelection } from "../workspace/useAndroidWorkspaceSelection";
+import { pullRequestFailureText } from "./pullRequestFailure";
 
 export function usePullRequestListActions(
   environmentIds: readonly EnvironmentId[],
@@ -97,10 +95,7 @@ export function usePullRequestListActions(
               : { isDraft: action === "draft" },
         );
       } catch (cause) {
-        Alert.alert(
-          "Couldn't update this pull request",
-          cause instanceof Error ? cause.message : "Try again.",
-        );
+        Alert.alert("Couldn't update this pull request", pullRequestFailureText(cause));
       } finally {
         pending.current = false;
         setBusyKey(null);

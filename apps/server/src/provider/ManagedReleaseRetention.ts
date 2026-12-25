@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import * as NodeTimersPromises from "node:timers/promises";
 import { lock } from "proper-lockfile";
 import { pruneManagedToolVersions } from "@t3tools/shared/managedToolRetention";
 import * as Deferred from "effect/Deferred";
@@ -15,6 +16,21 @@ export class ManagedReleaseRetentionError extends Schema.TaggedError<ManagedRele
 
 const missing = (error: unknown) =>
   error instanceof Error && "code" in error && error.code === "ENOENT";
+
+const LOCK_ATTEMPTS = 81;
+const LOCK_RETRY_MS = 500;
+/** Waits for another holder only: a folder that cannot be written says so at once. */
+async function lockWhenFree(file: string, options: Parameters<typeof lock>[1]) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await lock(file, options);
+    } catch (error) {
+      const held = error instanceof Error && "code" in error && error.code === "ELOCKED";
+      if (!held || attempt === LOCK_ATTEMPTS) throw error;
+      await NodeTimersPromises.setTimeout(LOCK_RETRY_MS);
+    }
+  }
+}
 
 /** Call lease, rememberRollback, prune and hasLeases while holding withLock. */
 export function managedReleaseRetention(input: {
@@ -41,18 +57,18 @@ export function managedReleaseRetention(input: {
         const services = yield* Effect.context<never>();
         yield* Effect.acquireRelease(
           io(() =>
-            lock(`${input.directory}.releases`, {
+            lockWhenFree(`${input.directory}.releases`, {
               realpath: false,
               stale: 120_000,
               update: 10_000,
-              retries: { retries: 80, factor: 1, minTimeout: 500, maxTimeout: 500 },
               onCompromised: (cause) =>
                 Effect.runSyncWith(services)(
                   Deferred.fail(compromised, new ManagedReleaseRetentionError({ cause })),
                 ),
             }),
           ),
-          (release) => Effect.promise(() => release()).pipe(Effect.ignore),
+          // The work is done by then: a lock that cannot be taken away must not undo it.
+          (release) => io(() => release()).pipe(Effect.ignore),
         );
         return yield* Effect.raceFirst(task, Deferred.await(compromised));
       }),

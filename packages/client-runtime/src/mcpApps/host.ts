@@ -14,6 +14,8 @@ import * as Result from "effect/Result";
  */
 
 const MAX_MESSAGE_BYTES = 256 * 1024;
+/** A saved file arrives inside its message, as base64. The clients take files up to 25 MB. */
+const MAX_DOWNLOAD_MESSAGE_BYTES = 36 * 1024 * 1024;
 /** Requests an app may have in flight at once; more are refused, not queued. */
 const MAX_PENDING_REQUESTS = 16;
 /** How long the host waits for an app to answer `ui/resource-teardown`. */
@@ -446,7 +448,9 @@ export function makeMcpAppHost(options: McpAppHostOptions): McpAppHost {
   const hostHandle: McpAppHost = {
     receive: (data) => {
       if (disposed || !Predicate.isObject(data) || data.jsonrpc !== "2.0") return;
-      if (jsonBytes(data) > MAX_MESSAGE_BYTES) {
+      const maxBytes =
+        data.method === "ui/download-file" ? MAX_DOWNLOAD_MESSAGE_BYTES : MAX_MESSAGE_BYTES;
+      if (jsonBytes(data) > maxBytes) {
         if (isId(data.id) && typeof data.method === "string") {
           fail(data.id, -32600, "Message too large.");
         }
@@ -512,14 +516,25 @@ export function makeMcpAppHost(options: McpAppHostOptions): McpAppHost {
 
 const MAX_DOWNLOAD_NAME = 200;
 
+/** The last part of a URI's path, without its query and with `%20` as a space. */
+function uriFileName(uri: string): string | undefined {
+  const last = uri
+    .replace(/[?#].*$/s, "")
+    .split("/")
+    .findLast(Boolean);
+  try {
+    return last && decodeURIComponent(last);
+  } catch {
+    return last;
+  }
+}
+
 /** The file name an app gave a download, or the last part of its URI. */
 function downloadName(uri: unknown, name: unknown): string {
   const raw =
     typeof name === "string" && name.trim() !== ""
       ? name
-      : typeof uri === "string"
-        ? (uri.split(/[/?#]/).findLast(Boolean) ?? "download")
-        : "download";
+      : ((typeof uri === "string" ? uriFileName(uri) : undefined) ?? "download");
   // Path separators, reserved characters, and control characters.
   const safe = Array.from(raw, (char) =>
     /[\\/:*?"<>|]/.test(char) || char.charCodeAt(0) < 32 ? "-" : char,

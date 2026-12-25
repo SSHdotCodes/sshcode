@@ -71,10 +71,50 @@ it.effect(
       assert.isTrue(
         plan.some((row) => row.detail.includes("orchestration_v2_effect_outbox_thread_status_idx")),
       );
-    assert.isFalse(plan.some((row) => row.detail.includes("TEMP B-TREE")));
+      assert.isFalse(plan.some((row) => row.detail.includes("TEMP B-TREE")));
       // Explicit Stop keeps cancelling steering, unlike process loss.
       assert.include(EffectOutbox.PROCESS_BOUND_EFFECT_TYPES, "provider-turn.steer");
     }).pipe(
       Effect.provide(EffectOutbox.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
     ),
+);
+
+it.effect("a steer this build cannot read does not keep a lost one from being offered again", () =>
+  Effect.gen(function* () {
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const sql = yield* SqlClient.SqlClient;
+    const threadId = ThreadId.make("thread:unread-steer");
+    const providerTurnId = ProviderTurnId.make("turn:unread-steer");
+    yield* outbox.enqueue(
+      ["readable", "unreadable"].map((id) => ({
+        id,
+        threadId,
+        commandId: CommandId.make(`command:${id}`),
+        request: {
+          type: "provider-turn.steer" as const,
+          providerSessionId: ProviderSessionId.make("session:unread-steer"),
+          providerThreadId: ProviderThreadId.make("provider-thread:unread-steer"),
+          providerTurnId: id === "readable" ? providerTurnId : ProviderTurnId.make("turn:older"),
+          messageId: MessageId.make(`message:${id}`),
+        },
+      })),
+    );
+    yield* sql`UPDATE orchestration_v2_effect_outbox SET status = 'failed'`;
+    // As another build would have left it: a field this one needs has another shape.
+    yield* sql`
+      UPDATE orchestration_v2_effect_outbox
+      SET payload_json = json_set(payload_json, '$.providerSessionId', json('{"id":"session"}'))
+      WHERE effect_id = 'unreadable'
+    `;
+    assert.equal(
+      yield* outbox.requeueFailedSteers({ threadId, providerTurnIds: [providerTurnId] }),
+      1,
+    );
+    assert.equal(
+      (yield* outbox.get("readable").pipe(Effect.map(Option.getOrThrow))).status,
+      "pending",
+    );
+  }).pipe(
+    Effect.provide(EffectOutbox.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+  ),
 );

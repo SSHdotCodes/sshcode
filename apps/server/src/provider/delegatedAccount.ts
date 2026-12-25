@@ -6,7 +6,6 @@ import {
   type ProviderInstanceId,
   type ServerProvider,
 } from "@t3tools/contracts";
-import { modelFamilySupersessions, modelRankingSelectionKey } from "@t3tools/shared/modelRankings";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";
@@ -37,6 +36,7 @@ export const pickDelegatedAccount = Effect.fnUntraced(function* (
     /** The user's `balanceAccounts` setting. */
     readonly balance: boolean;
     readonly acceptsModel: (provider: ServerProvider, model: string) => boolean;
+    readonly rulesOut?: (model: string, instanceId: ProviderInstanceId) => boolean;
     readonly supportsOrchestrationV2: (instanceId: ProviderInstanceId) => boolean;
     readonly enabledForProject?: (instanceId: ProviderInstanceId) => Effect.Effect<boolean>;
   },
@@ -72,8 +72,6 @@ export const pickDelegatedAccount = Effect.fnUntraced(function* (
             candidate.continuation?.groupKey === group,
         )
       : [];
-  const superseded =
-    siblings.length > 0 && !userNamedModel ? modelFamilySupersessions(providers) : undefined;
   const candidates = yield* Effect.filter(siblings, (candidate) => {
     const { instanceId } = candidate;
     const refused = accountRefusal(candidate, model, {
@@ -82,11 +80,13 @@ export const pickDelegatedAccount = Effect.fnUntraced(function* (
       acceptsModel: input.acceptsModel,
       providers,
       userNamedModel,
-      superseded: superseded?.has(modelRankingSelectionKey({ instanceId, model })) === true,
+      // The same model on the same kind of account: the caller has already said that it may run.
+      superseded: false,
     });
     const descriptors = candidate.models.find(({ slug }) => slug === model)?.capabilities
       ?.optionDescriptors;
     return refused !== undefined ||
+      (!userNamedModel && input.rulesOut?.(model, instanceId) === true) ||
       (options !== undefined && invalidOptionSelections(options, descriptors).length > 0)
       ? Effect.succeed(false)
       : (input.enabledForProject?.(instanceId) ?? Effect.succeed(true));

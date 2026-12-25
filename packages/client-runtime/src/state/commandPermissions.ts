@@ -11,7 +11,11 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
-import { createEnvironmentSessionAtoms } from "./session.ts";
+import {
+  createEnvironmentSessionAtoms,
+  NO_SCOPE_ANSWER_MESSAGE,
+  sessionDeniesScope,
+} from "./session.ts";
 
 /** UI availability and dispatch use the same target session and method policy. */
 function makeCommandPermissions<R, E>(
@@ -63,7 +67,11 @@ function makeCommandPermissions<R, E>(
             return yield* Effect.fail(
               new EnvironmentAuthorizationError({
                 ...authScopeRequiredResponse(missing),
-                message: `This connection requires ${missing}.`,
+                // A lookup that timed out or did not get through is not the computer's refusal.
+                message:
+                  Option.isSome(session) || sessionDeniesScope(registry.get(atom), missing)
+                    ? `This connection requires ${missing}.`
+                    : NO_SCOPE_ANSWER_MESSAGE,
               }),
             );
         }),

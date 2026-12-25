@@ -3,6 +3,7 @@ import type {
   GitStackedAction,
   VcsStatusResult,
 } from "@t3tools/contracts";
+import { type ChangeRequestTerminology, sourceControlClients } from "../sourceControlClients.ts";
 
 export type GitActionIconName = "commit" | "push" | "pr";
 
@@ -42,12 +43,20 @@ export type GitActionRequestInput = Pick<
   "action" | "commitMessage" | "featureBranch" | "filePaths"
 >;
 
+/** What the repository's host calls a change request: PR on GitHub, MR on GitLab. */
+export function changeRequestTerminology(
+  gitStatus: VcsStatusResult | null,
+): ChangeRequestTerminology {
+  return sourceControlClients.get(gitStatus?.sourceControlProvider?.kind).changeRequest;
+}
+
 export function buildMenuItems(
   gitStatus: VcsStatusResult | null,
   isBusy: boolean,
   hasOriginRemote = true,
 ): GitActionMenuItem[] {
   if (!gitStatus) return [];
+  const { shortLabel } = changeRequestTerminology(gitStatus);
 
   const hasBranch = gitStatus.refName !== null;
   const hasChanges = gitStatus.hasWorkingTreeChanges;
@@ -58,7 +67,6 @@ export function buildMenuItems(
   const canPush =
     !isBusy &&
     hasBranch &&
-    !hasChanges &&
     !isBehind &&
     gitStatus.aheadCount > 0 &&
     (gitStatus.hasUpstream || canPushWithoutUpstream);
@@ -91,14 +99,14 @@ export function buildMenuItems(
     hasOpenPr
       ? {
           id: "pr",
-          label: "View PR",
+          label: `View ${shortLabel}`,
           disabled: !canOpenPr,
           icon: "pr",
           kind: "open_pr",
         }
       : {
           id: "pr",
-          label: "Create PR",
+          label: `Create ${shortLabel}`,
           disabled: !canCreatePr,
           icon: "pr",
           kind: "open_dialog",
@@ -132,13 +140,14 @@ export function resolveQuickAction(
   const isAhead = gitStatus.aheadCount > 0;
   const isBehind = gitStatus.behindCount > 0;
   const isDiverged = isAhead && isBehind;
+  const { shortLabel, singular } = changeRequestTerminology(gitStatus);
 
   if (!hasBranch) {
     return {
       label: "Commit",
       disabled: true,
       kind: "show_hint",
-      hint: "Create and checkout a branch before pushing or opening a PR.",
+      hint: `Create a branch before pushing or opening a ${singular}.`,
     };
   }
 
@@ -150,7 +159,7 @@ export function resolveQuickAction(
       return { label: "Commit & push", disabled: false, kind: "run_action", action: "commit_push" };
     }
     return {
-      label: "Commit, push & PR",
+      label: `Commit, push & ${shortLabel}`,
       disabled: false,
       kind: "run_action",
       action: "commit_push_pr",
@@ -160,18 +169,18 @@ export function resolveQuickAction(
   if (!gitStatus.hasUpstream) {
     if (!hasOriginRemote) {
       if (hasOpenPr && !isAhead) {
-        return { label: "View PR", disabled: false, kind: "open_pr" };
+        return { label: `View ${shortLabel}`, disabled: false, kind: "open_pr" };
       }
       return {
         label: "Push",
         disabled: true,
         kind: "show_hint",
-        hint: 'Add an "origin" remote before pushing or creating a PR.',
+        hint: `Add an "origin" remote before pushing or creating a ${singular}.`,
       };
     }
     if (!isAhead) {
       if (hasOpenPr) {
-        return { label: "View PR", disabled: false, kind: "open_pr" };
+        return { label: `View ${shortLabel}`, disabled: false, kind: "open_pr" };
       }
       return {
         label: "Push",
@@ -189,7 +198,7 @@ export function resolveQuickAction(
       };
     }
     return {
-      label: "Push & create PR",
+      label: `Push & create ${shortLabel}`,
       disabled: false,
       kind: "run_action",
       action: "create_pr",
@@ -201,7 +210,7 @@ export function resolveQuickAction(
       label: "Sync branch",
       disabled: true,
       kind: "show_hint",
-      hint: "Branch has diverged from upstream. Rebase/merge first.",
+      hint: divergedBranchHint(gitStatus.aheadCount, gitStatus.behindCount),
     };
   }
 
@@ -223,15 +232,24 @@ export function resolveQuickAction(
       };
     }
     return {
-      label: "Push & create PR",
+      label: `Push & create ${shortLabel}`,
       disabled: false,
       kind: "run_action",
       action: "create_pr",
     };
   }
 
-  if (hasOpenPr && gitStatus.hasUpstream) {
-    return { label: "View PR", disabled: false, kind: "open_pr" };
+  if (hasOpenPr) {
+    return { label: `View ${shortLabel}`, disabled: false, kind: "open_pr" };
+  }
+
+  if (!isDefaultBranch && (gitStatus.aheadOfDefaultCount ?? gitStatus.aheadCount) > 0) {
+    return {
+      label: `Create ${shortLabel}`,
+      disabled: false,
+      kind: "run_action",
+      action: "create_pr",
+    };
   }
 
   return {
@@ -258,6 +276,7 @@ export function getGitActionDisabledReason(input: {
   const hasOpenPr = gitStatus.pr?.state === "open";
   const isAhead = gitStatus.aheadCount > 0;
   const isBehind = gitStatus.behindCount > 0;
+  const { shortLabel, singular } = changeRequestTerminology(gitStatus);
 
   if (item.id === "commit") {
     if (!hasChanges) {
@@ -268,10 +287,7 @@ export function getGitActionDisabledReason(input: {
 
   if (item.id === "push") {
     if (!hasBranch) {
-      return "Detached HEAD: checkout a branch before pushing.";
-    }
-    if (hasChanges) {
-      return "Commit or stash local changes before pushing.";
+      return "Detached HEAD: check out a branch before pushing.";
     }
     if (isBehind) {
       return "Branch is behind upstream. Pull/rebase before pushing.";
@@ -286,21 +302,27 @@ export function getGitActionDisabledReason(input: {
   }
 
   if (hasOpenPr) {
-    return "View PR is currently unavailable.";
+    return `View ${shortLabel} is currently unavailable.`;
   }
   if (!hasBranch) {
-    return "Detached HEAD: checkout a branch before creating a PR.";
+    return `Detached HEAD: check out a branch before creating a ${singular}.`;
   }
   if (!gitStatus.hasUpstream && !hasOriginRemote) {
-    return 'Add an "origin" remote before creating a PR.';
+    return `Add an "origin" remote before creating a ${singular}.`;
   }
   if ((gitStatus.aheadOfDefaultCount ?? gitStatus.aheadCount) <= 0) {
-    return "No local commits to include in a PR.";
+    return `No local commits to include in a ${singular}.`;
   }
   if (isBehind) {
-    return "Branch is behind upstream. Pull/rebase before creating a PR.";
+    return `Branch is behind upstream. Pull/rebase before creating a ${singular}.`;
   }
-  return "Create PR is currently unavailable.";
+  return `Create ${singular} is currently unavailable.`;
+}
+
+/** What to do with a branch that has commits its remote lacks, and the other way round. */
+export function divergedBranchHint(aheadCount: number, behindCount: number): string {
+  const commits = aheadCount === 1 ? "1 commit" : `${aheadCount} commits`;
+  return `You have ${commits} the remote lacks, and it has ${behindCount} you lack. Ask the agent to rebase, then push.`;
 }
 
 export function requiresDefaultBranchConfirmation(
@@ -320,9 +342,11 @@ export function resolveDefaultBranchActionDialogCopy(input: {
   action: DefaultBranchConfirmableAction;
   branchName: string;
   includesCommit: boolean;
+  terminology?: ChangeRequestTerminology;
 }): DefaultBranchActionDialogCopy {
   const branchLabel = input.branchName;
-  const suffix = ` on "${branchLabel}". You can continue on this branch or create a feature branch and run the same action there.`;
+  const suffix = ` on "${branchLabel}". Continue on this branch, or create a feature branch and do the same there.`;
+  const { shortLabel, singular } = input.terminology ?? changeRequestTerminology(null);
 
   if (input.action === "push" || input.action === "commit_push") {
     if (input.includesCommit) {
@@ -341,14 +365,14 @@ export function resolveDefaultBranchActionDialogCopy(input: {
 
   if (input.includesCommit) {
     return {
-      title: "Commit, push & create PR from default branch?",
-      description: `This action will commit, push, and create a PR${suffix}`,
-      continueLabel: "Commit, push & create PR",
+      title: `Commit, push & create ${shortLabel} from default branch?`,
+      description: `This action will commit, push, and create a ${singular}${suffix}`,
+      continueLabel: `Commit, push & create ${shortLabel}`,
     };
   }
   return {
-    title: "Push & create PR from default branch?",
-    description: `This action will push local commits and create a PR${suffix}`,
-    continueLabel: "Push & create PR",
+    title: `Push & create ${shortLabel} from default branch?`,
+    description: `This action will push local commits and create a ${singular}${suffix}`,
+    continueLabel: `Push & create ${shortLabel}`,
   };
 }

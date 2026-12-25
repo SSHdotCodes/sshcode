@@ -46,7 +46,10 @@ describe("desktop Codex callback helper", () => {
       expect((await fetch(invalid)).status).toBe(400);
       const response = await fetch(expected);
       expect(response.headers.get("cache-control")).toBe("no-store");
-      expect(await response.text()).not.toContain("test-code");
+      const page = await response.text();
+      expect(page).not.toContain("test-code");
+      expect(page).toContain("Return to SSHCode");
+      expect(page).not.toContain("T3 Code");
       return true;
     });
     expect(received).toBe(expected);
@@ -89,6 +92,24 @@ describe("desktop Codex callback helper", () => {
         return true;
       }),
     ).toBe(callback(authorizationUrl));
+  });
+  it("takes over from a page that was reloaded while it waited", async () => {
+    const authorizationUrl = request(await freePort());
+    const opened = Promise.withResolvers<void>();
+    // The reloaded page can't cancel this one.
+    const reloaded = receiveCodexAuthCallback(authorizationUrl, async () => {
+      opened.resolve();
+      return true;
+    });
+    const abandoned = expect(reloaded).rejects.toThrow("cancelled");
+    await opened.promise;
+    expect(
+      await receiveCodexAuthCallback(authorizationUrl, async () => {
+        await fetch(callback(authorizationUrl));
+        return true;
+      }),
+    ).toBe(callback(authorizationUrl));
+    await abandoned;
   });
   it("allows two accounts to complete independently", async () => {
     const a = request(await freePort(), "a".repeat(43));

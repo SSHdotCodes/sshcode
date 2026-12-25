@@ -464,6 +464,7 @@ it.effect("starts a named project as a committed repository, and suffixes a take
           path.join(first.workspaceRoot, "README.md"),
         );
         assert.include(readme, "# Pinball Stats");
+        assert.include(readme, "Created in [SSHCode]");
         assert.include(readme, `src="assets/icon.svg"`);
         const icon = yield* fileSystem.readFileString(
           path.join(first.workspaceRoot, "assets", "icon.svg"),
@@ -478,6 +479,33 @@ it.effect("starts a named project as a committed repository, and suffixes a take
           "main",
         );
         assert.equal(yield* gitOutput(first.workspaceRoot, ["status", "--porcelain"]), "");
+      }),
+    ),
+  ),
+);
+
+it.effect("makes a named project once when it is asked for again after a lost answer", () =>
+  withScratch(() =>
+    withGitEnv(
+      TEST_IDENTITY,
+      Effect.gen(function* () {
+        const folders = yield* ManagedProjectFolders.ManagedProjectFolders;
+        const projects = yield* ProjectService.ProjectService;
+        const input = { name: "Once", clientRequestId: "first" };
+        // The connection breaks at once, and the window asks again while the first is at work.
+        const lost = yield* Effect.forkChild(folders.createNamedProject(input), {
+          startImmediately: true,
+        });
+        const again = yield* Effect.forkChild(folders.createNamedProject(input));
+        yield* Fiber.interrupt(lost);
+        const project = yield* Fiber.join(again);
+        assert.deepEqual(yield* folders.createNamedProject(input), project);
+        const other = yield* folders.createNamedProject({ ...input, clientRequestId: "second" });
+        assert.notEqual(other.projectId, project.projectId);
+        assert.deepEqual(
+          (yield* projects.snapshot).projects.map(({ id }) => id).toSorted(),
+          [project.projectId, other.projectId].toSorted(),
+        );
       }),
     ),
   ),
@@ -559,7 +587,7 @@ it.effect("keeps a folder that another project owns when the create conflicts", 
         const failure = yield* Effect.flip(folders.createNamedProject({ name: "Taken" }));
 
         assert.equal(failure._tag, "NamedProjectCreateError");
-        assert.equal(failure.message, "Failed to create the project.");
+        assert.equal(failure.message, "The project could not be created. Try again.");
         assert.isTrue(yield* fileSystem.exists(path.join(taken, "README.md")));
         const owner = yield* projects.getByWorkspaceRoot(taken);
         assert.equal(Option.getOrThrow(owner).id, ProjectId.make("project:owner"));
@@ -641,6 +669,79 @@ it.effect("removes the folder when the create is cancelled before the project ex
   }),
 );
 
+it.effect.each([false, true])(
+  "a create cancelled at its last step keeps the folder only for a project (%s)",
+  (committed) =>
+    Effect.gen(function* () {
+      const reached = yield* Deferred.make<void>();
+      yield* withScratch(
+        ({ baseDir }) =>
+          Effect.gen(function* () {
+            const folders = yield* ManagedProjectFolders.ManagedProjectFolders;
+            const fileSystem = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const fiber = yield* folders
+              .createNamedProject({ name: "Cancelled" })
+              .pipe(Effect.forkChild);
+            yield* Deferred.await(reached);
+            yield* Fiber.interrupt(fiber);
+            assert.deepEqual(
+              yield* fileSystem.readDirectory(path.resolve(baseDir, "projects")),
+              committed ? ["cancelled"] : [],
+            );
+          }),
+        {
+          projects: (real) => ({
+            ...real,
+            create: (input) =>
+              (committed ? real.create(input) : Effect.void).pipe(
+                Effect.andThen(Deferred.succeed(reached, undefined)),
+                Effect.andThen(Effect.never),
+              ),
+          }),
+        },
+      );
+    }),
+);
+
+it.effect("makes a project without Git when Git is not installed, and says so", () =>
+  withScratch(
+    () =>
+      Effect.gen(function* () {
+        const folders = yield* ManagedProjectFolders.ManagedProjectFolders;
+        const projects = yield* ProjectService.ProjectService;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+
+        const result = yield* folders.createNamedProject({ name: "First App" });
+
+        assert.include(result.commitError ?? "", "Git is not installed on this computer");
+        assert.isTrue(Option.isSome(yield* projects.getById(result.projectId)));
+        const readme = path.join(result.workspaceRoot, "README.md");
+        assert.include(yield* fileSystem.readFileString(readme), "# First App");
+      }),
+    {
+      git: Layer.mock(GitVcsDriver.GitVcsDriver)({
+        readConfigValue: () => Effect.succeed(null),
+        execute: (input) =>
+          Effect.fail(
+            new GitCommandError({
+              operation: input.operation,
+              command: "git",
+              cwd: input.cwd,
+              detail: "Failed to spawn Git process.",
+              cause: PlatformError.systemError({
+                _tag: "NotFound",
+                module: "ChildProcess",
+                method: "spawn",
+              }),
+            }),
+          ),
+      }),
+    },
+  ),
+);
+
 it.effect("removes the folder when the repository cannot be made", () =>
   withScratch(
     ({ baseDir }) =>
@@ -653,13 +754,15 @@ it.effect("removes the folder when the repository cannot be made", () =>
         const failure = yield* Effect.flip(folders.createNamedProject({ name: "Broken" }));
 
         assert.equal(failure._tag, "NamedProjectFolderError");
-        assert.equal(failure.message, "Failed to create the project folder.");
+        assert.equal(
+          failure.message,
+          "The folder for the project could not be created. Check that the disk is not full.",
+        );
         assert.deepEqual(yield* fileSystem.readDirectory(path.resolve(baseDir, "projects")), []);
         assert.deepEqual((yield* projects.snapshot).projects, []);
       }),
     {
-      // git init itself failing (a missing or broken git) is not something a
-      // real git can be made to do on demand.
+      // git init itself failing is not something a real git can be made to do on demand.
       git: Layer.mock(GitVcsDriver.GitVcsDriver)({
         readConfigValue: () => Effect.succeed(null),
         execute: (input) =>

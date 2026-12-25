@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -130,6 +131,63 @@ describe("QueuedRunsControl refused actions", () => {
       });
     },
   );
+
+  it("removes one message, not the one that moves up, on a double click", async () => {
+    const run = (id: string) => ({
+      run: { id: `run:${id}`, userMessageId: `message:${id}` },
+      text: id,
+      attachments: [],
+    });
+    const show = (...ids: ReadonlyArray<string>) => {
+      state.workflow = {
+        activeRun: { id: "run:active" },
+        canPromoteToSteer: false,
+        canSendNow: false,
+        isHeld: false,
+        queuedRuns: ids.map(run),
+      };
+      state.projection = { projection: { messages: ids.map((id) => ({ id: `message:${id}` })) } };
+    };
+    show("one", "two");
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    const render = () =>
+      root.render(
+        <QueuedRunsControl
+          environmentId={"environment:test" as never}
+          threadId={"thread:test" as never}
+          optimisticMessages={[]}
+          editingRunId={null}
+          onEditQueuedRun={() => undefined}
+          onCancelEdit={() => undefined}
+          onImageExpand={() => undefined}
+        />,
+      );
+    const removeFirst = (detail: number) =>
+      act(async () => {
+        host
+          .querySelector('[aria-label="Remove queued message"]')!
+          .dispatchEvent(new MouseEvent("click", { bubbles: true, detail }));
+      });
+    const removed = () =>
+      state.other.mock.calls.map(([call]) => (call as { input: { runId: string } }).input.runId);
+    try {
+      await act(async () => render());
+      await removeFirst(1);
+      show("two");
+      await act(async () => render());
+      await removeFirst(2);
+      expect(removed()).toEqual(["run:one"]);
+      await removeFirst(1);
+      expect(removed()).toEqual(["run:one", "run:two"]);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+      state.other.mockClear();
+    }
+  });
 
   it("stays quiet when the message started on its own before the click arrived", async () => {
     await clickAction("Steer", { startsMeanwhile: true });
@@ -295,6 +353,28 @@ describe("QueuedRunsControl attachments and edit mode", () => {
     expect(html).toContain("Edit queued message");
     expect(html).toContain("Reorder queued message");
     expect(html).not.toContain("Move queued message up");
+  });
+
+  it("shows a picture sent without words without the sentence for the agent", () => {
+    state.projection = { projection: { messages: [] } };
+    const workflow = workflowWithAttachment();
+    workflow.queuedRuns[0]!.text = ATTACHMENT_ONLY_BOOTSTRAP_PROMPT;
+    state.workflow = workflow;
+
+    const html = renderToStaticMarkup(
+      <QueuedRunsControl
+        environmentId={"environment:test" as never}
+        optimisticMessages={[]}
+        threadId={"thread:test" as never}
+        editingRunId={null}
+        onEditQueuedRun={() => undefined}
+        onCancelEdit={() => undefined}
+        onImageExpand={() => undefined}
+      />,
+    );
+
+    expect(html).not.toContain(ATTACHMENT_ONLY_BOOTSTRAP_PROMPT.slice(1, 20));
+    expect(html).toContain("Attachments");
   });
 
   it("drops the optimistic pending row once the projection holds its message", () => {

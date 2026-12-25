@@ -478,6 +478,12 @@ describe("sanitizeThreadTitle", () => {
     expect(sanitizeThreadTitle(raw)).toBe(expected);
   });
 
+  it("leaves out a key that the model repeats from the message", () => {
+    expect(sanitizeThreadTitle(`Rotate ghp_${"madeUp0123456789".repeat(2)} on GitHub`)).toBe(
+      "Rotate [REDACTED] on GitHub",
+    );
+  });
+
   it.each([
     '{"title": "Refresh ev-stg APP ASG instances"}',
     '{\n  "title": "Refresh ev-stg APP ASG instances"\n}',

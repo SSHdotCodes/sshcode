@@ -2,6 +2,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientRequest } from "effect/http";
@@ -390,6 +391,51 @@ export const disableTailscaleServe = (
       TAILSCALE_SERVE_TIMEOUT,
     );
   });
+
+/** Whether the same command may work later, as Tailscale is not up or not signed in yet. */
+const mayWorkLater = (error: TailscaleCommandError): boolean =>
+  error._tag !== "TailscaleCommandSpawnError" &&
+  !(error._tag === "TailscaleCommandExitError" && error.stderrDiagnostic === "permission-denied");
+
+const SERVE_RETRY_SCHEDULE = Schedule.exponential("2 seconds").pipe(
+  Schedule.modifyDelay(({ duration }) =>
+    Effect.succeed(Duration.min(duration, Duration.minutes(2))),
+  ),
+);
+
+/**
+ * Serves `localPort` over Tailscale until the scope closes. A server that opens with the computer
+ * is often up before Tailscale is, so a failed try is repeated in the background.
+ */
+export const serveOverTailscale = Effect.fn("tailscale.serveOverTailscale")(function* (input: {
+  readonly localPort: number;
+  readonly servePort: number;
+}) {
+  const failed = (message: string) => (cause: TailscaleCommandError) =>
+    Effect.logWarning(message, { cause, ...input });
+  const serve = Effect.acquireRelease(ensureTailscaleServe(input), () =>
+    disableTailscaleServe(input).pipe(
+      Effect.tap(() => Effect.logInfo("Tailscale Serve disabled", { servePort: input.servePort })),
+      Effect.catch(failed("Failed to disable Tailscale Serve")),
+    ),
+  ).pipe(Effect.tap(() => Effect.logInfo("Tailscale Serve configured", input)));
+  yield* serve.pipe(
+    Effect.catch((cause) =>
+      failed("Failed to configure Tailscale Serve")(cause).pipe(
+        Effect.andThen(
+          mayWorkLater(cause)
+            ? serve.pipe(
+                Effect.delay("2 seconds"),
+                Effect.retry({ while: mayWorkLater, schedule: SERVE_RETRY_SCHEDULE }),
+                Effect.catch(failed("Failed to configure Tailscale Serve")),
+                Effect.forkScoped,
+              )
+            : Effect.void,
+        ),
+      ),
+    ),
+  );
+});
 
 export const probeTailscaleHttpsEndpoint = (input: {
   readonly baseUrl: string;

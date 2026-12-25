@@ -30,6 +30,8 @@ import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 const backgroundAllowed = false;
 const policy = Layer.mock(BackgroundPolicy.BackgroundPolicy)({
   shouldRunOpportunisticWork: Effect.sync(() => backgroundAllowed),
+  shouldRunUnattendedWork: Effect.succeed(false),
+  streamChanges: Stream.never,
 });
 const configLayer = Layer.effect(
   Config.ServerConfig,

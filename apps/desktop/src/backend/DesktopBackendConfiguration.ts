@@ -348,7 +348,7 @@ const runWslPreflight = Effect.fn("desktop.backendConfiguration.wslPreflight")(f
   if (!wslAvailable) {
     return {
       _tag: "Failed",
-      reason: "WSL is not available on this system",
+      reason: "WSL is not available on this computer",
       fatal: false,
     } as const;
   }
@@ -360,7 +360,7 @@ const runWslPreflight = Effect.fn("desktop.backendConfiguration.wslPreflight")(f
   if (distroProbe._tag === "Failure") {
     return {
       _tag: "Failed",
-      reason: `Unable to list WSL distributions: ${distroProbe.error.message}`,
+      reason: `The distros in WSL could not be listed: ${distroProbe.error.message}`,
       fatal: false,
     } as const;
   }
@@ -375,10 +375,10 @@ const runWslPreflight = Effect.fn("desktop.backendConfiguration.wslPreflight")(f
     return {
       _tag: "Failed",
       reason: input.distro
-        ? `WSL distro is not installed: ${input.distro}`
+        ? `This distro is not installed in WSL: ${input.distro}`
         : installedDistros.length === 0
-          ? "WSL has no installed distributions"
-          : "WSL has no default distribution",
+          ? "No distro is installed in WSL"
+          : "WSL has no default distro. Pick one in Settings › Connections",
       fatal: true,
     } as const;
   }
@@ -390,7 +390,7 @@ const runWslPreflight = Effect.fn("desktop.backendConfiguration.wslPreflight")(f
   const failedNodePty = (result: FailedNodePtyResult) =>
     ({
       _tag: "Failed",
-      reason: `WSL node-pty unavailable: ${result.reason}`,
+      reason: `The terminal for WSL could not be set up: ${result.reason}`,
       fatal: result.fatal,
       ...(result.retryLimit === undefined ? {} : { retryLimit: result.retryLimit }),
     }) as const;
@@ -409,7 +409,7 @@ const runWslPreflight = Effect.fn("desktop.backendConfiguration.wslPreflight")(f
     if (!entryExists) {
       return {
         ok: false,
-        reason: `missing server entry at ${windowsEntryPath}`,
+        reason: `A file of SSHCode is missing: ${windowsEntryPath}. Install SSHCode again.`,
         fatal: true,
       } as const;
     }
@@ -417,7 +417,7 @@ const runWslPreflight = Effect.fn("desktop.backendConfiguration.wslPreflight")(f
     return Option.isNone(mountedAppRoot)
       ? ({
           ok: false,
-          reason: `wslpath conversion failed for ${serverTree.root}`,
+          reason: `WSL could not find the folder ${serverTree.root}`,
           fatal: false,
         } as const)
       : ({ ok: true, windowsEntryPath, linuxAppRoot: mountedAppRoot.value } as const);
@@ -433,7 +433,7 @@ const runWslPreflight = Effect.fn("desktop.backendConfiguration.wslPreflight")(f
   const failedStaged = (failure: { readonly reason: string }) =>
     ({
       _tag: "Failed",
-      reason: `WSL runtime unavailable: ${failure.reason}`,
+      reason: failure.reason,
       fatal: true,
     }) as const;
 

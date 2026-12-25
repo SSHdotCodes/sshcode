@@ -514,6 +514,77 @@ it.layer(NodeServices.layer)("casual voice mode service", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("keeps the choices of a file it could not read, and takes them up when it can", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "voice-unread-" });
+      const file = `${dir}/userdata/casual-voice-v1.json`;
+      const stored = JSON.stringify({
+        version: 1,
+        backend: providerBackend,
+        mode: "cloud",
+        chats: { [threadId]: false },
+        entries: [],
+      });
+      yield* fs.makeDirectory(`${dir}/userdata`, { recursive: true });
+      yield* fs.writeFileString(file, stored);
+      yield* fs.chmod(file, 0o000);
+      const service = yield* acquire(dir, () => Effect.die("no model call"));
+      const off = { action: "configure", threadId, saveTraining: false } as const;
+      const refused = yield* service.request(off).pipe(Effect.flip);
+      expect(refused.message).toContain("Try again");
+      yield* fs.chmod(file, 0o600);
+      expect(yield* fs.readFileString(file)).toBe(stored);
+      expect(yield* service.request(off)).toMatchObject({
+        enabled: false,
+        backend: providerBackend,
+        mode: "cloud",
+        saveTraining: false,
+      });
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("sets a damaged file aside instead of saving over its choices", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "voice-damaged-" });
+      const damaged = `{"version":1,"backend":{"kind":"provider","modelSel`;
+      yield* fs.makeDirectory(`${dir}/userdata`, { recursive: true });
+      yield* fs.writeFileString(`${dir}/userdata/casual-voice-v1.json`, damaged);
+      const service = yield* acquire(dir, () => Effect.die("no model call"));
+      yield* service.request({ action: "configure", threadId, enabled: false });
+      const kept = (yield* fs.readDirectory(`${dir}/userdata`)).find((name) =>
+        name.startsWith("casual-voice-v1.json.unreadable-"),
+      );
+      expect(kept).toBeDefined();
+      expect(yield* fs.readFileString(`${dir}/userdata/${kept}`)).toBe(damaged);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("one saved rewrite with an unknown word does not cost the choices", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "voice-newer-" });
+      yield* fs.makeDirectory(`${dir}/userdata`, { recursive: true });
+      yield* fs.writeFileString(
+        `${dir}/userdata/casual-voice-v1.json`,
+        JSON.stringify({
+          version: 1,
+          backend: providerBackend,
+          chats: { [threadId]: false },
+          entries: [
+            { key: "k", messageId, threadId, text: null, decision: { kind: "newer" }, at: 1 },
+          ],
+        }),
+      );
+      const service = yield* acquire(dir, () => Effect.die("no model call"));
+      expect(yield* service.request({ action: "get", threadId })).toMatchObject({
+        enabled: false,
+        backend: providerBackend,
+      });
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("stores medium effort for a picked cloud model and sends it on the rewrite", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

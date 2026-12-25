@@ -1,4 +1,5 @@
-"use client";
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
+("use client");
 
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { previewStreamDownloadUrl } from "@t3tools/client-runtime/preview/server-browser-stream";
@@ -9,9 +10,11 @@ import {
 import {
   AuthOrchestrationOperateScope,
   DEFAULT_BROWSER_PROFILE_ID,
+  type EnvironmentId,
   FILL_PREVIEW_VIEWPORT,
   type PreviewAnnotationPayload,
   type PreviewViewportSetting,
+  type PreviewZoomFactor,
   type ScopedThreadRef,
   DEFAULT_PREVIEW_ZOOM_FACTOR,
   PREVIEW_ZOOM_LEVELS,
@@ -29,7 +32,7 @@ import {
 } from "~/browserHistoryStore";
 import { type ComposerImageAttachment, useComposerDraftStore } from "~/composerDraftStore";
 import { capturePreviewAnnotationScreenshot } from "~/lib/previewAnnotation";
-import { ensureLocalApi } from "~/localApi";
+import { readLocalApi } from "~/localApi";
 import {
   rememberPreviewUrl,
   updatePreviewServerSnapshot,
@@ -54,6 +57,7 @@ import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { useRightPanelStore } from "~/rightPanelStore";
 
 import { previewBridge } from "./previewBridge";
+import { previewFailureMessage } from "./previewFailureMessage";
 import { subscribePreviewAction } from "./previewActionBus";
 import { closePreviewSession } from "./closePreviewSession";
 import { openPreviewSession } from "./openPreviewSession";
@@ -111,7 +115,15 @@ function previewProfileName(
   return profiles.find((profile) => profile.id === profileId)?.name ?? "Removed profile";
 }
 
-const localApi = typeof window === "undefined" ? null : ensureLocalApi();
+/**
+ * Opens a server tab's page in the system browser. To that tab, localhost is the computer its
+ * browser runs on, which this one reaches by its address.
+ */
+function openServerPageInSystemBrowser(environmentId: EnvironmentId, url: string) {
+  void readLocalApi()
+    ?.shell.openExternal(resolveDiscoveredServerUrl(environmentId, url))
+    .catch(() => undefined);
+}
 
 /** Resolves stream access only while a server tab shows a file it downloaded. */
 function ServerTabFileNotShown(props: {
@@ -133,7 +145,7 @@ function ServerTabFileNotShown(props: {
             )
           : null
       }
-      onOpen={() => void localApi?.shell.openExternal(props.url).catch(() => undefined)}
+      onOpen={() => openServerPageInSystemBrowser(props.threadRef.environmentId, props.url)}
     />
   );
 }
@@ -156,7 +168,6 @@ export function PreviewView({
     Boolean(onSendAnnotation);
   const activeRecordingTabIds = useActiveBrowserRecordingTabIds();
   const pickActiveRef = useRef<{ cancelled: boolean } | null>(null);
-  const isMountedRef = useRef(true);
   // Kept in sync so the title effect can depend on the stable thread key
   // instead of the thread object, which is recreated on every update.
   const threadRefRef = useRef(threadRef);
@@ -177,20 +188,17 @@ export function PreviewView({
     : null;
   const open = useAtomCommand(previewEnvironment.open);
   const closePreview = useAtomCommand(previewEnvironment.close, "preview close");
-  const environmentLabel = useEnvironment(threadRef.environmentId)?.label ?? "the computer";
+  const environmentLabel = usePrivacyLabel()(
+    "Computer",
+    threadRef.environmentId,
+    useEnvironment(threadRef.environmentId)?.label ?? "the computer",
+  );
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const serverBrowser = useEnvironmentSupportsServerBrowser(threadRef.environmentId);
   const resize = useAtomCommand(previewEnvironment.resize, "preview viewport resize");
   const adjust = useAtomCommand(previewEnvironment.adjust, "preview appearance or zoom");
 
   usePreviewSession(threadRef);
-
-  useEffect(() => {
-    isMountedRef.current = true;
-    return () => {
-      isMountedRef.current = false;
-    };
-  }, []);
 
   const tabId = requestedTabId ?? previewState.activeTabId;
   const runtimeTabId = tabId
@@ -210,7 +218,8 @@ export function PreviewView({
   /** The server owns this tab's appearance, zoom, and size, whoever renders it. */
   const serverOwnsRendering = snapshot?.runtime === "server";
   const serverSurfaceRef = useRef<ServerBrowserHandle | null>(null);
-  const [serverAspectRatioLocked, setServerAspectRatioLocked] = useState(false);
+  /** The streamed tabs whose size keeps its proportions; this view shows one tab after another. */
+  const [aspectRatioLocks, setAspectRatioLocks] = useState<ReadonlySet<string>>(() => new Set());
   const serverBodyRef = useRef<HTMLDivElement | null>(null);
   const [serverToolbarWidth, setServerToolbarWidth] = useState(0);
   // The streamed tab's device toolbar spans the panel; only measured while it shows.
@@ -283,7 +292,7 @@ export function PreviewView({
         if (error instanceof BrowserSettingsReadError) {
           toastManager.add({
             type: "error",
-            title: "Unable to open browser",
+            title: "Could not open browser",
             description: error.message,
           });
         }
@@ -342,7 +351,7 @@ export function PreviewView({
         const error = squashAtomCommandFailure(result);
         toastManager.add({
           type: "error",
-          title: "Unable to change the browser tab",
+          title: "Could not change the browser tab",
           description: error instanceof Error ? error.message : "An error occurred.",
         });
         return;
@@ -353,9 +362,13 @@ export function PreviewView({
   );
 
   const serverZoomFactor = snapshot?.zoomFactor ?? DEFAULT_PREVIEW_ZOOM_FACTOR;
+  // The step last asked for, until the server has it: the next press counts on from there.
+  const askedZoomRef = useRef<{ tabId: string | null; factor: PreviewZoomFactor } | null>(null);
   const stepServerZoom = useCallback(
     (direction: -1 | 0 | 1) => {
-      const index = PREVIEW_ZOOM_LEVELS.indexOf(serverZoomFactor);
+      const asked = askedZoomRef.current;
+      const from = asked?.tabId === tabId ? asked.factor : serverZoomFactor;
+      const index = PREVIEW_ZOOM_LEVELS.indexOf(from);
       const next =
         direction === 0
           ? DEFAULT_PREVIEW_ZOOM_FACTOR
@@ -365,9 +378,14 @@ export function PreviewView({
                 PREVIEW_ZOOM_LEVELS.length - 1,
               )
             ]!;
-      if (next !== serverZoomFactor) void adjustServerTab({ zoomFactor: next });
+      if (next === from) return;
+      const asking = { tabId, factor: next };
+      askedZoomRef.current = asking;
+      void adjustServerTab({ zoomFactor: next }).finally(() => {
+        if (askedZoomRef.current === asking) askedZoomRef.current = null;
+      });
     },
-    [adjustServerTab, serverZoomFactor],
+    [adjustServerTab, serverZoomFactor, tabId],
   );
 
   const handleZoomIn = useCallback(() => {
@@ -400,7 +418,7 @@ export function PreviewView({
         const error = squashAtomCommandFailure(result);
         toastManager.add({
           type: "error",
-          title: "Unable to resize browser viewport",
+          title: "Could not resize browser viewport",
           description: error instanceof Error ? error.message : "An error occurred.",
         });
         throw error;
@@ -443,9 +461,13 @@ export function PreviewView({
   }, [isServerTab, runtimeTabId]);
 
   const handleOpenInBrowser = useCallback(() => {
-    if (!localApi || !url) return;
-    void localApi.shell.openExternal(url).catch(() => undefined);
-  }, [url]);
+    if (!url) return;
+    if (serverOwnsRendering) openServerPageInSystemBrowser(threadRef.environmentId, url);
+    else
+      void readLocalApi()
+        ?.shell.openExternal(url)
+        .catch(() => undefined);
+  }, [serverOwnsRendering, threadRef.environmentId, url]);
 
   // A desktop tab of a remote environment can only reach what this computer
   // reaches; the environment's browser reaches its own network, and its agents.
@@ -457,8 +479,11 @@ export function PreviewView({
   );
   const moveLabel =
     moveTarget === "server" ? `Open in ${environmentLabel}'s browser` : "Open on this computer";
+  const movingTabRef = useRef(false);
   const handleMoveTab = useCallback(async () => {
-    if (!moveTarget || !tabId || !snapshot) return;
+    // Starting the other browser takes a moment; a second click would open a second tab.
+    if (!moveTarget || !tabId || !snapshot || movingTabRef.current) return;
+    movingTabRef.current = true;
     const result = await openPreviewSession({
       openPreview: open,
       threadRef,
@@ -476,17 +501,19 @@ export function PreviewView({
       runtime: moveTarget,
     });
     if (result._tag === "Failure") {
+      movingTabRef.current = false;
       if (isAtomCommandInterrupted(result)) return;
       const error = squashAtomCommandFailure(result);
       toastManager.add({
         type: "error",
-        title: "Unable to move the browser tab",
+        title: "Could not move the browser tab",
         description: error instanceof Error ? error.message : "An error occurred.",
       });
       return;
     }
     useRightPanelStore.getState().openBrowser(threadRef, result.value.tabId);
     await closePreviewSession({ closePreview, snapshot, tabId, threadRef });
+    movingTabRef.current = false;
   }, [closePreview, moveTarget, open, snapshot, tabId, threadRef, url, viewport]);
 
   const handlePictureInPicture = useCallback(() => {
@@ -554,8 +581,8 @@ export function PreviewView({
     void operation(runtimeTabId).catch((error) => {
       toastManager.add({
         type: "error",
-        title: "Unable to update popped-out preview",
-        description: error instanceof Error ? error.message : "An error occurred.",
+        title: "Could not update popped-out preview",
+        description: previewFailureMessage(error),
       });
     });
   }, [desktopOverlay?.pictureInPicture, runtimeTabId]);
@@ -577,8 +604,9 @@ export function PreviewView({
                   toastId,
                   stackedThreadToast({
                     type: "error",
-                    title: "Unable to copy recording path",
-                    description: "Clipboard API unavailable.",
+                    title: "Could not copy recording path",
+                    description:
+                      "This page may not copy, because it is not open over https. Select the text and copy it yourself.",
                     actionProps: revealAction,
                   }),
                 );
@@ -599,8 +627,8 @@ export function PreviewView({
                     toastId,
                     stackedThreadToast({
                       type: "error",
-                      title: "Unable to copy recording path",
-                      description: error instanceof Error ? error.message : "An error occurred.",
+                      title: "Could not copy recording path",
+                      description: previewFailureMessage(error),
                       actionProps: revealAction,
                     }),
                   );
@@ -649,8 +677,8 @@ export function PreviewView({
           (error) => {
             toastManager.add({
               type: "error",
-              title: "Unable to stop recording",
-              description: error instanceof Error ? error.message : "An error occurred.",
+              title: "Could not stop recording",
+              description: previewFailureMessage(error),
             });
           },
         );
@@ -658,11 +686,11 @@ export function PreviewView({
       }
       if (record) {
         void startBrowserRecording(runtimeTabId, threadRef, tabId).catch((error) => {
-          const description = error instanceof Error ? error.message : "An error occurred.";
+          const description = previewFailureMessage(error);
           if (isBrowserRecordingStartCancelledError(error)) return;
           toastManager.add({
             type: "error",
-            title: "Unable to start recording",
+            title: "Could not start recording",
             description,
           });
         });
@@ -718,8 +746,8 @@ export function PreviewView({
             if (!navigator.clipboard?.writeText) {
               updateScreenshotToast(
                 "error",
-                "Unable to copy screenshot path",
-                "Clipboard API unavailable.",
+                "Could not copy screenshot path",
+                "This page may not copy, because it is not open over https. Select the text and copy it yourself.",
               );
               return;
             }
@@ -736,8 +764,8 @@ export function PreviewView({
               (error) => {
                 updateScreenshotToast(
                   "error",
-                  "Unable to copy screenshot path",
-                  error instanceof Error ? error.message : "An error occurred.",
+                  "Could not copy screenshot path",
+                  previewFailureMessage(error),
                 );
               },
             );
@@ -756,8 +784,8 @@ export function PreviewView({
               (error) => {
                 updateScreenshotToast(
                   "error",
-                  "Unable to copy screenshot",
-                  error instanceof Error ? error.message : "An error occurred.",
+                  "Could not copy screenshot",
+                  previewFailureMessage(error),
                 );
               },
             );
@@ -792,8 +820,8 @@ export function PreviewView({
         (error) => {
           toastManager.add({
             type: "error",
-            title: "Unable to capture screenshot",
-            description: error instanceof Error ? error.message : "An error occurred.",
+            title: "Could not capture screenshot",
+            description: previewFailureMessage(error),
           });
         },
       );
@@ -834,7 +862,7 @@ export function PreviewView({
         // pick stops being cancellable here rather than in `finally`.
         if (pickActiveRef.current === pickRequest) {
           pickActiveRef.current = null;
-          if (isMountedRef.current) setPickActive(false);
+          setPickActive(false);
           submitted = true;
         }
         const { annotation: picked, submission, screenshotFailed = false } = result;
@@ -886,12 +914,11 @@ export function PreviewView({
         // Picker failed (e.g. webview navigated). Treat as silent cancel.
       } finally {
         // A submitted pick already released itself above; a cancelled or
-        // failed one releases here. Avoid `setState on unmounted component`
-        // if the panel/thread closed while the pick was in flight.
+        // failed one releases here.
         const isCurrentPick = pickActiveRef.current === pickRequest;
         if (isCurrentPick) {
           pickActiveRef.current = null;
-          if (isMountedRef.current) setPickActive(false);
+          setPickActive(false);
         }
         // Best-effort: restore focus to whatever the user had before the
         // pick stole it into the guest webContents. Skip if the previously-
@@ -921,7 +948,8 @@ export function PreviewView({
 
   // If the active tab changes mid-pick (close, thread switch, hot restart),
   // tell main to tear down the in-flight session AND reset our local toggle
-  // state so the button doesn't get stuck pressed against a stale tab id.
+  // state so the button doesn't get stuck pressed against a stale tab id. A
+  // chat that is left stays mounted but hidden, so this state is seen again.
   useEffect(() => {
     return () => {
       if (!pickActiveRef.current) return;
@@ -930,7 +958,7 @@ export function PreviewView({
       if (previewBridge && runtimeTabId) {
         void previewBridge.cancelPickElement(runtimeTabId).catch(() => undefined);
       }
-      if (isMountedRef.current) setPickActive(false);
+      setPickActive(false);
     };
   }, [runtimeTabId]);
 
@@ -1054,10 +1082,20 @@ export function PreviewView({
             {viewport._tag !== "fill" && !showEmptyState && !isUnreachable ? (
               <div className="absolute inset-x-0 top-0 z-10">
                 <BrowserDeviceToolbar
+                  key={runtimeTabId}
                   setting={viewport}
                   width={serverToolbarWidth}
-                  aspectRatio={serverAspectRatioLocked ? viewport.width / viewport.height : null}
-                  onAspectRatioChange={(ratio) => setServerAspectRatioLocked(ratio !== null)}
+                  aspectRatio={
+                    aspectRatioLocks.has(runtimeTabId) ? viewport.width / viewport.height : null
+                  }
+                  onAspectRatioChange={(ratio) =>
+                    setAspectRatioLocks((locks) => {
+                      const next = new Set(locks);
+                      if (ratio === null) next.delete(runtimeTabId);
+                      else next.add(runtimeTabId);
+                      return next;
+                    })
+                  }
                   onChange={(setting) => commitBrowserViewportChange(runtimeTabId, setting)}
                 />
               </div>

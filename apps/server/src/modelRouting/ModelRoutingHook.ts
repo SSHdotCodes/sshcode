@@ -12,6 +12,7 @@ import type {
   SubagentRankingsSnapshot,
   SubagentTaskKind,
 } from "@t3tools/contracts";
+import type { supersessionsForAgents } from "@t3tools/shared/modelRankings";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -86,6 +87,11 @@ export interface ModelRoutingSuggestInput {
   /** Kinds of things attached to a new chat's message or linked in it (`ComposerContextKind`). */
   readonly attached?: ReadonlyArray<string> | undefined;
   readonly providers: ReadonlyArray<ServerProvider>;
+  /**
+   * Every account, also those that cannot start now. Only here does a plan that has run out show,
+   * and a newer release on an account at its limit.
+   */
+  readonly catalog?: ReadonlyArray<ServerProvider>;
   readonly now?: number;
   readonly modelPreferences?: ModelRoutingPreferences;
   readonly orchestrationCapableInstanceIds?: ReadonlySet<string>;
@@ -136,6 +142,8 @@ export interface ModelRoutingHookShape {
   readonly enabled: boolean;
   /** False once an installed router turned out not to load. Absent: `enabled` says it all. */
   readonly available?: Effect.Effect<boolean>;
+  /** Starts checks of old limits readings. A pick does not wait for them; the next one has them. */
+  readonly refreshLimits?: Effect.Effect<void>;
   /** Loads the router ahead of a pick. It unloads by itself when nothing asks. */
   readonly prepare?: Effect.Effect<void>;
   readonly suggest: (
@@ -144,6 +152,11 @@ export interface ModelRoutingHookShape {
   readonly shadowAutoDecision: (input: ModelRoutingShadowInput) => Effect.Effect<void>;
   /** Whether the owner wants no agent to pick this model (on this account) of its own accord. */
   readonly rulesOut?: (model: string, instanceId?: string) => boolean;
+  /**
+   * `supersessionsForAgents` as this extension sees it: it may keep an older version in use a
+   * little longer.
+   */
+  readonly retiredVersions?: typeof supersessionsForAgents;
   readonly recordPreference?: (
     input: ModelRoutingPreferenceInput,
   ) => Effect.Effect<ModelRoutingPreferenceResult, { readonly message: string }>;
@@ -174,6 +187,8 @@ export interface ModelRoutingHookShape {
     readonly taskId?: string | undefined;
     readonly recommendationId?: string | undefined;
     readonly prompt?: string | undefined;
+    /** Auto picked this model itself: nobody chose it over another. */
+    readonly byAuto?: boolean | undefined;
   }) => Effect.Effect<void>;
   /** A lead started a subagent on a model of its own choice and said what Auto could not know. */
   readonly recordLeadOverride?: (input: {
@@ -243,6 +258,8 @@ export const layer = Layer.effect(
         }),
       );
     }
-    return hook;
+    return Option.isNone(providerRegistry)
+      ? hook
+      : { ...hook, refreshLimits: providerRegistry.value.refreshStaleUsageLimits() };
   }),
 );

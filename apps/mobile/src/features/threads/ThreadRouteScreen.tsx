@@ -141,10 +141,7 @@ import {
   ThreadInspectorContentStack,
   type ThreadInspectorMode,
 } from "./thread-inspector-content-stack";
-import {
-  threadRouteIsHydrating,
-  threadUnavailablePresentation,
-} from "./thread-route-hydration";
+import { threadRouteIsHydrating, threadUnavailablePresentation } from "./thread-route-hydration";
 import { useThreadPromptLink } from "../prompt-links/useThreadPromptLink";
 import { ThreadHeader } from "./ThreadHeader";
 import { useThreadListActions } from "../home/useThreadListActions";

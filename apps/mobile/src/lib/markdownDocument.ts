@@ -2,6 +2,7 @@ import type { Root, RootContent } from "mdast";
 import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
+import { type HtmlFragment, placeholderFragments } from "@t3tools/shared/placeholderTags";
 
 // Like web chat, only `~~double~~` tildes strike through.
 const parser = unified().use(remarkParse).use(remarkGfm, { singleTilde: false });
@@ -44,7 +45,21 @@ function decodeHtmlEntities(value: string): string {
   );
 }
 
-const HTML_TAG = /<!--[\s\S]*?-->|<\/?[a-z](?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+/** Whole tags and comments, as a browser ends them: quotes count only after an equals sign. */
+const HTML_TAG =
+  /<!--(?:-?>|[\s\S]*?(?:-->|$))|<[!?][^>]*>?|<\/?[a-z](?:[^>=]|=\s*(?:"[^"]*"|'[^']*')|=(?!\s*(?:"[^"]*"|'[^']*')))*>/gi;
+/** Left as it is, the native parser takes it at the start of a line for HTML and drops the block. */
+const TAG_START = /(?<!\\)<(?=[a-z/!?])/gi;
+/** With what HTML does not show and Markdown does: spaces inside a summary, and deep indentation. */
+const HTML_PART = new RegExp(
+  String.raw`\s*<\/summary\s*>|<summary\b[^>]*>\s*|(?<=\n)(?: {4}|\t)[ \t]*|${HTML_TAG.source}|${TAG_START.source}`,
+  "gi",
+);
+const BLOCK_TAG =
+  /^<\/?(?:blockquote|center|dd|details|div|dl|dt|h[1-6]|li|ol|p|pre|section|table|tr|ul)\b/i;
+
+const RAW_TEXT_TAG =
+  /^<(script|style|textarea|title|xmp|iframe|noembed|noframes|plaintext)\s*\/?>$/i;
 
 function attribute(tag: string, name: string): string | null {
   const attributes = /([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
@@ -56,8 +71,14 @@ function attribute(tag: string, name: string): string | null {
   return null;
 }
 
-/** Called only for parsed HTML nodes, so Markdown code examples keep their literal tags. */
-export function markdownHtmlContent(content: string): string {
+/**
+ * Called only for parsed HTML nodes, so Markdown code examples keep their literal tags. A heading
+ * and a table row end with their source line, so what stands in them stays on `oneLine`.
+ */
+export function markdownHtmlContent(
+  content: string,
+  { oneLine = false, literal = false }: { oneLine?: boolean; literal?: boolean } = {},
+): string {
   // An HTML block such as <details> can also contain Markdown fences and code spans.
   const codeRanges: Array<{ start: number; end: number }> = [];
   const tags = [...content.matchAll(HTML_TAG)];
@@ -102,13 +123,18 @@ export function markdownHtmlContent(content: string): string {
     codeRanges.push({ start: opening.index, end: closing.index + closing[0].length });
     index = closingIndex;
   }
-  return content.replace(HTML_TAG, (tag, offset: number) => {
+  const gap = oneLine ? " " : "\n\n";
+  const preformatted = /<pre\b/i.test(content);
+  return content.replace(literal ? TAG_START : HTML_PART, (tag, offset: number) => {
     if (codeRanges.some((range) => offset >= range.start && offset < range.end)) return tag;
-    if (tag.startsWith("<!--")) return "";
+    if (tag === "<") return "\\<";
+    const raw = RAW_TEXT_TAG.exec(tag)?.[1];
+    // One that nothing closes is a tag the agent writes about: "<p>The <textarea> field</p>".
+    if (raw && !new RegExp(`</${raw}\\b`, "i").test(content.slice(offset))) return `\\${tag}`;
     if (/^<img\b/i.test(tag)) {
       const src = attribute(tag, "src");
-      if (!src) return "";
       const alt = (attribute(tag, "alt") ?? "").replace(/[\\[\]&]/g, "\\$&");
+      if (!src) return alt;
       const href = src
         .replace(/&/g, "\\&")
         .replace(/</g, "%3C")
@@ -116,15 +142,17 @@ export function markdownHtmlContent(content: string): string {
         .replace(/\n/g, "");
       return `![${alt}](<${href}>)`;
     }
-    if (/^<summary\b/i.test(tag)) return "\n\n**";
-    if (/^<\/summary\s*>/i.test(tag)) return "**\n\n";
-    if (/^<br\b/i.test(tag)) return "  \n";
-    if (/^<\/?(?:p|div|details)\b/i.test(tag)) return "\n\n";
-    return "";
+    if (/^<summary\b/i.test(tag)) return `${gap}**`;
+    if (/^\s*<\/summary\b/i.test(tag)) return `**${gap}`;
+    if (/^\s/.test(tag)) return preformatted ? tag : "";
+    // The native view draws every hard break as this character.
+    if (/^<\/?br\b/i.test(tag)) return oneLine ? "\u2028" : "  \n";
+    if (/^<\/?t[dh]\b/i.test(tag)) return " ";
+    return BLOCK_TAG.test(tag) ? gap : "";
   });
 }
 
-const MAY_HAVE_HTML = /<(?:!--|\/?[a-z])/i;
+const MAY_HAVE_HTML = /<[a-z/!?]/i;
 // Closed top-level fences, matched in document order, and one-line single-backtick spans.
 const CODE_FENCE =
   /^ {0,3}(?:(`{3,})[^`\n]*\n[\s\S]*?^ {0,3}\1`*|(~{3,})[^\n]*\n[\s\S]*?^ {0,3}\2~*)[ \t]*$/gm;
@@ -145,18 +173,32 @@ function mayHaveHtmlOutsideCode(markdown: string): boolean {
 /** Convert parsed HTML fragments only, preserving Markdown code and source around them. */
 export function markdownWithHtml(markdown: string): string {
   if (!mayHaveHtmlOutsideCode(markdown)) return markdown;
+  const found: Array<HtmlFragment & { start: number; end: number; oneLine: boolean }> = [];
   const edits: Array<{ start: number; end: number; content: string }> = [];
-  const visit = (node: MarkdownNode) => {
-    if (node.type === "html") {
-      const start = node.position?.start.offset;
-      const end = node.position?.end.offset;
-      if (start !== undefined && end !== undefined)
-        edits.push({ start, end, content: markdownHtmlContent(node.value) });
-    } else if ("children" in node) node.children.forEach(visit);
+  const visit = (node: MarkdownNode, parent: MarkdownNode, oneLine: boolean) => {
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if ("children" in node) {
+      const single = oneLine || node.type === "heading" || node.type === "tableCell";
+      for (const child of node.children) visit(child, node, single);
+    } else if (start === undefined || end === undefined) return;
+    else if (node.type === "html") found.push({ start, end, value: node.value, parent, oneLine });
+    else if (node.type === "text")
+      for (const match of markdown.slice(start, end).matchAll(TAG_START))
+        edits.push({ start: start + match.index, end: start + match.index, content: "\\" });
   };
-  visit(parser.parse(markdown));
-  for (const edit of edits.reverse())
-    markdown = markdown.slice(0, edit.start) + edit.content + markdown.slice(edit.end);
+  const root = parser.parse(markdown);
+  visit(root, root, false);
+  const placeholders = placeholderFragments(found);
+  for (const [index, { start, end, value, oneLine }] of found.entries())
+    edits.push({
+      start,
+      end,
+      content: markdownHtmlContent(value, { oneLine, literal: placeholders.has(index) }),
+    });
+  edits.sort((a, b) => b.start - a.start);
+  for (const { start, end, content } of edits)
+    markdown = markdown.slice(0, start) + content + markdown.slice(end);
   return markdown;
 }
 
@@ -325,7 +367,7 @@ export function markdownWithLiteralTildes(markdown: string): string {
   return markdown;
 }
 
-const MERMAID_FENCE = /^ {0,3}(?:`{3,}|~{3,})[ \t]*mermaid\b/m;
+const MERMAID_FENCE = /^ {0,3}(?:`{3,}|~{3,})[ \t]*mermaid\b/im;
 const CLOSING_FENCE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 
 /**
@@ -346,7 +388,13 @@ export function markdownWithMermaidDiagrams<Diagram>(
   for (const node of parser.parse(markdown).children) {
     const start = node.position?.start.offset;
     const end = node.position?.end.offset;
-    if (node.type !== "code" || node.lang !== "mermaid" || start === undefined || !end) continue;
+    if (
+      node.type !== "code" ||
+      node.lang?.toLowerCase() !== "mermaid" ||
+      start === undefined ||
+      !end
+    )
+      continue;
     const lines = markdown.slice(start, end).split(/\r\n|\r|\n/);
     const opening = /^ *(`{3,}|~{3,})/.exec(lines[0]!)?.[1];
     const closing = lines.length > 1 ? CLOSING_FENCE.exec(lines.at(-1)!)?.[1] : undefined;

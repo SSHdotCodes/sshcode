@@ -2503,6 +2503,7 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
       ) : null}
       <ProviderCreditNotice
         provider={flow.selectedProviderStatus ?? undefined}
+        model={draftModelId}
         environmentId={selectedProject.environmentId}
       />
       {flow.draftKey ? <DraftConflict draftKey={flow.draftKey} /> : null}

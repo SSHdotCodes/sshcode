@@ -3,7 +3,12 @@ import { deliverThreadSendCompletion } from "./ThreadSendCompletion.ts";
 import { steerRecovery } from "./MidTurnMessageReplay.ts";
 import { threadSendFields } from "./NotificationMailbox.ts";
 import { createdChatFailureCommand } from "./createdChatFailure.ts";
-import { CommandId, type OrchestrationV2ThreadShell, type ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  type OrchestrationV2ThreadShell,
+  type RunId,
+  type ThreadId,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -30,6 +35,7 @@ import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as HandoffBriefService from "./HandoffBriefService.ts";
+import { RUNTIME_MODE_CHANGED } from "@t3tools/provider-core/server/failure";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
@@ -59,19 +65,23 @@ export class OrchestrationEffectExecutionError extends Schema.TaggedError<Orches
 ) {}
 
 /**
- * Effects that spend their time waiting for a provider process or a model, not on this
- * server's own work. Each belongs to one chat and the outbox already runs a chat's effects
- * one at a time, so holding a worker slot would only make other chats wait: sixty agents
- * started together would come up four at a time.
+ * Effects that spend their time waiting for a provider process, a model or the snapshot of a
+ * folder, not on this server's own work. Each belongs to one chat and the outbox already runs a
+ * chat's effects one at a time, so holding a worker slot would only make other chats wait: sixty
+ * agents started together would come up four at a time, and only four that finish together could
+ * share a snapshot.
  */
-const WAITS_ON_PROVIDER: ReadonlySet<EffectOutbox.OrchestrationEffectRequestV2["type"]> = new Set([
+const WAITS_WITHOUT_SLOT: ReadonlySet<EffectOutbox.OrchestrationEffectRequestV2["type"]> = new Set([
   ...EffectOutbox.PROCESS_BOUND_EFFECT_TYPES,
   "provider-session.detach",
   "thread-title.generate",
+  "checkpoint.capture",
 ]);
 
 /** Seen failed at two of these in a row, a turn's unanswered steer is given up. */
 const UNANSWERED_STEER_CHECK = "5 seconds";
+/** As many looks at a turn that ended well: longer than any program's own limit for an answer. */
+const UNANSWERED_AFTER_END_CHECKS = 12;
 
 /**
  * Pure interrupt races with hard process teardown or a dead session produce
@@ -106,10 +116,16 @@ export interface OrchestrationEffectExecutorV2Shape {
   /**
    * Runs one claimed effect. `willRetry` is true when the worker will retry a
    * failure, so a step can fail and try again instead of settling the run.
+   * `setFilesRestored` notes on a rewind's own row whether its files are back.
    */
   readonly execute: (
     effect: EffectOutbox.OrchestrationEffectV2,
-    options?: { readonly willRetry: boolean },
+    options?: {
+      readonly willRetry: boolean;
+      readonly setFilesRestored?: (
+        restored: boolean,
+      ) => Effect.Effect<void, EffectOutbox.EffectOutboxError>;
+    },
   ) => Effect.Effect<void, OrchestrationEffectExecutionError>;
 }
 
@@ -155,6 +171,60 @@ export const layerExecutor: Layer.Layer<
     const fileSystem = Option.getOrUndefined(yield* Effect.serviceOption(FileSystem.FileSystem));
     const mayStillRead = (reader: OrchestrationV2ThreadShell, threadId: ThreadId) =>
       ThreadAccess.mayStillRead(threads, reader, threadId);
+    /**
+     * The outbox drops a start after its last attempt. A run still on "starting" then would stay
+     * there, with the chat's queue behind it, until the server restarts.
+     */
+    const endRunThatNeverStarted =
+      (effect: EffectOutbox.OrchestrationEffectV2, runId: RunId, willRetry: boolean) =>
+      <E>(cause: Cause.Cause<E>) =>
+        willRetry || Cause.hasInterruptsOnly(cause)
+          ? Effect.void
+          : providerTurnStart
+              .abandon({ threadId: effect.threadId, runId, cause: Cause.squash(cause) })
+              .pipe(
+                Effect.catchCause((abandonCause) =>
+                  Effect.logWarning("Failed to end a run whose provider turn never started", {
+                    effectId: effect.id,
+                    cause: abandonCause,
+                  }),
+                ),
+              );
+    /**
+     * The agent forgot the subagents of the turns an undo took back, so their work reaches nobody.
+     * Those on another computer end with their card, and agents' own ones with their session.
+     */
+    const stopUndoneSubagents = (threadId: ThreadId, commandId: CommandId) =>
+      Effect.gen(function* () {
+        const { subagents } = yield* threads.getThreadRecords(threadId, ["subagents"], {
+          activeSubagentsOnly: true,
+        });
+        const working = subagents.filter(
+          (task) => task.origin === "app_owned" && task.remote === undefined,
+        );
+        if (working.length === 0) return;
+        const { runs } = yield* threads.getThreadRecords(threadId, ["runs"], {
+          runIds: working.flatMap((task) => task.runId ?? []),
+        });
+        const undone = new Set(
+          runs.filter((run) => run.status === "rolled_back").map((run) => run.id),
+        );
+        for (const task of working) {
+          if (task.childThreadId === null || task.runId === null || !undone.has(task.runId))
+            continue;
+          yield* threads.dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make(`${commandId}:undone:${task.childThreadId}`),
+            threadId: task.childThreadId,
+            reason: "The message that started it was taken back.",
+          });
+        }
+      }).pipe(
+        // The undo itself is done, so this must not make it look failed.
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to stop the subagents of an undone turn", { threadId, cause }),
+        ),
+      );
     return OrchestrationEffectExecutorV2.of({
       execute: (effect, options) => {
         const willRetry = options?.willRetry ?? false;
@@ -275,8 +345,24 @@ export const layerExecutor: Layer.Layer<
               )
                 return;
               const runtime = yield* providerSessions.get(request.providerSessionId);
-              if (Option.isSome(runtime))
-                yield* runtime.value.setRuntimeMode?.(request) ?? Effect.void;
+              if (Option.isNone(runtime) || runtime.value.setRuntimeMode === undefined) return;
+              const change = runtime.value.setRuntimeMode(request);
+              if (request.stricter !== true) return yield* change;
+              // An agent that does not take a stricter mode may not go on in the looser one.
+              const taken = yield* change.pipe(
+                Effect.map((answer) => answer !== "unanswered"),
+                Effect.catch((cause) =>
+                  Effect.logWarning("Agent refused a stricter permission mode", { cause }).pipe(
+                    Effect.as(false),
+                  ),
+                ),
+              );
+              if (!taken)
+                yield* providerSessions.detach({
+                  providerSessionId: request.providerSessionId,
+                  threadId: effect.threadId,
+                  detail: RUNTIME_MODE_CHANGED,
+                });
             }).pipe(
               Effect.mapError(
                 (cause) =>
@@ -327,6 +413,7 @@ export const layerExecutor: Layer.Layer<
                 attempt: effect.attemptCount,
               })
               .pipe(
+                Effect.tapCause(endRunThatNeverStarted(effect, effect.request.runId, willRetry)),
                 Effect.mapError(
                   (cause) =>
                     new OrchestrationEffectExecutionError({
@@ -344,6 +431,7 @@ export const layerExecutor: Layer.Layer<
                 providerSessionId: request.providerSessionId,
                 providerThreadId: request.providerThreadId,
                 providerTurnId: request.providerTurnId,
+                ...(request.cancelsWakes === true ? { cancelsWakes: true } : {}),
                 ...(request.subagent === undefined
                   ? {}
                   : {
@@ -429,35 +517,56 @@ export const layerExecutor: Layer.Layer<
                   }),
                 )
               : steer;
-            // A provider that failed its turn may never answer the steer, and the checkpoint and
+            // A provider whose turn is over may never answer the steer, and the checkpoint and
             // every later send wait behind it. One that does answer says the turn is over, and
-            // the message then goes on as the next turn, so it gets time to.
-            const turnFailedWithoutAnswer = Effect.gen(function* () {
-              let failedBefore = false;
-              while (true) {
-                yield* Effect.sleep(UNANSWERED_STEER_CHECK);
-                const { messages } = yield* threads.getThreadRecords(
+            // the message then goes on as the next turn, so it gets time to. After a turn that
+            // ended well the message goes on like that also without an answer. After a Stop it
+            // waits for the user's next message, and an undo asked for meanwhile can begin.
+            const turnOverWithoutAnswer = Effect.gen(function* () {
+              const turnEnd = Effect.gen(function* () {
+                const { messages, providerTurns } = yield* threads.getThreadRecords(
                   effect.threadId,
-                  ["messages"],
-                  { messageIds: [request.messageId] },
+                  ["messages", "providerTurns"],
+                  { messageIds: [request.messageId], providerTurnIds: [request.providerTurnId] },
                 );
                 const runId = messages[0]?.runId;
-                if (runId == null) continue;
+                if (runId == null) return undefined;
                 const { runs } = yield* threads.getThreadRecords(effect.threadId, ["runs"], {
                   runIds: [runId],
                 });
-                const failed = runs[0]?.status === "failed";
-                if (failed && failedBefore) break;
-                failedBefore = failed;
-              }
+                if (runs[0]?.status === "failed") return "failed" as const;
+                const turn = providerTurns?.find((turn) => turn.id === request.providerTurnId);
+                if (turn?.status === "completed") return "completed" as const;
+                return turn?.status === "interrupted" || turn?.status === "cancelled"
+                  ? ("stopped" as const)
+                  : undefined;
+                // A read that fails says nothing. The next look asks again.
+              }).pipe(Effect.orElseSucceed(() => undefined));
+              let looks = 0;
+              let end: "failed" | "completed" | "stopped" | undefined;
+              do {
+                yield* Effect.sleep(UNANSWERED_STEER_CHECK);
+                const seen = yield* turnEnd;
+                looks = seen !== undefined && seen === end ? looks + 1 : 1;
+                end = seen;
+              } while (
+                end === undefined ||
+                looks < (end === "completed" ? UNANSWERED_AFTER_END_CHECKS : 2)
+              );
               yield* Effect.logWarning("Gave up on a steer its provider never answered", {
                 effectId: effect.id,
                 threadId: effect.threadId,
               });
-              return true as const;
-            }).pipe(Effect.catch(() => Effect.never));
+              if (end === "failed") return true as const;
+              return yield* new ProviderTurnControlService.ProviderTurnControlError({
+                threadId: effect.threadId,
+                operation: "steer",
+                providerTurnId: request.providerTurnId,
+                turnCompleted: true,
+              });
+            });
             return deliver.pipe(
-              Effect.raceFirst(turnFailedWithoutAnswer),
+              Effect.raceFirst(turnOverWithoutAnswer),
               Effect.tap((gaveUp) =>
                 Effect.gen(function* () {
                   // Not accepted, so a subagent's result it carried is delivered again.
@@ -515,6 +624,7 @@ export const layerExecutor: Layer.Layer<
                   const message = projection.messages.find((item) => item.id === messageId);
                   const run = projection.runs.find((item) => item.id === message?.runId);
                   if (message === undefined || run === undefined) return yield* error;
+                  if (projection.thread.deletedAt !== null) return;
                   // The turn can end while Stop is still on its way. Starting a follow-up
                   // then would undo the Stop.
                   const { turnItems: stops } = yield* threads.getThreadRecords(
@@ -522,15 +632,59 @@ export const layerExecutor: Layer.Layer<
                     ["turnItems"],
                     { turnItemTypes: ["run_interrupt_request"], turnItemRunIds: [run.id] },
                   );
-                  if (
-                    stops.some(
-                      (stop) => stop.type === "run_interrupt_request" && !stop.forAccountMove,
-                    )
-                  ) {
+                  const stopped = stops.some(
+                    (stop) => stop.type === "run_interrupt_request" && !stop.forAccountMove,
+                  );
+                  if (stopped && item?.type === "user_message") {
+                    // Records that it was never read, so the user's next message brings it.
+                    yield* threads
+                      .dispatch({
+                        type: "message.dispatch",
+                        commandId: CommandId.make(`command:steer-follow-up:${effect.id}`),
+                        threadId: effect.threadId,
+                        messageId: message.id,
+                        text: message.text,
+                        attachments: message.attachments,
+                        createdBy: message.createdBy,
+                        creationSource: message.creationSource,
+                        dispatchMode: { type: "queue_after_active" },
+                        unreadSteer: {
+                          runId: run.id,
+                          afterRunOrdinal: effect.request.afterRunOrdinal ?? run.ordinal,
+                          earlierMessages: [],
+                          requestedAt: message.createdAt,
+                        },
+                      })
+                      .pipe(
+                        // Only this write tells that the message was not read.
+                        repeatUntilStorageAvailable,
+                        Effect.provideService(ProviderStorageRetry, "until_available"),
+                        Effect.ignore({ log: "Warn" }),
+                      );
                     return;
                   }
-                  // The continuation of a turn that a restart cut repeats what it left unread.
-                  if ((yield* outbox.pendingRestartContinuation(effect.threadId)) === run.id)
+                  if (stopped) {
+                    // Stop has settled its subagents' results itself. A stop that lets them work
+                    // on, as "Send now" does, still owes this one, and it holds back the next.
+                    const owned = message.delegatedCompletion;
+                    if (owned === undefined) return;
+                    const { runs: parents } = yield* threads.getThreadRecords(
+                      effect.threadId,
+                      ["runs"],
+                      { runIds: [owned.parentRunId] },
+                    );
+                    const cohort = parents[0]?.delegatedCompletion;
+                    if (cohort?.disposition !== "open" || cohort.delivery?.messageId !== message.id)
+                      return;
+                  }
+                  // The continuation of a turn that a restart cut repeats the messages it left
+                  // unread, and results are offered again. Nobody repeats other news, so that
+                  // queues behind the continuation.
+                  if (
+                    (message.notification === undefined ||
+                      message.delegatedCompletion !== undefined) &&
+                    (yield* outbox.pendingRestartContinuation(effect.threadId)) === run.id
+                  )
                     return;
                   // Notifications must be queued messages.
                   const queued =
@@ -640,8 +794,10 @@ export const layerExecutor: Layer.Layer<
                     threadId: effect.threadId,
                     runId: effect.request.runId,
                     willRetry,
+                    attempt: effect.attemptCount,
                   }),
                 ),
+                Effect.tapCause(endRunThatNeverStarted(effect, effect.request.runId, willRetry)),
                 Effect.mapError(
                   (cause) =>
                     new OrchestrationEffectExecutionError({
@@ -675,8 +831,35 @@ export const layerExecutor: Layer.Layer<
                 ),
               );
           case "provider-thread.rollback":
+            if (effect.request.interrupted === true) {
+              // Its first claim since it was asked for: the server ended before it began.
+              const untouched = effect.attemptCount <= 1;
+              return threads
+                .dispatch({
+                  type: "checkpoint.rollback.fail",
+                  commandId: CommandId.make(`${effect.commandId}:rollback-interrupted`),
+                  threadId: effect.threadId,
+                  requestId: effect.commandId,
+                  message: untouched
+                    ? CheckpointRollbackService.ROLLBACK_NOT_BEGUN_MESSAGE
+                    : CheckpointRollbackService.ROLLBACK_INTERRUPTED_MESSAGE,
+                  filesUncertain: !untouched,
+                })
+                .pipe(
+                  Effect.asVoid,
+                  Effect.mapError(
+                    (cause) =>
+                      new OrchestrationEffectExecutionError({
+                        effectId: effect.id,
+                        effectType: effect.request.type,
+                        cause,
+                      }),
+                  ),
+                );
+            }
             return checkpointRollback
               .execute({
+                requestId: effect.commandId,
                 threadId: effect.threadId,
                 providerThreadId: effect.request.providerThreadId,
                 checkpointId: effect.request.checkpointId,
@@ -684,6 +867,15 @@ export const layerExecutor: Layer.Layer<
                 ...(effect.request.restoreFiles === undefined
                   ? {}
                   : { restoreFiles: effect.request.restoreFiles }),
+                filesRestored: effect.request.filesRestored === true,
+                willRetry,
+                ...(options?.setFilesRestored === undefined
+                  ? {}
+                  : { setFilesRestored: options.setFilesRestored }),
+                ...(effect.request.selectedInstanceId === undefined
+                  ? {}
+                  : { selectedInstanceId: effect.request.selectedInstanceId }),
+                ...(effect.request.asked === undefined ? {} : { asked: effect.request.asked }),
               })
               .pipe(
                 // The last failed attempt tells waiting clients it failed,
@@ -698,7 +890,7 @@ export const layerExecutor: Layer.Layer<
                           commandId: CommandId.make(`${effect.commandId}:rollback-failed`),
                           threadId: effect.threadId,
                           requestId: effect.commandId,
-                          message: CheckpointRollbackService.ROLLBACK_FAILED_MESSAGE,
+                          message: CheckpointRollbackService.rollbackFailureMessage(cause),
                         })
                         .pipe(
                           Effect.catchCause((recordCause) =>
@@ -709,6 +901,7 @@ export const layerExecutor: Layer.Layer<
                           ),
                         ),
                 ),
+                Effect.andThen(stopUndoneSubagents(effect.threadId, effect.commandId)),
                 Effect.mapError(
                   (cause) =>
                     new OrchestrationEffectExecutionError({
@@ -790,6 +983,8 @@ export const layerExecutor: Layer.Layer<
                 ),
               );
           case "delegated-tasks.stop":
+            if (effect.request.undoneTurnsOnly === true)
+              return stopUndoneSubagents(effect.threadId, effect.commandId);
             return threads
               .stopDelegatedTasks({
                 threadId: effect.threadId,
@@ -1033,10 +1228,16 @@ export const layerWithOptions = (
           if (cancelledBeforeExecution) return true;
 
           // From here the effect settles its own row whenever it ends, slot or not.
-          if (WAITS_ON_PROVIDER.has(effect.request.type)) yield* (yield* EffectWorkerSlot).release;
+          if (WAITS_WITHOUT_SLOT.has(effect.request.type)) yield* (yield* EffectWorkerSlot).release;
 
           const execution = executor
-            .execute(effect, { willRetry: effect.attemptCount < maxAttempts })
+            .execute(effect, {
+              willRetry: effect.attemptCount < maxAttempts,
+              setFilesRestored: (restored) =>
+                outbox
+                  .setFilesRestored({ effectId: effect.id, workerId, restored })
+                  .pipe(retryWhileUnavailable),
+            })
             .pipe(Effect.as("executed" as const));
           const exit = yield* Effect.exit(Effect.raceFirst(execution, cancellation)).pipe(
             Effect.ensuring(outbox.clearCancellation(effect.id)),
@@ -1249,7 +1450,3 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
   );
 
 export const runDaemon = runDaemonWithOptions();
-
-const layerDaemon: Layer.Layer<never, never, OrchestrationEffectWorkerV2> = Layer.effectDiscard(
-  runDaemon.pipe(Effect.forkScoped),
-);

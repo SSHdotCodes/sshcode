@@ -742,15 +742,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
             asking: !!question || paint.tone === "asking",
             replyPreview,
           }),
-    [
-      privacy,
-      rowDetails.preview,
-      question,
-      paint.activity,
-      paint.status,
-      paint.tone,
-      replyPreview,
-    ],
+    [privacy, rowDetails.preview, question, paint.activity, paint.status, paint.tone, replyPreview],
   );
   const statusLabel = STATUS_LABEL_BY_STATUS[status];
   const disconnected = status === "connecting" || status === "reconnecting" || status === "offline";

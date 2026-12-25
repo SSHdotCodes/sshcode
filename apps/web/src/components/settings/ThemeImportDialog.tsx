@@ -193,6 +193,11 @@ export function ThemeImportDialog({
     try {
       const fileText = await file.text();
       if (requestId !== importRequestRef.current) return;
+      // The desktop file picker hands over an unreadable file as an empty one.
+      if (fileText.trim() === "") {
+        setError("That file is empty or could not be read. Paste the JSON below instead.");
+        return;
+      }
       setJson(fileText);
       setFileName(file.name);
       setError(null);
@@ -249,13 +254,10 @@ export function ThemeImportDialog({
           }
         }
         if (installed.length > 0) onImportedMany(installed, { updated: false });
-        if (failures.length > 0) {
-          setError(failures.join(" — "));
-        } else if (conflicting.length > 0) {
-          setConflicts(conflicting);
-        } else if (installed.length > 0) {
-          onOpenChange(false);
-        }
+        // Both can happen in one batch: a bad file must not hide the question about another.
+        setError(failures.length > 0 ? failures.join(" — ") : null);
+        if (conflicting.length > 0) setConflicts(conflicting);
+        else if (failures.length === 0 && installed.length > 0) onOpenChange(false);
       } finally {
         if (requestId === importRequestRef.current) setIsReading(false);
       }
@@ -465,6 +467,9 @@ export function ThemeImportDialog({
               <input
                 ref={fileInputRef}
                 accept=".json,application/json"
+                // "Choose files" opens it.
+                aria-hidden
+                tabIndex={-1}
                 className="sr-only"
                 onChange={handleFileChange}
                 multiple

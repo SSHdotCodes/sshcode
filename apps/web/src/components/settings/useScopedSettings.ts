@@ -1,3 +1,4 @@
+import { privateNameNow } from "../../hooks/usePrivacyMode";
 import { AuthSettingsWriteScope } from "@t3tools/contracts";
 import { useEnvironmentsWithScope } from "../../state/session";
 import {
@@ -31,7 +32,7 @@ import {
   planScopedSettingsPatch,
   scopedSettingsAreMixed,
   type ProjectOverrideEntry,
-  type ScopedSettingsPatch,
+  type ScopedSettingsUpdate,
 } from "./scopedSettings";
 
 /** Effective settings for the representative target: project overrides applied on top of its environment. */
@@ -47,6 +48,21 @@ export function useScopedSettings<T = UnifiedSettings>(
     [clientSettings, serverSettings],
   );
   return useMemo(() => (selector ? selector(settings) : (settings as T)), [selector, settings]);
+}
+
+/**
+ * The settings of every computer that "Restore device defaults" resets. A project keeps its own
+ * and the computer's settings, so there only this device's settings count.
+ */
+export function useRestorableSettings(): readonly UnifiedSettings[] {
+  const { scope, targets } = useSettingsScope();
+  const clientSettings = useClientSettings();
+  return useMemo(() => {
+    const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
+    return isProjectScope || targets.length === 0
+      ? [mergeEnvironmentSettings(DEFAULT_SERVER_SETTINGS, clientSettings)]
+      : targets.map((target) => mergeEnvironmentSettings(target.settings, clientSettings));
+  }, [clientSettings, scope.kind, targets]);
 }
 
 export function useScopedSettingsMixed(keys: readonly (keyof ServerSettings)[]): boolean {
@@ -86,16 +102,18 @@ function useRunScopedPlan() {
         persistClientSettingsPatch,
       ).then(({ failedEnvironments, savedEnvironments, savedEnvironmentCount }) => {
         if (failedEnvironments.length === 0) return;
+        const shown = (computer: { readonly environmentId: string; readonly label: string }) =>
+          privateNameNow("Computer", computer.environmentId, computer.label);
         toastManager.add({
           type: "error",
           title:
             savedEnvironmentCount > 0 ? "Setting saved on some computers" : "Setting not saved",
           description: [
             ...failedEnvironments.map(
-              ({ label, message }) => `Could not save on ${label}: ${message}`,
+              (computer) => `Could not save on ${shown(computer)}: ${computer.message}`,
             ),
             ...(savedEnvironmentCount > 0
-              ? [`Saved on ${savedEnvironments.map(({ label }) => label).join(", ")}.`]
+              ? [`Saved on ${savedEnvironments.map(shown).join(", ")}.`]
               : []),
           ].join("\n"),
         });
@@ -109,7 +127,14 @@ export function useUpdateScopedSettings() {
   const { scope, environments } = useSettingsScope();
   const run = useRunScopedPlan();
   return useCallback(
-    (patch: ScopedSettingsPatch) => run(planScopedSettingsPatch(scope, environments, patch)),
+    (update: ScopedSettingsUpdate) => {
+      // The label only names the computer in the reason why nothing can be saved.
+      const named =
+        scope.kind === "environment"
+          ? { ...scope, label: privateNameNow("Computer", scope.environmentId, scope.label) }
+          : scope;
+      run(planScopedSettingsPatch(named, environments, update));
+    },
     [environments, run, scope],
   );
 }

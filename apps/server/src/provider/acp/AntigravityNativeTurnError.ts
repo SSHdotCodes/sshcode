@@ -1,9 +1,8 @@
-import * as Sqlite from "@t3tools/shared/nodeSqliteClient";
+import { readSqliteFile } from "@t3tools/shared/sqliteFileReader";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import type * as Path from "effect/Path";
-import * as SqlClient from "effect/sql/SqlClient";
 
 const USER_INPUT_STEP = 14;
 const PLANNER_RESPONSE_STEP = 15;
@@ -17,11 +16,7 @@ const query = <A extends object>(
   statement: string,
   args: ReadonlyArray<number> = [],
 ) =>
-  Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    return yield* sql.unsafe<A>(statement, args);
-  }).pipe(
-    Effect.provide(Sqlite.layer({ filename, readonly: true })),
+  readSqliteFile<A>(filename, statement, args).pipe(
     Effect.orElseSucceed((): ReadonlyArray<A> => []),
   );
 

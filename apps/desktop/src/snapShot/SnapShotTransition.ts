@@ -53,6 +53,8 @@ type ActiveTransition = {
   details?: SnapShotAnimationDetails | undefined;
   timer?: Fiber.Fiber<void> | undefined;
   flight?: Promise<void> | undefined;
+  /** Done once the overlays are gone: Electron never answers a script their windows took along. */
+  readonly gone: PromiseWithResolvers<void>;
 };
 
 type SnapShotTransitionOptions = {
@@ -248,6 +250,7 @@ export class SnapShotTransition {
       source,
       snapshotDataUrl,
       overlays: [],
+      gone: Promise.withResolvers(),
     };
     active.timer = Effect.runFork(
       Effect.sleep(TIMEOUT_MS).pipe(
@@ -260,7 +263,7 @@ export class SnapShotTransition {
     );
     this.active = active;
     try {
-      await this.showOverlays(active, requestedBounds, flash);
+      await Promise.race([this.showOverlays(active, requestedBounds, flash), active.gone.promise]);
     } catch (error) {
       if (this.active === active) this.dispose();
       throw error;
@@ -434,7 +437,7 @@ export class SnapShotTransition {
   async waitForLanding(id: string): Promise<void> {
     const active = this.active;
     if (!active || active.id !== id) return;
-    await active.flight?.catch(() => undefined);
+    await Promise.race([active.flight?.catch(() => undefined), active.gone.promise]);
   }
 
   async complete(id: string): Promise<void> {
@@ -453,6 +456,7 @@ export class SnapShotTransition {
     this.active = undefined;
     if (!active) return;
     active.timer?.interruptUnsafe();
+    active.gone.resolve();
     for (const overlay of active.overlays) {
       if (!overlay.window.isDestroyed()) overlay.window.destroy();
     }

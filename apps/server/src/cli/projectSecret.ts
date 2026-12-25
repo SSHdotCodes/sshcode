@@ -5,6 +5,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";
 import type * as NodeNet from "node:net";
 import { AsyncEntry } from "@napi-rs/keyring";
+import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import { installedStateDir, vaultServiceName } from "@t3tools/shared/browserPeer";
 import { planCommand } from "../secrets/ApiKeyLedger.ts";
 import {
@@ -77,6 +78,19 @@ function connect(port: number, token: string, cwd: string, nonce: string, proof:
     request.end();
   });
 }
+
+/** The approved command itself did not start. Its text is safe to print. */
+export class ProgramStartError extends Error {
+  override readonly name = "ProgramStartError";
+  constructor() {
+    super(
+      "The program could not be started. Check that it exists, then call prepare_api_key again; each ticket works once.",
+    );
+  }
+}
+
+const KEY_CLOSED =
+  "SSHCode ended this command: its key was changed or revoked, or SSHCode restarted. Call prepare_api_key again.";
 
 type Input = {
   readonly ticket: string;
@@ -185,22 +199,27 @@ export async function runProjectCommand(input: Input, read: LocalRead) {
       const signal = (sig: NodeJS.Signals) => {
         if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
         try {
-          process.kill(-child.pid, sig);
+          signalProcessGroup(child.pid, sig);
         } catch {
           child.kill(sig);
         }
       };
       const stop = () => signal("SIGKILL");
+      let keyClosed = false;
+      const stopWithoutKey = () => {
+        keyClosed = true;
+        stop();
+      };
       const interrupt = () => signal("SIGINT");
       const cleanup = () => {
-        socket.off("close", stop);
+        socket.off("close", stopWithoutKey);
         process.off("exit", stop);
         process.off("SIGHUP", stop);
         process.off("SIGINT", interrupt);
         process.off("SIGTERM", stop);
         socket.destroy();
       };
-      socket.once("close", stop);
+      socket.once("close", stopWithoutKey);
       process.once("exit", stop);
       process.once("SIGINT", interrupt);
       process.once("SIGTERM", stop);
@@ -212,10 +231,11 @@ export async function runProjectCommand(input: Input, read: LocalRead) {
       child.once("exit", cleanup);
       child.once("error", () => {
         cleanup();
-        reject(new Error());
+        reject(new ProgramStartError());
       });
       child.once("close", (code, sig) => {
         stdout.end();
+        if (keyClosed) stderr.push(Buffer.from(`\n${KEY_CLOSED}\n`));
         stderr.end();
         resolve(code ?? (sig === "SIGINT" ? 130 : 143));
       });

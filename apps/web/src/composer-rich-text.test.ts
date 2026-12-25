@@ -21,6 +21,9 @@ describe("composer rich text markdown", () => {
       "unmatched **",
       "** spaced **",
       "\\*literal\\*",
+      "sk-ab****yz and 4242********4242",
+      "a~~~~b",
+      "Name (____)",
     ]) {
       expect(parseInlineMarkdown(text)).toEqual([{ text, marks: [] }]);
     }
@@ -36,6 +39,15 @@ describe("composer rich text markdown", () => {
   it("renders triple markers and nested styles", () => {
     expect(parseInlineMarkdown("***both***")).toEqual([
       { text: "both", marks: ["bold", "italic"] },
+    ]);
+    expect(parseInlineMarkdown("***Note:** read this*")).toEqual([
+      { text: "Note:", marks: ["italic", "bold"] },
+      { text: " read this", marks: ["italic"] },
+    ]);
+    expect(parseInlineMarkdown("***a** b **c***")).toEqual([
+      { text: "a", marks: ["italic", "bold"] },
+      { text: " b ", marks: ["italic"] },
+      { text: "c", marks: ["italic", "bold"] },
     ]);
     expect(parseInlineMarkdown("*a **b** c*")).toEqual([
       { text: "a ", marks: ["italic"] },
@@ -66,6 +78,16 @@ describe("composer rich text markdown", () => {
     const alternate = "__".repeat(5_000);
     expect(parseInlineMarkdown("**~~" + alternate + "text" + alternate + "~~**")).toEqual([
       { text: alternate + "text" + alternate, marks: ["bold", "strike"] },
+    ]);
+  });
+
+  it("keeps a run of markers that would close a style and open it again", () => {
+    expect(parseInlineMarkdown("**sk-ab****yz**")).toEqual([
+      { text: "sk-ab****yz", marks: ["bold"] },
+    ]);
+    expect(parseInlineMarkdown("~~a~~~~b~~")).toEqual([{ text: "a~~~~b", marks: ["strike"] }]);
+    expect(parseInlineMarkdown("***a**b***")).toEqual([
+      { text: "a**b", marks: ["bold", "italic"] },
     ]);
   });
 

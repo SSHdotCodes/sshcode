@@ -634,7 +634,26 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
       );
       yield* handle.stderr.pipe(Stream.runDrain, Effect.ignore, Effect.forkScoped);
 
-      const hello = yield* Deferred.await(helloDeferred).pipe(
+      const exitEffect = handle.exitCode.pipe(
+        Effect.mapError(
+          (cause) =>
+            new NativeTelemetryCommandFailed({
+              operation: "waitForExit",
+              cause,
+            }),
+        ),
+        Effect.flatMap((exitCode) =>
+          Effect.fail(new NativeTelemetryExited({ exitCode: Number(exitCode) })),
+        ),
+      );
+      // A process closes its output just before it is gone, and its exit code says more.
+      const decoderEffect = Fiber.join(eventFiber).pipe(
+        Effect.andThen(Effect.sleep("1 second")),
+        Effect.andThen(Effect.fail(new NativeTelemetryStreamClosed())),
+      );
+      const ended = Effect.raceFirst(exitEffect, decoderEffect);
+
+      const hello = yield* Effect.raceFirst(Deferred.await(helloDeferred), ended).pipe(
         Effect.timeoutOption(HANDSHAKE_TIMEOUT),
         Effect.flatMap(
           Option.match({
@@ -682,22 +701,7 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
         processes: [...(yield* Ref.get(externalProcesses))],
       });
 
-      const exitEffect = handle.exitCode.pipe(
-        Effect.mapError(
-          (cause) =>
-            new NativeTelemetryCommandFailed({
-              operation: "waitForExit",
-              cause,
-            }),
-        ),
-        Effect.flatMap((exitCode) =>
-          Effect.fail(new NativeTelemetryExited({ exitCode: Number(exitCode) })),
-        ),
-      );
-      const decoderEffect = Fiber.join(eventFiber).pipe(
-        Effect.andThen(Effect.fail(new NativeTelemetryStreamClosed())),
-      );
-      return yield* Effect.raceFirst(exitEffect, decoderEffect);
+      return yield* ended;
     }),
   ).pipe(
     Effect.ensuring(
@@ -835,7 +839,9 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
   const liveSnapshots = Stream.unwrap(
     Effect.gen(function* () {
       const subscription = yield* PubSub.subscribe(snapshots);
-      yield* Effect.acquireRelease(changeLiveSubscriberCount(1), () =>
+      // The count stands even when the sidecar can't be told: it is dying then, and the next one
+      // starts with it. Failing here would leave the count up with nobody to take it down.
+      yield* Effect.acquireRelease(changeLiveSubscriberCount(1).pipe(Effect.ignore), () =>
         changeLiveSubscriberCount(-1).pipe(Effect.ignore),
       );
       return Stream.fromSubscription(subscription);

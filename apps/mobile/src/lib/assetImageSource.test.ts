@@ -1,4 +1,4 @@
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { assetImageSource } from "./assetImageSource";
@@ -28,6 +28,23 @@ describe("assetImageSource", () => {
       assetImageSource(EnvironmentId.make("environment-2"), resource, "https://other/p.jpg")
         .cacheKey,
     ).not.toBe(first.cacheKey);
+  });
+
+  it("downloads an agent's screenshot once, not again after every reconnect", () => {
+    const shot = (index: number, token: string) =>
+      assetImageSource(
+        environmentId,
+        {
+          _tag: "tool-output-image",
+          threadId: ThreadId.make("thread-1"),
+          itemId: TurnItemId.make("item-1"),
+          index,
+        },
+        `https://host/api/assets/${token}/image-1.png`,
+      );
+    expect(shot(0, "token-a").cacheKey).toBeDefined();
+    expect(shot(0, "token-b").cacheKey).toBe(shot(0, "token-a").cacheKey);
+    expect(shot(1, "token-a").cacheKey).not.toBe(shot(0, "token-a").cacheKey);
   });
 
   it("keeps ids that contain colons from sharing a key", () => {

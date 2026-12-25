@@ -1,7 +1,8 @@
-import { ProjectId } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import { ProjectId, type OrchestrationProjectShell } from "@t3tools/contracts";
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
 
-import { pullRequestSyncKey } from "./pullRequestSyncKey.ts";
+import { pullRequestSyncKey, readPullRequestSyncKey } from "./pullRequestSyncKey.ts";
 
 describe("pullRequestSyncKey", () => {
   const reference = { projectId: ProjectId.make("project"), repository: "web", number: 7 };
@@ -43,4 +44,43 @@ describe("pullRequestSyncKey", () => {
     ).toEqual({ host: "github.com", repository: "acme/web", number: 7 });
     expect(pullRequestSyncKey(reference)).toBeNull();
   });
+  it.effect("finds the chats of an Azure pull request also after a quiet minute", () =>
+    Effect.gen(function* () {
+      const project: OrchestrationProjectShell = {
+        id: reference.projectId,
+        title: "Web",
+        workspaceRoot: "/work/web",
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      };
+      const repositoryIdentity = {
+        canonicalKey: "dev.azure.com/org/project/_git/web",
+        provider: "azure-devops",
+        name: "web",
+        displayName: "org/project/_git/web",
+        locator: {
+          source: "git-remote" as const,
+          remoteName: "origin",
+          remoteUrl: "https://dev.azure.com/org/project/_git/web",
+        },
+      };
+      // The repository was forgotten a minute after it was read: only who waits gets it.
+      const key = yield* readPullRequestSyncKey(
+        {
+          getShell: (_projectId, read) =>
+            Effect.succeedSome(
+              read?.awaitRepositoryIdentity ? { ...project, repositoryIdentity } : project,
+            ),
+        },
+        { ...reference, host: "dev.azure.com" },
+      );
+      expect(key).toEqual({
+        host: "dev.azure.com",
+        repository: "org/project/_git/web",
+        number: 7,
+      });
+    }),
+  );
 });

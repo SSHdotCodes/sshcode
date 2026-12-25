@@ -3,6 +3,7 @@ import * as NodeFSP from "node:fs/promises";
 
 import { lock } from "proper-lockfile";
 import { ProjectId, T3_PROJECT_FILE_NAME, ThreadId } from "@t3tools/contracts";
+import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
@@ -73,6 +74,9 @@ const CHECKOUT_ROLLBACK_MS = 30_000;
 // Reuse only reconfigures hooks and links, but runs on the start path under the host's load.
 // A timeout discards the spare and sends the start through a full install.
 const REUSE_TIMEOUT = Duration.seconds(30);
+// The start path looks at the folder of every chat and project. One on a network folder that never
+// answers must not hold up starts elsewhere: this one goes cold and the spare stays.
+const HELD_TIMEOUT = Duration.seconds(5);
 const SLOT_FILE = /^([0-9a-f-]{36})\.pool\.json$/;
 const GitCommit = Schema.String.check(Schema.isPattern(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/));
 const isGitCommit = Schema.is(GitCommit);
@@ -104,6 +108,11 @@ const Slot = Schema.Struct({
   recycled: Schema.optionalKey(Schema.Boolean),
   /** Removal began at this time. Such a slot is never claimable, whatever else the record says. */
   removing: Schema.optionalKey(Schema.Finite),
+  /**
+   * Changed files in here come from the pool's own setup, from Git's checkout or from a claim that
+   * was undone. Retirement would keep such a checkout as somebody's work, one more at each start.
+   */
+  discard: Schema.optionalKey(Schema.Boolean),
   ready: Schema.optionalKey(
     Schema.Struct({
       commit: GitCommit,
@@ -187,7 +196,7 @@ export const WORKTREE_SETUP_CONCURRENCY = 2;
 
 function processGroupExists(pid: number): boolean {
   try {
-    process.kill(-pid, 0);
+    signalProcessGroup(pid, 0);
     return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code !== "ESRCH";
@@ -293,7 +302,7 @@ export const make = (options?: {
         // Terminate the group so it can unwind those locks while foreground starts.
         const pid = activeInstallPid;
         if (pid !== undefined) {
-          yield* Effect.try(() => process.kill(-pid, "SIGTERM")).pipe(Effect.ignore);
+          yield* Effect.try(() => signalProcessGroup(pid, "SIGTERM")).pipe(Effect.ignore);
         }
         yield* Deferred.succeed(started, undefined);
       }),
@@ -853,6 +862,7 @@ export const make = (options?: {
      * The checkout is exactly as the pool left it: HEAD at a commit the record names, detached or
      * on the branch this record's claim made, no tracked change, nothing untracked, and nothing
      * ignored but the `node_modules` folders of a setup the pool ran. Anything else stays as it is.
+     * With `discard` only the commit counts.
      */
     const pristine = (slot: string, record: Slot, background: boolean) =>
       Effect.gen(function* () {
@@ -864,6 +874,7 @@ export const make = (options?: {
         if (head.exitCode !== 1 && !ownBranch) return null;
         const at = (yield* run(slot, ["rev-parse", "--verify", "HEAD"], background)).trimEnd();
         if (![record.commit, record.ready?.commit, record.claim?.commit].includes(at)) return null;
+        if (record.discard === true) return at;
         const status = yield* run(
           slot,
           ["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal"],
@@ -1039,7 +1050,19 @@ export const make = (options?: {
         if (!(yield* pristine(slot, record, true))) return yield* keep("changed since prepared");
         if (!ownsPool || foreground > 0) return;
         const removed = yield* finishGitMutation(
-          runGit(root, ["--git-dir", record.gitDir, "worktree", "remove", "--", slot], true),
+          runGit(
+            root,
+            [
+              "--git-dir",
+              record.gitDir,
+              "worktree",
+              "remove",
+              ...(record.discard === true ? ["--force"] : []),
+              "--",
+              slot,
+            ],
+            true,
+          ),
         );
         if (removed.exitCode !== 0 || (yield* fs.exists(slot)))
           return yield* keep("git refused removal");
@@ -1128,7 +1151,11 @@ export const make = (options?: {
           yield* checkDiskPressure;
           // The setup record permits ignored modules. Check who left them before
           // the installer can write anything to this checkout.
-          if (!(yield* pristine(slot, registration, true))) return;
+          if (!(yield* pristine(slot, registration, true))) {
+            if (yield* trackedChanges(slot, true))
+              yield* writeRecord(slot, { ...registration, discard: true });
+            return yield* new WarmWorktreeError({ operation: "verify new checkout" });
+          }
           const installed = yield* Effect.raceFirst(
             Effect.uninterruptibleMask((restore) =>
               Effect.gen(function* () {
@@ -1138,7 +1165,11 @@ export const make = (options?: {
                 // The installer can stop immediately. Finish removing its setup
                 // output before maintenance tries to validate the spare.
                 if (Exit.isFailure(outcome)) {
-                  yield* cleanAfterSetup(slot).pipe(Effect.ignore);
+                  yield* Effect.gen(function* () {
+                    if (!(yield* cleanAfterSetup(slot))) return;
+                    const record = yield* readRecord(slot);
+                    if (record) yield* writeRecord(slot, { ...record, discard: true });
+                  }).pipe(Effect.ignore);
                   return yield* outcome;
                 }
                 return yield* cleanAfterSetup(slot);
@@ -1163,7 +1194,10 @@ export const make = (options?: {
           (setupPlan.command !== null && !(yield* modulesReady(slot))) ||
           (yield* ownGitSetup(slot, true))
         ) {
-          yield* writeRecord(slot, preparedRegistration);
+          yield* writeRecord(slot, {
+            ...preparedRegistration,
+            ...(dirty ? { discard: true } : {}),
+          });
           return yield* new WarmWorktreeError({ operation: "verify prepared checkout" });
         }
         yield* writeRecord(slot, {
@@ -1402,6 +1436,7 @@ export const make = (options?: {
           ...journal,
           claim: { ...claim, ownsBranch: false },
           removing: yield* Clock.currentTimeMillis,
+          discard: true,
         });
       }).pipe(Effect.ignore);
 
@@ -1519,6 +1554,7 @@ export const make = (options?: {
                 // reference makes it an ordinary worktree, as retirement would.
                 const inUse = yield* checkHeld(slot).pipe(
                   Effect.tap((used) => (used ? disown(slot) : Effect.void)),
+                  Effect.timeout(HELD_TIMEOUT),
                   Effect.orElseSucceed(() => true),
                   Effect.withSpan("WarmWorktreePool.checkHeld"),
                 );

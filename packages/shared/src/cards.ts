@@ -190,6 +190,42 @@ function readOptionalTrimmed(value: unknown, max: number): string | undefined {
   return next.length > 0 ? next : undefined;
 }
 
+/** A default in the type its input holds: agents write a port as 3000 and a level as "40". */
+function readInputDefault(
+  kind: CardInputKind,
+  value: string | number | boolean,
+): string | number | boolean {
+  switch (kind) {
+    case "choice":
+      return trimCardText(String(value), CARD_LIMITS.inputOption);
+    case "text":
+      return trimCardText(String(value), CARD_LIMITS.inputTextValue);
+    case "slider": {
+      const numeric = typeof value === "string" ? Number.parseFloat(value) : value;
+      return Number.isNaN(numeric) ? value : numeric;
+    }
+    case "toggle":
+      return typeof value === "string" ? /^(?:on|true|yes)$/i.test(value.trim()) : value;
+  }
+}
+
+/**
+ * The step of a slider whose agent named none: 1, or fine enough for the fractions it wrote, so
+ * 0 to 1 with a default of 0.7 does not become a choice between 0 and 1.
+ */
+function defaultSliderStep(min: number, max: number, written: unknown): number {
+  const start = Number.parseFloat(String(written));
+  const decimals = Math.max(
+    decimalPlaces(min),
+    decimalPlaces(max),
+    Number.isFinite(start) ? decimalPlaces(start) : 0,
+    max - min <= 1 ? 1 : 0,
+  );
+  // A default like 33.333333333333336 needs no slider that fine.
+  const finest = Math.max(0, 4 - Math.floor(Math.log10(max - min)));
+  return Number(`1e-${Math.min(decimals, finest)}`);
+}
+
 /** Validates `show_card` input, clamping/trimming lengths with "…" and returning a short error naming any bad field. */
 export function validateAndNormalizeCardInput(raw: unknown): CardValidationResult {
   if (!isRecord(raw)) {
@@ -579,7 +615,15 @@ export function validateAndNormalizeCardInput(raw: unknown): CardValidationResul
               error: `inputs[${i}].options[${o}]: required non-empty string.`,
             };
           }
-          options.push(trimCardText(opt, CARD_LIMITS.inputOption));
+          const option = trimCardText(opt, CARD_LIMITS.inputOption);
+          // The answer names the option as shown, so two alike would say nothing.
+          if (options.includes(option)) {
+            return {
+              ok: false,
+              error: `inputs[${i}].options[${o}]: must differ from the others within ${CARD_LIMITS.inputOption} characters.`,
+            };
+          }
+          options.push(option);
         }
       }
 
@@ -611,7 +655,7 @@ export function validateAndNormalizeCardInput(raw: unknown): CardValidationResul
           }
           step = field.step;
         } else {
-          step = 1;
+          step = defaultSliderStep(min, max, field.default);
         }
         if (field.unit !== undefined) {
           if (typeof field.unit !== "string") {
@@ -623,17 +667,14 @@ export function validateAndNormalizeCardInput(raw: unknown): CardValidationResul
 
       let defaultValue: string | number | boolean | undefined;
       if (field.default !== undefined) {
-        if (typeof field.default === "string") {
-          const maxLen = kind === "choice" ? CARD_LIMITS.inputOption : CARD_LIMITS.inputTextValue;
-          defaultValue = trimCardText(field.default, maxLen);
-        } else if (
-          (typeof field.default === "number" && Number.isFinite(field.default)) ||
-          typeof field.default === "boolean"
+        if (
+          typeof field.default !== "string" &&
+          typeof field.default !== "boolean" &&
+          (typeof field.default !== "number" || !Number.isFinite(field.default))
         ) {
-          defaultValue = field.default;
-        } else {
           return { ok: false, error: `inputs[${i}].default: invalid default value.` };
         }
+        defaultValue = readInputDefault(kind, field.default);
       }
 
       inputs.push({
@@ -841,6 +882,8 @@ export function snapSliderValue(value: number, min: number, max: number, step: n
   if (!Number.isFinite(step) || step <= 0) return clamped;
   const steps = Math.round((clamped - min) / step);
   const snapped = Math.min(max, Math.max(min, min + steps * step));
+  // The end of the scale need not sit on a step, and rounding could pass it.
+  if (snapped === max) return max;
   // Avoid floating-point drift like 0.30000000000000004, including scientific-notation steps.
   const decimals = Math.max(decimalPlaces(step), decimalPlaces(min));
   if (decimals === 0) return Math.round(snapped);
@@ -905,7 +948,8 @@ export function formatCardInputValue(
     case "choice":
       return typeof value === "string" ? value : (field.options?.[0] ?? "");
     case "text":
-      return typeof value === "string" ? trimCardText(value, CARD_LIMITS.inputTextValue) : "";
+      // The person's own words: the agent gets all of them, however long.
+      return typeof value === "string" ? value.trim() : "";
   }
 }
 
@@ -938,6 +982,8 @@ export interface CardReplyMetadata {
   readonly kind: "action" | "inputs";
   readonly label?: string;
   readonly actionIndex?: number;
+  /** The words a pressed button sent; the bubble shows its label only while they are unchanged. */
+  readonly reply?: string;
   readonly values?: CardInputValues;
 }
 
@@ -968,6 +1014,7 @@ export function buildCardReplyContext(meta: CardReplyMetadata): OrchestrationMes
     kind: meta.kind,
     ...(cleanLabel !== undefined ? { label: cleanLabel } : {}),
     ...(actionIndex !== undefined ? { actionIndex } : {}),
+    ...(meta.reply !== undefined ? { reply: meta.reply } : {}),
   };
   const payload: Record<string, unknown> =
     cleanValues !== undefined ? { ...basePayload, values: cleanValues } : basePayload;
@@ -1017,6 +1064,7 @@ export function readCardReplyFromContext(
       kind,
       ...(label !== undefined ? { label } : {}),
       ...(actionIndex !== undefined ? { actionIndex } : {}),
+      ...(typeof payload.reply === "string" ? { reply: payload.reply } : {}),
       ...(values !== undefined ? { values } : {}),
     };
   }
@@ -1030,7 +1078,9 @@ export function cardReplyUserBubbleText(message: {
 }): { readonly displayText: string; readonly fromCard: boolean } {
   const reply = readCardReplyFromContext(message.context);
   if (!reply) return { displayText: message.text, fromCard: false };
-  if (reply.kind === "action" && reply.label) {
+  // A reply still waiting in the queue can be rewritten: then the person's words show.
+  const rewritten = reply.reply !== undefined && reply.reply.trim() !== message.text.trim();
+  if (reply.kind === "action" && reply.label && !rewritten) {
     return { displayText: reply.label, fromCard: true };
   }
   return { displayText: message.text, fromCard: true };
@@ -1146,8 +1196,10 @@ export function resolveCardLockedState(
       };
     }
   }
-  // 2. Text fallback match against actions or inputs.
+  // 2. Text fallback match against actions or inputs. A reply marked for another card is not
+  // this one's answer, even when both offer the same button.
   for (const message of subsequentUserMessages) {
+    if (readCardReplyFromContext(message.context) !== null) continue;
     const trimmed = message.text.trim();
     if (card.actions) {
       const idx = card.actions.findIndex(
@@ -1281,5 +1333,7 @@ export function statDeltaSentiment(
 export function formatChartNumber(value: number): string {
   if (!Number.isFinite(value)) return "0";
   if (Number.isInteger(value)) return value.toLocaleString("en-US");
-  return Math.abs(value) >= 100 ? value.toFixed(1) : Number(value.toFixed(2)).toString();
+  if (Math.abs(value) >= 100) return value.toFixed(1);
+  // Two decimals would call every cost of a fraction of a cent 0.
+  return Number(Math.abs(value) < 0.1 ? value.toPrecision(2) : value.toFixed(2)).toString();
 }

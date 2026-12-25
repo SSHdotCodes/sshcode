@@ -1,8 +1,10 @@
-import { lazy, Suspense, useCallback, useSyncExternalStore } from "react";
+import { lazyChunk } from "~/lib/lazyWithPreload";
+import { Suspense, useCallback, useSyncExternalStore } from "react";
 
 import { useTheme } from "../../hooks/useTheme";
 import {
   getThemeDefinition,
+  singleAppearanceOf,
   subscribeToCustomThemes,
   type ThemeAppearance,
   type ThemeDefinition,
@@ -13,7 +15,7 @@ import { useThemeEditorStore } from "./themeEditorStore";
 // The host mounts above the router on every page, but the editor body only
 // renders once a session opens; lazy-loading it keeps the editor UI out of
 // the startup chunk.
-const ThemeEditorPanel = lazy(() =>
+const ThemeEditorPanel = lazyChunk(() =>
   import("./ThemeEditorPanel").then((module) => ({ default: module.ThemeEditorPanel })),
 );
 
@@ -33,7 +35,7 @@ function useThemeDefinition(id: string | null | undefined) {
 export function ThemeEditorHost() {
   const session = useThemeEditorStore((store) => store.session);
   const closeThemeEditor = useThemeEditorStore((store) => store.closeThemeEditor);
-  const { theme, setTheme, themeHalves, refreshTheme } = useTheme();
+  const { theme, setTheme, setThemeHalf, themeHalves, refreshTheme } = useTheme();
   // A saved definition can change without its id changing between sessions.
   const editingTheme = useThemeDefinition(session?.editingThemeId);
   const seedTheme = useThemeDefinition(session?.seedThemeId);
@@ -87,7 +89,10 @@ export function ThemeEditorHost() {
         return true;
       }
 
-      if (!setTheme(savedTheme.id)) {
+      // Same rule as picking its card: a theme with one appearance takes that
+      // side only, so making a dark theme keeps the light one you chose.
+      const half = singleAppearanceOf(savedTheme);
+      if (!(half === null ? setTheme(savedTheme.id) : setThemeHalf(half, savedTheme.id))) {
         toastManager.add(
           stackedThreadToast({
             type: "error",
@@ -101,12 +106,12 @@ export function ThemeEditorHost() {
         stackedThreadToast({
           type: "success",
           title: `${savedTheme.label} created`,
-          description: "It’s now active.",
+          description: half === null ? "It’s now active." : `It’s now your ${half} theme.`,
         }),
       );
       return true;
     },
-    [refreshTheme, setTheme, theme, themeHalves],
+    [refreshTheme, setTheme, setThemeHalf, theme, themeHalves],
   );
 
   if (!session) return null;

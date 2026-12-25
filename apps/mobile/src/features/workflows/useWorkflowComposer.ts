@@ -19,6 +19,7 @@ import {
   setComposerDraftContext,
   setComposerDraftText,
 } from "../../state/use-composer-drafts";
+import { sendOnce } from "../../state/sendOnce";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { startWorkflow, useWorkflowsEnabled } from "./state";
 import { workflowCommand } from "./workflowCommand";
@@ -107,10 +108,11 @@ export function useWorkflowComposer({
     }
     inFlight.current = true;
     try {
-      const result = await start({
-        environmentId,
-        input: { workflowId: record.workflowId, chatThreadId: threadId, task },
-      });
+      const input = { workflowId: record.workflowId, chatThreadId: threadId, task };
+      // Sent again after no answer it is the same run, not a second team on the same task.
+      const result = await sendOnce(["workflow", environmentId, input], (startKey) =>
+        start({ environmentId, input: { ...input, startKey } }),
+      );
       if (result._tag === "Success") {
         clearComposerDraftContent(draftKey, { expectedContent: draft });
         navigation.dispatch(

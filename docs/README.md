@@ -16,6 +16,7 @@
 - [Import browser sessions](./user/browser-import.md)
 - [Use SSHCode as your default browser](./user/default-browser.md)
 - [Devices](./user/devices.md)
+- [Siri, Shortcuts, and quick actions](./user/siri-and-shortcuts.md)
 - [SSHCode tools](./user/agent-tools.md)
 - [Agent settings](./user/agent-settings.md)
 - [Bots](./user/bots.md)

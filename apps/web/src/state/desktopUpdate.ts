@@ -19,7 +19,7 @@ export class DesktopUpdateStateReadError extends Schema.TaggedError<DesktopUpdat
   },
 ) {
   override get message(): string {
-    return `Failed to read the initial desktop update state after ${this.attemptCount} attempts.`;
+    return "SSHCode could not find out whether an update is ready. Try again.";
   }
 }
 

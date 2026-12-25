@@ -10,7 +10,8 @@
  * - A kept word gets one more look when the next word finishes, and a fix
  *   gives the next kept word one more look.
  * - A fix the user takes back (Delete right after it, the bubble on the word,
- *   or Undo) teaches the corrector to leave that word alone.
+ *   or Undo) teaches the corrector to leave that word alone, once the user
+ *   types on with it: undoing on past the fix removes the typo itself.
  *
  * The editor applies fixes and reverts itself, so it can register them with
  * UIKit's undo; this session only decides, and follows the text it reports.
@@ -99,7 +100,10 @@ interface PendingCheck extends Range {
   readonly abort: AbortController;
 }
 
-/** A finished word the corrector kept, checked again once the next word gives it context. */
+/**
+ * A word standing as typed: one the corrector kept, checked again once the next word gives it
+ * context, or one whose fix was taken back.
+ */
 interface UnfixedWord extends Range {
   readonly id: number;
   readonly word: string;
@@ -115,7 +119,10 @@ interface TextChange {
 /** Characters that finish a word. Apostrophes and hyphens stay inside words. */
 const WORD_BOUNDARY = /^[\s.,!?;:)\]}"]$/;
 const WORD_BEFORE_CARET = /[A-Za-z][A-Za-z']*$/;
-const CODE_FENCE = /^\s*(```|~~~)/;
+/** What follows a word that turned out to be part of a name: `config.json`, `redis:7`. */
+const NAME_GOES_ON = /^(?:[.:]?[A-Za-z0-9_/]|[\\@=-])/;
+/** A line that opens or closes a code fence. "```one line```" is neither. */
+const CODE_FENCE = /^\s*(?:```[^`]*$|~~~)/;
 const CONTEXT_BEFORE = 320;
 const CONTEXT_AFTER = 80;
 /** Words this short wait for the next word before their only look. */
@@ -209,6 +216,20 @@ export function diffComposerText(
   return { start, prevEnd, nextEnd };
 }
 
+/** Those of `words` the change left standing, where they are now. */
+function keptWords(
+  change: TextChange,
+  next: string,
+  words: readonly UnfixedWord[],
+): readonly UnfixedWord[] {
+  return words.flatMap((word) => {
+    const mapped = mapRange(change, word);
+    return mapped && next.slice(mapped.from, mapped.to) === word.word
+      ? [{ ...word, ...mapped }]
+      : [];
+  });
+}
+
 /** ProseMirror's position mapping over one replaced range. */
 function mapPosition(
   pos: number,
@@ -248,6 +269,14 @@ function swapsWord(
     prev.slice(range.from, range.to) === before &&
     next.slice(range.from, range.from + after.length) === after
   );
+}
+
+/**
+ * A dot or colon finishes a word at once, but `minio.` can still become
+ * `minio.local`: an address or file name, whose words are never typos.
+ */
+function isPartOfName(text: string, wordEnd: number): boolean {
+  return NAME_GOES_ON.test(text.slice(wordEnd, wordEnd + 2));
 }
 
 function lineBounds(text: string, from: number, to: number): Range {
@@ -338,10 +367,16 @@ export function createComposerAutocorrectSession(
   let fixes: readonly TrackedFix[] = [];
   let pending: readonly PendingCheck[] = [];
   let unfixed: readonly UnfixedWord[] = [];
+  /** Words put back as typed, learned when the user goes on with them. */
+  let takenBack: readonly UnfixedWord[] = [];
   /** The fix sent to the editor whose text has not come back yet. */
   let applying: TrackedFix | null = null;
   /** Resolves once the editor's text shows the fix sent (or that it never will). */
   let landing: { readonly id: number; readonly resolve: () => void } | null = null;
+  /** The fix that landed with the caret right behind it: the next key can make its word a name. */
+  let openEnded: number | null = null;
+  /** Fixes this session takes back itself, which teaches the corrector nothing. */
+  const becameNames = new Set<number>();
   let queue: Promise<void> = Promise.resolve();
   let disposed = false;
   let nextId = 1;
@@ -361,8 +396,6 @@ export function createComposerAutocorrectSession(
 
   const atoms = () => options.atomRanges?.(text) ?? [];
 
-  const learned = (word: string) => options.onWordLearned(word);
-
   const publishMarks = () => {
     options.onMarksChange(
       fixes.map((fix) => ({
@@ -374,14 +407,13 @@ export function createComposerAutocorrectSession(
     );
   };
 
-  const settle = (id: number, kept: UnfixedWord | null, recheckedId: number | null) => {
+  const keepForLater = (word: UnfixedWord) => {
+    unfixed = [...unfixed, word].sort((a, b) => a.from - b.from).slice(-2);
+  };
+
+  const settle = (id: number, kept: UnfixedWord | null) => {
     pending = pending.filter((check) => check.id !== id);
-    if (recheckedId !== null || kept) {
-      unfixed = [
-        ...unfixed.filter((word) => word.id !== recheckedId),
-        ...(kept ? [kept] : []),
-      ].slice(-2);
-    }
+    if (kept) keepForLater(kept);
   };
 
   /**
@@ -392,7 +424,14 @@ export function createComposerAutocorrectSession(
     if (disposed || !options.getCorrector()) return;
     const job: PendingCheck = { id: nextId++, ...word, abort: new AbortController() };
     pending = [...pending, job];
+    // This is its second look; it has no other coming.
+    if (recheckOf !== null) unfixed = unfixed.filter((kept) => kept.id !== recheckOf);
     queue = queue.then(() => runCheck(job.id, recheckOf)).catch(() => {});
+  };
+
+  /** Queues the second look of the kept words before `position`: the word there is their right side. */
+  const lookAgainBefore = (position: number) => {
+    for (const word of unfixed) if (word.to <= position) check(word, word.id);
   };
 
   const runCheck = async (id: number, recheckOf: number | null): Promise<void> => {
@@ -404,18 +443,12 @@ export function createComposerAutocorrectSession(
     const corrector = options.getCorrector();
     const request = composerAutocorrectRequest(text, job, atoms());
     if (!corrector || !request) {
-      settle(id, null, recheckOf);
+      settle(id, null);
       return;
     }
-    const previousId = isFollowUp
-      ? null
-      : (unfixed.findLast((candidate) => candidate.to <= job.from)?.id ?? null);
     if (corrector.needsCheck && !corrector.needsCheck(request)) {
-      settle(id, null, recheckOf);
-      if (previousId !== null) {
-        const previous = unfixed.find((candidate) => candidate.id === previousId);
-        if (previous) check(previous, previous.id);
-      }
+      settle(id, null);
+      if (!isFollowUp) lookAgainBefore(job.from);
       return;
     }
     const result = await corrector.correct(request, job.abort.signal).catch(() => null);
@@ -428,17 +461,18 @@ export function createComposerAutocorrectSession(
       result.end === request.wordEnd &&
       result.original === current.word &&
       isLettersOnlyFix(current.word, result.replacement) &&
+      !isPartOfName(text, current.to) &&
       options.isEnabled();
     const head = selection.end;
     const caretInWord = head >= current.from && head <= current.to;
     let fixedFrom: number | null = null;
+    let wordFrom = current.from;
     if (!usable || !result || selection.start !== selection.end || caretInWord) {
       const keepForRecheck =
         !usable && !isFollowUp && (!corrector.needsCheck || corrector.needsCheck(request));
       settle(
         id,
         keepForRecheck ? { id, from: current.from, to: current.to, word: current.word } : null,
-        recheckOf,
       );
     } else {
       const fix: TrackedFix = {
@@ -463,7 +497,9 @@ export function createComposerAutocorrectSession(
       if (disposed) return;
       if (applying?.id === id) applying = null;
       fixedFrom = applied ? (fixes.find((candidate) => candidate.id === id)?.from ?? null) : null;
-      settle(id, null, recheckOf);
+      // The user may have typed before the word while the editor answered.
+      wordFrom = fixedFrom ?? pending.find((candidate) => candidate.id === id)?.from ?? wordFrom;
+      settle(id, null);
     }
     // A fix changes the left side of the next kept word ("switched ot nacl"
     // -> "switched it nacl"), so that word gets its second look.
@@ -472,11 +508,27 @@ export function createComposerAutocorrectSession(
       const later = unfixed.find((candidate) => candidate.from > after);
       if (later) check(later, later.id);
     }
-    // The kept word before this one now has its right side ("ot nacl").
-    if (previousId !== null) {
-      const previous = unfixed.find((candidate) => candidate.id === previousId);
-      if (previous) check(previous, previous.id);
-    }
+    // The kept words before this one now have their right side ("ot nacl").
+    if (!isFollowUp) lookAgainBefore(wordFrom);
+  };
+
+  /** The next key made the fixed word part of a name, so the typed word returns. */
+  const restoreName = (id: number) => {
+    queue = queue.then(async () => {
+      const fix = fixes.find((candidate) => candidate.id === id);
+      if (disposed || !fix) return;
+      becameNames.add(id);
+      const restored = await options
+        .applyFix({
+          start: fix.from,
+          end: fix.to,
+          original: fix.replacement,
+          replacement: fix.original,
+          backspaceUndoes: false,
+        })
+        .catch(() => false);
+      if (!restored) becameNames.delete(id);
+    });
   };
 
   const observe = (nextText: string, nextSelection: ComposerAutocorrectSelection) => {
@@ -488,22 +540,39 @@ export function createComposerAutocorrectSession(
     const change = diffComposerText(prevText, nextText, caret);
     if (!change) return;
 
+    takenBack = keptWords(change, nextText, takenBack);
+    const landingFix =
+      applying !== null &&
+      swapsWord(change, prevText, nextText, applying, applying.original, applying.replacement);
+    // Undo and Delete only take away, and a fix elsewhere is not the user's.
+    if (nextText.length > prevText.length && !landingFix) {
+      for (const { word } of takenBack) options.onWordLearned(word);
+      takenBack = [];
+    }
+
+    let newest = openEnded;
+    openEnded = null;
     const fixesBefore = fixes;
     const keptFixes: TrackedFix[] = [];
     for (const fix of fixes) {
       const mapped = mapRange(change, fix);
-      if (mapped && nextText.slice(mapped.from, mapped.to) === fix.replacement) {
-        keptFixes.push({ ...fix, ...mapped });
-      } else if (swapsWord(change, prevText, nextText, fix, fix.replacement, fix.original)) {
+      // First: "minio" put back over "mini" still holds the fixed word.
+      if (swapsWord(change, prevText, nextText, fix, fix.replacement, fix.original)) {
         // Delete, the bubble, or Undo put the typed word back.
-        learned(fix.original);
+        if (!becameNames.delete(fix.id)) {
+          const to = fix.from + fix.original.length;
+          takenBack = [...takenBack, { id: fix.id, from: fix.from, to, word: fix.original }];
+        }
+      } else if (mapped && nextText.slice(mapped.from, mapped.to) === fix.replacement) {
+        keptFixes.push({ ...fix, ...mapped });
       }
     }
     if (applying) {
       const sent = applying;
-      if (swapsWord(change, prevText, nextText, sent, sent.original, sent.replacement)) {
+      if (landingFix) {
         keptFixes.push({ ...sent, to: sent.from + sent.replacement.length });
         applying = null;
+        newest = sent.id;
       } else {
         const mapped = mapRange(change, sent);
         applying =
@@ -514,6 +583,9 @@ export function createComposerAutocorrectSession(
       if (!applying) landed(sent.id);
     }
     fixes = keptFixes;
+    const newestFix = fixes.find((fix) => fix.id === newest);
+    if (newestFix && isPartOfName(nextText, newestFix.to)) restoreName(newestFix.id);
+    else if (newestFix && caret === newestFix.to + 1) openEnded = newestFix.id;
 
     const keptPending: PendingCheck[] = [];
     for (const job of pending) {
@@ -525,12 +597,7 @@ export function createComposerAutocorrectSession(
       }
     }
     pending = keptPending;
-    unfixed = unfixed.flatMap((word) => {
-      const mapped = mapRange(change, word);
-      return mapped && nextText.slice(mapped.from, mapped.to) === word.word
-        ? [{ ...word, ...mapped }]
-        : [];
-    });
+    unfixed = keptWords(change, nextText, unfixed);
 
     if (
       fixes.length !== fixesBefore.length ||
@@ -553,7 +620,8 @@ export function createComposerAutocorrectSession(
     // "ot" could be "it", "to" or "of": a short word waits for the word after
     // it and is looked at once, with both sides known.
     if (word.word.length <= SHORT_WORD_LENGTH) {
-      unfixed = [...unfixed, { id: nextId++, ...word }].slice(-2);
+      lookAgainBefore(word.from);
+      keepForLater({ id: nextId++, ...word });
       return;
     }
     check(word, null);

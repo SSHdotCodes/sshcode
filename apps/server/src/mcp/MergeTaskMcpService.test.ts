@@ -10,6 +10,7 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { useTempDirs } from "@t3tools/shared/testing/tempDirs";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
@@ -272,6 +273,27 @@ it.effect(
     }),
 );
 
+it.effect("a task that is already merged says so without running its checks again", () =>
+  Effect.gen(function* () {
+    const ran = NodePath.join(tempDir("merge-task-ran-"), "ran.txt");
+    const repo = makeRepo([`printf x >> '${ran}'`]);
+    const worktree = makeTask(repo);
+    yield* mergeWith(repo, taskDetails("task/one", worktree));
+    gitSync(repo, ["merge", "--ff-only", "refs/t3/merge-task/task-1"]);
+    const again = yield* mergeWith(repo, taskDetails("task/one", worktree));
+    assert.equal(again.text, "main already has every commit of task/one. Nothing to merge.");
+    assert.equal(NodeFS.readFileSync(ran, "utf8"), "x");
+    assert.isTrue(noTempMergeWorktrees(repo));
+
+    // Newer work on the same branch is a merge of its own.
+    NodeFS.writeFileSync(NodePath.join(worktree, "second.txt"), "second\n");
+    gitSync(worktree, ["add", "second.txt"]);
+    gitSync(worktree, ["commit", "-m", "second task change"]);
+    const newer = yield* mergeWith(repo, taskDetails("task/one", worktree));
+    assert.match(newer.text, /^Validated\. To apply: /u);
+  }),
+);
+
 it.effect("a task whose finished worktree was cleaned up merges from its branch", () =>
   Effect.gen(function* () {
     const repo = makeRepo();
@@ -327,9 +349,96 @@ it.effect("conflict changes nothing", () =>
     gitSync(repo, ["commit", "-m", "conflicting base"]);
     const before = gitSync(repo, ["rev-parse", "HEAD"]);
     const result = yield* mergeWith(repo, taskDetails("task/one", worktree));
-    assert.equal(result.text, "Merge conflict in: file.txt. Nothing changed.");
+    assert.equal(
+      result.text,
+      `Merge conflict in: file.txt. Nothing changed.\nTo resolve it: git -C '${repo}' merge 'task/one'`,
+    );
     assert.equal(gitSync(repo, ["rev-parse", "HEAD"]), before);
     assert.isTrue(NodeFS.existsSync(worktree));
+    assert.isTrue(noTempMergeWorktrees(repo));
+  }),
+);
+
+it.effect("a merge without checks needs no checkout of the repository", () =>
+  Effect.gen(function* () {
+    const repo = makeRepo();
+    const worktree = makeTask(repo);
+    // Git runs this filter for every file.txt it writes into a checkout.
+    const written = NodePath.join(tempDir("merge-checkouts-"), "written");
+    gitSync(repo, ["config", "filter.note.smudge", `echo x >> '${written}'; cat`]);
+    NodeFS.writeFileSync(NodePath.join(repo, ".git/info/attributes"), "file.txt filter=note\n");
+    const result = yield* mergeWith(repo, taskDetails("task/one", worktree));
+    assert.match(result.text, /^Validated\. To apply: /u);
+    assert.isFalse(NodeFS.existsSync(written));
+    const merge = gitSync(repo, ["rev-parse", "refs/t3/merge-task/task-1"]);
+    assert.equal(gitSync(repo, ["show", `${merge}:file.txt`]), "task");
+    assert.equal(
+      gitSync(repo, ["log", "-1", "--format=%P%n%an%n%s", merge]),
+      `${gitSync(repo, ["rev-parse", "main"])} ${gitSync(repo, ["rev-parse", "task/one"])}\nMerge Test\nMerge task task-1`,
+    );
+  }),
+);
+
+it.effect("a task that committed nothing is not reported as validated", () =>
+  Effect.gen(function* () {
+    const repo = makeRepo();
+    const worktree = NodePath.join(tempDir("merge-task-task-"), "wt");
+    gitSync(repo, ["worktree", "add", "-b", "task/one", worktree, "main"]);
+    const result = yield* mergeWith(repo, taskDetails("task/one", worktree));
+    assert.equal(result.text, "main already has every commit of task/one. Nothing to merge.");
+    assert.throws(() => gitSync(repo, ["show-ref", "--verify", "refs/t3/merge-task/task-1"]));
+  }),
+);
+
+it.effect("several tasks merge in one call, checked once, and the rest are named with why", () =>
+  Effect.gen(function* () {
+    const ran = NodePath.join(tempDir("merge-checks-"), "ran");
+    const repo = makeRepo([`echo ran >> '${ran}'`]);
+    const taskOn = (name: string, file: string, text: string) => {
+      const worktree = NodePath.join(tempDir("merge-task-task-"), "wt");
+      gitSync(repo, ["worktree", "add", "-b", `task/${name}`, worktree, "main"]);
+      NodeFS.writeFileSync(NodePath.join(worktree, file), text);
+      gitSync(worktree, ["add", "."]);
+      gitSync(worktree, ["commit", "-m", name]);
+      return taskDetails(`task/${name}`, worktree);
+    };
+    const one = taskOn("one", "one.txt", "one\n");
+    const clash = taskOn("clash", "one.txt", "another one\n");
+    const two = taskOn("two", "two.txt", "two\n");
+    const dirty = taskOn("dirty", "dirty.txt", "dirty\n");
+    NodeFS.writeFileSync(NodePath.join(dirty.worktree!.path, "late.txt"), "late\n");
+    const running = { ...taskOn("running", "running.txt", "running\n"), status: "running" };
+    const before = gitSync(repo, ["rev-parse", "main"]);
+    const result = yield* Effect.gen(function* () {
+      const service = yield* MergeTaskMcpService.MergeTaskMcpService;
+      return yield* service.mergeSeveral(
+        scopeFor(leadId),
+        {},
+        Object.entries({ one, clash, two, dirty, running }).map(([taskId, task]) => ({
+          taskId: NodeId.make(taskId),
+          task: Result.succeed(task as DelegateTaskDetails),
+        })),
+      );
+    }).pipe(Effect.provide(serviceLayer(repo)));
+    const merge = gitSync(repo, ["rev-parse", "refs/t3/merge-task/two"]);
+    assert.equal(
+      result.text,
+      [
+        `Validated. To apply: git -C '${repo}' merge --ff-only ${merge}`,
+        `Base: ${before}`,
+        "Tasks: one, two",
+        `Merge: ${merge}`,
+        "Left out:",
+        "running: The task is still running.",
+        `dirty: The task's worktree has uncommitted changes:\nlate.txt\nCommit them in ${dirty.worktree!.path} or ask the task to.`,
+        "clash: Merge conflict in: one.txt.",
+      ].join("\n"),
+    );
+    assert.equal(NodeFS.readFileSync(ran, "utf8"), "ran\n");
+    assert.equal(gitSync(repo, ["rev-parse", "main"]), before);
+    gitSync(repo, ["merge", "--ff-only", merge]);
+    assert.equal(NodeFS.readFileSync(NodePath.join(repo, "one.txt"), "utf8"), "one\n");
+    assert.equal(NodeFS.readFileSync(NodePath.join(repo, "two.txt"), "utf8"), "two\n");
     assert.isTrue(noTempMergeWorktrees(repo));
   }),
 );
@@ -667,5 +776,92 @@ it.effect("merge validation cannot silently drop a detached child commit", () =>
     assert.isTrue(noTempMergeWorktrees(repo));
     gitSync(worktree, ["switch", "--detach", "task/one"]);
     assert.match((yield* mergeWith(repo, taskDetails("task/one", worktree))).text, /^Validated/u);
+  }),
+);
+
+it.effect("a merge is signed with a key that only the person's own agent holds", () =>
+  Effect.gen(function* () {
+    const repo = makeRepo();
+    const worktree = makeTask(repo);
+    const signer = NodePath.join(tempDir("merge-task-signer-"), "sign");
+    // As ssh-keygen: without the agent's socket there is no key to sign with.
+    NodeFS.writeFileSync(
+      signer,
+      `#!/bin/sh
+[ "$SSH_AUTH_SOCK" = /agent/socket ] || { echo "Couldn't find key in agent?" >&2; exit 1; }
+for last; do :; done
+printf -- '-----BEGIN SSH SIGNATURE-----\\nZmFrZQ==\\n-----END SSH SIGNATURE-----\\n' > "$last.sig"
+`,
+      { mode: 0o755 },
+    );
+    for (const [key, value] of [
+      ["commit.gpgsign", "true"],
+      ["gpg.format", "ssh"],
+      ["gpg.ssh.program", signer],
+      ["user.signingkey", "key::ssh-ed25519 AAAA"],
+    ])
+      gitSync(repo, ["config", key!, value!]);
+    const result = yield* mergeWith(repo, taskDetails("task/one", worktree)).pipe(
+      Effect.provideService(HostProcess.Environment, {
+        ...process.env,
+        SSH_AUTH_SOCK: "/agent/socket",
+      }),
+    );
+    assert.match(result.text, /^Validated\./u);
+    const commit = gitSync(repo, ["cat-file", "commit", "refs/t3/merge-task/task-1"]);
+    assert.include(commit, "BEGIN SSH SIGNATURE");
+  }),
+);
+
+it.effect("a merge carries the name from Git settings in the person's own settings folder", () =>
+  Effect.gen(function* () {
+    const repo = makeRepo();
+    const worktree = makeTask(repo);
+    const settings = tempDir("merge-task-xdg-");
+    NodeFS.mkdirSync(NodePath.join(settings, "git"));
+    NodeFS.writeFileSync(
+      NodePath.join(settings, "git", "config"),
+      "[user]\n\tname = Kept Elsewhere\n\temail = elsewhere@example.test\n",
+    );
+    gitSync(repo, ["config", "--unset", "user.name"]);
+    gitSync(repo, ["config", "--unset", "user.email"]);
+    const result = yield* mergeWith(repo, taskDetails("task/one", worktree)).pipe(
+      Effect.provideService(HostProcess.Environment, {
+        ...process.env,
+        HOME: tempDir("merge-task-home-"),
+        XDG_CONFIG_HOME: settings,
+      }),
+    );
+    assert.match(result.text, /^Validated\./u);
+    assert.equal(
+      gitSync(repo, ["log", "-1", "--format=%an <%ae>", "refs/t3/merge-task/task-1"]),
+      "Kept Elsewhere <elsewhere@example.test>",
+    );
+  }),
+);
+
+it.effect("a task merges into its base branch also after that branch got another name", () =>
+  Effect.gen(function* () {
+    const repo = makeRepo();
+    const worktree = makeTask(repo);
+    // A new chat's branch gets its real name while the chat may have started a subagent already.
+    gitSync(repo, ["branch", "-m", "main", "fix-the-parser"]);
+    const result = yield* mergeWith(repo, taskDetails("task/one", worktree));
+    assert.match(result.text, /^Validated\. To apply: /u);
+    gitSync(repo, ["merge", "--ff-only", "refs/t3/merge-task/task-1"]);
+    assert.equal(NodeFS.readFileSync(NodePath.join(repo, "file.txt"), "utf8"), "task\n");
+  }),
+);
+
+it.effect("a task whose base branch is gone does not merge into another one", () =>
+  Effect.gen(function* () {
+    const repo = makeRepo();
+    const worktree = makeTask(repo);
+    gitSync(repo, ["checkout", "-b", "other"]);
+    gitSync(repo, ["branch", "-D", "main"]);
+    const exit = yield* Effect.exit(mergeWith(repo, taskDetails("task/one", worktree)));
+    assert.isTrue(
+      exit._tag === "Failure" && String(exit.cause).includes("Branch main does not exist"),
+    );
   }),
 );

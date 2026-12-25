@@ -25,11 +25,6 @@ export const isTeamBoardNoteText = (text: string) =>
     text.trimStart().startsWith(prefix),
   );
 
-export const steerNoticeId = (messageId: string) =>
-  isTeamBoardNoteMessageId(messageId)
-    ? messageId.slice(TEAM_BOARD_NOTE_PREFIX.length).replace(/^open:/u, "")
-    : undefined;
-
 const normalize = (text: string) => text.replace(/\s+/gu, " ").trim();
 /** The text after the one sibling or cross-chat prefix the server put in front of it. */
 const stripPrefix = (text: string) => {

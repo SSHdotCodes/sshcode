@@ -146,9 +146,9 @@ const BROWSER_IMPORT_UNAVAILABLE_COPY: Readonly<Record<BrowserImportUnavailableR
   notInstalled: "Not installed on this machine.",
   needsKeychainApproval: "Needs Keychain access to read its cookies.",
   keychainItemMissing:
-    "No encryption key in your Keychain — sign in to that browser once, then retry.",
+    "No encryption key in your Keychain — sign in to that browser once, then try again.",
   needsFullDiskAccess:
-    "Give SSHCode Full Disk Access in System Settings › Privacy & Security, then retry.",
+    "Give SSHCode Full Disk Access in System Settings › Privacy & Security, then try again.",
   browserRunning: "Quit the browser first so its cookie database can be read.",
   unsupportedPlatform: "Importing from this browser isn't possible on this platform.",
 };
@@ -157,7 +157,7 @@ const BROWSER_IMPORT_UNAVAILABLE_COPY: Readonly<Record<BrowserImportUnavailableR
 export const BROWSER_IMPORT_FAILURE_COPY: Readonly<Record<BrowserImportFailureReason, string>> = {
   ...BROWSER_IMPORT_UNAVAILABLE_COPY,
   keychainUnavailable:
-    "The system keyring could not be accessed. Make sure your desktop keyring is running and unlocked, then retry.",
+    "The system keyring could not be accessed. Make sure your desktop keyring is running and unlocked, then try again.",
   unknownSource: "That browser is no longer available to import from.",
   unknownSourceProfile: "That browser profile no longer exists.",
   sessionUnavailable: "The target profile could not be opened.",

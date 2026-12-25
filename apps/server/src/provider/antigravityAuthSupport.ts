@@ -42,7 +42,8 @@ const maxBrowserHelperLineLength =
   Math.max(ANTIGRAVITY_AUTH_BROWSER_MARKER.length, ANTIGRAVITY_AUTH_STDOUT_PREFIX.length) +
   maxAuthorizationUrlLength +
   2;
-const maxStdoutLineBytes = 16 * 1024 * 1024;
+/** Long tool output and pictures come in one line, and a longer one ends the turn. */
+const maxStdoutLineBytes = 128 * 1024 * 1024;
 const authPrefixBytes = new TextEncoder().encode(ANTIGRAVITY_AUTH_STDOUT_PREFIX);
 const decodeUrl = Schema.decodeUnknownEffect(Schema.URLFromString);
 const decodeBrowserHelperUrl = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.String));
@@ -337,6 +338,45 @@ const pathExists = (target: string) =>
     Effect.orElseSucceed(() => false),
   );
 
+/** Links a folder of the user's `~/.gemini` into the profile. A profile folder with content stays. */
+const linkUserFolder = Effect.fn("linkAntigravityUserFolder")(function* (input: {
+  readonly link: string;
+  readonly target: string;
+  readonly platform: NodeJS.Platform;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  // The harness creates missing folders itself and cannot mkdir through a dangling link.
+  if (!(yield* fs.exists(input.target))) {
+    const linked = yield* fs.readLink(input.link).pipe(
+      Effect.as(true),
+      Effect.orElseSucceed(() => false),
+    );
+    if (linked) yield* fs.remove(input.link);
+    return;
+  }
+  const existing = yield* fs.readLink(input.link).pipe(
+    Effect.map((value): string | undefined => path.resolve(path.dirname(input.link), value)),
+    Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
+    // Replace only an empty placeholder; rmdir preserves a directory with user content.
+    // A real directory at the link path fails `readLink` and, unless empty, is left alone.
+    Effect.catch((error) =>
+      Effect.tryPromise(() => NodeFSP.rmdir(input.link)).pipe(
+        Effect.as(undefined),
+        Effect.mapError(() => error),
+      ),
+    ),
+  );
+  if (existing === input.target) return;
+  if (existing !== undefined) {
+    yield* fs.remove(input.link);
+  }
+  yield* fs.makeDirectory(path.dirname(input.link), { recursive: true });
+  yield* Effect.tryPromise(() =>
+    NodeFSP.symlink(input.target, input.link, symlinkKind(input.platform)),
+  );
+});
+
 /**
  * The agent reads user skills under `GEMINI_HOME`, which points at the private
  * profile. `config/skills` stays a link to `~/.gemini` so those skills load
@@ -359,37 +399,11 @@ const linkAntigravityUserSkills = Effect.fn("linkAntigravityUserSkills")(functio
   const targets = antigravityUserSkillDirectories(path, userGemini);
   const configLink = links[0];
   const configTarget = targets[0];
-  yield* Effect.gen(function* () {
-    // The harness creates missing skill folders itself and cannot mkdir through a dangling link.
-    if (!(yield* fs.exists(configTarget))) {
-      const linked = yield* fs.readLink(configLink).pipe(
-        Effect.as(true),
-        Effect.orElseSucceed(() => false),
-      );
-      if (linked) yield* fs.remove(configLink);
-      return;
-    }
-    const existing = yield* fs.readLink(configLink).pipe(
-      Effect.map((value): string | undefined => path.resolve(path.dirname(configLink), value)),
-      Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
-      // Replace only an empty placeholder; rmdir preserves a directory with user content.
-      Effect.catch((error) =>
-        Effect.tryPromise(() => NodeFSP.rmdir(configLink)).pipe(
-          Effect.as(undefined),
-          Effect.mapError(() => error),
-        ),
-      ),
-    );
-    if (existing === configTarget) return;
-    if (existing !== undefined) {
-      yield* fs.remove(configLink);
-    }
-    yield* fs.makeDirectory(path.dirname(configLink), { recursive: true });
-    yield* Effect.tryPromise(() =>
-      NodeFSP.symlink(configTarget, configLink, symlinkKind(input.platform)),
-    );
+  yield* linkUserFolder({
+    link: configLink,
+    target: configTarget,
+    platform: input.platform,
   }).pipe(
-    // A real directory at the link path fails `readLink` and is left alone.
     Effect.catch((error) =>
       Effect.logWarning("Antigravity user skills are not linked into the profile.", {
         link: configLink,
@@ -533,6 +547,28 @@ const linkAntigravityUserRuleFiles = Effect.fn("linkAntigravityUserRuleFiles")(f
     );
   }
 });
+
+/** Always-on rules kept in `~/.gemini/config/rules` load from the profile's folder of that name. */
+const linkAntigravityUserRulesFolder = Effect.fn("linkAntigravityUserRulesFolder")(
+  function* (input: {
+    readonly profileDirectory: string;
+    readonly userHome: string;
+    readonly platform: NodeJS.Platform;
+  }) {
+    const path = yield* Path.Path;
+    const link = path.join(input.profileDirectory, "config", "rules");
+    const target = path.join(input.userHome, ".gemini", "config", "rules");
+    yield* linkUserFolder({ link, target, platform: input.platform }).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Antigravity user rules are not linked into the profile.", {
+          link,
+          target,
+          error,
+        }),
+      ),
+    );
+  },
+);
 
 const RuleCopiesJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String));
 const decodeRuleCopies = Schema.decodeUnknownOption(RuleCopiesJson);
@@ -750,6 +786,7 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
     ...(input.stateDir === undefined ? {} : { stateDir: input.stateDir }),
     ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
   });
+  yield* linkAntigravityUserRulesFolder({ profileDirectory: geminiHome, userHome, platform });
   // File symlinks need elevation or Developer Mode on Windows, so rules are copied there.
   if (platform === "win32") {
     yield* copyAntigravityUserRuleFiles({ profileDirectory: geminiHome, userHome });

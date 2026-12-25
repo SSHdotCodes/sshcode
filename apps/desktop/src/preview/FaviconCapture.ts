@@ -672,11 +672,16 @@ async function rasterizeFavicon(
     if (signal.aborted) onAbort();
   });
   // The logical timeout does not cancel Electron's renderer work. Keep the
-  // gate closed until that physical execution actually settles.
-  const launchAllowed = execution.then(
-    () => undefined,
-    () => undefined,
-  );
+  // gate closed until that physical execution actually settles, or until its
+  // page is replaced: Electron never answers for a page that is gone.
+  const launchAllowed = new Promise<void>((resolve) => {
+    const open = () => {
+      webContents.off("did-navigate", open);
+      resolve();
+    };
+    webContents.once("did-navigate", open);
+    void execution.then(open, open);
+  });
   gate.launchAllowed = launchAllowed;
   void launchAllowed.then(() => {
     if (gate.launchAllowed === launchAllowed) delete gate.launchAllowed;

@@ -1,5 +1,5 @@
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { CommandId, EnvironmentId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 import { createMemoryStorage } from "../lib/storage";
@@ -121,6 +121,116 @@ it("does not write back what came from the other window", async () => {
   await save();
   expect(own.writes).toHaveLength(1);
   expect(main.writes).toHaveLength(0);
+});
+
+it("does not bring back a sent message when word of its draft comes late", async () => {
+  const main = await openWindow();
+  store(main).setPrompt(chat, "Ship it");
+  await save();
+  const [key] = main.writes;
+  const draft = disk.getItem(key!)!;
+  store(main).clearComposerContent(chat);
+  await save();
+
+  // The other window had saved the same draft, and that notice was still on its way.
+  main.target.dispatchEvent(
+    Object.assign(new Event("storage"), {
+      key,
+      newValue: draft,
+      storageArea: main.target.localStorage,
+    }),
+  );
+  expect(prompt(main) ?? "").toBe("");
+});
+
+it("keeps what is typed in a second window while the first hears its message arrived", async () => {
+  const main = await openWindow();
+  const ids = { commandId: CommandId.make("command"), messageId: MessageId.make("message") };
+  store(main).setPrompt(chat, "Ship it");
+  await save();
+  main.drafts.holdSentDraft(chat, ids);
+  store(main).clearComposerContent(chat);
+  await save();
+
+  const own = await openWindow();
+  expect(prompt(own)).toBe("Ship it");
+  store(own).setPrompt(chat, "Ship it today");
+  await vi.advanceTimersByTimeAsync(50);
+  main.drafts.settleSentDraft(ids.messageId, "confirmed");
+  await save();
+  expect(prompt(own)).toBe("Ship it today");
+  await save();
+  expect(prompt(own)).toBe("Ship it today");
+});
+
+it.each(["a second message is being typed", "nothing else is typed"])(
+  "keeps what is typed in the front window when the other removes a delivered message, while %s",
+  async (situation) => {
+    const main = await openWindow();
+    const ids = { commandId: CommandId.make("command"), messageId: MessageId.make("message") };
+    const next = situation.startsWith("a second") ? "Next" : "";
+    store(main).setPrompt(chat, "Ship it");
+    await save();
+    main.drafts.holdSentDraft(chat, ids);
+    store(main).clearComposerContent(chat);
+    store(main).setPrompt(chat, next);
+    await save();
+
+    // The app closed before word came back, and opens again with two windows.
+    windows = [];
+    const back = await openWindow();
+    const front = await openWindow();
+    const typed = `${prompt(front)} and more`;
+    store(front).setPrompt(chat, typed);
+    await vi.advanceTimersByTimeAsync(100);
+    // The other window's chat shows first that the message had arrived.
+    back.drafts.discardDeliveredSentParts(chat, () => true);
+    back.drafts.discardDeliveredSentDraft(chat);
+    await save();
+    await save();
+    expect(prompt(front)).toBe(typed);
+    expect(prompt(back)).toBe(typed);
+  },
+);
+
+it("takes an unconfirmed message out once it arrived, also with a second window open", async () => {
+  const main = await openWindow();
+  const ids = { commandId: CommandId.make("command"), messageId: MessageId.make("message") };
+  store(main).setPrompt(chat, "Ship it");
+  await save();
+  main.drafts.holdSentDraft(chat, ids);
+  store(main).clearComposerContent(chat);
+  await save();
+  // No answer from the server: the message is a draft again, in both windows.
+  store(main).setPrompt(chat, "Ship it");
+  main.drafts.settleSentDraft(ids.messageId, "unconfirmed");
+  const own = await openWindow();
+  store(own).setPrompt(chat, "Ship it now");
+  await save();
+  store(own).setPrompt(chat, "Ship it");
+  await save();
+
+  expect(main.drafts.discardDeliveredSentDraft(chat)).toBe(true);
+  expect(prompt(main)).toBeUndefined();
+  expect(prompt(own)).toBeUndefined();
+});
+
+it("keeps what is typed in the front window when the other opens the started chat later", async () => {
+  const main = await openWindow();
+  const own = await openWindow();
+  const draftId = main.drafts.DraftId.make("draft");
+  const project = { environmentId, projectId: ProjectId.make("project") };
+  store(own).setProjectDraftThreadId(project, draftId, { threadId: chat.threadId });
+  store(own).setPrompt(draftId, "While it starts");
+  await save();
+  own.drafts.finalizePromotedDraftThreadByRef(chat);
+  store(own).setPrompt(chat, "While it starts, one more thing");
+  await vi.advanceTimersByTimeAsync(50);
+  main.drafts.finalizePromotedDraftThreadByRef(chat);
+  await save();
+  await save();
+  expect(prompt(own)).toBe("While it starts, one more thing");
+  expect(prompt(main)).toBe("While it starts, one more thing");
 });
 
 it("never replaces words this window has not saved yet", async () => {

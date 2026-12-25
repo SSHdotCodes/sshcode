@@ -13,7 +13,11 @@ const state = vi.hoisted(() => ({
     setGitStatus: vi.fn(),
     isSearchOpen: () => false,
     subscribe: () => () => {},
+    getFocusedPath: (): string | null => state.marked,
   },
+  marked: null as string | null,
+  matches: [] as string[],
+  step: vi.fn(),
   directory: {
     entries: [{ path: "README.md", kind: "file" }],
     ready: true,
@@ -32,7 +36,14 @@ vi.mock("@pierre/trees/react", async () => {
     useFileTreeSelector: () => false,
     useFileTreeSearch: () => {
       const [value, setValue] = useState("");
-      return { value, setValue, close: () => setValue(""), matchingPaths: [] };
+      return {
+        value,
+        setValue,
+        close: () => setValue(""),
+        matchingPaths: state.matches,
+        focusNextMatch: () => state.step(1),
+        focusPreviousMatch: () => state.step(-1),
+      };
     },
   };
 });
@@ -113,5 +124,55 @@ it("waits through debounce and initial fetch before showing no results for the c
     host.remove();
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  }
+});
+
+it("opens the marked result with Enter and moves the mark with the arrows", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const onOpenFile = vi.fn();
+  const press = (key: string) =>
+    act(async () => {
+      host
+        .querySelector("input")!
+        .dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    });
+  state.marked = "README.md";
+  state.matches = ["README.md"];
+  try {
+    await act(async () =>
+      root.render(
+        <FileBrowserPanel
+          environmentId={EnvironmentId.make("local")}
+          cwd="/another-repo"
+          projectName="Project"
+          selectedPath={null}
+          selectedPathRevealId={0}
+          onOpenFile={onOpenFile}
+          workspaceMutationId={null}
+        />,
+      ),
+    );
+    await press("Enter");
+    expect(onOpenFile).not.toHaveBeenCalled();
+    await act(async () => {
+      const input = host.querySelector("input")!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        input,
+        "read",
+      );
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await press("ArrowDown");
+    await press("ArrowUp");
+    expect(state.step.mock.calls).toEqual([[1], [-1]]);
+    await press("Enter");
+    expect(onOpenFile).toHaveBeenCalledExactlyOnceWith("README.md");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
   }
 });

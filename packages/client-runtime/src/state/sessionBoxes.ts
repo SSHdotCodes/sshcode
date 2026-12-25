@@ -4,6 +4,7 @@ import {
   type EnvironmentConnectionPhase,
 } from "../connection/presentation.ts";
 import {
+  cleanSessionTitle,
   siblingWordShare,
   needsYouReason,
   needsYouScore,
@@ -15,13 +16,17 @@ import {
   sessionBoxFaces,
   sessionBoxHue,
   sessionBoxName,
+  sessionBoxTopic,
   type NeedsYouReason,
   type SessionBoxActivity,
   type SessionBoxIconId,
   type SessionBoxTopic,
 } from "@t3tools/shared/sessionBoxes";
 import * as DateTime from "effect/DateTime";
-import type { OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import {
+  SECRET_REQUEST_TURN_ITEM_ID_PREFIX,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts";
 import {
   formatElapsedLabel,
   longRunningStatusForShell,
@@ -287,17 +292,26 @@ export function presentSessionBox(
   const label =
     thread.source.boxName ?? (name.meaningful ? name.label : SESSION_BOX_TOPIC_INFO[topic].name);
   const runtimeStatus = thread.runtime?.status ?? null;
+  // A chat's row lists a request for a key as a question whose id is the key card's.
   const pendingRequest =
     thread.hasPendingApprovals || thread.pendingSubagentRequest === "approval"
       ? ("approval" as const)
-      : thread.hasPendingUserInput || thread.pendingSubagentRequest === "user_input"
-        ? ("user_input" as const)
-        : null;
-  const working = runtimeStatus !== null && ACTIVE_STATUSES.has(runtimeStatus);
+      : thread.hasPendingUserInput &&
+          thread.source.pendingRuntimeRequest?.id.startsWith(SECRET_REQUEST_TURN_ITEM_ID_PREFIX)
+        ? ("secret" as const)
+        : thread.hasPendingUserInput || thread.pendingSubagentRequest === "user_input"
+          ? ("user_input" as const)
+          : null;
+  // A failed try that is followed by another one by itself is still work in progress.
+  const triesAgain = runtimeStatus === "failed" && thread.runtime?.retryAt !== undefined;
+  const working = triesAgain || (runtimeStatus !== null && ACTIVE_STATUSES.has(runtimeStatus));
   const backgroundWaiting = runtimeStatus === "idle";
-  const failed = runtimeStatus === "failed" && thread.runtime?.lastErrorClass !== "usage_limit";
-  const limited = runtimeStatus === "failed" && thread.runtime?.lastErrorClass === "usage_limit";
-  const attention = working ? null : (thread.source.replyAttention ?? null);
+  const failed =
+    runtimeStatus === "failed" && !triesAgain && thread.runtime?.lastErrorClass !== "usage_limit";
+  const limited =
+    runtimeStatus === "failed" && !triesAgain && thread.runtime?.lastErrorClass === "usage_limit";
+  // A reply given while its subagents still run is not the result yet.
+  const attention = working || backgroundWaiting ? null : (thread.source.replyAttention ?? null);
   const completedAt = epoch(thread.latestRun?.completedAt);
   const needsYouInput = {
     pendingRequest,
@@ -419,24 +433,38 @@ export function compareSessionBoxes(
   return (epoch(right.updatedAt) ?? 0) - (epoch(left.updatedAt) ?? 0);
 }
 
-let lastShare: {
+/**
+ * The chat list, the Board and a chat picker show at once, each with its own chats, so each
+ * keeps its answer. With one shared slot they would undo each other's on every update.
+ */
+const REMEMBERED_SURFACES = 4;
+
+/** Newest first; `at` is the entry it replaces, or -1 for one more surface. */
+function rememberSurface<T>(recent: T[], entry: T, at: number): T {
+  recent.splice(at === -1 ? REMEMBERED_SURFACES - 1 : at, 1);
+  recent.unshift(entry);
+  return entry;
+}
+
+const recentShares: Array<{
   readonly titles: readonly string[];
   readonly share: ReadonlyMap<string, number>;
-} | null = null;
+}> = [];
 
 /** `siblingWordShare` for the titles on screen, reused while they don't change. */
 export function sessionBoxSiblingShare(titles: ReadonlyArray<string>): ReadonlyMap<string, number> {
-  if (lastShare && arrayElementsEqual(lastShare.titles, titles)) return lastShare.share;
+  const same = recentShares.findIndex((recent) => arrayElementsEqual(recent.titles, titles));
+  if (same !== -1) return rememberSurface(recentShares, recentShares[same]!, same).share;
   // A chat moving to the top changes no word counts. Preserve the share
   // object so the other rows keep their labels, including duplicate titles.
-  const share =
-    lastShare &&
-    lastShare.titles.length === titles.length &&
-    arrayElementsEqual(lastShare.titles.slice().sort(), titles.slice().sort())
-      ? lastShare.share
-      : siblingWordShare(titles);
-  lastShare = { titles: titles.slice(), share };
-  return share;
+  const sorted = titles.slice().sort();
+  const moved = recentShares.findIndex(
+    (recent) =>
+      recent.titles.length === titles.length &&
+      arrayElementsEqual(recent.titles.slice().sort(), sorted),
+  );
+  const share = moved === -1 ? siblingWordShare(titles) : recentShares[moved]!.share;
+  return rememberSurface(recentShares, { titles: titles.slice(), share }, moved).share;
 }
 
 // Retain only the values that affect the paintings, without retaining shell rows.
@@ -456,7 +484,9 @@ const topicByTitle = new Map<string, SessionBoxTopic>();
 function topicOf(title: string): SessionBoxTopic {
   let topic = topicByTitle.get(title);
   if (topic === undefined) {
-    topic = sessionBoxName(title).topic;
+    // The topic `sessionBoxName` gives it, without shortening the title of every chat there is:
+    // the sidebar asks for all of them before it can draw its first row.
+    topic = sessionBoxTopic(cleanSessionTitle(title));
     topicByTitle.set(title, topic);
   }
   return topic;

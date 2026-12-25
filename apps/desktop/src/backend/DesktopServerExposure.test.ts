@@ -282,7 +282,7 @@ describe("DesktopServerExposure", () => {
         assert.strictEqual(modeError.cause.cause, diskFailure);
         assert.equal(
           modeError.message,
-          "Failed to persist desktop server exposure mode network-accessible.",
+          "The change was not saved. Check that the disk is not full, then try again.",
         );
         assert.notInclude(modeError.message, diskFailure.message);
 
@@ -299,7 +299,7 @@ describe("DesktopServerExposure", () => {
         assert.strictEqual(tailscaleError.cause.cause, diskFailure);
         assert.equal(
           tailscaleError.message,
-          "Failed to persist desktop Tailscale Serve settings (enabled: true, port: 8443).",
+          "The Tailscale setting was not saved. Check that the disk is not full, then try again.",
         );
         assert.notInclude(tailscaleError.message, diskFailure.message);
       }),
@@ -467,6 +467,49 @@ describe("DesktopServerExposure", () => {
       },
     ),
   );
+
+  it.effect("shows the address the computer has now after it moved to another network", () => {
+    const interfaces: Record<string, DesktopNetworkInterfaces.NetworkInterfaces[string]> = {
+      ...lanNetworkInterfaces,
+    };
+    return withHarness(
+      interfaces,
+      Effect.gen(function* () {
+        const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
+        yield* serverExposure.configureFromSettings({ port: 4173 });
+        yield* serverExposure.setMode("network-accessible");
+        const shown = Effect.gen(function* () {
+          const { mode, endpointUrl } = yield* serverExposure.getState;
+          const lan = (yield* serverExposure.getAdvertisedEndpoints).find(
+            (endpoint) => endpoint.reachability === "lan",
+          );
+          return { mode, endpointUrl, lan: lan?.httpBaseUrl };
+        });
+        assert.deepEqual(yield* shown, {
+          mode: "network-accessible",
+          endpointUrl: "http://192.168.1.20:4173",
+          lan: "http://192.168.1.20:4173/",
+        });
+        const backend = yield* serverExposure.backendConfig;
+
+        interfaces.en0 = [{ address: "10.0.0.7", family: "IPv4", internal: false }];
+        assert.deepEqual(yield* shown, {
+          mode: "network-accessible",
+          endpointUrl: "http://10.0.0.7:4173",
+          lan: "http://10.0.0.7:4173/",
+        });
+
+        interfaces.en0 = [];
+        assert.deepEqual(yield* shown, {
+          mode: "network-accessible",
+          endpointUrl: null,
+          lan: undefined,
+        });
+        // What the server listens on is none of this.
+        assert.deepEqual(yield* serverExposure.backendConfig, backend);
+      }),
+    );
+  });
 
   it.effect("advertises loopback, LAN, and configured manual endpoints from runtime state", () =>
     withHarness(

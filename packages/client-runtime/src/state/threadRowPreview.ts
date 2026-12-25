@@ -1,4 +1,5 @@
 import type { NeedsYouItem, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
+import { linksAsWords } from "@t3tools/shared/messagePreview";
 
 /** Overview and the list share one read per computer. Never use a previous card,
  * a sibling's question or command/secret text while that read is catching up. */
@@ -13,9 +14,7 @@ export function pendingQuestionLine(
       item.kind === "question" && item.threadId === threadId && item.requestId === requestId,
   )?.questions?.[0]?.question;
   if (!question) return null;
-  const words = question
-    .slice(0, 2048)
-    .replace(/\[([^\]]+)\]\([^)]*\)/gu, "$1")
+  const words = linksAsWords(question.slice(0, 2048))
     .replace(/(\*\*|__|`)/gu, "")
     .replace(/\s+/gu, " ")
     .trim();

@@ -103,10 +103,15 @@ function plans(entries: Readonly<Record<string, PlanInput>>) {
   ]);
 }
 
-async function render() {
+async function render(needsYou = { here: 0, elsewhere: 0 }) {
   await act(async () => {
     renderer = create(
-      <SidebarStatusDock needsYouCount={0} needsYouActive={false} onToggleNeedsYou={() => {}} />,
+      <SidebarStatusDock
+        needsYouCount={needsYou.here}
+        needsYouElsewhere={needsYou.elsewhere}
+        needsYouActive={false}
+        onToggleNeedsYou={() => {}}
+      />,
     );
   });
   const planButtons = renderer!.root.findAll(
@@ -150,6 +155,14 @@ it("draws rings and their count unless bars are chosen", async () => {
   // Eight places: seven rings and the count of the rest.
   expect(names).toHaveLength(8);
   expect(names.at(-1)).toMatch(/^3 more plans/);
+});
+
+it("opens the limits from the count of the rest, whichever tab Usage shows", async () => {
+  plans(many);
+  const { buttons } = await render();
+  await act(async () => buttons.at(-1)!.props.onClick());
+  expect(state.focusPlan).toHaveBeenCalledExactlyOnceWith(null);
+  expect(state.navigate).toHaveBeenCalledWith({ to: "/usage" });
 });
 
 it("draws every chosen plan as a bar, in the rings' order and without a count", async () => {
@@ -215,3 +228,20 @@ it("opens the plan's limits from its bar", async () => {
   expect(state.focusPlan).toHaveBeenCalledWith("claudeAgent:mac:spare");
   expect(state.navigate).toHaveBeenCalledWith({ to: "/usage" });
 });
+
+it.each([
+  [0, 0, "Nothing needs you"],
+  [1, 0, "1 chat needs you"],
+  [0, 1, "Nothing here needs you, but 1 other chat does"],
+  [0, 3, "Nothing here needs you, but 3 other chats do"],
+  [2, 3, "2 chats need you here, and 3 elsewhere"],
+])(
+  "the bell says what needs you with %i chats here and %i elsewhere",
+  async (here, elsewhere, text) => {
+    await render({ here, elsewhere });
+    const bell = renderer!.root.findAll(
+      (node) => node.type === "button" && node.props["aria-pressed"] !== undefined,
+    );
+    expect(bell.map((node) => node.props["aria-label"])).toEqual([text]);
+  },
+);

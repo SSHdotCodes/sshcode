@@ -1,5 +1,7 @@
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import type {
@@ -251,6 +253,21 @@ function trimmed(value: string | null | undefined): string | null {
   return text.length > 0 ? text : null;
 }
 
+/**
+ * GitLab writes a commit's time in its author's zone, and on a server that has a zone set, every
+ * other time in that one. Lists and timelines sort times as text, so all of them become UTC.
+ */
+function toIsoUtc(value: string): string {
+  return value.endsWith("Z")
+    ? value
+    : Option.match(DateTime.make(value), { onNone: () => value, onSome: DateTime.formatIso });
+}
+
+function isoUtcOrNull(value: string | null | undefined): string | null {
+  const text = trimmed(value);
+  return text === null ? null : toIsoUtc(text);
+}
+
 function toActor(raw: Schema.Schema.Type<typeof RawUserSchema> | null | undefined) {
   const login = trimmed(raw?.username);
   return login === null
@@ -357,8 +374,8 @@ function toListItem(
     mergeability: toMergeability(raw),
     additions: 0,
     deletions: 0,
-    createdAt: raw.created_at,
-    updatedAt: raw.updated_at,
+    createdAt: toIsoUtc(raw.created_at),
+    updatedAt: toIsoUtc(raw.updated_at),
     reviewRequestLogins: (raw.reviewers ?? []).flatMap((reviewer) => {
       const login = trimmed(reviewer.username);
       return login === null ? [] : [login];
@@ -378,8 +395,8 @@ function toDetail(raw: Schema.Schema.Type<typeof RawMergeRequestSchema>): GitLab
     ...listItem,
     body: raw.description ?? "",
     changedFiles: toChangedFiles(raw.changes_count),
-    mergedAt: trimmed(raw.merged_at),
-    closedAt: trimmed(raw.closed_at),
+    mergedAt: isoUtcOrNull(raw.merged_at),
+    closedAt: isoUtcOrNull(raw.closed_at),
     // Built from the reviewers themselves rather than from their logins, so the avatars survive.
     reviewers: (raw.reviewers ?? []).flatMap((reviewer) => {
       const actor = toActor(reviewer);
@@ -582,7 +599,7 @@ export function decodeDiscussionsJson(
         id: String(note.id),
         author: toActor(note.author),
         body: note.body ?? "",
-        createdAt: note.created_at,
+        createdAt: toIsoUtc(note.created_at),
         url: null,
       })),
     });
@@ -625,7 +642,7 @@ export function decodeNotesJson(
       kind: isDiffNote ? "review-comment" : "issue-comment",
       author: toActor(value.author),
       body,
-      createdAt: value.created_at,
+      createdAt: toIsoUtc(value.created_at),
       url: null,
       path: trimmed(value.position?.new_path) ?? trimmed(value.position?.old_path),
       reviewState: null,
@@ -645,7 +662,8 @@ export function decodeCommitsJson(
   for (const entry of decoded.success) {
     const commit = decodeCommitEntry(entry);
     if (Exit.isFailure(commit)) continue;
-    const committedDate = trimmed(commit.value.committed_date) ?? trimmed(commit.value.created_at);
+    const committedDate =
+      isoUtcOrNull(commit.value.committed_date) ?? isoUtcOrNull(commit.value.created_at);
     if (committedDate === null) continue;
     commits.push({
       oid: commit.value.id,
@@ -924,6 +942,25 @@ export function decodeAwardEmojiJson(
   });
 }
 
+const decodeMissingProject = decodeJsonResult(
+  Schema.Struct({ data: Schema.Struct({ project: Schema.Null }) }),
+);
+
+/** Whether a GraphQL answer found no project under the path it was asked for. */
+export function answersWithoutProject(raw: string): boolean {
+  return Result.isSuccess(decodeMissingProject(raw));
+}
+
+const decodeProjectFullPath = decodeJsonResult(
+  Schema.Struct({ path_with_namespace: Schema.String }),
+);
+
+/** The path a project has now, or null for an answer that does not say. */
+export function decodeProjectFullPathJson(raw: string): string | null {
+  const decoded = decodeProjectFullPath(raw);
+  return Result.isSuccess(decoded) ? trimmed(decoded.success.path_with_namespace) : null;
+}
+
 const RawAwardSchema = Schema.Struct({
   id: Schema.Int,
   name: Schema.optional(Schema.NullOr(Schema.String)),
@@ -935,17 +972,19 @@ const RawAwardSchema = Schema.Struct({
 const decodeAward = Schema.decodeUnknownExit(RawAwardSchema);
 
 /**
- * The reader's own award of one name on a subject, which is what taking a reaction back is
- * addressed by: GitLab deletes an award by its id and has no way to name one by its emoji.
+ * The reader's own award of one name on a page of a subject's awards, which is what taking a
+ * reaction back is addressed by: GitLab deletes an award by its id and has no way to name one by
+ * its emoji. `rawCount` tells a full page, after which there may be more, from the last one.
  */
 export function decodeOwnAwardIdJson(
   raw: string,
   input: { readonly content: PullRequestReactionContent; readonly viewer: string },
-): Result.Result<number | null, DecodeFailure> {
+): Result.Result<{ readonly id: number | null; readonly rawCount: number }, DecodeFailure> {
   const decoded = decodeUnknownList(raw);
   if (!Result.isSuccess(decoded)) {
     return Result.fail(decoded.failure);
   }
+  const rawCount = decoded.success.length;
   const name = gitLabAwardName(input.content);
   for (const entry of decoded.success) {
     const award = decodeAward(entry);
@@ -953,9 +992,9 @@ export function decodeOwnAwardIdJson(
     const value = award.value;
     if (trimmed(value.name)?.toLowerCase() !== name) continue;
     if (trimmed(value.user?.username) !== input.viewer) continue;
-    return Result.succeed(value.id);
+    return Result.succeed({ id: value.id, rawCount });
   }
-  return Result.succeed(null);
+  return Result.succeed({ id: null, rawCount });
 }
 
 /**

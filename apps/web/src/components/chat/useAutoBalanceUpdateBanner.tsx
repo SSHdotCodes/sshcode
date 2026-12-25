@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
 import { serverUpdateUnavailable } from "@t3tools/shared/cliRelease";
@@ -41,6 +42,7 @@ export function useAutoBalanceUpdateBanner(
       ),
     [environments],
   );
+  const privateLabel = usePrivacyLabel();
   const states = useAtomValue(statesAtom);
   const [dismissedNotices, setDismissedNotices] = useState<ReadonlySet<string | ServerUpdateState>>(
     () => new Set(),
@@ -63,7 +65,7 @@ export function useAutoBalanceUpdateBanner(
     return [
       {
         environmentId: environment.environmentId,
-        serverLabel: environment.label,
+        serverLabel: privateLabel("Computer", environment.environmentId, environment.label),
         selfUpdate,
         installation: environment.serverConfig?.environment.capabilities.serverInstallation,
         desktopAppUpdate,
@@ -141,7 +143,7 @@ export function useAutoBalanceUpdateBanner(
           variant="ghost"
           label={
             failed > 0
-              ? "Retry"
+              ? "Try again"
               : targets.length === machines.length
                 ? "Update all"
                 : `Update ${targets.length} ${targets.length === 1 ? "machine" : "machines"}`

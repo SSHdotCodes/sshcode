@@ -14,16 +14,20 @@ import type { PersistedSavedEnvironmentRecord } from "@t3tools/contracts";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Base64 from "effect/encoding/Base64";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import * as ElectronSafeStorage from "../electron/ElectronSafeStorage.ts";
 import * as DesktopSavedEnvironments from "../settings/DesktopSavedEnvironments.ts";
+import { SettingsRepairs } from "../settings/settingsFile.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 
 const EncryptedConnectionCatalogDocument = Schema.Struct({
@@ -48,6 +52,7 @@ const encodeRuntimeConnectionCatalogDocumentJson = Schema.encodeEffect(
 
 const DesktopConnectionCatalogStoreWriteOperation = Schema.Literals([
   "create-temporary-file-name",
+  "keep-unreadable-file",
   "encode-document",
   "create-directory",
   "write-temporary-file",
@@ -76,7 +81,7 @@ export class DesktopConnectionCatalogStoreWriteError extends Schema.TaggedError<
   },
 ) {
   override get message(): string {
-    return `Desktop connection catalog write failed during ${this.operation} at ${this.path}.`;
+    return "The list of your computers could not be saved. Check that the disk is not full, then try again.";
   }
 }
 
@@ -89,7 +94,7 @@ export class DesktopConnectionCatalogStoreDecodeError extends Schema.TaggedError
   },
 ) {
   override get message(): string {
-    return `Failed to decode ${this.resource} for the desktop connection catalog at ${this.catalogPath}.`;
+    return "The list of your computers could not be read. Quit SSHCode and open it again.";
   }
 }
 
@@ -101,7 +106,7 @@ export class DesktopConnectionCatalogStoreReadError extends Schema.TaggedError<D
   },
 ) {
   override get message(): string {
-    return `Failed to read the desktop connection catalog at ${this.catalogPath}.`;
+    return "The list of your computers could not be read. Quit SSHCode and open it again.";
   }
 }
 
@@ -113,7 +118,7 @@ export class DesktopConnectionCatalogStoreDocumentDecodeError extends Schema.Tag
   },
 ) {
   override get message(): string {
-    return `Failed to decode the desktop connection catalog document at ${this.catalogPath}.`;
+    return "The list of your computers could not be read. Quit SSHCode and open it again.";
   }
 }
 
@@ -142,7 +147,7 @@ export class DesktopConnectionCatalogStoreProtectionError extends Schema.TaggedE
   },
 ) {
   override get message(): string {
-    return `Desktop connection catalog protection failed during ${this.operation} at ${this.catalogPath}.`;
+    return "The list of your computers is locked with a key of this computer, and the key did not answer. Unlock your keychain, then try again.";
   }
 }
 
@@ -157,6 +162,15 @@ export class DesktopConnectionCatalogStore extends Context.Service<
       | DesktopConnectionCatalogStoreMigrationError
       | DesktopConnectionCatalogStoreProtectionError
     >;
+    /**
+     * The catalog for a window. One that cannot be read counts as empty there, and the user is told
+     * once: failing would leave the window without this computer's own chats too.
+     */
+    readonly getForWindow: Effect.Effect<
+      Option.Option<string>,
+      DesktopConnectionCatalogStoreMigrationError
+    >;
+    /** Replaces the catalog. A file that cannot be read is kept beside it first. */
     readonly set: (
       catalog: string,
     ) => Effect.Effect<
@@ -401,6 +415,11 @@ export const make = Effect.gen(function* () {
 
   const writeCatalog = Effect.fn("desktop.connectionCatalogStore.writeCatalog")(function* (
     catalog: string,
+    /** Runs once the new list is encrypted, and gives back what undoes it if the write fails. */
+    beforeWrite: Effect.Effect<
+      Effect.Effect<void>,
+      DesktopConnectionCatalogStoreWriteError
+    > = Effect.succeed(Effect.void),
   ) {
     const encryptedCatalog = Base64.encode(
       yield* safeStorage.encryptString(catalog).pipe(
@@ -424,13 +443,14 @@ export const make = Effect.gen(function* () {
           }),
       ),
     )).replace(/-/g, "");
+    const undo = yield* beforeWrite;
     yield* writeDocument({
       fileSystem,
       path,
       catalogPath,
       document: { version: 1, encryptedCatalog },
       suffix,
-    });
+    }).pipe(Effect.onError(() => undo));
   });
 
   const migrateLegacyCatalog = Effect.gen(function* () {
@@ -474,38 +494,115 @@ export const make = Effect.gen(function* () {
     return Option.some(encoded);
   });
 
-  return DesktopConnectionCatalogStore.of({
-    get: Effect.gen(function* () {
-      const document = yield* readDocument(fileSystem, catalogPath);
-      if (Option.isNone(document)) {
-        return yield* migrateLegacyCatalog;
-      }
-      if (!(yield* encryptionAvailable)) {
-        return Option.none<string>();
-      }
-      const decrypted = yield* decodeSecretBytes(catalogPath, document.value.encryptedCatalog).pipe(
-        Effect.flatMap((encryptedCatalog) =>
-          safeStorage.decryptString(encryptedCatalog).pipe(
-            Effect.mapError(
-              (cause) =>
-                new DesktopConnectionCatalogStoreProtectionError({
-                  operation: "decrypt-catalog",
-                  catalogPath,
-                  cause,
-                }),
-            ),
+  const decryptDocument = (document: EncryptedConnectionCatalogDocument) =>
+    decodeSecretBytes(catalogPath, document.encryptedCatalog).pipe(
+      Effect.flatMap((encryptedCatalog) =>
+        safeStorage.decryptString(encryptedCatalog).pipe(
+          Effect.mapError(
+            (cause) =>
+              new DesktopConnectionCatalogStoreProtectionError({
+                operation: "decrypt-catalog",
+                catalogPath,
+                cause,
+              }),
           ),
         ),
-      );
-      return Option.some(decrypted);
-    }).pipe(Effect.withSpan("desktop.connectionCatalogStore.get")),
+      ),
+    );
+
+  const get = Effect.gen(function* () {
+    const document = yield* readDocument(fileSystem, catalogPath);
+    if (Option.isNone(document)) {
+      return yield* migrateLegacyCatalog;
+    }
+    if (!(yield* encryptionAvailable)) {
+      return Option.none<string>();
+    }
+    return Option.some(yield* decryptDocument(document.value));
+  }).pipe(Effect.withSpan("desktop.connectionCatalogStore.get"));
+
+  let toldUnreadable = false;
+  // A window went without the list in the file, so what it saves next knows nothing of that list.
+  let windowLacksFile = false;
+  const treatAsEmpty = Effect.fnUntraced(function* (error: { readonly message: string }) {
+    windowLacksFile = true;
+    yield* Effect.logWarning("Could not read the desktop connection catalog.", {
+      catalogPath,
+      error,
+    });
+    if (!toldUnreadable) {
+      toldUnreadable = true;
+      yield* Ref.update(yield* SettingsRepairs, (repairs) => [
+        ...repairs,
+        `Your other computers are missing, because the file with their list can't be read. It is kept: ${catalogPath}.`,
+      ]);
+    }
+    return Option.none<string>();
+  });
+
+  // The keychain can be refused now and allowed later, which reads as an empty list, not an error.
+  const getOrRefused = Effect.gen(function* () {
+    const catalog = yield* get;
+    if (
+      Option.isNone(catalog) &&
+      (yield* fileSystem.exists(catalogPath).pipe(Effect.orElseSucceed(() => true)))
+    ) {
+      return yield* treatAsEmpty(new Error("Secure storage is not available."));
+    }
+    return catalog;
+  });
+
+  // A second name for the file, so the list stays in place until the new one has replaced it.
+  const keepUnreadableFile = Effect.gen(function* () {
+    const file = yield* readDocument(fileSystem, catalogPath).pipe(
+      Effect.flatMap(
+        Option.match({
+          onNone: () => Effect.succeed("missing" as const),
+          onSome: (document) => Effect.as(decryptDocument(document), "readable" as const),
+        }),
+      ),
+      Effect.orElseSucceed(() => "unreadable" as const),
+    );
+    if (file === "missing" || (file === "readable" && !windowLacksFile)) return Effect.void;
+    const time = DateTime.formatIso(yield* DateTime.now).replace(/[:.]/g, "-");
+    return yield* Effect.gen(function* () {
+      const id = (yield* crypto.randomUUIDv4()).slice(0, 8);
+      const kept = path.join(environment.stateDir, `connection-catalog.damaged-${time}-${id}.json`);
+      yield* fileSystem
+        .link(catalogPath, kept)
+        .pipe(Effect.catch(() => fileSystem.copyFile(catalogPath, kept)));
+      return fileSystem.remove(kept, { force: true }).pipe(Effect.ignore);
+    }).pipe(
+      Effect.mapError(
+        (cause) =>
+          new DesktopConnectionCatalogStoreWriteError({
+            operation: "keep-unreadable-file",
+            path: catalogPath,
+            cause,
+          }),
+      ),
+    );
+  });
+  const saving = yield* Semaphore.make(1);
+
+  return DesktopConnectionCatalogStore.of({
+    get,
+    getForWindow: getOrRefused.pipe(
+      Effect.catchTags({
+        DesktopConnectionCatalogStoreReadError: treatAsEmpty,
+        DesktopConnectionCatalogStoreDocumentDecodeError: treatAsEmpty,
+        DesktopConnectionCatalogStoreDecodeError: treatAsEmpty,
+        DesktopConnectionCatalogStoreProtectionError: treatAsEmpty,
+      }),
+    ),
     set: Effect.fn("desktop.connectionCatalogStore.set")(function* (catalog) {
       if (!(yield* encryptionAvailable)) {
         return false;
       }
-      yield* writeCatalog(catalog);
+      yield* writeCatalog(catalog, keepUnreadableFile);
+      windowLacksFile = false;
       return true;
-    }),
+    }, saving.withPermits(1)),
     clear: fileSystem.remove(catalogPath, { force: true }).pipe(
       Effect.catch((error) =>
         Effect.logWarning("Could not clear the desktop connection catalog.", {

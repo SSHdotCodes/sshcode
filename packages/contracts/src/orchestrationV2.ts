@@ -20,6 +20,7 @@ import * as SchemaGetter from "effect/SchemaGetter";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import {
+  StoredWord,
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
@@ -449,6 +450,8 @@ export type AutoModelRoute = typeof AutoModelRoute.Type;
 export const AutoModelWhy = Schema.Struct({
   /** The kind of work in plain words that follow "for", such as "design work". */
   work: Schema.optional(TrimmedNonEmptyString),
+  /** The router's own name for that work, kept with the result so it learns about the right kind. */
+  domain: Schema.optional(TrimmedNonEmptyString),
   /** `preference`, `results`, `room` or `trial`. A client shows nothing for one it does not know. */
   because: Schema.optional(TrimmedNonEmptyString),
   /** The next best models, best first, at most three. */
@@ -475,6 +478,8 @@ export const ThreadAutoModel = Schema.Struct({
   ),
 });
 export type ThreadAutoModel = typeof ThreadAutoModel.Type;
+
+const SettledOverride = Schema.NullOr(Schema.Literals(["settled", "active"]));
 
 export const OrchestrationV2AppThread = Schema.Struct({
   appearance: Schema.optional(ThreadAppearance),
@@ -560,9 +565,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   createdAt: Schema.DateTimeUtc,
   updatedAt: Schema.DateTimeUtc,
   archivedAt: Schema.NullOr(Schema.DateTimeUtc),
-  settledOverride: Schema.NullOr(Schema.Literals(["settled", "active"])).pipe(
-    Schema.withDecodingDefault(Effect.succeed(null)),
-  ),
+  settledOverride: SettledOverride.pipe(Schema.withDecodingDefault(Effect.succeed(null))),
   settledAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
@@ -638,6 +641,21 @@ export const OrchestrationV2RunStatus = Schema.Literals([
   "rolled_back",
 ]);
 export type OrchestrationV2RunStatus = typeof OrchestrationV2RunStatus.Type;
+
+/** The parent of each thread that is a subagent of a chat on the same computer. */
+export function subagentParents(
+  threads: ReadonlyArray<Pick<OrchestrationV2AppThread, "id" | "lineage">>,
+): Record<string, ThreadId> {
+  return Object.fromEntries(
+    threads.flatMap(({ id, lineage }) =>
+      lineage.relationshipToParent === "subagent" &&
+      lineage.parentThreadId !== null &&
+      lineage.parentEnvironmentId === undefined
+        ? [[id, lineage.parentThreadId]]
+        : [],
+    ),
+  );
+}
 
 export function isTerminalRunStatus(status: OrchestrationV2RunStatus) {
   return (
@@ -760,7 +778,7 @@ export type OrchestrationV2AutomaticProviderRetry =
   typeof OrchestrationV2AutomaticProviderRetry.Type;
 
 export const OrchestrationV2Run = Schema.Struct({
-  /** Storage maintenance cancels execution while preserving the queued input in history. */
+  /** The run was cancelled by storage maintenance or a restart; its queued input stays in history. */
   retainQueuedMessage: Schema.optionalKey(Schema.Literal(true)),
   id: RunId,
   threadId: ThreadId,
@@ -1972,8 +1990,9 @@ export class OrchestrationV2CheckpointUnavailableError extends Schema.TaggedErro
     target: Schema.String,
   },
 ) {
+  /** Shown to the person as it is; the fields name the thread and the target for logs. */
   override get message(): string {
-    return `Rollback target ${this.target} is unavailable for thread ${this.threadId}.`;
+    return "There is no saved point to go back to here. Nothing was changed.";
   }
 }
 
@@ -2032,6 +2051,9 @@ export const GoogleAccountVerificationUrl = TrimmedNonEmptyString.check(
   ),
 );
 
+/** The code of a row that only says a program is waited for. Nothing has failed. */
+export const PROVIDER_WAIT_CODE = "provider_wait";
+
 /**
  * Transport-safe failure information suitable for persistence and display.
  * Producers must redact credentials before constructing this value. The
@@ -2069,10 +2091,6 @@ export const OrchestrationV2ProviderRetry = Schema.Struct({
   retryDelayMs: Schema.NullOr(NonNegativeInt),
 });
 export type OrchestrationV2ProviderRetry = typeof OrchestrationV2ProviderRetry.Type;
-
-export const OrchestrationV2ProviderThreadDisposition = Schema.Literals(["reusable", "broken"]);
-export type OrchestrationV2ProviderThreadDisposition =
-  typeof OrchestrationV2ProviderThreadDisposition.Type;
 
 export const OrchestrationV2UserMessageInputIntent = Schema.Literals([
   "turn_start",
@@ -2180,6 +2198,8 @@ export const ASSISTANT_TURN_FRAMING_NOTICE_PREFIX = "assistant-turn-framing:";
 export const AGENT_MODEL_NOTICE_PREFIX = "agent-model:";
 /** Notices of subagents moving between chats; they sit after the chat's latest turn. */
 export const SUBAGENTS_MOVED_NOTICE_PREFIX = "subagents-moved:";
+/** What a move did not do: the chat stayed here, or a schedule could not come along. */
+export const MOVE_NOTICE_PREFIX = "move-notice:";
 /** Asks whether to pause a schedule that keeps finding nothing; see `ScheduledTask.pauseQuestion`. */
 export const SCHEDULE_PAUSE_NOTICE_PREFIX = "schedule-pause:";
 
@@ -2491,21 +2511,6 @@ export const OrchestrationV2ProjectedTurnItem = Schema.Struct({
   item: OrchestrationV2TurnItem,
 });
 export type OrchestrationV2ProjectedTurnItem = typeof OrchestrationV2ProjectedTurnItem.Type;
-
-export const OrchestrationV2RawProviderEvent = Schema.Struct({
-  id: RawEventId,
-  driver: ProviderDriverKind,
-  providerInstanceId: ProviderInstanceId,
-  providerSessionId: ProviderSessionId,
-  sequence: PositiveInt,
-  direction: Schema.Literals(["incoming", "outgoing"]),
-  messageKind: Schema.Literals(["request", "response", "notification", "error"]),
-  method: Schema.NullOr(TrimmedNonEmptyString),
-  jsonRpcId: Schema.NullOr(Schema.Union([Schema.String, Schema.Number])),
-  payload: Schema.Unknown,
-  observedAt: Schema.DateTimeUtc,
-});
-export type OrchestrationV2RawProviderEvent = typeof OrchestrationV2RawProviderEvent.Type;
 
 const OrchestrationV2EventBase = Schema.Struct({
   id: EventId,
@@ -2819,6 +2824,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   lastError: Schema.optional(Schema.NullOr(Schema.String)),
   lastErrorClass: Schema.optional(Schema.NullOr(OrchestrationV2ProviderFailureClass)),
   usageLimitResetAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  /** The failed latest run is tried again by itself then, so it does not need the user yet. */
+  providerRetryAt: Schema.optionalKey(IsoDateTime),
   pendingRuntimeRequest: Schema.NullOr(OrchestrationV2PendingRuntimeRequestSummary),
   latestVisibleMessage: Schema.NullOr(OrchestrationV2LatestVisibleMessageSummary),
   /** Bounded excerpt for independent agent-created chat cards; never a message body. */
@@ -3066,6 +3073,8 @@ export const OrchestrationV2ShellStreamItem = Schema.Union([
     sequence: NonNegativeInt,
     location: Schema.Literals(["active", "archive"]),
     threadId: ThreadId,
+    /** The chat is gone for good, not archived. Older servers leave this out. */
+    deleted: Schema.optional(Schema.Boolean),
   }),
 ]);
 export type OrchestrationV2ShellStreamItem = typeof OrchestrationV2ShellStreamItem.Type;
@@ -3083,8 +3092,22 @@ export const ThreadPinnedMessageJson = ThreadPinnedMessage.mapFields((fields) =>
   pinnedAt: Schema.DateTimeUtcFromString,
 }));
 
+/** The whole chat list is read from these, so one chat's new word must not cost all of them. */
 export const OrchestrationV2AppThreadJson = OrchestrationV2AppThread.mapFields((fields) => ({
   ...fields,
+  createdBy: StoredWord(fields.createdBy, "system"),
+  creationSource: StoredWord(fields.creationSource, "server"),
+  // The strictest ones: the unknown mode may allow less than the others.
+  runtimeMode: StoredWord(fields.runtimeMode, "approval-required"),
+  interactionMode: StoredWord(fields.interactionMode, "plan"),
+  // A chat of its own that nothing hides.
+  lineage: OrchestrationV2AppThreadLineage.mapFields((lineage) => ({
+    ...lineage,
+    relationshipToParent: StoredWord(lineage.relationshipToParent, null),
+  })),
+  settledOverride: StoredWord(SettledOverride, null).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
   pinnedMessages: Schema.optional(Schema.Array(ThreadPinnedMessageJson)),
   agentSelectionAt: Schema.optional(Schema.DateTimeUtcFromString),
   createdAt: Schema.DateTimeUtcFromString,
@@ -3596,14 +3619,6 @@ const OrchestrationV2JsonEventBaseFields = {
   occurredAt: Schema.DateTimeUtcFromString,
 } as const;
 
-export const OrchestrationV2RawProviderEventJson = OrchestrationV2RawProviderEvent.mapFields(
-  (fields) => ({
-    ...fields,
-    observedAt: Schema.DateTimeUtcFromString,
-  }),
-);
-export type OrchestrationV2RawProviderEventJson = typeof OrchestrationV2RawProviderEventJson.Type;
-
 export const OrchestrationV2DomainEventJson = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2JsonEventBaseFields,
@@ -3752,13 +3767,6 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
 ]);
 export type OrchestrationV2DomainEventJson = typeof OrchestrationV2DomainEventJson.Type;
 
-export const OrchestrationV2StoredEventJson = Schema.Struct({
-  sequence: NonNegativeInt,
-  commandId: Schema.NullOr(CommandId),
-  event: OrchestrationV2DomainEventJson,
-});
-export type OrchestrationV2StoredEventJson = typeof OrchestrationV2StoredEventJson.Type;
-
 export const OrchestrationV2MessageDispatchCommand = Schema.Struct({
   type: Schema.Literal("message.dispatch"),
   notification: Schema.optional(OrchestrationV2Notification),
@@ -3872,6 +3880,8 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     settledAt: Schema.optional(Schema.DateTimeUtc),
+    /** Set when an agent's settle of its own thread lands after that run: a waiting run keeps it. */
+    afterRunId: Schema.optional(RunId),
   }),
   /**
    * Server-internal settlement (#8600): dispatched by the settlement sweep,
@@ -4026,6 +4036,8 @@ export const OrchestrationV2Command = Schema.Union([
     link: Schema.optional(
       Schema.Struct({ url: TrimmedNonEmptyString, source: ThreadPullRequestLinkSource }),
     ),
+    /** A watch that settling or archiving ended goes on from here: the agent is told nothing twice. */
+    resume: Schema.optional(ThreadPullRequestWatch),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.pull-request.sync"),
@@ -4189,6 +4201,14 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("thread.user-input.dismiss"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    requestId: RuntimeRequestId,
+  }),
+  // The user is working on the question: its wait for an answer starts over. Only sent to
+  // servers with the `questionKeepOpen` capability.
+  Schema.Struct({
+    type: Schema.Literal("thread.user-input.keep-open"),
     commandId: CommandId,
     threadId: ThreadId,
     requestId: RuntimeRequestId,
@@ -4370,6 +4390,11 @@ const OrchestrationV2InternalCommand = Schema.Union([
     threadId: ThreadId,
     requestId: CommandId,
     message: TrimmedNonEmptyString,
+    /**
+     * Set when a restart cut the rewind off. True when some files may be restored: the chat
+     * then keeps the message on its last turn, for whoever opens it later.
+     */
+    filesUncertain: Schema.optional(Schema.Boolean),
   }),
   /**
    * Follows a Stop once its provider returned: background work the settled
@@ -4751,6 +4776,11 @@ export const OrchestrationV2GetThreadFamilyInput = Schema.Union([
      * Servers that predate it answer with the whole family.
      */
     newest: Schema.optionalKey(Schema.Literal(true)),
+    /**
+     * Only this chat's own records of its finished subagents, in `finishedSubagents`. No rows.
+     * Servers that predate it answer with the whole family.
+     */
+    finished: Schema.optionalKey(Schema.Literal(true)),
   }),
   // For pickers that can target any child, requested only when opened.
   Schema.Struct({
@@ -4782,6 +4812,10 @@ export const OrchestrationV2ThreadFamily = Schema.Struct({
   threads: Schema.Array(OrchestrationV2ThreadShell),
   /** Finished subagents of the chat whose rows a `newest` answer left out. */
   olderFinishedIds: Schema.optionalKey(Schema.Array(ThreadId)),
+  /** With a `newest` answer: the chat's finished subagents on another computer, which has their rows. */
+  remoteFinishedIds: Schema.optionalKey(Schema.Array(ThreadId)),
+  /** The answer to `finished`: one record per subagent that has a chat, its texts cut to a line. */
+  finishedSubagents: Schema.optionalKey(Schema.Array(OrchestrationV2Subagent)),
   /** The answer to `ranSince`. */
   runs: Schema.optionalKey(Schema.Array(OrchestrationV2SubagentRun)),
 });
@@ -4789,6 +4823,8 @@ export type OrchestrationV2ThreadFamily = typeof OrchestrationV2ThreadFamily.Typ
 
 export const OrchestrationV2GetWorktreeThreadIdsInput = Schema.Struct({
   worktreePath: TrimmedNonEmptyString,
+  /** Asks for `looseCommits` too, which takes a Git command. */
+  countLooseCommits: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2GetWorktreeThreadIdsInput =
   typeof OrchestrationV2GetWorktreeThreadIdsInput.Type;
@@ -4796,6 +4832,10 @@ export type OrchestrationV2GetWorktreeThreadIdsInput =
 /** Active and archived threads on a worktree path, including subagent children a shell may leave out. */
 export const OrchestrationV2WorktreeThreadIds = Schema.Struct({
   threadIds: Schema.Array(ThreadId),
+  /** The parent of each of them that is a subagent. Deleting a chat deletes its subagents. */
+  subagentParents: Schema.optionalKey(Schema.Record(Schema.String, ThreadId)),
+  /** Commits checked out there that are on no branch, tag or remote: they go with the worktree. */
+  looseCommits: Schema.optionalKey(NonNegativeInt),
 });
 export type OrchestrationV2WorktreeThreadIds = typeof OrchestrationV2WorktreeThreadIds.Type;
 
@@ -4892,6 +4932,11 @@ export const OrchestrationV2ThreadHistoryPage = withRecordIdTable(
         item: ForwardCompatibleUnion(OrchestrationV2TurnItem.members, "type"),
       })),
     ),
+    /**
+     * The checkpoints of the page's own turns, which list the files each one changed. Left out
+     * for a turn that changed too many to send.
+     */
+    checkpoints: Schema.optionalKey(Schema.Array(OrchestrationV2Checkpoint)),
     nextCursor: Schema.NullOr(TrimmedNonEmptyString),
     hasMoreHistory: Schema.Boolean,
     idTable: IdTableMarker,
@@ -5127,11 +5172,11 @@ export class OrchestrationV2StopWorkflowError extends Schema.TaggedError<Orchest
       case "not-running":
         return "This workflow is no longer running.";
       case "unsupported":
-        return "This provider cannot stop a workflow.";
+        return "This agent cannot stop a workflow.";
       case "unavailable":
-        return "This workflow has no live provider task.";
+        return "This workflow is not running in the agent any more.";
       case "stop-failed":
-        return "Failed to stop the workflow.";
+        return "The workflow did not stop. Try again.";
     }
   }
 }
@@ -5171,22 +5216,12 @@ export class OrchestrationV2BackgroundToolCallError extends Schema.TaggedError<O
       case "unsupported":
         return "This agent can't move a running command to the background.";
       case "unavailable":
-        return "This command has no live agent session.";
+        return "The agent that ran this command is gone.";
       case "failed":
-        return "Couldn't move the command to the background.";
+        return "The command did not move to the background. Try again.";
     }
   }
 }
-
-export const OrchestrationV2RpcError = Schema.Union([
-  OrchestrationV2DispatchCommandError,
-  OrchestrationV2GetThreadProjectionError,
-  OrchestrationV2GetShellSnapshotError,
-  OrchestrationV2ThreadLaunchError,
-  OrchestrationV2StopWorkflowError,
-  OrchestrationV2BackgroundToolCallError,
-]);
-export type OrchestrationV2RpcError = typeof OrchestrationV2RpcError.Type;
 
 export const OrchestrationV2GetWorkflowScriptInput = Schema.Struct({
   threadId: ThreadId,
@@ -5211,14 +5246,14 @@ export type OrchestrationV2GetWorkflowScriptResult =
  * reads apply identical containment rules.
  */
 const WORKFLOW_FILE_ERROR_MESSAGES = {
-  "invalid-path": "Workflow files must be absolute paths with the expected extension.",
-  "root-unavailable": "Workflow file root unavailable.",
-  "not-found": "Workflow file not found.",
-  "outside-root": "Path is outside the workflow files root.",
-  "wrong-extension": "Resolved file has the wrong extension.",
-  "not-regular-file": "Workflow file is not a regular file.",
-  "changed-during-read": "Workflow file changed between resolution and open.",
-  "read-failed": "Workflow file read failed.",
+  "invalid-path": "This is not a workflow file.",
+  "root-unavailable": "The folder with the workflow files is gone.",
+  "not-found": "This workflow file is gone.",
+  "outside-root": "This file is not one of the workflow's own files, so it is not shown.",
+  "wrong-extension": "This is not a workflow file.",
+  "not-regular-file": "This is not a workflow file.",
+  "changed-during-read": "This file changed while it was opened. Try again.",
+  "read-failed": "This workflow file could not be read. Try again.",
 } as const;
 
 export class OrchestrationWorkflowFileError extends Schema.TaggedError<OrchestrationWorkflowFileError>()(
@@ -5258,14 +5293,14 @@ export const OrchestrationV2GetTurnItemResult = Schema.Struct({
 export type OrchestrationV2GetTurnItemResult = typeof OrchestrationV2GetTurnItemResult.Type;
 
 const WORKFLOW_SCRIPT_ERROR_MESSAGES = {
-  "invalid-path": "Workflow scripts must be absolute .js paths.",
-  "root-unavailable": "Script root unavailable.",
-  "not-found": "Script not found.",
-  "outside-root": "Script path is outside the workflow scripts root.",
-  "not-js": "Resolved script is not a .js file.",
-  "not-regular-file": "Script is not a regular file.",
-  "changed-during-read": "Script changed between resolution and open.",
-  "read-failed": "Script read failed.",
+  "invalid-path": "This is not a workflow script.",
+  "root-unavailable": "The folder with the workflow scripts is gone.",
+  "not-found": "The script of this workflow is gone.",
+  "outside-root": "This file is not one of the workflow's own scripts, so it is not shown.",
+  "not-js": "This is not a workflow script.",
+  "not-regular-file": "This is not a workflow script.",
+  "changed-during-read": "This file changed while it was opened. Try again.",
+  "read-failed": "The script of this workflow could not be read. Try again.",
 } as const;
 
 export class OrchestrationGetWorkflowScriptError extends Schema.TaggedError<OrchestrationGetWorkflowScriptError>()(
@@ -5342,7 +5377,7 @@ export class OrchestrationV2SearchThreadError extends Schema.TaggedError<Orchest
   { cause: Schema.Defect() },
 ) {
   override get message(): string {
-    return "Could not search this thread. Please retry.";
+    return "This chat could not be searched. Try again.";
   }
 }
 

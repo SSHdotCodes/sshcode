@@ -1,3 +1,4 @@
+import { usePrivateComputers } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import { AuthSettingsWriteScope, type EnvironmentId, sessionGrantsScope } from "@t3tools/contracts";
 import { ChevronDownIcon, PlusIcon, RotateCcwIcon, XIcon } from "lucide-react";
@@ -110,7 +111,7 @@ export function UsagePriceOverrides({
   readonly initialModel?: string | undefined;
   readonly onOpenChange: (open: boolean) => void;
 }) {
-  const environments = useAtomValue(priceTargetsAtom);
+  const environments = usePrivateComputers(useAtomValue(priceTargetsAtom));
   const [selectedIds, setSelectedIds] = useState(initialSelectedEnvironmentIds);
   const selected = environments.filter(
     (environment) => selectedIds === null || selectedIds.has(environment.environmentId),
@@ -191,6 +192,10 @@ export function UsagePriceOverrides({
     ) ?? [];
   const locked = pending || failedDestinations.length > 0;
   const hasChanges = stagedDrafts.length > 0;
+  // The row "Set price" opens with holds nothing of the user's until something is typed in it.
+  const hasTypedChanges = stagedDrafts.some(
+    (draft) => draft.id !== INITIAL_ROW_ID || !isEmptyUsagePriceDraft({ ...draft, model: "" }),
+  );
   const destinationLabel =
     selected.length === 1 ? selected[0]!.label : `${selected.length} computers`;
   const selectionLabel = selectedIds === null ? "All computers" : destinationLabel;
@@ -287,6 +292,8 @@ export function UsagePriceOverrides({
   return (
     <Dialog
       open
+      // A click beside the window would throw away the prices typed so far.
+      disablePointerDismissal={hasTypedChanges}
       onOpenChange={(open) => {
         if (!pending) onOpenChange(open);
       }}
@@ -618,11 +625,7 @@ export function UsagePriceOverrides({
               }
               onClick={() => void save(failedDestinations.length > 0)}
             >
-              {pending
-                ? "Saving…"
-                : failedDestinations.length > 0
-                  ? "Retry failed saves"
-                  : "Save changes"}
+              {pending ? "Saving…" : failedDestinations.length > 0 ? "Try again" : "Save changes"}
             </Button>
           </div>
         </DialogFooter>

@@ -15,6 +15,7 @@ import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
 import { getLocalStorageItem, setLocalStorageItem, useLocalStorage } from "./hooks/useLocalStorage";
 import { useCallback, useMemo } from "react";
+import { openPathOverSsh, useRemoteCapableEditors, useRemoteOpenState } from "./remoteOpen";
 import { shellEnvironment } from "./state/shell";
 import { useAtomCommand } from "./state/use-atom-command";
 import { readEnvironmentScope } from "./state/session";
@@ -45,6 +46,21 @@ export class PreferredEditorUnavailableError extends Schema.TaggedError<Preferre
   }
 }
 
+export class RemoteEditorOpenError extends Schema.TaggedError<RemoteEditorOpenError>()(
+  "RemoteEditorOpenError",
+  {
+    targetPath: Schema.String,
+    /** Whether this computer knows an SSH name of the other one at all. */
+    reachable: Schema.Boolean,
+  },
+) {
+  override get message(): string {
+    return this.reachable
+      ? `This computer could not start an editor for ${this.targetPath}.`
+      : `${this.targetPath} is on another computer that an editor here cannot reach. Turn on SSH there.`;
+  }
+}
+
 export function usePreferredEditor(availableEditors: ReadonlyArray<EditorId>) {
   const [lastEditor, setLastEditor] = useLocalStorage(LAST_EDITOR_KEY, null, EditorId);
 
@@ -56,19 +72,31 @@ export function usePreferredEditor(availableEditors: ReadonlyArray<EditorId>) {
   return [effectiveEditor, setLastEditor] as const;
 }
 
+/** False until an editor was picked or used once. */
+export function hasChosenEditor(): boolean {
+  return getLocalStorageItem(LAST_EDITOR_KEY, EditorId) !== null;
+}
+
 function resolveAndPersistPreferredEditor(availableEditors: readonly EditorId[]): EditorId | null {
   const availableEditorIds = new Set(availableEditors);
   const stored = getLocalStorageItem(LAST_EDITOR_KEY, EditorId);
   if (stored && availableEditorIds.has(stored)) return stored;
   const editor = EDITORS.find((editor) => availableEditorIds.has(editor.id))?.id ?? null;
-  if (editor) setLocalStorageItem(LAST_EDITOR_KEY, editor, EditorId);
+  // A computer without the chosen editor uses another one; the choice still stands elsewhere.
+  if (editor && stored === null) setLocalStorageItem(LAST_EDITOR_KEY, editor, EditorId);
   return editor ?? null;
 }
 
+/**
+ * Opens a file of `environmentId` in the preferred editor, by its server, or from this computer
+ * over SSH when that is another one. Pass `folder` for a path that is one.
+ */
 export function useOpenInPreferredEditor(
   environmentId: EnvironmentId | null,
   availableEditors: readonly EditorId[],
 ) {
+  const remote = useRemoteOpenState(environmentId);
+  const remoteCapableEditors = useRemoteCapableEditors();
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, {
     reportFailure: false,
   });
@@ -77,12 +105,14 @@ export function useOpenInPreferredEditor(
   return useCallback(
     async (
       targetPath: string,
+      options?: { readonly folder?: boolean },
     ): Promise<
       AtomCommandResult<
         EditorId,
         | OpenInEditorError
         | PreferredEditorEnvironmentRequiredError
         | PreferredEditorUnavailableError
+        | RemoteEditorOpenError
         | EnvironmentAuthorizationError
       >
     > => {
@@ -93,6 +123,28 @@ export function useOpenInPreferredEditor(
               targetPath,
             }),
           ),
+        );
+      }
+      if (remote.mode !== "local-exec") {
+        const editor =
+          remote.mode === "remote-links"
+            ? resolveAndPersistPreferredEditor(remoteCapableEditors)
+            : null;
+        if (
+          remote.mode === "remote-links" &&
+          editor !== null &&
+          (await openPathOverSsh({
+            editor,
+            host: remote.host.host,
+            absolutePath: targetPath,
+            file: options?.folder !== true,
+          }))
+        ) {
+          return AsyncResult.success(editor);
+        }
+        const reachable = remote.mode === "remote-links";
+        return AsyncResult.failure(
+          Cause.fail(new RemoteEditorOpenError({ targetPath, reachable })),
         );
       }
       if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
@@ -126,6 +178,6 @@ export function useOpenInPreferredEditor(
       });
       return mapAtomCommandResult(result, () => editor);
     },
-    [availableEditors, environmentId, openInEditor],
+    [availableEditors, environmentId, openInEditor, remote, remoteCapableEditors],
   );
 }

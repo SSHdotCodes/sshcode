@@ -4,6 +4,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { useWatchedSignals } from "@t3tools/shared/testing/watchedSignals";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -16,6 +17,8 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import * as OpenCodeServerLedger from "./OpenCodeServerLedger.ts";
+
+const watchSignals = useWatchedSignals();
 
 const SERVE_ARGS = ["serve", "--hostname=127.0.0.1", "--port=4096"];
 
@@ -94,6 +97,30 @@ describe.each(observedPlatforms)("OpenCodeServerLedger observing as %s", (platfo
       expect(yield* orphan.exited).toBe("SIGTERM");
       expect(groupExists(orphan.pid)).toBe(false);
       expect(yield* fs.readDirectory(path.join(stateDir, "opencode-servers"))).toEqual([]);
+    }).pipe(provideHost),
+  );
+
+  // The group of process 1 is `kill(-1)`: every process of this user.
+  it.live("neither records nor stops a server whose pid is 1", () =>
+    Effect.gen(function* () {
+      const signalled = watchSignals();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-ledger-" });
+      const directory = path.join(stateDir, "opencode-servers");
+      const ledger = yield* OpenCodeServerLedger.make({ stateDir });
+      yield* Effect.asVoid(ledger.track({ pid: 1, port: 4096, args: SERVE_ARGS }));
+      expect(yield* fs.exists(directory)).toBe(false);
+
+      const orphan = yield* spawnGroup(SERVE_ARGS);
+      yield* recordFromDeadServer(stateDir, orphan);
+      const entryPath = path.join(directory, `${orphan.pid}.json`);
+      const entry = JSON.parse(yield* fs.readFileString(entryPath)) as Record<string, unknown>;
+      yield* fs.writeFileString(entryPath, JSON.stringify({ ...entry, pgid: 1 }));
+      yield* ledger.reapOrphans;
+      expect(yield* fs.readDirectory(directory)).toEqual([]);
+      expect(groupExists(orphan.pid)).toBe(true);
+      expect(signalled.filter((pid) => Math.abs(pid) <= 1)).toEqual([]);
     }).pipe(provideHost),
   );
 

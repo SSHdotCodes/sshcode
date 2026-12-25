@@ -9,8 +9,10 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { ThreadId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { processEnds } from "@t3tools/shared/testing/processEnds";
 import * as Clock from "effect/Clock";
 import * as Fiber from "effect/Fiber";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
 import * as FileSystem from "effect/FileSystem";
@@ -43,6 +45,18 @@ const serverRun = <A, E>(
         Layer.provideMerge(ServerConfig.layerTest(process.cwd(), base)),
         Layer.provideMerge(NodeServices.layer),
       ),
+    ),
+  );
+/** Gives the app's limits of ten seconds and more far longer: a busy computer can stall a test that long. */
+const patiently = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.flatMap(Clock.clockWith(Effect.succeed), (clock) =>
+    Effect.provideService(
+      effect,
+      Clock.Clock,
+      Object.assign(Object.create(clock) as Clock.Clock, {
+        sleep: (duration: Duration.Duration) =>
+          clock.sleep(Duration.toSeconds(duration) < 10 ? duration : Duration.times(duration, 10)),
+      }),
     ),
   );
 const nextEvent = (service: MonitorService.MonitorService["Service"]) =>
@@ -86,6 +100,20 @@ const waitFile = (path: string) =>
       Effect.asVoid,
     ),
   );
+/**
+ * A job that notes a TERM and then does `afterwards` again and again. No shell: the Mac's loses
+ * about one TERM in 5,000 that comes while it starts a program, and the test would wait for good.
+ */
+const termJob = (...afterwards: ReadonlyArray<string>) =>
+  [
+    'import * as fs from "node:fs";',
+    'process.on("SIGTERM", () => {',
+    'fs.writeFileSync("term", "term");',
+    `setInterval(() => { ${afterwards.join(" ")} }, 20);`,
+    "});",
+    "setInterval(() => {}, 1_000_000);",
+    'fs.writeFileSync("ready", "ready");',
+  ].join("\n");
 const fixture = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const base = yield* fs.makeTempDirectoryScoped({ prefix: "durable-job-" });
@@ -265,6 +293,93 @@ describe("durable monitors", () => {
     ),
   );
 
+  it.live.each([true, false])(
+    "wakes for a coloured line, told without its colours (durable: %s)",
+    (durable) =>
+      provide(
+        Effect.gen(function* () {
+          const { base } = yield* fixture;
+          yield* serverRun(base, (service) =>
+            Effect.gen(function* () {
+              const result = yield* service.start({
+                ...input,
+                durable,
+                wakeOn: "^ERROR: 3 tests failed$",
+                // The end is what `tput sgr0` prints.
+                command:
+                  "printf '\\033[31mERROR\\033[0m: \\033[1m3 tests failed\\033(B\\033[m\\n'; sleep 600",
+              });
+              const event = yield* nextEvent(service);
+              expect(event.notification.detail).toBe("ERROR: 3 tests failed");
+              yield* service.stop(threadId, result.monitorId);
+              const stopped = yield* nextEvent(service);
+              expect(stopped.notification.detail).toContain("ERROR: 3 tests failed\n");
+              yield* service.acknowledge(stopped);
+            }),
+          );
+        }),
+      ),
+  );
+
+  it.live.each([
+    { durable: true, to: "" },
+    { durable: false, to: "" },
+    { durable: false, to: " >&2" },
+  ])("wakes for what stands at the end of a very long line ($durable$to)", ({ durable, to }) =>
+    provide(
+      Effect.gen(function* () {
+        const { base } = yield* fixture;
+        yield* serverRun(base, (service) =>
+          Effect.gen(function* () {
+            // An API's whole answer in one line, as curl prints it.
+            const result = yield* service.start({
+              ...input,
+              durable,
+              wakeOn: '"status":"completed"',
+              command: `printf '{"jobs":"%030000d","status":"completed"}\\n' 7${to}; sleep 600`,
+            });
+            const event = yield* nextEvent(service);
+            expect(event.notification.summary).toBe(`${input.description}: output`);
+            // The line can come in two pieces: the second one is then short enough to show whole.
+            expect(event.notification.detail).toMatch(/^…?0+7","status":"completed"\}$/);
+            yield* service.stop(threadId, result.monitorId);
+            yield* service.acknowledge(yield* nextEvent(service));
+          }),
+        );
+      }),
+    ),
+  );
+
+  it.live("wakes for a line printed behind a progress bar, and shows that line", () =>
+    provide(
+      Effect.gen(function* () {
+        const { base } = yield* fixture;
+        yield* serverRun(base, (service) =>
+          Effect.gen(function* () {
+            // Python's print writes behind the bar that tqdm keeps redrawing with \r.
+            const bar = `i=0; while [ $i -lt 200 ]; do printf '\\r%3d/200 [##########          ] 12.3 it/s, training' $i; i=$((i+1)); done`;
+            const result = yield* service.start({
+              ...input,
+              wakeOn: "step 100",
+              command: `${bar}; echo ' step 100 loss 0.31'; ${bar}; sleep 600`,
+            });
+            const event = yield* nextEvent(service);
+            expect(event.notification.detail).toBe(
+              "199/200 [##########          ] 12.3 it/s, training step 100 loss 0.31",
+            );
+            yield* service.stop(threadId, result.monitorId);
+            // The second bar alone is longer than the tail; its last state is all that counts.
+            const stopped = yield* nextEvent(service);
+            expect(stopped.notification.detail).toContain(
+              "training step 100 loss 0.31\n199/200 [##########          ] 12.3 it/s, training",
+            );
+            yield* service.acknowledge(stopped);
+          }),
+        );
+      }),
+    ),
+  );
+
   it.live(
     "shutdown leaves the group alive; adoption follows the same job without replay or relaunch",
     () =>
@@ -397,6 +512,43 @@ describe("durable monitors", () => {
     ),
   );
 
+  it.live("a job that finished while the server was down is not called timed out", () =>
+    provide(
+      Effect.gen(function* () {
+        const { base, fs, saved } = yield* fixture;
+        const fifo = `${base}/continue`;
+        yield* Effect.promise(() => execFile("/usr/bin/mkfifo", [fifo]));
+        yield* serverRun(base, (service) =>
+          service.start({
+            ...input,
+            timeoutMs: 3_600_000,
+            command: `read x < '${fifo}'; echo finished`,
+          }),
+        );
+        yield* Effect.promise(() => NodeFSP.writeFile(fifo, "continue\n"));
+        yield* waitFile((yield* saved).exitPath);
+        // The server stays away until after the job's time limit.
+        const journal = `${base}/userdata/monitors.json`;
+        yield* fs.writeFileString(
+          journal,
+          (yield* fs.readFileString(journal)).replace('"timeoutMs":3600000', '"timeoutMs":1'),
+        );
+        yield* serverRun(base, (service) =>
+          Effect.gen(function* () {
+            yield* service.recover(() => Effect.succeed("ok"));
+            const event = yield* nextEvent(service);
+            expect(event.notification).toMatchObject({
+              outcome: "completed",
+              summary: "Build: exited with code 0",
+            });
+            expect(event.notification.detail).toContain("finished");
+            yield* service.acknowledge(event);
+          }),
+        );
+      }),
+    ),
+  );
+
   it.live("reuses an unacknowledged exit event id across recovery, then forgets it", () =>
     provide(
       Effect.gen(function* () {
@@ -461,34 +613,37 @@ describe("durable monitors", () => {
       Effect.gen(function* () {
         const { base, saved, processes, fs } = yield* fixture;
         yield* fs.writeFileString(
-          `${base}/job.sh`,
-          [
-            "trap 'printf term > term; read -r resumed < continue; printf checkpoint > checkpoint; exit 0' TERM",
-            "printf ready > ready",
-            "while :; do sleep 3600; done",
-          ].join("\n"),
+          `${base}/job.mjs`,
+          termJob(
+            'if (!fs.existsSync("continue")) return;',
+            'fs.writeFileSync("checkpoint", "checkpoint");',
+            "process.exit(0);",
+          ),
         );
-        yield* Effect.promise(() => execFile("/usr/bin/mkfifo", [`${base}/continue`]));
-        yield* serverRun(base, (service) =>
-          Effect.gen(function* () {
-            const result = yield* service.start({
-              ...input,
-              cwd: base,
-              command: "exec /bin/sh ./job.sh",
-            });
-            const job = yield* saved;
-            yield* waitFile(`${base}/ready`);
-            const stopping = yield* service.stop(threadId, result.monitorId).pipe(Effect.forkChild);
-            yield* waitFile(`${base}/term`);
-            expect(stopping.pollUnsafe()).toBeUndefined();
-            expect(yield* processes.alive(job)).toBe(true);
-            yield* Effect.promise(() => NodeFSP.writeFile(`${base}/continue`, "finish\n"));
-            expect(yield* Fiber.join(stopping)).toBe(true);
-            expect(yield* fs.readFileString(`${base}/checkpoint`)).toBe("checkpoint");
-            expect(yield* fs.readFileString(job.exitPath)).toBe("0\n");
-            expect(yield* processes.alive(job)).toBe(false);
-            yield* service.acknowledge(yield* nextEvent(service));
-          }),
+        yield* patiently(
+          serverRun(base, (service) =>
+            Effect.gen(function* () {
+              const result = yield* service.start({
+                ...input,
+                cwd: base,
+                command: `exec '${process.execPath}' ./job.mjs`,
+              });
+              const job = yield* saved;
+              yield* waitFile(`${base}/ready`);
+              const stopping = yield* service
+                .stop(threadId, result.monitorId)
+                .pipe(Effect.forkChild);
+              yield* waitFile(`${base}/term`);
+              expect(stopping.pollUnsafe()).toBeUndefined();
+              expect(yield* processes.alive(job)).toBe(true);
+              yield* Effect.promise(() => NodeFSP.writeFile(`${base}/continue`, "finish\n"));
+              expect(yield* Fiber.join(stopping)).toBe(true);
+              expect(yield* fs.readFileString(`${base}/checkpoint`)).toBe("checkpoint");
+              expect(yield* fs.readFileString(job.exitPath)).toBe("0\n");
+              expect(yield* processes.alive(job)).toBe(false);
+              yield* service.acknowledge(yield* nextEvent(service));
+            }),
+          ),
         );
       }),
     ),
@@ -498,16 +653,9 @@ describe("durable monitors", () => {
     provide(
       Effect.gen(function* () {
         const { base, saved, processes, fs } = yield* fixture;
-        yield* fs.writeFileString(
-          `${base}/job.sh`,
-          [
-            "trap 'printf term > term' TERM",
-            "printf ready > ready",
-            "while :; do sleep 3600; done",
-          ].join("\n"),
-        );
+        yield* fs.writeFileString(`${base}/job.mjs`, termJob());
         yield* serverRun(base, (service) =>
-          service.start({ ...input, cwd: base, command: "exec /bin/sh ./job.sh" }),
+          service.start({ ...input, cwd: base, command: `exec '${process.execPath}' ./job.mjs` }),
         );
         const job = yield* saved;
         yield* waitFile(`${base}/ready`);
@@ -552,7 +700,7 @@ describe("durable monitors", () => {
         );
         expect(yield* processes.alive(job)).toBe(false);
         // This PID came from the command we spawned, never from process-name matching.
-        expect(() => process.kill(result.pid, 0)).toThrow();
+        expect(yield* Effect.promise(() => processEnds(result.pid))).toBe(true);
       }),
     ),
   );

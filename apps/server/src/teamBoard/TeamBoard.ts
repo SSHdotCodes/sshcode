@@ -575,6 +575,9 @@ const make = Effect.gen(function* () {
           `${team.participants.get(pair.a)?.name}/${team.participants.get(pair.b)?.name} ${pair.path}`,
       );
     const decisions = repoPosts.filter((post) => post.pinned).map((post) => post.text);
+    // Names alone, in the order they joined, are no plan.
+    if (handoffIds.length + claimOwners.length + collisions.length + decisions.length === 0)
+      return "";
     return lineText(
       `Board merge plan: ${order.join(" → ")}.${collisions.length ? ` Conflicts: ${collisions.join(", ")}.` : ""}${decisions.length ? ` Check: ${decisions.join(" / ")}.` : ""}`,
       420,
@@ -711,8 +714,15 @@ const make = Effect.gen(function* () {
     let changed = false;
     for (const wait of team.waits) {
       const holder = team.participants.get(wait.on);
+      // Done releases every claim, so one held now is newer work than any done post so far.
+      const atWork = ledger.claims.some(
+        (claim) =>
+          claim.memberId === wait.on &&
+          (wait.files === undefined || wait.files.some((path) => pathsOverlap(claim.file, path))),
+      );
       const done = posts.findLast(
         ({ post }) =>
+          !atWork &&
           post.author.taskId === wait.on &&
           post.kind === "done" &&
           (wait.files === undefined ||
@@ -727,13 +737,7 @@ const make = Effect.gen(function* () {
         ending === wait.on ||
         (!team.pendingMembers.has(wait.on) &&
           !activeMembers(team).some((member) => member.taskId === wait.on));
-      const released =
-        wait.files !== undefined &&
-        !ledger.claims.some(
-          (claim) =>
-            claim.memberId === wait.on &&
-            wait.files?.some((file) => pathsOverlap(claim.file, file)),
-        );
+      const released = wait.files !== undefined && !atWork;
       const text =
         done !== undefined
           ? `${names} finished${done.commit === undefined ? "" : ` at ${done.commit}`}.`
@@ -783,6 +787,11 @@ const make = Effect.gen(function* () {
       );
     }
   });
+  // Longest first, so a worktree inside another checkout keeps its own paths.
+  const checkoutRoots = (team: Team) =>
+    [...team.participants.values()]
+      .map(({ cwd }) => cwd)
+      .sort((left, right) => right.length - left.length);
   const registerWait = Effect.fnUntraced(function* (
     team: Team,
     member: BoardMember | undefined,
@@ -821,7 +830,7 @@ const make = Effect.gen(function* () {
       });
     if (holder.threadId === waiter.threadId)
       return yield* new TeamBoardError({ message: "Choose another sibling." });
-    const files = yield* normalizePaths(request.files ?? []);
+    const files = yield* normalizePaths(request.files ?? [], checkoutRoots(team));
     const old = team.waits.filter(
       ({ waiter: id, on }) => id !== waiter.taskId || on !== holder.taskId,
     );
@@ -1295,18 +1304,15 @@ const make = Effect.gen(function* () {
     const conflictRecipients = new Map<NodeId, BoardConflict>();
     let duplicate: string | undefined;
     let clippedNotice: string | undefined;
+    let misaddressed: string | undefined;
     let claimCount = 0;
     let write: TeamBoardPost | undefined;
     let claimFiles: ReadonlyArray<string> | undefined;
     if (requested !== undefined || user !== undefined) {
       const requestedFiles = requested?.files ?? [];
-      // Longest first, so a worktree inside another checkout keeps its own paths.
-      const roots = [...team.participants.values()]
-        .map(({ cwd }) => cwd)
-        .sort((left, right) => right.length - left.length);
       const keptFiles = fitPaths(requestedFiles, MAX_TOOL_POST_FILES);
       const clippedFiles = keptFiles.length < requestedFiles.length;
-      const files = yield* normalizePaths(keptFiles, roots);
+      const files = yield* normalizePaths(keptFiles, checkoutRoots(team));
       const kind = user === undefined ? requested!.kind : user.decision ? "decision" : "message";
       const parent =
         input.replyTo === undefined
@@ -1391,9 +1397,22 @@ const make = Effect.gen(function* () {
         const joined = parts.join("; ");
         clippedNotice = `${joined[0]!.toUpperCase()}${joined.slice(1)}.`;
       }
-      const replaces =
-        kind === "decision" && unpinned === undefined && parent?.pinned ? parent.id : undefined;
       const to = requested?.to?.replace(/\p{Cc}/gu, "").trim();
+      if (
+        to &&
+        parent === undefined &&
+        !/^(?:lead|user|you)$/iu.test(to) &&
+        ![...team.participants.values()].some((member) => matchesMember(member, to)) &&
+        ![...team.pendingMembers.values()].some((name) => name.toLowerCase() === to.toLowerCase())
+      ) {
+        const siblings = activeMembers(team).filter(({ taskId }) => taskId !== memberId);
+        misaddressed =
+          `Nobody here is called ${lineText(to, 48)}, so nobody was told. ${compactBoardState(
+            "Siblings",
+            siblings.map(({ name }) => name),
+            200,
+          )}`.trim();
+      }
       write = {
         id: postId,
         author: actor.author,
@@ -1414,6 +1433,16 @@ const make = Effect.gen(function* () {
               },
             }),
       };
+      if (write.pinned && jsonBytes([toolPost(write)]) > PINNED_BYTES) {
+        if (user !== undefined)
+          return yield* new TeamBoardError({
+            message: "This decision is too long to pin. Make it shorter.",
+          });
+        const { pinned: _pinned, ...post } = write;
+        write = post;
+        unpinned = "Posted without a pin: too long.";
+      }
+      const replaces = write.pinned && parent?.pinned ? parent.id : undefined;
       if (write.pinned) {
         const pins = repoPosts.filter((post) => post.pinned && post.id !== replaces);
         if (jsonBytes([...pins, write].map(toolPost)) > PINNED_BYTES)
@@ -1490,7 +1519,9 @@ const make = Effect.gen(function* () {
     const dropped =
       user === undefined && source === undefined ? mailbox.droppedFor(team.cohort) : undefined;
     const drops = dropSummary(dropped?.count ?? 0);
-    const notice = [drops, waiting, clippedNotice, duplicate].filter(Boolean).join(" ");
+    const notice = [drops, waiting, misaddressed, clippedNotice, duplicate]
+      .filter(Boolean)
+      .join(" ");
     const {
       result: receipt,
       delivered,
@@ -2058,6 +2089,26 @@ const make = Effect.gen(function* () {
       ...(!input.details ? historyPage : {}),
     };
   });
+  const nothingToShow = (problem: string): TeamBoardSnapshot => ({
+    active: false,
+    postCount: 0,
+    overlapCount: 0,
+    presence: [],
+    problem,
+  });
+  /** Somebody who opened a board hears why it is empty, instead of waiting for posts for good. */
+  const openedSnapshot = (input: TeamBoardSubscribeInput) =>
+    snapshot(input).pipe(
+      Effect.map((state) => state ?? nothingToShow("This team board is no longer saved here.")),
+      Effect.catch((error) =>
+        Effect.logWarning("Could not read a team board.", {
+          threadId: input.threadId,
+          cause: error.cause,
+        }).pipe(
+          Effect.as(nothingToShow("Could not read this team board. Open it again to retry.")),
+        ),
+      ),
+    );
   const subscribe: TeamBoard["Service"]["subscribe"] = (input) =>
     Stream.unwrap(
       Effect.gen(function* () {
@@ -2065,7 +2116,9 @@ const make = Effect.gen(function* () {
         let previous: TeamBoardSnapshot | undefined;
         return Stream.concat(Stream.make(input.threadId), Stream.fromSubscription(changes)).pipe(
           Stream.filter((id) => id === input.threadId),
-          Stream.mapEffect(() => lock.withPermits(1)(snapshot(input))),
+          Stream.mapEffect(() =>
+            lock.withPermits(1)(input.details ? openedSnapshot(input) : snapshot(input)),
+          ),
           Stream.filter((state): state is TeamBoardSnapshot => state !== undefined),
           Stream.changesWith(sameSnapshot),
           Stream.map((state) => {
@@ -2263,48 +2316,60 @@ const make = Effect.gen(function* () {
   };
   const trackDelivery = (
     delivery: TeamBoardMailbox.NoticeDelivery | undefined,
-  ): TeamBoardMailbox.NoticeDelivery | undefined =>
-    delivery === undefined
-      ? undefined
-      : {
-          ...delivery,
-          finish: (accepted) =>
-            Effect.gen(function* () {
-              if (accepted) {
-                for (const { threadId, runId, leadGuidance } of delivery.notices) {
-                  const leadRun = leadRuns.get(threadId);
-                  if (!leadGuidance || leadRun?.id !== runId) continue;
-                  leadRun.guided = true;
-                  for (const team of activeByLead.get(threadId) ?? []) team.leadGuided = true;
-                }
-              }
-              yield* delivery.finish(accepted);
-              const destination = delivery.notices[0]?.threadId;
-              if (destination !== undefined) {
-                const now = yield* Clock.currentTimeMillis;
-                const active = activeByMember.get(destination);
-                const run = currentRun(destination);
-                if (run !== undefined && active !== undefined)
-                  yield* mailbox.carryOver(destination, run, active.cohort, now);
-                yield* offerSteer(destination, now);
-              }
-              if (!accepted) return;
-              yield* markDeliveredPosts(delivery.notices);
-              for (const { late, threadId, pushId } of delivery.notices) {
-                const team = teamFor(threadId);
-                if (
-                  late !== undefined &&
-                  team?.cohort === pushId &&
-                  team?.edits.get(threadId)?.committed.has(late.file)
-                )
-                  yield* lateNotice(late).pipe(
-                    Effect.catch(() =>
-                      Effect.logWarning("Could not record team board delivery statistics"),
-                    ),
-                  );
-              }
-            }),
-        };
+  ): TeamBoardMailbox.NoticeDelivery | undefined => {
+    if (delivery === undefined) return undefined;
+    let takenBack = false;
+    return {
+      ...delivery,
+      takeBack: Effect.suspend(() => {
+        takenBack = true;
+        for (const { threadId, runId, leadGuidance } of delivery.notices) {
+          if (!leadGuidance) continue;
+          const leadRun = leadRuns.get(threadId);
+          if (leadRun?.id === runId) leadRun.guided = false;
+          for (const team of activeByLead.get(threadId) ?? []) team.leadGuided = false;
+        }
+        return delivery.takeBack;
+      }),
+      finish: (accepted) =>
+        Effect.gen(function* () {
+          if (takenBack) return;
+          if (accepted) {
+            for (const { threadId, runId, leadGuidance } of delivery.notices) {
+              const leadRun = leadRuns.get(threadId);
+              if (!leadGuidance || leadRun?.id !== runId) continue;
+              leadRun.guided = true;
+              for (const team of activeByLead.get(threadId) ?? []) team.leadGuided = true;
+            }
+          }
+          yield* delivery.finish(accepted);
+          const destination = delivery.notices[0]?.threadId;
+          if (destination !== undefined) {
+            const now = yield* Clock.currentTimeMillis;
+            const active = activeByMember.get(destination);
+            const run = currentRun(destination);
+            if (run !== undefined && active !== undefined)
+              yield* mailbox.carryOver(destination, run, active.cohort, now);
+            yield* offerSteer(destination, now);
+          }
+          if (!accepted) return;
+          yield* markDeliveredPosts(delivery.notices);
+          for (const { late, threadId, pushId } of delivery.notices) {
+            const team = teamFor(threadId);
+            if (
+              late !== undefined &&
+              team?.cohort === pushId &&
+              team?.edits.get(threadId)?.committed.has(late.file)
+            )
+              yield* lateNotice(late).pipe(
+                Effect.catch(() =>
+                  Effect.logWarning("Could not record team board delivery statistics"),
+                ),
+              );
+          }
+        }),
+    };
+  };
   const noticeIsLive = (notice: TeamBoardNotice) => {
     if (terminalNoticeRuns.get(notice.threadId) === notice.runId) return false;
     if (notice.leadGuidance) {

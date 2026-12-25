@@ -748,7 +748,7 @@ describe("learned routes", () => {
     expect(addressAuthenticatesByTlsDnsName("https://localhost:3773")).toBe(false);
     expect(addressAuthenticatesByTlsDnsName("https://app.localhost:3773")).toBe(false);
     expect(addressAuthenticatesByTlsDnsName("https://[::1]:3773")).toBe(false);
-    expect(addressAuthenticatesByTlsDnsName("https://100.127.204.68:3774")).toBe(false);
+    expect(addressAuthenticatesByTlsDnsName("https://100.90.80.70:3774")).toBe(false);
     expect(addressAuthenticatesByTlsDnsName("https://[fd7a:115c:a1e0::1]:3773")).toBe(false);
     expect(addressAuthenticatesByTlsDnsName("https://2130706433:3773")).toBe(false);
     expect(addressAuthenticatesByTlsDnsName("http://mac.tailnet.ts.net:3773")).toBe(false);
@@ -756,10 +756,10 @@ describe("learned routes", () => {
     expect(addressAuthenticatesByTlsDnsName("not a url")).toBe(false);
 
     expect(routeAuthenticatesByTlsDnsName(RELAY)).toBe(false);
-    expect(routeAuthenticatesByTlsDnsName(direct("tailnet", "https://mac.tailnet.ts.net:3773"))).toBe(
-      true,
-    );
-    expect(routeAuthenticatesByTlsDnsName(direct("ip", "https://100.127.204.68:3774"))).toBe(false);
+    expect(
+      routeAuthenticatesByTlsDnsName(direct("tailnet", "https://mac.tailnet.ts.net:3773")),
+    ).toBe(true);
+    expect(routeAuthenticatesByTlsDnsName(direct("ip", "https://100.90.80.70:3774"))).toBe(false);
     expect(routeAuthenticatesByTlsDnsName(direct("loopback", "http://127.0.0.1:3773"))).toBe(false);
     expect(routeAuthenticatesByTlsDnsName(direct("lan", "http://192.168.1.10:3773"))).toBe(false);
   });

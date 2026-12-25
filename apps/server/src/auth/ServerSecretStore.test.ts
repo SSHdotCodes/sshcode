@@ -407,6 +407,107 @@ it.layer(NodeServices.layer)("ServerSecretStore.layer", (it) => {
     }),
   );
 
+  // Windows refuses to flush a folder with EPERM, some mounted drives with EINVAL.
+  it.effect("saves secrets where a folder cannot be flushed, and reports a disk that fails", () =>
+    Effect.gen(function* () {
+      const code = yield* Ref.make("EPERM");
+      const layerNoFolderFlush = Layer.effect(
+        FileSystem.FileSystem,
+        Effect.map(FileSystem.FileSystem, (fileSystem) => ({
+          ...fileSystem,
+          open: (path: string, options?: Parameters<typeof fileSystem.open>[1]) =>
+            Effect.map(fileSystem.open(path, options), (file) =>
+              path.endsWith("secrets")
+                ? new Proxy(file, {
+                    get: (target, prop) =>
+                      prop === "sync"
+                        ? Effect.flatMap(Ref.get(code), (failure) =>
+                            Effect.fail(
+                              PlatformError.systemError({
+                                _tag: "Unknown",
+                                module: "FileSystem",
+                                method: "sync",
+                                pathOrDescriptor: path,
+                                cause: Object.assign(new Error(failure), { code: failure }),
+                              }),
+                            ),
+                          )
+                        : Reflect.get(target, prop, target),
+                  })
+                : file,
+            ),
+        })),
+      ).pipe(Layer.provide(NodeServices.layer));
+
+      yield* Effect.gen(function* () {
+        const secretStore = yield* ServerSecretStore.ServerSecretStore;
+        const signingKey = yield* secretStore.getOrCreateRandom("signing-key", 32);
+        assert.lengthOf(signingKey, 32);
+        yield* Ref.set(code, "EINVAL");
+        yield* secretStore.set("devices", Uint8Array.from([1, 2]), { durable: true });
+        assert.deepEqual(Array.from(Option.getOrThrow(yield* secretStore.get("devices"))), [1, 2]);
+
+        yield* Ref.set(code, "EIO");
+        const failed = yield* Effect.flip(secretStore.create("proof", Uint8Array.from([1])));
+        assert.instanceOf(failed, ServerSecretStore.SecretStorePersistError);
+      }).pipe(
+        Effect.provide(
+          ServerSecretStore.layer.pipe(
+            Layer.provide(layerServerConfig()),
+            Layer.provideMerge(layerNoFolderFlush),
+          ),
+        ),
+      );
+    }),
+  );
+
+  // An agent program's renewed sign-in replaces the one it spent: an empty file signs it out.
+  it.effect("a replaced secret is the old or the new one after a power cut, never empty", () =>
+    Effect.gen(function* () {
+      const flushed = new Set<string>();
+      const atRisk = new Set<string>();
+      const layerPowerCutFileSystem = Layer.effect(
+        FileSystem.FileSystem,
+        Effect.map(FileSystem.FileSystem, (fileSystem) => ({
+          ...fileSystem,
+          open: (path: string, options?: Parameters<typeof fileSystem.open>[1]) =>
+            Effect.map(
+              fileSystem.open(path, options),
+              (file) =>
+                new Proxy(file, {
+                  get: (target, prop) =>
+                    prop === "sync"
+                      ? Effect.tap(target.sync, () => Effect.sync(() => flushed.add(path)))
+                      : Reflect.get(target, prop, target),
+                }),
+            ),
+          rename: (from: string, to: string) =>
+            Effect.tap(fileSystem.rename(from, to), () =>
+              Effect.sync(() => (flushed.has(from) ? atRisk.delete(to) : atRisk.add(to))),
+            ),
+        })),
+      ).pipe(Layer.provide(NodeServices.layer));
+
+      yield* Effect.gen(function* () {
+        const secretStore = yield* ServerSecretStore.ServerSecretStore;
+        const fileSystem = yield* FileSystem.FileSystem;
+        yield* secretStore.set("provider-auth", Uint8Array.from([1, 1]));
+        yield* secretStore.set("provider-auth", Uint8Array.from([2, 2]));
+        // A renamed file whose contents never reached the disk comes back empty.
+        for (const path of atRisk) yield* fileSystem.writeFile(path, new Uint8Array(0));
+        const persisted = Option.getOrThrow(yield* secretStore.get("provider-auth"));
+        assert.deepEqual(Array.from(persisted), [2, 2]);
+      }).pipe(
+        Effect.provide(
+          ServerSecretStore.layer.pipe(
+            Layer.provide(layerServerConfig()),
+            Layer.provideMerge(layerPowerCutFileSystem),
+          ),
+        ),
+      );
+    }),
+  );
+
   it.effect("uses restrictive permissions for the secret directory and files", () =>
     Effect.gen(function* () {
       const chmodCalls: Array<{ readonly path: string; readonly mode: number }> = [];
@@ -417,18 +518,18 @@ it.layer(NodeServices.layer)("ServerSecretStore.layer", (it) => {
 
           return {
             ...fileSystem,
-            makeDirectory: () => Effect.void,
-            writeFile: () => Effect.void,
-            rename: () => Effect.void,
             chmod: (path, mode) =>
-              Effect.sync(() => {
-                chmodCalls.push({ path: String(path), mode });
-              }),
+              Effect.andThen(
+                Effect.sync(() => chmodCalls.push({ path: String(path), mode })),
+                fileSystem.chmod(path, mode),
+              ),
           } satisfies FileSystem.FileSystem;
         }),
       ).pipe(Layer.provide(NodeServices.layer));
 
-      const secretStore = yield* Effect.service(ServerSecretStore.ServerSecretStore).pipe(
+      yield* Effect.flatMap(ServerSecretStore.ServerSecretStore, (secretStore) =>
+        secretStore.set("session-signing-key", Uint8Array.from([1, 2, 3])),
+      ).pipe(
         Effect.provide(
           ServerSecretStore.layer.pipe(
             Layer.provide(layerServerConfig()),
@@ -436,8 +537,6 @@ it.layer(NodeServices.layer)("ServerSecretStore.layer", (it) => {
           ),
         ),
       );
-
-      yield* secretStore.set("session-signing-key", Uint8Array.from([1, 2, 3]));
 
       assert.isTrue(
         chmodCalls.some((call) => call.mode === 0o700 && /[\\/]secrets$/.test(call.path)),

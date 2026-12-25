@@ -17,12 +17,15 @@ import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings"
 export function AutoModelSettingRow() {
   const enabled = useScopedSettings((settings) => settings.autoModelEnabled);
   const setEnabled = useSetAutoModelEnabled();
+  const { target } = useSettingsScope();
+  const environment = useEnvironment(target?.environmentId ?? null);
+  const hasAuto = autoModelAvailable(environment?.serverConfig);
   return (
     <>
       <SettingsRow
         serverScoped
         {...searchableSetting("auto-model")}
-        description="For a new chat, suggests a model based on the task, your choices over the last 30 days, and remaining usage limits. You decide whether to switch. Chats on Auto do not use it. Syncs everywhere."
+        description={`For a new chat, suggests a model based on the task, your choices over the last 30 days, and remaining usage limits. You decide whether to switch. ${hasAuto ? "Chats on Auto do not use it. " : ""}Syncs everywhere.`}
         control={
           <ScopedSwitch
             settingKeys={["autoModelEnabled"]}
@@ -73,7 +76,7 @@ function AutoModelDecisionRow() {
     <SettingsRow
       serverScoped
       {...searchableSetting("auto-model-decision")}
-      description="Checks the first message with Perplexity on OpenRouter using zero data retention. If unavailable, Gemini Decision 2 can use your Ultra key on Google AI Studio. Google may retain prompts for abuse checks. Turn off to keep decisions on this computer."
+      description="Checks the first message with Perplexity on OpenRouter using zero data retention. If unavailable, Gemini Decision 2 can use your Google AI Studio key. Google may retain prompts for abuse checks. Turn off to keep decisions on this computer."
       settingKeys={["autoModelDecision"]}
       control={
         <ScopedSwitch

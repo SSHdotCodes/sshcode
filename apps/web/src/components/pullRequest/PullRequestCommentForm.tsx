@@ -14,6 +14,7 @@ import { sendOnce } from "~/state/sendOnce";
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/textarea";
 import { toastManager } from "../ui/toast";
+import { refusedPostToast } from "./pullRequestDetail.logic";
 import { PullRequestGlyph } from "./pullRequestIcons";
 import { pullRequestReviewKey } from "./pullRequestReviewStore";
 
@@ -78,7 +79,7 @@ export function PullRequestCommentForm({
     );
     if (result._tag === "Failure") {
       setSubmitting(null);
-      toastManager.add({ type: "error", title: "Could not post the comment" });
+      toastManager.add(refusedPostToast("Could not post the comment", result));
       return;
     }
     setBody("");

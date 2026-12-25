@@ -13,6 +13,7 @@ import {
 } from "./codexMarkdownDirectives.ts";
 import { inlineCodeUrlHref, isWindowsDrivePathHref } from "./markdownLinks.ts";
 import { MODEL_LINK_PROTOCOL } from "./modelLinks.ts";
+import { placeholderFragments } from "./placeholderTags.ts";
 import { THREAD_LINK_PROTOCOL } from "./threadLinks.ts";
 
 type MarkdownImageHastNode = {
@@ -72,50 +73,56 @@ function markStandaloneImages(node: MarkdownImageHastNode) {
   });
 }
 
-/** Keep unmatched inline `<A>` placeholders from opening an HTML link over later blocks. */
-function rehypePreserveBareAnchorPlaceholders() {
-  return (tree: MarkdownImageHastNode) => {
-    const anchors: Array<MarkdownImageHastNode | null> = [];
-    let rawTextTag: string | undefined;
-    const visit = (node: MarkdownImageHastNode) => {
-      if (node.type === "raw" && typeof node.value === "string") {
-        // Raw blocks can contain several tags. Consume whole tags, quoted attributes,
-        // and comments so text resembling a closing anchor cannot pair a placeholder.
-        const tags = /<!--[\s\S]*?(?:-->|$)|<\/?[A-Za-z](?:[^"'<>]|"[^"]*"|'[^']*')*>/g;
-        let offset = 0;
-        while (rawTextTag !== "plaintext") {
-          // Raw text ends at its closing tag even inside comment-looking text.
-          const matcher = rawTextTag ? new RegExp(`</${rawTextTag}\\s*>`, "gi") : tags;
-          matcher.lastIndex = offset;
-          const match = matcher.exec(node.value);
-          if (!match) break;
-          const [tag] = match;
-          offset = matcher.lastIndex;
-          if (rawTextTag) {
-            rawTextTag = undefined;
-            continue;
-          }
-          if (tag.startsWith("<!--")) continue;
-          const closing = /^<\/([a-z]+)\s*>$/i.exec(tag)?.[1]?.toLowerCase();
-          const opening = /^<([a-z]+)(?:\s|\/?>)/i.exec(tag)?.[1]?.toLowerCase();
-          if (
-            opening &&
-            /^(?:script|style|textarea|title|xmp|iframe|noembed|noframes|plaintext)$/.test(opening)
-          ) {
-            rawTextTag = opening;
-          } else if (opening === "a") {
-            anchors.push(node.value === tag && /^<a\s*\/?>$/i.test(tag) ? node : null);
-          } else if (closing === "a") {
-            anchors.pop();
-          }
-        }
-      }
-      node.children?.forEach(visit);
-    };
+type RawParser = ReturnType<typeof rehypeRaw>;
+type HastRoot = Parameters<RawParser>[0];
+type VFile = Parameters<RawParser>[1];
 
-    visit(tree);
-    for (const anchor of anchors) {
-      if (anchor) anchor.type = "text";
+function rawNodes(tree: MarkdownImageHastNode) {
+  const nodes: Array<Record<"node" | "parent", MarkdownImageHastNode>> = [];
+  const collect = (parent: MarkdownImageHastNode) => {
+    for (const node of parent.children ?? []) {
+      if (node.type === "raw") nodes.push({ node, parent });
+      else collect(node);
+    }
+  };
+  collect(tree);
+  return nodes;
+}
+
+function showAsText({ node, parent }: Record<"node" | "parent", MarkdownImageHastNode>) {
+  if (parent.type === "root") {
+    node.children = [{ type: "text", value: node.value ?? "" }];
+    Object.assign(node, { type: "element", tagName: "p", properties: {}, value: undefined });
+  } else node.type = "text";
+}
+
+/**
+ * Agents write placeholders, types and tag names without backticks: `<your-key>`, `Promise<T>`,
+ * "the <script> tag". As HTML they would vanish, and some would take the rest of the message with
+ * them or format it, so one that no other tag opens or closes stays text.
+ */
+function rehypePreservePlaceholderTags() {
+  return (tree: MarkdownImageHastNode) => {
+    const nodes = rawNodes(tree);
+    const placeholders = placeholderFragments(
+      nodes.map(({ node, parent }) => ({ value: node.value ?? "", parent })),
+    );
+    for (const [index, node] of nodes.entries()) if (placeholders.has(index)) showAsText(node);
+  };
+}
+
+/**
+ * HTML its parser fails on, such as a template inside an SVG, is shown as written. The error would
+ * take the whole chat off the screen.
+ */
+function rehypeRawOrText() {
+  const parse = rehypeRaw();
+  return (tree: HastRoot, file: VFile) => {
+    try {
+      return parse(tree, file);
+    } catch {
+      rawNodes(tree as MarkdownImageHastNode).forEach(showAsText);
+      return tree;
     }
   };
 }
@@ -175,9 +182,78 @@ const CHAT_MARKDOWN_SANITIZE_SCHEMA = {
   },
 } satisfies Parameters<typeof rehypeSanitize>[0];
 
+interface AttentionToken {
+  _open?: boolean;
+  _close?: boolean;
+}
+type AttentionState = (code: number | null) => AttentionState | undefined;
+interface AttentionContext {
+  readonly previous: number | null;
+  readonly events: ReadonlyArray<readonly [string, AttentionToken, unknown]>;
+  readonly parser: { readonly constructs: { readonly text: Record<string, unknown> } };
+}
+interface AttentionConstruct {
+  readonly name?: string;
+  readonly tokenize: (
+    this: AttentionContext,
+    effects: unknown,
+    ok: AttentionState,
+    nok: AttentionState,
+  ) => AttentionState;
+  readonly resolveAll?: (events: unknown[], context: AttentionContext) => unknown[];
+}
+
+const ASTERISK = 42;
+const CJK_LETTER =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}ー]/u;
+// Line endings have negative codes and the end of the text is null.
+const isCjkLetter = (code: number | null) =>
+  code !== null && code > 0 && CJK_LETTER.test(String.fromCodePoint(code));
+const isSpace = (code: number | null) =>
+  code === null || code < 0 || /\s/.test(String.fromCodePoint(code));
+
+const cjkEmphasis: AttentionConstruct = {
+  name: "cjkEmphasis",
+  tokenize(effects, ok, nok) {
+    const attention = commonAttention(this);
+    const before = this.previous;
+    return attention.tokenize.call(
+      this,
+      effects,
+      (after) => {
+        const mark = this.events.at(-1)?.[1];
+        // Beside such a letter, punctuation inside the marks does not decide.
+        if (mark && isCjkLetter(before) && !isSpace(after)) mark._open = true;
+        if (mark && isCjkLetter(after) && !isSpace(before)) mark._close = true;
+        return ok(after);
+      },
+      nok,
+    );
+  },
+  resolveAll: (events, context) => commonAttention(context).resolveAll?.(events, context) ?? events,
+};
+
+function commonAttention(context: AttentionContext): AttentionConstruct {
+  return [context.parser.constructs.text[ASTERISK]]
+    .flat()
+    .find(
+      (construct) => (construct as AttentionConstruct).name === "attention",
+    ) as AttentionConstruct;
+}
+
+/**
+ * CommonMark expects a space around bold text that starts or ends with punctuation, but Chinese,
+ * Japanese and Korean do not write spaces: `**「重要」**です` would keep its asterisks.
+ */
+export function remarkCjkEmphasis(this: Processor) {
+  const data = this.data() as { micromarkExtensions?: unknown[] };
+  (data.micromarkExtensions ??= []).push({ text: { [ASTERISK]: cjkEmphasis } });
+}
+
 export const CHAT_MARKDOWN_REMARK_PLUGINS: PluggableList = [
   // Chat strikes through only `~~double~~` text, so "~$10" or "~/repo" stays literal.
   [remarkGfm, { singleTilde: false }],
+  remarkCjkEmphasis,
   remarkKeepWindowsPaths,
   remarkGithubAlerts,
   remarkNormalizeListItemIndentation,
@@ -188,6 +264,7 @@ export const CHAT_MARKDOWN_REMARK_PLUGINS: PluggableList = [
 
 export const CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS: PluggableList = [
   [remarkGfm, { singleTilde: false }],
+  remarkCjkEmphasis,
   remarkKeepWindowsPaths,
   remarkGithubAlerts,
   remarkNormalizeListItemIndentation,
@@ -198,8 +275,8 @@ export const CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS: PluggableList = [
 ];
 
 export const CHAT_MARKDOWN_REHYPE_PLUGINS: PluggableList = [
-  rehypePreserveBareAnchorPlaceholders,
-  rehypeRaw,
+  rehypePreservePlaceholderTags,
+  rehypeRawOrText,
   rehypePreserveImageSourceMeta,
   [rehypeSanitize, CHAT_MARKDOWN_SANITIZE_SCHEMA],
 ];

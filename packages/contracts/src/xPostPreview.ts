@@ -11,3 +11,13 @@ export const XPostPreview = Schema.Struct({
   image: Schema.NullOr(Schema.Struct({ url: Schema.String, video: Schema.Boolean })),
 });
 export type XPostPreview = typeof XPostPreview.Type;
+
+/** X gave no answer at all, as without a network, so the post may well have a card later. */
+export class XPostUnreachableError extends Schema.TaggedError<XPostUnreachableError>()(
+  "XPostUnreachableError",
+  {},
+) {
+  override get message(): string {
+    return "X could not be reached. Try again.";
+  }
+}

@@ -1,5 +1,11 @@
 // @vitest-environment jsdom
-import { EnvironmentId, type ApiKeyConnection, type ApiKeyMetadata } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ThreadId,
+  type ApiKeyConnection,
+  type ApiKeyMetadata,
+} from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -7,10 +13,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 const state = vi.hoisted(() => ({
   rows: [] as ApiKeyMetadata[],
   mac: [] as ApiKeyMetadata[],
+  refused: false,
+  remoteFailed: false,
   allowed: true,
   allowedByEnv: {} as Record<string, boolean>,
   command: vi.fn(),
+  hideNames: false,
 }));
+vi.mock("../../hooks/useSettings", async (original) => ({
+  ...(await original<typeof import("../../hooks/useSettings")>()),
+  useClientSettings: (select: (settings: typeof DEFAULT_CLIENT_SETTINGS) => unknown) =>
+    select({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: state.hideNames }),
+  useClientSettingsHydrated: () => true,
+}));
+
+const confirm = vi.hoisted(() => vi.fn());
 
 vi.mock("@effect/atom-react", async () => {
   const { createContext } = await import("react");
@@ -24,8 +41,8 @@ vi.mock("@effect/atom-react", async () => {
             {
               environmentId: "remote",
               label: "Remote",
-              data: state.rows,
-              failed: false,
+              data: state.remoteFailed ? null : state.rows,
+              failed: state.remoteFailed,
               refresh: () => undefined,
             },
             {
@@ -53,6 +70,8 @@ vi.mock("../../state/server", () => {
     },
   };
 });
+vi.mock("../../confirmDialog", () => ({ requestConfirmDialog: confirm }));
+vi.mock("../../state/session", () => ({ useOwnerActionsRefused: () => state.refused }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => state.command }));
 vi.mock("./SettingsScopeContext", () => ({
   useSettingsScope: () => ({ connectedEnvironments: [] }),
@@ -114,6 +133,7 @@ beforeEach(() => {
   state.rows = [];
   state.mac = [];
   state.allowed = true;
+  state.hideNames = false;
   host = document.createElement("div");
   root = createRoot(host);
 });
@@ -161,6 +181,21 @@ describe("apiKeyRecipient", () => {
 });
 
 describe("ApiKeysSettings", () => {
+  it("offers Retry for keys it could not read, and names the app where the computer refuses", () => {
+    Object.assign(state, { remoteFailed: true, refused: false });
+    try {
+      render();
+      expect(host.textContent).toContain("Could not read these keys. Try again.");
+      expect(named("Try again")).toBeDefined();
+      state.refused = true;
+      render();
+      expect(host.textContent).toContain("Only the SSHCode desktop app can manage these keys");
+      expect(named("Try again")).toBeUndefined();
+    } finally {
+      Object.assign(state, { remoteFailed: false, refused: false });
+    }
+  });
+
   it("shows the owner exactly where a proposed proxy sends the key before connecting", async () => {
     const proxy = route({ providerProxy: true });
     state.rows = [key({ proposals: [{ connection: proxy, args: [] }] })];
@@ -288,6 +323,19 @@ describe("ApiKeysSettings", () => {
       projectKey: { provider: "OPENAI_API_KEY" },
     });
   });
+  it("deletes a key only after the question is answered with yes", async () => {
+    state.rows = [key({})];
+    state.command.mockResolvedValue({ _tag: "Success" });
+    render();
+    confirm.mockResolvedValueOnce(false);
+    await act(async () => named("Delete Example key")!.click());
+    expect(confirm.mock.lastCall?.[0]).toContain("Delete Example?");
+    expect(state.command).not.toHaveBeenCalled();
+
+    confirm.mockResolvedValueOnce(true);
+    await act(async () => named("Delete Example key")!.click());
+    expect(state.command.mock.lastCall?.[0].input).toEqual({ action: "delete", id: "example" });
+  });
   it("hides key management without an owner grant", () => {
     state.allowed = false;
     state.rows = [key({ connections: [route({ providerProxy: true })] })];
@@ -401,4 +449,44 @@ it("opens Replace for a Mac-owned key even when the other computer is read-only"
   } finally {
     state.allowedByEnv = {};
   }
+});
+
+it("keeps the chat, repo and folders of a key approval to itself while names are hidden", () => {
+  const permission = {
+    id: "00000000-0000-4000-8000-000000000001",
+    chat: { device: "Remote" as const, id: ThreadId.make("chat"), title: "Secret launch" },
+    at: 1,
+    provider: "OPENAI_API_KEY",
+    endpoint: null,
+  };
+  state.rows = [
+    key({
+      projectPermissions: [
+        permission,
+        {
+          ...permission,
+          id: "00000000-0000-4000-8000-000000000002",
+          repo: { root: "/code/launchpad", otherRoot: "/work/launchpad", name: "launchpad" },
+        },
+      ],
+    }),
+  ];
+  render();
+  const words = () => host.innerHTML;
+  for (const word of ["Secret launch", "launchpad", "/code/launchpad", "/work/launchpad"])
+    expect(words()).toContain(word);
+  state.hideNames = true;
+  render();
+  expect(words()).not.toMatch(/Secret launch|launchpad/);
+  expect(host.querySelectorAll('[aria-label^="Revoke "]')).toHaveLength(2);
+});
+
+it("does not name the computers of the keys while names are hidden", () => {
+  state.mac = [key({})];
+  state.remoteFailed = true;
+  render();
+  expect(host.textContent).toContain("Keys on Remote are unavailable");
+  state.hideNames = true;
+  render();
+  expect(host.textContent).toMatch(/Keys on Computer \w+ are unavailable/);
 });

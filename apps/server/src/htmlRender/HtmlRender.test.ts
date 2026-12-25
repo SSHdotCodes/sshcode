@@ -470,6 +470,41 @@ describe("HtmlRender", () => {
   );
 
   it.live(
+    "reports nothing for a page without faults",
+    (ctx) =>
+      Effect.gen(function* () {
+        const executable = (yield* HostProcess.Environment)[TEST_BROWSER_ENV];
+        if (!executable) return ctx.skip(`Set ${TEST_BROWSER_ENV} to run this test.`);
+        yield* Effect.gen(function* () {
+          const htmlRender = yield* HtmlRender.HtmlRender;
+          // Waits past the load, when the browser asks for the page's icon.
+          const preview = yield* htmlRender.preview({
+            html: `<script>document.fonts.ready.then = (go) => new Promise((resolve) => setTimeout(resolve, 500)).then(go);</script><p>Fine</p>`,
+          });
+          expect(preview.consoleMessages).toEqual([]);
+        }).pipe(Effect.provide(layerHtmlRender(executable)));
+      }),
+    30_000,
+  );
+
+  it.live(
+    "goes on past a dialog, as the reader's frame does",
+    (ctx) =>
+      Effect.gen(function* () {
+        const executable = (yield* HostProcess.Environment)[TEST_BROWSER_ENV];
+        if (!executable) return ctx.skip(`Set ${TEST_BROWSER_ENV} to run this test.`);
+        yield* Effect.gen(function* () {
+          const htmlRender = yield* HtmlRender.HtmlRender;
+          const preview = yield* htmlRender.preview({
+            html: '<script>alert("hi"); console.log(confirm("sure?"), prompt("name?"));</script>',
+          });
+          expect(preview.consoleMessages).toContainEqual({ level: "log", text: "false null" });
+        }).pipe(Effect.provide(layerHtmlRender(executable)));
+      }),
+    30_000,
+  );
+
+  it.live(
     "keeps every local file but the page itself out of the browser",
     (ctx) =>
       Effect.gen(function* () {

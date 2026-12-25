@@ -55,11 +55,13 @@ export function ModelManagerBox(props: {
   }, [expanded, messages]);
   const submit = async () => {
     if (!text.trim() || props.sending || !allowed) return;
-    if (await props.onSend(text)) setText("");
+    // What was typed meanwhile is the next reply.
+    if (await props.onSend(text)) setText((current) => (current === text ? "" : current));
   };
   return (
     <div
       className="flex max-h-44 min-h-0 flex-col gap-2"
+      role="group"
       aria-label="Models assistant"
       data-model-manager-status={view.status}
     >
@@ -83,6 +85,7 @@ export function ModelManagerBox(props: {
               "max-h-20 overflow-y-auto overscroll-contain break-words whitespace-pre-wrap [scrollbar-width:thin]",
           )}
           tabIndex={0}
+          role="group"
           aria-label="Models transcript"
         >
           {(expanded ? view.messages : view.messages.slice(-1)).map((message) => (
@@ -200,7 +203,7 @@ function ModelManagerQuestion(props: {
   const answers = modelManagerQuestionAnswers(props.request, selected, custom);
   const disabled = busy || !allowed || props.request.responseCapability === "not_resumable";
   return (
-    <div className="flex flex-col gap-2" aria-label="Models question">
+    <div className="flex flex-col gap-2" role="group" aria-label="Models question">
       {props.request.questions.map((question) => (
         <fieldset key={question.id} disabled={disabled} className="flex flex-col gap-1">
           <legend className="mb-1 text-foreground">{question.question}</legend>
@@ -257,7 +260,12 @@ function ModelManagerQuestion(props: {
           setBusy(true);
           const result = await respond({
             environmentId: props.environmentId,
-            input: { threadId: props.reply.threadId, requestId: props.request.requestId, answers },
+            input: {
+              threadId: props.reply.threadId,
+              requestId: props.request.requestId,
+              answers,
+              resendAfterSocketLoss: true,
+            },
           });
           inFlight.current = false;
           setBusy(false);

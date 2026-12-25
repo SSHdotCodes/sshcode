@@ -40,6 +40,7 @@ import {
 import { serializeAssistantCitation } from "@t3tools/shared/assistantCitations";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { kimiMcpDiscoveryInstructions } from "@t3tools/provider-acp-registry/server";
+import { openCodeMcpDiscoveryInstructions } from "@t3tools/provider-opencode/server/v2/adapter";
 import { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSessions";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import type { JsonSchemaType } from "@modelcontextprotocol/sdk/validation";
@@ -196,6 +197,9 @@ const toolHandlerServices = Layer.mergeAll(
 ).pipe(Layer.provideMerge(NodeServices.layer));
 
 const utf8Bytes = (text: string) => Buffer.byteLength(text, "utf8");
+
+/** As long as the server name of a chat, whose id is a UUID. */
+const OPEN_CODE_SERVER = `t3-code-${"0".repeat(36)}`;
 
 /** The sizes are those of an app without a router, as published. */
 const withoutRouter = withAutoTarget(false);
@@ -1049,7 +1053,7 @@ it.effect("agent context matches the committed budget", () =>
         }
       })(),
       openCodeMcpDiscoveryCatalogBytes: utf8Bytes(
-        `\n\nAvailable t3-code MCP tools. Find a deferred tool's definition with Code Mode search({query: name, limit: 1}).\n${discovery}`,
+        `\n\n${openCodeMcpDiscoveryInstructions(OPEN_CODE_SERVER, discovery)}`,
       ),
       piMcpDiscoveryCatalogBytes: utf8Bytes(
         `\n\nAvailable t3-code MCP tools. For a tool absent from your current definitions, use tool_search with its exact name and limit 1, then call it.\n${discovery}`,
@@ -1431,7 +1435,7 @@ it.effect(
                 discBytes =
                   harness === "opencode-v2" && discoveryPlain
                     ? utf8Bytes(
-                        `\n\nAvailable t3-code MCP tools. Find a deferred tool's definition with Code Mode search({query: name, limit: 1}).\n${discoveryPlain}`,
+                        `\n\n${openCodeMcpDiscoveryInstructions(OPEN_CODE_SERVER, discoveryPlain)}`,
                       )
                     : 0;
               } else if (harness === "cursor") {
@@ -1670,7 +1674,10 @@ it.effect(
       });
       expect(vibeFixed?.toolsLoadOnLookup).toBe(true);
       expect(vibeFixed?.toolBytes).toBe(0);
-      expect(hermesFixed?.toolsLoadOnLookup).toBe(false);
+      expect(hermesFixed?.toolsLoadOnLookup).toBe(true);
+      // Hermes 1.1.0 sent 5,587 bytes for 53 tools (12-24); this list has the device tools too.
+      expect(hermesFixed?.toolBytes).toBeGreaterThan(5_000);
+      expect(hermesFixed?.toolBytes).toBeLessThan(7_000);
       expect(qwenFixed).toEqual(modelScopeFixed);
       expect(claudeFixed?.toolsLoadOnLookup).toBe(true);
 

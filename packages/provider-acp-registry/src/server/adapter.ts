@@ -9,6 +9,8 @@ import {
 } from "./devinAcp.ts";
 import {
   ensureMiniMaxDataContributionOff,
+  extractMiniMaxSubagentUpdate,
+  isUnfinishedMiniMaxTask,
   MINIMAX_CODE_AGENT_ID,
   makeMiniMaxRetryWatcher,
   MINIMAX_DATA_DIR_ENV,
@@ -25,11 +27,27 @@ import {
   kimiDiscoveryEnvironment,
   kimiMcpDiscoveryInstructions,
   kimiSupportsMcpDiscovery,
+  withKimiToolsWait,
 } from "./kimiMcpDiscovery.ts";
-import { hermesAcpPresentation, hermesTurnFailureMessage } from "./hermesAcp.ts";
+import {
+  extractKimiPlanReview,
+  extractKimiSubagentUpdate,
+  isUnfinishedKimiAgentCall,
+  kimiBackgroundWork,
+  kimiCompactionReport,
+  kimiToolInput,
+  registerKimiTurns,
+  waitForKimiTurn,
+} from "./kimiAcp.ts";
+import {
+  discardLostHermesTurns,
+  hermesAcpPresentation,
+  hermesTurnFailureMessage,
+} from "./hermesAcp.ts";
+import { makeQwenBackgroundWork } from "./qwenAcp.ts";
 import { defaultInstanceIdForDriver, ProviderDriverKind } from "@t3tools/contracts";
 import { readCustomModelEntries } from "@t3tools/shared/model";
-import { AcpRegistrySettings, isRegistryAcpInstance } from "../settings.ts";
+import { AcpRegistrySettings, isHermesAcpInstance, isRegistryAcpInstance } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@t3tools/shared/nodeRuntime";
 import type * as Context from "effect/Context";
@@ -62,6 +80,7 @@ import { makeAcpMidTurnQueue } from "@t3tools/provider-acp/server/midTurnQueue";
 import { acpRequestErrorMessage } from "@t3tools/provider-acp/server/failure";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
+import { mcpFailureNotice } from "@t3tools/provider-core/server/mcpFailureNotice";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import {
@@ -128,14 +147,138 @@ function isMistralVibeImageLimit(cause: unknown): cause is EffectAcpErrors.AcpRe
   );
 }
 
+const VIBE_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const VibeUsageLimit = Schema.Struct({
+  reason: Schema.Literal("usage_limit"),
+  resetAt: Schema.optional(Schema.String),
+});
+const decodeVibeUsageLimit = Schema.decodeUnknownOption(VibeUsageLimit);
+
 /**
- * Vibe 3.2 reports an MCP server that failed to load as agent text; its
- * `integrations_unavailable` code stays inside Vibe. Only that sentence form, e.g.
- * "MCP server 'aitracker' failed to connect: mcp_transport_failed.", becomes a notice.
+ * Vibe (3.2.8) says which allowance ran out and when it resets: a date in `data`, or a sentence
+ * of Mistral's billing such as "You've used your weekly included Vibe usage · resets Mon 09:00
+ * UTC. …". The same code covers what no wait fixes: a spending limit, a payment or the plan.
+ */
+function mistralVibeUsageLimit(cause: EffectAcpErrors.AcpRequestError, now: number | undefined) {
+  const limit = Option.getOrUndefined(decodeVibeUsageLimit(cause.data));
+  if (cause.code !== MISTRAL_VIBE_RATE_LIMITED || limit === undefined) return undefined;
+  const message = cause.errorMessage;
+  if (
+    /\b(?:spending limit|payment failure|out of credits|(?:included )?API (?:budget|usage))\b/iu.test(
+      message,
+    )
+  )
+    return { class: "billing_error" as const };
+  if (/\b(?:needs? a (?:plan|subscription)|is inactive)\b/iu.test(message))
+    return { class: "subscription_error" as const };
+  const [, weekday, hour, minute] =
+    /\bresets (?:(Sun|Mon|Tue|Wed|Thu|Fri|Sat) )?(\d{1,2}):(\d{2}) UTC\b/u.exec(message) ?? [];
+  let resetAt = limit.resetAt;
+  if (resetAt === undefined && hour !== undefined && now !== undefined) {
+    const reset = DateTime.setPartsUtc(DateTime.makeUnsafe(now), {
+      ...(weekday === undefined ? {} : { weekDay: VIBE_WEEKDAYS.indexOf(weekday) }),
+      hour: Number(hour),
+      minute: Number(minute),
+      second: 0,
+      millisecond: 0,
+    });
+    const next =
+      DateTime.toEpochMillis(reset) > now
+        ? reset
+        : DateTime.add(reset, { days: weekday === undefined ? 1 : 7 });
+    resetAt = DateTime.formatIso(next);
+  }
+  // Mistral's own words say more than SSHCode's line for any used-up limit.
+  return { class: "usage_limit" as const, summary: message, resetAt: resetAt ?? null };
+}
+
+/**
+ * Vibe 3.2 reports MCP servers that failed to load as agent text; its
+ * `integrations_unavailable` code stays inside Vibe. Only those sentences, e.g.
+ * "MCP server 'aitracker' failed to connect: mcp_transport_failed.", become a notice.
  */
 export function mistralVibeHarnessNotice(text: string) {
-  return /^MCP server '[^'\n]+' failed to connect: [^\n]+\.$/u.test(text) ? text : undefined;
+  if (!/^MCP server '[^'\n]+' failed to connect: [^\n]+\.$/u.test(text)) return undefined;
+  const failed = text.matchAll(
+    /MCP server '([^'\n]+)' failed to connect: (.+?)\.(?= MCP server '|$)/gu,
+  );
+  return Array.from(failed, ([, name, error]) => mcpFailureNotice({ name: name!, error })).join(
+    " ",
+  );
 }
+
+const VibeCompaction = Schema.Struct({ checkpoint_kind: Schema.Literal("compaction") });
+const isVibeCompaction = Schema.is(VibeCompaction);
+const vibeToolText = (content: EffectAcpSchema.ToolCallUpdate["content"]) => {
+  const first = content?.[0];
+  return first?.type === "content" && first.content.type === "text"
+    ? first.content.text
+    : undefined;
+};
+
+/**
+ * Vibe (3.2) shows a compaction as a tool call, and one that `/compact` asked for as a second one
+ * besides. Only that second one ends, with the summary; the first of a `/compact` stays open.
+ */
+export const mistralVibeCompactionReport: NonNullable<AcpAdapterV2Flavor["compactionReport"]> = (
+  update,
+) => {
+  if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update")
+    return undefined;
+  const { status, title } = update;
+  if (isVibeCompaction(update._meta))
+    return title === "Context compaction failed" || title === "Context compaction interrupted"
+      ? { status: "failed", error: `${title}.` }
+      : { status: status === "completed" ? "completed" : "running" };
+  if (title === "Compacting conversation history..." && status === "in_progress")
+    return { status: "running" };
+  if (title === "Compacted conversation history" && status === "completed") {
+    const summary = vibeToolText(update.content);
+    return { status: "completed", ...(summary === undefined ? {} : { summary }) };
+  }
+  return title === "Compaction failed" && status === "failed"
+    ? {
+        status: "failed",
+        error: typeof update.rawOutput === "string" ? update.rawOutput : `${title}.`,
+      }
+    : undefined;
+};
+
+const VibeSubagent = Schema.Struct({
+  meta: Schema.Struct({
+    effect_kind: Schema.Literal("subagent"),
+    task: Schema.String,
+    agent: Schema.optional(Schema.String),
+    response: Schema.optional(Schema.String),
+  }),
+});
+const decodeVibeSubagent = Schema.decodeUnknownOption(VibeSubagent);
+
+/**
+ * A subagent Vibe (3.2) starts with `agents.spawn`. The call ends at launch, and Vibe tells only
+ * its own model how the subagent ended, so the end of the turn idles it.
+ */
+const extractVibeSubagentUpdate: NonNullable<AcpAdapterV2Flavor["extractSubagentUpdate"]> = (
+  tool,
+) => {
+  const child = Option.getOrUndefined(decodeVibeSubagent(tool.data))?.meta;
+  if (child === undefined) return undefined;
+  return {
+    nativeTaskId: tool.toolCallId,
+    childSessionId: null,
+    prompt: child.task,
+    title: /^Starting (.+)$/u.exec(tool.title ?? "")?.[1] ?? null,
+    model: null,
+    ...(child.agent === undefined ? {} : { nativeType: child.agent }),
+    status:
+      tool.status === "failed"
+        ? "failed"
+        : tool.status === "completed" && child.response !== undefined
+          ? "completed"
+          : "running",
+    result: child.response ?? null,
+  };
+};
 
 const MistralVibeSessionRetrying = Schema.Struct({
   sessionId: Schema.String,
@@ -251,7 +394,7 @@ export function acpRegistryPromptFailure(
       message: acpRequestErrorMessage(cause),
       summary: freshSessionAttempted
         ? "SSHCode couldn’t recover from Mistral’s 8-image limit, so start a new chat with fewer images."
-        : "This chat exceeds Mistral’s 8-image limit, so remove images or start a new chat before retrying.",
+        : "This chat exceeds Mistral’s 8-image limit, so remove images or start a new chat, then try again.",
       retryable: false,
     });
   }
@@ -275,6 +418,9 @@ export function acpRegistryPromptFailure(
         : rateLimited
           ? "usage_limit"
           : "provider_error",
+    ...(agentId === "mistral-vibe" && request !== undefined
+      ? mistralVibeUsageLimit(request, observedAtMs)
+      : {}),
   });
   if (failure.class !== "usage_limit") return failure;
   // Some ACP agents give a countdown and a rounded time of day, without a dated timestamp.
@@ -329,7 +475,9 @@ function makeAcpRegistryRuntime(
             sessionDiscovery.managedStateDir,
           ).pipe(Effect.provide(sessionDiscovery.services))
         : undefined;
-      const spawnEnvironment = discoveryEnvironment ?? environment;
+      const spawnEnvironment = sessionDiscovery
+        ? withKimiToolsWait(discoveryEnvironment ?? environment ?? options.environment)
+        : environment;
       if (miniMaxServices) {
         // No MiniMax Code session starts unless its data folder has data contribution off.
         const launchEnvironment: NodeJS.ProcessEnv | undefined =
@@ -369,9 +517,11 @@ function makeAcpRegistryRuntime(
           ),
         }),
       );
-      return yield* Effect.service(AcpSessionRuntime.AcpSessionRuntime).pipe(
+      const runtime = yield* Effect.service(AcpSessionRuntime.AcpSessionRuntime).pipe(
         Effect.provide(context),
       );
+      if (sessionDiscovery) return waitForKimiTurn(runtime);
+      return isHermesAcpInstance(options.settings) ? discardLostHermesTurns(runtime) : runtime;
     });
 }
 
@@ -409,7 +559,9 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
   const copilotRouting = isCopilot ? makeCopilotSubagentRouting() : undefined;
   // Qwen Code pulls queued input mid-turn (craft/drainMidTurnQueue) but announces it
   // nowhere else, so it gets this per-agent hook.
-  const qwenMidTurn = registryAgentId === "qwen-code" ? yield* makeAcpMidTurnQueue : undefined;
+  const isQwen = registryAgentId === "qwen-code";
+  const qwenMidTurn = isQwen ? yield* makeAcpMidTurnQueue : undefined;
+  const qwenWork = isQwen ? makeQwenBackgroundWork(yield* FileSystem.FileSystem) : undefined;
   // Devin takes a prompt sent mid-turn into the running turn (cognition.ai/midTurnPrompts).
   const isMiniMax = agentId === MINIMAX_CODE_AGENT_ID;
   const steersMidTurn = qwenMidTurn !== undefined || isDevin || isMiniMax;
@@ -426,13 +578,15 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     compactViaAdvertisedCommand: true,
     todoListUpdatesAreSnapshots: true,
     customModels: readCustomModelEntries(options.settings.customModels).map((entry) => entry.slug),
+    // A local install of Vibe or Qwen Code has no registry id, and no other agent sends these.
+    registerExtensions: registerRetryNotifications,
     ...hermesAcpPresentation(options.settings, {
       environment: options.environment,
       fileSystem: yield* FileSystem.FileSystem,
       path: yield* Path.Path,
     }),
-    // A local install of Vibe or Qwen Code has no registry id, and no other agent sends these.
-    registerExtensions: registerRetryNotifications,
+    // Each agent sets its own limit for a model that does not answer, up to many minutes.
+    reportsQuietModel: true,
     // glm-acp-agent is the agent whose per-turn response usage was verified upstream.
     ...(registryAgentId === "glm-acp-agent" ? { reportsPerTurnPromptUsage: true } : {}),
     promptFailure: (cause, options) =>
@@ -449,6 +603,9 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
       ? {
           // Ensure a harness MCP failure never reads as an assistant reply.
           harnessNotice: mistralVibeHarnessNotice,
+          compactionReport: mistralVibeCompactionReport,
+          extractSubagentUpdate: extractVibeSubagentUpdate,
+          subagentsIdleOnTurnCompletion: true,
           requireAdvertisedModel: true,
           freshSessionOnPromptFailure: (cause) =>
             isMistralVibeImageLimit(cause)
@@ -474,6 +631,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
       : {
           // Copilot wakes the root when a background agent finishes after assistant.idle.
           enablePostSettleContinuation: true,
+          wakeOnDetachedRequest: true,
           clientCapabilitiesMeta: copilotClientCapabilitiesMeta,
           registerExtensions: copilotRouting.registerExtensions,
           normalizeSessionUpdate: copilotRouting.normalizeSessionUpdate,
@@ -481,6 +639,14 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
         }),
     ...(kimiDiscovery
       ? {
+          ...kimiBackgroundWork,
+          normalizeSessionUpdate: kimiToolInput,
+          extractSubagentUpdate: extractKimiSubagentUpdate,
+          omitToolCall: isUnfinishedKimiAgentCall,
+          extractPlanReview: extractKimiPlanReview,
+          compactionReport: kimiCompactionReport,
+          registerExtensions: (context) =>
+            Effect.andThen(registerRetryNotifications(context), registerKimiTurns(context)),
           mcpDiscoveryInstructions: kimiMcpDiscoveryInstructions,
           retryNotice: kimiRetryNotice,
           supportsMcpDiscovery: (agent, model) =>
@@ -544,15 +710,21 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
           },
         }
       : {}),
-    ...(qwenMidTurn === undefined
+    ...(qwenMidTurn === undefined || qwenWork === undefined
       ? {}
       : {
+          ...qwenWork.flavor,
           registerExtensions: (context) =>
-            Effect.andThen(
-              registerRetryNotifications(context),
-              qwenMidTurn.registerExtensions(context),
+            Effect.all(
+              [
+                registerRetryNotifications(context),
+                qwenMidTurn.registerExtensions(context),
+                qwenWork.registerExtensions(context),
+              ],
+              { discard: true },
             ),
-          steer: (input) => qwenMidTurn.steer({ ...input, driver: ACP_REGISTRY_PROVIDER }),
+          steer: qwenMidTurn.steer,
+          steerReportsRead: true,
         }),
     ...(isDevin
       ? { steer: (input) => steerDevinTurn({ ...input, driver: ACP_REGISTRY_PROVIDER }) }
@@ -561,6 +733,9 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
       ? {
           steer: (input) => steerMiniMaxTurn({ ...input, driver: ACP_REGISTRY_PROVIDER }),
           normalizeSessionUpdate: miniMaxModelNotice,
+          extractSubagentUpdate: extractMiniMaxSubagentUpdate,
+          omitToolCall: isUnfinishedMiniMaxTask,
+          subagentsIdleOnTurnCompletion: true,
           ...(miniMaxDataDir
             ? {
                 watchProviderRetries: makeMiniMaxRetryWatcher({

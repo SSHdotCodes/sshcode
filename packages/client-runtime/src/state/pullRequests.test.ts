@@ -23,6 +23,7 @@ import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
@@ -1269,6 +1270,7 @@ it.effect("queues merge preparation with actions without restarting it on refres
             return {
               state: "open",
               isDraft: false,
+              headSha: "abc123",
               mergeability: "mergeable",
               mergeCapabilities: { merge: true, squash: true, rebase: true },
               capabilities: {
@@ -1289,9 +1291,14 @@ it.effect("queues merge preparation with actions without restarting it on refres
           action: string;
           number: number;
           mergeMethod?: string;
+          expectedHeadSha?: string;
         }) =>
           Effect.sync(() => {
-            if (input.action === "merge") expect(input.mergeMethod).toBe("squash");
+            if (input.action === "merge") {
+              expect(input.mergeMethod).toBe("squash");
+              // The commit the detail read just found ready, not one pushed since.
+              expect(input.expectedHeadSha).toBe("abc123");
+            }
             expect(input).not.toHaveProperty("resolveMergeMethod");
             calls.push(`${input.action}:${input.number}`);
           }),
@@ -1901,6 +1908,118 @@ it.effect("updates cached labels after successful edits without rereading the ho
         (yield* AtomRegistry.getResult(registry, detail, { suspendOnWaiting: true })).labels,
       ).toEqual([existing]);
       expect(detailReads).toBe(3);
+    }),
+  ),
+);
+
+it.effect("keeps a label that was just added while the connection is away", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const existing = { name: "existing", color: "111111" };
+      let reads = 0;
+      const client = {
+        [WS_METHODS.pullRequestsSubscribeRefreshes]: () => Stream.never,
+        [WS_METHODS.pullRequestsDetail]: () =>
+          Effect.sync(() => ({ title: `read ${++reads}`, labels: [existing] })),
+        [WS_METHODS.pullRequestsSetLabels]: () => Effect.void,
+      } as unknown as WsRpcProtocolClient;
+      const { atoms, registry, supervisor } = yield* makeTestRuntime(client);
+      const target = {
+        environmentId: TARGET.environmentId,
+        input: { projectId: ProjectId.make("project-1"), repository: "acme/web", number: 1 },
+      };
+      const detail = atoms.detail(target);
+      registry.mount(detail);
+      yield* AtomRegistry.getResult(registry, detail, { suspendOnWaiting: true });
+      yield* Effect.promise(() =>
+        atoms.setLabels.run(registry, {
+          ...target,
+          input: { ...target.input, labels: ["new"], applied: true },
+        }),
+      );
+      const names = () =>
+        Option.getOrThrow(AsyncResult.value(registry.get(detail))).labels.map(({ name }) => name);
+      expect(names()).toEqual(["existing", "new"]);
+
+      const connected = yield* SubscriptionRef.get(supervisor.state);
+      yield* SubscriptionRef.set(supervisor.state, { ...connected, phase: "backoff" as const });
+      yield* Effect.yieldNow;
+      expect(names()).toEqual(["existing", "new"]);
+
+      // Back online, what the host says counts again.
+      yield* SubscriptionRef.set(supervisor.state, { ...connected, generation: 2 });
+      const { labels } = yield* AtomRegistry.toStreamResult(registry, detail).pipe(
+        Stream.filter(({ title }) => title === "read 2"),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      );
+      expect(labels).toEqual([existing]);
+    }),
+  ),
+);
+
+it.effect("reads a pull request once when its page opens, and once after a reconnect", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const events: string[] = [];
+      const reads = yield* Queue.unbounded<void>();
+      const answers = yield* Queue.unbounded<string>();
+      const revision = yield* SubscriptionRef.make(57);
+      const numbers = yield* Queue.unbounded<number>();
+      const client = {
+        [WS_METHODS.pullRequestsSubscribeRefreshes]: () =>
+          SubscriptionRef.changes(revision).pipe(
+            Stream.tap((number) => Queue.offer(numbers, number)),
+          ),
+        [WS_METHODS.pullRequestsDetail]: () =>
+          Effect.gen(function* () {
+            events.push("read");
+            yield* Queue.offer(reads, undefined);
+            return { title: yield* Queue.take(answers) };
+          }).pipe(Effect.onInterrupt(() => Effect.sync(() => events.push("cancelled")))),
+      } as unknown as WsRpcProtocolClient;
+      const { atoms, registry, supervisor } = yield* makeTestRuntime(client);
+      const detail = atoms.detail({
+        environmentId: TARGET.environmentId,
+        input: { projectId: ProjectId.make("project-1"), repository: "acme/web", number: 1 },
+      });
+      registry.mount(detail);
+      const refreshNumber = atoms.refreshes({ environmentId: TARGET.environmentId, input: {} });
+      const shows = (title: string) =>
+        AtomRegistry.toStreamResult(registry, detail).pipe(
+          Stream.filter((value) => value.title === title),
+          Stream.runHead,
+        );
+      const known = (number: number) =>
+        AtomRegistry.toStreamResult(registry, refreshNumber).pipe(
+          Stream.filter((value) => value === number),
+          Stream.runHead,
+        );
+      yield* Queue.take(reads);
+      yield* known(57);
+      yield* Queue.offer(answers, "opened");
+      yield* shows("opened");
+      expect(events).toEqual(["read"]);
+
+      yield* Queue.take(numbers);
+      const connected = yield* SubscriptionRef.get(supervisor.state);
+      yield* SubscriptionRef.set(supervisor.state, { ...connected, phase: "backoff" as const });
+      yield* Effect.yieldNow;
+      yield* SubscriptionRef.set(supervisor.session, Option.some(session(client)));
+      yield* SubscriptionRef.set(supervisor.state, { ...connected, generation: 2 });
+      yield* Queue.take(numbers);
+      yield* Queue.take(reads);
+      yield* Queue.offer(answers, "reconnected");
+      yield* shows("reconnected");
+      expect(events).not.toContain("cancelled");
+
+      // A turn that ends is still a change.
+      const before = events.length;
+      yield* SubscriptionRef.set(revision, 58);
+      yield* Queue.take(reads);
+      yield* Queue.offer(answers, "after the turn");
+      yield* shows("after the turn");
+      expect(events.length).toBe(before + 1);
     }),
   ),
 );

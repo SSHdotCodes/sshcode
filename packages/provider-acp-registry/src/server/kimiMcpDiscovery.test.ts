@@ -4,7 +4,11 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import type * as Acp from "effect-acp/compat";
-import { kimiDiscoveryEnvironment, kimiSupportsMcpDiscovery } from "./kimiMcpDiscovery.ts";
+import {
+  kimiDiscoveryEnvironment,
+  kimiSupportsMcpDiscovery,
+  withKimiToolsWait,
+} from "./kimiMcpDiscovery.ts";
 
 it.effect("enables tool selection for a profile that defers session MCP", () =>
   Effect.scoped(
@@ -33,6 +37,15 @@ it.effect("enables tool selection for a profile that defers session MCP", () =>
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it("keeps a wait for tool servers that the user chose", () => {
+  const own = { KIMI_MCP_STARTUP_WAIT_MS: "500" };
+  expect(withKimiToolsWait(own)).toBe(own);
+  expect(withKimiToolsWait({ HOME: "/home" })).toEqual({
+    HOME: "/home",
+    KIMI_MCP_STARTUP_WAIT_MS: "15000",
+  });
+});
 
 it("offers discovery guidance only to compatible Kimi Code and built-in models", () => {
   const agent = (name: string, version: string): Acp.InitializeResponse => ({

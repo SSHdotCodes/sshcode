@@ -15,9 +15,7 @@ export class ElectronDialogPickFolderError extends Schema.TaggedError<ElectronDi
   },
 ) {
   override get message(): string {
-    const owner = this.ownerWindowId === null ? "the application" : `window ${this.ownerWindowId}`;
-    const defaultPath = this.defaultPath === null ? "no default path" : this.defaultPath;
-    return `Failed to open the Electron folder picker for ${owner} with ${defaultPath}.`;
+    return "The folder picker did not open. Try again.";
   }
 }
 
@@ -30,9 +28,7 @@ export class ElectronDialogPickFilesError extends Schema.TaggedError<ElectronDia
   },
 ) {
   override get message(): string {
-    const owner = this.ownerWindowId === null ? "the application" : `window ${this.ownerWindowId}`;
-    const defaultPath = this.defaultPath === null ? "no default path" : this.defaultPath;
-    return `Failed to open the Electron file picker for ${owner} with ${defaultPath}.`;
+    return "The file picker did not open. Try again.";
   }
 }
 

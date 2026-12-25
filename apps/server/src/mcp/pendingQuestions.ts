@@ -3,6 +3,7 @@ import {
   type OrchestrationV2ThreadProjection,
   type ProviderUserInputAnswers,
   type RuntimeRequestId,
+  type OrchestrationV2UserInputQuestion,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -53,16 +54,18 @@ function unwrapQuotedQuestionId(key: string, questionIds: ReadonlySet<string>): 
 export function normalizeAnswerKeys(
   answers: ProviderUserInputAnswers,
   questionIds: ReadonlySet<string>,
+  /** The id each other name of a question stands for. */
+  names: ReadonlyMap<string, string> = new Map(),
 ): ProviderUserInputAnswers {
   const remapped = new Map<string, string>();
   const targetCounts = new Map<string, number>();
 
   for (const key of Object.keys(answers)) {
     if (questionIds.has(key)) continue;
-    const unwrapped = unwrapQuotedQuestionId(key, questionIds);
-    if (unwrapped === undefined || Object.hasOwn(answers, unwrapped)) continue;
-    remapped.set(key, unwrapped);
-    targetCounts.set(unwrapped, (targetCounts.get(unwrapped) ?? 0) + 1);
+    const meant = unwrapQuotedQuestionId(key, questionIds) ?? names.get(key.trim());
+    if (meant === undefined || Object.hasOwn(answers, meant)) continue;
+    remapped.set(key, meant);
+    targetCounts.set(meant, (targetCounts.get(meant) ?? 0) + 1);
   }
 
   if (remapped.size === 0) return answers;
@@ -79,4 +82,45 @@ export function normalizeAnswerKeys(
     }),
   );
   return changed ? normalized : answers;
+}
+
+type Question = Pick<OrchestrationV2UserInputQuestion, "id" | "header" | "question" | "required">;
+
+/**
+ * Answers by question id, as the asking agent reads them. Agents also name a question by its text
+ * or heading, which counts when only one question has it. An answer that belongs to no question
+ * would be lost without a word, so with one still open the error names the ids.
+ */
+export function answersToQuestions(
+  sent: ProviderUserInputAnswers,
+  questions: ReadonlyArray<Question>,
+): Effect.Effect<ProviderUserInputAnswers, OrchestratorMcpFailure> {
+  const ids = new Set(questions.map(({ id }) => id));
+  const named = Map.groupBy(
+    questions.flatMap(({ id, header, question }) =>
+      [...new Set([header.trim(), question.trim()])].map((name) => ({ id, name })),
+    ),
+    ({ name }) => name,
+  );
+  const answers = normalizeAnswerKeys(
+    sent,
+    ids,
+    new Map(
+      [...named].flatMap(([name, [one, ...more]]) => (one && !more.length ? [[name, one.id]] : [])),
+    ),
+  );
+  const strays = Object.keys(answers).filter((key) => !ids.has(key));
+  const open = questions.filter(
+    ({ id, required }) => required !== false && !Object.hasOwn(answers, id),
+  );
+  return strays.length === 0 || open.length === 0
+    ? Effect.succeed(answers)
+    : Effect.fail(
+        new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `No question ${strays.map((key) => `"${key}"`).join(", ")}. Answer by id: ${open
+            .map(({ id, question }) => `${id} (${question})`)
+            .join(", ")}.`,
+        }),
+      );
 }

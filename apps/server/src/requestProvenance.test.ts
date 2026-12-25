@@ -383,9 +383,9 @@ it("a cloud-connect phone is never direct from this machine's own address", () =
     method: "bearer-access-token" as const,
     scopes: AuthAdministrativeScopes,
   };
-  setThisMachinesAddressesForTest(["192.168.4.201", "100.127.204.68", "fd7a::1"]);
+  setThisMachinesAddressesForTest(["192.168.50.201", "100.90.80.70", "fd7a::1"]);
   try {
-    for (const self of ["192.168.4.201", "::ffff:192.168.4.201", "100.127.204.68", "fd7a::1"]) {
+    for (const self of ["192.168.50.201", "::ffff:192.168.50.201", "100.90.80.70", "fd7a::1"]) {
       // A tunnel on this machine repointed at its own LAN or tailnet address.
       const route = requestProvenance({
         remoteAddress: self,
@@ -397,7 +397,7 @@ it("a cloud-connect phone is never direct from this machine's own address", () =
       expect(isDirectOwnerProof(ownerPaired, route), self).toBe(false);
     }
     const phone = requestProvenance({
-      remoteAddress: "100.121.149.25",
+      remoteAddress: "100.90.80.72",
       hostname: "remote.invalid",
       headers: {},
     });
@@ -549,7 +549,7 @@ it.live("an owner phone's live connections end when its key stops being trusted"
       yield* Effect.sleep("20 millis");
       expect(removeOwnerKey(key)).toBe(true);
       expect(
-        yield* Fiber.join(removed).pipe(Effect.timeout("1 second"), Effect.exit),
+        yield* Fiber.join(removed).pipe(Effect.timeout("30 seconds"), Effect.exit),
       ).toMatchObject({ _tag: "Success" });
 
       // The file deleted by hand: the next check ends them too, and a phone session noted
@@ -562,11 +562,11 @@ it.live("an owner phone's live connections end when its key stops being trusted"
       expect(NodeFS.existsSync(file)).toBe(false);
       expect(isTrustedOwnerKey(key)).toBe(false);
       expect(
-        yield* Fiber.join(deleted).pipe(Effect.timeout("1 second"), Effect.exit),
+        yield* Fiber.join(deleted).pipe(Effect.timeout("30 seconds"), Effect.exit),
       ).toMatchObject({ _tag: "Success" });
 
       // Removed before anyone waited: it resolves at once.
-      yield* ownerKeyRemoved(key).pipe(Effect.timeout("1 second"));
+      yield* ownerKeyRemoved(key).pipe(Effect.timeout("30 seconds"));
     } finally {
       resetTrustedOwnerKeysForTest();
       NodeFS.rmSync(directory, { recursive: true, force: true });

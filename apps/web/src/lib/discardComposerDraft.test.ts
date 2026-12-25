@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import { toastManager } from "../components/ui/toast";
 import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { useThreadUndoNotice } from "../hooks/showThreadUndoNotice";
+import { useRightPanelStore } from "../rightPanelStore";
 import { releaseDraftAttachments } from "./attachmentUploadQueue";
 import { discardComposerDraft } from "./discardComposerDraft";
 
@@ -58,6 +59,24 @@ describe("discardComposerDraft", () => {
     expect(releaseDraftAttachments).not.toHaveBeenCalled();
   });
 
+  it("forgets the panels of a discarded new chat once undo expires, and keeps a real chat's", () => {
+    const store = useComposerDraftStore.getState();
+    const panels = () => Object.keys(useRightPanelStore.getState().byThreadKey);
+    store.setProjectDraftThreadId(projectRef, draftId, { threadId: ThreadId.make("new-chat") });
+    store.setPrompt(draftId, "half-written prompt");
+    store.setPrompt(threadRef, "reply in progress");
+    useRightPanelStore
+      .getState()
+      .open(scopeThreadRef(environmentId, ThreadId.make("new-chat")), "diff");
+    useRightPanelStore.getState().open(threadRef, "diff");
+
+    discardComposerDraft(draftId);
+    discardComposerDraft(threadRef);
+    expect(panels()).toHaveLength(2);
+    vi.runAllTimers();
+    expect(panels()).toEqual(["environment-local:thread-1"]);
+  });
+
   it("clears a thread draft for good and releases its uploads once undo expires", async () => {
     useComposerDraftStore.getState().setPrompt(threadRef, "reply in progress");
 
@@ -83,7 +102,7 @@ describe("discardComposerDraft", () => {
     expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt).toBe("new reply");
     expect(releaseDraftAttachments).toHaveBeenCalledOnce();
     expect(addToast).toHaveBeenCalledWith(
-      expect.objectContaining({ title: "Failed to restore draft" }),
+      expect.objectContaining({ title: "Could not restore draft" }),
     );
   });
 });

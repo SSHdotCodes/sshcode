@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -284,6 +285,85 @@ it.layer(layerTest)("WorkspacePathsLive", (it) => {
       ),
     );
 
+    it.effect("finds a root that comes back after its parent was busy while it was checked", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const parentDir = yield* makeTempDir();
+          const firstRoot = path.join(parentDir, "first-chat-root");
+          const secondRoot = path.join(parentDir, "second-chat-root");
+          const watchEvents = yield* PubSub.unbounded<FileSystem.WatchEvent>();
+          const create = (name: string) =>
+            PubSub.publish(watchEvents, {
+              _tag: "Create",
+              path: name,
+            } satisfies FileSystem.WatchEvent).pipe(
+              Effect.andThen(Effect.yieldNow),
+              Effect.andThen(Effect.yieldNow),
+            );
+          let secondStats = 0;
+          const busyFs = FileSystem.FileSystem.of({
+            ...baseFs,
+            stat: (filePath) =>
+              baseFs.stat(filePath).pipe(
+                Effect.onExit(() =>
+                  // Its second stat comes after it joined the watcher, before it is remembered.
+                  path.resolve(filePath) === secondRoot && ++secondStats === 2
+                    ? create("unrelated")
+                    : Effect.void,
+                ),
+              ),
+            watch: () => Stream.fromPubSub(watchEvents),
+          });
+          const workspacePaths = yield* WorkspacePaths.make.pipe(
+            Effect.provideService(FileSystem.FileSystem, busyFs),
+          );
+
+          yield* workspacePaths.normalizeWorkspaceRoot(firstRoot).pipe(Effect.flip);
+          yield* workspacePaths.normalizeWorkspaceRoot(secondRoot).pipe(Effect.flip);
+          expect(secondStats).toBe(2);
+          yield* baseFs.makeDirectory(secondRoot);
+          yield* create("second-chat-root");
+          expect(yield* workspacePaths.normalizeWorkspaceRoot(secondRoot)).toBe(secondRoot);
+        }),
+      ),
+    );
+
+    it.effect("finds a root whose parent appeared just before the watcher started", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const topDir = yield* makeTempDir();
+          const parentDir = path.join(topDir, "parent");
+          const root = path.join(parentDir, "chat-root");
+          let raced = false;
+          const racingFs = FileSystem.FileSystem.of({
+            ...baseFs,
+            stat: (filePath) =>
+              baseFs.stat(filePath).pipe(
+                Effect.tap(() => {
+                  if (raced || path.resolve(filePath) !== topDir) return Effect.void;
+                  raced = true;
+                  return baseFs.makeDirectory(parentDir);
+                }),
+              ),
+            // The top folder reports nothing of what happens inside its new child.
+            watch: () => Stream.never,
+          });
+          const workspacePaths = yield* WorkspacePaths.make.pipe(
+            Effect.provideService(FileSystem.FileSystem, racingFs),
+          );
+
+          yield* workspacePaths.normalizeWorkspaceRoot(root).pipe(Effect.flip);
+          expect(raced).toBe(true);
+          yield* baseFs.makeDirectory(root);
+          expect(yield* workspacePaths.normalizeWorkspaceRoot(root)).toBe(root);
+        }),
+      ),
+    );
+
     it.effect("recovers immediately when createIfMissing recreates a cached missing root", () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -475,6 +555,48 @@ it.layer(layerTest)("WorkspacePathsLive", (it) => {
           expect(targetStatCalls).toBe(2);
         }),
       ).pipe(Effect.provide(TestClock.layer())),
+    );
+
+    // Linux reports the removal of the watched folder under that folder's own name, and nothing
+    // when a folder further up is moved away or a drive is mounted over it.
+    it.effect.each(["reported", "silent"])(
+      "finds a root again whose watched parent was replaced (%s)",
+      (removal) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const baseFs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const parentDir = path.join(yield* makeTempDir(), "repository");
+            const root = path.join(parentDir, "worktree");
+            yield* baseFs.makeDirectory(parentDir);
+            const watchEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
+            const watcherEnded = yield* Deferred.make<void>();
+            const workspacePaths = yield* WorkspacePaths.make.pipe(
+              Effect.provideService(
+                FileSystem.FileSystem,
+                FileSystem.FileSystem.of({
+                  ...baseFs,
+                  watch: () =>
+                    Stream.fromQueue(watchEvents).pipe(
+                      Stream.ensuring(Deferred.succeed(watcherEnded, undefined)),
+                    ),
+                }),
+              ),
+            );
+            yield* workspacePaths.normalizeWorkspaceRoot(root).pipe(Effect.flip);
+            expect(yield* workspacePaths.getKnownMissingWorkspaceRoot!(root)).toBe(root);
+
+            yield* baseFs.remove(parentDir, { recursive: true });
+            if (removal === "reported") {
+              yield* Queue.offer(watchEvents, { _tag: "Remove", path: "repository" });
+              yield* Deferred.await(watcherEnded);
+            }
+            yield* baseFs.makeDirectory(root, { recursive: true });
+            if (removal === "silent") yield* TestClock.adjust(Duration.minutes(1));
+
+            expect(yield* workspacePaths.normalizeWorkspaceRoot(root)).toBe(root);
+          }),
+        ).pipe(Effect.provide(TestClock.layer())),
     );
 
     it.effect("coalesces concurrent ENOENT validations and bounds active ancestor watchers", () =>

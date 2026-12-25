@@ -1,6 +1,8 @@
 import { Component, type ReactNode } from "react";
 import { ScrollView, View } from "react-native";
 
+import { sanitizeDiagnosticText } from "@t3tools/shared/secretText";
+
 import { AppText as Text } from "./AppText";
 import { MaterialButton } from "./MaterialButton";
 import { copyTextWithHaptic } from "../lib/copyTextWithHaptic";
@@ -30,6 +32,8 @@ function errorDetails(error: unknown, componentStack?: string): string {
   } catch {
     description = "Unknown render error";
   }
+  // It is copied into bug reports.
+  description = sanitizeDiagnosticText(description);
   return componentStack ? `${description}\nComponent stack:\n${componentStack}` : description;
 }
 

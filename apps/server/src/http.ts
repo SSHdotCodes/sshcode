@@ -1,3 +1,6 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Names the class of a plain request.
+import * as NodeHttp from "node:http";
+
 import { hostPreviewMimeTypeFromExtension } from "@t3tools/shared/filePreview";
 import { ROUTE_PREFIX as DEBUG_LOG_ROUTE_PREFIX } from "./debug/DebugLog.ts";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
@@ -6,7 +9,10 @@ import {
   type AttachmentUploadStatus,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthSessionId,
   EnvironmentHttpApi,
+  FILE_SAVE_FAILURE_MESSAGES,
+  FILE_SAVE_STATUS,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
 } from "@t3tools/contracts";
 import {
@@ -42,6 +48,7 @@ import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import { OtlpTracer, OtlpSerialization } from "effect/observability";
 
+import * as CompressInOnePiece from "./compressInOnePiece.ts";
 import * as ServerConfig from "./config.ts";
 import {
   defineDispatch,
@@ -52,6 +59,7 @@ import {
 } from "./http/routeRegistry.ts";
 import { isDirectNetworkRequest, isLoopbackHostname } from "./requestProvenance.ts";
 import { ASSET_ROUTE_PREFIX, readMcpAppHtml, resolveAsset } from "./assets/AssetAccess.ts";
+import { fileSaveRevision, type FileToSave, streamFileToSave } from "./assets/FileSave.ts";
 import { githubMediaResponse } from "./assets/GitHubMediaFetch.ts";
 import {
   statFilePath,
@@ -68,6 +76,8 @@ import {
 import * as BrowserTraceCollector from "./observability/BrowserTraceCollector.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as E2eRequestSession from "./auth/E2eRequestSession.ts";
+import * as SessionStore from "./auth/SessionStore.ts";
+import { ownerKeyRemoved } from "./auth/TrustedOwnerKeys.ts";
 import * as E2eRequire from "./e2e/E2eRequire.ts";
 import { traceRelayRequest } from "./cloud/traceRelayRequest.ts";
 import {
@@ -245,6 +255,8 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
     readonly ifNoneMatch?: string | undefined;
     readonly ifModifiedSince?: string | undefined;
   },
+  /** Runs when the file got shorter on the way, since the promised length can't be kept then. */
+  onBroken: Effect.Effect<void> = Effect.void,
 ) {
   const headers = assetResponseHeaders(asset.path, asset);
   if (
@@ -317,7 +329,7 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
     if (!body) {
       return HttpServerResponse.text("File is too large to preview.", { status: 413 });
     }
-    return HttpServerResponse.stream(body, {
+    return HttpServerResponse.stream(body.pipe(Stream.tapError(() => onBroken)), {
       status,
       headers,
     });
@@ -337,10 +349,86 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
   return HttpServerResponse.setHeader(response, "etag", headers.ETag);
 });
 
+/**
+ * A file handed out to be saved: always a download of plain bytes, never a page or a picture of
+ * the app's own address. A `Range` continues a download that broke off. `onBroken` runs when the
+ * file changed on the way, since the promised length can't be kept then.
+ */
+export const fileSaveResponse = Effect.fn("fileSaveResponse")(function* (
+  asset: FileToSave,
+  request: {
+    readonly method: "GET" | "HEAD";
+    readonly range?: string | undefined;
+    readonly reusePieces: boolean;
+  },
+  onBroken: Effect.Effect<void> = Effect.void,
+  invalidated?: Effect.Effect<void>,
+) {
+  const headers: Record<string, string> = {
+    ...assetResponseHeaders(asset.path, { download: true, fileName: asset.fileName }),
+    "Cache-Control": "private, no-store, no-transform",
+  };
+  if (typeof asset.file === "string") {
+    return HttpServerResponse.text(FILE_SAVE_FAILURE_MESSAGES[asset.file], {
+      status: FILE_SAVE_STATUS[asset.file],
+      headers: { "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" },
+    });
+  }
+  const info = yield* statMediaFile(asset.path, asset.file);
+  headers["Accept-Ranges"] = "bytes";
+  const size = Number(info.size);
+  // Only "from here to the end" is asked for, by a download that goes on.
+  const from =
+    request.method === "GET"
+      ? /^bytes=(\d{1,15})-$/.exec(request.range?.trim() ?? "")?.[1]
+      : undefined;
+  if (
+    from !== undefined &&
+    asset.fileRevision !== undefined &&
+    fileSaveRevision(info) !== asset.fileRevision
+  ) {
+    return HttpServerResponse.text(FILE_SAVE_FAILURE_MESSAGES.changed, {
+      status: FILE_SAVE_STATUS.changed,
+      headers: { "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" },
+    });
+  }
+  const offset = Number(from ?? 0);
+  if (from !== undefined && offset >= size) {
+    return HttpServerResponse.empty({
+      status: 416,
+      headers: { ...headers, "Content-Range": `bytes */${size}` },
+    });
+  }
+  if (from !== undefined) headers["Content-Range"] = `bytes ${offset}-${size - 1}/${size}`;
+  headers["Content-Length"] = String(size - offset);
+  const rawBody =
+    request.method === "HEAD"
+      ? Stream.empty
+      : streamFileToSave(asset.path, asset.file, info, offset, request.reusePieces).pipe(
+          Stream.tapError(() => onBroken),
+        );
+  const body =
+    request.method === "HEAD" || invalidated === undefined
+      ? rawBody
+      : rawBody.pipe(Stream.interruptWhen(invalidated.pipe(Effect.tap(() => onBroken))));
+  return HttpServerResponse.stream(body, { status: from === undefined ? 200 : 206, headers });
+});
+
+/**
+ * Ends the connection of a response that can't be finished. Its promised length would otherwise
+ * keep the other side waiting for bytes that never come. Inside the encrypted connection the
+ * stream is reset by its own writer.
+ */
+const breakConnection = (request: HttpServerRequest.HttpServerRequest) =>
+  Effect.sync(() => {
+    const { source } = request;
+    if (source instanceof NodeHttp.IncomingMessage) source.socket.destroy();
+  });
+
 export const layerHttpCompression = routeMiddleware(
   "httpCompression",
   HttpRouter.middleware(
-    HttpMiddleware.compression({
+    CompressInOnePiece.compression({
       algorithms: ["zstd", "br", "gzip", "deflate"],
       levels: { zstd: 5, br: 5, gzip: 6 },
       minSize: 512,
@@ -634,6 +722,47 @@ export const layerAssetRoute = registerRoute(
         ),
       );
     }
+    if (asset.kind === "file-save") {
+      const inside = yield* E2eRequestSession.isInside;
+      const sessions = Option.getOrUndefined(
+        yield* Effect.serviceOption(SessionStore.SessionStore),
+      );
+      const waiters: Array<Effect.Effect<void>> = [];
+      if (!inside && sessions !== undefined && asset.sessionId !== undefined) {
+        waiters.push(
+          sessions
+            .awaitInvalidation(AuthSessionId.make(asset.sessionId), asset.trustedOwnerKey)
+            .pipe(Effect.orElseSucceed(() => undefined)),
+        );
+      }
+      if (!inside && asset.trustedOwnerKey !== undefined) {
+        waiters.push(ownerKeyRemoved(asset.trustedOwnerKey));
+      }
+      const invalidated =
+        waiters.length === 0
+          ? undefined
+          : waiters.length === 1
+            ? waiters[0]
+            : Effect.raceAll(waiters);
+      return yield* fileSaveResponse(
+        asset,
+        {
+          method: request.method === "HEAD" ? "HEAD" : "GET",
+          range: request.headers.range,
+          // Only the encrypted stream copies each chunk synchronously before pulling the next;
+          // Node HTTP and stream combinators can hold a chunk past the next pull.
+          reusePieces: inside,
+        },
+        breakConnection(request),
+        invalidated,
+      ).pipe(
+        Effect.orElseSucceed(() =>
+          HttpServerResponse.text(FILE_SAVE_FAILURE_MESSAGES.unreadable, {
+            status: FILE_SAVE_STATUS.unreadable,
+          }),
+        ),
+      );
+    }
     return yield* assetFileResponse(
       asset,
       request.method === "GET" ? request.headers.range : undefined,
@@ -643,6 +772,7 @@ export const layerAssetRoute = registerRoute(
         ifNoneMatch: request.headers["if-none-match"],
         ifModifiedSince: request.headers["if-modified-since"],
       },
+      breakConnection(request),
     ).pipe(
       Effect.orElseSucceed(() => HttpServerResponse.text("Internal Server Error", { status: 500 })),
     );

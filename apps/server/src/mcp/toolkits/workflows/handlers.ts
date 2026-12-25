@@ -68,7 +68,11 @@ export function resolveWorkflowModel(
   return pick(bare, spec);
 }
 
-/** Build a workflow from an agent's boxes, keeping positions of boxes it already had. */
+/**
+ * Build a workflow from an agent's boxes. A box it already had keeps its place, and what the
+ * tool has no field for or the agent left out: effort, color, brief and notes. `list` gives
+ * agents names, not ids, so a box is also known by its label.
+ */
 export function workflowFromBoxes(input: {
   readonly id: WorkflowId;
   readonly name: string;
@@ -84,7 +88,20 @@ export function workflowFromBoxes(input: {
     if (ids.has(box.id)) return `Box id ${box.id} is used twice.`;
     ids.add(box.id);
   }
-  const old = new Map((input.existing?.nodes ?? []).map((node) => [node.id as string, node]));
+  const drawn = (input.existing?.nodes ?? []).filter((node) => node.kind === "agent");
+  const labelled = Map.groupBy(
+    drawn.filter((node) => !ids.has(node.id)),
+    (node) => node.label.trim().toLowerCase(),
+  );
+  const previousOf = (box: typeof WorkflowBox.Type) => {
+    const byId = drawn.find((node) => node.id === box.id);
+    if (byId) return byId;
+    const label = box.label.trim().toLowerCase();
+    const same = labelled.get(label) ?? [];
+    const alone = input.boxes.filter((b) => b.label.trim().toLowerCase() === label).length === 1;
+    return label && alone && same.length === 1 ? same[0] : undefined;
+  };
+  const renamed = new Map<string, WorkflowNodeId>();
   const fresh = new Set<WorkflowNodeId>();
   const agents: WorkflowAgentNode[] = [];
   for (const box of input.boxes) {
@@ -93,8 +110,13 @@ export function workflowFromBoxes(input: {
     for (const ref of [box.parent, box.after])
       if (ref !== undefined && !ids.has(ref)) return `Box ${box.id} points at missing box ${ref}.`;
     const id = WorkflowNodeId.make(box.id);
-    const previous = old.get(box.id);
-    if (!previous) fresh.add(id);
+    const previous = previousOf(box);
+    if (previous) renamed.set(previous.id, id);
+    else fresh.add(id);
+    const options =
+      previous?.model?.instanceId === model.instanceId && previous.model.model === model.model
+        ? previous.model.options
+        : undefined;
     agents.push({
       kind: "agent",
       id,
@@ -102,21 +124,28 @@ export function workflowFromBoxes(input: {
       y: previous?.y ?? 0,
       width: previous?.width ?? AGENT.width,
       height: previous?.height ?? AGENT.height,
-      text: previous?.kind === "agent" ? previous.text : "",
+      text: previous?.text ?? "",
       label: box.label.trim(),
-      model,
-      instructions: box.brief?.trim() ?? "",
+      model: options ? { ...model, options } : model,
+      instructions: box.brief?.trim() ?? previous?.instructions ?? "",
       count: box.upTo
         ? { kind: "upTo", max: box.count ?? 8 }
         : { kind: "exact", n: box.count ?? 1 },
       machine: "local",
       isolation: box.worktree ? "worktree" : "shared",
+      ...(previous?.color ? { color: previous.color } : {}),
     });
   }
-  const keptNotes =
-    input.notes === undefined
-      ? (input.existing?.nodes.filter((node) => node.kind === "note") ?? [])
-      : [];
+  const keptNotes = (input.notes === undefined ? (input.existing?.nodes ?? []) : []).flatMap(
+    (node) =>
+      node.kind === "note"
+        ? [{ ...node, attachedTo: node.attachedTo && (renamed.get(node.attachedTo) ?? null) }]
+        : [],
+  );
+  const noteEdges = (input.existing?.edges ?? []).flatMap((edge) => {
+    const to = renamed.get(edge.to);
+    return to && keptNotes.some((note) => note.id === edge.from) ? [{ ...edge, to }] : [];
+  });
   const notes: WorkflowNode[] = (input.notes ?? []).map((text, index) => {
     const id = WorkflowNodeId.make(`note-${index + 1}`);
     fresh.add(id);
@@ -152,7 +181,7 @@ export function workflowFromBoxes(input: {
     description: input.existing?.description ?? "",
     rootNodeId: roots.length === 1 ? WorkflowNodeId.make(roots[0]!.id) : null,
     nodes: [...agents, ...keptNotes, ...notes],
-    edges,
+    edges: [...edges, ...noteEdges],
     // The user's text and marker drawings stay; agents never edit them.
     ...(input.existing?.marks ? { marks: input.existing.marks } : {}),
     createdAt: input.existing?.createdAt ?? input.now,

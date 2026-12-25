@@ -428,6 +428,23 @@ describe("defaultModelRoute", () => {
     expect(defaultModelRoute(model("anthropic", "Claude Opus 5.5"))?.label).toBe("Claude Code");
   });
 
+  it("opens a MiniMax model in MiniMax Code before a gateway that bills it by token", () => {
+    const route = (instanceId: string, driver: string, instanceName: string, slug: string) => ({
+      instanceId,
+      driver,
+      instanceName,
+      slug,
+      name: "MiniMax M4",
+    });
+    const [m4] = groupModelsByMaker([
+      route("opencode", "opencode", "OpenCode", "openrouter/minimax/minimax-m4"),
+      route("pi_open_models", "pi", "Pi", "openrouter/minimax/minimax-m4"),
+      route("acpRegistry_minimax_code", "acpRegistry", "MiniMax Code", "MiniMax-M4"),
+    ]).flatMap((group) => group.models);
+    expect(m4!.routes).toHaveLength(3);
+    expect(defaultModelRoute(m4!)?.source.instanceId).toBe("acpRegistry_minimax_code");
+  });
+
   it("skips routes that can't run while another can", () => {
     expect(
       defaultModelRoute(model("qwen", "Qwen4"), {
@@ -477,6 +494,41 @@ describe("pieces", () => {
         "GLM",
       ),
     ).toBe("OpenCode Zen");
+  });
+});
+
+describe("models named with a tag, as Ollama names all of them", () => {
+  const rows = (...slugs: string[]) =>
+    groupModelsByMaker(
+      slugs.map((slug) => source("opencode", slug, slug.split("/").at(-1))),
+    ).flatMap((group) =>
+      group.models.map((model) => ({
+        name: model.name,
+        runs: model.routes.flatMap((route) => route.sources.map((entry) => entry.slug)),
+      })),
+    );
+
+  it("keeps the model beside its size", () => {
+    expect(rows("ollama/gpt-oss:20b", "ollama/gpt-oss:120b-cloud").map((row) => row.name)).toEqual([
+      "GPT Oss 20B",
+      "GPT Oss 120B Cloud",
+    ]);
+    expect(rows("ollama/glm-4.7-flash:latest").map((row) => row.name)).toEqual(["GLM 4.7 Flash"]);
+  });
+
+  it("never puts two models into one row because their tags are the same", () => {
+    expect(rows("ollama/glm-4.7-flash:latest", "ollama/glm-5.3:latest")).toEqual([
+      { name: "GLM 5.3", runs: ["ollama/glm-5.3:latest"] },
+      { name: "GLM 4.7 Flash", runs: ["ollama/glm-4.7-flash:latest"] },
+    ]);
+    expect(rows("ollama/qwen3-coder:30b", "ollama/qwen3:30b")).toHaveLength(2);
+  });
+
+  it("does not take the model for a gateway", () => {
+    const local = source("codex", "gpt-oss:20b");
+    expect(modelRouteLabel(local, "GPT Oss 20B")).toBe(
+      modelRouteLabel(source("codex", "gpt-6-sol"), "GPT-6 Sol"),
+    );
   });
 });
 

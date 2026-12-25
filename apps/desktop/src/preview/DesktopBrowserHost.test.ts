@@ -1,8 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off - Stands in for an Electron debugger.
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { DesktopBrowserEvent } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -319,11 +321,11 @@ describe("DesktopBrowserHost", () => {
       const debuggee = makeDebuggee();
       host.attach(key, debuggee.tab);
       const paths: Array<string> = [];
-      const item = {
+      const item = Object.assign(new NodeEvents.EventEmitter(), {
         setSavePath: (path: string) => void paths.push(path),
-      } as unknown as Electron.DownloadItem;
+      }) as unknown as Electron.DownloadItem;
       // Before the server sets a directory, Electron keeps its own handling.
-      expect(host.placeDownload(debuggee.tab.webContents, item)).toBe(false);
+      expect(host.placeDownload(debuggee.tab.webContents, item)).toBe(null);
       yield* host.handleCommandLine(
         encodeJson({
           type: "cdp",
@@ -335,8 +337,9 @@ describe("DesktopBrowserHost", () => {
           }),
         }),
       );
+      yield* command(host, 2, "Input.dispatchMouseEvent");
       debuggee.emit("Browser.downloadWillBegin", { guid: "guid-1", suggestedFilename: "r.csv" });
-      expect(host.placeDownload(debuggee.tab.webContents, item)).toBe(true);
+      expect(host.placeDownload(debuggee.tab.webContents, item)).toBe("agent");
       expect(paths).toEqual(["/srv/downloads/guid-1"]);
     }),
   );
@@ -368,5 +371,96 @@ describe("DesktopBrowserHost", () => {
       );
       expect(host.humanStartedDownload(debuggee.tab.webContents)).toBe(false);
     }),
+  );
+
+  it.effect("an agent's download ends when the server cancels it and with its tab", () =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.make;
+      const debuggee = makeDebuggee();
+      host.attach(key, debuggee.tab);
+      const browserCommand = (method: string, params: unknown) =>
+        host.handleCommandLine(
+          encodeJson({ type: "cdp", ...key, message: encodeJson({ id: 1, method, params }) }),
+        );
+      const ended: Array<string> = [];
+      const start = (guid: string) => {
+        const item = Object.assign(new NodeEvents.EventEmitter(), {
+          setSavePath: () => {},
+          cancel: () => {
+            ended.push(guid);
+            item.emit("done");
+          },
+        });
+        debuggee.emit("Browser.downloadWillBegin", { guid });
+        host.placeDownload(debuggee.tab.webContents, item as unknown as Electron.DownloadItem);
+        return item;
+      };
+      yield* browserCommand("Browser.setDownloadBehavior", {
+        behavior: "allowAndName",
+        downloadPath: "/srv/downloads",
+      });
+      start("person");
+      yield* browserCommand("Input.dispatchMouseEvent", { type: "mousePressed", x: 1, y: 1 });
+      start("too big");
+      start("finished").emit("done");
+      start("endless");
+      yield* browserCommand("Browser.cancelDownload", { guid: "person" });
+      yield* browserCommand("Browser.cancelDownload", { guid: "too big" });
+      expect(ended).toEqual(["too big"]);
+      host.detach(key);
+      // The person's download reaches their own folder without the tab.
+      expect(ended).toEqual(["too big", "endless"]);
+    }),
+  );
+
+  it.effect("a person's download outlives the server's folder, and the server gets its file", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-desktop-download-" });
+      const directory = `${root}/server`;
+      yield* fs.makeDirectory(directory);
+      const host = yield* DesktopBrowserHost.make;
+      const debuggee = makeDebuggee();
+      host.attach(key, debuggee.tab);
+      yield* host.handleCommandLine(
+        encodeJson({
+          type: "cdp",
+          ...key,
+          message: encodeJson({
+            id: 1,
+            method: "Browser.setDownloadBehavior",
+            params: { behavior: "allowAndName", downloadPath: directory },
+          }),
+        }),
+      );
+      const start = (guid: string) => {
+        let path = "";
+        const item = Object.assign(new NodeEvents.EventEmitter(), {
+          setSavePath: (chosen: string) => void (path = chosen),
+        });
+        debuggee.emit("Browser.downloadWillBegin", { guid });
+        expect(
+          host.placeDownload(debuggee.tab.webContents, item as unknown as Electron.DownloadItem),
+        ).toBe("person");
+        return { item, path };
+      };
+      // Chromium leaves a finished file at either path; both must have it by then.
+      const kept = start("kept");
+      yield* fs.writeFileString(kept.path, "kept");
+      debuggee.emit("Browser.downloadProgress", { guid: "kept", state: "completed" });
+      expect(yield* fs.readFileString(`${directory}/kept`)).toBe("kept");
+      kept.item.emit("done", {}, "completed");
+      const moved = start("moved");
+      yield* fs.writeFileString(`${directory}/moved`, "moved");
+      moved.item.emit("done", {}, "completed");
+      expect(yield* fs.readFileString(moved.path)).toBe("moved");
+
+      const late = start("late");
+      host.detach(key);
+      yield* fs.remove(directory, { recursive: true });
+      yield* fs.writeFileString(late.path, "late");
+      late.item.emit("done", {}, "completed");
+      expect(yield* fs.readFileString(late.path)).toBe("late");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

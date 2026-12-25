@@ -9,13 +9,15 @@
  *
  * Framing follows Pi's spec: LF-delimited only, with a trailing `\r`
  * stripped. Lines are split manually (never with `readline`, which also
- * splits on U+2028/U+2029 and would corrupt frames). Records that fail to
- * parse as JSON are dropped with a debug log rather than failing the
- * transport, so a chatty extension cannot take the session down.
+ * splits on U+2028/U+2029 and would corrupt frames). Lines that are no
+ * records are dropped with a debug log, so a chatty extension cannot take the
+ * session down. A record that arrived cut or damaged ends the transport: a
+ * request or a turn could wait for it forever.
  *
  * Used by `PiAdapterV2` for sessions and by `PiTextGeneration` /
  * `PiProvider` for ephemeral one-shot processes.
  */
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -28,7 +30,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import { isRejectedLaunch } from "@t3tools/provider-core/server/failure";
+import { isRejectedLaunch, UNREADABLE_OUTPUT } from "@t3tools/provider-core/server/failure";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
@@ -41,12 +43,23 @@ export class PiRpcError extends Schema.TaggedError<PiRpcError>()("PiRpcError", {
   detail: Schema.optional(Schema.String),
   /** The process ended because it did not know an option it was started with. */
   rejectedLaunch: Schema.optional(Schema.Boolean),
+  /** Which of the user's extensions kept the process from starting, and why. */
+  brokenExtension: Schema.optional(Schema.String),
+  /** How the process ended, when that is known. */
+  ended: Schema.optional(
+    Schema.Union([
+      Schema.Struct({ signal: Schema.String }),
+      Schema.Struct({ code: Schema.Number }),
+    ]),
+  ),
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {
     return `Pi RPC ${this.operation} failed${this.detail === undefined ? "" : `: ${this.detail}`}.`;
   }
 }
+
+const isPiRpcError = Schema.is(PiRpcError);
 
 export class PiRpcTimeoutError extends Schema.TaggedError<PiRpcTimeoutError>()(
   "PiRpcTimeoutError",
@@ -58,6 +71,13 @@ export class PiRpcTimeoutError extends Schema.TaggedError<PiRpcTimeoutError>()(
   override get message(): string {
     return `Pi RPC ${this.operation} failed: timed out after ${this.timeoutMs}ms.`;
   }
+}
+
+export function piExtensionDisplayName(extensionPath: string | undefined): string {
+  if (extensionPath === undefined) return "Pi extension";
+  const normalized = extensionPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  const name = normalized.slice(normalized.lastIndexOf("/") + 1).replace(/\.[^.]+$/, "");
+  return name.length === 0 ? "Pi extension" : name;
 }
 
 export type PiRpcRecord = Record<string, unknown>;
@@ -226,11 +246,37 @@ function describePiStdoutClosure(exitCode?: number): string {
   return `pi process exited with code ${exitCode}`;
 }
 
-/** The spawner reports a crash or a kill as a failure that names the signal, not as an exit code. */
-function describePiSignal(error: PlatformError.PlatformError): string {
-  const signal = /'(SIG[A-Z0-9]+)'/.exec(String(error.reason.cause))?.[1];
-  return signal === undefined ? "pi process exited" : `pi process was killed by ${signal}`;
+/** Pi ends right away when it cannot load one extension, and names it only in its error output. */
+function findBrokenPiExtension(errorOutput: string): string | undefined {
+  const found =
+    /Failed to load extension "([^"\n]+)": (?:Failed to load extension: )?([^\n]+)/.exec(
+      errorOutput,
+    );
+  return found === null
+    ? undefined
+    : `its extension “${piExtensionDisplayName(found[1])}” did not load: ${found[2]!.slice(0, 300).replace(/\.$/, "")}`;
 }
+
+/** The spawner reports a crash or a kill as a failure that names the signal, not as an exit code. */
+function piSignal(error: PlatformError.PlatformError): string | undefined {
+  return /'(SIG[A-Z0-9]+)'/.exec(String(error.reason.cause))?.[1];
+}
+
+/** What a turn that ended with its process says about it. */
+export function describePiEnd(program: string, error: unknown): string {
+  if (isPiRpcError(error) && error.detail === UNREADABLE_OUTPUT) return UNREADABLE_OUTPUT;
+  const ended = isPiRpcError(error) ? error.ended : undefined;
+  if (ended === undefined) return `${program} process exited unexpectedly.`;
+  return "signal" in ended
+    ? `${program} was killed by signal ${ended.signal}.`
+    : `${program} process exited unexpectedly with code ${ended.code}.`;
+}
+
+/**
+ * The start of a record that something waits for. What an update said comes again in the record
+ * that ends it. A bare `{` is an object an extension printed over several lines.
+ */
+const RECORD_START = /^\s*\{\s*"(?!type"\s*:\s*"(?:message|tool_execution)_update")/u;
 
 function parsePiRecord(line: string): PiRpcRecord | undefined {
   try {
@@ -277,12 +323,16 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
   let answered = false;
   let nextRequestId = 0;
 
-  const exitError = (code: number) =>
-    new PiRpcError({
+  const exitError = (code: number) => {
+    const brokenExtension = answered ? undefined : findBrokenPiExtension(stderrTail);
+    return new PiRpcError({
       operation: "read",
       detail: describePiStdoutClosure(code),
+      ...(Number.isFinite(code) ? { ended: { code } } : {}),
       ...(!answered && isRejectedLaunch(code, stderrTail) ? { rejectedLaunch: true } : {}),
+      ...(brokenExtension === undefined ? {} : { brokenExtension }),
     });
+  };
 
   const failTransport = (error: PiRpcError) =>
     Effect.gen(function* () {
@@ -303,8 +353,9 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
     Deferred.await(exitDeferred).pipe(
       Effect.map(exitError),
       Effect.catch((error) => Effect.succeed(error)),
+      // On a busy computer the exit is reported over 250 ms after the pipe breaks.
       Effect.timeoutOrElse({
-        duration: Duration.millis(250),
+        duration: "2 seconds",
         orElse: () => Effect.succeed(fallback),
       }),
       // Adapter tests run under TestClock. A planned stdout close
@@ -344,11 +395,19 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
   // `exitDeferred` before stdout-close diagnosis runs.
   yield* child.exitCode.pipe(
     Effect.matchEffect({
-      onFailure: (cause) =>
-        Deferred.fail(
+      onFailure: (cause) => {
+        const signal = piSignal(cause);
+        return Deferred.fail(
           exitDeferred,
-          new PiRpcError({ operation: "read", detail: describePiSignal(cause), cause }),
-        ),
+          new PiRpcError({
+            operation: "read",
+            detail:
+              signal === undefined ? "pi process exited" : `pi process was killed by ${signal}`,
+            ...(signal === undefined ? {} : { ended: { signal } }),
+            cause,
+          }),
+        );
+      },
       onSuccess: (code) =>
         // Why it ended can still be in the pipe, which a descendant may keep open.
         Deferred.await(stderrClosed).pipe(
@@ -382,6 +441,8 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
           for (const line of lines) {
             const record = parsePiRecord(line);
             if (record === undefined) {
+              if (RECORD_START.test(line))
+                return yield* new PiRpcError({ operation: "read", detail: UNREADABLE_OUTPUT });
               yield* Effect.logDebug("Dropping non-JSON pi stdout line.", {
                 lineLength: line.length,
               });
@@ -398,7 +459,13 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
     }
   }).pipe(
     Effect.matchCauseEffect({
-      onFailure: (cause) => failTransport(new PiRpcError({ operation: "read", cause })),
+      onFailure: (cause) => {
+        const error = Cause.squash(cause);
+        // Nobody reads the process from here on, so it must not go on working.
+        return failTransport(
+          isPiRpcError(error) ? error : new PiRpcError({ operation: "read", cause }),
+        ).pipe(Effect.andThen(terminateProcess));
+      },
       onSuccess: () =>
         failWithExitOr(new PiRpcError({ operation: "read", detail: describePiStdoutClosure() })),
     }),

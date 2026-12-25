@@ -9,12 +9,14 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import * as ServerConfig from "../config.ts";
-import { applySharedSkillsCommand, readLibrary } from "./library.ts";
+import { applySharedSkillsCommand, disabledSharedSkills, readLibrary } from "./library.ts";
 
 export class SharedSkills extends Context.Service<
   SharedSkills,
   {
     readonly list: Effect.Effect<SharedSkillsList, SharedSkillsError>;
+    /** Names of the skills switched off in the library. */
+    readonly switchedOff: Effect.Effect<ReadonlyArray<string>>;
     readonly command: (
       command: SharedSkillsCommand,
     ) => Effect.Effect<SharedSkillsList, SharedSkillsError>;
@@ -25,6 +27,9 @@ const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const homeDir = yield* HostProcess.HomeDirectory;
   const list = Effect.sync(() => readLibrary(homeDir, config.stateDir));
+  const switchedOff = Effect.sync(() =>
+    disabledSharedSkills(homeDir, config.stateDir).map((skill) => skill.name),
+  );
   const command = Effect.fn("SharedSkills.command")(function* (input: SharedSkillsCommand) {
     return yield* Effect.tryPromise({
       try: () => applySharedSkillsCommand({ homeDir, stateDir: config.stateDir, command: input }),
@@ -34,7 +39,7 @@ const make = Effect.gen(function* () {
         }),
     });
   });
-  return SharedSkills.of({ list, command });
+  return SharedSkills.of({ list, switchedOff, command });
 });
 
 export const layer = Layer.effect(SharedSkills, make);

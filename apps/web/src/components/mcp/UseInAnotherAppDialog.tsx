@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import { environmentMcpUrl } from "@t3tools/client-runtime/connection";
 import {
@@ -106,6 +107,7 @@ function Wizard({
   readonly onAuthPrompt: (open: boolean) => void;
 }) {
   const environmentId = environment.environmentId;
+  const name = usePrivacyLabel()("Computer", environmentId, environment.label);
   const outside = useOutsideAgents(environmentId);
   const session = useEnvironmentSessionState(environmentId);
   const canEnable = useAtomValue(serverEnvironment.updateSettings.permissionAtom(environmentId));
@@ -230,7 +232,7 @@ function Wizard({
 
   return (
     <>
-      <WizardHeader title={`Use SSHCode in another app (MCP) · ${environment.label}`}>
+      <WizardHeader title={`Use SSHCode in another app (MCP) · ${name}`}>
         <WizardSteps
           steps={STEPS}
           currentStep={step}
@@ -312,7 +314,7 @@ function Wizard({
               }
             />
             {gate !== "open" && gate !== "turn-on" && gate !== "public-address-needed" ? (
-              <GateMessage gate={gate} name={environment.label} />
+              <GateMessage gate={gate} name={name} />
             ) : null}
           </section>
         ) : step === 2 && choice && mcpUrl && gate === "open" ? (
@@ -332,7 +334,7 @@ function Wizard({
             />
           </section>
         ) : (
-          <GateMessage gate={gate} name={environment.label} />
+          <GateMessage gate={gate} name={name} />
         )}
         {connectionTimedOut && !connected ? (
           <p role="status" className="text-sm text-muted-foreground">
@@ -357,7 +359,7 @@ function Wizard({
                 void start();
               }}
             >
-              Retry sign-in
+              Try again
             </Button>
           ) : null
         ) : (
@@ -387,7 +389,7 @@ function Wizard({
               </Button>
             ) : step === 2 ? (
               <Button variant="outline" disabled={busy} onClick={() => void start()}>
-                Retry sign-in
+                Try again
               </Button>
             ) : null}
           </>
@@ -498,11 +500,7 @@ function PublicAddressButton({
         }
         onClick={() => void turnOn()}
       >
-        {busy
-          ? "Connecting…"
-          : controller.managedTunnelActive
-            ? "Retry T3 Connect"
-            : "Turn on T3 Connect"}
+        {busy ? "Connecting…" : controller.managedTunnelActive ? "Try again" : "Turn on T3 Connect"}
       </Button>
       {target === null ? (
         <p className="text-xs text-muted-foreground">This route cannot turn on T3 Connect.</p>

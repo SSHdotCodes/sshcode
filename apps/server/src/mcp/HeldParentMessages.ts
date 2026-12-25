@@ -28,6 +28,13 @@ export interface HeldParentMessage {
   readonly commandId: CommandId;
   readonly text: string;
   readonly recordAcceptance?: () => void;
+  /** Older updates this one pushed out: how many, and the chats that hold them. */
+  readonly leftOut?: LeftOutUpdates;
+}
+
+interface LeftOutUpdates {
+  readonly count: number;
+  readonly threadIds: ReadonlyArray<ThreadId>;
 }
 
 /**
@@ -42,6 +49,23 @@ export const MAX_HELD_PER_PARENT = 50;
 /** Includes sender labels and batch framing, not just message bodies. */
 export const MAX_HELD_TEXT = 16_000;
 const encodeBatchIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
+const mergeLeftOut = (
+  parts: ReadonlyArray<LeftOutUpdates | undefined>,
+): LeftOutUpdates | undefined => {
+  const some = parts.filter((part) => part !== undefined);
+  if (some.length === 0) return undefined;
+  return {
+    count: some.reduce((sum, part) => sum + part.count, 0),
+    threadIds: [...new Set(some.flatMap((part) => part.threadIds))],
+  };
+};
+/** Names a few chats at most: the note counts against the same room as the updates. */
+const leftOutNote = ({ count, threadIds }: LeftOutUpdates, noun = "") => {
+  const chats = threadIds.slice(0, 4).join(", ") + (threadIds.length > 4 ? " and others" : "");
+  return count === 1
+    ? `The first${noun} is left out; read it in ${chats}.`
+    : `The first ${count}${noun === "" ? "" : `${noun}s`} are left out; read them in ${chats}.`;
+};
 const messageSize = (message: HeldParentMessage) =>
   message.text.length + message.senderTitle.length + message.senderThreadId.length + 64;
 
@@ -86,7 +110,10 @@ export function shouldHoldForParent(input: {
   );
 }
 
-/** Adds a message, ignoring a retry of one already held and dropping the oldest past the cap. */
+/**
+ * Adds a message, ignoring a retry of one already held. Past the cap the oldest go, and the one
+ * that then comes first says so.
+ */
 export function addHeldMessage(
   held: ReadonlyArray<HeldParentMessage>,
   message: HeldParentMessage,
@@ -97,15 +124,25 @@ export function addHeldMessage(
     message.text.length > MAX_HELD_TEXT / 2
       ? omitted + message.text.slice(-(MAX_HELD_TEXT / 2 - omitted.length))
       : message.text;
-  const next = [
+  const next: Array<HeldParentMessage> = [
     ...held,
     { ...message, senderTitle: message.senderTitle.slice(0, 120), text },
-  ].slice(-MAX_HELD_PER_PARENT);
-  while (
-    next.length > 1 &&
-    next.reduce((size, item) => size + messageSize(item), 128) > MAX_HELD_TEXT
-  ) {
-    next.shift();
+  ];
+  const size = () => {
+    const leftOut = mergeLeftOut(next.map((item) => item.leftOut));
+    return next.reduce(
+      (sum, item) => sum + messageSize(item),
+      128 + (leftOut === undefined ? 0 : leftOutNote(leftOut).length),
+    );
+  };
+  while (next.length > 1 && (next.length > MAX_HELD_PER_PARENT || size() > MAX_HELD_TEXT)) {
+    const gone = next.shift()!;
+    const leftOut = mergeLeftOut([
+      gone.leftOut,
+      { count: 1, threadIds: [gone.senderThreadId] },
+      next[0]!.leftOut,
+    ])!;
+    next[0] = { ...next[0]!, leftOut };
   }
   return next;
 }
@@ -117,13 +154,15 @@ export const combineHeldMessages = Effect.fnUntraced(function* (
 ) {
   const first = held[0];
   if (first === undefined) return null;
+  const leftOut = mergeLeftOut(held.map((message) => message.leftOut));
   if (held.length === 1) {
     return {
       projectId: first.projectId,
       senderThreadId: first.senderThreadId,
       messageId: first.messageId,
       commandId: first.commandId,
-      text: first.text,
+      text:
+        leftOut === undefined ? first.text : `${leftOutNote(leftOut, " update")}\n\n${first.text}`,
     };
   }
   const senders = new Set(held.map((message) => message.senderThreadId));
@@ -142,7 +181,9 @@ export const combineHeldMessages = Effect.fnUntraced(function* (
     messageId: MessageId.make(`message:held-subagent-updates:${key}`),
     commandId: CommandId.make(`server:held-subagent-updates:${key}`),
     text: [
-      `Your subagents sent ${held.length} updates while you were idle:`,
+      leftOut === undefined
+        ? `Your subagents sent ${held.length} updates while you were idle:`
+        : `Your subagents sent ${held.length + leftOut.count} updates while you were idle. ${leftOutNote(leftOut)}`,
       ...held.map(
         (message) =>
           `From "${message.senderTitle}" (thread ${message.senderThreadId}):\n${message.text}`,

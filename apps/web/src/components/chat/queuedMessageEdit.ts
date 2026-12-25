@@ -33,7 +33,7 @@ export async function prepareQueuedEditAttachments(input: {
 }) {
   const files = input.files.length === 0 ? [] : await input.uploadFiles(input.files);
   if (files.length !== input.files.length)
-    throw new Error("Retry or remove failed uploads before saving.");
+    throw new Error("Some files were not uploaded. Try them again or remove them, then save.");
   const images = await Promise.all(
     input.images.map(async (image) => ({
       type: "image" as const,

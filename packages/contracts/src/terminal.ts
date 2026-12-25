@@ -101,9 +101,13 @@ export const TerminalObserveInput = Schema.Struct({
 });
 export type TerminalObserveInput = Schema.Codec.Encoded<typeof TerminalObserveInput>;
 
+/** The longest text one write takes; clients send a longer paste in several. */
+export const TERMINAL_WRITE_MAX_LENGTH = 65_536;
 export const TerminalWriteInput = Schema.Struct({
   ...TerminalSessionInput.fields,
-  data: Schema.String.check(Schema.isNonEmpty()).check(Schema.isMaxLength(65_536)),
+  data: Schema.String.check(Schema.isNonEmpty()).check(
+    Schema.isMaxLength(TERMINAL_WRITE_MAX_LENGTH),
+  ),
 });
 export type TerminalWriteInput = Schema.Codec.Encoded<typeof TerminalWriteInput>;
 
@@ -284,7 +288,7 @@ export class TerminalCwdNotFoundError extends Schema.TaggedError<TerminalCwdNotF
   },
 ) {
   override get message() {
-    return `Terminal cwd does not exist: ${this.cwd}`;
+    return `This folder is not there: ${this.cwd}`;
   }
 }
 
@@ -295,7 +299,7 @@ export class TerminalCwdNotDirectoryError extends Schema.TaggedError<TerminalCwd
   },
 ) {
   override get message() {
-    return `Terminal cwd is not a directory: ${this.cwd}`;
+    return `This is not a folder: ${this.cwd}`;
   }
 }
 
@@ -307,7 +311,7 @@ export class TerminalCwdStatError extends Schema.TaggedError<TerminalCwdStatErro
   },
 ) {
   override get message() {
-    return `Failed to access terminal cwd: ${this.cwd}`;
+    return `This folder could not be opened: ${this.cwd}`;
   }
 }
 
@@ -328,7 +332,7 @@ export class TerminalHistoryError extends Schema.TaggedError<TerminalHistoryErro
   },
 ) {
   override get message() {
-    return `Failed to ${this.operation} terminal history for thread: ${this.threadId}, terminal: ${this.terminalId}`;
+    return "The terminal's earlier output could not be read.";
   }
 }
 
@@ -340,7 +344,7 @@ export class TerminalSessionLookupError extends Schema.TaggedError<TerminalSessi
   },
 ) {
   override get message() {
-    return `Unknown terminal thread: ${this.threadId}, terminal: ${this.terminalId}`;
+    return "This terminal is closed.";
   }
 }
 
@@ -351,7 +355,7 @@ export class TerminalProviderInstanceNotFoundError extends Schema.TaggedError<Te
   },
 ) {
   override get message() {
-    return `Provider instance is not available: ${this.providerInstanceId}`;
+    return "This provider is not set up on this computer.";
   }
 }
 
@@ -366,7 +370,7 @@ export class TerminalProviderEnvironmentError extends Schema.TaggedError<Termina
   override get message() {
     return (
       this.detail ??
-      `Could not prepare the terminal environment for provider instance: ${this.providerInstanceId}`
+      "The terminal could not be set up for this provider. Check its settings, then try again."
     );
   }
 }
@@ -379,7 +383,7 @@ export class TerminalNotRunningError extends Schema.TaggedError<TerminalNotRunni
   },
 ) {
   override get message() {
-    return `Terminal is not running for thread: ${this.threadId}, terminal: ${this.terminalId}`;
+    return "This terminal is not running.";
   }
 }
 
@@ -393,7 +397,7 @@ export class TerminalWriteError extends Schema.TaggedError<TerminalWriteError>()
   },
 ) {
   override get message() {
-    return `Failed to write to terminal for thread: ${this.threadId}, terminal: ${this.terminalId}, PID: ${this.terminalPid}`;
+    return "The terminal did not take what you typed.";
   }
 }
 
@@ -409,7 +413,7 @@ export class TerminalResizeError extends Schema.TaggedError<TerminalResizeError>
   },
 ) {
   override get message() {
-    return `Failed to resize terminal for thread: ${this.threadId}, terminal: ${this.terminalId}, PID: ${this.terminalPid} to ${this.cols}x${this.rows}`;
+    return "The terminal could not be resized.";
   }
 }
 

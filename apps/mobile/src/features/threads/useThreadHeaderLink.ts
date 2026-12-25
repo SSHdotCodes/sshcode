@@ -7,7 +7,7 @@ import {
   remoteLinkFolderAccess,
   remoteLinkPeerName,
   remoteLinkRowLabel,
-  remoteThreadLinkEntries,
+  standingLinkEntries,
   supportsRemoteThreadLinks,
   threadLinkEntries,
 } from "@t3tools/client-runtime/thread-links";
@@ -39,9 +39,9 @@ export function useThreadHeaderLink(thread: EnvironmentThreadShell | null) {
   const linkState = useMemo(() => {
     if (thread === null) return { line: null };
     const allEntries = threadLinkEntries(thread);
-    const entries = remoteSupported
-      ? allEntries
-      : allEntries.filter((entry) => entry.kind === "local");
+    const entries = standingLinkEntries(
+      remoteSupported ? allEntries : allEntries.filter((entry) => entry.kind === "local"),
+    );
     const first = entries[0];
     const titles = new Map(
       shells
@@ -71,7 +71,9 @@ export function useThreadHeaderLink(thread: EnvironmentThreadShell | null) {
       openThread(linkPeer);
       return;
     }
-    const remote = remoteThreadLinkEntries(thread)[0];
+    const remote = standingLinkEntries(threadLinkEntries(thread)).find(
+      (entry) => entry.kind === "remote",
+    );
     if (remote !== undefined && remoteSupported) {
       navigation.navigate("LinkSettings", {
         environmentId: String(thread.environmentId),

@@ -50,6 +50,8 @@ interface ComposerPrimaryActionsProps {
   sendDisabledReason: string | null;
   isConnecting: boolean;
   isEnvironmentUnavailable: boolean;
+  /** Why sending is unavailable when the computer itself is connected. */
+  unavailableReason?: string | null | undefined;
   isPreparingWorktree: boolean;
   hasSendableContent: boolean;
   canResume?: boolean;
@@ -108,6 +110,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   sendDisabledReason,
   isConnecting,
   isEnvironmentUnavailable,
+  unavailableReason,
   isPreparingWorktree,
   hasSendableContent,
   canResume = false,
@@ -164,6 +167,12 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   const stopOnClick: MouseEventHandler<HTMLButtonElement> = (event) => {
     if (event.detail > 1) return;
     stopEverything();
+  };
+  // Continue takes Stop's place a moment after the stop lands: the last of several impatient
+  // clicks on Stop must not set the agent going again.
+  const resumeOnClick: MouseEventHandler<HTMLButtonElement> = (event) => {
+    if (event.detail > 1) return;
+    onResume?.();
   };
   const pointerFocusProps = preserveComposerFocusOnPointerDown
     ? { onPointerDown: preventPointerFocus }
@@ -359,7 +368,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           ? "Steer message"
           : "Submit message";
   const submitStatus = isEnvironmentUnavailable
-    ? "Computer disconnected"
+    ? (unavailableReason ?? "Computer disconnected")
     : (sendDisabledReason ??
       (isConnecting
         ? "Connecting"
@@ -409,7 +418,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
             ),
       )}
       {...pointerFocusProps}
-      onClick={isStopPrimary ? stopOnClick : showResume ? onResume : onSubmitMessage}
+      onClick={isStopPrimary ? stopOnClick : showResume ? resumeOnClick : onSubmitMessage}
       disabled={primaryDisabled}
       aria-label={isStopPrimary ? stopLabel : (submitStatus ?? submitLabel)}
     >

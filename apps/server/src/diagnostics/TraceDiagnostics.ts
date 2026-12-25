@@ -7,6 +7,7 @@ import type {
   ServerTraceDiagnosticsSpanOccurrence,
   ServerTraceDiagnosticsSpanSummary,
 } from "@t3tools/contracts";
+import { sanitizeDiagnosticText } from "@t3tools/shared/secretText";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -17,8 +18,6 @@ import * as PlatformError from "effect/PlatformError";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-
-import { sanitizeDiagnosticText } from "./commandRedaction.ts";
 
 interface TraceRecordLike {
   readonly type?: unknown;
@@ -54,7 +53,7 @@ export class TraceFileReadError extends Schema.TaggedError<TraceFileReadError>()
   },
 ) {
   override get message(): string {
-    return `Failed to read local trace file '${this.traceFilePath}'.`;
+    return `The trace file '${this.traceFilePath}' could not be read.`;
   }
 }
 
@@ -491,7 +490,7 @@ export const make = Effect.gen(function* () {
             readFailureError ??
             ({
               kind: "trace-file-not-found",
-              message: "No local trace files were found.",
+              message: "There are no trace files yet.",
             } satisfies TraceDiagnosticsErrorSummary),
         });
       }

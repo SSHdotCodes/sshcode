@@ -30,6 +30,13 @@ export function deriveHomeEmptyState(state: WorkspaceState, computer = "your Mac
   }
 
   if (!state.hasLoadedShellSnapshot) {
+    if (state.networkStatus === "offline") {
+      return {
+        title: "No internet connection",
+        detail: "Your chats appear here once this phone is online.",
+        loading: false,
+      };
+    }
     if (
       state.connectionState === "available" ||
       state.connectionState === "offline" ||

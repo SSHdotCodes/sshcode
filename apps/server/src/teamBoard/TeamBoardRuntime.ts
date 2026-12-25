@@ -14,6 +14,7 @@ import { currentAgentToolPolicyState } from "../mcp/AgentToolPolicy.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -54,6 +55,10 @@ const handled = <A, E>(action: string, effect: Effect.Effect<A, E>) =>
   effect.pipe(
     Effect.catchCause(() => Effect.logWarning("Team board operation failed", { action })),
   );
+
+/** What only the start reads: nothing asks again when one of its reads fails. The start waits for it. */
+const startRead = <A, E, R>(read: Effect.Effect<A, E, R>) =>
+  Effect.retry(read, { schedule: Schedule.spaced("1 second"), times: 3 });
 
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -150,6 +155,7 @@ export const layer = Layer.effectDiscard(
     const readMember = Effect.fnUntraced(function* (
       task: OrchestrationV2Subagent & { childThreadId: ThreadId },
       child: RosterChild | undefined,
+      sharedPaths: ReadonlySet<string>,
     ) {
       if (child === undefined) return undefined;
       // Remove independent tasks from pending membership too. A saved board
@@ -170,20 +176,22 @@ export const layer = Layer.effectDiscard(
           ? undefined
           : ((yield* git.worktreeBase(checkout.cwd)) ?? (yield* git.head(checkout.cwd))));
       const resumedFrom: RunId[] = [];
-      let source = child.restartContinuationOfRunId ?? undefined;
+      let source = child.continuesRunId ?? undefined;
       for (let transit = 0; source !== undefined && transit < 32; transit++) {
         resumedFrom.push(source);
         const prior = yield* projection.getThreadRecords(task.childThreadId, ["runs"], {
           runIds: [source],
         });
-        source = prior.runs[0]?.restartContinuationOfRunId;
+        source =
+          prior.runs[0]?.restartContinuationOfRunId ??
+          prior.runs[0]?.providerRetryContinuationOfRunId;
       }
       const member: BoardMember = {
         threadId: task.childThreadId,
         taskId: task.id,
         name: memberName(task),
         cwd: checkout.cwd,
-        worktree: child.worktreePath !== null,
+        worktree: child.worktreePath !== null && !sharedPaths.has(child.worktreePath),
         runId: child.runId,
         ...(resumedFrom.length === 0 ? {} : { resumedFrom }),
         ...(base === undefined ? {} : { base }),
@@ -205,9 +213,24 @@ export const layer = Layer.effectDiscard(
           Effect.provideService(SqlClient.SqlClient, sql),
           Effect.orElseSucceed(() => new Map<ThreadId, RosterChild>()),
         );
+        // Git cannot tell who edited a worktree that a child shares with its lead or a sibling.
+        const sharedPaths = new Set<string>();
+        const paths = new Set<string>();
+        for (const { worktreePath } of children.values()) {
+          if (worktreePath === null) continue;
+          if (paths.has(worktreePath)) sharedPaths.add(worktreePath);
+          paths.add(worktreePath);
+        }
+        if (paths.size > 0) {
+          const lead = yield* projection
+            .getThreadShell(leadId)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (lead !== null && lead.worktreePath !== null) sharedPaths.add(lead.worktreePath);
+        }
         const resolved = yield* Effect.forEach(
           local,
-          (task) => readMember(task, children.get(task.childThreadId)).pipe(Effect.option),
+          (task) =>
+            readMember(task, children.get(task.childThreadId), sharedPaths).pipe(Effect.option),
           { concurrency: 4 },
         );
         for (const entry of resolved) {
@@ -350,7 +373,8 @@ export const layer = Layer.effectDiscard(
           }
         }
       }
-      return pairs.slice(0, 256);
+      // A big team has more files in common than fit: those that clash go first.
+      return pairs.sort((left, right) => right.severity - left.severity).slice(0, 256);
     });
     const inspect = Effect.fnUntraced(function* (
       threadId: ThreadId,
@@ -449,6 +473,14 @@ export const layer = Layer.effectDiscard(
         const checkout = yield* locate(thread);
         if (checkout === undefined || !teams.some((team) => team.repo === checkout.repo)) continue;
         const tracked = known.get(thread.id);
+        // Its helper, say. Git cannot tell the two apart, and the subagent's own scan has it all.
+        const inSubagentWorktree = teams.some((team) =>
+          team.members.some(
+            (member) =>
+              member.runId !== undefined && member.worktree && member.cwd === checkout.cwd,
+          ),
+        );
+        if (tracked === undefined && inSubagentWorktree) continue;
         let edit = inspectCache.get(thread.id);
         if (tracked === undefined) {
           let baseline = chatBaseline.get(thread.id);
@@ -519,7 +551,10 @@ export const layer = Layer.effectDiscard(
         if (!activeIds.has(id) && !watched.has(id)) lastRefresh.delete(id);
     });
 
-    const nowSequence = yield* events.latestSequence().pipe(Effect.orElseSucceed(() => 0));
+    const nowSequence = yield* events.latestSequence().pipe(
+      startRead,
+      Effect.orElseSucceed(() => 0),
+    );
     // Subscribe before the startup roster read so a fresh launch cannot disappear between the two.
     const taskEvents = events.stream({ afterSequence: nowSequence, eventType: "subagent.updated" });
     yield* taskEvents.pipe(
@@ -567,7 +602,8 @@ export const layer = Layer.effectDiscard(
           ),
         ),
       ),
-      Effect.ignore,
+      // Only opening it can fail, before the first event.
+      Effect.retry(Schedule.spaced("1 second")),
       Effect.forkScoped({ startImmediately: true }),
     );
     yield* Stream.merge(
@@ -761,10 +797,9 @@ export const layer = Layer.effectDiscard(
       handled(
         "restore",
         Effect.gen(function* () {
-          const snapshot = yield* projection.getShellSnapshot({
-            location: "active",
-            interruptibleRunsOnly: true,
-          });
+          const snapshot = yield* projection
+            .getShellSnapshot({ location: "active", interruptibleRunsOnly: true })
+            .pipe(startRead);
           const grouped = new Map<ThreadId, number>();
           for (const thread of snapshot.threads) {
             const parent =
@@ -784,12 +819,17 @@ export const layer = Layer.effectDiscard(
             const repos = yield* board.recoverRepos(leadId);
             if ((grouped.get(leadId) ?? 0) < 2 && repos.size === 0) continue;
             if (repos.size > 0) knownRepos.set(leadId, new Set(repos));
-            const records = yield* projection
-              .getThreadRecords(leadId, ["subagents"])
-              .pipe(Effect.option);
-            const tasks = (Option.getOrUndefined(records)?.subagents ?? [])
-              .filter(isLocal)
-              .filter(isLive);
+            const records = yield* projection.getThreadRecords(leadId, ["subagents"]).pipe(
+              // A chat that is gone has no tasks, however often it is read.
+              Effect.catchTags({
+                ProjectionStoreThreadNotFoundError: () => Effect.succeed({ subagents: [] }),
+              }),
+              startRead,
+              Effect.option,
+            );
+            // Without its tasks an open board would count as over.
+            if (Option.isNone(records)) continue;
+            const tasks = records.value.subagents.filter(isLocal).filter(isLive);
             for (const task of tasks) {
               const current = leads.get(leadId) ?? new Map();
               if (!current.has(task.childThreadId)) current.set(task.childThreadId, task);

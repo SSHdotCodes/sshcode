@@ -77,8 +77,10 @@ const layerDesktopUpdates = Layer.succeed(DesktopUpdates.DesktopUpdates, {
 const layerDesktopWindow = (selectedAction: Deferred.Deferred<string>) =>
   Layer.succeed(DesktopWindow.DesktopWindow, {
     createMain: Effect.die("unexpected createMain"),
-    ensureMain: Effect.die("unexpected ensureMain"),
-    revealOrCreateMain: Effect.die("unexpected revealOrCreateMain"),
+    ensureMain: Deferred.succeed(selectedAction, "main-left-hidden").pipe(Effect.as(null as never)),
+    revealOrCreateMain: Deferred.succeed(selectedAction, "main-shown").pipe(
+      Effect.as(null as never),
+    ),
     activate: Effect.void,
     createMainIfBackendReady: Effect.void,
     showConnectingSplash: Effect.void,
@@ -189,6 +191,30 @@ describe("DesktopApplicationMenu", () => {
 
       settingsClick({} as Electron.MenuItem, {} as Electron.BrowserWindow, {} as KeyboardEvent);
       assert.equal(yield* Deferred.await(selectedAction), "open-settings");
+    }),
+  );
+
+  // On a Mac a closed window is only hidden, and what an update check finds shows in its page.
+  it.effect("shows the main window when asked to check for updates", () =>
+    Effect.gen(function* () {
+      const selectedAction = yield* Deferred.make<string>();
+      const applicationMenuTemplate =
+        yield* Deferred.make<readonly Electron.MenuItemConstructorOptions[]>();
+
+      yield* configureMenu(selectedAction, applicationMenuTemplate, { platform: "darwin" });
+
+      const template = yield* Deferred.await(applicationMenuTemplate);
+      const submenu = template[0]?.submenu;
+      if (!Array.isArray(submenu)) {
+        throw new Error("Expected application menu submenu to be an array.");
+      }
+      const click = submenu.find((item) => item.label === "Check for Updates...")?.click;
+      if (typeof click !== "function") {
+        throw new Error("Expected Check for Updates to have a click handler.");
+      }
+
+      click({} as Electron.MenuItem, {} as Electron.BrowserWindow, {} as KeyboardEvent);
+      assert.equal(yield* Deferred.await(selectedAction), "main-shown");
     }),
   );
 

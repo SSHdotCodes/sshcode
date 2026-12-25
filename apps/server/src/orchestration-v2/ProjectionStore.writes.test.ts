@@ -9,6 +9,7 @@ import {
   NodeId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ExecutionNode,
+  type OrchestrationV2Run,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -21,6 +22,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import { vi } from "vite-plus/test";
 
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -472,5 +474,65 @@ it.effect("reads a node stored in its short form exactly as one stored whole", (
     for (const row of yield* storedPayloads) assert.notInclude(row.payload_json, '"threadId"');
     assert.deepEqual({ payloads: yield* payloads, read: yield* read }, short);
     for (const entry of nodes) assert.isTrue(yield* projections.isNodeStored(entry));
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a new or ended node is told apart from the stored one without its JSON", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    yield* projections.apply(created(threadId, "Nodes"));
+    yield* projections.apply(nodeEvent(node(1)));
+    const encoded = yield* Effect.acquireRelease(
+      Effect.sync(() => vi.spyOn(JSON, "stringify")),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    );
+    assert.isFalse(yield* projections.isNodeStored(node(1, { id: NodeId.make("node:new") })));
+    assert.isFalse(yield* projections.isNodeStored(node(2)));
+    assert.equal(encoded.mock.calls.length, 0);
+    assert.isTrue(yield* projections.isNodeStored(node(1)));
+    // The same status is not enough.
+    assert.isFalse(yield* projections.isNodeStored(node(1, { startedAt: at(5) })));
+    assert.isFalse(yield* projections.isNodeStored(node(1, { countsForRun: true })));
+  }).pipe(Effect.scoped, Effect.provide(layerTest)),
+);
+
+it.effect("a follow-up bound to a turn that ended meanwhile leaves the turn ended", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const instanceId = ProviderInstanceId.make("codex");
+    const running: OrchestrationV2Run = {
+      id: RunId.make("run:bound"),
+      threadId,
+      ordinal: 1,
+      providerInstanceId: instanceId,
+      modelSelection: { instanceId, model: "test-model" },
+      providerThreadId: null,
+      userMessageId: MessageId.make("message:bound"),
+      rootNodeId: null,
+      activeAttemptId: null,
+      status: "running",
+      requestedAt: at(0),
+      startedAt: at(1),
+      completedAt: null,
+      checkpointId: null,
+      contextHandoffId: null,
+    };
+    const write = (payload: OrchestrationV2Run) =>
+      sink.write({ events: [{ ...envelope(), type: "run.updated", payload }] });
+    yield* write(running);
+    yield* write({ ...running, status: "completed", completedAt: at(5) });
+    // Both writers read the run while it was running.
+    const delegatedTaskId = NodeId.make("node:follow-up");
+    yield* write(EventSink.runFieldsWrite(running, { delegatedTaskId }));
+    yield* write(EventSink.runFieldsWrite(running, { workStartedAt: at(9) }));
+    const sql = yield* SqlClient.SqlClient;
+    const [row] = yield* sql<{ readonly payload_json: string }>`
+      SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id = ${running.id}
+    `;
+    const stored = yield* ProjectionStore.decodeRunPayload(row!.payload_json);
+    assert.equal(stored.status, "completed");
+    assert.deepEqual(stored.completedAt, at(5));
+    assert.equal(stored.delegatedTaskId, delegatedTaskId);
+    assert.isUndefined(stored.workStartedAt);
   }).pipe(Effect.provide(layerTest)),
 );

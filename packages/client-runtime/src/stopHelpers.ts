@@ -12,15 +12,14 @@ export function describeThreadHelpers(input: {
   readonly monitors: ReadonlyArray<Pick<MonitorInfo, "description">>;
   readonly pullRequests?: ReadonlyArray<Pick<ThreadPullRequestLink, "number" | "watch">>;
 }): string | null {
+  const subagents = input.subagents.filter(
+    (task) =>
+      task.origin === "app_owned" &&
+      task.childThreadId !== null &&
+      (task.status === "pending" || task.status === "running" || task.status === "waiting"),
+  );
   const names = [
-    ...input.subagents
-      .filter(
-        (task) =>
-          task.origin === "app_owned" &&
-          task.childThreadId !== null &&
-          (task.status === "pending" || task.status === "running" || task.status === "waiting"),
-      )
-      .map((task) => task.title || task.prompt || "Child task"),
+    ...subagents.map((task) => task.title || task.prompt || "Subagent"),
     ...input.monitors.map((monitor) => monitor.description),
     ...(input.pullRequests ?? [])
       .filter((pr) => pr.watch !== undefined)
@@ -34,5 +33,8 @@ export function describeThreadHelpers(input: {
       return text.length > 40 ? `${text.slice(0, 39)}…` : text;
     })
     .join(", ");
-  return `Keeps ${names.length} ${names.length === 1 ? "subagent" : "subagents"} running: ${brief}${names.length > 2 ? `, +${names.length - 2} more` : ""}`;
+  // Monitors and pull request watches are no subagents. The phone writes this after "Stop reply ".
+  const kind = subagents.length < names.length ? "task" : "subagent";
+  const kept = `Keeps ${names.length} ${kind}${names.length === 1 ? "" : "s"} running`;
+  return `${kept}: ${brief}${names.length > 2 ? `, +${names.length - 2} more` : ""}`;
 }

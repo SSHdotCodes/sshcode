@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import { resolveEnvironmentMachineKind } from "@t3tools/contracts";
 import {
@@ -11,7 +12,7 @@ import { environmentCatalog } from "~/connection/catalog";
 import type { EnvironmentPresentation } from "~/state/environments";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
-import { toastManager } from "../ui/toast";
+import { toastCommandFailure } from "~/state/commandFailureToast";
 import { EnvironmentRow, environmentTransportLabel } from "./EnvironmentRow";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
 import { searchableSetting } from "./settingsSearch";
@@ -55,6 +56,7 @@ export function GitHubRoutingSettings({
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
   const update = useAtomCommand(environmentCatalog.setGitHubRoutingPermission);
   const [saving, setSaving] = useState(false);
+  const privateLabel = usePrivacyLabel();
 
   if (environments.length < 2) return null;
 
@@ -66,7 +68,8 @@ export function GitHubRoutingSettings({
       summary={
         summarizeGitHubRouting(
           environments.map((environment) => ({
-            label: environment.label,
+            // As its row below, which hides the name under the same words.
+            label: privateLabel("Computer", environment.environmentId, environment.label),
             permission: gitHubRoutingPermissionFor(environment.entry, permissions),
           })),
         ) ?? "Off"
@@ -81,6 +84,7 @@ export function GitHubRoutingSettings({
         <EnvironmentRow
           key={environment.environmentId}
           kind={resolveEnvironmentMachineKind(environment.serverConfig)}
+          environmentId={environment.environmentId}
           label={environment.label}
           subtitle={environmentTransportLabel(environment)}
         >
@@ -96,11 +100,9 @@ export function GitHubRoutingSettings({
               void update({ environmentId: environment.environmentId, permission }).then(
                 (result) => {
                   setSaving(false);
-                  if (result._tag === "Failure")
-                    toastManager.add({
-                      type: "error",
-                      title: "Could not save GitHub routing permission",
-                    });
+                  toastCommandFailure(result, "Could not save GitHub routing permission", {
+                    cutOffToo: true,
+                  });
                 },
               );
             }}
@@ -108,7 +110,7 @@ export function GitHubRoutingSettings({
             <SelectTrigger
               size="xs"
               className="w-32"
-              aria-label={`${environment.label} GitHub routing`}
+              aria-label={`${privateLabel("Computer", environment.environmentId, environment.label)} GitHub routing`}
             >
               <SelectValue />
             </SelectTrigger>

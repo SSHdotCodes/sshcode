@@ -195,7 +195,7 @@ function BotSheet({ environmentId, bot }: { environmentId: EnvironmentId; bot: B
               autoComplete="off"
               onChange={(event) => update({ name: event.target.value })}
               onKeyDown={(event) => {
-                if (event.key === "Enter") void save();
+                if (event.key === "Enter" && !event.nativeEvent.isComposing) void save();
               }}
             />
           </div>

@@ -473,6 +473,28 @@ describe("GitCafePullRequestProvider", () => {
     }).pipe(Effect.provide(server.layer));
   });
 
+  it.effect("neither merges nor approves a commit pushed after the one the reader saw", () => {
+    const server = fakeGitCafe({ "GET /repos/owner/repo/pulls/7": pull });
+    return Effect.gen(function* () {
+      const provider = yield* GitCafePullRequestProvider.make;
+      const merge = yield* Effect.flip(
+        provider.runAction({ ...target, action: "merge", expectedHeadSha: baseOid }),
+      );
+      const approval = yield* Effect.flip(
+        provider.submitReview({
+          ...target,
+          verdict: "approve",
+          body: "",
+          comments: [],
+          headSha: baseOid,
+        }),
+      );
+      for (const refused of [merge, approval])
+        assert.include(refused.detail, "New commits were pushed");
+      assert.deepStrictEqual(server.writes(), []);
+    }).pipe(Effect.provide(server.layer));
+  });
+
   it.effect(
     "lands a stack through a layer only while its heads are the ones the reader saw",
     () => {

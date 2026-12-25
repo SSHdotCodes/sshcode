@@ -23,6 +23,9 @@ const processOutput = (stdout: string): VcsProcess.VcsProcessOutput => ({
 const normalizeGitArgs = (args: ReadonlyArray<string>): ReadonlyArray<string> =>
   args[0] === "-C" && args.length >= 2 ? args.slice(2) : args;
 
+/** What Git is asked about a folder, all in one program. */
+const askRepository = "rev-parse --is-inside-work-tree --show-toplevel --git-common-dir";
+
 describe("VcsDriverRegistry", () => {
   it.effect("routes directly by VCS driver kind for non-repository workflows", () => {
     const layer = Layer.effect(VcsDriverRegistry.VcsDriverRegistry, VcsDriverRegistry.make).pipe(
@@ -49,8 +52,13 @@ describe("VcsDriverRegistry", () => {
 
   // Answers detection like git: the nearest folder at or above the cwd, up to
   // `rootDir`, that holds `.git` is the repository.
-  const makeDiskBackedLayer = (rootDir: string, calls: string[]) =>
+  const makeDiskBackedLayer = (
+    rootDir: string,
+    calls: string[],
+    fileSystem: Layer.Layer<FileSystem.FileSystem> = NodeServices.layer,
+  ) =>
     Layer.effect(VcsDriverRegistry.VcsDriverRegistry, VcsDriverRegistry.make).pipe(
+      Layer.provide(fileSystem),
       Layer.provide(NodeServices.layer),
       Layer.provide(
         Layer.mock(VcsProjectConfig.VcsProjectConfig)({
@@ -76,10 +84,9 @@ describe("VcsDriverRegistry", () => {
                   stderr: "fatal: not a git repository",
                 };
               }
-              if (command === "rev-parse --is-inside-work-tree") return processOutput("true\n");
-              if (command === "rev-parse --show-toplevel") return processOutput(`${repoDir}\n`);
-              if (command === "rev-parse --git-common-dir") {
-                return processOutput(`${path.relative(input.cwd, path.join(repoDir, ".git"))}\n`);
+              if (command === askRepository) {
+                const commonDir = path.relative(input.cwd, path.join(repoDir, ".git"));
+                return processOutput(`true\n${repoDir}\n${commonDir}\n`);
               }
               return processOutput("");
             }).pipe(Effect.provide(NodeServices.layer), Effect.orDie),
@@ -104,12 +111,37 @@ describe("VcsDriverRegistry", () => {
 
         assert.equal(first.repository.rootPath, repoDir);
         assert.equal(second.repository.rootPath, repoDir);
-        assert.deepStrictEqual(calls, [
-          "rev-parse --is-inside-work-tree",
-          "rev-parse --show-toplevel",
-          "rev-parse --git-common-dir",
-        ]);
+        assert.deepStrictEqual(calls, [askRepository]);
       }).pipe(Effect.provide(makeDiskBackedLayer(repoDir, calls)));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("checks a known repository on disk in one go", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const repoDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vcs-registry-" });
+      const cwd = path.join(repoDir, "packages", "app");
+      yield* fs.makeDirectory(path.join(repoDir, ".git"));
+      yield* fs.makeDirectory(cwd, { recursive: true });
+      const seen: string[] = [];
+      const watched = Layer.succeed(FileSystem.FileSystem, {
+        ...fs,
+        exists: (file) =>
+          Effect.sync(() => seen.push("asked")).pipe(
+            Effect.andThen(fs.exists(file)),
+            Effect.tap(() => Effect.sync(() => seen.push("answered"))),
+          ),
+      });
+
+      yield* Effect.gen(function* () {
+        const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
+        yield* registry.resolve({ cwd });
+        seen.length = 0;
+        yield* registry.resolve({ cwd });
+        assert.isAbove(seen.length, 4);
+        assert.equal(seen.indexOf("answered"), seen.length / 2);
+      }).pipe(Effect.provide(makeDiskBackedLayer(repoDir, [], watched)));
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -129,7 +161,7 @@ describe("VcsDriverRegistry", () => {
 
         assert.equal(yield* registry.detect({ cwd: repoDir }), null);
         // With no `.git` left on disk, the second detection needs no git.
-        assert.equal(calls.filter((call) => call === "rev-parse --is-inside-work-tree").length, 1);
+        assert.equal(calls.filter((call) => call === askRepository).length, 1);
       }).pipe(Effect.provide(makeDiskBackedLayer(repoDir, calls)));
     }).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -199,7 +231,7 @@ describe("VcsDriverRegistry", () => {
 
         assert.equal((yield* registry.detect({ cwd: repoDir }))?.repository.rootPath, repoDir);
         // Only the detection after `git init` runs git.
-        assert.equal(calls.filter((call) => call === "rev-parse --is-inside-work-tree").length, 1);
+        assert.equal(calls.filter((call) => call === askRepository).length, 1);
       }).pipe(Effect.provide(makeDiskBackedLayer(repoDir, calls)));
     }).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -222,7 +254,7 @@ describe("VcsDriverRegistry", () => {
 
         yield* fs.makeDirectory(path.join(folder, ".git"));
         assert.equal((yield* registry.detect({ cwd: folder }))?.repository.rootPath, folder);
-        assert.equal(calls.length, 3);
+        assert.deepStrictEqual(calls, [askRepository]);
       }).pipe(Effect.provide(Layer.merge(TestClock.layer(), makeDiskBackedLayer(folder, calls))));
     }).pipe(Effect.provide(NodeServices.layer)),
   );

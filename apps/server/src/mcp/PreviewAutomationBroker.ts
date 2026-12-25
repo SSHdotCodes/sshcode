@@ -350,6 +350,9 @@ const classifyResponseError = (
         ...(remoteSelectorLength === undefined && context.selectorLength === undefined
           ? {}
           : { selectorLength: remoteSelectorLength ?? context.selectorLength }),
+        ...(context.clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID
+          ? { reason: error.message.slice(0, MAX_REASON_CHARS) }
+          : {}),
       });
     }
     case "PreviewAutomationResultTooLargeError": {

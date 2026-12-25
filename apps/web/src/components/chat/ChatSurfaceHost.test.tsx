@@ -16,11 +16,30 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 
 const list = vi.hoisted(() => ({ atom: null as unknown }));
+const messages = vi.hoisted(() => ({ asked: [] as string[], open: new Set<string>() }));
+const asks = (threadId: string) => {
+  messages.asked.push(threadId);
+  messages.open.add(threadId);
+  return () => void messages.open.delete(threadId);
+};
 vi.mock("../../state/threads", async () => {
   const { Atom } = await import("effect/reactivity");
   list.atom = Atom.make<ReadonlyArray<string>>([]).pipe(Atom.keepAlive);
-  return { environmentThreadShells: { threadRefsAtom: list.atom } };
+  return {
+    environmentThreadShells: { threadRefsAtom: list.atom },
+    environmentThreadDetails: {
+      stateAtom: ({ threadId }: { threadId: string }) =>
+        Atom.make((get) => get.addFinalizer(asks(threadId))),
+    },
+  };
 });
+const drafts = vi.hoisted(() => ({ ids: [] as string[] }));
+vi.mock("../../composerDraftStore", () => ({
+  readComposerDraftStore: () => ({
+    getDraftThreadByRef: ({ threadId }: { threadId: string }) =>
+      drafts.ids.includes(threadId) ? {} : null,
+  }),
+}));
 const setList = (rows: ReadonlyArray<string>) =>
   appAtomRegistry.set(list.atom as Atom.Writable<ReadonlyArray<string>>, rows);
 
@@ -65,6 +84,8 @@ const chatShown = () => {
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   Object.assign(seen, { mounts: 0, stops: 0, targets: [], hidden: false });
+  messages.asked = [];
+  messages.open.clear();
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -76,7 +97,29 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-// Runs first: once the chat's code is there, every later chat is shown at once.
+// The first two run while the chat's code is not there yet: later every chat is shown at once.
+it("reads the messages of the chat it opens on behind the list's own frame, before the chat view is there", async () => {
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal("requestAnimationFrame", (frame: FrameRequestCallback) => frames.push(frame));
+  vi.stubGlobal("cancelAnimationFrame", () => {});
+  await open({ environmentId: "mac", threadId: "one" });
+  await act(() => setList(["one"]));
+  // One frame for the chat view, one for its messages.
+  expect(frames).toHaveLength(2);
+  expect(messages.asked).toEqual([]);
+
+  frames[1]!(0);
+  await vi.waitFor(() => expect(messages.asked).toEqual(["one"]));
+  expect(messages.open).toContain("one");
+  expect(chatShown()).toBeNull();
+
+  // A draft's id is only reserved: asking the computer for it would say that it is gone.
+  drafts.ids = ["draft"];
+  await open({ environmentId: "mac", threadId: "draft" });
+  expect(frames).toHaveLength(2);
+  await act(() => setList([]));
+});
+
 it("lets the sidebar's list be painted before the first chat", async () => {
   const frames: FrameRequestCallback[] = [];
   vi.stubGlobal("requestAnimationFrame", (frame: FrameRequestCallback) => frames.push(frame));
@@ -85,12 +128,16 @@ it("lets the sidebar's list be painted before the first chat", async () => {
   expect(frames).toHaveLength(0);
 
   await act(() => setList(["one"]));
-  expect(frames).toHaveLength(1);
+  expect(frames).toHaveLength(2);
   expect(chatShown()).toBeNull();
+  expect(messages.asked).toEqual([]);
 
-  await act(async () => frames[0]!(0));
+  await act(async () => frames.forEach((frame) => frame(0)));
   await vi.waitFor(() => expect(chatShown()).toBe(true));
   expect(seen.mounts).toBe(1);
+  // Held until the chat view has asked for them itself.
+  expect(messages.asked).toEqual(["one"]);
+  expect(messages.open).toContain("one");
 });
 
 it("keeps the chat mounted, hidden and at rest while another page is open", async () => {

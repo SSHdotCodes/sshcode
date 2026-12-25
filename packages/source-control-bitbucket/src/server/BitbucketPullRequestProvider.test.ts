@@ -70,7 +70,51 @@ it.effect.each([
   }),
 );
 
+it.effect.each([
+  [["squash", "fast_forward"], { merge: false, squash: true, rebase: false }],
+  [["merge_commit", "rebase_fast_forward"], { merge: true, squash: false, rebase: true }],
+  // Nothing said, or nothing this app can ask for: the merge itself has to say no.
+  [undefined, { merge: true, squash: true, rebase: true }],
+  [["fast_forward"], { merge: true, squash: true, rebase: true }],
+] as const)("offers the merges the target branch allows: %j", ([strategies, expected]) =>
+  Effect.gen(function* () {
+    const pullRequest = Result.getOrThrow(
+      decodePullRequestJson(
+        JSON.stringify({
+          id: 1,
+          title: "Merge choices",
+          state: "OPEN",
+          source: { branch: { name: "feature" } },
+          destination: { branch: { name: "main", merge_strategies: strategies } },
+          created_on: "2026-09-16T00:00:00Z",
+          updated_on: "2026-09-16T00:00:00Z",
+          links: { html: { href: "https://bitbucket.org/acme/web/pull-requests/1" } },
+        }),
+      ),
+    );
+    const provider = yield* make.pipe(
+      Effect.provide(
+        Layer.mock(BitbucketPullRequestApi.BitbucketPullRequestApi)({
+          getPullRequest: () => Effect.succeed(pullRequest),
+          getDiffStat: () => Effect.succeed({ additions: 0, deletions: 0, changedFiles: 0 }),
+          getMergeability: () => Effect.succeed("mergeable" as const),
+          listChecks: () => Effect.succeed([]),
+          getRepositoryPermission: () => Effect.succeed(true),
+        }),
+      ),
+    );
+    const detail = yield* provider.getChangeRequest({
+      cwd: "/repo",
+      repository: "acme/web",
+      host: "bitbucket.org",
+      number: 1,
+    });
+    expect(detail.mergeCapabilities).toEqual(expected);
+  }),
+);
+
 for (const operation of [
+  "getDiffStat",
   "getMergeability",
   "listChecks",
   "getRepositoryPermission",
@@ -230,4 +274,85 @@ describe("bitbucketViewerPermissions", () => {
     // alone — so declining stays offered rather than being taken from them.
     expect(bitbucketViewerPermissions({ canWrite: false }).actions).toEqual(["close"]);
   });
+});
+
+describe("the commit the reader saw", () => {
+  const onNewHead = Effect.gen(function* () {
+    const writes: string[] = [];
+    const pullRequest = Result.getOrThrow(
+      decodePullRequestJson(
+        JSON.stringify({
+          id: 7,
+          title: "Pushed again",
+          state: "OPEN",
+          source: { branch: { name: "feat/page" }, commit: { hash: "newnewnewnew" } },
+          destination: { branch: { name: "main" } },
+          created_on: "2026-06-16T05:04:32.258456+00:00",
+          updated_on: "2026-06-16T05:04:33.750542+00:00",
+          links: { html: { href: "https://bitbucket.org/acme/web/pull-requests/7" } },
+        }),
+      ),
+    );
+    const provider = yield* make.pipe(
+      Effect.provide(
+        Layer.mock(BitbucketPullRequestApi.BitbucketPullRequestApi)({
+          getPullRequest: () => Effect.succeed(pullRequest),
+          getFileRevisions: () =>
+            Effect.succeed({ revisions: new Map([["a.ts", "2222222"]]), complete: true }),
+          runAction: ({ action }) => Effect.sync(() => void writes.push(action)),
+          submitReview: ({ verdict }) => Effect.sync(() => void writes.push(verdict)),
+        }),
+      ),
+    );
+    return { provider, writes };
+  });
+  const ref = { cwd: "/w", repository: "acme/web", host: "bitbucket.org", number: 7 };
+
+  it.effect("is named beside the file versions only when a tick asks for it", () =>
+    Effect.gen(function* () {
+      const { provider } = yield* onNewHead;
+      const read = provider.getFileRevisions;
+      if (read === undefined) return yield* Effect.die("file revisions missing");
+
+      const forTick = yield* read({ ...ref, paths: ["a.ts"], withHeadSha: true });
+      expect(forTick).toEqual({
+        revisions: new Map([["a.ts", "2222222"]]),
+        complete: true,
+        headSha: "newnewnewnew",
+      });
+      expect(yield* read({ ...ref, paths: ["a.ts"] })).not.toHaveProperty("headSha");
+    }),
+  );
+
+  it.effect("neither merges nor approves when another one was pushed since", () =>
+    Effect.gen(function* () {
+      const { provider, writes } = yield* onNewHead;
+      const review = { ...ref, verdict: "approve", body: "", comments: [] } as const;
+
+      const merge = yield* Effect.flip(
+        provider.runAction({ ...ref, action: "merge", expectedHeadSha: "oldoldoldold" }),
+      );
+      const approval = yield* Effect.flip(
+        provider.submitReview({ ...review, headSha: "oldoldoldold" }),
+      );
+      const onLines = yield* Effect.flip(
+        provider.submitReview({
+          ...review,
+          verdict: "comment",
+          comments: [{ path: "a.ts", position: { kind: "added", newLine: 4 }, body: "nit" }],
+          headSha: "oldoldoldold",
+        }),
+      );
+      expect([merge.detail, approval.detail, onLines.detail]).toEqual([
+        "New commits were pushed after the ones you saw. Look at them, then try again.",
+        "New commits were pushed after the ones you saw. Look at them, then try again.",
+        "New commits were pushed after the ones you saw. Look at them, then try again.",
+      ]);
+      expect(writes).toEqual([]);
+
+      yield* provider.runAction({ ...ref, action: "merge", expectedHeadSha: "newnewnewnew" });
+      yield* provider.submitReview({ ...review, headSha: "newnewnewnew" });
+      expect(writes).toEqual(["merge", "approve"]);
+    }),
+  );
 });

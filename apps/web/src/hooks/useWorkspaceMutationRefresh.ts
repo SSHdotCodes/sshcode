@@ -14,15 +14,27 @@ export function workspaceMutationRefreshToken(
  * `firstLoad` says that nothing of the resource is there yet and its first read is under way.
  * That read began after the mutation the resource opened with, so it needs no second one; a
  * mutation that arrives during it still refreshes.
+ *
+ * `busy` says that a read is under way that is worth its answer: mutations during it are one
+ * refresh once it has answered. Without it each mutation starts the read over, and a slow one never
+ * gets to its end while an agent works.
  */
 export function useWorkspaceMutationRefresh(input: {
+  readonly busy?: boolean;
   readonly enabled?: boolean;
   readonly firstLoad?: boolean;
   readonly mutationId: string | null;
   readonly refresh: () => void;
   readonly resourceKey: string;
 }): void {
-  const { enabled = true, firstLoad = false, mutationId, refresh, resourceKey } = input;
+  const {
+    busy = false,
+    enabled = true,
+    firstLoad = false,
+    mutationId,
+    refresh,
+    resourceKey,
+  } = input;
   const handledTokenRef = useRef<string | null>(null);
   const openedResourceRef = useRef<string | null>(null);
 
@@ -32,8 +44,12 @@ export function useWorkspaceMutationRefresh(input: {
     openedResourceRef.current = resourceKey;
     const token = workspaceMutationRefreshToken(resourceKey, mutationId);
     if (token === null || token === handledTokenRef.current) return;
+    if (opening && firstLoad) {
+      handledTokenRef.current = token;
+      return;
+    }
+    if (busy) return;
     handledTokenRef.current = token;
-    if (opening && firstLoad) return;
     refresh();
-  }, [enabled, firstLoad, mutationId, refresh, resourceKey]);
+  }, [busy, enabled, firstLoad, mutationId, refresh, resourceKey]);
 }

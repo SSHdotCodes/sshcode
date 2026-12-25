@@ -5,11 +5,13 @@ import {
   scopedThreadKey,
 } from "@t3tools/client-runtime/environment";
 import {
+  type AtomCommandResult,
   isAtomCommandInterrupted,
   settlePromise,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { threadWokeAt } from "@t3tools/client-runtime/state/thread-settled";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import {
   AuthOrchestrationOperateScope,
@@ -18,7 +20,9 @@ import {
   EnvironmentId,
   type ScopedThreadRef,
   ThreadId,
+  type ThreadPullRequestLink,
   sessionGrantsScope,
+  subagentParents,
 } from "@t3tools/contracts";
 import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
@@ -30,7 +34,9 @@ import { useCallback, useMemo, useRef } from "react";
 import { finishBeforeClosing, isChatWindow } from "../chatWindow/chatWindowRole";
 import { getFallbackThreadIdAfterDelete, pinOrderKeyBetween } from "../components/Sidebar.logic";
 import { useComposerDraftStore } from "../composerDraftStore";
-import { environmentSession, readEnvironmentScope } from "../state/session";
+import { forgetUnsentTextsOfChat } from "../lib/forgetUnsentTexts";
+import { markChatDeletedHere } from "../lib/vanishedChat";
+import { environmentSession, readEnvironmentScope, readOperateRefusal } from "../state/session";
 import { terminalEnvironment } from "../state/terminal";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentServerConfigsAtom } from "../state/server";
@@ -44,7 +50,6 @@ import { releaseComposerDraftUploads } from "../lib/composerDraftUploads";
 import { readLocalApi } from "../localApi";
 import { requestChoiceDialog } from "../confirmDialog";
 import {
-  loadProjectThreadShells,
   readEnvironmentSupportsAutoSettleOptOut,
   readEnvironmentSupportsPinning,
   readEnvironmentSupportsPinReorder,
@@ -56,20 +61,29 @@ import {
   readProject,
   readThreadShell,
   readThreadShells,
+  waitForThreadShell,
 } from "../state/entities";
 import { useUiStateStore } from "../uiStateStore";
 import { clearThreadPreviewState } from "../previewStateStore";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
+import { splitNeighbor, useSplitChatStore } from "../splitChatStore";
 import { buildThreadRouteParams, resolveThreadRouteRef } from "../threadRoutes";
 import {
+  addSubagents,
   formatWorktreePathForDisplay,
   getOrphanedWorktreePathForThread,
+  chatDeletionQuestion,
   worktreeDeletionQuestion,
 } from "../worktreeCleanup";
 
 /** The question about a chat's worktree waits this long for its uncommitted changes. */
 const WORKTREE_STATUS_WAIT_MS = 3_000;
+/** Subagents still running are stopped before they are deleted. */
+const SUBAGENT_DELETION_WAIT_MS = 30_000;
+/** Chats on their way to the archive. A second press meanwhile would fail there, and take the first one's Undo. */
+const archivingThreadKeys = new Set<string>();
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
+import { usePrivacyLabel } from "./usePrivacyMode";
 import { useClientSettings } from "./useSettings";
 import * as ThreadUndo from "./threadUndo";
 import { showThreadUndoNotice } from "./showThreadUndoNotice";
@@ -85,7 +99,7 @@ export class ThreadArchiveBlockedError extends Schema.TaggedError<ThreadArchiveB
   },
 ) {
   override get message(): string {
-    return "Cannot archive while the provider is active.";
+    return "This chat is still working. Stop it, then archive it.";
   }
 }
 
@@ -200,7 +214,7 @@ export async function navigateAfterThreadDeletion(navigate: () => Promise<void>)
     toastManager.add(
       stackedThreadToast({
         type: "error",
-        title: "Chat deleted, but navigation failed",
+        title: "The chat was deleted, but the next one could not be opened",
         description: error instanceof Error ? error.message : "An error occurred.",
       }),
     );
@@ -229,7 +243,7 @@ function useMarkThreadUnread() {
           toastManager.add(
             stackedThreadToast({
               type: "error",
-              title: "Failed to mark chat unread",
+              title: "Could not mark chat unread",
               description: error instanceof Error ? error.message : "An error occurred.",
             }),
           );
@@ -273,7 +287,7 @@ function threadOperationFailure(target: ScopedThreadRef) {
     : AsyncResult.failure(
         Cause.fail(
           new EnvironmentAuthorizationError({
-            message: "This connection cannot change chats.",
+            message: readOperateRefusal(target.environmentId),
             requiredScope: AuthOrchestrationOperateScope,
           }),
         ),
@@ -317,6 +331,12 @@ export function useThreadActions() {
   const unsnoozeThreadMutation = useOrchestrationCommand(threadEnvironment.unsnooze, {
     reportFailure: false,
   });
+  const watchPullRequestMutation = useOrchestrationCommand(threadEnvironment.watchPullRequest, {
+    reportFailure: false,
+  });
+  const updateMetadataMutation = useOrchestrationCommand(threadEnvironment.updateMetadata, {
+    reportFailure: false,
+  });
   const markThreadUnread = useMarkThreadUnread();
   const stopThreadSession = useOrchestrationCommand(threadEnvironment.stopSession);
   const removeWorktree = useAtomCommand(vcsEnvironment.removeWorktree, {
@@ -335,6 +355,7 @@ export function useThreadActions() {
   const sidebarThreadSortOrder = useClientSettings((settings) => settings.sidebarThreadSortOrder);
   const confirmThreadDelete = useClientSettings((settings) => settings.confirmThreadDelete);
   const confirmThreadUnpin = useClientSettings((settings) => settings.confirmThreadUnpin);
+  const privateLabel = usePrivacyLabel();
   const clearComposerDraftForThread = useComposerDraftStore((store) => store.clearDraftThread);
   const clearProjectDraftThreadById = useComposerDraftStore(
     (store) => store.clearProjectDraftThreadById,
@@ -365,6 +386,18 @@ export function useThreadActions() {
     return resolveThreadRouteRef(currentRouteParams);
   }, [router]);
 
+  /**
+   * Whether this chat is the one on screen now. Ask again once a command is done: meanwhile its
+   * reader can have opened another chat, and split view moves on to the chat beside it by itself.
+   */
+  const isStillOpen = useCallback(
+    (target: ScopedThreadRef) => {
+      const current = getCurrentRouteThreadRef();
+      return current !== null && scopedThreadKey(current) === scopedThreadKey(target);
+    },
+    [getCurrentRouteThreadRef],
+  );
+
   const unarchiveThread = useCallback(
     async (target: ScopedThreadRef, opts: { navigate?: boolean } = {}) => {
       ThreadUndo.invalidate("archive", scopedThreadKey(target));
@@ -389,6 +422,32 @@ export function useThreadActions() {
     [router, unarchiveThreadMutation],
   );
 
+  /** Settling and archiving end the chat's pull request watches; Undo goes on with them. */
+  const resumePullRequestWatches = useCallback(
+    async (
+      target: ScopedThreadRef,
+      links: ReadonlyArray<ThreadPullRequestLink>,
+    ): Promise<AtomCommandResult<unknown, unknown>> => {
+      for (const { host, repository, number, watch } of links) {
+        if (watch === undefined) continue;
+        const result = await watchPullRequestMutation({
+          environmentId: target.environmentId,
+          input: {
+            threadId: target.threadId,
+            host,
+            repository,
+            number,
+            watching: true,
+            resume: watch,
+          },
+        });
+        if (result._tag === "Failure") return result;
+      }
+      return AsyncResult.success(undefined);
+    },
+    [watchPullRequestMutation],
+  );
+
   const archiveThread = useCallback(
     async (target: ScopedThreadRef, opts: { onArchived?: () => void } = {}) => {
       const resolved = resolveThreadTarget(target);
@@ -405,24 +464,31 @@ export function useThreadActions() {
         );
       }
 
+      const threadKey = scopedThreadKey(threadRef);
+      if (archivingThreadKeys.has(threadKey)) return AsyncResult.success(undefined);
+
       const currentRouteThreadRef = getCurrentRouteThreadRef();
       // A chat's own window has no next chat to go to: it keeps showing the archived one.
       const shouldNavigateToDraft =
         !isChatWindow() &&
         currentRouteThreadRef?.threadId === threadRef.threadId &&
         currentRouteThreadRef.environmentId === threadRef.environmentId;
-      const action = ThreadUndo.begin("archive", scopedThreadKey(threadRef));
+      const { split } = useSplitChatStore.getState();
+      const beside = splitNeighbor(split, threadRef);
+      const pullRequests = thread.pullRequests ?? [];
+      const action = ThreadUndo.begin("archive", threadKey);
+      archivingThreadKeys.add(threadKey);
       const archiveResult = await archiveThreadMutation({
         environmentId: threadRef.environmentId,
         input: { threadId: threadRef.threadId },
-      });
+      }).finally(() => archivingThreadKeys.delete(threadKey));
       if (archiveResult._tag === "Failure") {
         action.finish();
         return archiveResult;
       }
       const wokeAt = threadWokeAt(thread, { now: new Date().toISOString() });
       if (wokeAt !== null) {
-        markThreadVisited(scopedThreadKey(threadRef), wokeAt);
+        markThreadVisited(threadKey, wokeAt);
       }
       refreshArchivedThreadsForEnvironment(threadRef.environmentId);
       opts.onArchived?.();
@@ -430,13 +496,37 @@ export function useThreadActions() {
         action: "Archived",
         claim: action,
         // Undo also brings the reader back when archiving moved them to a draft.
-        undo: () => unarchiveThread(threadRef, { navigate: shouldNavigateToDraft }),
-        failureTitle: "Failed to undo archive",
+        undo: async () => {
+          const unarchived = await unarchiveThread(threadRef, { navigate: shouldNavigateToDraft });
+          if (unarchived._tag === "Failure") return unarchived;
+          const result = await resumePullRequestWatches(threadRef, pullRequests);
+          if (beside === null) return result;
+          // Split view let go of the archived chat, and would again before the list has it back.
+          await waitForThreadShell(
+            threadRef,
+            undefined,
+            (shell) => shell !== null && shell.archivedAt === null,
+          );
+          if (
+            readThreadShell(threadRef)?.archivedAt === null &&
+            // One opened since then stays.
+            useSplitChatStore.getState().split === null
+          )
+            useSplitChatStore.setState({ split });
+          return result;
+        },
+        failureTitle: "Could not undo archive",
       });
 
-      if (shouldNavigateToDraft) {
-        const navigationResult = await settlePromise(() =>
-          handleNewThreadRef.current(scopeProjectRef(thread.environmentId, thread.projectId)),
+      if (shouldNavigateToDraft && isStillOpen(threadRef)) {
+        const navigationResult = await settlePromise<unknown>(() =>
+          beside === null
+            ? handleNewThreadRef.current(scopeProjectRef(thread.environmentId, thread.projectId))
+            : router.navigate({
+                to: "/$environmentId/$threadId",
+                params: buildThreadRouteParams(beside),
+                replace: true,
+              }),
         );
         if (navigationResult._tag === "Failure") {
           return navigationResult;
@@ -449,25 +539,45 @@ export function useThreadActions() {
     [
       archiveThreadMutation,
       getCurrentRouteThreadRef,
+      isStillOpen,
       markThreadVisited,
       resolveThreadTarget,
+      resumePullRequestWatches,
+      router,
       unarchiveThread,
     ],
   );
 
   const deleteThreadNow = useCallback(
-    async (target: ScopedThreadRef, opts: { deletedThreadKeys?: ReadonlySet<string> } = {}) => {
+    async (
+      target: ScopedThreadRef,
+      opts: {
+        deletedThreadKeys?: ReadonlySet<string>;
+        /** All chats that go in one step, so that none of them is opened in place of this one. */
+        leavingThreadKeys?: ReadonlySet<string>;
+        /** The chat itself, when it comes from the archive: the chat list leaves it out. */
+        archivedThread?: EnvironmentThreadShell | undefined;
+      } = {},
+    ) => {
       const permissionFailure = threadOperationFailure(target);
       if (permissionFailure) return permissionFailure;
-      const resolved = resolveThreadTarget(target);
+      const forgetWordsOf = (ref: ScopedThreadRef) => {
+        releaseComposerDraftUploads(ref);
+        clearComposerDraftForThread(ref);
+        forgetUnsentTextsOfChat(ref);
+      };
+      const resolved =
+        resolveThreadTarget(target) ??
+        (opts.archivedThread ? { thread: opts.archivedThread, threadRef: target } : null);
       if (!resolved) {
-        // Thread not in main store (e.g. archived thread) — dispatch delete directly.
+        // Thread not in main store — dispatch delete directly.
         const result = await deleteThreadMutation({
           environmentId: target.environmentId,
           input: { threadId: target.threadId },
         });
         if (result._tag === "Success") {
           refreshArchivedThreadsForEnvironment(target.environmentId);
+          forgetWordsOf(target);
           clearThreadPreviewState(target);
         }
         return result;
@@ -481,37 +591,44 @@ export function useThreadActions() {
         environmentId: threadRef.environmentId,
         projectId: thread.projectId,
       });
-      const deletedIds =
-        opts.deletedThreadKeys && opts.deletedThreadKeys.size > 0
-          ? new Set<ThreadId>(
-              [...opts.deletedThreadKeys].flatMap((threadKey) => {
-                const ref = parseScopedThreadKey(threadKey);
-                return ref && ref.environmentId === threadRef.environmentId ? [ref.threadId] : [];
-              }),
-            )
-          : undefined;
-      const survivingThreads =
-        deletedIds && deletedIds.size > 0
-          ? threads.filter((entry) => entry.id === threadRef.threadId || !deletedIds.has(entry.id))
-          : threads;
+      const idsHere = (threadKeys: ReadonlySet<string> = new Set()) =>
+        new Set<ThreadId>(
+          [...threadKeys].flatMap((threadKey) => {
+            const ref = parseScopedThreadKey(threadKey);
+            return ref && ref.environmentId === threadRef.environmentId ? [ref.threadId] : [];
+          }),
+        );
+      const deletedIds = idsHere(opts.deletedThreadKeys);
       const environmentConfig = appAtomRegistry
         .get(environmentServerConfigsAtom)
         .get(threadRef.environmentId);
-      const findOrphanedWorktreePath = async (candidates: typeof survivingThreads) => {
-        const worktreePath = getOrphanedWorktreePathForThread(candidates, threadRef.threadId);
-        // A shell that leaves subagent children out cannot prove nobody else uses the
-        // worktree, so the server's list decides. A failed read keeps the worktree.
-        if (worktreePath === null || environmentConfig?.shellThreadFamilies !== true) {
-          return worktreePath;
-        }
+      const servesFamilies = environmentConfig?.shellThreadFamilies === true;
+      // This chat with its subagents: deleting it deletes them, and the worktree with them.
+      const leaving = new Set<ThreadId>([threadRef.threadId]);
+      if (servesFamilies) addSubagents(leaving, subagentParents(threads));
+      const survivingThreads = [
+        thread,
+        ...threads.filter((entry) => !leaving.has(entry.id) && !deletedIds.has(entry.id)),
+      ];
+      const loadOccupants = async (worktreePath: string) => {
         const occupants = await loadWorktreeThreadIds({
           environmentId: threadRef.environmentId,
           input: { worktreePath },
         });
-        return occupants._tag === "Success" &&
-          !occupants.value.threadIds.some(
-            (threadId) => threadId !== threadRef.threadId && deletedIds?.has(threadId) !== true,
-          )
+        if (occupants._tag !== "Success") return null;
+        addSubagents(leaving, occupants.value.subagentParents ?? {});
+        return occupants.value.threadIds;
+      };
+      const findOrphanedWorktreePath = async (candidates: typeof survivingThreads) => {
+        const worktreePath = getOrphanedWorktreePathForThread(candidates, threadRef.threadId);
+        // A shell that leaves subagent children out cannot prove nobody else uses the
+        // worktree, so the server's list decides. A failed read keeps the worktree.
+        if (worktreePath === null || !servesFamilies) {
+          return worktreePath;
+        }
+        const occupants = await loadOccupants(worktreePath);
+        return occupants !== null &&
+          !occupants.some((threadId) => !leaving.has(threadId) && !deletedIds.has(threadId))
           ? worktreePath
           : null;
       };
@@ -546,19 +663,35 @@ export function useThreadActions() {
         !automaticWorktreeCleanup
       ) {
         // Removing it takes changes nobody committed along, so the question says how many.
-        const status = await Promise.race([
-          refreshVcsStatus({
-            environmentId: threadRef.environmentId,
-            input: { cwd: orphanedWorktreePath },
-          }),
-          new Promise<null>((resolve) => setTimeout(resolve, WORKTREE_STATUS_WAIT_MS, null)),
+        const atMost = <A>(answer: Promise<A>) =>
+          Promise.race([
+            answer,
+            new Promise<null>((resolve) => setTimeout(resolve, WORKTREE_STATUS_WAIT_MS, null)),
+          ]);
+        const [status, commits] = await Promise.all([
+          atMost(
+            refreshVcsStatus({
+              environmentId: threadRef.environmentId,
+              input: { cwd: orphanedWorktreePath },
+            }),
+          ),
+          // An older server has no such list, and says nothing of commits.
+          servesFamilies
+            ? atMost(
+                loadWorktreeThreadIds({
+                  environmentId: threadRef.environmentId,
+                  input: { worktreePath: orphanedWorktreePath, countLooseCommits: true },
+                }),
+              )
+            : null,
         ]);
+        const looseCommits = commits?._tag === "Success" ? commits.value.looseCommits : undefined;
         const uncommitted =
           status?._tag === "Success" ? status.value.workingTree.files.length : null;
         const choiceResult = await settlePromise(
           async () =>
             (await requestChoiceDialog(
-              worktreeDeletionQuestion(orphanedWorktreePath, uncommitted),
+              worktreeDeletionQuestion(orphanedWorktreePath, uncommitted, looseCommits),
               [
                 { id: "keep", label: "Delete chat only", variant: "outline" },
                 { id: "delete", label: "Delete chat and worktree", variant: "destructive" },
@@ -582,35 +715,31 @@ export function useThreadActions() {
         });
       }
 
-      const deletedThreadIds = deletedIds ?? new Set<ThreadId>();
+      const deletedThreadIds = new Set([...deletedIds, ...idsHere(opts.leavingThreadKeys)]);
       const currentRouteThreadRef = getCurrentRouteThreadRef();
       const shouldNavigateToFallback =
         currentRouteThreadRef?.threadId === threadRef.threadId &&
         currentRouteThreadRef.environmentId === threadRef.environmentId;
-      const fallbackThreads =
-        shouldNavigateToFallback &&
-        !isChatWindow() &&
-        environmentConfig?.shellAppOwnedSubagentOmission === true
-          ? await loadProjectThreadShells(
-              scopeProjectRef(threadRef.environmentId, thread.projectId),
-            )
-          : threads;
       const fallbackThreadId = getFallbackThreadIdAfterDelete({
-        threads: fallbackThreads,
+        threads,
         deletedThreadId: threadRef.threadId,
         deletedThreadIds,
         sortOrder: sidebarThreadSortOrder,
       });
+      const besideRef = splitNeighbor(useSplitChatStore.getState().split, threadRef);
+      const notDeletedHere = markChatDeletedHere(threadRef);
       const deleteResult = await deleteThreadMutation({
         environmentId: threadRef.environmentId,
         input: { threadId: threadRef.threadId },
       });
       if (deleteResult._tag === "Failure") {
+        notDeletedHere();
         return deleteResult;
       }
       refreshArchivedThreadsForEnvironment(threadRef.environmentId);
-      releaseComposerDraftUploads(threadRef);
-      clearComposerDraftForThread(threadRef);
+      for (const threadId of leaving) {
+        forgetWordsOf(scopeThreadRef(threadRef.environmentId, threadId));
+      }
       clearProjectDraftThreadById(
         scopeProjectRef(threadRef.environmentId, thread.projectId),
         threadRef,
@@ -618,13 +747,22 @@ export function useThreadActions() {
       clearTerminalUiState(threadRef);
       clearThreadPreviewState(threadRef);
 
-      if (shouldNavigateToFallback) {
-        // Nothing is left to show in a chat's own window; going to the start page closes it.
-        const fallbackThread =
-          fallbackThreadId && !isChatWindow()
-            ? (readThreadShell(scopeThreadRef(threadRef.environmentId, fallbackThreadId)) ??
-              fallbackThreads.find(({ id }) => id === fallbackThreadId))
+      // The page of a deleted chat goes to the start page when the news of it comes first.
+      if (
+        shouldNavigateToFallback &&
+        (isStillOpen(threadRef) || router.state.location.pathname === "/")
+      ) {
+        const besideThread =
+          besideRef && !deletedThreadIds.has(besideRef.threadId)
+            ? readThreadShell(besideRef)
             : null;
+        // Nothing is left to show in a chat's own window; going to the start page closes it.
+        const fallbackThread = isChatWindow()
+          ? null
+          : (besideThread ??
+            (fallbackThreadId
+              ? readThreadShell(scopeThreadRef(threadRef.environmentId, fallbackThreadId))
+              : null));
         await navigateAfterThreadDeletion(() =>
           fallbackThread
             ? router.navigate({
@@ -641,17 +779,37 @@ export function useThreadActions() {
       if (!shouldDeleteWorktree || !orphanedWorktreePath || !threadProject) {
         return deleteResult;
       }
+      // Its subagents are deleted right after it. They hold the worktree until then. No answer at
+      // all is waited out as well: the line may only have dropped for a moment.
+      const hasSubagents = leaving.size > 1;
+      const waitUntil = Date.now() + SUBAGENT_DELETION_WAIT_MS;
+      let answered = !servesFamilies;
+      while (servesFamilies && Date.now() < waitUntil) {
+        const occupants = await loadOccupants(orphanedWorktreePath);
+        answered = occupants !== null;
+        if (occupants !== null && !(hasSubagents && occupants.some((id) => leaving.has(id)))) break;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
       // Another thread may have joined the worktree while the confirmation was open.
       const stillOrphaned = await findOrphanedWorktreePath([
         thread,
         ...readEnvironmentThreadRefs(threadRef.environmentId).flatMap((ref) => {
           const shell = readThreadShell(ref);
-          return shell === null || shell.id === thread.id || deletedIds?.has(shell.id) === true
-            ? []
-            : [shell];
+          return shell === null || leaving.has(shell.id) || deletedIds.has(shell.id) ? [] : [shell];
         }),
       ]);
-      if (stillOrphaned === null) return deleteResult;
+      if (stillOrphaned === null) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "warning",
+            title: "The worktree was kept",
+            description: answered
+              ? `Another chat uses ${displayWorktreePath} now.`
+              : `The computer did not say whether another chat uses ${displayWorktreePath}.`,
+          }),
+        );
+        return deleteResult;
+      }
 
       const removeResult = readEnvironmentScope(
         threadRef.environmentId,
@@ -700,7 +858,7 @@ export function useThreadActions() {
           stackedThreadToast({
             type: "error",
             title: removalFailed
-              ? "Failed to delete worktree"
+              ? "Could not delete worktree"
               : "Worktree deleted, but Git status refresh failed",
             description: removalFailed
               ? `Could not remove ${displayWorktreePath ?? orphanedWorktreePath}. ${message}`
@@ -830,15 +988,29 @@ export function useThreadActions() {
         showThreadUndoNotice({
           action: "Unpinned",
           claim: action,
-          undo: () => pinThread(target, orderKey === undefined ? {} : { orderKey }),
-          failureTitle: "Failed to undo unpin",
+          undo: async () => {
+            // Pinning wakes a sleeping chat, and this only takes the unpin back.
+            const snoozedUntil = readThreadShell(target)?.snoozedUntil ?? null;
+            const pinned = await pinThread(target, orderKey === undefined ? {} : { orderKey });
+            if (
+              pinned._tag !== "Success" ||
+              snoozedUntil === null ||
+              Date.parse(snoozedUntil) <= Date.now()
+            )
+              return pinned;
+            return snoozeThreadMutation({
+              environmentId: target.environmentId,
+              input: { threadId: target.threadId, snoozedUntil },
+            });
+          },
+          failureTitle: "Could not undo unpin",
         });
       } else {
         action.finish();
       }
       return result;
     },
-    [pinThread, unpinThreadMutation],
+    [pinThread, snoozeThreadMutation, unpinThreadMutation],
   );
 
   const settleThread = useCallback(
@@ -863,7 +1035,10 @@ export function useThreadActions() {
       // has to put those back as well.
       const pinOrderKey = resolved?.thread.pinnedAt != null ? resolved.thread.pinOrderKey : null;
       const wasPinned = resolved?.thread.pinnedAt != null;
+      const activeOrderKey = resolved?.thread.activeOrderKey ?? null;
       const snoozedUntil = resolved?.thread.snoozedUntil ?? null;
+      const pullRequests = resolved?.thread.pullRequests ?? [];
+      const recovery = resolved?.thread.limitRecovery ?? null;
       // An older unpin/snooze Undo would re-pin or re-snooze, and the server
       // treats either as a promotion that un-settles; settling supersedes them.
       ThreadUndo.invalidate("pin", scopedThreadKey(target));
@@ -886,6 +1061,17 @@ export function useThreadActions() {
         undo: async () => {
           const unsettled = await unsettleThread(target);
           if (unsettled._tag !== "Success") return unsettled;
+          // The place it was dragged to; the server takes one only while a chat is not pinned.
+          if (
+            activeOrderKey !== null &&
+            readEnvironmentSupportsActiveReorder(target.environmentId)
+          ) {
+            const placed = await reorderActiveThreadMutation({
+              environmentId: target.environmentId,
+              input: { threadId: target.threadId, orderKey: activeOrderKey },
+            });
+            if (placed._tag !== "Success") return placed;
+          }
           if (wasPinned) {
             const pinned = await pinThread(
               target,
@@ -893,25 +1079,45 @@ export function useThreadActions() {
             );
             if (pinned._tag !== "Success") return pinned;
           }
-          if (snoozedUntil !== null) {
-            return snoozeThreadMutation({
+          if (recovery !== null && (recovery.autoResume || recovery.snooze === true)) {
+            const { runId, resetAt, autoResume, snooze = false } = recovery;
+            const armed = await updateMetadataMutation({
+              environmentId: target.environmentId,
+              input: {
+                threadId: target.threadId,
+                limitRecovery: { runId, resetAt, autoResume, snooze },
+              },
+            });
+            if (armed._tag !== "Success") return armed;
+          }
+          // The server refuses a wake time that has passed, and waiting for a limit snoozed again above.
+          if (
+            snoozedUntil !== null &&
+            Date.parse(snoozedUntil) > Date.now() &&
+            recovery?.snooze !== true
+          ) {
+            const snoozed = await snoozeThreadMutation({
               environmentId: target.environmentId,
               input: { threadId: target.threadId, snoozedUntil },
             });
+            if (snoozed._tag !== "Success") return snoozed;
           }
-          return unsettled;
+          return resumePullRequestWatches(target, pullRequests);
         },
-        failureTitle: "Failed to undo settle",
+        failureTitle: "Could not undo settle",
       });
       return result;
     },
     [
       markThreadVisited,
       pinThread,
+      reorderActiveThreadMutation,
       resolveThreadTarget,
+      resumePullRequestWatches,
       settleThreadMutation,
       snoozeThreadMutation,
       unsettleThread,
+      updateMetadataMutation,
     ],
   );
 
@@ -923,7 +1129,7 @@ export function useThreadActions() {
       const resolved = resolveThreadTarget(target);
       const confirmationResult = await requestThreadUnpinConfirmation({
         enabled: confirmThreadUnpin,
-        title: resolved?.thread.title ?? "this chat",
+        title: privateLabel("Chat", target.threadId, resolved?.thread.title ?? "this chat"),
         confirm: localApi ? (message) => localApi.dialogs.confirm(message) : null,
       });
       if (confirmationResult._tag === "Failure") {
@@ -934,7 +1140,7 @@ export function useThreadActions() {
       }
       return unpinThread(target);
     },
-    [confirmThreadUnpin, resolveThreadTarget, unpinThread],
+    [confirmThreadUnpin, privateLabel, resolveThreadTarget, unpinThread],
   );
 
   const reorderPinnedThread = useCallback(
@@ -1015,6 +1221,10 @@ export function useThreadActions() {
           ),
         );
       }
+      // A selection can hold chats that sleep already; Undo gives them their own time back.
+      const thread = resolveThreadTarget(target)?.thread;
+      const previous = thread?.snoozedUntil ?? null;
+      const recovery = thread?.limitRecovery ?? null;
       const action = ThreadUndo.begin("snooze", scopedThreadKey(target));
       const result = await snoozeThreadMutation({
         environmentId: target.environmentId,
@@ -1028,12 +1238,27 @@ export function useThreadActions() {
       showThreadUndoNotice({
         action: "Snoozed",
         claim: action,
-        undo: () => unsnoozeThread(target),
-        failureTitle: "Failed to wake chat",
+        undo: () => {
+          if (previous === null || Date.parse(previous) <= Date.now())
+            return unsnoozeThread(target);
+          // It slept until its limit resets: that wait also wakes it when the limit lifts early.
+          if (recovery?.snooze === true) {
+            const { runId, resetAt } = recovery;
+            return updateMetadataMutation({
+              environmentId: target.environmentId,
+              input: { threadId: target.threadId, limitRecovery: { runId, resetAt, snooze: true } },
+            });
+          }
+          return snoozeThreadMutation({
+            environmentId: target.environmentId,
+            input: { threadId: target.threadId, snoozedUntil: previous },
+          });
+        },
+        failureTitle: "Could not undo snooze",
       });
       return result;
     },
-    [snoozeThreadMutation, unsnoozeThread],
+    [resolveThreadTarget, snoozeThreadMutation, unsnoozeThread, updateMetadataMutation],
   );
 
   const deleteThread = useCallback(
@@ -1043,20 +1268,25 @@ export function useThreadActions() {
   );
 
   const confirmAndDeleteThread = useCallback(
-    async (target: ScopedThreadRef, knownTitle?: string) => {
+    async (
+      target: ScopedThreadRef,
+      knownTitle?: string,
+      archivedThread?: EnvironmentThreadShell,
+    ) => {
       const permissionFailure = threadOperationFailure(target);
       if (permissionFailure) return permissionFailure;
       const localApi = readLocalApi();
       const resolved = resolveThreadTarget(target);
 
       if (confirmThreadDelete && localApi) {
-        const title = knownTitle ?? resolved?.thread.title ?? "this chat";
+        const title = privateLabel(
+          "Chat",
+          target.threadId,
+          knownTitle ?? resolved?.thread.title ?? "this chat",
+        );
         const confirmationResult = await settlePromise(() =>
           localApi.dialogs.confirm(
-            [
-              `Delete chat “${title}”?`,
-              "The whole conversation is deleted. This can’t be undone.",
-            ].join("\n"),
+            chatDeletionQuestion(title, resolved?.thread ?? archivedThread ?? null),
             { variant: "destructive" },
           ),
         );
@@ -1068,9 +1298,9 @@ export function useThreadActions() {
         }
       }
 
-      return deleteThread(target);
+      return deleteThread(target, { archivedThread });
     },
-    [confirmThreadDelete, deleteThread, resolveThreadTarget],
+    [confirmThreadDelete, deleteThread, privateLabel, resolveThreadTarget],
   );
 
   return useMemo(

@@ -153,7 +153,15 @@ const startScoped = Effect.fnUntraced(function* (input: {
   yield* ensurePrivateDirectory(challengeDir, uid);
   const challenges = yield* makeChallenges(challengeDir);
   yield* server
-    .serve(makeHandler(challenges, input.desktop, input.deviceManagement, input.localActivity, input.localAuth))
+    .serve(
+      makeHandler(
+        challenges,
+        input.desktop,
+        input.deviceManagement,
+        input.localActivity,
+        input.localAuth,
+      ),
+    )
     .pipe(Effect.provideService(HttpMiddleware.TracerDisabledWhen, () => true));
   return { path: socketPath, address: server.address };
 });

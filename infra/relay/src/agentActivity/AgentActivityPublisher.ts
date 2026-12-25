@@ -69,15 +69,17 @@ export const make = Effect.gen(function* () {
           nowMs: input.nowMs,
         })
       : null;
-    const notificationOnlyAggregate =
-      input.deliveryUser.notificationsEnabled &&
-      !input.deliveryUser.liveActivitiesEnabled &&
-      input.state !== null
-        ? makeAggregateState({
+    const changed =
+      input.state === null
+        ? null
+        : makeAggregateState({
             activeStates: isTerminalPhase(input.state) ? [] : [input.state],
             terminalState: isTerminalPhase(input.state) ? input.state : null,
             nowMs: input.nowMs,
-          })
+          });
+    const notificationOnlyAggregate =
+      input.deliveryUser.notificationsEnabled && !input.deliveryUser.liveActivitiesEnabled
+        ? changed
         : null;
     const targets = yield* liveActivities.listTargets({ userId: input.deliveryUser.userId });
     const deliveriesByTarget = yield* Effect.forEach(
@@ -91,6 +93,7 @@ export const make = Effect.gen(function* () {
             apnsDeliveries.sendForTarget({
               target,
               aggregate: liveActivityAggregate,
+              changed,
               nowMs: input.nowMs,
             }),
             notificationOnlyAggregate === null

@@ -701,10 +701,28 @@ describe("Antigravity stdout compatibility", () => {
     }),
   );
 
+  it.effect("passes on a line of 20 MB", () =>
+    Effect.gen(function* () {
+      const piece = new Uint8Array(1_000_000).fill(120);
+      const passed = yield* makeAntigravityStdoutTransform()(
+        Stream.range(1, 20).pipe(
+          Stream.map(() => piece),
+          Stream.concat(Stream.make(encode("\n"))),
+        ),
+      ).pipe(
+        Stream.runFold(
+          () => 0,
+          (total, chunk) => total + chunk.byteLength,
+        ),
+      );
+      expect(passed).toBe(20_000_001);
+    }),
+  );
+
   it.effect("bounds unfinished protocol lines", () =>
     Effect.gen(function* () {
       const result = yield* makeAntigravityStdoutTransform()(
-        Stream.make(new Uint8Array(16 * 1024 * 1024), encode("x")),
+        Stream.make(new Uint8Array(128 * 1024 * 1024), encode("x")),
       ).pipe(Stream.runDrain, Effect.result);
       expect(Result.isFailure(result)).toBe(true);
       if (Result.isSuccess(result)) return;
@@ -1149,6 +1167,36 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
         expect(yield* fs.readFileString(path.join(profileDirectory, "GEMINI.md"))).toBe(
           "profile's own rule",
         );
+      }),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "links the user's rules folder and keeps rules the profile already has",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const temporaryDirectory = yield* fs.makeTempDirectoryScoped();
+        const userHome = path.join(temporaryDirectory, "home");
+        const profileDirectory = path.join(temporaryDirectory, "profile");
+        const userRules = path.join(userHome, ".gemini", "config", "rules");
+        const profileRules = path.join(profileDirectory, "config", "rules");
+        yield* fs.makeDirectory(userRules, { recursive: true });
+        yield* fs.writeFileString(path.join(userRules, "style.md"), "always rule");
+
+        yield* prepareAntigravityProfile({ profileDirectory, userHome });
+        expect(yield* fs.readLink(profileRules)).toBe(userRules);
+
+        // The user removes the folder: no dangling link is left behind.
+        yield* fs.remove(userRules, { recursive: true });
+        yield* prepareAntigravityProfile({ profileDirectory, userHome });
+        expect(yield* fs.exists(profileRules)).toBe(false);
+
+        yield* fs.makeDirectory(profileRules, { recursive: true });
+        yield* fs.writeFileString(path.join(profileRules, "own.md"), "profile rule");
+        yield* fs.makeDirectory(userRules, { recursive: true });
+        yield* prepareAntigravityProfile({ profileDirectory, userHome });
+        expect(yield* fs.readFileString(path.join(profileRules, "own.md"))).toBe("profile rule");
       }),
   );
 

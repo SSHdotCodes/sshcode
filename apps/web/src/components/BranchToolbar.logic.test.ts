@@ -1,6 +1,7 @@
 import { type VcsRef } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  checkoutForThread,
   dedupeRemoteBranchesWithLocalMatches,
   deriveLocalBranchNameFromRemoteRef,
   resolveBranchSelectionTarget,
@@ -814,5 +815,49 @@ describe("sanitizeNewRefName", () => {
   it("does not collapse dashes the user typed", () => {
     expect(sanitizeNewRefName("new - branch")).toBe("new---branch");
     expect(sanitizeNewRefName("foo--bar")).toBe("foo--bar");
+  });
+});
+
+describe("checkoutForThread", () => {
+  const run = async (input: {
+    readonly movesThread: boolean;
+    readonly moves?: boolean;
+    readonly checkout?: "Success" | "Failure";
+  }) => {
+    const calls: Array<string> = [];
+    const result = await checkoutForThread({
+      movesThread: input.movesThread,
+      moveThread: async () => {
+        calls.push("move");
+        return input.moves ?? true;
+      },
+      moveBack: async () => {
+        calls.push("move back");
+      },
+      checkout: async () => {
+        calls.push("checkout");
+        return { _tag: input.checkout ?? "Success" };
+      },
+    });
+    return { calls, result };
+  };
+
+  it("leaves Git alone when the server refuses to move the chat", async () => {
+    expect(await run({ movesThread: true, moves: false })).toEqual({
+      calls: ["move"],
+      result: null,
+    });
+  });
+
+  it("moves the chat back when Git refuses the checkout", async () => {
+    expect((await run({ movesThread: true, checkout: "Failure" })).calls).toEqual([
+      "move",
+      "checkout",
+      "move back",
+    ]);
+  });
+
+  it("only checks out when the chat stays in its folder", async () => {
+    expect((await run({ movesThread: false, checkout: "Failure" })).calls).toEqual(["checkout"]);
   });
 });

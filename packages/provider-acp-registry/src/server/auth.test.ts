@@ -399,7 +399,7 @@ it.effect("surfaces the agent error message when authenticate fails with AcpRequ
     const failed = yield* h.phase("failed");
     assert.strictEqual(
       failed.message,
-      "The ACP agent could not complete sign-in. Connect to the VPN, then sign in again.",
+      "The sign-in did not work. Connect to the VPN, then sign in again.",
     );
     assert.deepEqual(h.changed, []);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -475,8 +475,8 @@ it.effect(
 );
 
 it("formatFailureDetail handles all cause types and formatting edge cases cleanly", () => {
-  const baseWithPeriod = "The ACP agent could not complete sign-in.";
-  const baseWithoutPeriod = "The ACP agent could not complete sign-in";
+  const baseWithPeriod = "The sign-in did not work.";
+  const baseWithoutPeriod = "The sign-in did not work";
 
   assert.strictEqual(formatFailureDetail(baseWithPeriod, undefined), baseWithPeriod);
   assert.strictEqual(formatFailureDetail(baseWithPeriod, null), baseWithPeriod);
@@ -507,11 +507,11 @@ it("formatFailureDetail handles all cause types and formatting edge cases cleanl
   });
   assert.strictEqual(
     formatFailureDetail(baseWithPeriod, validError),
-    "The ACP agent could not complete sign-in. Connect to the VPN, then sign in again.",
+    "The sign-in did not work. Connect to the VPN, then sign in again.",
   );
   assert.strictEqual(
     formatFailureDetail(baseWithoutPeriod, validError),
-    "The ACP agent could not complete sign-in. Connect to the VPN, then sign in again.",
+    "The sign-in did not work. Connect to the VPN, then sign in again.",
   );
 
   const unpunctError = new AcpRequestError({
@@ -521,15 +521,15 @@ it("formatFailureDetail handles all cause types and formatting edge cases cleanl
   });
   assert.strictEqual(
     formatFailureDetail(baseWithPeriod, unpunctError),
-    "The ACP agent could not complete sign-in. Invalid credentials",
+    "The sign-in did not work. Invalid credentials",
   );
   assert.strictEqual(
     formatFailureDetail(baseWithPeriod, Cause.fail(validError)),
-    "The ACP agent could not complete sign-in. Connect to the VPN, then sign in again.",
+    "The sign-in did not work. Connect to the VPN, then sign in again.",
   );
   assert.strictEqual(
     formatFailureDetail(baseWithPeriod, Cause.die(validError)),
-    "The ACP agent could not complete sign-in. Connect to the VPN, then sign in again.",
+    "The sign-in did not work. Connect to the VPN, then sign in again.",
   );
 
   const longText = "A".repeat(600);
@@ -538,7 +538,7 @@ it("formatFailureDetail handles all cause types and formatting edge cases cleanl
     code: -32000,
     errorMessage: longText,
   });
-  const expectedLong = `The ACP agent could not complete sign-in. ${"A".repeat(500)}…`;
+  const expectedLong = `The sign-in did not work. ${"A".repeat(500)}…`;
   assert.strictEqual(formatFailureDetail(baseWithPeriod, longError), expectedLong);
 });
 

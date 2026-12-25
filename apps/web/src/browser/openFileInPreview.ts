@@ -150,7 +150,7 @@ export async function openFileInPreview<AssetError, PreviewError>(input: {
     return AsyncResult.failure(
       Cause.fail(
         new BrowserPreviewUnavailableError({
-          message: "The integrated browser is unavailable in this runtime.",
+          message: "The browser panel cannot be used here. Open SSHCode in its desktop app.",
         }),
       ),
     );
@@ -179,13 +179,13 @@ export async function openFileInPreview<AssetError, PreviewError>(input: {
   const assetUrl = resolveAssetUrl(input.httpBaseUrl, assetResult.value.relativeUrl);
   if (assetUrl === null) {
     return AsyncResult.failure(
-      Cause.die(new Error("The environment returned an invalid asset URL.")),
+      Cause.die(new Error("This computer did not hand over the file. Try again.")),
     );
   }
   if (download) {
     if (new URL(assetUrl).origin !== new URL(input.httpBaseUrl).origin) {
       return AsyncResult.failure(
-        Cause.die(new Error("The environment returned an invalid asset URL.")),
+        Cause.die(new Error("This computer did not hand over the file. Try again.")),
       );
     }
     const name = input.filePath.split(/[\\/]/).at(-1) || "file";

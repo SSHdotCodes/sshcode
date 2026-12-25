@@ -106,7 +106,7 @@ describe("connection presentation", () => {
         }),
       ),
     });
-    const lan = route("lan", "http://192.168.4.53:3773/");
+    const lan = route("lan", "http://192.168.50.53:3773/");
     const tailnet = route("tailnet", "http://100.115.1.44:3773/");
     const relay = new RelayConnectionTarget({
       environmentId: TARGET.environmentId,
@@ -121,16 +121,16 @@ describe("connection presentation", () => {
 
     expect(routeInUseDisplayUrl(entry, tailnet.target)).toBe("http://100.115.1.44:3773/");
     // Not connected, or connected over a route that is no longer saved.
-    expect(routeInUseDisplayUrl(entry, null)).toBe("http://192.168.4.53:3773/");
+    expect(routeInUseDisplayUrl(entry, null)).toBe("http://192.168.50.53:3773/");
     expect(
       routeInUseDisplayUrl(entry, new BearerConnectionTarget({ ...TARGET, connectionId: "gone" })),
-    ).toBe("http://192.168.4.53:3773/");
+    ).toBe("http://192.168.50.53:3773/");
     // T3 Connect has no address, and another route's address must not stand in for it.
     expect(routeInUseDisplayUrl(entry, relay)).toBeNull();
 
-    const saved = route("saved", "http://user:pass@192.168.4.60:3773/base?token=x#fragment");
+    const saved = route("saved", "http://user:pass@192.168.50.60:3773/base?token=x#fragment");
     expect(routeInUseDisplayUrl({ ...entry, alternateRoutes: [saved] }, saved.target)).toBe(
-      "http://192.168.4.60:3773/base",
+      "http://192.168.50.60:3773/base",
     );
   });
 
@@ -150,7 +150,7 @@ describe("connection presentation", () => {
         ),
       };
     };
-    const lan = route("lan", "http://192.168.4.53:3773/");
+    const lan = route("lan", "http://192.168.50.53:3773/");
     const tailnet = route("tailnet", "http://100.115.1.44:3773/");
     const serve = route("serve", "https://machine.tailnet.ts.net/");
     const entry: ConnectionCatalogEntry = {
@@ -174,7 +174,7 @@ describe("connection presentation", () => {
       environmentMcpUrl({ entry, connectedTarget: tailnet.target, relayHttpBaseUrl: "invalid" }),
     ).toBe("http://100.115.1.44:3773/mcp");
     // Not connected: the preferred route, plain http or not.
-    expect(environmentMcpUrl({ entry })).toBe("http://192.168.4.53:3773/mcp");
+    expect(environmentMcpUrl({ entry })).toBe("http://192.168.50.53:3773/mcp");
   });
 
   it("passes over routes without an address of their own", () => {
@@ -452,7 +452,7 @@ describe("connection recovery notice", () => {
     ).toEqual({
       kind: "reconnecting",
       title: "Can't reach Mac mini. Retrying…",
-      action: "Retry now",
+      action: "Try again",
       detail: "ETIMEDOUT",
     });
   });
@@ -461,7 +461,7 @@ describe("connection recovery notice", () => {
     expect(recover({ phase: "offline", network: "offline" })).toMatchObject({
       kind: "offline",
       title: "You're offline",
-      action: "Retry now",
+      action: "Try again",
     });
     expect(recover({ phase: "available", desired: false })).toMatchObject({
       kind: "offline",

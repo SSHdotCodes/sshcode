@@ -73,6 +73,7 @@ describe("row status lines", () => {
     [{ backgroundTaskCount: 2 }, "Waiting on 2 background tasks"],
     [{ nextScheduledRunAtMs: Date.parse("2026-11-09T10:00:00Z") }, "Next run 5:00 AM"],
     [{ nextScheduledRunAtMs: Date.parse("2026-11-10T10:00:00Z") }, "Next run Tue 5:00 AM"],
+    [{ nextScheduledRunAtMs: Date.parse("2026-11-16T10:00:00Z") }, "Next run Nov 16 5:00 AM"],
     [{ nextScheduledRunAtMs: NaN }, null],
     [{}, null],
   ] as const)("formats %j as %s", (facts, expected) => {

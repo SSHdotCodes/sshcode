@@ -30,17 +30,26 @@ vi.mock("../../state/query", () => ({
   useEnvironmentQuery: () => ({ data: { items }, error: null, isSuccess: true }),
 }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => mutate }));
+const computers = vi.hoisted(() => ({
+  primary: "environment" as string | null,
+  saved: [] as string[],
+}));
 vi.mock("../../state/environments", () => ({
-  usePrimaryEnvironmentId: () => "environment",
+  usePrimaryEnvironmentId: () => computers.primary,
+  usePrimaryEnvironmentPending: () => computers.primary === null,
   useEnvironments: () => ({
-    environments: [{ environmentId: "environment", connection: { phase: "connected" } }],
+    environments: [...computers.saved, ...(computers.primary ? [computers.primary] : [])].map(
+      (id) => ({ environmentId: id, label: id, connection: { phase: "connected" } }),
+    ),
   }),
 }));
 vi.mock("../../hooks/useScratchProject", () => ({
   useScratchProject: () => ({ openScratchProject: vi.fn() }),
 }));
 vi.mock("../../hooks/useHandleNewThread", () => ({ useNewThreadHandler: () => vi.fn() }));
-vi.mock("../WorkspacePageHeader", () => ({ WorkspacePageHeader: () => null }));
+vi.mock("../WorkspacePageHeader", () => ({
+  WorkspacePageHeader: (props: { children: React.ReactNode }) => <header>{props.children}</header>,
+}));
 vi.mock("../ui/sidebar", () => ({
   SidebarInset: (props: { children: React.ReactNode }) => <main>{props.children}</main>,
 }));
@@ -67,6 +76,7 @@ beforeEach(async () => {
       disconnect() {}
     },
   );
+  Object.assign(computers, { primary: "environment", saved: [] });
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -106,5 +116,54 @@ it("asks before clearing every done idea", async () => {
   expect(mutate).toHaveBeenCalledWith({
     environmentId: "environment",
     input: { type: "clearDone" },
+  });
+});
+
+it("shows no other computer's notes, and asks for none, before this computer is here", async () => {
+  const NotesPage = Route.options.component!;
+  Object.assign(computers, { primary: null, saved: ["other"] });
+  await act(async () => root.render(<NotesPage key="starting" />));
+  expect(container.querySelector("textarea")).toBeNull();
+  expect(container.textContent).not.toContain("Connect to a computer");
+
+  computers.primary = "environment";
+  await act(async () => root.render(<NotesPage key="started" />));
+  expect(container.querySelector("select")!.value).toBe("environment");
+  expect(container.querySelector("textarea")!.value).toBe("Ship the thing\nwith details");
+});
+
+it("still shows the computer you picked when you come back to the page", async () => {
+  const NotesPage = Route.options.component!;
+  const picker = () => container.querySelector("select")!;
+  computers.saved = ["other"];
+  await act(async () => root.render(<NotesPage key="first" />));
+  await act(async () => {
+    picker().value = "other";
+    picker().dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await act(async () => root.render(<NotesPage key="back" />));
+  expect(picker().value).toBe("other");
+
+  // It was removed since; the page goes back to this computer.
+  computers.saved = ["another"];
+  await act(async () => root.render(<NotesPage key="removed" />));
+  expect(picker().value).toBe("environment");
+});
+
+it("saves the idea being changed when a shortcut leads to another page", async () => {
+  const field = container.querySelector("textarea")!;
+  await act(async () => {
+    field.focus();
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+      field,
+      "Ship the thing on Friday",
+    );
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(mutate).not.toHaveBeenCalled();
+  await act(async () => root.render(null));
+  expect(mutate).toHaveBeenCalledExactlyOnceWith({
+    environmentId: "environment",
+    input: { type: "updateText", id: "open", text: "Ship the thing on Friday" },
   });
 });

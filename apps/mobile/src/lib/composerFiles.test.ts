@@ -762,6 +762,66 @@ describe("composer file attachments", () => {
     );
   });
 
+  describe("a picture chosen through Files", () => {
+    const pick = (name: string, mimeType: string, size: number) => {
+      mocks.pickFile.mockResolvedValue({
+        canceled: false,
+        assets: [{ uri: `file:///cache/DocumentPicker/${name}`, name, mimeType, size }],
+      });
+      mocks.size.mockReturnValue(size);
+      mocks.readBase64.mockResolvedValue("YWJj");
+      return pickComposerFiles({ existingCount: 0 });
+    };
+    const renderTo = (base64: string) => {
+      const image = {
+        width: 1500,
+        height: 2000,
+        release: mocks.release,
+        saveAsync: async () => ({ uri: "file:///cache/rendered.jpg", base64 }),
+      };
+      const context = { resize: () => context, renderAsync: async () => image };
+      mocks.manipulate.mockReturnValue(context);
+    };
+
+    it.each([
+      ["IMG_1.HEIC", "image/heic", 2_000_000, "IMG_1.jpg"],
+      ["IMG_2.heic", "application/octet-stream", 2_000_000, "IMG_2.jpg"],
+      ["huge.jpg", "image/jpeg", PROVIDER_SEND_TURN_MAX_IMAGE_BYTES + 1, "huge.jpg"],
+    ])("is sent as one a model takes: %s", async (name, mimeType, size, sentName) => {
+      renderTo("cmVuZGVyZWQ=");
+      const result = await pick(name, mimeType, size);
+      expect(result.error).toBeNull();
+      expect(result.files).toEqual([
+        expect.objectContaining({
+          type: "image",
+          name: sentName,
+          mimeType: "image/jpeg",
+          dataUrl: "data:image/jpeg;base64,cmVuZGVyZWQ=",
+          original: expect.objectContaining({ name, sizeBytes: size }),
+        }),
+      ]);
+    });
+
+    it("stays a file on disk when it can be sent unchanged", async () => {
+      const result = await pick("small.png", "image/png", 42);
+      expect(result.files).toEqual([
+        expect.objectContaining({ type: "file", name: "small.png", mimeType: "image/png" }),
+      ]);
+      expect(mocks.manipulate).not.toHaveBeenCalled();
+    });
+
+    it("is still attached as a file when this phone cannot decode the HEIC", async () => {
+      mocks.manipulate.mockImplementation(() => {
+        throw new Error("no decoder");
+      });
+      const result = await pick("IMG_1.HEIC", "image/heic", 42);
+      expect(result.error).toBeNull();
+      expect(result.files).toEqual([
+        expect.objectContaining({ type: "file", name: "IMG_1.HEIC", mimeType: "image/heic" }),
+      ]);
+    });
+  });
+
   it("preserves Android picker metadata instead of using the content URI document id", async () => {
     const uri = "content://com.android.providers.media.documents/document/video%3A18";
     mocks.pickFile.mockResolvedValue({
@@ -899,7 +959,7 @@ describe("composer file attachments", () => {
     expect(result.error).toBeNull();
     const file = result.files[0];
     expect(file?.name).toBe(name);
-    const storedName = file?.fileUri.split("/").at(-1) ?? "";
+    const storedName = file?.fileUri?.split("/").at(-1) ?? "";
     expect(storedName).toMatch(/^attachment-id-界+\.txt$/u);
     expect(new TextEncoder().encode(storedName).byteLength).toBeLessThanOrEqual(255);
   });

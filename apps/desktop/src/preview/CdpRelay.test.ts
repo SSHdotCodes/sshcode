@@ -12,6 +12,7 @@ const makeTarget = (
   title: () => "Fixture",
   userAgent: () => "Electron",
   setDownloadDirectory,
+  cancelDownload: () => {},
 });
 
 const makeRelay = (target: CdpRelayTarget, write: (raw: string) => void) =>

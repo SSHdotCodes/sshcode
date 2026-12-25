@@ -18,6 +18,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
+import { isOrchestrationV2TurnItemVisible } from "@t3tools/shared/orchestrationV2Timeline";
 
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -182,6 +183,82 @@ it.effect("expires orphaned runtime requests before command readiness", () => {
       assert.equal(command.events[0].payload.status, "expired");
       assert.equal(command.events[0].payload.responseCapability.type, "not_resumable");
     }
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("closes the card of an approval that background work asked for after its run", () => {
+  const threadId = ThreadId.make("thread_recovery_late_approval");
+  const requestId = RuntimeRequestId.make("request_late");
+  const nodeId = NodeId.make("node_late");
+  const runId = RunId.make("run_settled");
+  const projection = {
+    thread: { id: threadId },
+    runtimeRequests: [
+      {
+        id: requestId,
+        nodeId,
+        status: "pending",
+        responseCapability: { type: "live", providerSessionId: "old process" },
+      },
+    ],
+    providerSessions: [],
+    providerThreads: [],
+    runs: [{ id: runId, status: "completed" }],
+    nodes: [],
+    turnItems: [],
+  } as unknown as OrchestrationV2ThreadProjection;
+  // Recovery loads the card only when a request is open.
+  const card = {
+    nodes: [{ id: nodeId, runId, status: "waiting" }],
+    turnItems: [
+      { id: "item_late", type: "approval_request", requestId, nodeId, runId, status: "waiting" },
+      { id: "item_done", type: "approval_request", requestId: "old", runId, status: "completed" },
+    ],
+  } as unknown as OrchestrationV2ThreadProjection;
+  const commits: Array<Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0]> = [];
+  const layer = ProviderRuntimeRecovery.layer.pipe(
+    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getRecoveryThreadIds: () => Effect.succeed([threadId]),
+          getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+          getThreadRecords: () => Effect.succeed({ ...projection, ...card }),
+        }),
+        Layer.mock(EventSink.EventSinkV2)({
+          commitCommand: (input) =>
+            Effect.sync(() => {
+              commits.push(input);
+              return { committed: true, cancelledEffectCount: 0 } as never;
+            }),
+        }),
+        IdAllocator.layer,
+        Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+          runRecoveryOnce: Effect.succeed(false),
+        }),
+        Layer.mock(EffectOutbox.EffectOutboxV2)({
+          unsettledSteers: () => Effect.succeed([]),
+          reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+        }),
+      ),
+    ),
+  );
+  return Effect.gen(function* () {
+    yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).recover;
+    assert.deepEqual(
+      commits[0]?.events.map((event) =>
+        event.type === "runtime-request.updated" ||
+        event.type === "turn-item.updated" ||
+        event.type === "node.updated"
+          ? [event.type, event.payload.id, event.payload.status]
+          : [event.type],
+      ),
+      [
+        ["runtime-request.updated", requestId, "expired"],
+        ["turn-item.updated", "item_late", "cancelled"],
+        ["node.updated", nodeId, "cancelled"],
+      ],
+    );
   }).pipe(Effect.provide(layer));
 });
 
@@ -591,6 +668,137 @@ it.effect("cancels a stale waiting run when no checkpoint capture can finish it"
     assert.equal(summary.terminalizedRuns, 1);
     const runEvent = committedInput?.events.find((event) => event.type === "run.updated");
     assert.equal(runEvent?.type === "run.updated" ? runEvent.payload.status : null, "cancelled");
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("keeps a message sent from the queue in the chat when a restart cuts its turn", () => {
+  const threadId = ThreadId.make("thread_queued_turn_cut");
+  const runId = RunId.make("run_queued_turn_cut");
+  const nodeId = NodeId.make("node_queued_turn_cut");
+  let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
+    null;
+  const projection = {
+    thread: { id: threadId },
+    runtimeRequests: [],
+    providerSessions: [],
+    providerThreads: [],
+    providerTurns: [],
+    runs: [{ id: runId, status: "running", providerInstanceId: ProviderInstanceId.make("codex") }],
+    attempts: [],
+    nodes: [],
+    subagents: [],
+    messages: [],
+    turnItems: [],
+  } as unknown as OrchestrationV2ThreadProjection;
+  const layer = ProviderRuntimeRecovery.layer.pipe(
+    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getRecoveryThreadIds: () => Effect.succeed([threadId]),
+          getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+          getThreadRecords: () => Effect.succeed(projection),
+          getNextTurnItemOrdinal: () => Effect.succeed(42),
+        }),
+        Layer.mock(EventSink.EventSinkV2)({
+          commitCommand: (input) => {
+            committedInput = input;
+            return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+          },
+        }),
+        IdAllocator.layer,
+        Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+          runRecoveryOnce: Effect.succeed(false),
+        }),
+        Layer.mock(EffectOutbox.EffectOutboxV2)({
+          unsettledSteers: () => Effect.succeed([]),
+          listByCommandId: () => Effect.succeed([]),
+          reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+        }),
+      ),
+    ),
+  );
+
+  return Effect.gen(function* () {
+    yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+    const run = committedInput?.events.flatMap((event) =>
+      event.type === "run.updated" ? [event.payload] : [],
+    )[0];
+    assert.equal(run?.status, "cancelled");
+    assert.isTrue(
+      isOrchestrationV2TurnItemVisible({
+        item: { type: "user_message", inputIntent: "queued_turn", runId, nodeId },
+        runs: run === undefined ? [] : [run],
+        attempts: [],
+        items: [],
+      }),
+    );
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("drops a provider notice that was still queued without showing it in the chat", () => {
+  const threadId = ThreadId.make("thread_queued_notice");
+  const messageId = MessageId.make("message_queued_notice");
+  let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
+    null;
+  const projection = {
+    thread: { id: threadId },
+    runtimeRequests: [],
+    providerSessions: [],
+    providerThreads: [],
+    providerTurns: [],
+    runs: [
+      {
+        id: RunId.make("run_queued_notice"),
+        status: "queued",
+        userMessageId: messageId,
+        providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      },
+    ],
+    attempts: [],
+    nodes: [],
+    subagents: [],
+    messages: [
+      {
+        id: messageId,
+        createdBy: "agent",
+        creationSource: "provider",
+        notification: { source: { kind: "command" }, outcome: "completed", summary: "Done" },
+      },
+    ],
+    turnItems: [],
+  } as unknown as OrchestrationV2ThreadProjection;
+  const layer = ProviderRuntimeRecovery.layer.pipe(
+    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getRecoveryThreadIds: () => Effect.succeed([threadId]),
+          getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+          getThreadRecords: () => Effect.succeed(projection),
+        }),
+        Layer.mock(EventSink.EventSinkV2)({
+          commitCommand: (input) => {
+            committedInput = input;
+            return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+          },
+        }),
+        IdAllocator.layer,
+        Layer.mock(EffectOutbox.EffectOutboxV2)({
+          reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+        }),
+      ),
+    ),
+  );
+
+  return Effect.gen(function* () {
+    yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+    const run = committedInput?.events.flatMap((event) =>
+      event.type === "run.updated" ? [event.payload] : [],
+    )[0];
+    assert.equal(run?.status, "cancelled");
+    // Moving a chat and storage cleanup read this mark, not only the open chat.
+    assert.isUndefined(run?.retainQueuedMessage);
   }).pipe(Effect.provide(layer));
 });
 

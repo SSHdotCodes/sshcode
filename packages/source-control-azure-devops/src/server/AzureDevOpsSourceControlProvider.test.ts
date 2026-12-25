@@ -51,6 +51,19 @@ it.effect("maps Azure DevOps PR summaries into provider-neutral change requests"
   }),
 );
 
+it.effect("asks for a branch once, with room for other forks that use its name", () =>
+  Effect.gen(function* () {
+    const provider = yield* makeProvider({});
+    assert.deepStrictEqual(
+      provider.headBranchProbe?.({
+        headSelectors: ["octocat:feature/x", "fork:feature/x", "feature/x"],
+        state: "open",
+      }),
+      { headSelectors: ["feature/x"], limit: 20 },
+    );
+  }),
+);
+
 it.effect("adds change-request context while retaining Azure CLI causes", () =>
   Effect.gen(function* () {
     const cause = new AzureDevOpsCli.AzureDevOpsCommandFailedError({
@@ -83,7 +96,8 @@ it.effect("adds change-request context while retaining Azure CLI causes", () =>
         command: "az",
         cwd: "/repo",
         reference: "#42",
-        detail: "Azure DevOps CLI command failed.",
+        detail:
+          "Azure's az stopped with an error. Run `az account show` in a terminal to check it.",
       },
     );
     assert.strictEqual(error.cause, cause);

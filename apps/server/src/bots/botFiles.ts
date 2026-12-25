@@ -59,11 +59,14 @@ const StoredWatches = Schema.Struct({
   watches: Schema.Array(StoredWatch),
   /** Updates not delivered yet: waiting out the batch window, or held while paused. */
   held: Schema.Array(StoredItem),
+  /** Id of the note `held` goes out in; one saved again after its delivery is not sent twice. */
+  noteId: Schema.optionalKey(Schema.String),
 });
 
 export interface WatchFile {
   readonly watches: ReadonlyArray<BotWatch>;
   readonly held: ReadonlyArray<BotWakeItem>;
+  readonly noteId?: string;
 }
 
 export const EMPTY_WATCH_FILE: WatchFile = { watches: [], held: [] };
@@ -77,9 +80,11 @@ export function parseWatches(text: string): WatchFile {
   return {
     watches: decoded.value.watches as ReadonlyArray<BotWatch>,
     held: decoded.value.held,
+    ...(decoded.value.noteId === undefined ? {} : { noteId: decoded.value.noteId }),
   };
 }
 
 export function formatWatches(file: WatchFile): string {
-  return `${JSON.stringify({ version: 1, watches: file.watches, held: file.held }, null, 2)}\n`;
+  const { watches, held, noteId } = file;
+  return `${JSON.stringify({ version: 1, watches, held, noteId }, null, 2)}\n`;
 }

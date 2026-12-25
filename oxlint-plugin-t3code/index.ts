@@ -9,6 +9,7 @@ import noMobileUniwindThemeEscapeHatches from "./rules/no-mobile-uniwind-theme-e
 import noNativeTitleTooltip from "./rules/no-native-title-tooltip.ts";
 import noOutsetStateIndicators from "./rules/no-outset-state-indicators.ts";
 import noPlaintextEnvironmentIo from "./rules/no-plaintext-environment-io.ts";
+import noRawGroupSignal from "./rules/no-raw-group-signal.ts";
 import noRawMcpRegistration from "./rules/no-raw-mcp-registration.ts";
 import noRawResizeObserver from "./rules/no-raw-resize-observer.ts";
 import noTestInLoop from "./rules/no-test-in-loop.ts";
@@ -17,6 +18,7 @@ import noUnscopedHas from "./rules/no-unscoped-has.ts";
 import preferCatchTags from "./rules/prefer-catch-tags.ts";
 import requireCenteredScrollGutter from "./rules/require-centered-scroll-gutter.ts";
 import requireSuppressionReason from "./rules/require-suppression-reason.ts";
+import respectReducedMotion from "./rules/respect-reduced-motion.ts";
 
 export default definePlugin({
   meta: {
@@ -32,6 +34,7 @@ export default definePlugin({
     "no-native-title-tooltip": noNativeTitleTooltip,
     "no-outset-state-indicators": noOutsetStateIndicators,
     "no-plaintext-environment-io": noPlaintextEnvironmentIo,
+    "no-raw-group-signal": noRawGroupSignal,
     "no-raw-mcp-registration": noRawMcpRegistration,
     "no-raw-resize-observer": noRawResizeObserver,
     "no-test-in-loop": noTestInLoop,
@@ -40,5 +43,6 @@ export default definePlugin({
     "prefer-catch-tags": preferCatchTags,
     "require-centered-scroll-gutter": requireCenteredScrollGutter,
     "require-suppression-reason": requireSuppressionReason,
+    "respect-reduced-motion": respectReducedMotion,
   },
 });

@@ -1,4 +1,3 @@
-import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
 import {
   compareSessionBoxes,
   presentSessionBoxCached,
@@ -9,6 +8,7 @@ import {
 import { harnessMascotIdentity } from "@t3tools/shared/harnessThemes";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { harnessMascotAgentId } from "@t3tools/shared/harnessMascots";
+import { chatNeedsYou } from "@t3tools/client-runtime/state/chat-order";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { createFileRoute, useRouter } from "@tanstack/react-router";
@@ -25,13 +25,19 @@ import { NewChatBackdrop } from "../components/chat/NewChatDashboard";
 import { ThreadMutedMark } from "../components/ThreadMutedMark";
 import { SessionBox } from "../components/sessionBoxes/SessionBox";
 import { Button } from "../components/ui/button";
+import { ListState } from "../components/ui/list-state";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../components/ui/tooltip";
 import { SidebarInset } from "../components/ui/sidebar";
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
 import { isElectron } from "../env";
 import { useNowMinute } from "../hooks/useNowMinute";
+import { usePrivacyLabel } from "../hooks/usePrivacyMode";
 import { useClientSettings } from "../hooks/useSettings";
-import { useServerConfigs, useThreadShells } from "../state/entities";
+import {
+  useAllEnvironmentShellsBootstrapped,
+  useServerConfigs,
+  useThreadShells,
+} from "../state/entities";
 import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments";
 import { buildThreadRouteParams } from "../threadRoutes";
 import { useUiStateStore } from "../uiStateStore";
@@ -65,6 +71,9 @@ function BoardPage() {
   const router = useRouter();
   const nowMinute = useNowMinute();
   const allThreads = useThreadShells();
+  // Until every computer's chats have arrived, an empty board means "not loaded yet".
+  const chatsLoaded = useAllEnvironmentShellsBootstrapped();
+  const privateLabel = usePrivacyLabel();
   const hiddenWorkflowChats = useHiddenWorkflowChatKeys();
   const serverConfigs = useServerConfigs();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
@@ -78,7 +87,7 @@ function BoardPage() {
       new Map(environments.map((environment) => [environment.environmentId, environment.label])),
     [environments],
   );
-  const groups = useMemo(() => {
+  const { groups, hasSnoozed } = useMemo(() => {
     const now = Date.parse(`${nowMinute}:00.000Z`);
     const preciseNow = new Date(now).toISOString();
     const visible = filterSidebarV2VisibleThreads(
@@ -93,9 +102,11 @@ function BoardPage() {
       recent: [],
       settled: [],
     };
+    let hasSnoozed = false;
     for (const thread of visible) {
       const capabilities = serverConfigs.get(thread.environmentId)?.environment.capabilities;
       if (capabilities?.threadSnooze === true && effectiveSnoozed(thread, { now: preciseNow })) {
+        hasSnoozed = true;
         continue;
       }
       const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
@@ -111,7 +122,7 @@ function BoardPage() {
         capabilities?.threadSettlement === true,
       )
         ? "settled"
-        : box.tone === "asking"
+        : chatNeedsYou(thread, lastVisitedById[key], now)
           ? "needsYou"
           : box.tone === "working"
             ? "working"
@@ -119,7 +130,7 @@ function BoardPage() {
       result[group].push({ thread, box, updatedAt: thread.updatedAt });
     }
     for (const entries of Object.values(result)) entries.sort(compareSessionBoxes);
-    return result;
+    return { groups: result, hasSnoozed };
   }, [allThreads, hiddenWorkflowChats, lastVisitedById, nowMinute, serverConfigs]);
 
   const providerFor = (thread: EnvironmentThreadShell) => {
@@ -141,7 +152,7 @@ function BoardPage() {
         <h1 className="text-sm font-medium">Board</h1>
         <span className="text-xs text-muted-foreground">
           {groups.needsYou.length > 0
-            ? `${groups.needsYou.length} need you · ${groups.working.length} working`
+            ? `${groups.needsYou.length} ${groups.needsYou.length === 1 ? "needs" : "need"} you · ${groups.working.length} working`
             : `${groups.working.length} working · ${total} ${total === 1 ? "chat" : "chats"}`}
         </span>
       </WorkspacePageHeader>
@@ -154,12 +165,13 @@ function BoardPage() {
             <section key={group} className="mb-6">
               <h2 className="mb-2 text-xs font-medium text-muted-foreground">
                 {GROUP_LABELS[group]}
-                <span className="ml-1.5 font-normal opacity-70">{groups[group].length}</span>
+                <span className="ml-1.5 font-normal">{groups[group].length}</span>
               </h2>
               <ul className="grid grid-cols-[repeat(auto-fill,minmax(118px,1fr))] gap-2.5">
                 {entries.map(({ thread, box }) => {
                   const ref = scopeThreadRef(thread.environmentId, thread.id);
                   const provider = providerFor(thread);
+                  const title = privateLabel("Chat", thread.id, thread.title);
                   return (
                     <li key={scopedThreadKey(ref)} className="list-none">
                       <Tooltip>
@@ -167,7 +179,7 @@ function BoardPage() {
                           render={
                             <button
                               type="button"
-                              aria-label={displayThreadTitle(thread.title)}
+                              aria-label={title}
                               className="group/sidebar-row block w-full cursor-pointer rounded-xl text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
                               onClick={() =>
                                 void router.navigate({
@@ -177,6 +189,7 @@ function BoardPage() {
                               }
                             >
                               <SessionBox
+                                identity={thread.id}
                                 box={box}
                                 {...harnessMascotIdentity({
                                   driver: provider?.driver ?? null,
@@ -204,9 +217,7 @@ function BoardPage() {
                             </button>
                           }
                         />
-                        <TooltipPopup side="bottom">
-                          {displayThreadTitle(thread.title)}
-                        </TooltipPopup>
+                        <TooltipPopup side="bottom">{title}</TooltipPopup>
                       </Tooltip>
                     </li>
                   );
@@ -225,8 +236,22 @@ function BoardPage() {
             </section>
           );
         })}
-        {total + groups.settled.length === 0 ? (
-          <p className="py-16 text-center text-sm text-muted-foreground">No chats yet</p>
+        {chatsLoaded && total + groups.settled.length === 0 ? (
+          <div className="py-8">
+            {hasSnoozed ? (
+              <ListState
+                align="center"
+                title="All chats are snoozed"
+                description="Find them under Snoozed in the sidebar."
+              />
+            ) : (
+              <ListState
+                align="center"
+                title="No chats yet"
+                description="Start one with New chat."
+              />
+            )}
+          </div>
         ) : null}
       </div>
     </SidebarInset>

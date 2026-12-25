@@ -78,21 +78,16 @@ export function ComposerCodeBlockLanguagePicker(props: {
         }}
       >
         <ComboboxTrigger
+          aria-label={`Code language: ${codeLanguageLabel(props.language)}`}
           render={
-            <Button
-              type="button"
-              variant="ghost-muted"
-              size="xs"
-              disabled={props.disabled}
-              aria-label={`Code language: ${codeLanguageLabel(props.language)}`}
-            />
+            <Button type="button" variant="ghost-muted" size="xs" disabled={props.disabled} />
           }
         >
           <LanguageIcon language={current} theme={props.theme} />
           <span className="max-w-40 truncate">{codeLanguageLabel(props.language)}</span>
           <ChevronDownIcon className="opacity-60" />
         </ComboboxTrigger>
-        <ComboboxPopup align="start" className="w-56">
+        <ComboboxPopup aria-label="Code languages" align="start" className="w-56">
           <ComboboxSearchInput
             aria-label="Search languages"
             placeholder="Search languages"

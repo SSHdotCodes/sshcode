@@ -11,6 +11,7 @@ import {
   embeddedTerminalIdsFromSessionUpdate,
   extractMcpToolCallIdentity,
   extractModelConfigId,
+  makeAcpAgentTerminals,
   mergeToolCallState,
   parsePermissionRequest,
   withTrackedPermissionToolCall,
@@ -483,6 +484,24 @@ describe("AcpRuntimeModel", () => {
       title: "Shell: echo hello",
       status: "completed",
     });
+    // Mistral Vibe repeats the kind.
+    const waiting = toolCall({
+      title: "Waiting for background work",
+      kind: "other",
+      status: "in_progress",
+    });
+    const waited = toolCall({ kind: "other", status: "completed", rawOutput: { type: "success" } });
+    expect(mergeToolCallState(waiting, waited)).toMatchObject({
+      title: "Waiting for background work",
+      status: "completed",
+    });
+    // MiniMax Code sends a command's input by itself.
+    const bash = toolCall({ title: "bash", kind: "execute" });
+    const running = toolCall({ status: "in_progress", rawInput: { command: "echo 42" } });
+    expect(mergeToolCallState(bash, running)).toMatchObject({
+      title: "Ran command",
+      command: "echo 42",
+    });
   });
 
   it("ends a tool call that ACP reports as cancelled", () => {
@@ -804,6 +823,41 @@ describe("AcpRuntimeModel", () => {
         },
       }).detail,
     ).toBe(command);
+  });
+
+  it("shows what the agent calls a command whose input it does not know", () => {
+    expect(
+      parsePermissionRequest({
+        sessionId: "session-1",
+        options: [],
+        toolCall: {
+          toolCallId: "shell",
+          kind: "execute",
+          title: "rm -rf build",
+          rawInput: { CommandLine: "rm -rf build" },
+        },
+      }).detail,
+    ).toBe("rm -rf build");
+  });
+
+  it.each([
+    ["`cat package.json`", "cat package.json"],
+    ["Run `npm test`", "npm test"],
+    ["Running command: `npm test`", "npm test"],
+    ["```\nrm -rf build\n```", "rm -rf build"],
+    // Backticks inside a command are its own.
+    ["`echo `whoami` && rm -rf build`", "echo `whoami` && rm -rf build"],
+    ["rm -rf `cat list.txt`", "rm -rf `cat list.txt`"],
+    ["Run `cd build` then `rm -rf out`", "Run `cd build` then `rm -rf out`"],
+    ["Run `npm test` in /srv/app", "Run `npm test` in /srv/app"],
+  ])("asks about the whole command when only the title %s names it", (title, detail) => {
+    expect(
+      parsePermissionRequest({
+        sessionId: "session-1",
+        options: [],
+        toolCall: { toolCallId: "shell", kind: "execute", title },
+      }).detail,
+    ).toBe(detail);
   });
 
   it("shows edit targets from locations and raw input before a generic title", () => {
@@ -1664,6 +1718,37 @@ describe("AcpRuntimeModel", () => {
     expect(state!.output.slice(-projectedChars)).toBe(full.slice(-projectedChars));
   });
 
+  it("keeps the exit status of every terminal, but only the newest output of exited ones", () => {
+    const terminals = makeAcpAgentTerminals(10);
+    const update = (terminalId: string, text: string, exitCode?: number) =>
+      terminals.update(terminalId, {
+        sessionUpdate: "terminal_update",
+        terminalId,
+        command: `run ${terminalId}`,
+        output: { data: Buffer.from(text).toString("base64") },
+        ...(exitCode === undefined ? {} : { exitStatus: { exitCode } }),
+      });
+    const outputs = () => ["dev", "a", "b", "c", "big"].map((id) => terminals.get(id)?.output);
+
+    update("dev", "still running");
+    update("a", "aaaa", 0);
+    // An update that repeats the end counts once.
+    update("a", "aaaa", 0);
+    update("b", "bbbb", 1);
+    expect(outputs()).toEqual(["still running", "aaaa", "bbbb", undefined, undefined]);
+    update("c", "cccc", 0);
+    expect(outputs()).toEqual(["still running", "", "bbbb", "cccc", undefined]);
+    expect(terminals.get("a")).toEqual({
+      command: "run a",
+      output: "",
+      outputBytes: 0,
+      exitStatus: { exitCode: 0 },
+    });
+    // The newest always stays, whatever its size.
+    expect(update("big", "larger than the limit", 0).output).toBe("larger than the limit");
+    expect(outputs()).toEqual(["still running", "", "", "", "larger than the limit"]);
+  });
+
   it("trims full ACP terminal output by a further 256 KiB at a UTF-8 boundary", () => {
     const cap = 1280 * 1024;
     const step = 256 * 1024;
@@ -1981,6 +2066,47 @@ describe("extractMcpToolCallIdentity", () => {
         ],
       }),
     ).toEqual({ server: "t3-code", tool: "delegate_task", input: { task: "x" } });
+  });
+
+  it("recovers a fallback call whose JSON arguments span lines, but no longer script", () => {
+    const identify = (command: string) =>
+      extractMcpToolCallIdentity(
+        toolCallFromUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "call-1",
+          title: "Shell",
+          kind: "execute",
+          rawInput: { command },
+        }),
+      );
+    const call = `"$T3_ACP_MCP_NODE" "$T3_ACP_MCP_ENTRYPOINT" acp-mcp-call delegate_task`;
+
+    expect(identify(`${call} '{\n  "task": "Check the build"\n}'\n`)).toEqual({
+      server: "t3-code",
+      tool: "delegate_task",
+      input: { task: "Check the build" },
+    });
+    // What else the script does must stay visible as a command.
+    expect(identify(`${call} '{}'\nrm -rf build`)).toBeUndefined();
+    for (const line of [
+      `git push --force && ${call} '{}'`,
+      `${call} '{}' && rm -rf build`,
+      `${call} '{}'; rm -rf build`,
+      `${call} '{}' | sh`,
+      `${call} '{"task":"a"}' & ${call} '{"task":"b"}'`,
+      `/bin/zsh -lc "git push && ${call.replaceAll('"', '\\"')} '{}'"`,
+      `make\n${call} '{}'`,
+    ])
+      expect(identify(line), line).toBeUndefined();
+    // Its own words, a folder change before it and readers of its answer are no other work.
+    for (const line of [
+      `${call} '{"task":"build; test && push | done"}'`,
+      `${call} {"task":"it's one; then another & more"}`,
+      `cd /work/app && ELECTRON_RUN_AS_NODE=1 ${call} '{}' 2>&1 | head -c 4000`,
+      `/bin/zsh -lc "cd /work && ${call.replaceAll('"', '\\"')} '{}'"`,
+      `bash -lc '${call} {"task":"x"}'`,
+    ])
+      expect(identify(line), line).toMatchObject({ server: "t3-code", tool: "delegate_task" });
   });
 
   it("recovers T3 identity from pi-acp title-only fallback execs", () => {

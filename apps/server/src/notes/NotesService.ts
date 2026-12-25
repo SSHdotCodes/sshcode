@@ -12,6 +12,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as ServerConfig from "../config.ts";
+import { readThroughBadMoment } from "../persistence/stateFile.ts";
 import { applyNoteOperation } from "./notesReducer.ts";
 
 export class NotesService extends Context.Service<
@@ -34,7 +35,7 @@ const make = Effect.gen(function* () {
   // Notes must never keep the server from starting: an unreadable file is set
   // aside (so nothing is lost) and the list starts empty.
   const empty: NotesState = { version: 1, items: [] };
-  const initial = yield* fs.readFileString(filePath).pipe(
+  const initial = yield* readThroughBadMoment(fs.readFileString(filePath)).pipe(
     Effect.flatMap((contents) => decodeNotes(contents)),
     Effect.catchIf(
       (cause) => cause._tag === "PlatformError" && cause.reason._tag === "NotFound",

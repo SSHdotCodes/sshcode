@@ -31,6 +31,8 @@ const BOOTSTRAP_TRANSIENT_RETRY_SCHEDULE = Schedule.exponential(
     Effect.succeed(Duration.min(duration, BOOTSTRAP_TRANSIENT_RETRY_MAX_INTERVAL)),
   ),
 );
+// Renew a little early, so a token handed out now is still good when it arrives.
+const RENEW_BEFORE_END_MS = 60_000;
 const TRANSIENT_BOOTSTRAP_STATUS_CODES = new Set([502, 503, 504]);
 
 const isTransientBearerBootstrapError = (error: RemoteEnvironmentRequestError): boolean => {
@@ -50,7 +52,7 @@ export class DesktopLocalEnvironmentAuthBackendNotConfiguredError extends Schema
   {},
 ) {
   override get message(): string {
-    return "Local backend is not configured.";
+    return "SSHCode is not running on this computer yet. Try again in a moment.";
   }
 }
 
@@ -59,7 +61,7 @@ export class DesktopLocalEnvironmentAuthSessionBootstrapError extends Schema.Tag
   { cause: Schema.Defect() },
 ) {
   override get message(): string {
-    return "Failed to create the local desktop bearer session.";
+    return "The app could not sign in to SSHCode on this computer. Quit SSHCode and open it again.";
   }
 }
 
@@ -81,9 +83,14 @@ export const make = Effect.gen(function* () {
   const pool = yield* DesktopBackendPool.DesktopBackendPool;
   const httpClient = yield* HttpClient.HttpClient;
   // Keyed by the primary backend's pid: the owner session (E0o) lives in that
-  // process's memory, so a restarted backend needs a fresh exchange.
+  // process's memory, so a restarted backend needs a fresh exchange. So does
+  // one that runs longer than the session it gave out.
   const tokenRef = yield* Ref.make(
-    Option.none<{ readonly pid: number | undefined; readonly token: string }>(),
+    Option.none<{
+      readonly pid: number | undefined;
+      readonly token: string;
+      readonly renewAtMs: number;
+    }>(),
   );
   const mutex = yield* Semaphore.make(1);
 
@@ -108,7 +115,8 @@ export const make = Effect.gen(function* () {
         }
         const pid = Option.getOrUndefined(snapshot.activePid);
         const cached = yield* Ref.get(tokenRef);
-        if (Option.isSome(cached) && cached.value.pid === pid) {
+        const nowMs = yield* Clock.currentTimeMillis;
+        if (Option.isSome(cached) && cached.value.pid === pid && nowMs < cached.value.renewAtMs) {
           return cached.value.token;
         }
 
@@ -124,7 +132,7 @@ export const make = Effect.gen(function* () {
         const credential =
           secret === undefined
             ? config.bootstrap.desktopBootstrapToken
-            : currentDesktopBootstrapToken(secret, yield* Clock.currentTimeMillis);
+            : currentDesktopBootstrapToken(secret, nowMs);
         if (!credential) {
           return yield* new DesktopLocalEnvironmentAuthBackendNotConfiguredError();
         }
@@ -150,7 +158,14 @@ export const make = Effect.gen(function* () {
               }),
           ),
         );
-        yield* Ref.set(tokenRef, Option.some({ pid, token: session.access_token }));
+        yield* Ref.set(
+          tokenRef,
+          Option.some({
+            pid,
+            token: session.access_token,
+            renewAtMs: nowMs + session.expires_in * 1_000 - RENEW_BEFORE_END_MS,
+          }),
+        );
         return session.access_token;
       }),
     )

@@ -408,7 +408,7 @@ describe("OwnerPhonesSection (web)", () => {
     };
     render();
     expect(host.textContent).toContain(
-      "This computer can't read its encryption keys, so it refuses connections from away.",
+      "This computer can't read its encryption keys, so it refuses connections from away. Restart SSHCode on it. If that doesn't help, use Reset to make new keys.",
     );
     expect(host.querySelector('[role="switch"]')).toBeNull();
     const resetButton = [...host.querySelectorAll("button")].find(

@@ -1,4 +1,4 @@
-import { hydratePartialDiff } from "@pierre/diffs";
+import { createFileHeaderElement, hydratePartialDiff } from "@pierre/diffs";
 import { describe, expect, it } from "vite-plus/test";
 import { resolveDiffReviewPosition } from "../reviewCommentContext";
 import {
@@ -6,6 +6,7 @@ import {
   buildFileDiffIdentityKey,
   buildFileDiffRenderKey,
   buildPatchCacheKey,
+  describeFileModeChange,
   getDiffLineStat,
   getRenderablePatch,
   resolveFileDiffPath,
@@ -228,6 +229,19 @@ describe("getRenderablePatch", () => {
     );
   });
 
+  it("shows the blank lines a diff ends with", () => {
+    const patch = "--- a/f\n+++ b/f\n@@ -1,4 +1,4 @@\n-a\n+b\n x\n \n \n";
+    const rendered = getRenderablePatch(patch);
+    if (rendered?.kind !== "files") throw new Error("Expected a parsed diff.");
+    expect(rendered.files[0]!.additionLines.map((line) => line.trimEnd())).toEqual([
+      "b",
+      "x",
+      "",
+      "",
+    ]);
+    expect(rendered.files[0]!.hunks[0]!.additionCount).toBe(4);
+  });
+
   it("retains source-file offsets for checkpoint diffs", () => {
     const patch = [
       "diff --git a/example.ts b/example.ts",
@@ -447,5 +461,39 @@ describe("a file whose name a patch header cannot carry plainly", () => {
     expect(hidden?.kind).toBe("files");
     if (hidden?.kind !== "files") return;
     expect(getDiffLineStat(hidden.files)).toEqual({ additions: 1, deletions: 1 });
+  });
+});
+
+describe("files without a changed line", () => {
+  it("say what changed instead of -0 +0", () => {
+    const parsed = getRenderablePatch(
+      [
+        "diff --git a/run.sh b/run.sh",
+        "old mode 100644",
+        "new mode 100755",
+        "diff --git a/old.ts b/new.ts",
+        "similarity index 100%",
+        "rename from old.ts",
+        "rename to new.ts",
+        "diff --git a/a.ts b/a.ts",
+        "--- a/a.ts",
+        "+++ b/a.ts",
+        "@@ -1 +1,2 @@",
+        " one",
+        "+two",
+        "",
+      ].join("\n"),
+      "no-lines",
+    );
+    if (parsed?.kind !== "files") throw new Error("Not parsed.");
+    const counts = parsed.files.map((fileOrDiff) => {
+      const header = createFileHeaderElement({ fileOrDiff, mode: "default", stickyHeader: false });
+      return JSON.stringify(header).match(/[+-]\d+(?=")/g);
+    });
+    expect(counts).toEqual([null, null, ["+1"]]);
+    expect(parsed.files.map(describeFileModeChange)).toEqual(["Now executable", null, null]);
+    expect(describeFileModeChange({ mode: "100644", prevMode: "100755" })).toBe(
+      "No longer executable",
+    );
   });
 });

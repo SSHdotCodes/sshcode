@@ -91,8 +91,8 @@ const checkMuseBinaryVersion = Effect.fn("checkMuseBinaryVersion")(function* (
         status: "error" as const,
         auth: { status: "unknown" as const },
         message: missing
-          ? "Muse Code CLI (`muse`) was not found. Install Muse Code and run `muse login` on this SSHCode server host."
-          : "Failed to execute Muse Code CLI. Check its binary path on this SSHCode server host.",
+          ? "Muse Code CLI (`muse`) was not found. Install Muse Code and run `muse login` on this computer."
+          : "Muse Code could not be started. Check its path in Settings › Providers.",
       },
     };
   }
@@ -105,7 +105,7 @@ const checkMuseBinaryVersion = Effect.fn("checkMuseBinaryVersion")(function* (
         status: "error" as const,
         auth: { status: "unknown" as const },
         refreshing: true,
-        message: "Muse Code CLI version check timed out.",
+        message: "Muse Code is installed, but it took too long to say its version.",
       },
     };
   }
@@ -119,7 +119,7 @@ const checkMuseBinaryVersion = Effect.fn("checkMuseBinaryVersion")(function* (
         version,
         status: "error" as const,
         auth: { status: "unknown" as const },
-        message: "Muse Code CLI is installed but failed to run.",
+        message: "Muse Code is installed, but it did not start. Run it in a terminal to see why.",
       },
     };
   }
@@ -193,7 +193,7 @@ export const checkMuseProviderStatus = Effect.fn("checkMuseProviderStatus")(func
       auth: { status: "unknown" },
       ...(Result.isSuccess(catalog) ? { refreshing: true } : {}),
       message:
-        "Muse Code SDK could not read the model catalog. Check your Muse installation and run `muse login` on this SSHCode server host.",
+        "Muse Code SDK could not read the model catalog. Check your Muse installation and run `muse login` on this computer.",
     });
   }
   // MSP has no auth signal, and model/list answers from Muse's cache even when logged out.
@@ -213,7 +213,7 @@ export const checkMuseProviderStatus = Effect.fn("checkMuseProviderStatus")(func
       status: "warning",
       auth: { status: "unauthenticated" },
       message:
-        "Muse Code lists no models for this sign-in, so it cannot run work. Run `muse login` on this SSHCode server host, or fix its API key's billing, and refresh its status.",
+        "Muse Code lists no models for this sign-in, so it cannot run work. Run `muse login` on this computer, or fix its API key's billing, and refresh its status.",
     },
     models,
   );

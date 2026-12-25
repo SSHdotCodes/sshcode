@@ -20,9 +20,10 @@ A phone has to wait long for a slow link, yet a request sent while a computer wa
 away can hang just as long after it is back. So an attempt that hears nothing is
 kept, and every address is dialed again beside it until one of them answers.
 
-The five minutes only bound what a computer that stays off costs. The window asks its
-direct addresses every few seconds of such a wait, without credentials, and retries as
-soon as one answers. T3 Connect is not asked: every client would keep its relay busy.
+The five minutes only bound what a computer that stays off costs. The window and the
+phone ask its direct addresses every few seconds, without credentials, both during such
+a wait and beside an attempt that hears nothing, and dial as soon as one answers. T3
+Connect is not asked: every client would keep its relay busy.
 
 When T3 Connect itself fails, every client loses it at once, so those retries keep the
 long, spread-out waits. When it answers that only the computer behind it is away, just

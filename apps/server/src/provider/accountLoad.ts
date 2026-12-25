@@ -9,11 +9,12 @@
  *
  * @module accountLoad
  */
-import type {
-  ProviderInstanceId,
-  ServerProvider,
-  ServerProviderAccountLoad,
-  ServerProviderUsageWindow,
+import {
+  failureModels,
+  type ProviderInstanceId,
+  type ServerProvider,
+  type ServerProviderAccountLoad,
+  type ServerProviderUsageWindow,
 } from "@t3tools/contracts";
 import { sessionWeight, usageWindowsForModel } from "@t3tools/shared/accountBalance";
 import { knownPlan, planAllowance } from "@t3tools/shared/subscriptionPlans";
@@ -261,6 +262,7 @@ export function makeAccountLoadTracker(startedAt: number, learned: LearnedCosts 
             : failure.kind === "provider_error"
               ? "failing"
               : null;
+      const models = failureModels(failure);
       const before = account.refused;
       const held = before?.kind === "limit" && Date.parse(before.until) > at;
       const refusals =
@@ -278,7 +280,7 @@ export function makeAccountLoadTracker(startedAt: number, learned: LearnedCosts 
           at,
           named,
           until: DateTime.formatIso(DateTime.makeUnsafe(until)),
-          ...(failure.modelIds === undefined ? {} : { modelIds: failure.modelIds }),
+          ...(models === undefined ? {} : { modelIds: models }),
         };
         if (kind === "limit")
           account.doubt = { refusals, modelIds: failure.modelIds, triedAt: null };

@@ -83,6 +83,8 @@ export const SideChatState = Schema.Struct({
   status: SideChatStatus,
   messages: Schema.Array(SideChatMessage),
   error: Schema.NullOr(Schema.String),
+  /** When the latest question was asked, in epoch milliseconds; older servers leave it out. */
+  askedAt: Schema.optionalKey(Schema.Number),
 });
 export type SideChatState = typeof SideChatState.Type;
 

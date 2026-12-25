@@ -121,6 +121,22 @@ it.effect("enriches truncated notes and Articles, preserving first-source fields
   }),
 );
 
+it.effect("does not call a post cut short because its author ended it with dots", () =>
+  Effect.gen(function* () {
+    const text = "Something big is coming...";
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockImplementationOnce(async () => json({ ...xPlain, text }))
+      .mockImplementationOnce(async () => json({ tweet: { ...fxPlain.tweet, text } }))
+      .mockImplementation(async () => json({ ...vxPlain, text }));
+    const p = yield* read(fetch);
+    expect(p.text).toBe(text);
+    expect(p.limits).not.toContain("preview");
+    // The mirror's full text settles it; the last source is not asked.
+    expect(fetch).toHaveBeenCalledTimes(2);
+  }),
+);
+
 it.effect(
   "walks a recorded reply above the main post, oldest first, and can disable traversal",
   () =>

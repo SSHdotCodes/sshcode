@@ -58,7 +58,7 @@ describe("chat composer connection notice", () => {
       title: "Can't reach Mac mini. Retrying…",
       description: "ECONNREFUSED 100.64.0.2:3773",
     });
-    expect(await show(item?.actions)).toBe("Retry now");
+    expect(await show(item?.actions)).toBe("Try again");
   });
 
   it("tells an offline chat its messages are the saved copy", async () => {

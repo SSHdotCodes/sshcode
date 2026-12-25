@@ -23,8 +23,10 @@ import {
   LINK_PEER_WRITE_DENIED,
   LINK_SUBAGENT_DENIED,
   bindingLinksOf,
+  LINK_REMOTE_SEND_ONLY,
   linkById,
   linksOf,
+  remoteLinkNamed,
 } from "../orchestration-v2/ThreadLinks.ts";
 import { shortLinkId } from "@t3tools/provider-core/server/linkedPeerText";
 import * as Effect from "effect/Effect";
@@ -179,19 +181,21 @@ export function parseThreadReference(reference: string): {
 
 /**
  * Resolve a caller-owned delegated task handle to the child's thread, or the short id Link
- * notes show for the caller's linked chat to that chat. Unknown input is unchanged.
+ * notes show for the caller's linked chat to that chat. The address of a chat resolves when it is
+ * on `here`, this computer. Unknown input is unchanged.
  */
 export const resolveTaskThreadReference = Effect.fn("mcp.resolveTaskThreadReference")(function* (
   threads: ThreadManagement.ThreadManagementService["Service"],
   parentThreadId: ThreadId | undefined,
   reference: OrchestratorMcpThreadReference,
+  here?: EnvironmentId,
 ) {
   const threadId = ThreadId.make(reference);
   const shell = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
   if (shell !== null && shell.deletedAt === null) return threadId;
   const parsed = parseThreadReference(reference);
   if (
-    parsed.environmentId === undefined &&
+    (parsed.environmentId === undefined || parsed.environmentId === here) &&
     parsed.threadId !== reference &&
     parsed.threadId.trim().length > 0
   ) {
@@ -209,8 +213,15 @@ export const resolveTaskThreadReference = Effect.fn("mcp.resolveTaskThreadRefere
   if (task !== undefined) return task.childThreadId ?? threadId;
   const shortId = /^\[?([a-zA-Z0-9:_-]{1,12})\]?$/u.exec(reference)?.[1];
   // Only a linked caller has a short id to resolve; the hint is in memory.
-  if (shortId === undefined || !(yield* threads.mayHaveThreadLink(parentThreadId))) return threadId;
+  if (!(yield* threads.mayHaveThreadLink(parentThreadId))) return threadId;
   const caller = yield* threads.getThreadShell(parentThreadId).pipe(Effect.mapError(unavailable));
+  // A send never comes here with one; every other tool ends at the other computer's door.
+  if (remoteLinkNamed(caller, reference) !== undefined)
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: LINK_REMOTE_SEND_ONLY,
+    });
+  if (shortId === undefined) return threadId;
   return (
     linksOf(caller)
       .flatMap((link) => link.memberIds)
@@ -992,6 +1003,7 @@ export const readThread = Effect.fn("mcp.readThread")(function* <
     context.threads,
     context.caller?.id,
     requestedTargetId,
+    context.scope.environmentId,
   );
   yield* refuseLinkedSubagentPeer(context.threads, context.caller, targetId);
   const shell = yield* context.threads.getThreadShell(targetId).pipe(Effect.mapError(unavailable));

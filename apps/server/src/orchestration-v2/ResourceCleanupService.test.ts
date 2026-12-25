@@ -4,19 +4,21 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Sqlite from "../persistence/Sqlite.ts";
 
+import { createAttachmentId } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as PreviewManager from "../preview/Manager.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 
-const layerTest = ResourceCleanupService.layer.pipe(
+const layerDependencies = Layer.empty.pipe(
   Layer.provideMerge(
     Layer.mergeAll(
       Layer.succeed(TerminalManager.TerminalManager, {
@@ -31,6 +33,7 @@ const layerTest = ResourceCleanupService.layer.pipe(
   Layer.provideMerge(Sqlite.layerMemory),
   Layer.provideMerge(NodeServices.layer),
 );
+const layerTest = ResourceCleanupService.layer.pipe(Layer.provideMerge(layerDependencies));
 
 describe("ResourceCleanupService", () => {
   it.effect("removes an attachment's original sidecar during thread cleanup", () =>
@@ -115,5 +118,77 @@ describe("ResourceCleanupService", () => {
       yield* cleanup.cleanupAttachments([attachment]);
       expect(NodeFS.existsSync(file)).toBe(false);
     }).pipe(Effect.provide(layerTest)),
+  );
+  it.effect("keeps every file of a deleted chat while a fork still shows its history", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const config = yield* ServerConfig.ServerConfig;
+      const cleanup = yield* ResourceCleanupService.ResourceCleanupService;
+      // A page the agent published. Its id is in a tool call, not in a message.
+      const page = createAttachmentId("source", "html")!;
+      const file = NodePath.join(config.attachmentsDir, `${page}.html`);
+      NodeFS.writeFileSync(file, "page");
+      const chat = (id: string, deletedAt: string | null) => sql`
+        INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, deleted_at, payload_json)
+        VALUES (${id}, 'project', 'Fixture', 'codex', 'full-access', 'default', '2026-01-01', '2026-01-01', ${deletedAt},
+          ${
+            id === "source"
+              ? "{}"
+              : '{"forkedFrom":{"type":"run","threadId":"source","runId":"run"}}'
+          })
+      `;
+      yield* chat("source", "2026-01-02");
+      yield* chat("fork", null);
+      yield* cleanup.cleanupAttachments([page]);
+      expect(NodeFS.existsSync(file)).toBe(true);
+      cleanup.trackThread({
+        id: ThreadId.make("fork"),
+        deletedAt: DateTime.makeUnsafe("2026-01-03T00:00:00Z"),
+        forkedFrom: { type: "run", threadId: ThreadId.make("source"), runId: RunId.make("run") },
+      });
+      yield* cleanup.cleanupAttachments([page]);
+      expect(NodeFS.existsSync(file)).toBe(false);
+    }).pipe(Effect.provide(layerTest)),
+  );
+  it.effect("reads the chats at the first clean-up, not at the start", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const config = yield* ServerConfig.ServerConfig;
+      // With years of chats that read takes seconds.
+      yield* sql`ALTER TABLE orchestration_v2_projection_threads RENAME TO not_yet`;
+      const cleanup = Context.get(
+        yield* Layer.build(ResourceCleanupService.layer),
+        ResourceCleanupService.ResourceCleanupService,
+      );
+      yield* sql`ALTER TABLE not_yet RENAME TO orchestration_v2_projection_threads`;
+      const files = ["kept", "written"].map((chat) => {
+        const attachment = `${chat}-00000000-0000-4000-8000-000000000001`;
+        const file = NodePath.join(config.attachmentsDir, `${attachment}.png`);
+        NodeFS.writeFileSync(file, "fixture");
+        return { chat, attachment, file };
+      });
+      for (const { chat, attachment } of files) {
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_threads
+            (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES (${chat}, 'project', 'Fixture', 'codex', 'full-access', 'default', '2026-01-01', '2026-01-01', '{}')
+        `;
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_messages
+            (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
+          VALUES (${`message-${chat}`}, ${chat}, 'user', 0, '2026-01-01', '2026-01-01',
+            json_object('attachments', json_array(json_object('id', ${attachment}))))
+        `;
+      }
+      // What was written since the start counts, not the older row.
+      cleanup.trackThread({
+        id: ThreadId.make("written"),
+        deletedAt: DateTime.makeUnsafe("2026-01-02T00:00:00Z"),
+        forkedFrom: null,
+      });
+      yield* cleanup.cleanupAttachments(files.map(({ attachment }) => attachment));
+      expect(files.map(({ file }) => NodeFS.existsSync(file))).toEqual([true, false]);
+    }).pipe(Effect.scoped, Effect.provide(layerDependencies)),
   );
 });

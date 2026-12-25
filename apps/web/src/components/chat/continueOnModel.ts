@@ -1,5 +1,6 @@
 import {
   activeProviderFailure,
+  failureModels,
   type ModelSelection,
   type ProjectId,
   type ProviderInstanceId,
@@ -63,7 +64,8 @@ export function continueOnModelCandidates(input: {
 }): ContinueCandidate[] {
   const now = input.now ?? Date.now();
   const modelLimited = (provider: ServerProvider, model: string) =>
-    (provider.recentFailure?.modelIds !== undefined &&
+    (provider.recentFailure !== undefined &&
+      failureModels(provider.recentFailure) !== undefined &&
       activeProviderFailure(provider, now, model) !== null) ||
     usageWindowsForModel(provider, model).some((window) =>
       isUsageWindowLimited(afterReset(window, now)),

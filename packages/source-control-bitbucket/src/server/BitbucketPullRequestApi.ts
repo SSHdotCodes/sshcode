@@ -23,6 +23,7 @@ import type {
 
 import * as BitbucketApi from "./BitbucketApi.ts";
 import { parseDiffFileRevisions } from "@t3tools/source-control-core/server/diffFileRevisions";
+import { dedupeChecks } from "@t3tools/source-control-core/server/pullRequestChecks";
 import {
   buildReviewThreads,
   decodeCommentsJson,
@@ -382,7 +383,7 @@ function filterLiteral(value: string): string {
 }
 
 /** Bitbucket's merge strategies, named differently from the three the contract carries. */
-function mergeStrategy(method: PullRequestMergeMethod | undefined): string {
+export function mergeStrategy(method: PullRequestMergeMethod | undefined): string {
   switch (method) {
     case "squash":
       return "squash";
@@ -743,7 +744,7 @@ export const make = Effect.gen(function* () {
           items: [],
           prepend: false,
         }),
-      ),
+      ).pipe(Effect.map(dedupeChecks)),
 
     listReviewerCandidates: (input) =>
       withRepository(input.repository, (path, workspace) =>

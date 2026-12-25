@@ -15,11 +15,12 @@ import { useLocation } from "@tanstack/react-router";
 import {
   type KeyboardEvent,
   type ReactNode,
-  type RefObject,
   useCallback,
+  useEffect,
+  useEffectEvent,
+  useId,
   useMemo,
   useReducer,
-  useRef,
   useState,
 } from "react";
 import {
@@ -39,6 +40,7 @@ import {
 
 import { isElectron } from "../../env";
 import { useOpenInPreferredEditor } from "../../editorPreferences";
+import { privateNameNow } from "../../hooks/usePrivacyMode";
 import { formatShortcutLabel } from "../../keybindings";
 import { cn } from "../../lib/utils";
 import { serverEnvironment } from "../../state/server";
@@ -59,6 +61,7 @@ import {
   buildWhenVariableOptions,
   commandLabel,
   DEFAULT_WHEN_VARIABLE,
+  newWhenCondition,
   isKnownWhenVariable,
   keybindingConflictLabels,
   keybindingFromKeyboardEvent,
@@ -89,15 +92,13 @@ function KeybindingPill({ shortcut }: { shortcut: KeybindingShortcut }) {
   );
 }
 
-/** Filter box in the page toolbar; Mod+F focuses it from anywhere on the page. */
+/** Filter box in the page toolbar; Mod+F goes to the settings search beside the page. */
 function KeybindingsSearchInput({
   query,
   onChange,
-  inputRef,
 }: {
   query: string;
   onChange: (next: string) => void;
-  inputRef: RefObject<HTMLInputElement | null>;
 }) {
   return (
     <InputGroup className="min-w-0 basis-full **:[input]:h-9 sm:basis-0 sm:flex-1 sm:**:[input]:h-8">
@@ -105,7 +106,6 @@ function KeybindingsSearchInput({
         <SearchIcon aria-hidden className="size-3.5" />
       </InputGroupAddon>
       <InputGroupInput
-        ref={inputRef}
         type="search"
         value={query}
         onChange={(event) => onChange(event.currentTarget.value)}
@@ -206,6 +206,7 @@ function WarningTooltipIcon({
         render={
           <span
             tabIndex={focusable ? 0 : undefined}
+            role="img"
             aria-label={label}
             className={cn(
               "inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-warning outline-none transition-colors hover:bg-warning/10 focus-visible:ring-3 focus-visible:ring-inset focus-visible:ring-warning/25",
@@ -273,7 +274,7 @@ function WhenVariableSelect({
 
   return (
     <Select value={value} onValueChange={(nextValue) => nextValue && onChange(nextValue)}>
-      <SelectTrigger size="compact" className="min-w-0 flex-1">
+      <SelectTrigger aria-label="Condition" size="compact" className="min-w-0 flex-1">
         <SelectValue placeholder="Condition" />
         {unknownIdentifiers && unknownIdentifiers.length > 0 ? (
           <UnknownWhenVariableWarning identifiers={unknownIdentifiers} focusable={false} />
@@ -412,13 +413,6 @@ function WhenExpressionNodeEditor({
 
   const operator: BooleanOperator = node.type === "or" ? "or" : "and";
   const children = flattenWhenChildren(node, operator);
-  const childKeyCounts = new Map<string, number>();
-  const childEntries = children.map((child) => {
-    const baseKey = `${child.type}-${whenAstToExpression(child)}`;
-    const count = childKeyCounts.get(baseKey) ?? 0;
-    childKeyCounts.set(baseKey, count + 1);
-    return { child, key: count === 0 ? baseKey : `${baseKey}-${count}` };
-  });
 
   const updateChild = (target: KeybindingWhenNode, next: KeybindingWhenNode) => {
     let didUpdate = false;
@@ -446,7 +440,7 @@ function WhenExpressionNodeEditor({
     if (nextNode) {
       onChange(nextNode);
     } else {
-      onChange(defaultWhenCondition());
+      onChange(newWhenCondition());
     }
   };
 
@@ -457,7 +451,7 @@ function WhenExpressionNodeEditor({
   };
 
   const addCondition = () => {
-    const nextNode = buildWhenExpressionGroup([...children, defaultWhenCondition()], operator);
+    const nextNode = buildWhenExpressionGroup([...children, newWhenCondition(operator)], operator);
     if (nextNode) onChange(nextNode);
   };
 
@@ -481,7 +475,7 @@ function WhenExpressionNodeEditor({
     >
       <div className="flex flex-wrap items-center gap-2">
         <Select value={operator} onValueChange={(value) => setOperator(value as BooleanOperator)}>
-          <SelectTrigger size="compact" className="w-24">
+          <SelectTrigger aria-label="Join conditions with" size="compact" className="w-24">
             <SelectValue />
           </SelectTrigger>
           <SelectContent alignItemWithTrigger={false} matchTriggerWidth={false}>
@@ -506,8 +500,11 @@ function WhenExpressionNodeEditor({
         ) : null}
       </div>
       <div className="space-y-2">
-        {childEntries.map(({ child, key }) => (
-          <div key={key} className="relative pl-4">
+        {children.map((child, index) => (
+          // By place: a key from the condition's words would replace the row, and take the keyboard
+          // off it, with each change made in it.
+          // oxlint-disable-next-line react/no-array-index-key -- the rows keep no state of their own
+          <div key={index} className="relative pl-4">
             <span
               className={cn(
                 "absolute top-0 bottom-0 left-1.5 w-px",
@@ -548,6 +545,7 @@ function WhenExpressionBuilder({
   onValidityChange?: (valid: boolean) => void;
 }) {
   const expression = whenAstToExpression(value);
+  const parseErrorId = useId();
   const [expressionDraft, setExpressionDraft] = useState(expression);
   const parseResult = useMemo(() => parseWhenExpressionDraft(expressionDraft), [expressionDraft]);
   const parseError = parseResult.ok ? null : parseResult.message;
@@ -570,10 +568,10 @@ function WhenExpressionBuilder({
 
   const addRootCondition = () => {
     if (!value) {
-      updateExpressionValue(defaultWhenCondition());
+      updateExpressionValue(newWhenCondition());
       return;
     }
-    updateExpressionValue({ type: "and", left: value, right: defaultWhenCondition() });
+    updateExpressionValue({ type: "and", left: value, right: newWhenCondition() });
   };
 
   const addRootGroup = () => {
@@ -613,6 +611,7 @@ function WhenExpressionBuilder({
             onChange={(event) => updateExpressionDraft(event.currentTarget.value)}
             placeholder="Always"
             aria-invalid={Boolean(parseError)}
+            aria-describedby={parseError ? parseErrorId : undefined}
             aria-label="When expression"
             size="compact"
             font="mono"
@@ -624,7 +623,7 @@ function WhenExpressionBuilder({
           ) : null}
         </InputGroup>
         {parseError ? (
-          <div className="flex items-center gap-1.5 text-2xs text-destructive">
+          <div id={parseErrorId} className="flex items-center gap-1.5 text-2xs text-destructive">
             <CircleXIcon className="size-3.5" />
             {parseError}
           </div>
@@ -694,6 +693,26 @@ function rowKeybindingTarget(row: KeybindingRow): ServerRemoveKeybindingInput {
   };
 }
 
+/**
+ * Escape first drops a shortcut that is not saved yet, also when the keyboard is no longer in its
+ * field; only the next one leaves Settings. A popup keeps Escape for itself.
+ */
+function useEscapeDropsDraft(hasDraft: boolean, drop: () => void) {
+  const onEscape = useEffectEvent((event: globalThis.KeyboardEvent) => {
+    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+    const target = event.target;
+    if (target instanceof Element && target.closest('[role="dialog"], [data-slot$="popup"]'))
+      return;
+    event.preventDefault();
+    drop();
+  });
+  useEffect(() => {
+    if (!hasDraft) return;
+    document.addEventListener("keydown", onEscape);
+    return () => document.removeEventListener("keydown", onEscape);
+  }, [hasDraft]);
+}
+
 /** Draft state and actions for editing one existing binding; layouts decide how to render it. */
 function useKeybindingRowEditor({
   row,
@@ -723,6 +742,9 @@ function useKeybindingRowEditor({
     });
   };
 
+  const dropDraft = () => setDraft(createKeybindingRowDraft(row));
+  useEscapeDropsDraft(isDirty, dropDraft);
+
   const captureKeybinding = (event: KeyboardEvent<HTMLInputElement>) => {
     // Tab is recorded like any key while recording; after that it moves focus on.
     if (event.key === "Tab" && !isRecording) return;
@@ -745,6 +767,7 @@ function useKeybindingRowEditor({
     isDirty,
     conflictLabels,
     setDraft,
+    dropDraft,
     save,
     captureKeybinding,
   };
@@ -780,6 +803,7 @@ function KeybindingKeyControl({
 }) {
   const { keyDraft, isRecording, isDirty, isWhenDraftValid, setDraft, save, captureKeybinding } =
     editor;
+  const { dropDraft } = editor;
   const showPill = !isRecording && keyDraft === row.key && row.key.length > 0 && !isDirty;
 
   return (
@@ -789,6 +813,12 @@ function KeybindingKeyControl({
           size="sm"
           disabled={isSaving || keyDraft.trim().length === 0 || !isWhenDraftValid}
           onClick={save}
+          onKeyDown={(event) => {
+            // This row's draft, when several rows have one.
+            if (event.key !== "Escape") return;
+            event.preventDefault();
+            dropDraft();
+          }}
         >
           {isSaving ? "Saving" : "Save"}
         </Button>
@@ -842,7 +872,13 @@ function WhenClauseControl({
   onValidityChange: (valid: boolean) => void;
 }) {
   return (
-    <Popover>
+    <Popover
+      onOpenChange={(open) => {
+        // A half-typed expression goes with the popover and the last whole one
+        // stays, so it must not keep Save off either.
+        if (!open) onValidityChange(true);
+      }}
+    >
       <PopoverTrigger
         render={
           <Button
@@ -1031,6 +1067,7 @@ function useNewKeybindingDraft({
     when: whenDraftExpression,
   });
   const commandLabelText = commandDraft ? commandLabel(commandDraft) : "new keybinding";
+  const hasDraft = Boolean(commandDraft) || keyDraft.length > 0 || whenDraft !== undefined;
   const canSave = Boolean(commandDraft) && keyDraft.trim().length > 0 && isWhenDraftValid;
 
   const save = () => {
@@ -1064,6 +1101,7 @@ function useNewKeybindingDraft({
     isRecording,
     conflictLabels,
     commandLabelText,
+    hasDraft,
     canSave,
     setDraft,
     save,
@@ -1096,7 +1134,7 @@ function NewKeybindingCommandSelect({
       value={draft.commandDraft}
       onValueChange={(value) => draft.setCommandDraft(value as KeybindingCommand)}
     >
-      <SelectTrigger size="sm" className={className}>
+      <SelectTrigger autoFocus aria-label="Command" size="sm" className={className}>
         <SelectValue placeholder="Command" />
       </SelectTrigger>
       <SelectContent alignItemWithTrigger={false} matchTriggerWidth={false} className="max-h-72">
@@ -1188,6 +1226,7 @@ function NewKeybindingCancelIcon({
 function NewKeybindingSettingsRow(props: NewKeybindingProps) {
   const { commandOptions, allRows, variables, isSaving, onSave, onCancel } = props;
   const draft = useNewKeybindingDraft({ allRows, onSave });
+  useEscapeDropsDraft(draft.hasDraft, onCancel);
 
   return (
     <SettingsRow
@@ -1265,6 +1304,18 @@ function BrowserKeybindingNotice() {
   );
 }
 
+/** With several computers set together, the ones that did not take the change. */
+function failedOn(
+  targets: ReadonlyArray<{ readonly environmentId: string; readonly label: string }>,
+  results: ReadonlyArray<{ readonly _tag: string }>,
+): string {
+  const failed = targets.filter((_, index) => results[index]?._tag === "Failure");
+  const names = failed.map((target) =>
+    privateNameNow("Computer", target.environmentId, target.label),
+  );
+  return targets.length > 1 ? ` on ${names.join(", ")}` : "";
+}
+
 export function KeybindingsSettingsPanel() {
   // The representative environment supplies the displayed bindings; edits
   // fan out to every connected environment in the selection, so one
@@ -1296,10 +1347,11 @@ export function KeybindingsSettingsPanel() {
     availableEditors,
   );
   const [query, setQuery] = useState("");
-  const searchInputRef = useRef<HTMLInputElement>(null);
   const [savingCommand, setSavingCommand] = useState<KeybindingCommand | null>(null);
   const [isAddingBinding, setIsAddingBinding] = useState(false);
   const rows = useMemo(() => buildKeybindingRows(keybindings, query), [keybindings, query]);
+  // A shortcut can clash with one the filter hides.
+  const allRows = useMemo(() => buildKeybindingRows(keybindings, ""), [keybindings]);
   const groups = useMemo(() => groupKeybindingRows(rows), [rows]);
   // Settings search jumps to a command, so only its first row anchors.
   const anchorIds = useMemo(() => {
@@ -1339,7 +1391,7 @@ export function KeybindingsSettingsPanel() {
       }
       const error = squashAtomCommandFailure(result);
       toastManager.add({
-        title: "Unable to open keybindings file",
+        title: "Could not open keybindings file",
         description:
           error instanceof Error ? error.message : "The keybindings file was not opened.",
         type: "error",
@@ -1372,13 +1424,14 @@ export function KeybindingsSettingsPanel() {
         setSavingCommand(null);
         const failed = results.find((result) => result._tag === "Failure");
         if (!failed) {
-          setIsAddingBinding(false);
+          // Saving an existing row leaves a half-filled new one open.
+          if (!input.replace) setIsAddingBinding(false);
           return;
         }
         if (!isAtomCommandInterrupted(failed)) {
           const error = squashAtomCommandFailure(failed);
           toastManager.add({
-            title: "Unable to save keybinding",
+            title: `Could not save keybinding${failedOn(connectedEnvironments, results)}`,
             description: error instanceof Error ? error.message : "The keybinding was not saved.",
             type: "error",
           });
@@ -1412,7 +1465,7 @@ export function KeybindingsSettingsPanel() {
         if (result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
           const error = squashAtomCommandFailure(result);
           toastManager.add({
-            title: "Unable to remove keybinding",
+            title: `Could not remove keybinding${failedOn(connectedEnvironments, results)}`,
             description: error instanceof Error ? error.message : "The keybinding was not removed.",
             type: "error",
           });
@@ -1442,7 +1495,7 @@ export function KeybindingsSettingsPanel() {
   const cancelAdd = useCallback(() => setIsAddingBinding(false), []);
 
   const rowActions: KeybindingRowActions = {
-    allRows: rows,
+    allRows,
     variables: whenVariables,
     onSave: saveKeybinding,
     onReset: resetKeybinding,
@@ -1456,7 +1509,7 @@ export function KeybindingsSettingsPanel() {
         headerAction={!isElectron ? <BrowserKeybindingNotice /> : null}
       >
         <div className="flex flex-wrap items-center gap-2 px-3 py-3 sm:px-4">
-          <KeybindingsSearchInput query={query} onChange={setQuery} inputRef={searchInputRef} />
+          <KeybindingsSearchInput query={query} onChange={setQuery} />
           <Button
             type="button"
             variant="outline"
@@ -1498,7 +1551,7 @@ export function KeybindingsSettingsPanel() {
           <SettingsGroup>
             <NewKeybindingSettingsRow
               commandOptions={commandOptions}
-              allRows={rows}
+              allRows={allRows}
               variables={whenVariables}
               isSaving={savingCommand !== null}
               onSave={saveKeybinding}

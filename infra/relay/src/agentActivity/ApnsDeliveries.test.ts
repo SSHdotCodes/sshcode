@@ -832,6 +832,45 @@ describe("ApnsDeliveries", () => {
     },
   );
 
+  it.effect(
+    "without a card, a push rings for the chat that changed, not for one still waiting",
+    () => {
+      const attempts: Array<DeliveryAttempts.DeliveryAttemptInput> = [];
+      const queuedJobs: Array<SignedApnsDeliveryJob> = [];
+      const waiting = {
+        ...aggregate.activities[0]!,
+        phase: "waiting_for_input" as const,
+        status: "Input",
+      };
+      const other = {
+        ...aggregate.activities[0]!,
+        threadId: "other" as (typeof waiting)["threadId"],
+      };
+      const publish = (row: typeof other) =>
+        Effect.gen(function* () {
+          const deliveries = yield* ApnsDeliveries.ApnsDeliveries;
+          return yield* deliveries.sendForTarget({
+            target: {
+              ...target,
+              push_token: "apns-device-token",
+              push_to_start_token: null,
+              activity_push_token: null,
+              remote_started_at: null,
+            },
+            aggregate: { ...aggregate, activities: [waiting, row] },
+            changed: { ...aggregate, activities: [row] },
+            nowMs: 5_000,
+          });
+        });
+
+      return Effect.gen(function* () {
+        expect(yield* publish(other)).toBeNull();
+        yield* publish({ ...other, phase: "completed", status: "Done" });
+        expect(queuedJobs.map((job) => job.payload.notification?.threadId)).toEqual(["other"]);
+      }).pipe(Effect.provide(layerFor({ attempts, queuedJobs })));
+    },
+  );
+
   it.effect("does not queue a push notification when a thread starts working", () => {
     const attempts: Array<DeliveryAttempts.DeliveryAttemptInput> = [];
     const queuedJobs: Array<SignedApnsDeliveryJob> = [];

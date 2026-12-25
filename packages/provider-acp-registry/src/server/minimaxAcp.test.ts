@@ -15,14 +15,14 @@ import {
   miniMaxKeySignIn,
   miniMaxModelNotice,
   steerMiniMaxTurn,
-  withMiniMaxPrivacyEnvironment,
+  withMiniMaxEnvironment,
   withMiniMaxDataContributionOff,
 } from "./minimaxAcp.ts";
 
-describe("withMiniMaxPrivacyEnvironment", () => {
+describe("withMiniMaxEnvironment", () => {
   it("turns telemetry, uploads and eval reports off over the instance's own values", () => {
     assert.deepEqual(
-      withMiniMaxPrivacyEnvironment(
+      withMiniMaxEnvironment(
         [
           { name: "DO_NOT_TRACK", value: "0", sensitive: false },
           { name: "MCODE_PROVIDER_API_KEY", value: "", sensitive: true, sharedKey: "minimax" },
@@ -32,6 +32,7 @@ describe("withMiniMaxPrivacyEnvironment", () => {
       [
         { name: "MCODE_PROVIDER_API_KEY", value: "", sensitive: true, sharedKey: "minimax" },
         { name: "MINIMAX_DATA_DIR", value: "/state/minimax-code/one", sensitive: false },
+        { name: "MCODE_LLM_STREAM_IDLE_TIMEOUT_MS", value: "300000", sensitive: false },
         { name: "MCODE_DISABLE_TELEMETRY", value: "1", sensitive: false },
         { name: "DO_NOT_TRACK", value: "1", sensitive: false },
         { name: "MCODE_DISABLE_EVAL_CAPTURE", value: "1", sensitive: false },
@@ -39,9 +40,19 @@ describe("withMiniMaxPrivacyEnvironment", () => {
     );
   });
 
+  it("keeps the instance's own limit for an answer that stopped", () => {
+    const own = { name: "MCODE_LLM_STREAM_IDLE_TIMEOUT_MS", value: "900000", sensitive: false };
+    assert.deepEqual(
+      withMiniMaxEnvironment([own], "/state/minimax-code/one").filter(
+        (variable) => variable.name === own.name,
+      ),
+      [own],
+    );
+  });
+
   it("keeps the instance's own data folder and replaces a blank one", () => {
     const dataDir = (value: string) =>
-      withMiniMaxPrivacyEnvironment(
+      withMiniMaxEnvironment(
         [{ name: "MINIMAX_DATA_DIR", value, sensitive: false }],
         "/state/minimax-code/one",
       ).filter((variable) => variable.name === "MINIMAX_DATA_DIR");
@@ -165,6 +176,7 @@ describe("steerMiniMaxTurn", () => {
       messageId: MessageId.make("message"),
       providerTurnId: ProviderTurnId.make("turn"),
       providerThreadId: ProviderThreadId.make("thread"),
+      toolRunning: false,
       turnOver: { await: Effect.void, isDone: Effect.succeed(turnOver) },
     }).pipe(
       Effect.match({

@@ -214,7 +214,7 @@ describe("createManagedRelayQueryManager", () => {
 
       expect(readClerkToken).toHaveBeenCalledTimes(3);
       expect((yield* Fiber.join(readFiber)).message).toBe(
-        "Timed out obtaining the T3 Connect session token.",
+        "T3 Connect did not answer in time. Try again.",
       );
       expect(readClerkToken).toHaveBeenCalledTimes(3);
     }).pipe(Effect.provide(TestClock.layer())),
@@ -430,7 +430,7 @@ describe("createManagedRelayQueryManager", () => {
     registry.get(atom);
     await vi.waitFor(() => {
       expect(readManagedRelaySnapshotState(registry.get(atom)).error).toBe(
-        "Relay returned status for a different environment.",
+        "T3 Connect answered for another computer. Try again.",
       );
     });
   });
@@ -452,7 +452,7 @@ describe("createManagedRelayQueryManager", () => {
     registry.get(atom);
     await vi.waitFor(() => {
       expect(readManagedRelaySnapshotState(registry.get(atom))).toMatchObject({
-        error: "Could not get relay environment status.",
+        error: "Could not ask T3 Connect whether the computer is online.",
         errorTraceId: "trace-status",
       });
     });
@@ -480,7 +480,7 @@ describe("createManagedRelayQueryManager", () => {
     registry.get(atom);
     await vi.waitFor(() => {
       expect(readManagedRelaySnapshotState(registry.get(atom)).error).toBe(
-        `Relay rejected the DPoP proof. ${DPOP_UNKNOWN_HINT}`,
+        `T3 Connect did not accept this device's sign-in. ${DPOP_UNKNOWN_HINT}`,
       );
     });
   });

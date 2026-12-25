@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
-import { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+import { EnvironmentId, RuntimeRequestId, ThreadId, type NeedsYouItem } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { AsyncResult } from "effect/reactivity";
@@ -10,8 +12,12 @@ const state = vi.hoisted(() => ({
   connected: [] as ReadonlyArray<string>,
   shellsLoaded: false,
   answered: false,
-  shells: [] as ReadonlyArray<never>,
-  configs: new Map<never, never>(),
+  shells: [] as ReadonlyArray<EnvironmentThreadShell>,
+  configs: new Map<string, unknown>(),
+  navigate: vi.fn(),
+  items: undefined as ReadonlyArray<NeedsYouItem> | undefined,
+  sent: [] as Array<string>,
+  refreshes: 0,
 }));
 
 vi.mock("@effect/atom-react", async (original) => ({
@@ -20,7 +26,7 @@ vi.mock("@effect/atom-react", async (original) => ({
 }));
 vi.mock("@tanstack/react-router", async (original) => ({
   ...(await original<typeof import("@tanstack/react-router")>()),
-  useNavigate: () => () => undefined,
+  useNavigate: () => state.navigate,
 }));
 vi.mock("../../state/entities", async (original) => ({
   ...(await original<typeof import("../../state/entities")>()),
@@ -36,15 +42,26 @@ vi.mock("../../state/environments", async (original) => ({
 vi.mock("../../state/query", async (original) => ({
   ...(await original<typeof import("../../state/query")>()),
   useEnvironmentQuery: () => ({
-    data: undefined,
+    data: state.items === undefined ? undefined : { items: state.items },
     error: null,
     isSuccess: state.answered,
-    refresh: () => undefined,
+    refresh: () => {
+      state.refreshes += 1;
+    },
   }),
 }));
-vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => async () => undefined }));
+vi.mock("../../state/use-atom-command", () => ({
+  useAtomCommand: () => async (command: { input: { action?: string } }) => {
+    if (!command.input.action?.endsWith("-held")) return undefined;
+    state.sent.push(command.input.action);
+    return AsyncResult.success({ held: [{ heldId: "first" }] });
+  },
+}));
 vi.mock("../../state/use-orchestration-command", () => ({
-  useOrchestrationCommand: () => async () => undefined,
+  useOrchestrationCommand: () => async (command: { input: { requestId?: string } }) => {
+    state.sent.push(command.input.requestId ?? "");
+    return AsyncResult.success(undefined);
+  },
 }));
 vi.mock("../OutsideAgentPrompt", () => ({
   OutsideAgentPromptDialog: () => null,
@@ -78,5 +95,208 @@ it("counts as ready only once a connected computer has answered for its loaded c
     expect(ready).toBe(true);
   } finally {
     await act(async () => root.unmount());
+  }
+});
+
+const question = (id: string): NeedsYouItem => ({
+  kind: "question",
+  id,
+  threadId: ThreadId.make(`chat-${id}`),
+  at: DateTime.nowUnsafe(),
+  requestId: RuntimeRequestId.make(id),
+  responseCapability: "live",
+  questions: [
+    {
+      id: "q",
+      header: "",
+      question: `Ship ${id}?`,
+      options: [
+        { label: "Yes", description: "" },
+        { label: "No", description: "" },
+      ],
+    },
+  ],
+});
+
+const twoQuestions = () => ({
+  connected: [EnvironmentId.make("here")],
+  shellsLoaded: true,
+  answered: true,
+  items: [question("one"), question("two")],
+  shells: ["one", "two"].map((id) => ({
+    id: `chat-${id}`,
+    environmentId: "here",
+    title: `Chat ${id}`,
+    providerInstanceId: "codex",
+    modelSelection: { instanceId: "codex", model: "gpt" },
+    latestRun: null,
+    runtime: null,
+    archivedAt: null,
+    deletedAt: null,
+    snoozedUntil: null,
+    lineage: { rootThreadId: `chat-${id}`, parentThreadId: null, relationshipToParent: null },
+    source: {},
+  })) as unknown as ReadonlyArray<EnvironmentThreadShell>,
+  sent: [],
+});
+
+it("answers only the clicked request when the click is a double click", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  Object.assign(state, twoQuestions());
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  const onRowsChange = () => undefined;
+  const clickYes = (detail: number) =>
+    act(async () => {
+      const yes = [...container.querySelectorAll("button")].find((b) => b.textContent === "Yes");
+      yes?.dispatchEvent(new MouseEvent("click", { bubbles: true, detail }));
+    });
+  try {
+    await act(async () => root.render(<NeedsYouList onRowsChange={onRowsChange} stuckRows={[]} />));
+    expect(container.querySelectorAll("li")).toHaveLength(2);
+    await clickYes(1);
+    expect(container.querySelectorAll("li")).toHaveLength(1);
+    await clickYes(2);
+    expect(state.sent).toHaveLength(1);
+    await clickYes(1);
+    expect(state.sent).toHaveLength(2);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it("keeps what a computer asked while its connection is away, and drops it once it says so", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const onRowsChange = () => undefined;
+  const rowsWith = async (next: Partial<typeof state>) => {
+    Object.assign(state, next);
+    await act(async () => root.render(<NeedsYouList onRowsChange={onRowsChange} stuckRows={[]} />));
+    return container.querySelectorAll("li").length;
+  };
+  try {
+    expect(await rowsWith(twoQuestions())).toBe(2);
+    expect(await rowsWith({ connected: [] })).toBe(2);
+    const back = [EnvironmentId.make("here")];
+    expect(await rowsWith({ connected: back, answered: false, items: undefined })).toBe(2);
+    expect(await rowsWith({ answered: true, items: [question("two")] })).toBe(1);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("asks again when it opens on an answer from before, and only then", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const onRowsChange = () => undefined;
+  const refreshesWhenOpened = async (answered: boolean) => {
+    Object.assign(state, twoQuestions(), { answered, refreshes: 0 });
+    const root = createRoot(document.createElement("div"));
+    const render = () =>
+      act(async () => root.render(<NeedsYouList onRowsChange={onRowsChange} stuckRows={[]} />));
+    try {
+      await render();
+      state.answered = true;
+      await render();
+      return state.refreshes;
+    } finally {
+      await act(async () => root.unmount());
+    }
+  };
+  expect(await refreshesWhenOpened(true)).toBe(1);
+  expect(await refreshesWhenOpened(false)).toBe(0);
+});
+
+it("signs in on the computer and account the row is about", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const provider = {
+    instanceId: "codex",
+    driver: "codex",
+    displayName: "Codex",
+    enabled: true,
+    installed: true,
+    auth: { status: "unauthenticated" },
+    checkedAt: new Date().toISOString(),
+  };
+  Object.assign(state, twoQuestions(), {
+    connected: [EnvironmentId.make("tower")],
+    items: [],
+    configs: new Map([["tower", { providers: [provider], environment: { capabilities: {} } }]]),
+  });
+  state.shells = state.shells.map((shell) => ({
+    ...shell,
+    environmentId: EnvironmentId.make("tower"),
+    settledOverride: null,
+    settledAt: null,
+  }));
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(<NeedsYouList onRowsChange={() => undefined} stuckRows={[]} />),
+    );
+    const click = (text: string) =>
+      act(async () =>
+        [...container.querySelectorAll("button")]
+          .find((button) => button.textContent!.includes(text))!
+          .click(),
+      );
+    await click("Earlier requests");
+    await click("Sign in");
+    expect(state.navigate).toHaveBeenCalledWith({
+      to: "/settings/providers",
+      search: { environmentId: "tower", instanceId: "codex" },
+    });
+  } finally {
+    state.configs = new Map();
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it("shows a message held for a linked chat after an earlier one was delivered", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const link = (heldCount?: number) => ({
+    id: "link",
+    memberIds: ["chat-one"],
+    remote: { state: "active", role: "host", peerName: "Bee", heldCount },
+  });
+  const base = twoQuestions();
+  const holding = (heldCount?: number) => ({
+    ...base,
+    items: [],
+    shells: [{ ...base.shells[0]!, threadLinks: [link(heldCount)] }] as never,
+    configs: new Map([
+      [
+        "here",
+        {
+          providers: [],
+          environment: { capabilities: { threadLinks: true, threadLinksRemote: true } },
+        },
+      ],
+    ]),
+  });
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  const deliver = () =>
+    [...container.querySelectorAll("button")].find((b) => b.textContent === "Deliver");
+  const show = (next: Partial<typeof state>) => {
+    Object.assign(state, next);
+    return act(async () =>
+      root.render(<NeedsYouList onRowsChange={() => undefined} stuckRows={[]} />),
+    );
+  };
+  try {
+    await show(holding(1));
+    await act(async () => deliver()!.click());
+    await show(holding());
+    expect(deliver()).toBeUndefined();
+    await show(holding(1));
+    expect(deliver()).toBeDefined();
+  } finally {
+    state.configs = new Map();
+    await act(async () => root.unmount());
+    container.remove();
   }
 });

@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 
-import { act, useLayoutEffect } from "react";
+import { act, useLayoutEffect, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { ChatCanvas } from "./ChatCanvas";
 import { useChatCanvas } from "./ChatCanvasContext";
+import { DesktopMascot } from "./DesktopMascot";
 
 const resize = vi.hoisted(() => ({ callbacks: new Set<() => void>() }));
 vi.mock("../../lib/observeResize", () => ({
@@ -162,7 +163,10 @@ it("opens the next chat in the space the last one measured", async () => {
           .style.getPropertyValue("--chat-lane-inset-end"),
       );
     });
-    useLayoutEffect(() => reportDetailsCard?.("measuring"), [reportDetailsCard]);
+    useLayoutEffect(
+      () => reportDetailsCard?.({ left: 1100, right: 1788, bottom: null }),
+      [reportDetailsCard],
+    );
     return null;
   }
   await act(() =>
@@ -187,4 +191,61 @@ it("opens the next chat in the space the last one measured", async () => {
       .querySelector<HTMLElement>("[data-chat-canvas]")!
       .style.getPropertyValue("--chat-lane-inset-end"),
   ).toBe("0px");
+});
+
+it("takes the mascot away while the details card covers its corner", async () => {
+  function Card({ bottom }: { bottom: number | null }) {
+    const reportDetailsCard = useChatCanvas()?.reportDetailsCard;
+    useLayoutEffect(() => {
+      reportDetailsCard?.(bottom === null ? null : { left: 1508, right: 1788, bottom });
+    }, [reportDetailsCard, bottom]);
+    return null;
+  }
+  const mascotShown = async (bottom: number | null) => {
+    await act(() =>
+      root.render(
+        <ChatCanvas composerOverlayElement={null}>
+          <DesktopMascot state="idle" />
+          <Card bottom={bottom} />
+        </ChatCanvas>,
+      ),
+    );
+    return container.querySelector(".desktop-harness-mascot") !== null;
+  };
+
+  expect(await mascotShown(400)).toBe(true);
+  // The canvas is 1000 high, so this card ends beside the mascot instead of above it.
+  expect(await mascotShown(956)).toBe(false);
+  expect(await mascotShown(null)).toBe(true);
+});
+
+it("makes room for a card before its height is known, also after a chat without one", async () => {
+  const lane = () =>
+    document
+      .querySelector<HTMLElement>("[data-chat-canvas]")!
+      .style.getPropertyValue("--chat-lane-inset-end");
+  function Card({ bottom }: { bottom: number | null }) {
+    const reportDetailsCard = useChatCanvas()?.reportDetailsCard;
+    useLayoutEffect(() => {
+      reportDetailsCard?.({ left: 1100, right: 1788, bottom });
+    }, [reportDetailsCard, bottom]);
+    return null;
+  }
+  const show = (key: string, card: ReactNode) =>
+    act(() =>
+      root.render(
+        <ChatCanvas key={key} composerOverlayElement={null}>
+          {card}
+        </ChatCanvas>,
+      ),
+    );
+  // Such as a chat with its right panel open.
+  await show("no-card", null);
+  expect(lane()).toBe("0px");
+
+  await show("card", <Card bottom={null} />);
+  const measuring = lane();
+  await show("card", <Card bottom={700} />);
+  expect(lane()).not.toBe("0px");
+  expect(measuring).toBe(lane());
 });

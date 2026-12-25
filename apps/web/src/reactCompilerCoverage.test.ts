@@ -64,13 +64,13 @@ const MUST_COMPILE: ReadonlyArray<readonly [file: string, functions: ReadonlyArr
   ["components/sidebar/SidebarBotsGroup.tsx", ["SidebarBotsGroup", "SidebarBotRow"]],
   ["components/bots/BotAvatar.tsx", ["BotAvatar"]],
   ["components/bots/BotChat.tsx", ["BotChatHeader", "BotInfoPanel"]],
+  ["components/chat/useLocalDispatchState.ts", ["useLocalDispatchState"]],
   // ChatView itself (~13k lines in one function) OOMs Babel's 4 GB V8 heap if its BuildHIR
   // try/finally blockers are removed without splitting; keep all its inner hooks/components covered.
   [
     "components/ChatView.tsx",
     [
       "useDraftHeroLayoutTransition",
-      "useLocalDispatchState",
       "PersistentThreadTerminalDrawer",
       "PersistentThreadTerminalPanel",
       "PreviewSessionSync",
@@ -150,5 +150,6 @@ it.each(MUST_COMPILE)(
       kept.filter((name) => !new RegExp(`const ${name} = t\\d+;`).test(output?.code ?? "")),
     ).toEqual([]);
   },
-  120_000,
+  // ChatComposer alone is a minute of work, which takes far longer on a busy computer.
+  600_000,
 );

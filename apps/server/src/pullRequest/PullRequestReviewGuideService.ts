@@ -115,7 +115,7 @@ const make = Effect.gen(function* () {
         ? undefined
         : Option.getOrUndefined(
             yield* projects
-              .getShell(input.projectId)
+              .getShell(input.projectId, { awaitRepositoryIdentity: true })
               .pipe(Effect.orElseSucceed(() => Option.none())),
           );
     const key = pullRequestSyncKey(input, project?.repositoryIdentity ?? undefined);
@@ -336,7 +336,17 @@ const make = Effect.gen(function* () {
     yield* git.execute({
       operation: "PullRequestReviewGuideService.addWorktree",
       cwd: workspaceRoot,
-      args: ["worktree", "add", "--detach", "--quiet", path, resolvedHead.commitSha],
+      // Read once and removed: nothing the project's hook would prepare is needed.
+      args: [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "worktree",
+        "add",
+        "--detach",
+        "--quiet",
+        path,
+        resolvedHead.commitSha,
+      ],
       timeoutMs: 5 * 60_000,
     });
     yield* Effect.addFinalizer(() =>

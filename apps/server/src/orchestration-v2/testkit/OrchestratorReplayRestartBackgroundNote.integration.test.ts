@@ -305,4 +305,27 @@ describe("restart-cancelled background work", () => {
         ),
       ),
   );
+
+  it.effect("a command after the restart goes as typed, and the next message brings the note", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        // The replay rejects any prompt that differs from these.
+        const projection = yield* runRestart({
+          resumedPrompts: [
+            "/review the last commit",
+            `${NOTE}\n\nUser message:\n${SECOND_AFTER_RESTART}`,
+          ],
+          userMessagesAfterRestart: ["/review the last commit", SECOND_AFTER_RESTART],
+          continueThreadsAfterServerUpdate: true,
+        });
+        assert.deepEqual(
+          projection.runs.map((run) => run.status),
+          ["completed", "completed", "completed"],
+        );
+      }).pipe(
+        provideDeterministicTestRuntime,
+        Effect.provide(Layer.merge(IdAllocator.layer, NodeServices.layer)),
+      ),
+    ),
+  );
 });

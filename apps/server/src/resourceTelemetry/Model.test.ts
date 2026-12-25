@@ -209,6 +209,39 @@ describe("resource telemetry process model", () => {
     expect(result.groups.electron.processCount).toBe(2);
   });
 
+  it("counts agents as the server's own when the desktop app started the server", () => {
+    const electronStart = 1_000;
+    const result = merge({
+      sidecarPid: 900,
+      native: nativeSnapshot(BASE_TIME_MS, [
+        processSample({ pid: 300, ppid: 1, startTimeMs: electronStart }),
+        processSample({ pid: 301, ppid: 300, startTimeMs: 2_000 }),
+        processSample({ pid: SERVER_PID, ppid: 300, startTimeMs: 3_000 }),
+        processSample({ pid: 200, ppid: SERVER_PID, startTimeMs: 4_000, name: "claude" }),
+        processSample({ pid: 201, ppid: 200, startTimeMs: 5_000, name: "zsh" }),
+        processSample({ pid: 900, ppid: SERVER_PID, startTimeMs: 6_000 }),
+      ]),
+      desktop: desktopSnapshot(BASE_TIME_MS, [
+        electronMetric({ pid: 300, creationTimeMs: electronStart, type: "Browser" }),
+      ]),
+    });
+
+    expect(
+      Object.fromEntries(
+        result.processes.map((process) => [process.identity.pid, process.category]),
+      ),
+    ).toEqual({
+      300: "electron-main",
+      301: "electron-utility",
+      [SERVER_PID]: "server",
+      200: "server-child",
+      201: "server-child",
+      900: "resource-monitor",
+    });
+    expect(result.groups.backend.processCount).toBe(3);
+    expect(result.groups.electron.processCount).toBe(2);
+  });
+
   it("ignores stale Electron metrics after PID reuse", () => {
     const result = merge({
       native: nativeSnapshot(BASE_TIME_MS, [

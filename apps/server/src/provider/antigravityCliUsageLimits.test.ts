@@ -6,12 +6,14 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 
+import { processEnds } from "@t3tools/shared/testing/processEnds";
 import {
   AGY_USAGE_ARGS,
   AGY_USAGE_FRESH_MS,
@@ -22,6 +24,7 @@ import {
   parseAgyUsageOutput,
   runAgyUsageCommand,
 } from "./antigravityCliUsageLimits.ts";
+import { USAGE_LIMIT_STALE_AFTER_MS } from "./usageLimitFreshness.ts";
 
 const checkedAt = "2026-11-28T22:00:00.000Z";
 
@@ -277,14 +280,12 @@ const buckets: AgyUsageRead = {
 
 const makeProbe = Effect.fn("makeProbe")(function* (results: ReadonlyArray<AgyUsageRead>) {
   const reads = yield* Ref.make(0);
-  const allowed = yield* Ref.make(true);
   const probe = yield* makeAgyUsageProbe({
     read: Ref.getAndUpdate(reads, (count) => count + 1).pipe(
       Effect.map((count) => results[Math.min(count, results.length - 1)]!),
     ),
-    mayRunInBackground: Ref.get(allowed),
   });
-  return { ...probe, reads, allowed };
+  return { ...probe, reads };
 });
 
 // A stand-in agy on the real process spawner: checks stdin is closed and leaves a grandchild
@@ -299,15 +300,6 @@ if [ -n "$AGY_HANG" ]; then
 fi
 cat "$AGY_REPLY"
 `;
-
-const isAlive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
 
 describe("agy /usage command on real processes", () => {
   const setup = Effect.gen(function* () {
@@ -334,19 +326,26 @@ describe("agy /usage command on real processes", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live("kills the whole process tree when the read times out", () =>
+  it.effect("kills the whole process tree when the read times out", () =>
     Effect.gen(function* () {
       const { agy, dir, env, fs, pids } = yield* setup;
-      const read = yield* runAgyUsageCommand({
+      const reading = yield* runAgyUsageCommand({
         executablePath: agy,
         cwd: dir,
         env: { ...env, AGY_HANG: "1" },
         timeout: "1 second",
-      });
-      expect(read).toEqual({ _tag: "Failed" });
-      const [shell, sleeper] = (yield* fs.readFileString(pids)).trim().split(" ").map(Number);
-      expect(isAlive(shell!)).toBe(false);
-      expect(isAlive(sleeper!)).toBe(false);
+      }).pipe(Effect.forkChild);
+      // The test's clock stands still until the real program and its child run.
+      const [shell, sleeper] = yield* fs.readFileString(pids).pipe(
+        Effect.filterOrFail((text) => text.endsWith("\n")),
+        Effect.map((text) => text.trim().split(" ").map(Number)),
+        Effect.retry(Schedule.spaced("20 millis")),
+        TestClock.withLive,
+      );
+      yield* TestClock.adjust("1 second");
+      expect(yield* Fiber.join(reading)).toEqual({ _tag: "Failed" });
+      expect(yield* Effect.promise(() => processEnds(shell!))).toBe(true);
+      expect(yield* Effect.promise(() => processEnds(sleeper!))).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
@@ -366,7 +365,6 @@ describe("agy /usage probe", () => {
           }
           return buckets;
         }),
-        mayRunInBackground: Effect.succeed(false),
       });
       yield* probe;
       yield* probe;
@@ -383,7 +381,7 @@ describe("agy /usage probe", () => {
     }),
   );
 
-  it.effect("reuses a good reading for fifteen minutes and runs one read at a time", () =>
+  it.effect("reuses a good reading for a while and runs one read at a time", () =>
     Effect.gen(function* () {
       const probe = yield* makeProbe([buckets]);
       yield* Effect.all([probe.probe, probe.probe, probe.probe], { concurrency: "unbounded" });
@@ -394,6 +392,8 @@ describe("agy /usage probe", () => {
       yield* TestClock.adjust(1);
       yield* probe.probe;
       expect(yield* Ref.get(probe.reads)).toBe(2);
+      // Asked for every ten minutes, a reading must never count as old.
+      expect(AGY_USAGE_FRESH_MS).toBeLessThan(USAGE_LIMIT_STALE_AFTER_MS);
     }),
   );
 
@@ -413,16 +413,11 @@ describe("agy /usage probe", () => {
     }),
   );
 
-  it.effect("keeps the last reading while background work should wait, and after clear", () =>
+  it.effect("reads anew after clear", () =>
     Effect.gen(function* () {
       const probe = yield* makeProbe([buckets, { _tag: "Failed" }]);
-      yield* probe.probe;
-      yield* Ref.set(probe.allowed, false);
-      yield* TestClock.adjust("1 hour");
       expect((yield* probe.probe).read).toEqual(buckets);
-      expect(yield* Ref.get(probe.reads)).toBe(1);
       yield* probe.clear;
-      // With nothing to show, the first read still runs.
       expect((yield* probe.probe).read).toEqual({ _tag: "Failed" });
       expect(yield* Ref.get(probe.reads)).toBe(2);
     }),

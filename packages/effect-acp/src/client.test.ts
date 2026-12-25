@@ -63,6 +63,9 @@ const DieResponse = Schema.Struct({
   }),
 });
 const decodePromptRequestLine = Schema.decodeEffect(Schema.fromJsonString(PromptRequest));
+const decodeRequestId = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Struct({ id: Schema.Union([Schema.Number, Schema.String]) })),
+);
 const XAiPromptCompleteNotification = jsonRpcNotification(
   "_x.ai/session/prompt_complete",
   Schema.Struct({
@@ -1105,6 +1108,61 @@ it.layer(NodeServices.layer)("effect-acp client", (it) => {
     }),
   );
 
+  it.effect.each(["v1", "v2"])("takes null from a %s agent with nothing to say", (shape) =>
+    Effect.gen(function* () {
+      const { stdio, input, output } = yield* makeInMemoryStdio();
+      const scope = yield* Scope.make();
+      const acp = yield* AcpClient.make(stdio).pipe(Effect.provideService(Scope.Scope, scope));
+      const answered = <A, E>(call: Effect.Effect<A, E>, result: unknown) =>
+        Effect.gen(function* () {
+          const fiber = yield* call.pipe(Effect.forkScoped);
+          const request = yield* Queue.take(output).pipe(
+            Effect.flatMap(
+              Schema.decodeEffect(Schema.fromJsonString(Schema.Struct({ id: Schema.Number }))),
+            ),
+          );
+          yield* Queue.offer(
+            input,
+            yield* encodeJsonl(jsonRpcResponse(Schema.Unknown), {
+              jsonrpc: "2.0",
+              id: request.id,
+              result,
+            }),
+          );
+          return yield* Fiber.join(fiber);
+        });
+      yield* answered(
+        acp.agent.initialize({
+          protocolVersion: 2,
+          clientInfo: { name: "effect-acp-test", version: "0.0.0" },
+          clientCapabilities: {},
+        }),
+        shape === "v1"
+          ? {
+              protocolVersion: 1,
+              agentCapabilities: { loadSession: true, sessionCapabilities: { delete: {} } },
+            }
+          : {
+              protocolVersion: 2,
+              info: { name: "v2-agent", version: "0.0.0" },
+              capabilities: { session: { delete: {} } },
+            },
+      );
+      const session = { sessionId: "session-1", cwd: process.cwd(), mcpServers: [] };
+      yield* answered(acp.agent.authenticate({ methodId: "login" }), null);
+      yield* answered(acp.agent.loadSession(session), null);
+      yield* answered(acp.agent.resumeSession(session), null);
+      if (shape === "v1") {
+        yield* answered(acp.agent.setSessionMode({ sessionId: "session-1", modeId: "plan" }), null);
+        yield* answered(acp.agent.setSessionModel({ sessionId: "session-1", modelId: "m" }), null);
+      }
+      yield* answered(acp.agent.closeSession({ sessionId: "session-1" }), null);
+      yield* answered(acp.agent.deleteSession({ sessionId: "session-1" }), null);
+      yield* answered(acp.agent.logout({}), null);
+      yield* Scope.close(scope, Exit.void);
+    }),
+  );
+
   it.effect.each([
     { shape: "v1", deleteCapability: {} },
     { shape: "v2", deleteCapability: {} },
@@ -1625,6 +1683,66 @@ it.layer(NodeServices.layer)("effect-acp client", (it) => {
         ]),
       );
       assert.deepEqual(yield* Fiber.join(prompt), { stopReason: "error", error });
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("keeps why a v1 agent stopped when its token counts have another shape", () =>
+    Effect.gen(function* () {
+      const { stdio, input, output } = yield* makeInMemoryStdio();
+      const acp = yield* AcpClient.make(stdio);
+      const answer = <A, E>(request: Effect.Effect<A, E>, result: unknown) =>
+        Effect.gen(function* () {
+          const fiber = yield* request.pipe(Effect.forkScoped);
+          const { id } = yield* decodeRequestId(yield* Queue.take(output));
+          yield* Queue.offer(
+            input,
+            yield* encodeJsonl(jsonRpcResponse(Schema.Unknown), { jsonrpc: "2.0", id, result }),
+          );
+          return yield* Fiber.join(fiber);
+        });
+      yield* answer(acp.agent.initialize({ protocolVersion: 2, clientCapabilities: {} }), {
+        protocolVersion: 1,
+        agentCapabilities: {},
+      });
+      const prompt = acp.agent.prompt({ sessionId: "s", prompt: [{ type: "text", text: "Hi" }] });
+      assert.deepEqual(
+        yield* answer(prompt, {
+          stopReason: "max_tokens",
+          usage: { inputTokens: 10, outputTokens: 20 },
+        }),
+        { stopReason: "max_tokens" },
+      );
+      const usage = { totalTokens: 30, inputTokens: 10, outputTokens: 20 };
+      assert.deepEqual(yield* answer(prompt, { stopReason: "refusal", usage }), {
+        stopReason: "refusal",
+        usage,
+      });
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("fails a request whose answer has another shape, and only that one", () =>
+    Effect.gen(function* () {
+      const { stdio, input, output } = yield* makeInMemoryStdio();
+      const acp = yield* AcpClient.make(stdio);
+      const answer = (result: unknown) =>
+        Effect.gen(function* () {
+          const setting = yield* acp.agent
+            .setSessionConfigOption({ sessionId: "s", configId: "model", value: "m" })
+            .pipe(Effect.exit, Effect.forkScoped);
+          const { id } = yield* decodeRequestId(yield* Queue.take(output));
+          yield* Queue.offer(
+            input,
+            yield* encodeJsonl(jsonRpcResponse(Schema.Unknown), { jsonrpc: "2.0", id, result }),
+          );
+          return yield* Fiber.join(setting);
+        });
+      const failed = yield* answer({ note: "private words" });
+      assert(Exit.isFailure(failed));
+      const error = Cause.findErrorOption(failed.cause);
+      assert(error._tag === "Some" && error.value._tag === "AcpProtocolParseError");
+      assert.equal(error.value.operation, "decode-response");
+      assert.notInclude(error.value.message, "private words");
+      assert.isTrue(Exit.isSuccess(yield* answer({ configOptions: [] })));
     }).pipe(Effect.scoped),
   );
 

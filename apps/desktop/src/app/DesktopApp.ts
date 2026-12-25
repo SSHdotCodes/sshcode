@@ -1,4 +1,5 @@
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
@@ -114,6 +115,7 @@ const bootstrap = (shellEnvironmentFiber: Fiber.Fiber<void> | null) =>
     );
 
     yield* snapShot.initialize;
+    yield* Deferred.succeed(state.windowsCanOpen, undefined);
 
     if (!settings.localEnvironmentEnabled) {
       yield* logBootstrapInfo("bootstrap skipping local environment (disabled in settings)");

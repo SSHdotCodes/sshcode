@@ -44,8 +44,12 @@ const make = Effect.gen(function* () {
   const lock = yield* Semaphore.make(1);
   // Lazy load. A damaged file must neither block startup nor look like a clear
   // to the other device. Keep local drafts intact and never log their contents.
-  const load = yield* Effect.cached(
+  // Only a file that could be read is remembered: one failed read must not end syncing.
+  const opening = yield* Semaphore.make(1);
+  let opened: SubscriptionRef.SubscriptionRef<State> | undefined;
+  const load = opening.withPermits(1)(
     Effect.gen(function* () {
+      if (opened) return opened;
       const rows = yield* fs.readFileString(filePath).pipe(
         Effect.flatMap(decode),
         Effect.catchIf(
@@ -54,10 +58,11 @@ const make = Effect.gen(function* () {
         ),
         Effect.mapError(() => new DraftSyncError({ message: "Could not open synced drafts." })),
       );
-      return yield* SubscriptionRef.make<State>({
+      opened = yield* SubscriptionRef.make<State>({
         drafts: new Map(rows.map((row) => [composerSyncKey(row.target), row] as const)),
         change: null,
       });
+      return opened;
     }),
   );
 
@@ -96,7 +101,12 @@ const make = Effect.gen(function* () {
         if (text === "") next.delete(id);
         else next.set(id, change);
         const contents = yield* encode(Array.from(next.values())).pipe(
-          Effect.mapError(() => new DraftSyncError({ message: "Could not encode synced drafts." })),
+          Effect.mapError(
+            () =>
+              new DraftSyncError({
+                message: "The drafts could not be shared with your other devices.",
+              }),
+          ),
         );
         if (text && (next.size > 1024 || contents.length > 2_000_000)) {
           return yield* new DraftSyncError({ message: "Synced drafts are full." });

@@ -27,7 +27,8 @@ import type { CheckpointStoreError } from "../checkpointing/Errors.ts";
 import * as JoinNext from "./joinNext.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 
-const CHECKPOINT_REFS_PREFIX = "refs/t3/orchestration-v2/checkpoints";
+export const CHECKPOINT_REFS_PREFIX = "refs/t3/orchestration-v2/checkpoints";
+export const BEFORE_REWIND_REFS_PREFIX = "refs/t3/before-rewind";
 const ROOT_CHECKPOINT_SCOPE_NAME = "root";
 
 export class CheckpointRootScopePrepareError extends Schema.TaggedError<CheckpointRootScopePrepareError>()(
@@ -147,10 +148,14 @@ export interface CheckpointServiceV2Shape {
     readonly appRunOrdinal: number | null;
     readonly capturedAt: DateTime.Utc;
   }) => Effect.Effect<OrchestrationV2Checkpoint, CheckpointServiceV2Error>;
+  /**
+   * Restores a folder's files, or fails and leaves them as they were. Returns what puts them
+   * back once more, or null when no copy of them could be kept.
+   */
   readonly restore: (input: {
     readonly scope: OrchestrationV2CheckpointScope;
     readonly checkpoint: OrchestrationV2Checkpoint;
-  }) => Effect.Effect<void, CheckpointServiceV2Error>;
+  }) => Effect.Effect<Effect.Effect<void> | null, CheckpointServiceV2Error>;
   readonly deleteStaleRefs: (input: {
     readonly scope: OrchestrationV2CheckpointScope;
     readonly checkpoints: ReadonlyArray<OrchestrationV2Checkpoint>;
@@ -174,6 +179,36 @@ export const checkpointRefForScopeOrdinal = Effect.fn("checkpointRefForScopeOrdi
     );
   },
 );
+
+/**
+ * The files the turn after this checkpoint started with, kept only when the chat moved to another
+ * folder in between: the checkpoint then holds the files of the old one.
+ */
+export const movedStartRef = (checkpointRef: CheckpointRef) =>
+  CheckpointRef.make(`${checkpointRef}-start`);
+
+export const OTHER_FOLDER_RESTORE_MESSAGE =
+  "This chat worked in another folder then, so those files do not belong here. Rewind it and keep the file changes instead.";
+
+/** A turn goes on without a snapshot of a folder that hangs, such as one on a network drive. */
+const FOLDER_ANSWER_LIMIT = "30 seconds";
+
+/**
+ * Where a folder's files are kept as they were before its latest file rewind. The path is part
+ * of it: worktrees of one repository can have the same folder name, or names that read the same
+ * once a ref can hold them.
+ */
+const beforeRewindRef = Effect.fnUntraced(function* (cwd: string) {
+  const crypto = yield* Crypto.Crypto;
+  const folder = cwd.replace(/[\\/]+$/, "");
+  const digest = yield* crypto
+    .digest("SHA-256", new TextEncoder().encode(folder))
+    .pipe(Effect.orDie);
+  const name = folder.replace(/^.*[\\/]/, "").replace(/[^A-Za-z0-9_-]+/g, "-");
+  return CheckpointRef.make(
+    `${BEFORE_REWIND_REFS_PREFIX}/${name}-${Hex.encode(digest).slice(0, 8)}`,
+  );
+});
 
 function checkpointIdForScopeOrdinal(
   idAllocator: IdAllocator.IdAllocatorV2["Service"],
@@ -268,7 +303,29 @@ export const layer: Layer.Layer<
       workspaceLocks.withLock(cwd, effect);
 
     const isGitCheckpointable = (cwd: string) =>
-      checkpointStore.isGitRepository(cwd).pipe(Effect.orElseSucceed(() => false));
+      checkpointStore.isGitRepository(cwd).pipe(
+        // Git gets five seconds. On a busy computer that is not a "no": the turn would silently
+        // have no snapshot and no list of changes.
+        Effect.retry({ times: 2, while: (error) => error._tag === "VcsProcessTimeoutError" }),
+        Effect.timeout(FOLDER_ANSWER_LIMIT),
+        Effect.tapError((cause) =>
+          Effect.logWarning("Could not ask Git about a folder: no snapshot of it", { cwd, cause }),
+        ),
+        Effect.orElseSucceed(() => false),
+      );
+
+    /**
+     * Where each chat's last snapshot was taken, so an ordinary turn need not ask Git. It speaks
+     * for that snapshot only: a capture that runs again finds its own here, not the one before.
+     */
+    const lastSnapshots = new Map<
+      CheckpointScopeId,
+      { readonly cwd: string; readonly ordinal: number }
+    >();
+    const takenHere = (scope: OrchestrationV2CheckpointScope, ordinal: number) => {
+      const last = lastSnapshots.get(scope.id);
+      return last?.ordinal === ordinal && last.cwd === scope.cwd;
+    };
 
     const ensureScope: CheckpointServiceV2Shape["ensureScope"] = (scope) => Effect.succeed(scope);
 
@@ -280,59 +337,91 @@ export const layer: Layer.Layer<
       });
 
     /**
-     * Baselines asked for in one folder while its lock is taken all want the folder as it is
-     * before their turns, so one snapshot serves them and each gets its own ref to it. Sixty
-     * agents started in one folder would otherwise wait for sixty snapshots in a row.
+     * Snapshots asked for in one folder while its lock is taken all want the folder as it is
+     * once they asked, so one serves them and each gets its own ref to it. Sixty agents that
+     * start or finish in one folder would otherwise wait for sixty snapshots in a row.
      */
-    const captureTogether = yield* JoinNext.make<CheckpointRef, void, CheckpointStoreError>(
-      (key, begin) => {
-        const cwd = key.slice(0, key.indexOf("\0"));
-        return withWorkspaceLock(
-          cwd,
-          Effect.gen(function* () {
-            const refs = [...new Set(yield* begin)];
-            const [only] = refs;
-            if (only === undefined) return;
-            if (refs.length === 1) return yield* captureOwnBaseline(cwd, only);
-            if (!(yield* isGitCheckpointable(cwd))) return;
-            const [checkpointRef, ...additionalRefs] = yield* checkpointStore.missingCheckpointRefs(
-              {
-                cwd,
-                checkpointRefs: refs,
-              },
-            );
-            if (checkpointRef === undefined) return;
-            yield* checkpointStore.captureCheckpoint({
+    const makeSnapshotTogether = (
+      take: (
+        cwd: string,
+        refs: readonly [CheckpointRef, ...ReadonlyArray<CheckpointRef>],
+      ) => Effect.Effect<void, CheckpointStoreError>,
+    ) =>
+      Effect.gen(function* () {
+        const join = yield* JoinNext.make<CheckpointRef, void, CheckpointStoreError>(
+          (key, begin) => {
+            const cwd = key.slice(0, key.indexOf("\0"));
+            return withWorkspaceLock(
               cwd,
-              checkpointRef,
-              ...(additionalRefs.length === 0 ? {} : { additionalRefs }),
-            });
-          }),
+              Effect.gen(function* () {
+                const [first, ...others] = new Set(yield* begin);
+                if (first !== undefined) yield* take(cwd, [first, ...others]);
+              }),
+            );
+          },
         );
-      },
+        return Effect.fnUntraced(function* (cwd: string, checkpointRef: CheckpointRef) {
+          // Shared only between chats that name the folder the same way and mean the same one,
+          // so Git applies the same ignore rules and the lock stays the one its restores take.
+          const folder = yield* fileSystem.realPath(cwd).pipe(Effect.orElseSucceed(() => null));
+          const takeOwn = withWorkspaceLock(cwd, take(cwd, [checkpointRef]));
+          if (folder === null) return yield* takeOwn;
+          const { exit, shared } = yield* join(`${cwd}\0${folder}`, checkpointRef);
+          if (Exit.isSuccess(exit)) return;
+          if (!shared) return yield* Effect.failCause(exit.cause);
+          // What failed may concern another chat's ref, so each one now stands on its own.
+          yield* Effect.logWarning("orchestration V2 shared checkpoint snapshot failed", {
+            checkpointRef,
+            cause: exit.cause,
+          });
+          return yield* takeOwn;
+        });
+      });
+
+    const baselineTogether = yield* makeSnapshotTogether((cwd, refs) =>
+      Effect.gen(function* () {
+        if (refs.length === 1) return yield* captureOwnBaseline(cwd, refs[0]);
+        if (!(yield* isGitCheckpointable(cwd))) return;
+        const [checkpointRef, ...additionalRefs] = yield* checkpointStore.missingCheckpointRefs({
+          cwd,
+          checkpointRefs: refs,
+        });
+        if (checkpointRef === undefined) return;
+        yield* checkpointStore.captureCheckpoint({
+          cwd,
+          checkpointRef,
+          ...(additionalRefs.length === 0 ? {} : { additionalRefs }),
+        });
+      }),
+    );
+
+    const captureTogether = yield* makeSnapshotTogether((cwd, [checkpointRef, ...additionalRefs]) =>
+      checkpointStore.captureCheckpoint({
+        cwd,
+        checkpointRef,
+        ...(additionalRefs.length === 0 ? {} : { additionalRefs }),
+      }),
     );
 
     const captureBaseline: CheckpointServiceV2Shape["captureBaseline"] = (input) =>
       Effect.gen(function* () {
-        const { cwd } = input.scope;
+        yield* fileSystem
+          .access(input.scope.cwd)
+          .pipe(Effect.ignore, Effect.timeout(FOLDER_ANSWER_LIMIT));
         const checkpointRef = yield* checkpointRefFor({
           scopeId: input.scope.id,
           ordinalWithinScope: input.ordinalWithinScope,
         });
-        // Shared only between starts that name the folder the same way and mean the same one,
-        // so Git applies the same ignore rules and the lock stays the one its restores take.
-        const folder = yield* fileSystem.realPath(cwd).pipe(Effect.orElseSucceed(() => null));
-        const captureOwn = withWorkspaceLock(cwd, captureOwnBaseline(cwd, checkpointRef));
-        if (folder === null) return yield* captureOwn;
-        const { exit, shared } = yield* captureTogether(`${cwd}\0${folder}`, checkpointRef);
-        if (Exit.isSuccess(exit)) return;
-        if (!shared) return yield* Effect.failCause(exit.cause);
-        // What failed may concern another start's ref, so each one now stands on its own.
-        yield* Effect.logWarning("orchestration V2 shared checkpoint baseline failed", {
-          checkpointRef,
-          cause: exit.cause,
-        });
-        return yield* captureOwn;
+        const moved =
+          input.ordinalWithinScope > 0 &&
+          !takenHere(input.scope, input.ordinalWithinScope) &&
+          (yield* checkpointStore
+            .fromAnotherFolder({ cwd: input.scope.cwd, checkpointRef })
+            .pipe(Effect.orElseSucceed(() => false)));
+        yield* baselineTogether(
+          input.scope.cwd,
+          moved ? movedStartRef(checkpointRef) : checkpointRef,
+        );
       }).pipe(
         Effect.mapError(
           (cause) =>
@@ -346,49 +435,47 @@ export const layer: Layer.Layer<
 
     const materializeBaselineCheckpoint: CheckpointServiceV2Shape["materializeBaselineCheckpoint"] =
       (input) =>
-        withWorkspaceLock(
-          input.scope.cwd,
-          Effect.gen(function* () {
-            const checkpointRef = yield* checkpointRefFor({
-              scopeId: input.scope.id,
-              ordinalWithinScope: input.ordinalWithinScope,
-            });
-            const checkpointId = yield* checkpointIdForScopeOrdinal(idAllocator, {
-              scopeId: input.scope.id,
-              ordinalWithinScope: input.ordinalWithinScope,
-            });
-            const checkpointable = yield* isGitCheckpointable(input.scope.cwd);
-            const available = checkpointable
-              ? yield* checkpointStore
-                  .hasCheckpointRef({
-                    cwd: input.scope.cwd,
-                    checkpointRef,
-                  })
-                  .pipe(
-                    Effect.catch((cause) =>
-                      Effect.logWarning("orchestration V2 baseline ref lookup failed", {
-                        scopeId: input.scope.id,
-                        checkpointRef,
-                        cause: String(cause),
-                      }).pipe(Effect.as(false)),
-                    ),
-                  )
-              : false;
-            return makeCheckpoint({
-              id: checkpointId,
-              scope: input.scope,
-              runId: null,
-              nodeId: input.scope.nodeId,
-              parentCheckpointId: null,
-              ordinalWithinScope: input.ordinalWithinScope,
-              appRunOrdinal: null,
-              ref: checkpointRef,
-              status: available ? "ready" : "missing",
-              files: [],
-              capturedAt: input.scope.createdAt,
-            });
-          }),
-        ).pipe(
+        Effect.gen(function* () {
+          const checkpointRef = yield* checkpointRefFor({
+            scopeId: input.scope.id,
+            ordinalWithinScope: input.ordinalWithinScope,
+          });
+          const checkpointId = yield* checkpointIdForScopeOrdinal(idAllocator, {
+            scopeId: input.scope.id,
+            ordinalWithinScope: input.ordinalWithinScope,
+          });
+          const checkpointable = yield* isGitCheckpointable(input.scope.cwd);
+          const available = checkpointable
+            ? yield* checkpointStore
+                .hasCheckpointRef({
+                  cwd: input.scope.cwd,
+                  checkpointRef,
+                })
+                .pipe(
+                  Effect.catch((cause) =>
+                    Effect.logWarning("orchestration V2 baseline ref lookup failed", {
+                      scopeId: input.scope.id,
+                      checkpointRef,
+                      cause: String(cause),
+                    }).pipe(Effect.as(false)),
+                  ),
+                )
+            : false;
+          return makeCheckpoint({
+            id: checkpointId,
+            scope: input.scope,
+            runId: null,
+            nodeId: input.scope.nodeId,
+            parentCheckpointId: null,
+            ordinalWithinScope: input.ordinalWithinScope,
+            // Takes the place of the checkpoint of an undone run, so clients can go back to it.
+            appRunOrdinal: input.ordinalWithinScope === 0 ? null : input.ordinalWithinScope,
+            ref: checkpointRef,
+            status: available ? "ready" : "missing",
+            files: [],
+            capturedAt: input.scope.createdAt,
+          });
+        }).pipe(
           Effect.mapError(
             (cause) =>
               new CheckpointCaptureError({
@@ -399,100 +486,116 @@ export const layer: Layer.Layer<
         );
 
     const capture: CheckpointServiceV2Shape["capture"] = (input) =>
-      withWorkspaceLock(
-        input.scope.cwd,
-        Effect.gen(function* () {
-          const checkpointId = yield* checkpointIdForScopeOrdinal(idAllocator, {
-            scopeId: input.scope.id,
-            ordinalWithinScope: input.ordinalWithinScope,
-          });
-          const parentCheckpointId =
-            input.ordinalWithinScope > 0
-              ? yield* checkpointIdForScopeOrdinal(idAllocator, {
-                  scopeId: input.scope.id,
-                  ordinalWithinScope: input.ordinalWithinScope - 1,
-                })
-              : null;
-          const checkpointRef = yield* checkpointRefFor({
-            scopeId: input.scope.id,
-            ordinalWithinScope: input.ordinalWithinScope,
-          });
-          const previousCheckpointRef = yield* checkpointRefFor({
-            scopeId: input.scope.id,
-            ordinalWithinScope: Math.max(0, input.ordinalWithinScope - 1),
-          });
+      Effect.gen(function* () {
+        const checkpointId = yield* checkpointIdForScopeOrdinal(idAllocator, {
+          scopeId: input.scope.id,
+          ordinalWithinScope: input.ordinalWithinScope,
+        });
+        const parentCheckpointId =
+          input.ordinalWithinScope > 0
+            ? yield* checkpointIdForScopeOrdinal(idAllocator, {
+                scopeId: input.scope.id,
+                ordinalWithinScope: input.ordinalWithinScope - 1,
+              })
+            : null;
+        const checkpointRef = yield* checkpointRefFor({
+          scopeId: input.scope.id,
+          ordinalWithinScope: input.ordinalWithinScope,
+        });
+        const previousCheckpointRef = yield* checkpointRefFor({
+          scopeId: input.scope.id,
+          ordinalWithinScope: Math.max(0, input.ordinalWithinScope - 1),
+        });
 
-          if (!(yield* isGitCheckpointable(input.scope.cwd))) {
-            return makeCheckpoint({
-              id: checkpointId,
-              scope: input.scope,
-              runId: input.runId,
-              nodeId: input.nodeId,
-              parentCheckpointId,
-              ordinalWithinScope: input.ordinalWithinScope,
-              appRunOrdinal: input.appRunOrdinal,
-              ref: checkpointRef,
-              status: "missing",
-              files: [],
-              capturedAt: input.capturedAt,
-            });
-          }
+        if (!(yield* isGitCheckpointable(input.scope.cwd))) {
+          return makeCheckpoint({
+            id: checkpointId,
+            scope: input.scope,
+            runId: input.runId,
+            nodeId: input.nodeId,
+            parentCheckpointId,
+            ordinalWithinScope: input.ordinalWithinScope,
+            appRunOrdinal: input.appRunOrdinal,
+            ref: checkpointRef,
+            status: "missing",
+            files: [],
+            capturedAt: input.capturedAt,
+          });
+        }
 
-          const captured = yield* checkpointStore
-            .captureCheckpoint({
-              cwd: input.scope.cwd,
-              checkpointRef,
-            })
-            .pipe(
-              Effect.as(true),
+        // The chat's next message waits for all of this, so what only reads runs beside the rest.
+        const [captured, previousExists] = yield* Effect.all(
+          [
+            captureTogether(input.scope.cwd, checkpointRef).pipe(
+              Effect.as("ready" as const),
+              Effect.catchTags({
+                // Git ignores the whole folder: as without Git, only the conversation can go back.
+                VcsUnsupportedOperationError: () => Effect.succeed("missing" as const),
+              }),
               Effect.catch((cause) =>
                 Effect.logWarning("orchestration V2 checkpoint capture failed", {
                   scopeId: input.scope.id,
                   checkpointRef,
                   cause: String(cause),
-                }).pipe(Effect.as(false)),
+                }).pipe(Effect.as("error" as const)),
               ),
-            );
-
-          if (!captured) {
-            return makeCheckpoint({
-              id: checkpointId,
-              scope: input.scope,
-              runId: input.runId,
-              nodeId: input.nodeId,
-              parentCheckpointId,
-              ordinalWithinScope: input.ordinalWithinScope,
-              appRunOrdinal: input.appRunOrdinal,
-              ref: checkpointRef,
-              status: "error",
-              files: [],
-              capturedAt: input.capturedAt,
-            });
-          }
-
-          const previousExists = yield* checkpointStore
-            .hasCheckpointRef({
-              cwd: input.scope.cwd,
-              checkpointRef: previousCheckpointRef,
-            })
-            .pipe(
-              Effect.catch((cause) =>
-                Effect.logWarning("orchestration V2 previous checkpoint ref lookup failed", {
-                  scopeId: input.scope.id,
-                  checkpointRef: previousCheckpointRef,
-                  cause: String(cause),
-                }).pipe(Effect.as(false)),
+            ),
+            checkpointStore
+              .hasCheckpointRef({
+                cwd: input.scope.cwd,
+                checkpointRef: previousCheckpointRef,
+              })
+              .pipe(
+                Effect.catch((cause) =>
+                  Effect.logWarning("orchestration V2 previous checkpoint ref lookup failed", {
+                    scopeId: input.scope.id,
+                    checkpointRef: previousCheckpointRef,
+                    cause: String(cause),
+                  }).pipe(Effect.as(false)),
+                ),
               ),
-            );
-          const refs = {
-            cwd: input.scope.cwd,
-            fromCheckpointRef: previousCheckpointRef,
-            toCheckpointRef: checkpointRef,
-          };
-          // A pull or rebase can change thousands of files the turn did not write.
-          // Keep only the files the turn's own work touched.
-          const files = previousExists
-            ? yield* Effect.all([
+          ],
+          { concurrency: 2 },
+        );
+
+        if (captured !== "ready") {
+          return makeCheckpoint({
+            id: checkpointId,
+            scope: input.scope,
+            runId: input.runId,
+            nodeId: input.nodeId,
+            parentCheckpointId,
+            ordinalWithinScope: input.ordinalWithinScope,
+            appRunOrdinal: input.appRunOrdinal,
+            ref: checkpointRef,
+            status: captured,
+            files: [],
+            capturedAt: input.capturedAt,
+          });
+        }
+
+        const startRef = movedStartRef(previousCheckpointRef);
+        const moved =
+          previousExists &&
+          input.ordinalWithinScope > 1 &&
+          !takenHere(input.scope, input.ordinalWithinScope - 1) &&
+          (yield* checkpointStore
+            .hasCheckpointRef({ cwd: input.scope.cwd, checkpointRef: startRef })
+            .pipe(Effect.orElseSucceed(() => false)));
+        lastSnapshots.set(input.scope.id, {
+          cwd: input.scope.cwd,
+          ordinal: input.ordinalWithinScope,
+        });
+        const refs = {
+          cwd: input.scope.cwd,
+          fromCheckpointRef: moved ? startRef : previousCheckpointRef,
+          toCheckpointRef: checkpointRef,
+        };
+        // A pull or rebase can change thousands of files the turn did not write.
+        // Keep only the files the turn's own work touched.
+        const files = previousExists
+          ? yield* Effect.all(
+              [
                 checkpointStore.diffCheckpoints({
                   ...refs,
                   fallbackFromToHead: false,
@@ -508,42 +611,43 @@ export const layer: Layer.Layer<
                     }).pipe(Effect.as(null)),
                   ),
                 ),
-              ]).pipe(
-                Effect.map(([diff, authoredPaths]) =>
-                  parseTurnDiffFilesFromNumstat(diff)
-                    .filter((file) => !isGitImport(file, authoredPaths))
-                    .map((file) => ({
-                      path: file.path,
-                      kind: "modified",
-                      additions: file.additions,
-                      deletions: file.deletions,
-                    })),
-                ),
-                Effect.catch((cause) =>
-                  Effect.logWarning("orchestration V2 checkpoint diff summary failed", {
-                    scopeId: input.scope.id,
-                    checkpointRef,
-                    cause: String(cause),
-                  }).pipe(Effect.as([])),
-                ),
-              )
-            : [];
+              ],
+              { concurrency: 2 },
+            ).pipe(
+              Effect.map(([diff, authoredPaths]) =>
+                parseTurnDiffFilesFromNumstat(diff)
+                  .filter((file) => !isGitImport(file, authoredPaths))
+                  .map((file) => ({
+                    path: file.path,
+                    kind: "modified",
+                    additions: file.additions,
+                    deletions: file.deletions,
+                  })),
+              ),
+              Effect.catch((cause) =>
+                Effect.logWarning("orchestration V2 checkpoint diff summary failed", {
+                  scopeId: input.scope.id,
+                  checkpointRef,
+                  cause: String(cause),
+                }).pipe(Effect.as([])),
+              ),
+            )
+          : [];
 
-          return makeCheckpoint({
-            id: checkpointId,
-            scope: input.scope,
-            runId: input.runId,
-            nodeId: input.nodeId,
-            parentCheckpointId,
-            ordinalWithinScope: input.ordinalWithinScope,
-            appRunOrdinal: input.appRunOrdinal,
-            ref: checkpointRef,
-            status: "ready",
-            files,
-            capturedAt: input.capturedAt,
-          });
-        }),
-      ).pipe(
+        return makeCheckpoint({
+          id: checkpointId,
+          scope: input.scope,
+          runId: input.runId,
+          nodeId: input.nodeId,
+          parentCheckpointId,
+          ordinalWithinScope: input.ordinalWithinScope,
+          appRunOrdinal: input.appRunOrdinal,
+          ref: checkpointRef,
+          status: "ready",
+          files,
+          capturedAt: input.capturedAt,
+        });
+      }).pipe(
         Effect.mapError(
           (cause) =>
             new CheckpointCaptureError({
@@ -565,11 +669,63 @@ export const layer: Layer.Layer<
             });
           }
 
-          const restored = yield* checkpointStore.restoreCheckpoint({
+          const { cwd } = input.scope;
+          let checkpointRef = input.checkpoint.ref;
+          if (yield* checkpointStore.fromAnotherFolder({ cwd, checkpointRef })) {
+            checkpointRef = movedStartRef(checkpointRef);
+            if (
+              !(yield* checkpointStore.hasCheckpointRef({ cwd, checkpointRef })) ||
+              (yield* checkpointStore.fromAnotherFolder({ cwd, checkpointRef }))
+            )
+              return yield* new CheckpointRestoreError({
+                scopeId: input.scope.id,
+                checkpointId: input.checkpoint.id,
+                cause: OTHER_FOLDER_RESTORE_MESSAGE,
+              });
+          }
+
+          // The user's own edits since the last turn are in no checkpoint, and the restore removes
+          // them. A failed copy does not stop the restore they asked for.
+          const before = {
             cwd: input.scope.cwd,
-            checkpointRef: input.checkpoint.ref,
-            fallbackToHead: false,
-          });
+            checkpointRef: yield* beforeRewindRef(input.scope.cwd).pipe(
+              Effect.provideService(Crypto.Crypto, crypto),
+            ),
+          };
+          const kept = yield* checkpointStore.captureCheckpoint(before).pipe(
+            Effect.as("all" as const),
+            // One file that only another user may read fails the whole copy: keep the others.
+            Effect.catch(() =>
+              checkpointStore
+                .captureCheckpoint({ ...before, skipUnreadable: true })
+                .pipe(Effect.as("readable" as const)),
+            ),
+            Effect.catch((cause) =>
+              Effect.logWarning("Could not keep a copy of the files before a rewind", {
+                scopeId: input.scope.id,
+                cause,
+              }).pipe(Effect.as("none" as const)),
+            ),
+          );
+          const putBack = checkpointStore
+            .restoreCheckpoint({ ...before, fallbackToHead: false })
+            .pipe(
+              Effect.asVoid,
+              Effect.catch((cause) =>
+                Effect.logWarning("Could not put the files back after a failed rewind", {
+                  scopeId: input.scope.id,
+                  cause,
+                }),
+              ),
+            );
+          const restored = yield* checkpointStore
+            .restoreCheckpoint({
+              cwd,
+              checkpointRef,
+              fallbackToHead: false,
+            })
+            // What the copy lacks may still be there, and putting the copy back would delete it.
+            .pipe(Effect.tapError(() => (kept === "all" ? putBack : Effect.void)));
           if (!restored) {
             return yield* new CheckpointRestoreError({
               scopeId: input.scope.id,
@@ -577,6 +733,7 @@ export const layer: Layer.Layer<
               cause: "Checkpoint ref is unavailable.",
             });
           }
+          return kept === "none" ? null : withWorkspaceLock(input.scope.cwd, putBack);
         }),
       ).pipe(
         Effect.mapError((cause) =>

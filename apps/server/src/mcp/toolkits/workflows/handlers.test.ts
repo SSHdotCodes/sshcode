@@ -6,7 +6,10 @@ import {
   ProviderInstanceId,
   ThreadId,
   WorkflowId,
+  WorkflowEdgeId,
+  WorkflowNodeId,
   type ServerProvider,
+  type WorkflowDefinition,
 } from "@t3tools/contracts";
 import { validateWorkflow } from "@t3tools/shared/workflows";
 import { McpSchema, McpServer } from "effect/ai";
@@ -86,6 +89,77 @@ describe("workflow tool", () => {
     expect(tests).toMatchObject({ count: { kind: "upTo", max: 8 }, label: "Tests" });
     expect(new Set(built.nodes.map((n) => `${n.x},${n.y}`)).size).toBe(built.nodes.length);
     expect(built.edges.map((e) => `${e.kind}:${e.from}>${e.to}`)).toContain("then:api>ui");
+  });
+
+  it("keeps what an agent cannot see when it saves a drawn workflow again", () => {
+    const drawn = workflowFromBoxes({
+      id: WorkflowId.make("wf"),
+      name: "Team",
+      boxes: [
+        { id: "n1", label: "Lead", model: "gpt-6.1-sol", brief: "Lead brief" },
+        { id: "n2", label: "API", model: "gpt-6.1-sol", brief: "API brief", parent: "n1" },
+        { id: "n3", label: "UI", model: "gpt-6.1-sol", parent: "n1" },
+      ],
+      notes: ["For the API", "For the UI"],
+      existing: undefined,
+      providers,
+      now: "2026-11-06T17:00:00.000Z",
+    });
+    if (typeof drawn === "string") throw new Error(drawn);
+    const effort = [{ id: "reasoningEffort", value: "xhigh" }];
+    const existing: WorkflowDefinition = {
+      ...drawn,
+      nodes: drawn.nodes.map((node) =>
+        node.kind === "agent"
+          ? { ...node, x: node.x + 7, color: "blue", model: { ...node.model!, options: effort } }
+          : node.id === "note-2"
+            ? { ...node, attachedTo: WorkflowNodeId.make("n3") }
+            : node,
+      ),
+      edges: [
+        ...drawn.edges,
+        {
+          id: WorkflowEdgeId.make("arrow"),
+          from: WorkflowNodeId.make("note-1"),
+          to: WorkflowNodeId.make("n2"),
+          kind: "delegates",
+        },
+      ],
+    };
+    // `list` told the agent the names only. It gives the API another model and drops the UI.
+    const saved = workflowFromBoxes({
+      id: existing.id,
+      name: existing.name,
+      boxes: [
+        { id: "lead", label: "lead", model: "gpt-6.1-sol" },
+        { id: "api", label: "API", model: "claude-opus-5-5", brief: "New", parent: "lead" },
+      ],
+      notes: undefined,
+      existing,
+      providers,
+      now: "2026-11-07T17:00:00.000Z",
+    });
+    if (typeof saved === "string") throw new Error(saved);
+    const lead = existing.nodes[0]!;
+    expect(saved.nodes).toMatchObject([
+      {
+        id: "lead",
+        x: lead.x,
+        y: lead.y,
+        color: "blue",
+        instructions: "Lead brief",
+        model: { model: "gpt-6.1-sol", options: effort },
+      },
+      { id: "api", color: "blue", instructions: "New", model: { model: "claude-opus-5-5" } },
+      { id: "note-1" },
+      { id: "note-2", attachedTo: null },
+    ]);
+    expect(saved.nodes[1]).not.toHaveProperty("model.options");
+    expect(saved.edges.map((edge) => `${edge.from}>${edge.to}`)).toEqual([
+      "lead>api",
+      "note-1>api",
+    ]);
+    expect(validateWorkflow(saved)).toEqual([]);
   });
 
   it("explains bad boxes instead of saving them", () => {

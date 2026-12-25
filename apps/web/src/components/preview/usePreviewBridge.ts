@@ -1,10 +1,12 @@
 "use client";
 
-import type {
-  DesktopPreviewTabState,
-  PreviewReportStatusInput,
-  ScopedThreadRef,
-  ThreadId,
+import {
+  type DesktopPreviewTabState,
+  PREVIEW_TITLE_MAX_LENGTH,
+  PREVIEW_URL_MAX_LENGTH,
+  type PreviewNavStatus,
+  type PreviewReportStatusInput,
+  type ScopedThreadRef,
 } from "@t3tools/contracts";
 import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import * as Option from "effect/Option";
@@ -61,8 +63,7 @@ export function usePreviewBridge(input: {
 
   // One bridge subscription does both jobs (mirror state + forward to
   // server) so the desktop bridge keeps a single listener entry per tab.
-  const lastReportedUrl = useRef<string | null>(null);
-  const lastReportedKind = useRef<DesktopPreviewTabState["navStatus"]["kind"] | null>(null);
+  const statusReporter = useRef<PreviewStatusReporter | null>(null);
   const lastDesktopNavStatus = useRef<DesktopPreviewTabState["navStatus"] | null>(null);
   const releaseCaptureActivity = useRef<(() => void) | null>(null);
   const handleStateChange = useEffectEvent(
@@ -85,34 +86,28 @@ export function usePreviewBridge(input: {
       if (state.favicon) {
         recordFaviconForThread(stableThreadRef, state.favicon, projectRef, environmentHostname);
       }
-      const reported = buildReportInput({
-        threadId: stableThreadRef.threadId,
-        tabId,
-        state,
-        lastReportedUrl: lastReportedUrl.current,
-        lastReportedKind: lastReportedKind.current,
-      });
-      if (!reported || serverDriven) return;
-      lastReportedUrl.current = reported.lastReportedUrl;
-      lastReportedKind.current = reported.lastReportedKind;
-      void reportStatus({
-        environmentId: stableThreadRef.environmentId,
-        input: reported.input,
-      });
+      if (!serverDriven) statusReporter.current?.update(state);
     },
   );
   useEffect(() => {
     if (!bridge || typeof window === "undefined") return;
-    lastReportedUrl.current = null;
-    lastReportedKind.current = null;
+    const reporter = createPreviewStatusReporter((status) =>
+      reportStatus({
+        environmentId: stableThreadRef.environmentId,
+        input: { threadId: stableThreadRef.threadId, tabId, ...status },
+      }),
+    );
+    statusReporter.current = reporter;
     lastDesktopNavStatus.current = null;
     const unsubscribe = bridge.onStateChange(handleStateChange);
     return () => {
       unsubscribe();
+      reporter.dispose();
+      statusReporter.current = null;
       releaseCaptureActivity.current?.();
       releaseCaptureActivity.current = null;
     };
-  }, [bridge, runtimeTabId, stableThreadRef, tabId]);
+  }, [bridge, reportStatus, runtimeTabId, stableThreadRef, tabId]);
   useEffect(() => {
     if (!projectRef) return;
     flushPendingFaviconsForThread(stableThreadRef, projectRef, environmentHostname);
@@ -146,67 +141,79 @@ export function projectDesktopState(state: DesktopPreviewTabState): DesktopPrevi
   };
 }
 
+type PreviewStatusReport = Omit<PreviewReportStatusInput, "threadId" | "tabId">;
+
+export interface PreviewStatusReporter {
+  readonly update: (state: DesktopPreviewTabState) => void;
+  readonly dispose: () => void;
+}
+
+/** A page may change its title many times a second. */
+const TITLE_REPORT_INTERVAL_MS = 1_000;
+
 /**
- * Decide whether a state change warrants an RPC to the server, and shape
- * the report payload.
+ * Tells the server where one tab is.
  *
  * - Idle never reports — the tab is post-close or pre-load and the server
  *   already knows the canonical state from `open` / `closed`.
- * - We dedupe on (kind, url): consecutive Loading→Loading→Loading for the
- *   same URL collapses to a single RPC, ditto Success.
+ * - The same (kind, url) is told once, so Loading→Loading→Loading for one
+ *   URL collapses to a single RPC. A loaded page that changes its title is told
+ *   again: a page that moves on without loading says its new title only then.
  * - LoadFailed always reports (the server uses it to emit `failed`).
  */
-function buildReportInput(args: {
-  readonly threadId: ThreadId;
-  readonly tabId: string;
-  readonly state: DesktopPreviewTabState;
-  readonly lastReportedUrl: string | null;
-  readonly lastReportedKind: DesktopPreviewTabState["navStatus"]["kind"] | null;
-}): {
-  readonly input: PreviewReportStatusInput;
-  readonly lastReportedUrl: string;
-  readonly lastReportedKind: DesktopPreviewTabState["navStatus"]["kind"];
-} | null {
-  const { threadId, tabId, state, lastReportedUrl, lastReportedKind } = args;
-  const status = state.navStatus;
-  if (status.kind === "Idle") return null;
+export function createPreviewStatusReporter(
+  report: (status: PreviewStatusReport) => Promise<{ readonly _tag: "Success" | "Failure" }>,
+): PreviewStatusReporter {
+  let latest: DesktopPreviewTabState | null = null;
+  let last: PreviewNavStatus | null = null;
+  let titleTimer: ReturnType<typeof setTimeout> | null = null;
 
-  // Skip if we've already reported the same kind+url. LoadFailed always
-  // reports (rapid duplicate failures are unusual and worth surfacing).
-  const sameAsLast =
-    status.kind !== "LoadFailed" &&
-    status.kind === lastReportedKind &&
-    status.url === lastReportedUrl;
-  if (sameAsLast) return null;
-
-  const base = {
-    threadId,
-    tabId,
-    canGoBack: state.canGoBack,
-    canGoForward: state.canGoForward,
+  const forward = () => {
+    const navStatus = latest && toReportedNavStatus(latest.navStatus);
+    if (!latest || !navStatus) return;
+    if (
+      navStatus._tag !== "LoadFailed" &&
+      last?._tag === navStatus._tag &&
+      last.url === navStatus.url
+    ) {
+      if (navStatus._tag === "Loading" || last.title === navStatus.title) return;
+      if (titleTimer !== null) return;
+      titleTimer = setTimeout(() => {
+        titleTimer = null;
+        forward();
+      }, TITLE_REPORT_INTERVAL_MS);
+    }
+    last = navStatus;
+    void report({
+      navStatus,
+      canGoBack: latest.canGoBack,
+      canGoForward: latest.canGoForward,
+    }).then((result) => {
+      // The server did not hear it, so the page's next change says it again.
+      if (result._tag === "Failure" && last === navStatus) last = null;
+    });
   };
-  if (status.kind === "LoadFailed") {
-    return {
-      input: {
-        ...base,
-        navStatus: {
-          _tag: "LoadFailed",
-          url: status.url,
-          title: status.title,
-          code: status.code,
-          description: status.description,
-        },
-      },
-      lastReportedUrl: status.url,
-      lastReportedKind: "LoadFailed",
-    };
-  }
+
   return {
-    input: {
-      ...base,
-      navStatus: { _tag: status.kind, url: status.url, title: status.title },
+    update: (state) => {
+      latest = state;
+      forward();
     },
-    lastReportedUrl: status.url,
-    lastReportedKind: status.kind,
+    dispose: () => {
+      if (titleTimer !== null) clearTimeout(titleTimer);
+      latest = null;
+    },
   };
+}
+
+function toReportedNavStatus(
+  status: DesktopPreviewTabState["navStatus"],
+): Exclude<PreviewNavStatus, { readonly _tag: "Idle" }> | null {
+  if (status.kind === "Idle") return null;
+  // The server refuses longer ones, and the tab would stay on the page before.
+  const url = status.url.slice(0, PREVIEW_URL_MAX_LENGTH);
+  const title = status.title.slice(0, PREVIEW_TITLE_MAX_LENGTH);
+  return status.kind === "LoadFailed"
+    ? { _tag: "LoadFailed", url, title, code: status.code, description: status.description }
+    : { _tag: status.kind, url, title };
 }

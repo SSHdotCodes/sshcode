@@ -32,7 +32,7 @@ class DesktopSshDiscoveryUnavailableError extends Schema.TaggedError<DesktopSshD
   {},
 ) {
   override get message(): string {
-    return "Desktop SSH host discovery is unavailable.";
+    return "SSH hosts can only be found in the SSHCode desktop app.";
   }
 }
 
@@ -41,7 +41,7 @@ class DesktopSshDiscoveryError extends Schema.TaggedError<DesktopSshDiscoveryErr
   { cause: Schema.Defect() },
 ) {
   override get message(): string {
-    return "Failed to discover SSH hosts.";
+    return "The SSH hosts on this computer could not be read. Type the host yourself.";
   }
 }
 

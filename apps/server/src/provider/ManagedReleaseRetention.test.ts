@@ -4,7 +4,10 @@ import * as NodeModule from "node:module";
 import * as NodeUtil from "node:util";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import { managedReleaseRetention } from "./ManagedReleaseRetention.ts";
 
@@ -155,5 +158,48 @@ it.live("excludes mutation by another process while a resolve and lease are bein
     });
     expect(yield* retention.withLock(probe)).toBe("blocked");
     expect(yield* probe).toBe("acquired");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0)(
+  "says at once that a read-only folder cannot be locked, and still waits for another holder",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-release-lock-" });
+      const make = () =>
+        managedReleaseRetention({
+          directory: `${parent}/tool`,
+          versionsDirectory: `${parent}/tool`,
+          validName: () => true,
+          active: Effect.succeed(null),
+          completed: () => Effect.succeed(false),
+        });
+      const held = yield* Deferred.make<void>();
+      const first = yield* make()
+        .withLock(
+          Deferred.succeed(held, undefined).pipe(Effect.andThen(Effect.sleep("200 millis"))),
+        )
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(held);
+      expect(yield* make().withLock(Effect.succeed("second"))).toBe("second");
+      yield* Fiber.join(first);
+
+      yield* fs.chmod(parent, 0o500);
+      yield* Effect.addFinalizer(() => fs.chmod(parent, 0o700).pipe(Effect.ignore));
+      const refused = yield* make().withLock(Effect.void).pipe(Effect.flip);
+      expect(refused.cause).toMatchObject({ code: "EACCES" });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  10_000,
+);
+
+it.live("work under the lock stands when the lock itself cannot be taken away afterwards", () =>
+  Effect.gen(function* () {
+    const { fs, directory, retention } = yield* makeHarness;
+    const result = yield* retention.withLock(
+      fs.writeFileString(`${directory}.releases.lock/left-behind`, "").pipe(Effect.as("done")),
+    );
+    expect(result).toBe("done");
+    yield* fs.remove(`${directory}.releases.lock`, { recursive: true });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

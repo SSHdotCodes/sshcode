@@ -384,10 +384,11 @@ function toReactions(data: typeof GitCafeReactions.Type, host: string) {
   return { reactions, byComment };
 }
 
+/** In capitals, as the other hosts say it: the phone app compares the word as it stands. */
 const REVIEW_STATES = {
-  approve: "approved",
-  request_changes: "changes_requested",
-  comment: "commented",
+  approve: "APPROVED",
+  request_changes: "CHANGES_REQUESTED",
+  comment: "COMMENTED",
 } as const;
 
 /** GitCafe persists a thread's identity apart from its line, so threads group by `threadId`. */
@@ -456,7 +457,7 @@ export function toActivity(input: {
       createdAt: review.createdAt,
       url: null,
       path: null,
-      reviewState: review.dismissedAt !== null ? "dismissed" : REVIEW_STATES[review.verdict],
+      reviewState: review.dismissedAt !== null ? "DISMISSED" : REVIEW_STATES[review.verdict],
     })),
   ];
   return {

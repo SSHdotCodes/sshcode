@@ -5,6 +5,7 @@ import {
   remoteLinkInviteChats,
   remoteLinkInviteNote,
   remoteLinkInviteRequest,
+  remoteLinkOutcomeText,
 } from "@t3tools/client-runtime/thread-links";
 import { CommandId, type ScopedThreadRef, type ThreadLinkRemoteAudience } from "@t3tools/contracts";
 import * as Haptics from "expo-haptics";
@@ -77,15 +78,21 @@ function RemoteLinkInviteSheet(props: {
 }) {
   const [busy, setBusy] = useState(false);
   const { invite, linked } = props;
+  const outcome = remoteLinkOutcomeText(useThreadShell(linked?.chat ?? null), linked?.linkId);
   return (
     <AppSheet
-      title={linked === null ? "Link with another computer" : "Waiting for approval"}
+      title={linked === null ? "Link with another computer" : (outcome ?? "Waiting for approval")}
       onClose={linked === null ? () => pendingRemoteLinkInviteStore.clear() : props.onDone}
       hideHeaderAction
       preventNativeDismiss={busy}
     >
       {linked !== null ? (
-        <WaitingBody linked={linked} onDone={props.onDone} onOpen={props.onOpen} />
+        <WaitingBody
+          linked={linked}
+          waiting={outcome === null}
+          onDone={props.onDone}
+          onOpen={props.onOpen}
+        />
       ) : invite !== null ? (
         <InviteBody invite={invite} busy={busy} onBusy={setBusy} onLinked={props.onLinked} />
       ) : null}
@@ -250,6 +257,7 @@ function InviteBody(props: {
 
 function WaitingBody(props: {
   readonly linked: LinkedInvite;
+  readonly waiting: boolean;
   readonly onDone: () => void;
   readonly onOpen: (chat: ScopedThreadRef) => void;
 }) {
@@ -262,20 +270,24 @@ function WaitingBody(props: {
       contentContainerClassName="gap-5 p-4 pb-8"
       contentInsetAdjustmentBehavior="automatic"
     >
-      <Text className="px-2 text-sm text-foreground-muted">
-        {linked.host} sees the same code and presses Approve. Tell them the code if you're not sure
-        it's them.
-      </Text>
-      <View className="gap-1 px-2">
-        <Text className="text-sm text-foreground-muted">Match code</Text>
-        <Text
-          selectable
-          accessibilityLiveRegion="polite"
-          className="font-mono text-3xl tracking-widest text-foreground"
-        >
-          {matchCode ?? "…"}
-        </Text>
-      </View>
+      {props.waiting ? (
+        <>
+          <Text className="px-2 text-sm text-foreground-muted">
+            {linked.host} sees the same code and presses Approve. Tell them the code if you're not
+            sure it's them.
+          </Text>
+          <View className="gap-1 px-2">
+            <Text className="text-sm text-foreground-muted">Match code</Text>
+            <Text
+              selectable
+              accessibilityLiveRegion="polite"
+              className="font-mono text-3xl tracking-widest text-foreground"
+            >
+              {matchCode ?? "…"}
+            </Text>
+          </View>
+        </>
+      ) : null}
       <View className="flex-row gap-2">
         <View className="flex-1">
           <RequestActionButton label="Done" tone="secondary" onPress={props.onDone} />

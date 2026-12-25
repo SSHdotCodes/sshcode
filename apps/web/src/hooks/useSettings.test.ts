@@ -15,6 +15,9 @@ vi.mock("~/localApi", () => ({
   ensureLocalApi: () => ({ persistence: persistenceMocks }),
 }));
 
+const toasts = vi.hoisted(() => ({ add: vi.fn(), close: vi.fn() }));
+vi.mock("~/components/ui/toast", () => ({ toastManager: toasts }));
+
 import { connectWindows, receiveWindowMessage } from "~/chatWindow/windowMessages";
 import {
   __resetClientSettingsPersistenceForTests,
@@ -32,6 +35,8 @@ import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 beforeEach(() => {
   persistenceMocks.getClientSettings.mockReset().mockResolvedValue(null);
   persistenceMocks.setClientSettings.mockReset().mockResolvedValue(undefined);
+  toasts.add.mockReset();
+  toasts.close.mockReset();
   __resetClientSettingsPersistenceForTests();
 });
 
@@ -266,6 +271,46 @@ describe("persistClientSettingsPatch", () => {
 
     expect(persistenceMocks.setClientSettings).toHaveBeenNthCalledWith(1, firstSettings);
     expect(persistenceMocks.setClientSettings).toHaveBeenNthCalledWith(2, secondSettings);
+  });
+});
+
+describe("a setting this device cannot store", () => {
+  it("says so once, and takes the notice back when a later save stores everything", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+    persistenceMocks.setClientSettings
+      .mockRejectedValueOnce(new Error("ENOSPC"))
+      .mockRejectedValueOnce(new Error("ENOSPC"));
+
+    await persistClientSettingsPatch({ wordWrap: false });
+    await persistClientSettingsPatch({ glassOpacity: 60 });
+    expect(toasts.add).toHaveBeenCalledTimes(2);
+    expect(new Set(toasts.add.mock.calls.map(([toast]) => toast.id)).size).toBe(1);
+    expect(toasts.add.mock.calls[0]![0]).toMatchObject({
+      type: "error",
+      title: "Setting not saved",
+      description: expect.stringContaining("lost when SSHCode restarts"),
+    });
+    expect(toasts.close).not.toHaveBeenCalled();
+
+    await persistClientSettingsPatch({ diffLayout: "split" });
+    expect(persistenceMocks.setClientSettings).toHaveBeenLastCalledWith({
+      ...DEFAULT_CLIENT_SETTINGS,
+      wordWrap: false,
+      glassOpacity: 60,
+      diffLayout: "split",
+    });
+    expect(toasts.close).toHaveBeenCalledExactlyOnceWith(toasts.add.mock.calls[0]![0].id);
+  });
+
+  it("says that nothing changed when the saved settings cannot be read", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    persistenceMocks.getClientSettings.mockRejectedValue(new Error("EIO"));
+    await persistClientSettingsPatch({ wordWrap: false });
+    expect(getClientSettings()).toBe(DEFAULT_CLIENT_SETTINGS);
+    expect(toasts.add).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ description: expect.stringContaining("nothing was changed") }),
+    );
   });
 });
 

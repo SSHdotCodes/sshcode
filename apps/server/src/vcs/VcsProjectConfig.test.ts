@@ -95,6 +95,33 @@ describe("VcsProjectConfig", () => {
     });
   });
 
+  it.effect("asks every folder above at once and takes the nearest config", () => {
+    const seen: Array<string> = [];
+    const fileSystem = Layer.succeed(
+      FileSystem.FileSystem,
+      FileSystem.makeNoop({
+        exists: (file) =>
+          Effect.gen(function* () {
+            seen.push("asked");
+            yield* Effect.yieldNow;
+            seen.push("answered");
+            return file === "/a/b/.t3code/vcs.json" || file === "/a/.t3code/vcs.json";
+          }),
+        readFileString: (file) =>
+          Effect.succeed(JSON.stringify({ vcsKind: file.startsWith("/a/b/") ? "jj" : "git" })),
+      }),
+    );
+    return Effect.gen(function* () {
+      const config = yield* VcsProjectConfig.VcsProjectConfig;
+      assert.equal(yield* config.resolveKind({ cwd: "/a/b/c" }), "jj");
+      assert.deepEqual(seen, [...Array(4).fill("asked"), ...Array(4).fill("answered")]);
+    }).pipe(
+      Effect.provide(
+        VcsProjectConfig.layer.pipe(Layer.provide(fileSystem), Layer.provide(Path.layer)),
+      ),
+    );
+  });
+
   it.layer(layerTest)("falls back to auto when no config exists", (it) => {
     it.effect("returns auto", () =>
       Effect.gen(function* () {

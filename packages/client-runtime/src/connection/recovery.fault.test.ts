@@ -23,6 +23,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { RpcClientError } from "effect/rpc";
 
 import { EnvironmentCacheStore } from "../platform/persistence.ts";
+import { requestGuarded, RpcPermissionGuard } from "../rpc/client.ts";
 import { sendWithSocketRecovery } from "../rpc/pendingSend.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type * as RpcSession from "../rpc/session.ts";
@@ -142,6 +143,9 @@ const makeConnectionFaultHarness = Effect.fn("ConnectionFaultHarness.make")(func
     shellEventQueues.set(attempt, events);
     faultModes.set(attempt, "healthy");
     const closed = yield* Deferred.make<never, ConnectionTransientError>();
+    // A connection that is let go ends its open calls, also those on a dead line.
+    const released = yield* Deferred.make<never, RpcClientError.RpcClientError>();
+    yield* Effect.addFinalizer(() => Deferred.fail(released, socketClosed()));
 
     const client = {
       [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input: OrchestrationV2SubscribeShellInput) =>
@@ -152,7 +156,7 @@ const makeConnectionFaultHarness = Effect.fn("ConnectionFaultHarness.make")(func
       [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: { readonly commandId: string }) =>
         Effect.suspend(() => {
           const mode = faultModes.get(attempt) ?? "healthy";
-          if (mode === "silent-hang") return Effect.never;
+          if (mode === "silent-hang") return Deferred.await(released);
           if (mode === "probe-fail") return Effect.fail(socketClosed());
           return Ref.update(deliveredCommands, (list) => [
             ...list,
@@ -431,6 +435,37 @@ describe("connection recovery fault-injection", () => {
           { sessionAttempt: 3, id: "cmd-queued-once" },
         ]);
       }).pipe(Effect.scoped),
+  );
+
+  it.effect("sends a phone's answer again when its connection had died without a word", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeConnectionFaultHarness({
+        target: REMOTE_TARGET,
+        cachedShell: CACHED_SHELL,
+        mobileTimings: true,
+      });
+      yield* harness.supervisor.connect;
+      yield* harness.awaitSupervisor((s) => s.phase === "connected" && s.generation === 1);
+      harness.setFaultMode(1, "silent-hang");
+
+      const sendFiber = yield* sendWithSocketRecovery(
+        requestGuarded(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, {
+          commandId: "cmd-answer",
+        } as never),
+      ).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, harness.supervisor),
+        Effect.provideService(RpcPermissionGuard, { authorize: () => Effect.void } as never),
+        Effect.provideService(ConnectionTimings, MOBILE_CONNECTION_TIMINGS),
+        Effect.forkChild,
+      );
+      // The phone gives up on an answer after 30 seconds, sooner than it finds the line dead.
+      for (let second = 0; second < 45; second += 1) yield* TestClock.adjust("1 second");
+
+      expect(yield* Fiber.join(sendFiber)).toEqual({ sequence: 11 });
+      expect(yield* Ref.get(harness.deliveredCommands)).toEqual([
+        { sessionAttempt: 2, id: "cmd-answer" },
+      ]);
+    }).pipe(Effect.scoped),
   );
 
   it.effect(

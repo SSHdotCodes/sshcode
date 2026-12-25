@@ -71,7 +71,7 @@ it("offers a retry on an offline phone, which the network signal can get wrong",
   expect(view.text).toContain("You're offline");
   expect(view.text).toContain("The terminal opens when your network returns.");
   expect(view.tint).toBe("accent-icon-muted");
-  expect(view.button?.textContent).toBe("Retry now");
+  expect(view.button?.textContent).toBe("Try again");
   act(() => view.button?.click());
   expect(onRetry).toHaveBeenCalledOnce();
 });

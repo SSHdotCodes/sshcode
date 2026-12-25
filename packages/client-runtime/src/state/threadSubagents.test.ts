@@ -214,6 +214,27 @@ describe("deriveThreadTurnSubagents", () => {
 });
 
 describe("resolveSubagentPillSegment", () => {
+  it("counts agents waiting for their plan's limit as paused, not working or done", () => {
+    const usageLimitPause = { resetAt: "2026-06-20T05:00:00.000Z", planName: "Claude" };
+    const paused = subagent({ id: "a", usageLimitPause });
+    const pill = (...subagents: ReadonlyArray<OrchestrationV2Subagent>) =>
+      resolveSubagentPillSegment(deriveThreadTurnSubagents({ runs: [activeRun], subagents }));
+    expect(pill(paused, subagent({ id: "b" }))?.label).toBe("1/2");
+    expect(pill(paused, subagent({ id: "b", status: "completed" }))?.label).toBe("1 paused");
+  });
+
+  it("keeps paused agents in sight after the lead's turn: they go on by themselves", () => {
+    const usageLimitPause = { resetAt: "2026-06-20T05:00:00.000Z", planName: "Claude" };
+    const turn = deriveThreadTurnSubagents({
+      runs: [finishedRun],
+      subagents: [
+        subagent({ id: "a", usageLimitPause }),
+        subagent({ id: "b", status: "completed" }),
+      ],
+    });
+    expect(resolveSubagentPillSegment(turn)?.label).toBe("1 paused");
+  });
+
   it("shows how many of the turn's agents are still working", () => {
     const turn = deriveThreadTurnSubagents({
       runs: [activeRun],

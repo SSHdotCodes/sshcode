@@ -25,35 +25,44 @@ import {
   ProviderInteractionMode,
   OrchestrationV2WorkspacePreparation,
   type OrchestrationV2ServerCommand,
+  type OrchestrationV2ThreadProjection,
   ChatAttachment,
   OrchestratorMcpDelegateTaskInput,
   type WorkflowDefinition,
+  OrchestratorMcpFailure,
 } from "@t3tools/contracts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { formatComposerContextReference } from "@t3tools/shared/composerContextReferences";
 import {
   compactWorkflowPlan,
+  isWorkflowBrief,
   rollupWorkflowRun,
   validateWorkflow,
   withRunLabels,
   workflowRunDiagnostics,
 } from "@t3tools/shared/workflows";
 import { sketchCountTag, sketchTitle } from "@t3tools/shared/workflowSketch";
+import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
+import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as Hex from "effect/encoding/Hex";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
+import { completionWakeOutstanding } from "@t3tools/provider-core/server/subagentProjection";
 import { type DelegateTaskDetails } from "../mcp/delegateTaskDetails.ts";
 import { pendingTaskNeeds } from "../mcp/pendingTaskRequests.ts";
 import { resolveRuntimeMode, resolveInteractionMode } from "../mcp/delegationModes.ts";
@@ -66,13 +75,14 @@ import * as ServerConfig from "../config.ts";
 import * as LocalFiles from "../assets/LocalFileAttachments.ts";
 import { callerAttachmentAccess } from "../mcp/threadAccess.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { PROVIDER_CONTINUATION_GRACE } from "../orchestration-v2/RunExecutionService.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as Launch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as Folders from "../project/ManagedProjectFolders.ts";
 import * as Providers from "../provider/ProviderRegistry.ts";
 import * as Generation from "../textGeneration/TextGeneration.ts";
 import { parseWorkflowCompile, workflowCompileModel, workflowCompilePrompt } from "./compile.ts";
-import { planWorkflowDelegation } from "./delegation.ts";
+import { planWorkflowDelegation, precedingResults } from "./delegation.ts";
 import { registerWorkflowsAgentAccess, setWorkflowsBetaEnabled } from "./workflowsBeta.ts";
 
 export class WorkflowsService extends Context.Service<
@@ -175,11 +185,68 @@ const storedSchema = Schema.Struct({
 const storedJson = Schema.fromJsonString(storedSchema);
 const decodeStored = Schema.decodeEffect(storedJson);
 const encodeStored = Schema.encodeEffect(storedJson);
+const isOrchestratorMcpFailure = Schema.is(OrchestratorMcpFailure);
 const terminal = (status: string) =>
   ["completed", "failed", "cancelled", "interrupted", "rolled_back"].includes(status);
 const live = (status: string) => ["pending", "running", "waiting"].includes(status);
 const activeRun = (run: WorkflowRun) =>
   !terminal(run.status) || run.agents.some((agent) => !terminal(agent.status));
+
+type AgentTurn = OrchestrationV2ThreadProjection["runs"][number];
+/** The start message of a run; a chat that is busy when it uses the workflow queues it. */
+const startMessageId = (id: WorkflowRunId) => `workflow:${id}`;
+const retryScheduled = (turn: AgentTurn) => turn.automaticProviderRetry?.status === "scheduled";
+/** A turn at work, or one that starts by itself. A held queue waits for the user. */
+const atWork = (turn: AgentTurn) =>
+  retryScheduled(turn) ||
+  (!terminal(turn.status) && !(turn.status === "queued" && turn.queueHeld === true));
+
+/** The turn an agent is in, else the one it starts next, else the last it ended. */
+export function currentTurn(turns: ReadonlyArray<AgentTurn>): AgentTurn | undefined {
+  const executed = latestExecutedRun(turns) ?? undefined;
+  if (executed && atWork(executed)) return executed;
+  const next = turns
+    .filter((turn) => turn.status === "queued" && atWork(turn))
+    .toSorted((a, b) => (a.queuePosition ?? a.ordinal) - (b.queuePosition ?? b.ordinal))[0];
+  return next ?? executed ?? turns.at(-1);
+}
+
+const turnTime = (time: DateTime.Utc | null) => (time === null ? null : DateTime.formatIso(time));
+
+/**
+ * The turn `turn` carries on without anybody asking: after a restart, a provider retry, a usage
+ * limit's reset, a new sign-in or an account move.
+ */
+function continuedTurn(turn: AgentTurn, turns: ReadonlyArray<AgentTurn>): AgentTurn | undefined {
+  return turns.find((other) => Threads.continuesRun(turn, other));
+}
+
+/** Whether `turn` goes back, by itself, to the agent's last recorded turn. */
+function continuesByItself(
+  agent: Pick<WorkflowRunAgent, "startedAt" | "completedAt">,
+  turn: AgentTurn,
+  turns: ReadonlyArray<AgentTurn>,
+): boolean {
+  let current: AgentTurn | undefined = turn;
+  for (let hops = 0; hops < turns.length; hops++) {
+    current = continuedTurn(current, turns);
+    if (!current) return false;
+    const [startedAt, completedAt] = [turnTime(current.startedAt), turnTime(current.completedAt)];
+    if (
+      (startedAt !== null && startedAt === agent.startedAt) ||
+      (completedAt !== null && completedAt === agent.completedAt)
+    )
+      return true;
+  }
+  return false;
+}
+
+/** Whether a turn began after the agent's last recorded one ended or was stopped. */
+const beganAfter = (agent: Pick<WorkflowRunAgent, "completedAt">, turn: AgentTurn) =>
+  agent.completedAt !== null &&
+  DateTime.formatIso(turn.startedAt ?? turn.requestedAt) > agent.completedAt;
+
+const OUT_OF_USAGE = "Out of usage. Goes on by itself after the reset.";
 
 const MAX_FINISHED_RUNS = 200;
 /**
@@ -297,7 +364,8 @@ const make = Effect.gen(function* () {
                       () =>
                         new WorkflowsError({
                           reason: "read",
-                          message: "Could not preserve invalid workflows.",
+                          message:
+                            "The workflows file has mistakes, and no copy of it could be saved. Correct the file first.",
                         }),
                     ),
                   ),
@@ -310,7 +378,8 @@ const make = Effect.gen(function* () {
                     () =>
                       new WorkflowsError({
                         reason: "read",
-                        message: "Could not preserve invalid workflows.",
+                        message:
+                          "The workflows file has mistakes, and no copy of it could be saved. Correct the file first.",
                       }),
                   ),
                 );
@@ -365,8 +434,10 @@ const make = Effect.gen(function* () {
   const launching = new Set<string>();
   const threadAdmissions = new Map<ThreadId, Admission>();
   // Policy ownership is indexed independently of the bounded history presented to clients.
+  /** Each agent of a run at work, to the newest such run: a stopped one can still hold agents. */
   const activeMembership = new Map<ThreadId, WorkflowRun>();
-  const closedMembership = new Set<ThreadId>();
+  /** Each agent of an ended run, to the newest one it was in. */
+  const endedMembership = new Map<ThreadId, WorkflowRun>();
   const taskMembership = new Map<NodeId, WorkflowRunId>();
   const indexMembership = (runs: ReadonlyArray<WorkflowRun>) => {
     threadAdmissions.clear();
@@ -379,13 +450,13 @@ const make = Effect.gen(function* () {
         );
     }
     activeMembership.clear();
-    closedMembership.clear();
+    endedMembership.clear();
     for (const run of runs) {
       const active = activeRun(run);
       for (const agent of run.agents) {
-        if (active) activeMembership.set(agent.threadId, run);
-        else if (run.origin === "workflows" || agent.threadId !== run.leadThreadId)
-          closedMembership.add(agent.threadId);
+        if (active) {
+          if (!activeMembership.has(agent.threadId)) activeMembership.set(agent.threadId, run);
+        } else if (!endedMembership.has(agent.threadId)) endedMembership.set(agent.threadId, run);
       }
     }
   };
@@ -421,7 +492,11 @@ const make = Effect.gen(function* () {
           .map(([id, entry]) => ({ id, ...entry })),
       }).pipe(
         Effect.mapError(
-          () => new WorkflowsError({ reason: "write", message: "Could not encode workflows." }),
+          () =>
+            new WorkflowsError({
+              reason: "write",
+              message: "The workflows could not be saved. Try again.",
+            }),
         ),
       );
       yield* writeFileStringAtomically({ filePath, contents: `${contents}\n` }).pipe(
@@ -446,6 +521,7 @@ const make = Effect.gen(function* () {
         Effect.uninterruptible,
       );
     });
+  let onStorageRestored: Effect.Effect<void> = Effect.void;
   const ensureStorage = lock.withPermits(1)(
     Effect.gen(function* () {
       if (storageError === undefined) return;
@@ -472,6 +548,8 @@ const make = Effect.gen(function* () {
       indexMembership(runs);
       yield* SubscriptionRef.set(state, { version: 1, workflows: restored.workflows, runs });
       storageError = undefined;
+      // The starts and stops a restart cut short, which this start could not know of until now.
+      yield* onStorageRestored;
     }),
   );
   const requireEnabled = Effect.gen(function* () {
@@ -556,38 +634,120 @@ const make = Effect.gen(function* () {
       namingFibers.set(workflowId, fiber);
     });
 
-  const refreshRuns = (ids?: ReadonlySet<WorkflowRunId>) =>
+  /** A per-chat scratch folder fills worktreePath too, but it isn't a worktree. */
+  const scratchFolderCheck = Effect.suspend(() => folders.scratchRoot).pipe(
+    Effect.catchCause(() => Effect.succeed(Option.none<string>())),
+    Effect.map((root) => (folder: string) => {
+      if (Option.isNone(root)) return false;
+      return folder === root.value || folder.startsWith(`${root.value.replace(/\/+$/, "")}/`);
+    }),
+  );
+
+  /**
+   * Whether an ended run is going again. Its end is only what its chats showed at that moment:
+   * a restart, a provider retry or a usage limit ends the lead's turn and starts the next one
+   * later, and a lead may end its turn with a question before it has started every box. A chat
+   * `lentOn` to a newer run works for that one.
+   */
+  const goesOn = Effect.fnUntraced(function* (run: WorkflowRun, lentOn: boolean) {
+    const replaced = new Set(run.agents.flatMap((a) => (a.retryOf ? [a.retryOf] : [])));
+    const unfinished =
+      run.status !== "completed" || run.diagnostics?.some((d) => d.kind === "missing") === true;
+    for (const agent of run.agents) {
+      if (agent.threadLink || replaced.has(agent.threadId)) continue;
+      const records = yield* threads.getThreadRecords(agent.threadId, ["runs"]).pipe(Effect.option);
+      if (Option.isNone(records)) continue;
+      const turns = records.value.runs;
+      const turn = currentTurn(turns);
+      if (!turn || !atWork(turn)) continue;
+      if (continuesByItself(agent, turn, turns)) return true;
+      // The chat of a run started from Workflows is that run's; another chat only lent itself.
+      if (
+        agent.threadId === run.leadThreadId &&
+        run.origin === "workflows" &&
+        !lentOn &&
+        unfinished &&
+        beganAfter(agent, turn)
+      )
+        return true;
+    }
+    return false;
+  });
+
+  /** Chats whose program runs background work of its own, by turn, and when its wake is overdue. */
+  const ownWork = new Map<ThreadId, { readonly turn: string; readonly overdue: number | null }>();
+
+  /** Whether the program behind an ended turn still runs work it goes on from, or just ended it. */
+  const goesOnFromOwnWork = Effect.fnUntraced(function* (
+    runId: WorkflowRunId,
+    threadId: ThreadId,
+    turn: AgentTurn | undefined,
+    providerThreads: OrchestrationV2ThreadProjection["providerThreads"],
+  ) {
+    const before = ownWork.get(threadId);
+    ownWork.delete(threadId);
+    if (turn?.status !== "completed") return false;
+    if (
+      providerThreads.some((t) => backgroundWorkHoldsCompletion(t.pendingBackgroundTasks ?? []))
+    ) {
+      ownWork.set(threadId, { turn: turn.id, overdue: null });
+      return true;
+    }
+    if (before?.turn !== turn.id) return false;
+    const time = yield* Clock.currentTimeMillis;
+    if (before.overdue !== null && time >= before.overdue) return false;
+    ownWork.set(threadId, {
+      turn: turn.id,
+      overdue: before.overdue ?? time + Duration.toMillis(PROVIDER_CONTINUATION_GRACE),
+    });
+    if (before.overdue === null)
+      yield* Effect.suspend(() => refreshRuns(new Set([runId]))).pipe(
+        Effect.delay(PROVIDER_CONTINUATION_GRACE),
+        Effect.catch(() => Effect.logWarning("Could not update workflow runs.")),
+        Effect.forkIn(layerScope),
+      );
+    return true;
+  });
+
+  const refreshRuns = (ids?: ReadonlySet<WorkflowRunId>): Effect.Effect<void, WorkflowsError> =>
     lock
       .withPermits(1)(
         Effect.gen(function* () {
           const current = yield* SubscriptionRef.get(state);
           if (!current.runs.length) return;
-          const scratchRoot = Option.getOrUndefined(
-            yield* Effect.suspend(() => folders.scratchRoot).pipe(
-              Effect.catchCause(() => Effect.succeed(Option.none<string>())),
-            ),
-          );
-          const inScratch = (folder: string) =>
-            scratchRoot !== undefined &&
-            (folder === scratchRoot || folder.startsWith(`${scratchRoot.replace(/\/+$/, "")}/`));
+          const inScratch = yield* scratchFolderCheck;
           const timestamp = yield* now;
           const grades = Option.isSome(rankings)
             ? new Map((yield* rankings.value.getSnapshot()).thumbs.map((r) => [r.taskId, r.grade]))
             : new Map<NodeId, number | undefined>();
           const runs: WorkflowRun[] = [];
-          for (const run of current.runs) {
-            const settled = terminal(run.status) && run.agents.every((a) => terminal(a.status));
-            if (ids && !ids.has(run.id)) {
+          for (const [index, run] of current.runs.entries()) {
+            const over = terminal(run.status);
+            const finished = over && run.agents.every((a) => terminal(a.status));
+            // An ended run changes only through an event of one of its chats, or a grade.
+            if (ids ? !ids.has(run.id) : finished) {
               runs.push(run);
               continue;
             }
+            const lentOn =
+              over &&
+              current.runs.slice(0, index).some((newer) => newer.leadThreadId === run.leadThreadId);
+            const again = over && (yield* goesOn(run, lentOn));
+            const settled = finished && !again;
             const agents = [...run.agents];
+            // After a restart the lead may be the last one back.
+            let resumed = false;
             // Walk mapped threads: nested subagents belong to the same run, never to another branch.
             for (let i = 0; i < agents.length; i++) {
               const agent = agents[i]!;
               if (agent.threadLink) continue;
               const projection = yield* threads
-                .getThreadRecords(agent.threadId, ["runs", "subagents", "runtimeRequests"])
+                .getThreadRecords(agent.threadId, [
+                  "runs",
+                  "subagents",
+                  "runtimeRequests",
+                  "providerThreads",
+                ])
                 .pipe(Effect.option);
               if (Option.isNone(projection)) continue; // Remote threads are reflected on their local parent.
               const actual = projection.value.thread;
@@ -602,18 +762,55 @@ const make = Effect.gen(function* () {
                   agent.threadId === run.leadThreadId && agent.nodeId !== run.snapshot.rootNodeId
                     ? (agent.machine ?? "local")
                     : "local",
-                // A per-chat scratch folder fills worktreePath too, but it isn't a worktree.
                 isolation:
                   actual.worktreePath && !inScratch(actual.worktreePath) ? "worktree" : "shared",
               };
-              const latest = [...projection.value.runs].sort((a, b) => b.ordinal - a.ordinal)[0];
-              // Work that can wake an agent keeps it waiting after the turn ends.
+              const turns = projection.value.runs;
+              // Until its own message starts, a run does not own the chat it was started in.
+              const start =
+                agent.threadId === run.leadThreadId
+                  ? turns.find((turn) => turn.userMessageId === startMessageId(run.id))
+                  : undefined;
+              const latest =
+                start &&
+                (start.status === "queued" ||
+                  (start.status === "cancelled" && start.startedAt === null))
+                  ? start
+                  : currentTurn(turns);
+              resumed ||= latest !== undefined && atWork(latest) && !!continuedTurn(latest, turns);
+              // Work that can wake an agent keeps it waiting after the turn ends. A finished
+              // subagent's wake is scheduled after its result is saved.
               const busy =
-                projection.value.subagents.some((task) => live(task.status)) ||
-                (!settled && Option.isSome(monitors) && monitors.value.hasOpenWork(agent.threadId));
-              const stop = threadAdmissions.get(agent.threadId);
+                projection.value.subagents.some(
+                  (task) => live(task.status) || completionWakeOutstanding(task.completionDelivery),
+                ) ||
+                (!settled &&
+                  Option.isSome(monitors) &&
+                  monitors.value.hasOpenWork(agent.threadId)) ||
+                (!settled &&
+                  (yield* goesOnFromOwnWork(
+                    run.id,
+                    agent.threadId,
+                    latest,
+                    projection.value.providerThreads,
+                  )));
+              const recovery = actual.limitRecovery;
+              const paused =
+                latest !== undefined &&
+                latest.status === "failed" &&
+                recovery?.autoResume === true &&
+                recovery.runId === latest.id;
+              let stop = threadAdmissions.get(agent.threadId);
+              // A stop ends the turn it was for, not one asked for since: not even where the run
+              // stays over and its lead's chat is a normal chat again.
+              if (stop?.stopped && latest && atWork(latest) && beganAfter(agent, latest)) {
+                const { stopped: _stopped, stopApplied: _applied, ...rest } = stop;
+                stop = { ...rest, launched: true };
+                admissions.set(stop.key, stop);
+                threadAdmissions.set(agent.threadId, stop);
+              }
               const stopped = stop?.stopApplied || (stop?.stopped && agent.status === "cancelled");
-              if (settled)
+              if (settled || (lentOn && !again && agent.threadId === run.leadThreadId))
                 agents[i] = { ...agents[i]!, status: agent.status, completedAt: agent.completedAt };
               else if (stopped)
                 agents[i] = { ...agents[i]!, status: "cancelled", completedAt: agent.completedAt };
@@ -626,7 +823,8 @@ const make = Effect.gen(function* () {
                     : latest.status === "rolled_back"
                       ? "cancelled"
                       : latest.status;
-                const waiting = status === "completed" && busy;
+                const waiting =
+                  (status === "completed" && busy) || paused || retryScheduled(latest);
                 agents[i] = {
                   ...agents[i]!,
                   status: waiting ? "waiting" : status,
@@ -635,6 +833,7 @@ const make = Effect.gen(function* () {
                     : agent.startedAt,
                   completedAt:
                     latest.completedAt && !waiting ? DateTime.formatIso(latest.completedAt) : null,
+                  ...(paused ? { progress: OUT_OF_USAGE } : {}),
                 };
               } else if (agent.status === "completed" && busy) {
                 agents[i] = { ...agents[i]!, status: "waiting", completedAt: null };
@@ -644,7 +843,12 @@ const make = Effect.gen(function* () {
                 taskMembership.set(task.id, run.id);
                 const existing = agents.findIndex((a) => a.threadId === task.childThreadId);
                 if (existing >= 0) {
-                  const { grade: _grade, ...ungraded } = agents[existing]!;
+                  const { grade: _grade, progress: before, ...ungraded } = agents[existing]!;
+                  const pausedTask = task.usageLimitPause !== undefined && live(task.status);
+                  const progress = pausedTask
+                    ? OUT_OF_USAGE
+                    : (task.progress?.slice(0, 300) ??
+                      (before === OUT_OF_USAGE ? undefined : before));
                   const grade = grades.get(task.id);
                   const stop = threadAdmissions.get(task.childThreadId);
                   const stopped =
@@ -657,10 +861,12 @@ const make = Effect.gen(function* () {
                     instanceId: task.providerInstanceId,
                     status: stopped
                       ? "cancelled"
-                      : task.status === "idle"
-                        ? "pending"
-                        : task.status,
-                    ...(task.progress ? { progress: task.progress.slice(0, 300) } : {}),
+                      : pausedTask
+                        ? "waiting"
+                        : task.status === "idle"
+                          ? "pending"
+                          : task.status,
+                    ...(progress ? { progress } : {}),
                     startedAt: task.startedAt
                       ? DateTime.formatIso(task.startedAt)
                       : agents[existing]!.startedAt,
@@ -681,10 +887,13 @@ const make = Effect.gen(function* () {
                 changed = true;
               }
             }
+            const rolledUp = rollupWorkflowRun(agents, run.leadThreadId);
             const status =
-              settled || run.status === "cancelled"
+              settled || (run.status === "cancelled" && !again)
                 ? run.status
-                : rollupWorkflowRun(agents, run.leadThreadId);
+                : resumed && terminal(rolledUp)
+                  ? "running"
+                  : rolledUp;
             // A cheap structural change check on plain data; nothing is decoded.
             const changed =
               status !== run.status ||
@@ -765,7 +974,7 @@ const make = Effect.gen(function* () {
     if (!owner || !agent)
       return yield* new WorkflowsError({
         reason: "notFound",
-        message: "Workflow agent not found.",
+        message: "This agent is gone.",
       });
     // Preparation may wait on a scratch folder, project or attachment. Respect
     // cancellation before dispatch as well as checking after an in-flight launch.
@@ -840,18 +1049,21 @@ const make = Effect.gen(function* () {
       if (!parentRun?.rootNodeId || !input.target?.providerInstanceId || !input.target.model)
         return yield* new WorkflowsError({
           reason: "start",
-          message: "Parent turn is unavailable.",
+          message: "The chat's turn or this agent's model is gone. Start the workflow again.",
         });
       let workspaceStrategy: DelegationCommand["workspaceStrategy"];
       if (input.isolation === "worktree") {
         if (Option.isNone(projects) || Option.isNone(git))
           return yield* new WorkflowsError({
             reason: "start",
-            message: "Worktree is unavailable.",
+            message: "No worktree can be made here. Run this agent in the project folder.",
           });
         const project = yield* projects.value.getById(parent.thread.projectId);
         if (Option.isNone(project))
-          return yield* new WorkflowsError({ reason: "notFound", message: "Project not found." });
+          return yield* new WorkflowsError({
+            reason: "notFound",
+            message: "This project is gone. It may have been removed.",
+          });
         const cwd =
           input.repositoryPath ?? parent.thread.worktreePath ?? project.value.workspaceRoot;
         const snapshot = input.withEdits ? yield* git.value.captureParentEdits(cwd) : undefined;
@@ -907,7 +1119,7 @@ const make = Effect.gen(function* () {
       if (!workspaceRoot)
         return yield* new WorkflowsError({
           reason: "notFound",
-          message: "Sender workspace not found.",
+          message: "The folder of this chat is gone, so its files cannot be sent.",
         });
       const copies = yield* localFiles
         .copyToThread({
@@ -1055,19 +1267,69 @@ const make = Effect.gen(function* () {
         () =>
           new WorkflowsError({
             reason: "compile",
-            message: "Compile returned invalid output twice. Try a clearer brief or another model.",
+            message:
+              "The model's plan could not be read, twice. Describe the workflow more clearly, or pick another model.",
           }),
       ),
     );
+  });
+
+  /**
+   * Takes back a start that was refused before it reached a chat: the run, or only the new try of
+   * an agent in the run it was `retried` in. Left in place, the next server start would run what
+   * was reported as failed.
+   */
+  const withdraw = Effect.fn("WorkflowsService.withdraw")(function* (
+    key: string,
+    runId: WorkflowRunId,
+    retried?: WorkflowRun,
+  ) {
+    if (yield* threads.hasReceipt(CommandId.make(key), { acceptedOnly: true })) return;
+    yield* update((s) => {
+      const admission = admissions.get(key);
+      if (admission?.launched || admission?.stopped) return s;
+      if (s.runs.find((r) => r.id === runId)?.status === "cancelled") return s;
+      admissions.delete(key);
+      starts.delete(key);
+      if (!retried) return { ...s, runs: s.runs.filter((r) => r.id !== runId) };
+      const { status, completedAt, leadThreadId } = retried;
+      return {
+        ...s,
+        runs: s.runs.map((r) =>
+          r.id !== runId
+            ? r
+            : {
+                ...r,
+                status,
+                completedAt,
+                leadThreadId,
+                agents: r.agents.filter((a) => a.threadId !== admission?.threadId),
+              },
+        ),
+      };
+    }).pipe(Effect.catch(() => Effect.logWarning("Could not take back a workflow start.")));
   });
 
   const start = Effect.fn("WorkflowsService.start")(function* (input: WorkflowStartRequest) {
     yield* ensureStorage;
     const settings = yield* requireEnabled;
     const current = yield* SubscriptionRef.get(state);
+    const startKey = input.startKey === undefined ? undefined : `asked:${input.startKey}`;
+    const startedBefore = (runs: ReadonlyArray<WorkflowRun>) => {
+      const id = startKey === undefined ? undefined : starts.get(startKey);
+      const run = id === undefined ? undefined : runs.find((r) => r.id === id);
+      return run && run.status !== "cancelled"
+        ? { runId: run.id, leadThreadId: run.leadThreadId }
+        : undefined;
+    };
+    const before = startedBefore(current.runs);
+    if (before) return before;
     const workflow = current.workflows.find((w) => w.id === input.workflowId);
     if (!workflow)
-      return yield* new WorkflowsError({ reason: "notFound", message: "Workflow not found." });
+      return yield* new WorkflowsError({
+        reason: "notFound",
+        message: "This workflow is gone. It may have been deleted.",
+      });
     const issues = validateWorkflow(workflow);
     if (issues.length)
       return yield* new WorkflowsError({
@@ -1079,15 +1341,17 @@ const make = Effect.gen(function* () {
     if (root.kind !== "agent" || !root.model)
       return yield* new WorkflowsError({ reason: "invalid", message: "Choose the lead model." });
     const existing = input.chatThreadId
-      ? yield* threads
-          .getThreadRecords(input.chatThreadId, [])
-          .pipe(
-            Effect.mapError(
-              () => new WorkflowsError({ reason: "start", message: "Chat not found." }),
-            ),
-          )
+      ? yield* threads.getThreadRecords(input.chatThreadId, []).pipe(
+          Effect.mapError(
+            () =>
+              new WorkflowsError({
+                reason: "start",
+                message: "This chat is gone. It may have been deleted.",
+              }),
+          ),
+        )
       : undefined;
-    if (existing?.thread.worktreePath)
+    if (existing?.thread.worktreePath && !(yield* scratchFolderCheck)(existing.thread.worktreePath))
       return yield* new WorkflowsError({
         reason: "start",
         message: "This chat uses a worktree. Start the workflow from a shared chat.",
@@ -1140,9 +1404,11 @@ const make = Effect.gen(function* () {
       completedAt: null,
     };
     // Publish ownership before launch so even an immediate delegate call sees its policy.
-    yield* lock.withPermits(1)(
+    const meanwhile = yield* lock.withPermits(1)(
       Effect.gen(function* () {
         const latest = yield* SubscriptionRef.get(state);
+        const same = startedBefore(latest.runs);
+        if (same) return same;
         if (
           latest.runs.some(
             (r) => !terminal(r.status) && r.agents.some((a) => a.threadId === threadId),
@@ -1153,11 +1419,15 @@ const make = Effect.gen(function* () {
             message: "This chat already belongs to a live run.",
           });
         const admission: Admission = {
-          key: `workflow:${runId}`,
+          key: startMessageId(runId),
           runId,
           threadId,
           parentThreadId: null,
-          ...(existing ? { projectId: existing.thread.projectId, reuseThread: true } : {}),
+          ...(existing
+            ? { projectId: existing.thread.projectId, reuseThread: true }
+            : input.projectId
+              ? { projectId: input.projectId }
+              : {}),
           input: {
             task: input.task,
             title: run.agents[0]!.title,
@@ -1178,20 +1448,33 @@ const make = Effect.gen(function* () {
           launched: false,
         };
         admissions.set(admission.key, admission);
+        if (startKey !== undefined) starts.set(startKey, runId);
         yield* save({ ...latest, runs: [run, ...latest.runs] }).pipe(
           Effect.onError(() =>
             Effect.sync(() => {
               admissions.delete(admission.key);
+              if (startKey !== undefined) starts.delete(startKey);
             }),
           ),
         );
+        return undefined;
       }),
     );
-    const admission = admissions.get(`workflow:${runId}`)!;
-    yield* resumeAdmission(admission.key).pipe(
+    if (meanwhile) return meanwhile;
+    // Goes on when the window that asked for it closes.
+    yield* resumeAdmission(startMessageId(runId)).pipe(
+      Effect.tapError(() => withdraw(startMessageId(runId), runId)),
+      Effect.forkDetach,
+      Effect.flatMap(Fiber.join),
       Effect.mapError(
-        () =>
-          new WorkflowsError({ reason: "start", message: "Could not start the workflow lead." }),
+        (error) =>
+          new WorkflowsError({
+            reason: "start",
+            message:
+              error._tag === "ThreadManagementProviderInstanceDisabledError"
+                ? "The lead's account is turned off. Turn it on or choose another model for the lead."
+                : "Could not start the workflow lead.",
+          }),
       ),
     );
     return { runId, leadThreadId: threadId };
@@ -1227,7 +1510,7 @@ const make = Effect.gen(function* () {
           if (!workflow)
             return yield* new WorkflowsError({
               reason: "notFound",
-              message: "Workflow not found.",
+              message: "This workflow is gone. It may have been deleted.",
             });
           const issues = validateWorkflow(workflow);
           if (issues.length)
@@ -1315,7 +1598,11 @@ const make = Effect.gen(function* () {
           userNamedModel: true,
         },
         mode: "async",
-      });
+      }).pipe(
+        Effect.tapError((error) =>
+          isOrchestratorMcpFailure(error) ? withdraw(input.key, run.id) : Effect.void,
+        ),
+      );
       if (result.childThreadId !== run.leadThreadId)
         return yield* new WorkflowsError({
           reason: "start",
@@ -1353,6 +1640,18 @@ const make = Effect.gen(function* () {
       return { ...result, runId: run.id };
     });
 
+  /** Whether a workflow ever gave this chat a task, by the chat's own messages. */
+  const workedForWorkflow = (threadId: ThreadId) =>
+    threads.getThreadRecords(threadId, ["messages"], { messageRoles: ["user"] }).pipe(
+      Effect.map(({ messages }) =>
+        messages.some(
+          (message) =>
+            message.context?.records.some((r) => r.kind === "workflow" && !("payload" in r)) ===
+              true || isWorkflowBrief(message.text),
+        ),
+      ),
+      Effect.orElseSucceed(() => true),
+    );
   const delegate: WorkflowsService["Service"]["delegate"] = (
     threadId,
     key,
@@ -1362,7 +1661,20 @@ const make = Effect.gen(function* () {
     context,
   ) =>
     Effect.gen(function* () {
-      yield* ensureStorage;
+      const storage = yield* ensureStorage.pipe(Effect.result);
+      if (storage._tag === "Failure") {
+        // Only a workflow's agent needs its rules, also in a turn that something else started. Any
+        // other chat's subagents have nothing to do with a file that cannot be read.
+        if (context !== undefined || (yield* workedForWorkflow(threadId)))
+          return yield* storage.failure;
+        return yield* execute(input);
+      }
+      // The caller is at work: it may carry on a run whose end was recorded meanwhile, or
+      // answer after a stop.
+      const earlier = endedMembership.get(threadId);
+      if (earlier) yield* refreshRuns(new Set([earlier.id]));
+      else if (threadAdmissions.get(threadId)?.stopped && activeMembership.has(threadId))
+        yield* refreshRuns(new Set([activeMembership.get(threadId)!.id]));
       if (activeMembership.size && !activeMembership.has(threadId)) {
         // An immediate child call can precede its parent's event batch.
         const projection = yield* threads.getThreadRecords(threadId, []).pipe(Effect.option);
@@ -1372,18 +1684,51 @@ const make = Effect.gen(function* () {
         const owner = parentId ? activeMembership.get(parentId) : undefined;
         if (owner) yield* refreshRuns(new Set([owner.id]));
       }
+      // The caller can hear of an agent's end before this run does: look again before refusing.
+      const own = activeMembership.get(threadId);
+      if (
+        own &&
+        !admissions.has(key) &&
+        !receipts.has(key) &&
+        "error" in planWorkflowDelegation(own, threadId, input, inherited)
+      )
+        yield* refreshRuns(new Set([own.id]));
       const prepared = yield* lock.withPermits(1)(
         Effect.gen(function* () {
+          const ended = endedMembership.get(threadId);
+          if (!activeMembership.has(threadId) && ended) {
+            if (ended.leadThreadId !== threadId || threadAdmissions.get(threadId)?.stopped)
+              return yield* new WorkflowsError({
+                reason: "invalid",
+                message: "Workflow run has ended.",
+              });
+            // The lead's chat is a normal chat again. Filling a box still open goes on with the
+            // run; anything else is the chat's own.
+            const reopened: WorkflowRun = {
+              ...ended,
+              status: "running",
+              completedAt: null,
+              agents: ended.agents.map((a) =>
+                a.threadId === threadId ? { ...a, status: "running", completedAt: null } : a,
+              ),
+            };
+            if (
+              !admissions.has(key) &&
+              !receipts.has(key) &&
+              !("error" in planWorkflowDelegation(reopened, threadId, input, inherited))
+            )
+              yield* save({
+                ...(yield* SubscriptionRef.get(state)),
+                runs: (yield* SubscriptionRef.get(state)).runs.map((r) =>
+                  r.id === ended.id ? reopened : r,
+                ),
+              });
+          }
           const run = activeMembership.get(threadId);
           if (run && threadAdmissions.get(threadId)?.stopped)
             return yield* new WorkflowsError({
               reason: "invalid",
               message: "Workflow parent has stopped.",
-            });
-          if (!run && closedMembership.has(threadId))
-            return yield* new WorkflowsError({
-              reason: "invalid",
-              message: "Workflow run has ended.",
             });
           if (!run) {
             const admission = admissions.get(key);
@@ -1455,13 +1800,8 @@ const make = Effect.gen(function* () {
             startedAt: null,
             completedAt: null,
           };
-          const predecessors = new Set(
-            run.snapshot.edges
-              .filter((e) => e.kind === "then" && e.to === agent.nodeId)
-              .map((e) => e.from),
-          );
-          const previousResults: string[] = [];
-          if (predecessors.size) {
+          const previousResults = new Map<ThreadId, string>();
+          if (planned.predecessors.length) {
             const parent = yield* threads.getThreadRecords(threadId, ["subagents"]).pipe(
               Effect.mapError(
                 () =>
@@ -1471,26 +1811,14 @@ const make = Effect.gen(function* () {
                   }),
               ),
             );
-            const replaced = new Set(run.agents.flatMap((a) => (a.retryOf ? [a.retryOf] : [])));
-            const ids = new Set(
-              run.agents
-                .filter(
-                  (a) =>
-                    predecessors.has(a.nodeId) &&
-                    a.parentThreadId === threadId &&
-                    !replaced.has(a.threadId),
-                )
-                .map((a) => a.threadId),
-            );
+            // A follow-up is a later task of the same agent: its result is the current one.
             for (const task of parent.subagents)
-              if (task.childThreadId && ids.has(task.childThreadId) && task.result)
-                previousResults.push(task.result);
+              if (task.childThreadId && task.result)
+                previousResults.set(task.childThreadId, task.result);
           }
-          const preparedInput = previousResults.length
-            ? {
-                ...planned.input,
-                task: `${planned.input.task}\n\nPreceding results:\n${previousResults.join("\n").slice(0, 16000)}`,
-              }
+          const preceding = precedingResults(planned.predecessors, previousResults);
+          const preparedInput = preceding
+            ? { ...planned.input, task: `${planned.input.task}\n\n${preceding}` }
             : planned.input;
           const admission: Admission = {
             key,
@@ -1573,9 +1901,10 @@ const make = Effect.gen(function* () {
     root?: ThreadId,
   ) {
     const run = (yield* SubscriptionRef.get(state)).runs.find((r) => r.id === runId);
-    if (!run) return yield* new WorkflowsError({ reason: "notFound", message: "Run not found." });
+    if (!run)
+      return yield* new WorkflowsError({ reason: "notFound", message: "This run is gone." });
     if (root && !run.agents.some((a) => a.threadId === root))
-      return yield* new WorkflowsError({ reason: "notFound", message: "Agent not found." });
+      return yield* new WorkflowsError({ reason: "notFound", message: "This agent is gone." });
     const selected = new Set(root ? [root] : run.agents.map((a) => a.threadId));
     for (let changed = true; changed;) {
       changed = false;
@@ -1655,18 +1984,38 @@ const make = Effect.gen(function* () {
           (yield* threads.getThreadShell(agent.threadId)) === null
         )
           return false;
-        if (task && effectiveParent)
+        // A chat busy with a turn of its own still holds the run's start in its queue: only that
+        // is taken back.
+        if (agent.parentThreadId === null) {
+          const { runs } = yield* threads.getThreadRecords(agent.threadId, ["runs"]);
+          const start = runs.find((turn) => turn.userMessageId === startMessageId(runId));
+          if (start?.status === "queued") {
+            yield* threads.dispatch({
+              type: "queued-run.cancel",
+              commandId: CommandId.make(`workflow-cancel-start:${runId}:${timestamp}`),
+              threadId: agent.threadId,
+              runId: start.id,
+            });
+            return true;
+          }
+        }
+        // Each stop has its own command: an agent that went on since would only get the first
+        // one's receipt.
+        if (task && effectiveParent && !terminal(task.status) && !task.cancellationRequested)
           yield* threads.dispatch({
             type: "delegated_task.cancel-requested",
-            commandId: CommandId.make(`workflow-cancel-result:${runId}:${agent.threadId}`),
+            commandId: CommandId.make(
+              `workflow-cancel-result:${runId}:${agent.threadId}:${timestamp}`,
+            ),
             parentThreadId: effectiveParent,
             taskId: task.id,
           });
-        const projection = yield* threads.getThreadRecords(agent.threadId, []);
-        yield* threads.interruptThread({
-          projectId: projection.thread.projectId,
+        // As the Stop button does, or its queue and its monitors would set it to work again.
+        yield* threads.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make(`workflow-cancel:${runId}:${agent.threadId}:${timestamp}`),
           threadId: agent.threadId,
-          commandId: CommandId.make(`workflow-cancel:${runId}:${agent.threadId}`),
+          stopDelegatedTasks: false,
           reason: root ? "Agent stopped" : "Workflow cancelled",
         });
         return true;
@@ -1698,7 +2047,7 @@ const make = Effect.gen(function* () {
     if (failures.length)
       return yield* new WorkflowsError({
         reason: "start",
-        message: "Some agents could not be stopped. Retry stop.",
+        message: "Some agents could not be stopped. Stop them again.",
       });
   });
   const retryNotice = (admission: Admission) =>
@@ -1746,6 +2095,48 @@ const make = Effect.gen(function* () {
         ),
       );
     });
+  /**
+   * Ends a start that this computer refused after a restart. Whoever asked for it no longer waits
+   * for the answer, so the agent shows as failed, and can be tried again.
+   */
+  const failAdmission = Effect.fn("WorkflowsService.failAdmission")(function* (key: string) {
+    if (yield* threads.hasReceipt(CommandId.make(key), { acceptedOnly: true })) return;
+    const timestamp = yield* now;
+    let before: Admission | undefined;
+    yield* update((s) => {
+      const admission = admissions.get(key);
+      if (!admission || admission.launched || admission.stopped) return s;
+      before = admission;
+      const { noticePending: _notice, ...ended } = admission;
+      admissions.set(key, { ...ended, launched: true });
+      return {
+        ...s,
+        runs: s.runs.map((run) => {
+          if (run.id !== admission.runId) return run;
+          const agents = run.agents.map((agent) =>
+            agent.threadId === admission.threadId
+              ? { ...agent, status: "failed" as const, completedAt: timestamp }
+              : agent,
+          );
+          const status = rollupWorkflowRun(agents, run.leadThreadId);
+          return {
+            ...run,
+            agents,
+            status,
+            updatedAt: timestamp,
+            completedAt: terminal(status) ? timestamp : null,
+          };
+        }),
+      };
+    }).pipe(
+      // Not saved: the next try must find it unfinished.
+      Effect.tapError(() =>
+        Effect.sync(() => {
+          if (before !== undefined && admissions.has(key)) admissions.set(key, before);
+        }),
+      ),
+    );
+  });
   const retryAgent = Effect.fn("WorkflowsService.retryAgent")(function* (
     runId: WorkflowRunId,
     threadId: ThreadId,
@@ -1756,10 +2147,10 @@ const make = Effect.gen(function* () {
         const current = yield* SubscriptionRef.get(state),
           run = current.runs.find((r) => r.id === runId);
         if (!run)
-          return yield* new WorkflowsError({ reason: "notFound", message: "Run not found." });
+          return yield* new WorkflowsError({ reason: "notFound", message: "This run is gone." });
         const agent = run.agents.find((a) => a.threadId === threadId);
         if (!agent)
-          return yield* new WorkflowsError({ reason: "notFound", message: "Agent not found." });
+          return yield* new WorkflowsError({ reason: "notFound", message: "This agent is gone." });
         const retryId = Hex.encode(
           yield* crypto.digest("SHA-256", new TextEncoder().encode(threadId)),
         ).slice(0, 24);
@@ -1768,17 +2159,21 @@ const make = Effect.gen(function* () {
         if (!terminal(agent.status))
           return yield* new WorkflowsError({
             reason: "invalid",
-            message: "Stop the agent before retrying.",
+            message: "Stop the agent first, then try again.",
           });
         if (run.agents.some((a) => a.retryOf === threadId))
           return yield* new WorkflowsError({
             reason: "invalid",
-            message: "Retry the newest agent in this slot.",
+            message: "Only the newest agent here can be started again.",
           });
         const original = threadAdmissions.get(threadId);
         const parentThreadId = original?.parentThreadId ?? agent.parentThreadId;
-        const parent = yield* threads.getThreadRecords(parentThreadId ?? threadId, ["subagents"]);
-        const task = parent.subagents.find((t) => t.childThreadId === threadId);
+        // A lead whose start was refused never got a chat.
+        const parent =
+          original && !parentThreadId && (yield* threads.getThreadShell(threadId)) === null
+            ? undefined
+            : yield* threads.getThreadRecords(parentThreadId ?? threadId, ["subagents"]);
+        const task = parent?.subagents.find((t) => t.childThreadId === threadId);
         const child =
           !original && !agent.threadLink && task
             ? yield* threads.getThreadRecords(threadId, ["runs"])
@@ -1805,7 +2200,7 @@ const make = Effect.gen(function* () {
         )
           return yield* new WorkflowsError({
             reason: "invalid",
-            message: "Original task is unavailable.",
+            message: "The task of this agent was not kept. Start the workflow again.",
           });
         const input: OrchestratorMcpDelegateTaskInput = original?.input ?? {
           task: task?.prompt ?? run.task,
@@ -1824,7 +2219,7 @@ const make = Effect.gen(function* () {
             : {}),
         };
         // Replace capacity, not history. Order still checks successors and predecessors.
-        if (agent.parentThreadId) {
+        if (agent.parentThreadId && parent) {
           const planned = planWorkflowDelegation(
             {
               ...run,
@@ -1866,7 +2261,13 @@ const make = Effect.gen(function* () {
           runId,
           parentThreadId,
           threadId: next.threadId,
-          ...(!parentThreadId ? { projectId: parent.thread.projectId } : {}),
+          ...(!parentThreadId
+            ? parent
+              ? { projectId: parent.thread.projectId }
+              : original?.projectId
+                ? { projectId: original.projectId }
+                : {}
+            : {}),
           input: { ...input, mode: "async" },
           launched: false,
           noticePending: true,
@@ -1895,10 +2296,14 @@ const make = Effect.gen(function* () {
             }),
           ),
         );
-        return { key };
+        return { key, retried: run };
       }),
     );
-    yield* resumeAdmission(prepared.key);
+    yield* resumeAdmission(prepared.key).pipe(
+      Effect.tapError(() =>
+        prepared.retried ? withdraw(prepared.key, runId, prepared.retried) : Effect.void,
+      ),
+    );
   });
   const mutate = Effect.fn("WorkflowsService.mutate")(function* (operation: WorkflowOperation) {
     yield* ensureStorage;
@@ -1915,7 +2320,13 @@ const make = Effect.gen(function* () {
         Effect.mapError((e) =>
           e._tag === "WorkflowsError"
             ? e
-            : new WorkflowsError({ reason: "start", message: "Could not retry agent." }),
+            : new WorkflowsError({
+                reason: "start",
+                message:
+                  e._tag === "ThreadManagementProviderInstanceDisabledError"
+                    ? "This agent's account is turned off. Turn it on, then try again."
+                    : "The agent could not be started again. Try again.",
+              }),
         ),
       );
     if (operation.type === "cancelRun")
@@ -1954,20 +2365,26 @@ const make = Effect.gen(function* () {
   });
 
   const threadChanges = Threads.streamDomainEventsFiltered(threads, {
-    eventTypes: ["run.updated", "subagent.updated", "runtime-request.updated"],
+    eventTypes: [
+      "run.updated",
+      "subagent.updated",
+      "runtime-request.updated",
+      "provider-thread.updated",
+    ],
   }).pipe(
     Stream.filter(
       (e) =>
         e.type === "run.updated" ||
         e.type === "subagent.updated" ||
-        e.type === "runtime-request.updated",
+        e.type === "runtime-request.updated" ||
+        (e.type === "provider-thread.updated" && ownWork.has(e.threadId)),
     ),
     Stream.map((event) => event.threadId),
   );
   yield* (
     Option.isSome(monitors) ? Stream.merge(threadChanges, monitors.value.settled) : threadChanges
   ).pipe(
-    Stream.map((threadId) => activeMembership.get(threadId)?.id),
+    Stream.map((threadId) => (activeMembership.get(threadId) ?? endedMembership.get(threadId))?.id),
     Stream.filter((id): id is WorkflowRunId => id !== undefined),
     // Progress bursts share one write and one canvas update.
     Stream.groupedWithin(64, "100 millis"),
@@ -2003,16 +2420,35 @@ const make = Effect.gen(function* () {
       Effect.forkScoped,
     );
   }
-  for (const admission of admissions.values())
-    if (
-      !admission.launched ||
-      admission.noticePending ||
-      (admission.stopped && !admission.stopApplied)
-    )
-      yield* resumeAdmission(admission.key).pipe(
-        Effect.catch(() => Effect.logWarning("Could not recover workflow agent.")),
-        Effect.forkScoped,
-      );
+  const recoverAdmissions = Effect.suspend(() =>
+    Effect.forEach(
+      [...admissions.values()].filter(
+        (admission) =>
+          !admission.launched ||
+          admission.noticePending ||
+          (admission.stopped && !admission.stopApplied),
+      ),
+      ({ key }) =>
+        resumeAdmission(key).pipe(
+          Effect.catch(() =>
+            Effect.logWarning("Could not recover workflow agent.").pipe(
+              Effect.andThen(
+                failAdmission(key).pipe(
+                  Effect.tapError(() =>
+                    Effect.logWarning("Could not end a refused workflow agent. Trying again."),
+                  ),
+                  Effect.retry(Schedule.spaced("30 seconds")),
+                ),
+              ),
+            ),
+          ),
+          Effect.forkIn(layerScope),
+        ),
+      { discard: true },
+    ),
+  );
+  onStorageRestored = recoverAdmissions;
+  yield* recoverAdmissions;
   yield* refresh.pipe(Effect.catch(() => Effect.logWarning("Could not restore workflow runs.")));
   for (const workflow of (yield* SubscriptionRef.get(state)).workflows)
     yield* scheduleNaming(workflow.id);

@@ -8,7 +8,9 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
+import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
 import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
@@ -23,6 +25,7 @@ import {
   scopedSettingsSource,
   selectScopedSettingsEnvironments,
 } from "./scopedSettings";
+import { backgroundActivityOverrideSettings } from "./SettingsPanels.logic";
 import { resolveSettingsScope } from "./settingsScope";
 
 function environment(
@@ -276,6 +279,27 @@ describe("scoped settings writes", () => {
           upgradedLaptop({ reviewGuideInstructions: "Read tests" }),
         ),
       ).toEqual({ saved: [laptop.label], failed: unsupported });
+    });
+
+    it("does not report an interval change of which the server keeps only what differs from the profile", async () => {
+      const plan = (settings: ServerSettings) =>
+        planScopedSettingsPatch(
+          all,
+          [{ ...laptop, serverConfig: { ...laptop.serverConfig!, settings } }],
+          backgroundActivityOverrideSettings(
+            settings.backgroundActivity,
+            resolveServerBackgroundActivitySettings(settings),
+            { automaticGitFetchInterval: Duration.seconds(45) },
+          ),
+        );
+      const first = plan(DEFAULT_SERVER_SETTINGS);
+      const saved = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, first.serverWrites[0]!.patch);
+      expect(await outcome(first, upgradedLaptop(saved))).toEqual({
+        saved: [laptop.label],
+        failed: [],
+      });
+      // A server that kept its old intervals is still reported.
+      expect((await outcome(first, upgradedLaptop({}))).saved).toEqual([]);
     });
 
     it("reports a dropped key inside a project override", async () => {

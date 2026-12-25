@@ -11,7 +11,7 @@ if (process.env.ACP_MOCK_STDOUT_PREFIX !== undefined) {
 }
 
 if (process.env.ACP_MOCK_MALFORMED_OUTPUT === "1") {
-  process.stdout.write("{not-json}\n");
+  process.stdout.write('{"jsonrpc":"2.0","method":"sess\n');
   process.exit(Number(process.env.ACP_MOCK_MALFORMED_OUTPUT_EXIT_CODE ?? "0"));
 }
 

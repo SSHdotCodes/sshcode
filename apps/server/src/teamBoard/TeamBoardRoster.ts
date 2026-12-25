@@ -15,7 +15,8 @@ const RosterChild = Schema.Struct({
   runId: Schema.NullOr(RunId),
   /** The commit or branch that run's own worktree was made from. */
   worktreeBaseRef: Schema.NullOr(Schema.String),
-  restartContinuationOfRunId: Schema.NullOr(RunId),
+  /** The run that one carries on after a restart or an automatic retry. */
+  continuesRunId: Schema.NullOr(RunId),
 });
 export type RosterChild = typeof RosterChild.Type;
 const decodeRosterChild = Schema.decodeUnknownOption(RosterChild);
@@ -41,8 +42,10 @@ export const readRosterChildren = Effect.fn("TeamBoardRoster.readRosterChildren"
       CASE WHEN json_extract(run.payload_json, '$.workspacePreparation.type') = 'worktree'
         THEN json_extract(run.payload_json, '$.workspacePreparation.baseRef')
       END AS "worktreeBaseRef",
-      json_extract(run.payload_json, '$.restartContinuationOfRunId')
-        AS "restartContinuationOfRunId"
+      COALESCE(
+        json_extract(run.payload_json, '$.restartContinuationOfRunId'),
+        json_extract(run.payload_json, '$.providerRetryContinuationOfRunId')
+      ) AS "continuesRunId"
     FROM orchestration_v2_projection_threads AS thread
     LEFT JOIN orchestration_v2_projection_runs AS run
       ON run.run_id = (

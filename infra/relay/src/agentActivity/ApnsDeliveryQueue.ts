@@ -6,6 +6,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as Hex from "effect/encoding/Hex";
 
 import {
   RelayDeliveryKind as RelayDeliveryKindSchema,
@@ -81,6 +82,27 @@ export const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
   const config = yield* RelayConfiguration.RelayConfiguration;
 
+  /**
+   * The same event always gets the same id, so a repeated publish (a lost answer, an environment
+   * that restarted) is dropped as a duplicate job instead of ringing the phone again.
+   */
+  const pushNotificationJobId = Effect.fnUntraced(function* (
+    input: Parameters<ApnsDeliveryQueue["Service"]["enqueuePushNotification"]>[0],
+  ) {
+    const { environmentId, threadId, phase, updatedAt } = input.notification;
+    if (phase === undefined || updatedAt === undefined) return yield* crypto.randomUUIDv4();
+    const digest = yield* crypto.digest(
+      "SHA-256",
+      new TextEncoder().encode(
+        [input.userId, input.deviceId, input.token, environmentId, threadId, phase, updatedAt].join(
+          "\n",
+        ),
+      ),
+    );
+    // Fills the 64 characters the delivery table has for it.
+    return Hex.encode(digest);
+  });
+
   return ApnsDeliveryQueue.of({
     enqueueLiveActivity: Effect.fn("relay.apns_delivery_queue.enqueue_live_activity")(
       function* (input) {
@@ -148,7 +170,7 @@ export const make = Effect.gen(function* () {
           "relay.thread_id": input.notification.threadId,
         });
         const now = yield* DateTime.now;
-        const jobId = yield* crypto.randomUUIDv4().pipe(
+        const jobId = yield* pushNotificationJobId(input).pipe(
           Effect.mapError(
             (cause) =>
               new ApnsDeliveryQueueSendError({

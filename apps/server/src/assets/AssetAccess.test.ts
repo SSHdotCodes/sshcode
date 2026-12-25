@@ -43,7 +43,12 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
-import { assetFileResponse, layerAssetRoute, layerBrowserApiCors } from "../http.ts";
+import {
+  assetFileResponse,
+  assetResponseHeaders,
+  layerAssetRoute,
+  layerBrowserApiCors,
+} from "../http.ts";
 import { ASSET_ROUTE_PREFIX, issueAssetUrl, readMcpAppHtml, resolveAsset } from "./AssetAccess.ts";
 import * as NativeAppIconResolver from "./NativeAppIconResolver.ts";
 import { openMediaFile } from "./MediaFile.ts";
@@ -813,6 +818,61 @@ describe("AssetAccess", () => {
   );
 
   it.effect.skipIf(!symlinksSupported)(
+    "serves a picture linked to a file without an ending, only while its bytes are a picture's",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-media-blobs-" }),
+        );
+        // As in Hugging Face's cache: snapshots link to files named by their checksum.
+        const blob = path.join(root, "9f86d081884c7d659a2feaa0c55ad015");
+        const png = Uint8Array.from([
+          0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0,
+          0x06, 0x40, 0, 0, 0x03, 0x84,
+        ]);
+        yield* fs.writeFile(blob, png);
+        const issue = (name: string) =>
+          issueAssetUrl({
+            resource: {
+              _tag: "media-file",
+              threadId: ThreadId.make("thread-1"),
+              path: path.join(root, name),
+            },
+          });
+        yield* fs.symlink(blob, path.join(root, "sample.png"));
+        const result = yield* issue("sample.png");
+        expect(result.imageDimensions).toEqual({ width: 1600, height: 900 });
+        const [token, name] = result.relativeUrl.slice(ASSET_ROUTE_PREFIX.length + 1).split("/");
+        expect(yield* resolveAsset(token!, name!)).toMatchObject({
+          kind: "file",
+          path: blob,
+          mimeType: "image/png",
+        });
+        // The same file under names that promise no such picture, or none at all.
+        for (const other of ["sample.svg", "sample.html", "sample.txt", "sample.mp4"]) {
+          yield* fs.symlink(blob, path.join(root, other));
+          expect(yield* Effect.flip(issue(other))).toBeInstanceOf(AssetPreviewTypeValidationError);
+        }
+        expect(yield* Effect.flip(issue(path.basename(blob)))).toBeInstanceOf(
+          AssetPreviewTypeValidationError,
+        );
+        // What is no picture stays unread, whatever its link says.
+        for (const secret of ["id_ed25519", ".env"]) {
+          yield* fs.writeFileString(path.join(root, secret), "private text, no picture");
+          yield* fs.symlink(path.join(root, secret), path.join(root, `${secret}.png`));
+          expect(yield* Effect.flip(issue(`${secret}.png`))).toBeInstanceOf(
+            AssetPreviewTypeValidationError,
+          );
+        }
+        // Written over in place, so the link made before still names this very file.
+        yield* fs.writeFileString(blob, "private text, no picture");
+        expect(yield* resolveAsset(token!, name!)).toBeNull();
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
     "binds media URLs to the canonical target and rejects symlink substitution",
     () =>
       Effect.gen(function* () {
@@ -1310,7 +1370,7 @@ describe("AssetAccess", () => {
         },
         workspaceRoot: root,
       }).pipe(Effect.flip);
-      expect(error.message).toBe("Workspace file path must be relative to the project root.");
+      expect(error.message).toBe("This file is outside the project's folder.");
       expect(error).toMatchObject({
         _tag: "AssetWorkspacePathValidationError",
         resource: {
@@ -1445,7 +1505,7 @@ describe("AssetAccess", () => {
         workspaceRoot: root,
       }).pipe(Effect.provideService(FileSystem.FileSystem, failingFileSystem), Effect.flip);
 
-      expect(error.message).toBe("Failed to inspect the workspace asset.");
+      expect(error.message).toBe("The file could not be read. Try again.");
       expect(error).toMatchObject({
         _tag: "AssetWorkspaceAssetInspectionError",
         resource: {
@@ -1780,6 +1840,48 @@ describe("AssetAccess", () => {
         fileName: "report.pdf",
         mimeType: "application/pdf",
       });
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("serves an attached SVG as a picture to a viewer and as a download to a save", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const attachmentId = "thread-1-00000000-0000-4000-8000-000000000004-svg";
+      const attachmentPath = path.join(config.attachmentsDir, `${attachmentId}.svg`);
+      yield* fileSystem.makeDirectory(config.attachmentsDir, { recursive: true });
+      yield* fileSystem.writeFileString(attachmentPath, "<svg/>");
+      const contentType = (disposition: "inline" | "attachment") =>
+        Effect.gen(function* () {
+          const result = yield* issueAssetUrl({
+            resource: {
+              _tag: "attachment",
+              attachmentId,
+              fileName: "diagram.svg",
+              mimeType: "image/svg+xml",
+              disposition,
+            },
+          });
+          const suffix = result.relativeUrl.slice(`${ASSET_ROUTE_PREFIX}/`.length);
+          const separatorIndex = suffix.indexOf("/");
+          const asset = yield* resolveAsset(
+            suffix.slice(0, separatorIndex),
+            suffix.slice(separatorIndex + 1),
+          );
+          if (asset?.kind !== "file") return null;
+          const headers = assetResponseHeaders(asset.path, asset);
+          return [headers["Content-Type"], headers["Content-Security-Policy"]];
+        });
+      // A picture tag refuses a download's type; the policy keeps an opened SVG from running scripts.
+      expect(yield* contentType("inline")).toEqual([
+        "image/svg+xml",
+        "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+      ]);
+      expect(yield* contentType("attachment")).toEqual([
+        "application/octet-stream",
+        "default-src 'none'; sandbox",
+      ]);
     }).pipe(Effect.provide(layerTest)),
   );
 
@@ -2127,7 +2229,7 @@ describe("AssetAccess", () => {
         Effect.flip,
       );
 
-      expect(error.message).toBe("Failed to resolve project favicon.");
+      expect(error.message).toBe("The project's icon could not be found. Try again.");
       expect(error._tag).toBe("AssetProjectFaviconResolutionError");
       expect(error.cause).toBe(resolutionCause);
     }).pipe(Effect.provide(layerTest)),

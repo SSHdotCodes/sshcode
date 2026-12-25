@@ -2,6 +2,7 @@ import {
   type OrchestratorMcpMergeTaskInput,
   type OrchestratorMcpMergeTaskResult,
   OrchestratorMcpFailure,
+  type NodeId,
   type ProjectId,
   T3_PROJECT_FILE_NAME,
   type ThreadId,
@@ -17,27 +18,33 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 
 import * as ServerConfig from "../config.ts";
 import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import { MERGE_TASK_REFS_PREFIX } from "../retention/gitLeftovers.ts";
 import * as AnswerSoon from "../utils/answerSoon.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import { type McpInvocationScope, requireThreadScope } from "./McpInvocationContext.ts";
 import type { DelegateTaskDetails } from "./delegateTaskDetails.ts";
 
 const CHECK_TIMEOUT = "30 minutes";
+/** A full checkout of a large repository on a busy computer takes minutes. */
+const CHECKOUT_TIMEOUT = "15 minutes";
 const OUTPUT_TAIL_BYTES = 4096;
 const MERGE_WORKTREE_PREFIX = ".merge-task-";
 const GIT_HOOKS_OFF = ["-c", "core.hooksPath=/dev/null"] as const;
 
 const withNothingChanged = (message: string) =>
-  message.endsWith("Nothing changed.") ? message : `${message} Nothing changed.`;
+  /Nothing (?:changed|to merge)\.$/u.test(message) ? message : `${message} Nothing changed.`;
 
 const failure = (code: OrchestratorMcpFailure["code"], message: string) =>
   new OrchestratorMcpFailure({ code, message: withNothingChanged(message) });
+
+const withoutNothingChanged = (message: string) => message.replace(/\s*Nothing changed\.$/u, "");
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -58,8 +65,17 @@ export class MergeTaskMcpService extends Context.Service<
   {
     readonly merge: (
       scope: McpInvocationScope,
-      input: OrchestratorMcpMergeTaskInput,
+      input: Omit<OrchestratorMcpMergeTaskInput, "taskId"> & { readonly taskId: NodeId },
       task: DelegateTaskDetails,
+    ) => Effect.Effect<OrchestratorMcpMergeTaskResult, OrchestratorMcpFailure>;
+    /** Merges the tasks one after another, checks the result once and names what was left out. */
+    readonly mergeSeveral: (
+      scope: McpInvocationScope,
+      input: Omit<OrchestratorMcpMergeTaskInput, "taskId">,
+      tasks: ReadonlyArray<{
+        readonly taskId: NodeId;
+        readonly task: Result.Result<DelegateTaskDetails, OrchestratorMcpFailure>;
+      }>,
     ) => Effect.Effect<OrchestratorMcpMergeTaskResult, OrchestratorMcpFailure>;
   }
 >()("t3/mcp/MergeTaskMcpService") {}
@@ -71,10 +87,27 @@ interface MergeRepositoryInput {
   readonly repositoryCwd: string;
   readonly projectRoot: string;
   readonly baseBranch: string;
+  readonly baseCommit?: string;
   readonly message?: string | undefined;
   readonly childThreadId: ThreadId;
   readonly projectId: ProjectId;
 }
+
+/** A task that is not part of the merge, and why. */
+interface LeftOut {
+  readonly taskId: string;
+  readonly reason: string;
+}
+
+const leftOutText = (leftOut: ReadonlyArray<LeftOut>) =>
+  leftOut.length === 0
+    ? ""
+    : `\nLeft out:\n${leftOut
+        .map(({ taskId, reason }) => `${taskId}: ${withoutNothingChanged(reason)}`)
+        .join("\n")}`;
+
+const nothingToApply = (leftOut: ReadonlyArray<LeftOut>) =>
+  textResult(`Nothing to apply.${leftOutText(leftOut)}`);
 
 interface GitRunResult {
   readonly stdout: string;
@@ -126,6 +159,14 @@ const make = Effect.gen(function* () {
     } satisfies NodeJS.ProcessEnv;
   };
 
+  /** Where the person's signing keys are: only for the commit they asked Git to sign. */
+  const signingEnvironment = (): NodeJS.ProcessEnv =>
+    Object.fromEntries(
+      Object.entries(hostEnv).filter(([key]) =>
+        ["SSH_AUTH_SOCK", "GNUPGHOME", "GPG_TTY"].includes(key),
+      ),
+    );
+
   const runGit = (
     cwd: string,
     args: ReadonlyArray<string>,
@@ -133,6 +174,7 @@ const make = Effect.gen(function* () {
       readonly timeout?: ProcessRunner.ProcessRunInput["timeout"];
       readonly projectRoot?: string;
       readonly worktreePath?: string;
+      readonly env?: NodeJS.ProcessEnv;
     } = {},
   ) =>
     processRunner
@@ -149,6 +191,11 @@ const make = Effect.gen(function* () {
           GCM_INTERACTIVE: "never",
           GIT_EDITOR: "true",
           GIT_OPTIONAL_LOCKS: "0",
+          // Where Git's own settings are, the person's name among them, when not under HOME.
+          ...(hostEnv.XDG_CONFIG_HOME === undefined
+            ? {}
+            : { XDG_CONFIG_HOME: hostEnv.XDG_CONFIG_HOME }),
+          ...options.env,
         },
         extendEnv: false,
       })
@@ -161,8 +208,8 @@ const make = Effect.gen(function* () {
         Effect.mapError((error) => orchestrationError(`run git ${args[0] ?? ""}`, error)),
       );
 
-  const gitStdout = (cwd: string, args: ReadonlyArray<string>) =>
-    runGit(cwd, args).pipe(
+  const gitStdout = (cwd: string, args: ReadonlyArray<string>, env: NodeJS.ProcessEnv = {}) =>
+    runGit(cwd, args, { env }).pipe(
       Effect.flatMap((result) =>
         result.code === 0
           ? Effect.succeed(result.stdout.trim())
@@ -272,7 +319,7 @@ const make = Effect.gen(function* () {
       const files = displayPaths(parseStatusPathsZ(status.stdout));
       return yield* failure(
         "invalid_request",
-        `The task's worktree has uncommitted changes:\n${files.join("\n")}\nNothing changed.`,
+        `The task's worktree has uncommitted changes:\n${files.join("\n")}\nCommit them in ${displayPath(input.taskWorktreePath)} or ask the task to. Nothing changed.`,
       );
     }).pipe(
       // A clean-up may have the folder moved away for a last look, and can still put it back.
@@ -363,7 +410,8 @@ const make = Effect.gen(function* () {
       (char) => `%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`,
     );
 
-  const validateMerge = (input: MergeRepositoryInput, report: (step: string) => void) =>
+  /** The task's commit, once it is known to be complete and to build on the base. */
+  const readyTaskCommit = (input: MergeRepositoryInput) =>
     Effect.gen(function* () {
       const taskCommit = yield* resolveRef(
         input.repositoryCwd,
@@ -371,11 +419,90 @@ const make = Effect.gen(function* () {
         `Branch ${input.taskBranch} does not exist.`,
       );
       yield* validateTaskWorktree(input, taskCommit);
-      const baseCommit = yield* resolveRef(
+      yield* resolveRef(
         input.repositoryCwd,
         `refs/heads/${input.baseBranch}`,
         `Branch ${input.baseBranch} does not exist.`,
       );
+      if (input.baseCommit !== undefined) {
+        const ancestor = yield* runGit(input.repositoryCwd, [
+          "merge-base",
+          "--is-ancestor",
+          input.baseCommit,
+          `refs/heads/${input.baseBranch}`,
+        ]);
+        if (ancestor.code !== 0) {
+          return yield* failure(
+            "invalid_request",
+            `Base branch ${input.baseBranch} no longer contains the task's base commit. Merge ${input.taskBranch} by hand.`,
+          );
+        }
+      }
+      return taskCommit;
+    });
+
+  const applyTo = (checkout: string, command: string) =>
+    `git -C ${quotePosix(checkout)} ${command}`;
+
+  /** Merges in the object store alone: no checkout, so the size of the repository hardly matters. */
+  const mergeCommits = (
+    input: MergeRepositoryInput,
+    onto: string,
+    taskCommit: string,
+    attributesFrom: string,
+    sign: boolean,
+  ) =>
+    Effect.gen(function* () {
+      const nothingNew = yield* runGit(input.repositoryCwd, [
+        "merge-base",
+        "--is-ancestor",
+        taskCommit,
+        onto,
+      ]);
+      if (nothingNew.code === 0) {
+        return {
+          reason: `${input.baseBranch} already has every commit of ${input.taskBranch}. Nothing to merge.`,
+        };
+      }
+      const merged = yield* runGit(
+        input.repositoryCwd,
+        ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", onto, taskCommit],
+        { timeout: "5 minutes", env: { GIT_ATTR_SOURCE: attributesFrom } },
+      );
+      const [tree, ...conflicts] = merged.stdout.split("\0").filter(Boolean);
+      if (merged.code === 1 && conflicts.length > 0) {
+        const files = displayPaths(conflicts);
+        const more =
+          conflicts.length > files.length ? ` and ${conflicts.length - files.length} more` : "";
+        return {
+          conflict: true,
+          reason:
+            files.length === 1
+              ? `Merge conflict in: ${files[0]}.`
+              : `Merge conflict in:\n${files.join("\n")}${more}`,
+        };
+      }
+      if (merged.code !== 0 || tree === undefined) {
+        return { reason: `Merge failed.\n${commandText("", merged.stderr)}` };
+      }
+      const message = input.message?.trim() || `Merge task ${input.taskId}`;
+      const commit = yield* gitStdout(
+        input.repositoryCwd,
+        ["commit-tree", ...(sign ? ["-S"] : []), tree, "-p", onto, "-p", taskCommit, "-m", message],
+        sign ? signingEnvironment() : {},
+      );
+      return { commit };
+    });
+
+  /** Runs the project's merge checks on `mergeCommit` in a checkout of its own. */
+  const runMergeChecks = (
+    input: MergeRepositoryInput,
+    mergeCommit: string,
+    setupCommand: string | undefined,
+    mergeChecks: ReadonlyArray<string>,
+    report: (step: string) => void,
+  ) =>
+    Effect.gen(function* () {
       yield* fileSystem
         .makeDirectory(config.worktreesDir, { recursive: true })
         .pipe(
@@ -383,38 +510,35 @@ const make = Effect.gen(function* () {
             orchestrationError("create the merge worktree directory", error),
           ),
         );
-      const mergePath = yield* fileSystem
+      const mergeHome = yield* fileSystem
         .makeTempDirectory({ directory: config.worktreesDir, prefix: MERGE_WORKTREE_PREFIX })
         .pipe(
           Effect.mapError((error) =>
             orchestrationError("create the temporary merge directory", error),
           ),
         );
-      let registered = false;
-      const cleanup = Effect.suspend(() =>
-        Effect.gen(function* () {
-          if (registered) {
-            yield* runGit(input.repositoryCwd, ["worktree", "remove", "--force", mergePath], {
-              projectRoot: input.projectRoot,
-              worktreePath: mergePath,
-            }).pipe(Effect.ignore);
-          }
-          if (yield* fileSystem.exists(mergePath).pipe(Effect.orElseSucceed(() => false))) {
-            yield* fileSystem.remove(mergePath, { recursive: true }).pipe(Effect.ignore);
-          }
-          if (registered) {
-            yield* runGit(input.repositoryCwd, ["worktree", "prune"], {
-              projectRoot: input.projectRoot,
-              worktreePath: mergePath,
-            }).pipe(Effect.ignore);
-          }
-        }),
-      );
+      const mergePath = path.join(mergeHome, "checkout");
+      const inMergeWorktree = {
+        timeout: CHECKOUT_TIMEOUT,
+        projectRoot: input.projectRoot,
+        worktreePath: mergePath,
+      } as const;
+      const cleanup = Effect.gen(function* () {
+        yield* runGit(
+          input.repositoryCwd,
+          ["worktree", "remove", "--force", mergePath],
+          inMergeWorktree,
+        ).pipe(Effect.ignore);
+        yield* fileSystem.remove(mergeHome, { recursive: true, force: true }).pipe(Effect.ignore);
+        yield* runGit(input.repositoryCwd, ["worktree", "prune"], inMergeWorktree).pipe(
+          Effect.ignore,
+        );
+      });
       return yield* Effect.gen(function* () {
         const added = yield* runGit(
           input.repositoryCwd,
-          ["worktree", "add", "--detach", mergePath, baseCommit],
-          { projectRoot: input.projectRoot, worktreePath: mergePath },
+          ["worktree", "add", "--detach", mergePath, mergeCommit],
+          inMergeWorktree,
         );
         if (added.code !== 0) {
           return yield* failure(
@@ -422,136 +546,217 @@ const make = Effect.gen(function* () {
             `Unable to create the temporary merge worktree: ${commandText(added.stdout, added.stderr)}`,
           );
         }
-        registered = true;
-        const message = input.message?.trim() || `Merge task ${input.taskId}`;
-        const merged = yield* runGit(mergePath, ["merge", "--no-ff", "-m", message, taskCommit], {
-          timeout: "5 minutes",
-          projectRoot: input.projectRoot,
-          worktreePath: mergePath,
-        });
-        if (merged.code !== 0) {
-          const conflicts = yield* runGit(
-            mergePath,
-            ["diff", "--name-only", "--diff-filter=U", "-z"],
-            { projectRoot: input.projectRoot, worktreePath: mergePath },
+        for (const [label, command] of [
+          ...(setupCommand === undefined ? [] : [["project setup", setupCommand] as const]),
+          ...mergeChecks.map((check) => [check, check] as const),
+        ]) {
+          report(label);
+          const result = yield* runMergeCheck(command, mergePath, input.projectRoot).pipe(
+            Effect.mapError((error) =>
+              orchestrationError(
+                label === "project setup" ? "run project setup" : "run a merge check",
+                error,
+              ),
+            ),
           );
-          const files = displayPaths(conflicts.stdout.split("\0").filter(Boolean));
-          if (files.length > 0) {
-            return textResult(
-              files.length === 1
-                ? `Merge conflict in: ${files[0]}. Nothing changed.`
-                : `Merge conflict in:\n${files.join("\n")}\nNothing changed.`,
-            );
-          }
-          return textResult(
-            `Merge failed.\n${commandText(merged.stdout, merged.stderr)}\nNothing changed.`,
-          );
+          if (result.timedOut || result.code !== 0) return checkFailureText(label, result);
         }
-        const mergeCommit = yield* gitStdout(mergePath, ["rev-parse", "HEAD"]);
-        const projectFileResult = yield* runGit(input.repositoryCwd, [
-          "show",
-          `${baseCommit}:${T3_PROJECT_FILE_NAME}`,
-        ]);
-        const projectFile =
-          projectFileResult.code === 0 ? parseT3ProjectFile(projectFileResult.stdout) : null;
-        if (projectFileResult.code === 0 && projectFile === null) {
-          return textResult("Check failed: t3.json is invalid. Nothing changed.");
-        }
-        const mergeChecks = projectFile?.mergeChecks ?? [];
-        if (mergeChecks.length > 0) {
-          const setup = projectFile?.scripts?.find((script) => script.runOnWorktreeCreate === true);
-          if (setup !== undefined) {
-            report("project setup");
-            const result = yield* runMergeCheck(setup.command, mergePath, input.projectRoot).pipe(
-              Effect.mapError((error) => orchestrationError("run project setup", error)),
-            );
-            if (result.timedOut || result.code !== 0) {
-              return textResult(checkFailureText("project setup", result));
-            }
-          }
-          for (const command of mergeChecks) {
-            report(command);
-            const result = yield* runMergeCheck(command, mergePath, input.projectRoot).pipe(
-              Effect.mapError((error) => orchestrationError("run a merge check", error)),
-            );
-            if (result.timedOut || result.code !== 0) {
-              return textResult(checkFailureText(command, result));
-            }
-          }
-        }
-
-        if (!(yield* taskCurrentlyFinished(input.childThreadId))) {
-          return textResult(
-            "The task changed while checks ran. Nothing changed; call merge_task again.",
-          );
-        }
-        const taskCommitAfter = yield* gitStdout(input.repositoryCwd, [
-          "rev-parse",
-          "--verify",
-          `refs/heads/${input.taskBranch}^{commit}`,
-        ]).pipe(Effect.catch(() => Effect.succeed("")));
-        if (taskCommitAfter !== taskCommit) {
-          return textResult(
-            "The task changed while checks ran. Nothing changed; call merge_task again.",
-          );
-        }
-        const baseCommitAfter = yield* gitStdout(input.repositoryCwd, [
-          "rev-parse",
-          "--verify",
-          `refs/heads/${input.baseBranch}^{commit}`,
-        ]).pipe(Effect.catch(() => Effect.succeed("")));
-        if (baseCommitAfter !== baseCommit) {
-          return textResult("The base moved. Nothing changed; call merge_task again.");
-        }
-
-        yield* validateTaskWorktree(input, taskCommit);
-        const mergeRef = `refs/t3/merge-task/${refFragment(input.taskId)}`;
-        const written = yield* runGit(input.repositoryCwd, ["update-ref", mergeRef, mergeCommit], {
-          projectRoot: input.projectRoot,
-          worktreePath: mergePath,
-        });
-        if (written.code !== 0) {
-          return yield* failure(
-            "orchestration_error",
-            `Unable to keep the validated merge: ${commandText(written.stdout, written.stderr)}`,
-          );
-        }
-        const checkout = yield* baseCheckoutFor(input.repositoryCwd, input.baseBranch);
-        const ids = `Base: ${baseCommit}\nTask: ${taskCommit}\nMerge: ${mergeCommit}`;
-        if (checkout === undefined) {
-          return textResult(
-            `The base branch ${input.baseBranch} is not checked out anywhere; check it out, then: git merge --ff-only ${mergeCommit}\n${ids}`,
-          );
-        }
-        return textResult(
-          `Validated. To apply: git -C ${quotePosix(checkout)} merge --ff-only ${mergeCommit}\n${ids}`,
-        );
+        return null;
       }).pipe(Effect.ensuring(cleanup));
     });
 
-  const mergeLocked = (input: MergeRepositoryInput, callerThreadId: ThreadId) =>
+  /** `several` answers for tasks merged together, else for the only one. */
+  const validateMerge = (
+    inputs: readonly [MergeRepositoryInput, ...MergeRepositoryInput[]],
+    leftOutBefore: ReadonlyArray<LeftOut>,
+    several: boolean,
+    report: (step: string) => void,
+  ) =>
     Effect.gen(function* () {
-      yield* assertFullAccess(callerThreadId);
-      const commonGitDir = yield* gitStdout(input.repositoryCwd, [
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-common-dir",
+      const [first] = inputs;
+      const { repositoryCwd, baseBranch } = first;
+      const ready = yield* Effect.forEach(
+        inputs,
+        (input) =>
+          readyTaskCommit(input).pipe(
+            Effect.map((taskCommit) => ({ input, taskCommit })),
+            Effect.result,
+          ),
+        { concurrency: 4 },
+      );
+      const leftOut: Array<LeftOut> = [...leftOutBefore];
+      const candidates: Array<{
+        readonly input: MergeRepositoryInput;
+        readonly taskCommit: string;
+      }> = [];
+      for (const [index, result] of ready.entries()) {
+        if (Result.isSuccess(result)) candidates.push(result.success);
+        else if (!several) return yield* result.failure;
+        else leftOut.push({ taskId: inputs[index]!.taskId, reason: result.failure.message });
+      }
+      if (candidates.length === 0) return nothingToApply(leftOut);
+
+      const baseCommit = yield* resolveRef(
+        repositoryCwd,
+        `refs/heads/${baseBranch}`,
+        `Branch ${baseBranch} does not exist.`,
+      );
+      const projectFileResult = yield* runGit(repositoryCwd, [
+        "show",
+        `${baseCommit}:${T3_PROJECT_FILE_NAME}`,
       ]);
-      const repositoryKey = yield* fileSystem
-        .realPath(commonGitDir)
-        .pipe(Effect.orElseSucceed(() => commonGitDir));
-      const commitOf = (branch: string) =>
-        gitStdout(input.repositoryCwd, [
+      const projectFile =
+        projectFileResult.code === 0 ? parseT3ProjectFile(projectFileResult.stdout) : null;
+      if (projectFileResult.code === 0 && projectFile === null) {
+        return textResult("Check failed: t3.json is invalid. Nothing changed.");
+      }
+      const checkout = yield* baseCheckoutFor(repositoryCwd, baseBranch);
+
+      const signing = yield* runGit(repositoryCwd, [
+        "config",
+        "--type=bool",
+        "--get",
+        "commit.gpgsign",
+      ]);
+      let mergeCommit = baseCommit;
+      const merged: typeof candidates = [];
+      for (const candidate of candidates) {
+        const { input, taskCommit } = candidate;
+        const step = yield* mergeCommits(
+          input,
+          mergeCommit,
+          taskCommit,
+          baseCommit,
+          signing.stdout.trim() === "true",
+        );
+        if (step.commit !== undefined) {
+          mergeCommit = step.commit;
+          merged.push(candidate);
+        } else if (several) {
+          leftOut.push({ taskId: input.taskId, reason: step.reason });
+        } else {
+          const resolve =
+            step.conflict && checkout !== undefined
+              ? `\nTo resolve it: ${applyTo(checkout, `merge ${quotePosix(input.taskBranch)}`)}`
+              : "";
+          return textResult(`${withNothingChanged(step.reason)}${resolve}`);
+        }
+      }
+      if (merged.length === 0) return nothingToApply(leftOut);
+
+      const mergeChecks = projectFile?.mergeChecks ?? [];
+      if (mergeChecks.length > 0) {
+        const failed = yield* runMergeChecks(
+          first,
+          mergeCommit,
+          projectFile?.scripts?.find((script) => script.runOnWorktreeCreate === true)?.command,
+          mergeChecks,
+          report,
+        );
+        if (failed !== null) return textResult(`${failed}${leftOutText(leftOut)}`);
+      }
+
+      for (const { input, taskCommit } of merged) {
+        const finished = yield* taskCurrentlyFinished(input.childThreadId);
+        const taskCommitAfter = yield* gitStdout(repositoryCwd, [
           "rev-parse",
           "--verify",
-          `refs/heads/${branch}^{commit}`,
+          `refs/heads/${input.taskBranch}^{commit}`,
         ]).pipe(Effect.orElseSucceed(() => ""));
-      const key = [callerThreadId, input.taskId, input.message ?? ""].join("\n");
+        if (!finished || taskCommitAfter !== taskCommit) {
+          return textResult(
+            `${several ? `Task ${input.taskId}` : "The task"} changed while checks ran. Nothing changed; call merge_task again.`,
+          );
+        }
+      }
+      const baseCommitAfter = yield* gitStdout(repositoryCwd, [
+        "rev-parse",
+        "--verify",
+        `refs/heads/${baseBranch}^{commit}`,
+      ]).pipe(Effect.orElseSucceed(() => ""));
+      if (baseCommitAfter !== baseCommit) {
+        return textResult("The base moved. Nothing changed; call merge_task again.");
+      }
+
+      yield* Effect.forEach(
+        merged,
+        ({ input, taskCommit }) => validateTaskWorktree(input, taskCommit),
+        { concurrency: 4, discard: true },
+      );
+      const mergeRef = `${MERGE_TASK_REFS_PREFIX}/${refFragment(merged.at(-1)!.input.taskId)}`;
+      const written = yield* runGit(repositoryCwd, ["update-ref", mergeRef, mergeCommit]);
+      if (written.code !== 0) {
+        return yield* failure(
+          "orchestration_error",
+          `Unable to keep the validated merge: ${commandText(written.stdout, written.stderr)}`,
+        );
+      }
+      const ids = [
+        `Base: ${baseCommit}`,
+        several
+          ? `Tasks: ${merged.map(({ input }) => input.taskId).join(", ")}`
+          : `Task: ${merged[0]!.taskCommit}`,
+        `Merge: ${mergeCommit}`,
+      ].join("\n");
+      return textResult(
+        `${
+          checkout === undefined
+            ? `The base branch ${baseBranch} is not checked out anywhere; check it out, then: git merge --ff-only ${mergeCommit}`
+            : `Validated. To apply: ${applyTo(checkout, `merge --ff-only ${mergeCommit}`)}`
+        }\n${ids}${leftOutText(leftOut)}`,
+      );
+    });
+
+  const repositoryKeyOf = (repositoryCwd: string) =>
+    gitStdout(repositoryCwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).pipe(
+      Effect.flatMap((commonGitDir) =>
+        fileSystem.realPath(commonGitDir).pipe(Effect.orElseSucceed(() => commonGitDir)),
+      ),
+    );
+
+  const mergeLocked = (
+    inputs: readonly [MergeRepositoryInput, ...MergeRepositoryInput[]],
+    callerThreadId: ThreadId,
+    leftOutBefore: ReadonlyArray<LeftOut> = [],
+    several = false,
+  ) =>
+    Effect.gen(function* () {
+      yield* assertFullAccess(callerThreadId);
+      const [first, ...others] = inputs;
+      const { repositoryCwd, baseBranch } = first;
+      const repositoryKey = yield* repositoryKeyOf(repositoryCwd);
+      const together: [MergeRepositoryInput, ...MergeRepositoryInput[]] = [first];
+      const leftOut = [...leftOutBefore];
+      for (const input of others) {
+        const sameRepository = yield* repositoryKeyOf(input.repositoryCwd).pipe(
+          Effect.map((key) => key === repositoryKey),
+          Effect.orElseSucceed(() => false),
+        );
+        if (sameRepository && input.baseBranch === baseBranch) together.push(input);
+        else {
+          leftOut.push({
+            taskId: input.taskId,
+            reason: `It goes into ${sameRepository ? `${input.baseBranch}, not ${baseBranch}` : "another repository"}. Merge it on its own.`,
+          });
+        }
+      }
+      const commitOf = (branch: string) =>
+        gitStdout(repositoryCwd, ["rev-parse", "--verify", `refs/heads/${branch}^{commit}`]).pipe(
+          Effect.orElseSucceed(() => ""),
+        );
+      const key = [
+        callerThreadId,
+        ...together.map(({ taskId }) => taskId),
+        first.message ?? "",
+      ].join("\n");
       const report = (step: string) => void doing.set(key, step);
       return yield* mergeSoon({
         key,
         // A result for commits that are no longer the newest is worth nothing.
-        version: `${yield* commitOf(input.taskBranch)} ${yield* commitOf(input.baseBranch)}`,
+        version: (yield* Effect.forEach(
+          [...together.map(({ taskBranch }) => taskBranch), baseBranch],
+          commitOf,
+        )).join(" "),
         work: Effect.suspend(() => {
           report("another merge in this repository");
           return mergeLocks.withLock(
@@ -560,7 +765,7 @@ const make = Effect.gen(function* () {
               // Modes can change while another merge holds this repository's lock.
               yield* assertFullAccess(callerThreadId);
               report("the merge itself");
-              return yield* validateMerge(input, report);
+              return yield* validateMerge(together, leftOut, several, report);
             }),
           );
         }).pipe(Effect.ensuring(Effect.sync(() => doing.delete(key)))),
@@ -573,84 +778,144 @@ const make = Effect.gen(function* () {
       });
     });
 
+  const readLead = (callerScope: McpInvocationScope) =>
+    Effect.gen(function* () {
+      const scope = yield* requireThreadScope(callerScope, "merge_task");
+      if (!scope.capabilities.has("orchestration")) {
+        return yield* failure(
+          "capability_denied",
+          "This MCP credential does not grant orchestration capabilities.",
+        );
+      }
+      const caller = yield* threadManagement
+        .getThreadRecords(scope.thread.threadId, [])
+        .pipe(Effect.mapError((error) => orchestrationError("read the calling thread", error)));
+      if (caller.thread.lineage.relationshipToParent === "subagent") {
+        return yield* failure(
+          "invalid_request",
+          "Only the lead chat that owns the task can merge it.",
+        );
+      }
+      const { projectId, worktreePath: checkout } = caller.thread;
+      return { threadId: scope.thread.threadId, projectId, checkout };
+    });
+
+  /**
+   * A base branch by the name it has now. A new chat's branch gets its real name in the background,
+   * which can be after the chat started a task from it. Git notes the rename in the branch's log.
+   */
+  const currentBranchName = (
+    repositoryCwd: string,
+    leadCheckout: string | null,
+    recorded: string,
+  ): Effect.Effect<string> =>
+    Effect.gen(function* () {
+      const known = yield* runGit(repositoryCwd, [
+        "show-ref",
+        "--verify",
+        "--quiet",
+        `refs/heads/${recorded}`,
+      ]);
+      if (known.code === 0) return recorded;
+      const head = yield* gitStdout(leadCheckout ?? repositoryCwd, ["symbolic-ref", "HEAD"]);
+      const log = yield* gitStdout(repositoryCwd, ["reflog", "show", "--format=%gs", head, "--"]);
+      return log
+        .split("\n")
+        .some((line) => line.startsWith(`Branch: renamed refs/heads/${recorded} to `))
+        ? head.replace(/^refs\/heads\//u, "")
+        : recorded;
+    }).pipe(Effect.orElseSucceed(() => recorded));
+
+  /** Where the task's work is and where it goes, or why it cannot be merged. */
+  const mergeInputFor = (
+    lead: Effect.Success<ReturnType<typeof readLead>>,
+    taskId: string,
+    message: string | undefined,
+    task: DelegateTaskDetails,
+  ): Effect.Effect<MergeRepositoryInput, OrchestratorMcpFailure> =>
+    Effect.gen(function* () {
+      const { threadId: callerThreadId, projectId: callerProjectId } = lead;
+      if (
+        task.status !== "completed" &&
+        task.status !== "failed" &&
+        task.status !== "cancelled" &&
+        task.status !== "interrupted"
+      ) {
+        return yield* failure("invalid_request", "The task is still running.");
+      }
+      if (task.worktree?.branch == null) {
+        return yield* failure("invalid_request", "The task has no worktree branch to merge.");
+      }
+      const child = yield* readTaskRuns(task.childThreadId, {
+        runIds: task.childRunId === null ? [] : [task.childRunId],
+      });
+      if (callerProjectId !== child.thread.projectId) {
+        return yield* failure(
+          "invalid_request",
+          "The task does not belong to this lead's repository.",
+        );
+      }
+      yield* assertTaskCurrentlyFinished(task.childThreadId);
+      // Follow-ups reuse the checkout created by the child's original run.
+      const preparation =
+        child.runs.find((candidate) => candidate.id === task.childRunId)?.workspacePreparation ??
+        (yield* readTaskRuns(task.childThreadId)).runs[0]?.workspacePreparation;
+      if (preparation?.type !== "worktree") {
+        return yield* failure("invalid_request", "The task was not started from a base branch.");
+      }
+      if (preparation.baseBranch === undefined) {
+        return yield* failure("invalid_request", "The task did not record its base branch.");
+      }
+      const projectOption = yield* projects
+        .getById(child.thread.projectId)
+        .pipe(Effect.mapError((error) => orchestrationError("read the project", error)));
+      if (Option.isNone(projectOption)) {
+        return yield* failure("invalid_request", "The task project no longer exists.");
+      }
+      const project = projectOption.value;
+      const repositoryCwd =
+        "sourcePath" in preparation && preparation.sourcePath !== undefined
+          ? preparation.sourcePath
+          : project.workspaceRoot;
+      return {
+        taskId,
+        taskBranch: task.worktree.branch,
+        taskWorktreePath: task.worktree.path,
+        repositoryCwd,
+        projectRoot: project.workspaceRoot,
+        baseBranch: yield* currentBranchName(repositoryCwd, lead.checkout, preparation.baseBranch),
+        ...(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu.test(preparation.baseRef)
+          ? { baseCommit: preparation.baseRef }
+          : {}),
+        message,
+        childThreadId: task.childThreadId,
+        projectId: child.thread.projectId,
+      };
+    });
+
   return MergeTaskMcpService.of({
     merge: (callerScope, input, task) =>
       Effect.gen(function* () {
-        const scope = yield* requireThreadScope(callerScope, "merge_task");
-        if (!scope.capabilities.has("orchestration")) {
-          return yield* failure(
-            "capability_denied",
-            "This MCP credential does not grant orchestration capabilities.",
+        const lead = yield* readLead(callerScope);
+        const target = yield* mergeInputFor(lead, input.taskId, input.message, task);
+        return yield* mergeLocked([target], lead.threadId);
+      }),
+    mergeSeveral: (callerScope, input, tasks) =>
+      Effect.gen(function* () {
+        const lead = yield* readLead(callerScope);
+        const leftOut: Array<LeftOut> = [];
+        const targets: Array<MergeRepositoryInput> = [];
+        for (const { taskId, task } of tasks) {
+          const target = yield* Effect.fromResult(task).pipe(
+            Effect.flatMap((details) => mergeInputFor(lead, taskId, input.message, details)),
+            Effect.result,
           );
+          if (Result.isSuccess(target)) targets.push(target.success);
+          else leftOut.push({ taskId, reason: target.failure.message });
         }
-        const caller = yield* threadManagement
-          .getThreadRecords(scope.thread.threadId, [])
-          .pipe(Effect.mapError((error) => orchestrationError("read the calling thread", error)));
-        if (caller.thread.lineage.relationshipToParent === "subagent") {
-          return yield* failure(
-            "invalid_request",
-            "Only the lead chat that owns the task can merge it.",
-          );
-        }
-        if (
-          task.status !== "completed" &&
-          task.status !== "failed" &&
-          task.status !== "cancelled" &&
-          task.status !== "interrupted"
-        ) {
-          return yield* failure("invalid_request", "The task is still running.");
-        }
-        if (task.worktree?.branch == null) {
-          return yield* failure("invalid_request", "The task has no worktree branch to merge.");
-        }
-        const child = yield* readTaskRuns(task.childThreadId, {
-          runIds: task.childRunId === null ? [] : [task.childRunId],
-        });
-        if (caller.thread.projectId !== child.thread.projectId) {
-          return yield* failure(
-            "invalid_request",
-            "The task does not belong to this lead's repository.",
-          );
-        }
-        yield* assertTaskCurrentlyFinished(task.childThreadId);
-        // Follow-ups reuse the checkout created by the child's original run.
-        const preparation =
-          child.runs.find((candidate) => candidate.id === task.childRunId)?.workspacePreparation ??
-          (yield* readTaskRuns(task.childThreadId)).runs[0]?.workspacePreparation;
-        if (preparation?.type !== "worktree") {
-          return yield* failure("invalid_request", "The task was not started from a base branch.");
-        }
-        if (preparation.baseBranch === undefined) {
-          return yield* failure("invalid_request", "The task did not record its base branch.");
-        }
-        const projectOption = yield* projects
-          .getById(child.thread.projectId)
-          .pipe(Effect.mapError((error) => orchestrationError("read the project", error)));
-        if (Option.isNone(projectOption)) {
-          return yield* failure("invalid_request", "The task project no longer exists.");
-        }
-        const project = projectOption.value;
-        const repositoryCwd =
-          "sourcePath" in preparation && preparation.sourcePath !== undefined
-            ? preparation.sourcePath
-            : project.workspaceRoot;
-        return yield* mergeLocked(
-          {
-            taskId: input.taskId,
-            taskBranch: task.worktree.branch,
-            taskWorktreePath: task.worktree.path,
-            repositoryCwd,
-            projectRoot: project.workspaceRoot,
-            baseBranch: preparation.baseBranch,
-            ...(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu.test(preparation.baseRef)
-              ? { baseCommit: preparation.baseRef }
-              : {}),
-            message: input.message,
-            childThreadId: task.childThreadId,
-            projectId: child.thread.projectId,
-          },
-          scope.thread.threadId,
-        );
+        const [first, ...others] = targets;
+        if (first === undefined) return nothingToApply(leftOut);
+        return yield* mergeLocked([first, ...others], lead.threadId, leftOut, true);
       }),
   });
 });

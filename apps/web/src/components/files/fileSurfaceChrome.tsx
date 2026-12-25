@@ -1,3 +1,4 @@
+import { noPreviewText } from "@t3tools/client-runtime/file-save";
 import type { ReactNode } from "react";
 
 import { PanelLoading } from "~/components/ui/panel-loading";
@@ -131,6 +132,21 @@ export function FileSurfaceLoading(props: {
   return (
     <div className={cn("flex min-h-0 flex-1", props.className)}>
       <PanelLoading label={props.label ?? "Loading file…"} toolbar={false} />
+    </div>
+  );
+}
+
+/** A file only another app can show. `children` is the way to get it there. */
+export function FileSurfaceNoPreview(props: {
+  readonly name: string;
+  readonly children?: ReactNode;
+}) {
+  const { title, detail } = noPreviewText(props.name);
+  return (
+    <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1 px-6 text-center">
+      <p className="text-sm font-medium">{title}</p>
+      <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">{detail}</p>
+      {props.children ? <div className="mt-3">{props.children}</div> : null}
     </div>
   );
 }

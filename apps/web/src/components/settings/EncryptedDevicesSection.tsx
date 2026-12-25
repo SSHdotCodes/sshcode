@@ -1,3 +1,4 @@
+import { usePrivateComputers } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import {
   AuthAccessReadScope,
@@ -13,6 +14,7 @@ import {
 import * as Schema from "effect/Schema";
 import { memo, useCallback, useState } from "react";
 
+import { useKeptWhileClosing } from "~/hooks/useKeptWhileClosing";
 import type { EnvironmentPresentation } from "~/state/environments";
 import { useEnvironmentQuery } from "~/state/query";
 import { serverEnvironment } from "~/state/server";
@@ -98,7 +100,10 @@ export function EncryptedDevicesSections({
   readonly primaryEnvironment: EncryptedDevicesEnvironment | null;
   readonly savedEnvironments: ReadonlyArray<EncryptedDevicesEnvironment>;
 }) {
-  const environments = [...(primaryEnvironment ? [primaryEnvironment] : []), ...savedEnvironments];
+  const environments = usePrivateComputers([
+    ...(primaryEnvironment ? [primaryEnvironment] : []),
+    ...savedEnvironments,
+  ]);
   return environments
     .filter((environment) => environment.connection.phase === "connected")
     .map((environment) => (
@@ -126,6 +131,10 @@ function EncryptedDevicesSection({
     reportFailure: false,
   });
   const [pendingRemoveDevice, setPendingRemoveDevice] = useState<E2eDeviceRecord | null>(null);
+  const pendingRemoveLabel = useKeptWhileClosing(
+    pendingRemoveDevice !== null,
+    pendingRemoveDevice?.label,
+  );
   const [removingDeviceId, setRemovingDeviceId] = useState<string | null>(null);
 
   const lacksAccess = !canReadAccess || isAuthorizationFailure(e2eDevicesQuery.failure);
@@ -198,9 +207,7 @@ function EncryptedDevicesSection({
       >
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>
-              {pendingRemoveDevice ? `Remove ${pendingRemoveDevice.label}?` : ""}
-            </AlertDialogTitle>
+            <AlertDialogTitle>Remove {pendingRemoveLabel}?</AlertDialogTitle>
             <AlertDialogDescription>{REMOVE_CONFIRM_DESCRIPTION}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

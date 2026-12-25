@@ -24,6 +24,7 @@ import {
   type PreviewAutomationSetColorSchemeResult,
   type PreviewAutomationSnapshot,
   type PreviewAutomationStatus,
+  type PreviewAutomationTabTargetInput,
   type PreviewTabId,
 } from "@t3tools/contracts";
 
@@ -50,6 +51,7 @@ import {
 import { captureCallerSteer, raceWithSteer, STEER_NOTICE } from "../../McpSteerWait.ts";
 import * as PreviewAutomationBroker from "../../PreviewAutomationBroker.ts";
 import * as BrowserObservations from "../../../preview/BrowserObservations.ts";
+import * as AnswerSoon from "../../../utils/answerSoon.ts";
 import { PreviewSnapshotToolkit, PreviewStandardToolkit, PreviewToolkit } from "./tools.ts";
 
 /**
@@ -133,7 +135,8 @@ const resolvePreviewAccess = (
 const normalizeStatusPageUrl = (url: string | null | undefined): string | undefined =>
   url && /^https?:\/\//i.test(url) && url.length <= 4096 ? url : undefined;
 
-const readPageUrl = Effect.fn("PreviewToolkit.readPageUrl")(function* (
+/** Where the tab is now, and the dialog that holds its page, if one is open. */
+const readPage = Effect.fn("PreviewToolkit.readPage")(function* (
   scope: McpInvocationContext.McpThreadInvocationScope,
   restrictedCaller: boolean,
   tabId?: PreviewTabId,
@@ -154,7 +157,11 @@ const readPageUrl = Effect.fn("PreviewToolkit.readPageUrl")(function* (
     restrictedCaller && isPreviewStatusResult(rawPage)
       ? sanitizeRestrictedStatus(rawPage)
       : rawPage;
-  return normalizeStatusPageUrl(page?.url);
+  const url = normalizeStatusPageUrl(page?.url);
+  return {
+    ...(url === undefined ? {} : { url }),
+    ...(page?.dialog ? { dialog: page.dialog } : {}),
+  };
 });
 
 const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
@@ -226,7 +233,7 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
     (operation !== "evaluate" && typeof result === "object" && result !== null
       ? (result as { tabId?: PreviewTabId }).tabId
       : undefined) ?? targetTabId;
-  const url = yield* readPageUrl(scope, restrictedCaller, statusTabId);
+  const { url } = yield* readPage(scope, restrictedCaller, statusTabId);
   return {
     result,
     ...(url === undefined ? {} : { url }),
@@ -429,27 +436,78 @@ const handlers = {
     ),
   ),
   preview_wait_for: McpToolAccess.readsAsCaller(waitForPreview),
-  preview_recording_start: McpToolAccess.actsAsCaller((input, caller) =>
-    invokeTargeted<PreviewAutomationRecordingStatus>("recordingStart", input ?? {}, undefined, {
-      caller,
-    }),
-  ),
-  preview_recording_stop: McpToolAccess.actsAsCaller((input, caller) =>
-    Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
-      const { tabId, ...operationInput } = input;
-      const response = yield* invoke<unknown>(
-        "recordingStop",
-        { ...operationInput, transferToEnvironment: true },
-        PREVIEW_RECORDING_STOP_TIMEOUT_MS,
-        tabId,
-        { caller },
-      );
-      const artifact = yield* claimPreviewRecording(scope.thread.threadId, response.result);
-      return { ...artifact, ...(response.url === undefined ? {} : { url: response.url }) };
-    }),
-  ),
-} satisfies McpToolAccess.Handlers<typeof PreviewToolkit.tools>;
+} satisfies Omit<
+  McpToolAccess.Handlers<typeof PreviewToolkit.tools>,
+  "preview_recording_start" | "preview_recording_stop"
+>;
+
+type RecordingStopResult = PreviewAutomationRecordingArtifact & { readonly url?: string };
+type RecordingStopError =
+  | Effect.Error<ReturnType<typeof invoke>>
+  | Effect.Error<ReturnType<typeof claimPreviewRecording>>;
+
+/** Saving a long recording can take two minutes, which no caller waits for. */
+const makeRecordingHandlers = Effect.gen(function* () {
+  // A recording nobody waited for is on disk, so the next call still gets it.
+  const stopSoon = yield* AnswerSoon.make<RecordingStopResult, RecordingStopError>({
+    keep: () => true,
+    keepFor: "10 minutes",
+  });
+  // Recordings started per tab: a stop of a newer one never gets the older one's file.
+  const starts = new Map<string, number>();
+  const keyOf = (threadId: ThreadId, tabId: string | undefined) => `${threadId}\n${tabId ?? ""}`;
+  const countStart = (key: string) => starts.set(key, (starts.get(key) ?? 0) + 1);
+  return {
+    preview_recording_start: McpToolAccess.actsAsCaller(
+      (input: PreviewAutomationTabTargetInput | undefined, caller) =>
+        Effect.gen(function* () {
+          const { threadId } = (yield* McpInvocationContext.requireThreadMcpCapability("preview"))
+            .thread;
+          const status = yield* invokeTargeted<PreviewAutomationRecordingStatus>(
+            "recordingStart",
+            input ?? {},
+            undefined,
+            { caller },
+          );
+          countStart(keyOf(threadId, status.tabId));
+          countStart(keyOf(threadId, undefined));
+          return status;
+        }),
+    ),
+    preview_recording_stop: McpToolAccess.actsAsCaller(
+      (input: PreviewAutomationTabTargetInput, caller) =>
+        Effect.gen(function* () {
+          const { threadId } = (yield* McpInvocationContext.requireThreadMcpCapability("preview"))
+            .thread;
+          const { tabId, ...operationInput } = input;
+          const key = keyOf(threadId, tabId);
+          return yield* stopSoon({
+            key,
+            version: String(starts.get(key) ?? 0),
+            work: Effect.gen(function* () {
+              const response = yield* invoke<unknown>(
+                "recordingStop",
+                { ...operationInput, transferToEnvironment: true },
+                PREVIEW_RECORDING_STOP_TIMEOUT_MS,
+                tabId,
+                { caller },
+              );
+              const artifact = yield* claimPreviewRecording(threadId, response.result);
+              return { ...artifact, ...(response.url === undefined ? {} : { url: response.url }) };
+            }),
+            still: () =>
+              Effect.fail(
+                new OrchestratorMcpFailure({
+                  code: "orchestration_error",
+                  message:
+                    "The recording is still being saved. It goes on; call preview_recording_stop again to get it.",
+                }),
+              ),
+          });
+        }),
+    ),
+  };
+});
 
 const { preview_snapshot, ...standardHandlers } = handlers;
 
@@ -527,10 +585,10 @@ const previewActWithPageChange = (
           ),
         ),
         // The action already succeeded; if the post-action snapshot fails or times out,
-        // fall back to a lightweight status read so a navigation URL is still not lost.
+        // fall back to a lightweight status read so a navigation URL or a dialog is still not lost.
         Effect.catch(() =>
-          readPageUrl(scope, access.restricted, payload.tabId).pipe(
-            Effect.map((url) => (url === undefined ? undefined : { url })),
+          readPage(scope, access.restricted, payload.tabId).pipe(
+            Effect.map((page) => (Object.keys(page).length === 0 ? undefined : page)),
           ),
         ),
       );
@@ -544,6 +602,7 @@ export const layerStandard = McpToolAccess.toLayer(
     const observations = yield* BrowserObservations.BrowserObservations;
     return {
       ...standardHandlers,
+      ...(yield* makeRecordingHandlers),
       preview_act: previewActWithPageChange(observations),
       preview_wait_for: McpToolAccess.readsAsCaller((input) =>
         waitForPreview(input).pipe(

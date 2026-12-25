@@ -1,0 +1,556 @@
+// @vitest-environment jsdom
+
+import {
+  EnvironmentId,
+  ProjectId,
+  SourceControlProviderKind,
+  type PullRequestDetailView,
+  type PullRequestDiffResult,
+  type PullRequestRef,
+  type PullRequestReviewThread,
+} from "@t3tools/contracts";
+import type { CodeViewDiffItem } from "@pierre/diffs/react";
+import { act, cloneElement, useEffect, type ReactElement, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+
+/** The host: its answer per page, and what a page read again gives once the host has answered. */
+const host = vi.hoisted(() => ({
+  pages: new Map<string | null, { data: unknown; error: string | null; isPending: boolean }>(),
+  asked: [] as Array<string | null>,
+  /** The commit that a file ticked now is ticked at. */
+  tickedAt: undefined as string | undefined,
+  /** Says that a tick was refused. */
+  revert: (_files: Array<{ path: string; viewed: boolean }>) => {},
+  redraw: () => {},
+}));
+vi.mock("~/state/query", () => ({
+  useEnvironmentQuery: (cursor: string | null) => {
+    const page = host.pages.get(cursor) ?? { data: null, error: null, isPending: true };
+    return { ...page, isSuccess: page.data !== null, refresh: refreshOf(cursor) };
+  },
+}));
+const refreshes = new Map<string | null, () => void>();
+function refreshOf(cursor: string | null) {
+  let refresh = refreshes.get(cursor);
+  if (refresh === undefined) {
+    refresh = () => {
+      host.asked.push(cursor);
+      host.pages.set(cursor, {
+        data: host.pages.get(cursor)?.data ?? null,
+        error: null,
+        isPending: true,
+      });
+      host.redraw();
+    };
+    refreshes.set(cursor, refresh);
+  }
+  return refresh;
+}
+vi.mock("~/state/pullRequests", () => ({
+  pullRequestEnvironment: {
+    diff: ({ input }: { input: { cursor?: string } }) => input.cursor ?? null,
+  },
+}));
+vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
+vi.mock("./usePullRequestFilesViewed", () => {
+  const view = {
+    enabled: false,
+    refresh: () => {},
+    setViewed: () => {},
+    isViewed: () => false,
+    isStale: () => false,
+  };
+  return {
+    usePullRequestFilesViewed: (options: { headSha?: string; onReverted: typeof host.revert }) => {
+      host.tickedAt = options.headSha;
+      host.revert = options.onReverted;
+      return view;
+    },
+  };
+});
+vi.mock("../diffs/DiffFileTree", () => ({ DiffFileTree: () => null }));
+vi.mock("../ui/tooltip", () => ({
+  Tooltip: ({ children }: { children: ReactNode }) => children,
+  TooltipTrigger: (props: { children?: ReactNode; render?: ReactElement }) =>
+    props.render ? cloneElement(props.render, {}, props.children) : (props.children ?? null),
+  TooltipPopup: () => null,
+}));
+interface ViewerInstance {
+  readonly getHeight: () => number;
+  readonly getScrollHeight: () => number;
+}
+/** What the viewer on screen was scrolled to; each file in it is 1,000 px high. */
+const scrolled: number[] = [];
+let instance: ViewerInstance;
+interface ViewerProps {
+  readonly viewerRef: (handle: object | null) => void;
+  readonly onScroll: (scrollTop: number, source: object) => void;
+  readonly items: ReadonlyArray<CodeViewDiffItem<unknown>>;
+  readonly options: {
+    readonly enableGutterUtility: boolean;
+    readonly onPostRender: () => void;
+    readonly onGutterUtilityClick: (range: object, context: object) => void;
+  };
+  readonly renderAnnotation: (annotation: object, item: object) => ReactNode;
+  readonly renderCodeViewFooter: () => ReactNode;
+  readonly renderHeaderPrefix: (item: object) => ReactNode;
+}
+let viewer: ViewerProps;
+vi.mock("../diffs/StyledDiffCodeView", () => ({
+  StyledDiffCodeView: (props: ViewerProps) => {
+    viewer = props;
+    const { viewerRef } = props;
+    useEffect(() => {
+      instance = { getHeight: () => 500, getScrollHeight: () => viewer.items.length * 1_000 };
+      const own = instance;
+      viewerRef({
+        getInstance: () => own,
+        scrollTo: ({ position }: { position: number }) => scrolled.push(position),
+      });
+      return () => viewerRef(null);
+    }, [viewerRef]);
+    return (
+      <div data-viewer>
+        {props.items.map((item) => (
+          <section key={item.id} data-file={item.fileDiff.name} data-folded={item.collapsed}>
+            {props.renderHeaderPrefix(item)}
+            {item.annotations?.map((annotation) => (
+              <div
+                key={`${annotation.side}:${annotation.lineNumber}`}
+                data-line={annotation.lineNumber}
+              >
+                {props.renderAnnotation(annotation, item)}
+              </div>
+            ))}
+          </section>
+        ))}
+        {props.renderCodeViewFooter()}
+      </div>
+    );
+  },
+}));
+
+import PullRequestCodeTab from "./PullRequestCodeTab";
+import { pullRequestReviewKey, usePullRequestReviewStore } from "./pullRequestReviewStore";
+
+const reference: PullRequestRef = {
+  projectId: ProjectId.make("project"),
+  repository: "owner/repo",
+  number: 1,
+};
+const detail = {
+  ...reference,
+  provider: SourceControlProviderKind.make("github"),
+  headSha: "first",
+  updatedAt: "2026-09-01T00:00:00Z",
+  reviewThreads: [],
+  commits: [],
+  viewer: "me",
+  capabilities: {
+    edit: { changeRequest: true, comment: true },
+    review: { inlineComment: true, reply: true, resolve: false, verdicts: [] },
+  },
+  viewerPermissions: { comment: true, resolve: false },
+} as unknown as PullRequestDetailView;
+
+const conversation: PullRequestReviewThread = {
+  id: "thread",
+  path: "a.ts",
+  side: "right",
+  line: 2,
+  isResolved: false,
+  isOutdated: false,
+  comments: [
+    {
+      id: "remark",
+      author: { login: "me", name: null, avatarUrl: null },
+      body: "Old words",
+      createdAt: "2026-09-01T00:00:00Z",
+      url: null,
+      canEdit: true,
+    } as unknown as PullRequestReviewThread["comments"][number],
+  ],
+};
+
+/** A rebase writes all its commits in the same second. */
+const rebased = ["first", "second", "third"].map((oid) => ({
+  oid,
+  messageHeadline: oid,
+  committedDate: "2026-09-01T00:00:00Z",
+}));
+
+const patch = (path: string, line: number, text: string) =>
+  [
+    `diff --git a/${path} b/${path}`,
+    `--- a/${path}`,
+    `+++ b/${path}`,
+    `@@ -${line},1 +${line},2 @@`,
+    " kept",
+    `+${text}`,
+    "",
+  ].join("\n");
+function answer(cursor: string | null, patchText: string, nextCursor: string | null = null) {
+  const data: PullRequestDiffResult = { patch: patchText, truncated: false, nextCursor };
+  host.pages.set(cursor, { data, error: null, isPending: false });
+}
+
+let root: Root;
+let container: HTMLDivElement;
+let head = "first";
+let commit: string | null = null;
+let refreshToken = 0;
+let sentinels: Array<() => void> = [];
+/** Draws the tab over what the host has now. */
+host.redraw = () =>
+  root.render(
+    <PullRequestCodeTab
+      scrollerRef={noop}
+      environmentId={environmentId}
+      reference={reference}
+      detail={detailAt(head)}
+      selectedCommitOid={commit}
+      onSelectedCommitChange={noop}
+      onPlaceRestored={restored}
+      onRefresh={noop}
+      refreshToken={refreshToken}
+    />,
+  );
+/** Another one for each test, as the tab remembers what was left open in a diff. */
+let environmentId = EnvironmentId.make("computer");
+let computers = 0;
+const noop = () => {};
+const restored = vi.fn();
+const details = new Map<string, PullRequestDetailView>();
+function detailAt(headSha: string) {
+  if (!details.has(headSha)) {
+    const reviewThreads = headSha === "with a conversation" ? [conversation] : [];
+    const commits = headSha === "rebased" ? rebased : [];
+    details.set(headSha, { ...detail, headSha, reviewThreads, commits });
+  }
+  return details.get(headSha)!;
+}
+const draw = () => act(async () => host.redraw());
+const files = () =>
+  [...container.querySelectorAll("[data-file]")].map((file) => file.getAttribute("data-file"));
+const box = () => container.querySelector("textarea");
+const press = (label: string) =>
+  act(async () => {
+    [...container.querySelectorAll("button")]
+      .find((button) => button.textContent === label)!
+      .click();
+  });
+const type = (text: string) =>
+  act(async () => {
+    const area = box()!;
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(area, text);
+    area.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+const commentOn = (path: string, line: number) =>
+  act(async () => {
+    const item = viewer.items.find((candidate) => candidate.fileDiff.name === path)!;
+    viewer.options.onGutterUtilityClick({ start: line, end: line, side: "additions" }, { item });
+  });
+/** Brings the next page in, as reaching the end of the files does. */
+const readOn = () => act(async () => sentinels.at(-1)!());
+
+beforeEach(async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  sentinels = [];
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      constructor(seen: (entries: Array<{ isIntersecting: boolean }>) => void) {
+        sentinels.push(() => seen([{ isIntersecting: true }]));
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  host.pages.clear();
+  host.asked.length = 0;
+  scrolled.length = 0;
+  restored.mockClear();
+  head = "first";
+  commit = null;
+  environmentId = EnvironmentId.make(`computer ${++computers}`);
+  refreshToken = 0;
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  answer(null, patch("a.ts", 1, "one"), "2");
+  answer("2", patch("b.ts", 1, "two"), "3");
+  answer("3", patch("c.ts", 1, "three"));
+  await draw();
+  await readOn();
+  await readOn();
+  expect(files()).toEqual(["a.ts", "b.ts", "c.ts"]);
+});
+afterEach(async () => {
+  await act(async () => root.unmount());
+  container.remove();
+  usePullRequestReviewStore.setState({ drafts: {}, summaries: {} });
+  localStorage.clear();
+  vi.unstubAllGlobals();
+});
+
+it("keeps the diff on screen while it is read again, and when that fails", async () => {
+  const viewed = container.querySelector("[data-viewer]");
+  refreshToken = 1;
+  await draw();
+  expect(host.asked).toEqual([null]);
+  expect(files()).toEqual(["a.ts", "b.ts", "c.ts"]);
+
+  host.pages.set(null, { ...host.pages.get(null)!, error: "Rate limited", isPending: false });
+  await draw();
+  expect(files()).toEqual(["a.ts", "b.ts", "c.ts"]);
+
+  refreshToken = 2;
+  await draw();
+  answer(null, patch("a.ts", 1, "one"), "2");
+  await draw();
+  expect(files()).toEqual(["a.ts", "b.ts", "c.ts"]);
+  expect(container.querySelector("[data-viewer]")).toBe(viewed);
+  // Nobody pushed, so the pages after the first are not asked for again.
+  expect(host.asked).toEqual([null, null]);
+});
+
+it("finds what a push changed on a later page only", async () => {
+  head = "second";
+  refreshToken = 1;
+  await draw();
+  answer(null, patch("a.ts", 1, "one"), "2");
+  await draw();
+  expect(host.asked).toEqual([null, "2"]);
+  expect(files()).toEqual(["a.ts", "b.ts", "c.ts"]);
+  answer("2", patch("new.ts", 1, "pushed"), "3");
+  await draw();
+  expect(files()).toEqual(["a.ts", "new.ts"]);
+});
+
+it("keeps a file unfolded when a push changes it", async () => {
+  const folded = () => container.querySelector("[data-file='a.ts']")?.getAttribute("data-folded");
+  expect(folded()).toBe("true");
+  await act(async () =>
+    container.querySelector<HTMLElement>("[data-file='a.ts'] [aria-label='Expand diff']")!.click(),
+  );
+  refreshToken = 1;
+  await draw();
+  answer(null, patch("a.ts", 1, "pushed"), "2");
+  await draw();
+  expect(folded()).toBe("false");
+});
+
+it("keeps a comment being written when a push changes its file", async () => {
+  await commentOn("a.ts", 2);
+  await type("Why not two?");
+  expect(viewer.options.enableGutterUtility).toBe(false);
+
+  head = "second";
+  refreshToken = 1;
+  await draw();
+  answer(null, patch("a.ts", 40, "moved"), "2");
+  await draw();
+  expect(box()?.value).toBe("Why not two?");
+
+  await press("Add to review");
+  expect(box()).toBeNull();
+  // It still says which commit its line belongs to, as the line is another one now.
+  expect(usePullRequestReviewStore.getState().drafts[pullRequestReviewKey(reference)]).toEqual([
+    expect.objectContaining({ body: "Why not two?", path: "a.ts", headSha: "first" }),
+  ]);
+  await commentOn("a.ts", 41);
+  expect(box()?.value).toBe("");
+});
+
+it.each(["another tab of the panel", "one of its commits"])(
+  "still has the open comment box and the unfolded file after a look at %s",
+  async (place) => {
+    const folded = () => container.querySelector('[data-file="b.ts"]')?.getAttribute("data-folded");
+    await commentOn("a.ts", 2);
+    await type("Why not two?");
+    await act(async () =>
+      container
+        .querySelector<HTMLElement>('[data-file="b.ts"] [aria-label="Expand diff"]')!
+        .click(),
+    );
+    expect(folded()).toBe("false");
+
+    if (place === "one of its commits") {
+      commit = "abc";
+      await draw();
+      expect(box()).toBeNull();
+      await readOn();
+      expect(folded()).toBe("true");
+      commit = null;
+    } else {
+      await act(async () => root.unmount());
+      root = createRoot(container);
+    }
+    await draw();
+    await readOn();
+    expect(box()?.value).toBe("Why not two?");
+    expect(folded()).toBe("false");
+
+    // Once it is sent, coming back opens nothing.
+    await press("Add to review");
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await draw();
+    expect(box()).toBeNull();
+  },
+);
+
+it("names the commit of the diff on screen when the page already knows a newer one", async () => {
+  head = "second";
+  refreshToken = 1;
+  await draw();
+  // The host has not answered yet, so these are still the lines of the first commit.
+  expect(files()).toEqual(["a.ts", "b.ts", "c.ts"]);
+  await commentOn("a.ts", 2);
+  await type("Why not two?");
+  await press("Add to review");
+  expect(usePullRequestReviewStore.getState().drafts[pullRequestReviewKey(reference)]).toEqual([
+    expect.objectContaining({ body: "Why not two?", headSha: "first" }),
+  ]);
+  expect(host.tickedAt).toBe("first");
+  // Its card stands on the line it was written on until the new lines are here.
+  const moved = "written before the last push";
+  expect(container.textContent).not.toContain(moved);
+  answer(null, patch("a.ts", 1, "pushed"), "2");
+  await draw();
+  expect(container.textContent).toContain(moved);
+  expect(host.tickedAt).toBe("second");
+});
+
+it("names the new commit also when the page learns of it after the diff did", async () => {
+  // The list saw the push first, so the diff is read again before the page has the new commit.
+  refreshToken = 1;
+  await draw();
+  answer(null, patch("a.ts", 1, "pushed"));
+  await draw();
+  expect(files()).toEqual(["a.ts"]);
+  head = "second";
+  await draw();
+  expect(host.asked).toEqual([null, null]);
+  answer(null, patch("a.ts", 1, "pushed"));
+  await draw();
+
+  await commentOn("a.ts", 2);
+  await type("Why not two?");
+  await press("Add to review");
+  expect(usePullRequestReviewStore.getState().drafts[pullRequestReviewKey(reference)]).toEqual([
+    expect.objectContaining({ body: "Why not two?", headSha: "second" }),
+  ]);
+  expect(host.tickedAt).toBe("second");
+  expect(host.asked).toEqual([null, null]);
+});
+
+it("keeps a comment being written when whitespace changes are hidden or shown", async () => {
+  await commentOn("a.ts", 2);
+  await type("Why not two?");
+  const hide = () => container.querySelector<HTMLElement>('[aria-label*="whitespace changes"]')!;
+  await act(async () => hide().click());
+  expect(box()?.value).toBe("Why not two?");
+  await act(async () => hide().click());
+  expect(box()?.value).toBe("Why not two?");
+});
+
+it("unfolds a file again whose tick was refused", async () => {
+  const isFolded = () => container.querySelector('[data-file="a.ts"]')!.getAttribute("data-folded");
+  const fold = () =>
+    act(async () => container.querySelector<HTMLElement>('[data-file="a.ts"] button')!.click());
+  await fold();
+  expect(isFolded()).toBe("false");
+  // As ticking it does.
+  await fold();
+  expect(isFolded()).toBe("true");
+  await act(async () => host.revert([{ path: "a.ts", viewed: true }]));
+  expect(isFolded()).toBe("false");
+});
+
+it("offers the lines again when the file of a comment left the diff", async () => {
+  await commentOn("a.ts", 2);
+  refreshToken = 1;
+  await draw();
+  answer(null, patch("other.ts", 1, "one"));
+  await draw();
+  expect(files()).toEqual(["other.ts"]);
+  expect(viewer.options.enableGutterUtility).toBe(true);
+});
+
+/** A frame later, which is when a new box has taken the cursor. */
+const frame = () =>
+  act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+
+it.each(["comment", "reply", "edit"])(
+  "leaves the cursor in the message box when the diff draws a half-written %s again",
+  async (kind) => {
+    if (kind === "comment") await commentOn("a.ts", 2);
+    else {
+      head = "with a conversation";
+      await draw();
+      if (kind === "reply") await press("Reply");
+      else
+        await act(async () =>
+          container.querySelector<HTMLElement>('[aria-label="Edit comment"]')!.click(),
+        );
+    }
+    await frame();
+    expect(document.activeElement).toBe(box());
+    await type("Half a sen");
+
+    const pushed = async (text: string) => {
+      refreshToken += 1;
+      await draw();
+      answer(null, patch("a.ts", 1, text), "2");
+      await draw();
+      await frame();
+    };
+    // Its own cursor comes back to it.
+    await pushed("pushed");
+    expect(box()?.value).toBe("Half a sen");
+    expect(document.activeElement).toBe(box());
+
+    const message = document.body.appendChild(document.createElement("textarea"));
+    message.focus();
+    await pushed("pushed again");
+    expect(box()?.value).toBe("Half a sen");
+    expect(document.activeElement).toBe(message);
+    message.remove();
+  },
+);
+
+it("lists the last commit of a rebase first", async () => {
+  head = "rebased";
+  await draw();
+  await act(async () =>
+    container.querySelector<HTMLElement>('[aria-label="Diff scope: All commits"]')!.click(),
+  );
+  const names = [...document.querySelectorAll('[role="menuitemradio"]')].map((item) =>
+    item.textContent?.replace(/(.+)\1$/u, "$1"),
+  );
+  expect(names).toEqual(["All commits", "third", "second", "first"]);
+});
+
+it("comes back to where its code was left, also when that is on a later page", async () => {
+  const reopen = async () => {
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await draw();
+  };
+  await act(async () => viewer.onScroll(2_300, instance));
+  await reopen();
+  // The pages the reader had loaded come in by themselves until the place is there.
+  expect(files()).toEqual(["a.ts", "b.ts", "c.ts"]);
+  // 32 px of sticky file header are the viewer's own.
+  expect(scrolled).toEqual([2_332]);
+  // The page is told, as its header folds under the reader otherwise and moves the code.
+  expect(restored).toHaveBeenCalledOnce();
+
+  // Folding every file leaves no place to come back to.
+  await act(async () => container.querySelector<HTMLElement>("[aria-label$='all files']")!.click());
+  scrolled.length = 0;
+  await reopen();
+  expect(scrolled).toEqual([]);
+});

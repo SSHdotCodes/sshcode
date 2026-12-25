@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { normalizeAttachmentRelativePath, resolveAttachmentRelativePath } from "./attachmentPaths.ts";
+import {
+  normalizeAttachmentRelativePath,
+  resolveAttachmentRelativePath,
+} from "./attachmentPaths.ts";
 
 describe("normalizeAttachmentRelativePath", () => {
   it("normalizes a simple relative path", () => {

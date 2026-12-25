@@ -42,6 +42,18 @@ export function invalidateVcsRefs(
   }));
 }
 
+const gitChangesByFolder = Atom.family((key: string) =>
+  Atom.make(0).pipe(Atom.keepAlive, Atom.withLabel(`environment-data:vcs:git-changes:${key}`)),
+);
+
+/**
+ * Counts this app's commits, pulls and branch switches in a folder. No agent turn reports those,
+ * so whatever shows the folder's files or changes reads them again when this moves.
+ */
+export function vcsGitChangesAtom(target: CachedVcsRefsInvalidationTarget) {
+  return gitChangesByFolder(JSON.stringify([target.environmentId, target.cwd]));
+}
+
 export function withVcsRefsPersistenceLock<A, E, R>(
   environmentId: EnvironmentId,
   effect: Effect.Effect<A, E, R>,
@@ -81,3 +93,12 @@ export const invalidateCachedVcsRefs = Effect.fn("VcsRefsState.invalidateCached"
     }),
   );
 });
+
+/** For Git actions that can change a folder's files or commits, once they are over. */
+export const invalidateVcsRefsAndFiles = (
+  registry: AtomRegistry.AtomRegistry,
+  target: CachedVcsRefsInvalidationTarget,
+) =>
+  Effect.sync(() => registry.update(vcsGitChangesAtom(target), (count) => count + 1)).pipe(
+    Effect.andThen(invalidateCachedVcsRefs(registry, target)),
+  );

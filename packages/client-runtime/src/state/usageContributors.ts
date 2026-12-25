@@ -5,7 +5,6 @@ import {
   sessionGrantsScope,
   isHelperThreadId,
   ProviderInstanceId,
-  type ServerProviderUsageLimits,
   type ServerProviderUsageWindow,
   type ThreadId,
   usagePlanWeight,
@@ -16,16 +15,20 @@ import { formatPercent, formatTokens } from "@t3tools/shared/usageFormat";
 import {
   bankedResetTip,
   headlineWindows,
+  limitPeriodKey,
   usageWindowForecast,
 } from "@t3tools/shared/usageLimitForecast";
 import { chatAccountTipState, runningChatAccountTip } from "../planTip.ts";
+import { namedReset } from "../providerHealth.ts";
 import {
+  currentAccountWeek,
   formatReadTime,
   isUsageWindowAlmostOut,
   isUsageWindowLimited,
   remainingPercent,
   remainingPercentLabel,
   type LimitAccount,
+  weeklyWindowStart,
 } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
@@ -52,35 +55,6 @@ interface PlanQuery {
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
 
-/** The account-wide weekly window running now and its start. A model-specific
- * reset is not an account-wide period. */
-function currentWeek(limits: ServerProviderUsageLimits, now: number) {
-  for (const window of limits.windows) {
-    if (
-      window.kind !== "weekly" ||
-      !window.resetsAt ||
-      window.modelIds ||
-      window.providerIds ||
-      window.informational
-    )
-      continue;
-    const end = Date.parse(window.resetsAt);
-    const start = windowStart(window);
-    if (start !== undefined && start <= now && end > now && now - start < 32 * DAY)
-      return { window, start };
-  }
-  return undefined;
-}
-
-/** When this counter last started from zero: its reset, or a restart since. */
-function windowStart(window: ServerProviderUsageWindow): number | undefined {
-  const start =
-    Date.parse(window.resetsAt ?? "") - (window.windowDurationMins ?? 7 * 24 * 60) * MINUTE;
-  if (!Number.isFinite(start)) return undefined;
-  const restarted = Date.parse(window.restartedAt ?? "");
-  return restarted > start ? restarted : start;
-}
-
 type PlanAccount = Pick<LimitAccount, "sourceKeys" | "environments" | "limits" | "asOf">;
 
 function planSources(account: PlanAccount): PlanSource[] {
@@ -99,12 +73,30 @@ function planSources(account: PlanAccount): PlanSource[] {
 
 const isoTime = (at: number) => DateTime.formatIso(DateTime.makeUnsafe(at));
 
+const periodStarts = new Map<string, string>();
+
+/**
+ * When a limit's current period began, for its query. Readings name a reset up to seconds apart,
+ * and each would be another query that starts at "Loading…", so a period keeps its first answer.
+ */
+function periodStart(
+  sources: readonly PlanSource[],
+  window: ServerProviderUsageWindow,
+  start: number,
+): string {
+  const key = JSON.stringify([sources, limitPeriodKey(window), window.restartedAt]);
+  const since = periodStarts.get(key) ?? isoTime(start);
+  periodStarts.set(key, since);
+  return since;
+}
+
 /** Use the trailing week when the provider only exposes short or model-specific limits. */
 export function planActivityKey(account: PlanAccount, now: number): string | null {
   const sources = planSources(account);
   if (!sources.length) return null;
-  const week = account.asOf === undefined ? currentWeek(account.limits, now) : undefined;
-  const since = week ? isoTime(week.start) : null;
+  const week =
+    account.asOf === undefined ? currentAccountWeek(account.limits.windows, now) : undefined;
+  const since = week ? periodStart(sources, week.window, week.start) : null;
   return JSON.stringify({ since, sources } satisfies PlanQuery);
 }
 
@@ -126,17 +118,21 @@ export function planWorkScopes(account: PlanAccount, now: number): readonly Plan
   if (!sources.length) return [];
   const key = (query: Omit<PlanQuery, "sources">) => JSON.stringify({ ...query, sources });
   if (account.asOf === undefined) {
-    const week = currentWeek(account.limits, now);
-    if (week)
-      return [{ key: key({ since: isoTime(week.start) }), label: null, window: week.window }];
+    const week = currentAccountWeek(account.limits.windows, now);
+    if (week) {
+      const since = periodStart(sources, week.window, week.start);
+      return [{ key: key({ since }), label: null, window: week.window }];
+    }
     const families = account.limits.windows.flatMap((window) => {
-      const start = windowStart(window);
+      const start = weeklyWindowStart(window);
       const { modelIds } = window;
       if (window.kind !== "weekly" || window.informational || !modelIds?.length) return [];
       if (start === undefined || start > now || Date.parse(window.resetsAt!) <= now) return [];
       if (window.usedPercent === 0) return [];
       const label = window.label.replace(/\s*[·•–-]\s*weekly$|^weekly\s*[·•–-]\s*/i, "");
-      return [{ key: key({ since: isoTime(start), modelIds }), label, window }];
+      return [
+        { key: key({ since: periodStart(sources, window, start), modelIds }), label, window },
+      ];
     });
     if (families.length)
       return families.sort((a, b) => b.window.usedPercent - a.window.usedPercent);
@@ -245,8 +241,13 @@ const resetClock = new Intl.DateTimeFormat("en-US", {
 const resetDate = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
 
 function resetMoment(at: number, now: number) {
-  if (at - now > 7 * DAY) return resetDate.format(at);
-  return resetClock.format(at).replace(",", "").replace(/\s+/g, " ").replace(":00 ", " ");
+  // From six days on, a weekday could be today's.
+  if (at - now >= 6 * DAY) return resetDate.format(namedReset(at));
+  return resetClock
+    .format(namedReset(at))
+    .replace(",", "")
+    .replace(/\s+/g, " ")
+    .replace(":00 ", " ");
 }
 
 function beforeReset(ms: number) {
@@ -561,7 +562,7 @@ function planPoints(
 ): { readonly points: PlanPoints | null; readonly pace: ReadonlyMap<string, number> } {
   const none = { points: null, pace: new Map<string, number>() };
   if (!plan || since === null || !freshPlan(plan.account, plan.now)) return none;
-  const week = currentWeek(plan.account.limits, plan.now);
+  const week = currentAccountWeek(plan.account.limits.windows, plan.now);
   // Provider resets wobble by seconds; a different week is a different query.
   if (!week || !(Math.abs(week.start - Date.parse(since)) <= 10 * MINUTE)) return none;
   const { window } = week;

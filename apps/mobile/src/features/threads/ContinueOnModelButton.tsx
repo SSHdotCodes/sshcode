@@ -4,7 +4,6 @@ import { continueOnOtherPlan } from "@t3tools/client-runtime/plan-tip";
 import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
-  MessageId,
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -23,8 +22,8 @@ import {
   resolveProvidersEnabledForProject,
 } from "../../lib/modelOptions";
 import { useCoarseNow } from "../../lib/useCoarseNow";
-import { uuidv4 } from "../../lib/uuid";
 import { appAtomRegistry } from "../../state/atom-registry";
+import { sendOnce, sentMessageIds } from "../../state/sendOnce";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { threadAllowsProviderSwitch } from "../../state/thread-provider-switching";
@@ -148,22 +147,22 @@ export function ContinueOnModelButton(props: {
       selection: candidate.selection,
       interactionMode: thread.interactionMode,
     });
-    void startTurn({
-      environmentId: props.environmentId,
-      input: {
-        threadId: props.threadId,
-        continueWorkOfRunId: props.runId,
-        message: {
-          messageId: MessageId.make(uuidv4()),
-          role: "user",
-          text: "Continue.",
-          attachments: [],
+    const words = ["continue on", props.environmentId, props.runId, dispatch.modelSelection];
+    void sendOnce(words, (id) => {
+      const { commandId, messageId } = sentMessageIds(id);
+      return startTurn({
+        environmentId: props.environmentId,
+        input: {
+          commandId,
+          threadId: props.threadId,
+          continueWorkOfRunId: props.runId,
+          message: { messageId, role: "user", text: "Continue.", attachments: [] },
+          modelSelection: dispatch.modelSelection,
+          runtimeMode: thread.runtimeMode,
+          interactionMode: dispatch.interactionMode,
+          dispatchMode: "auto",
         },
-        modelSelection: dispatch.modelSelection,
-        runtimeMode: thread.runtimeMode,
-        interactionMode: dispatch.interactionMode,
-        dispatchMode: "auto",
-      },
+      });
     }).finally(() => setBusy(false));
   };
 

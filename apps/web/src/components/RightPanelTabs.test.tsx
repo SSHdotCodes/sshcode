@@ -7,6 +7,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   RightPanelTabs,
   resolvePullRequestTabLink,
+  sameNameFileFolders,
   shouldOpenDefaultBrowserProfileFromMenuClick,
   surfaceShortcutActionForKey,
   surfaceShortcutTargetsTypingContext,
@@ -166,6 +167,39 @@ describe("RightPanelTabs preview favicon", () => {
   it("hides a capture while the server session still describes another origin", () => {
     const html = renderTabs(favicon("data:image/png;base64,AAAA", "https://example.com/"));
     expect(html).not.toContain("data:image/png;base64,AAAA");
+  });
+});
+
+describe("file tabs with one name", () => {
+  const files = (...paths: string[]) =>
+    sameNameFileFolders(
+      paths.map((relativePath) => ({
+        id: `file:${relativePath}` as const,
+        kind: "file" as const,
+        relativePath,
+        revealLine: null,
+        revealRequestId: 0,
+      })),
+    );
+
+  it("are told apart by as much of the folder as it takes", () => {
+    expect([...files("src/web/index.ts", "src/server/index.ts", "README.md")]).toEqual([
+      ["file:src/web/index.ts", "web"],
+      ["file:src/server/index.ts", "server"],
+    ]);
+    expect([...files("web/src/index.ts", "server/src/index.ts", "index.ts")]).toEqual([
+      ["file:web/src/index.ts", "web/src"],
+      ["file:server/src/index.ts", "server/src"],
+    ]);
+    expect([...files("src/index.ts", "web/src/index.ts", "C:\\web\\lib\\index.ts")]).toEqual([
+      ["file:src/index.ts", "src"],
+      ["file:web/src/index.ts", "web/src"],
+      ["file:C:\\web\\lib\\index.ts", "lib"],
+    ]);
+  });
+
+  it("need no folder when every name is there once", () => {
+    expect(files("src/a.ts", "src/b.ts").size).toBe(0);
   });
 });
 

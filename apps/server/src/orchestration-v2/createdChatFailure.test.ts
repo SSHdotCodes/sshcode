@@ -26,6 +26,7 @@ import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import { createdChatFailureCommand, isFirstCreatedChatFailure } from "./createdChatFailure.ts";
+import { providerRetryCommand } from "./ProviderRetryWorker.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
 const selection = { instanceId, model: "gpt-5.1-codex" };
@@ -57,6 +58,24 @@ it("only a real first-run failure can notify the creator", () => {
   };
   assert.isTrue(isFirstCreatedChatFailure({ id, ordinal: 1, status: "failed" }, receipt));
   assert.isFalse(isFirstCreatedChatFailure({ id, ordinal: 2, status: "failed" }, receipt));
+  const retried = (status: "scheduled" | "started" | "cancelled") => ({
+    id,
+    ordinal: 1,
+    status: "failed" as const,
+    automaticProviderRetry: { attempt: 1, status, scheduledAt: null },
+  });
+  const retry = {
+    ...retried("started"),
+    id: RunId.make("retry"),
+    ordinal: 2,
+    providerRetryContinuationOfRunId: id,
+  };
+  assert.isFalse(isFirstCreatedChatFailure(retried("scheduled"), receipt));
+  assert.isTrue(isFirstCreatedChatFailure(retried("cancelled"), receipt));
+  assert.isFalse(
+    isFirstCreatedChatFailure(retried("started"), receipt, [retried("started"), retry]),
+  );
+  assert.isTrue(isFirstCreatedChatFailure(retry, receipt, [retried("started"), retry]));
   assert.isFalse(isFirstCreatedChatFailure({ id, ordinal: 1, status: "completed" }, receipt));
   assert.isFalse(isFirstCreatedChatFailure({ id, ordinal: 1, status: "cancelled" }, receipt));
   assert.isFalse(isFirstCreatedChatFailure({ id, ordinal: 1, status: "interrupted" }, receipt));
@@ -74,9 +93,9 @@ it("only a real first-run failure can notify the creator", () => {
   );
 });
 
-it.live(
-  "queues a late first-run failure behind the creator's active run exactly once",
-  () =>
+it.live.each(["first try", "automatic retry"])(
+  "queues a late failure of the %s behind the creator's active run exactly once",
+  (failsOn) =>
     Effect.gen(function* () {
       const engine = yield* Orchestrator.OrchestratorV2;
       const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -112,7 +131,7 @@ it.live(
         });
       }
       const parentRun = (yield* projections.getThreadRecords(creator, ["runs"])).runs[0]!;
-      const childRun = (yield* projections.getThreadRecords(child, ["runs"])).runs[0]!;
+      let childRun = (yield* projections.getThreadRecords(child, ["runs"])).runs[0]!;
       yield* engine.dispatch({
         type: "thread.created.record",
         commandId: CommandId.make("record:created"),
@@ -130,6 +149,51 @@ it.live(
       });
       const afterSequence = yield* engine.getThreadEventSequence(child);
       const now = yield* DateTime.now;
+      if (failsOn === "automatic retry") {
+        const { providerThreads } = yield* projections.getThreadRecords(child, ["providerThreads"]);
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("created:first-try"),
+              type: "run.updated",
+              threadId: child,
+              runId: childRun.id,
+              occurredAt: now,
+              payload: {
+                ...childRun,
+                status: "failed",
+                startedAt: now,
+                completedAt: now,
+                automaticProviderRetry: {
+                  attempt: 1,
+                  status: "scheduled",
+                  scheduledAt: DateTime.formatIso(now),
+                },
+              },
+            },
+            {
+              id: EventId.make("created:session"),
+              type: "provider-thread.updated",
+              threadId: child,
+              occurredAt: now,
+              payload: {
+                ...providerThreads[0]!,
+                status: "idle",
+                nativeThreadRef: {
+                  driver: ProviderDriverKind.make("codex"),
+                  nativeId: "native:child",
+                  strength: "strong",
+                },
+              },
+            },
+          ],
+        });
+        const failedTry = (yield* projections.getThreadRecords(child, ["runs"])).runs[0]!;
+        yield* engine.dispatch(providerRetryCommand(failedTry));
+        childRun = (yield* projections.getThreadRecords(child, ["runs"])).runs.find(
+          (run) => run.providerRetryContinuationOfRunId === failedTry.id,
+        )!;
+      }
       const failure = "Budget exhausted. Add credits or raise the spending limit.";
       yield* sink.write({
         events: [

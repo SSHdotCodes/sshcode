@@ -102,6 +102,12 @@ export function addressKeepsItsHost(httpOrWsUrl: string): boolean {
   }
 }
 
+/** Whether a route starts on this computer itself, like an SSH tunnel's: asking it costs no network. */
+export function routeIsOnThisComputer(route: ConnectionRoute): boolean {
+  const host = normalizeHostname(routeHostname(route) ?? "");
+  return isLocalLoopbackHost(host) || host.endsWith(".localhost");
+}
+
 /** Whether a route identifies its host across network changes (TLS, loopback, relay, or SSH). */
 export function routeKeepsItsHost(route: ConnectionRoute): boolean {
   if (
@@ -202,14 +208,28 @@ export function insertRoute(
     : [...routes.slice(0, index), route, ...routes.slice(index)];
 }
 
-/** Replaces the route with the same id in place, or inserts it by kind. */
+/**
+ * Replaces the route with the same id in place, or inserts it by kind. A route saved again may
+ * carry a new name for the computer, which learned routes, often listed first, take over.
+ */
 export function upsertRoute(
   routes: ReadonlyArray<ConnectionRoute>,
   route: ConnectionRoute,
 ): ReadonlyArray<ConnectionRoute> {
   const id = connectionRouteId(route.target);
   return routes.some((existing) => connectionRouteId(existing.target) === id)
-    ? routes.map((existing) => (connectionRouteId(existing.target) === id ? route : existing))
+    ? routes.map((existing) => {
+        if (connectionRouteId(existing.target) === id) return route;
+        return isLearned(existing) && existing.target._tag === "BearerConnectionTarget"
+          ? {
+              ...existing,
+              target: new BearerConnectionTarget({
+                ...existing.target,
+                label: route.target.label,
+              }),
+            }
+          : existing;
+      })
     : // Prefer a newly paired address over saved routes of its kind so the
       // next connection uses its fresh credential.
       insertRoute(routes, route, { aheadOfSameKind: true });
@@ -277,6 +297,13 @@ export function connectionRouteAddress(route: ConnectionRoute): string | null {
     return profile?._tag === "SshConnectionProfile" ? profile.target.alias : null;
   }
   return routeHttpBaseUrl(route);
+}
+
+/** The direct route a computer's form shows and edits: one the user saved, never a learned one. */
+export function editableRoute(entry: ConnectionCatalogEntry): ConnectionRoute | undefined {
+  return connectionRoutes(entry).find(
+    (route) => route.target._tag === "BearerConnectionTarget" && !isLearned(route),
+  );
 }
 
 /** Whether the environment can be reached through T3 Connect. */

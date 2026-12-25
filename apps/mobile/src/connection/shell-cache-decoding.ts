@@ -15,6 +15,7 @@ import { pendingSubagentRequestsByThread } from "@t3tools/client-runtime/state/t
 import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
 import { homeMachineSummaries } from "../lib/thread-summaries";
 import { deferPullRequests, detachPullRequests } from "@t3tools/client-runtime/state/shell";
+import { titleLook } from "@t3tools/shared/titleLook";
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
@@ -102,7 +103,11 @@ const LINEAGE_KEYS = new Set([
   "parentEnvironmentId",
   "relationshipToParent",
   "rootThreadId",
+  "reparentGeneration",
+  "teamBoard",
 ]);
+/** The look a title came with. A picture or background the user chose goes through Schema. */
+const APPEARANCE_KEYS = new Set(["titleLook"]);
 const PENDING_REQUEST_KEYS = new Set(["id", "kind", "createdAt"]);
 const LATEST_MESSAGE_KEYS = new Set(["id", "role", "text", "updatedAt"]);
 const LONG_RUNNING_WORK_KEYS = new Set([
@@ -111,6 +116,7 @@ const LONG_RUNNING_WORK_KEYS = new Set([
   "runningSubagentCount",
 ]);
 const THREAD_SHELL_KEYS = new Set([
+  "appearance",
   "createdBy",
   "creationSource",
   "id",
@@ -142,6 +148,7 @@ const THREAD_SHELL_KEYS = new Set([
   "lastError",
   "lastErrorClass",
   "usageLimitResetAt",
+  "providerRetryAt",
   "pendingRuntimeRequest",
   "latestVisibleMessage",
   "createdChatPreview",
@@ -244,6 +251,12 @@ function isValidLineage(value: unknown): boolean {
   ) {
     return false;
   }
+  if (
+    (value.reparentGeneration !== undefined && !isNonNegativeInt(value.reparentGeneration)) ||
+    (value.teamBoard !== undefined && typeof value.teamBoard !== "boolean")
+  ) {
+    return false;
+  }
   return (
     value.relationshipToParent === null ||
     value.relationshipToParent === "fork" ||
@@ -251,11 +264,17 @@ function isValidLineage(value: unknown): boolean {
   );
 }
 
+function isValidAppearance(value: unknown): boolean {
+  if (!isPlainObject(value) || !hasOnlyAllowedKeys(value, APPEARANCE_KEYS)) return false;
+  const look = value.titleLook;
+  return look === undefined || (typeof look === "string" && titleLook(look) !== null);
+}
+
 /**
  * Hydrate a canonical cached thread shell in plain JS, returning `null` when
  * rare/nested optional fields or non-canonical values require Effect Schema.
  */
-function tryFastHydrateThreadShell(raw: unknown): OrchestrationV2ThreadShell | null {
+export function tryFastHydrateThreadShell(raw: unknown): OrchestrationV2ThreadShell | null {
   if (!isPlainObject(raw) || !hasOnlyAllowedKeys(raw, THREAD_SHELL_KEYS)) return null;
   if (
     typeof raw.createdBy !== "string" ||
@@ -274,6 +293,7 @@ function tryFastHydrateThreadShell(raw: unknown): OrchestrationV2ThreadShell | n
     !isNullableTrimmedNonEmptyString(raw.branch) ||
     !isNullableTrimmedNonEmptyString(raw.worktreePath) ||
     !isValidLineage(raw.lineage) ||
+    (raw.appearance !== undefined && !isValidAppearance(raw.appearance)) ||
     raw.forkedFrom !== null ||
     !isNullableTrimmedNonEmptyString(raw.activeProviderThreadId) ||
     !isNullableTrimmedNonEmptyString(raw.latestRunId) ||
@@ -343,6 +363,7 @@ function tryFastHydrateThreadShell(raw: unknown): OrchestrationV2ThreadShell | n
     (raw.usageLimitResetAt !== undefined &&
       raw.usageLimitResetAt !== null &&
       typeof raw.usageLimitResetAt !== "string") ||
+    (raw.providerRetryAt !== undefined && typeof raw.providerRetryAt !== "string") ||
     (raw.createdChatPreview !== undefined && typeof raw.createdChatPreview !== "string") ||
     (raw.antigravityCommandQuietSince !== undefined &&
       typeof raw.antigravityCommandQuietSince !== "string") ||

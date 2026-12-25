@@ -19,6 +19,7 @@ const state = vi.hoisted(() => ({
   listeners: new Set<() => void>(),
 }));
 
+vi.mock("~/hooks/usePrivacyMode", () => import("~/test/namesShown"));
 vi.mock("../../state/session", async () => {
   const { useSyncExternalStore } = await import("react");
   const readEnvironmentScope = (environmentId: string, scope: string) =>

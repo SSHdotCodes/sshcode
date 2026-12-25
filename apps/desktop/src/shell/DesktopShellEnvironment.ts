@@ -1,5 +1,6 @@
 import { listLoginShellCandidates } from "@t3tools/shared/shell";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -254,6 +255,11 @@ const runCommandOutput = Effect.fn("desktop.shellEnvironment.runCommandOutput")(
   readonly args: ReadonlyArray<string>;
   readonly timeout: Duration.Duration;
   readonly shell?: boolean;
+  /**
+   * The answer is complete once this was printed. A program that a startup file left running keeps
+   * the output open after the shell ended, so its end alone may never come.
+   */
+  readonly lastLine?: string;
 }): Effect.fn.Return<string, never, ChildProcessSpawner.ChildProcessSpawner> {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const output = yield* Effect.scoped(
@@ -268,9 +274,20 @@ const runCommandOutput = Effect.fn("desktop.shellEnvironment.runCommandOutput")(
           forceKillAfter: PROCESS_TERMINATE_GRACE,
         }),
       );
-      return yield* Effect.all([Stream.mkString(Stream.decodeText(child.stdout)), child.exitCode], {
-        concurrency: 2,
-      });
+      const complete = yield* Deferred.make<void>();
+      let stdout = "";
+      yield* child.stdout.pipe(
+        Stream.decodeText,
+        Stream.tap((text) => {
+          stdout += text;
+          return input.lastLine !== undefined && stdout.includes(input.lastLine)
+            ? Deferred.succeed(complete, undefined)
+            : Effect.void;
+        }),
+        Stream.interruptWhen(Effect.andThen(Deferred.await(complete), child.exitCode)),
+        Stream.runDrain,
+      );
+      return [stdout, yield* child.exitCode] as const;
     }),
   ).pipe(
     Effect.mapError(
@@ -324,6 +341,7 @@ const readLoginShellEnvironment = (
         command: shell,
         args: ["-ilc", capturePosixEnvironmentCommand(names)],
         timeout: LOGIN_SHELL_TIMEOUT,
+        lastLine: endMarker(names.at(-1)!),
       }).pipe(Effect.map((output) => extractEnvironment(output, names)));
 
 const readLaunchctlPath = runCommandOutput({

@@ -45,25 +45,11 @@ const BACKGROUND_TURN_ITEM_TYPES = new Set<OrchestrationV2TurnItem["type"]>([
 ]);
 
 /**
- * True terminal run statuses (includes `rolled_back`). Retained as the
- * canonical terminal set for this module; do not widen or reuse it as the
- * background-wait gate — that gate intentionally excludes `rolled_back`.
- */
-const TERMINAL_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
-  "cancelled",
-  "completed",
-  "failed",
-  "interrupted",
-  "rolled_back",
-]);
-
-/**
  * Run statuses that allow a pending-background roster to surface.
  * Includes `waiting`: a successful turn persists as waiting until checkpoint
  * capture flips it to completed, and waiting is only set from completed.
  * Excludes `rolled_back`: the provider-thread roster is not run-tied, so a
  * rolled-back latest run must fail the gate entirely (not only item filter).
- * Built explicitly rather than spreading or deleting from TERMINAL_RUN_STATUSES.
  */
 const SETTLED_FOR_BACKGROUND_WAIT_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
   "cancelled",
@@ -72,10 +58,6 @@ const SETTLED_FOR_BACKGROUND_WAIT_RUN_STATUSES = new Set<OrchestrationV2Run["sta
   "interrupted",
   "waiting",
 ]);
-
-// Keep TERMINAL_RUN_STATUSES referenced so the true-terminal set stays defined
-// next to the background-wait subset (rolled_back is terminal, not wait-settled).
-void TERMINAL_RUN_STATUSES;
 
 export type PendingBackgroundWorkTask = OrchestrationV2PendingBackgroundTask;
 

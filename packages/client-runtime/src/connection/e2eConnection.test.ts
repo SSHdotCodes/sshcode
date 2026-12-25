@@ -21,6 +21,7 @@ import { describe, expect, it } from "@effect/vitest";
 import type { E2eWireSocket } from "@t3tools/shared/e2e/client/socket";
 import type { EncryptedStream, RequestHead } from "@t3tools/shared/e2e/streams";
 import type { NoisePrimitives } from "@t3tools/shared/e2e/primitives";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -559,9 +560,11 @@ function platform(
   options: {
     readonly primitives?: NoisePrimitives;
     readonly openSocket?: (url: string) => E2eWireSocket;
+    readonly onEncryptedOnly?: E2eClient.E2ePlatform["onEncryptedOnly"];
   } = {},
 ): E2eClient.E2ePlatform {
   return {
+    ...(options.onEncryptedOnly ? { onEncryptedOnly: options.onEncryptedOnly } : {}),
     trust,
     primitives: options.primitives ?? fakeMacPrimitives,
     enrolledAt: () => FAKE_ENROLLED_AT,
@@ -576,7 +579,7 @@ const answerConfig = (mac: ReturnType<typeof fakeMac>, index = 0) =>
   Effect.promise(async () => {
     const connection = await mac.nextConnection(index);
     await connection.opened;
-    for (let attempt = 0; attempt < 1000; attempt++) {
+    for (;;) {
       const request = connection.rpcSent
         .map((message) => decodeJson(message))
         .find((message) => isRequest(message) && message.tag === WS_METHODS.subscribeServerConfig);
@@ -584,12 +587,8 @@ const answerConfig = (mac: ReturnType<typeof fakeMac>, index = 0) =>
         await connection.serverMessage(CONFIG_CHUNK(request.id), true);
         return connection;
       }
-      await new Promise((resolve) => queueMicrotask(() => resolve(undefined)));
-      await Promise.resolve();
-      if (attempt % 50 === 49)
-        await new Promise((resolve) => realClock.schedule(1, () => resolve(undefined)));
+      await connection.nextRpc();
     }
-    throw new Error("No config subscription arrived");
   });
 
 function recordLogs(logs: Array<unknown>) {
@@ -1198,6 +1197,40 @@ describe("session mode on T3 Connect", () => {
         expect(yield* seenKey(trust)).toEqual(mac.publicKey);
         expect([...items.keys()]).toEqual([`t3code.e2e.seen.${ENVIRONMENT_ID}`]);
         expect(connection.controls).toEqual([]);
+        mac.close();
+      }).pipe(Effect.scoped),
+  );
+
+  it.live(
+    "says whether the computer accepts only encrypted connections, at the start and on a change",
+    () =>
+      Effect.gen(function* () {
+        const mac = fakeMac({ environmentId: ENVIRONMENT_ID, encryptedOnly: true });
+        const seen: Array<readonly [string, boolean]> = [];
+        const changed = yield* Deferred.make<void>();
+        const h = yield* harness({
+          e2e: platform(mac, memoryTrust().trust, {
+            onEncryptedOnly: (id, only) => {
+              seen.push([id, only]);
+              if (!only) Deferred.doneUnsafe(changed, Exit.void);
+            },
+          }),
+          relayList: RELAY_LIST,
+          descriptor: OFFERING_DESCRIPTOR,
+        });
+        const fiber = yield* connect(h, entryOf([RELAY])).pipe(Effect.forkChild);
+        const connection = yield* answerConfig(mac);
+        const lease = yield* Fiber.join(fiber);
+        expect(seen).toEqual([[ENVIRONMENT_ID, true]]);
+        yield* Effect.promise(() =>
+          connection.session()!.sendControl({ t: "require-changed", require: false }),
+        );
+        yield* Deferred.await(changed);
+        expect(seen).toEqual([
+          [ENVIRONMENT_ID, true],
+          [ENVIRONMENT_ID, false],
+        ]);
+        expect(lease.prepared.e2e).toBe(true);
         mac.close();
       }).pipe(Effect.scoped),
   );

@@ -5,9 +5,12 @@ import {
   type DevicePlatform,
   type DeviceServiceState,
   type DeviceSummary,
+  type DeviceToolCloseInput,
   type DeviceToolError,
   type DeviceToolOpenInput,
   type DeviceToolOpenResult,
+  type DeviceToolScreenshotResult,
+  type DeviceToolTargetInput,
   DeviceToolUnavailableError,
   LOCAL_DEVICE_HOST_ID,
   type OrchestratorMcpFailure,
@@ -105,11 +108,7 @@ const pickDevice = (
   Effect.gen(function* () {
     const hostId = input.hostId ?? LOCAL_DEVICE_HOST_ID;
     if (input.deviceId !== undefined) {
-      const onHost = devices.filter((device) => device.hostId === hostId);
-      const match =
-        onHost.find((device) => device.id === input.deviceId) ??
-        // An emulator is listed by its name until it runs, then by a serial.
-        onHost.find((device) => device.platform === "android" && device.name === input.deviceId);
+      const match = DeviceService.findDevice({ devices }, hostId, input.deviceId);
       if (match) return match;
       return yield* new DeviceToolUnavailableError({
         reason: `No device ${input.deviceId} on host ${hostId}. Call device_list for current ids.`,
@@ -246,13 +245,104 @@ const makeDeviceOpen = AnswerSoon.make<DeviceToolOpenResult, DeviceToolError>({
   ),
 );
 
+const takeScreenshot = Effect.fnUntraced(function* (
+  threadId: ThreadId,
+  input: DeviceToolTargetInput,
+) {
+  const devices = yield* DeviceService.DeviceService;
+  const sessions = yield* devices.sessionsForThread(threadId);
+  const state = yield* devices.state;
+  // Only devices this thread opened: another thread's device is not this agent's to watch.
+  const hostId =
+    input.deviceId === undefined ? input.hostId : (input.hostId ?? LOCAL_DEVICE_HOST_ID);
+  const target = sessions.findLast(
+    (session) =>
+      (hostId === undefined || session.hostId === hostId) &&
+      (input.deviceId === undefined || DeviceService.isSessionOf(state, session, input.deviceId)),
+  );
+  if (!target) {
+    return yield* new DeviceToolUnavailableError({
+      reason:
+        input.deviceId === undefined
+          ? "No device is open in this thread. Call device_open first."
+          : `Device ${input.deviceId} on host ${hostId} is not open in this thread. Call device_open first.`,
+    });
+  }
+  const shot = yield* devices.screenshot(target);
+  return {
+    device: shot.device,
+    screenshot: {
+      mimeType: "image/png" as const,
+      data: Buffer.from(shot.png).toString("base64"),
+      ...pngDimensions(shot.png),
+    },
+  };
+});
+
+const stillWorking = (reason: string) => () =>
+  Effect.fail(new DeviceToolUnavailableError({ reason }));
+
+const makeDeviceScreenshot = AnswerSoon.make<DeviceToolScreenshotResult, DeviceToolError>({
+  // A picture nobody waited for is out of date.
+  keep: () => false,
+  keepFor: 0,
+}).pipe(
+  Effect.map((screenshotSoon) =>
+    McpToolAccess.readsAsCaller((input: DeviceToolTargetInput) =>
+      Effect.gen(function* () {
+        const scope = yield* requireDeviceAccess;
+        const { threadId } = scope.thread;
+        return yield* screenshotSoon({
+          key: [threadId, input.hostId ?? "", input.deviceId ?? ""].join("\n"),
+          work: takeScreenshot(threadId, input),
+          still: stillWorking(
+            "The device has not answered yet. It goes on; call device_screenshot again to wait for it.",
+          ),
+        });
+      }).pipe(Effect.mapError(toolError)),
+    ),
+  ),
+);
+
+/** The device leaves the thread at once, so only a kept failure tells of a shutdown that failed. */
+const makeDeviceClose = AnswerSoon.make<Record<string, never>, DeviceToolError>({
+  keep: Exit.isFailure,
+  keepFor: "5 minutes",
+}).pipe(
+  Effect.map((closeSoon) =>
+    McpToolAccess.actsAsCaller((input: DeviceToolCloseInput) =>
+      Effect.gen(function* () {
+        const scope = yield* requireDeviceAccess;
+        const { threadId } = scope.thread;
+        const devices = yield* DeviceService.DeviceService;
+        return yield* closeSoon({
+          key: [threadId, input.hostId ?? "", input.deviceId ?? "", input.shutdown === true].join(
+            "\n",
+          ),
+          work: devices
+            .close({
+              threadId,
+              ...(input.hostId === undefined ? {} : { hostId: input.hostId }),
+              ...(input.deviceId === undefined ? {} : { deviceId: input.deviceId }),
+              ...(input.shutdown === undefined ? {} : { shutdown: input.shutdown }),
+            })
+            .pipe(Effect.as({})),
+          still: stillWorking(
+            "The device is still shutting down. It goes on; call device_close again to wait for it.",
+          ),
+        });
+      }).pipe(Effect.mapError(toolError)),
+    ),
+  ),
+);
+
 const handlers = {
   device_list: McpToolAccess.readsAsCaller((input) =>
     Effect.gen(function* () {
       const scope = yield* requireDeviceAccess;
       const devices = yield* DeviceService.DeviceService;
       const hostId = input?.hostId;
-      const state = yield* hostId === undefined ? devices.listSoon : devices.listHost(hostId);
+      const state = yield* hostId === undefined ? devices.listSoon : devices.listHostSoon(hostId);
       if (state.hostStatus === "disabled") {
         return yield* new DeviceToolUnavailableError({
           reason:
@@ -274,52 +364,7 @@ const handlers = {
       };
     }).pipe(Effect.mapError(toolError)),
   ),
-  device_screenshot: McpToolAccess.readsAsCaller((input) =>
-    Effect.gen(function* () {
-      const scope = yield* requireDeviceAccess;
-      const devices = yield* DeviceService.DeviceService;
-      const sessions = yield* devices.sessionsForThread(scope.thread.threadId);
-      // Only devices this thread opened: another thread's device is not this agent's to watch.
-      const hostId =
-        input.deviceId === undefined ? input.hostId : (input.hostId ?? LOCAL_DEVICE_HOST_ID);
-      const target = sessions.findLast(
-        (session) =>
-          (hostId === undefined || session.hostId === hostId) &&
-          (input.deviceId === undefined || session.deviceId === input.deviceId),
-      );
-      if (!target) {
-        return yield* new DeviceToolUnavailableError({
-          reason:
-            input.deviceId === undefined
-              ? "No device is open in this thread. Call device_open first."
-              : `Device ${input.deviceId} on host ${hostId} is not open in this thread. Call device_open first.`,
-        });
-      }
-      const shot = yield* devices.screenshot(target);
-      return {
-        device: shot.device,
-        screenshot: {
-          mimeType: "image/png" as const,
-          data: Buffer.from(shot.png).toString("base64"),
-          ...pngDimensions(shot.png),
-        },
-      };
-    }).pipe(Effect.mapError(toolError)),
-  ),
-  device_close: McpToolAccess.actsAsCaller((input) =>
-    Effect.gen(function* () {
-      const scope = yield* requireDeviceAccess;
-      const devices = yield* DeviceService.DeviceService;
-      yield* devices.close({
-        threadId: scope.thread.threadId,
-        ...(input.hostId === undefined ? {} : { hostId: input.hostId }),
-        ...(input.deviceId === undefined ? {} : { deviceId: input.deviceId }),
-        ...(input.shutdown === undefined ? {} : { shutdown: input.shutdown }),
-      });
-      return {};
-    }).pipe(Effect.mapError(toolError)),
-  ),
-} satisfies Omit<McpToolAccess.Handlers<typeof DeviceToolkit.tools>, "device_open">;
+} satisfies Pick<McpToolAccess.Handlers<typeof DeviceToolkit.tools>, "device_list">;
 
 /** Width and height from the IHDR chunk; a PNG that lacks one reports 0×0. */
 export function pngDimensions(png: Uint8Array): { width: number; height: number } {
@@ -334,13 +379,18 @@ export function pngDimensions(png: Uint8Array): { width: number; height: number 
     : { width: 0, height: 0 };
 }
 
-const { device_screenshot, ...standardHandlers } = handlers;
-
 export const layerStandard = McpToolAccess.toLayer(
   DeviceStandardToolkit,
-  Effect.map(makeDeviceOpen, (device_open) => ({ ...standardHandlers, device_open })),
+  Effect.gen(function* () {
+    return {
+      ...handlers,
+      device_open: yield* makeDeviceOpen,
+      device_close: yield* makeDeviceClose,
+    };
+  }),
 );
 
-export const layerScreenshot = McpToolAccess.toLayer(DeviceScreenshotToolkit, {
-  device_screenshot,
-});
+export const layerScreenshot = McpToolAccess.toLayer(
+  DeviceScreenshotToolkit,
+  Effect.map(makeDeviceScreenshot, (device_screenshot) => ({ device_screenshot })),
+);

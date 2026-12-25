@@ -5,9 +5,20 @@ import {
   type ServerProvider,
   type ServerProviderCompatibilityAdvisory,
 } from "@t3tools/contracts";
-import { satisfiesSemverRange } from "@t3tools/shared/semver";
+import { compareSemverVersions, satisfiesSemverRange } from "@t3tools/shared/semver";
 import * as Schema from "effect/Schema";
 import packageJson from "../../package.json" with { type: "json" };
+
+/**
+ * The release the lists should judge this copy as. They name upstream's releases, and 0.0.46 is
+ * the first with the V2 orchestrator. SSHCode runs that one while it still carries an older number,
+ * under which OpenCode 2 would count as broken and Pi, Muse and Step Code have no entry at all.
+ */
+const FIRST_V2_RELEASE = "0.0.46";
+const LISTED_AS =
+  compareSemverVersions(packageJson.version, FIRST_V2_RELEASE) < 0
+    ? FIRST_V2_RELEASE
+    : packageJson.version;
 
 // Deliberately uses the shared CLI gate syntax: comparator groups joined by ||.
 // Prereleases and unrecognized release tags remain unknown.
@@ -60,7 +71,7 @@ export function resolveProviderCompatibility(
   policies: ReadonlyArray<ProviderCompatibilityPolicy> | undefined,
   driver: ProviderDriverKind,
   version: string | null,
-  t3CodeVersion = packageJson.version,
+  t3CodeVersion = LISTED_AS,
 ): ServerProviderCompatibilityAdvisory | undefined {
   const policy = policies?.find(
     (entry) => entry.driver === driver && satisfiesSemverRange(t3CodeVersion, entry.t3CodeRange),
@@ -85,18 +96,21 @@ export function resolveProviderCompatibility(
       : "unknown";
   const message =
     status === "broken"
-      ? "This provider version is known to be incompatible with this SSHCode release."
+      ? "This version does not work with this SSHCode."
       : status === "unsupported"
-        ? "This provider version is outside the supported range for this SSHCode release."
+        ? "This version is not supported by this SSHCode."
         : status === "graceful"
-          ? "This provider version has limited compatibility with this SSHCode release."
+          ? "This version works only in part with this SSHCode."
           : null;
   const recommendedVersion = policy.recommendedVersion ?? null;
   const recommendedRange = policy.recommendedRange ?? null;
   const recommendation = recommendedVersion ?? recommendedRange;
   return {
     status,
-    message: message && recommendation ? `${message} Use ${recommendation}.` : message,
+    message:
+      message && recommendation
+        ? `${message} Use ${recommendation.replace(/^>=\s*(\d[\w.-]*)$/, "$1 or newer")}.`
+        : message,
     recommendedVersion,
     recommendedRange,
   };

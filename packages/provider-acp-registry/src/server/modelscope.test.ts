@@ -26,6 +26,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -504,6 +505,38 @@ describe("ModelScope HTTP client & settings sync", () => {
       }).pipe(Effect.scoped, Effect.provide(baseHttpLayer)),
   );
 
+  it.live("leaves settings.json alone when it can't be read", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "modelscope-unread-" });
+      const settingsPath = `${dir}/settings.json`;
+      const owned = JSON.stringify({ mcpServers: { owner: { command: "owner-tool" } } });
+      yield* fs.writeFileString(settingsPath, owned);
+
+      const exit = yield* syncModelScopeQwenHomeSettings({
+        qwenHome: dir,
+        models: [MODELSCOPE_FIXED_QWEN4_MAX],
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          readFileString: () =>
+            Effect.fail(
+              PlatformError.systemError({
+                _tag: "Unknown",
+                module: "FileSystem",
+                method: "readFileString",
+                description: "EMFILE: too many open files",
+              }),
+            ),
+        }),
+        Effect.exit,
+      );
+
+      expect(yield* fs.readFileString(settingsPath)).toBe(owned);
+      expect(exit._tag).toBe("Failure");
+    }).pipe(Effect.scoped, Effect.provide(baseHttpLayer)),
+  );
+
   it.live(
     "reads remaining magicubes (available_balance), refuses redirects, caps size at 1 MiB, and handles errors",
     () =>
@@ -803,6 +836,84 @@ it.layer(driverLayer, { excludeTestServices: true })(
           yield* instance.snapshot.refresh;
           expect(modelsCalls).toBe(1);
         }).pipe(Effect.scoped),
+    );
+
+    it.effect("keeps the models it listed before while ModelScope cannot list them", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const host = yield* ProviderHost.ProviderHost;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "modelscope-outage-" });
+        const agentScript = path.join(dir, "fake-qwen.mjs");
+        yield* fs.writeFileString(agentScript, fakeQwenAcpAgentSource);
+        yield* fs.remove(path.join(host.paths.stateDir, "qwen-modelscope"), {
+          recursive: true,
+          force: true,
+        });
+
+        let outage = true;
+        const fake = yield* startFakeModelScopeServer((req, res) => {
+          res.writeHead(outage || req.url !== "/v1/models" ? 500 : 200, {
+            "content-type": "application/json",
+          });
+          res.end(JSON.stringify({ object: "list", data: [{ id: "Qwen/Qwen3.8-Plus" }] }));
+        });
+        // Each check is the first one after a start of the server.
+        const checkAfterStart = Effect.gen(function* () {
+          const instance = yield* AcpRegistryDriver.create({
+            instanceId: ProviderInstanceId.make(MODELSCOPE_QWEN_INSTANCE_ID),
+            displayName: MODELSCOPE_QWEN_DISPLAY_NAME,
+            enabled: true,
+            environment: [
+              { name: MODELSCOPE_API_KEY_ENV, value: TEST_CREDENTIAL, sensitive: true },
+            ],
+            config: decodeSettings({ agentId: "qwen-code" }),
+          }).pipe(
+            Effect.provideService(HostProcess.Environment, {}),
+            Effect.provideService(ModelScopeEndpoints, {
+              inferenceBaseUrl: `${fake.baseUrl}/v1`,
+              balanceUrl: `${fake.baseUrl}/openapi/v1/magicubes/balance`,
+            }),
+            Effect.provideService(
+              AcpRegistrySupport.AcpRegistryCatalog,
+              makeQwenCatalog((_settings, _cwd, env) =>
+                Effect.succeed({
+                  distribution: "npx" as const,
+                  spawn: {
+                    command: process.execPath,
+                    args: [agentScript],
+                    ...(env === undefined ? {} : { env }),
+                  },
+                }),
+              ),
+            ),
+          );
+          const checked = yield* waitForSnapshot(
+            instance.snapshot.streamChanges,
+            (snapshot) => snapshot.status === "ready" && snapshot.models.length > 0,
+          ).pipe(Effect.forkChild);
+          yield* instance.snapshot.refresh;
+          const snapshot = yield* Fiber.join(checked);
+          return {
+            models: snapshot.models.map((model) => model.name),
+            message: snapshot.message,
+          };
+        }).pipe(Effect.scoped);
+
+        const fixed = MODELSCOPE_FIXED_QWEN4_MAX_DISPLAY_NAME;
+        expect(yield* checkAfterStart).toEqual({
+          models: [fixed],
+          message:
+            "Could not read additional models from ModelScope (HTTP 500); offering Qwen4 Max.",
+        });
+        outage = false;
+        expect((yield* checkAfterStart).models).toEqual([fixed, "Qwen3.8-Plus"]);
+        outage = true;
+        expect(yield* checkAfterStart).toEqual({
+          models: [fixed, "Qwen3.8-Plus"],
+          message: undefined,
+        });
+      }).pipe(Effect.scoped),
     );
 
     it.effect(

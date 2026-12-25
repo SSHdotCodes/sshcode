@@ -4,6 +4,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeUtil from "node:util";
 
+import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -54,7 +55,8 @@ export const identifyGroup = Effect.fn("processGroup.identify")(function* (pid: 
       : platform === "darwin"
         ? darwinGroupStartTime
         : undefined;
-  if (read === undefined) return undefined;
+  // Never process 1: ending its group would be `kill(-1)`, every process of this user.
+  if (read === undefined || pid <= 1) return undefined;
   const startTime = yield* Effect.tryPromise(() => read(pid)).pipe(
     Effect.orElseSucceed(() => undefined),
   );
@@ -63,7 +65,7 @@ export const identifyGroup = Effect.fn("processGroup.identify")(function* (pid: 
 
 const signalGroup = (pid: number, signal: NodeJS.Signals) => {
   try {
-    process.kill(-pid, signal);
+    signalProcessGroup(pid, signal);
   } catch {
     // Every process of the group has ended.
   }

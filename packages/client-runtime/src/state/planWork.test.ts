@@ -6,7 +6,7 @@ import {
   type UsageContributors,
   type UsageWorkItem,
 } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { planWork } from "./planWork.ts";
 import { planWorkScopes, type PlanReport } from "./usageContributors.ts";
@@ -128,6 +128,64 @@ describe("planWork", () => {
     });
   });
 
+  it("counts a subagent's own subagents on another computer under the chat, also once it finished", () => {
+    const sent = (threadId: string, cost: number) => ({
+      threadId: id(threadId),
+      title: threadId,
+      ...used(cost),
+      lastAt: "2026-12-23T11:00:00.000Z",
+      models: [],
+    });
+    const away = (lead: string, subagent: string, cost: number) =>
+      item(lead, cost, {
+        away: true,
+        title: "",
+        subagentCount: 1,
+        subagents: [sent(subagent, cost)],
+      });
+    const placed = (readings: readonly PlanReport[], threads?: Parameters<typeof planWork>[2]) =>
+      run(readings, threads).rows.map(({ threadId, title, value, subagents }) => [
+        threadId,
+        title,
+        value,
+        subagents.map((subagent) => subagent.threadId),
+      ]);
+    const lead = item("lead", 20, {
+      title: "Lead",
+      subagentCount: 1,
+      subagents: [sent("mac-subagent", 5)],
+    });
+    // The chat list no longer has the finished subagent in between.
+    expect(
+      placed(
+        [report(mac, 20, [lead]), report(tower, 40, [away("mac-subagent", "tower-1", 40)])],
+        [shell(mac, "lead", "Lead")],
+      ),
+    ).toEqual([["lead", "Lead", "60%", ["tower-1", "mac-subagent"]]]);
+    // From the Mac to the tower and back again.
+    const there = [
+      report(mac, 50, [item("lead", 20, { title: "Lead" }), away("tower-1", "mac-2", 30)]),
+      report(tower, 10, [away("lead", "tower-1", 10)]),
+    ];
+    const all = [["lead", "Lead", "60%", ["mac-2", "tower-1"]]];
+    expect(placed(there)).toEqual(all);
+    const running = shell(tower, "tower-1", "Far work", "lead");
+    const { lineage } = running.source;
+    expect(
+      placed(there, [
+        shell(mac, "lead", "Lead"),
+        // The computer it runs on knows the chat above it only as its parent.
+        {
+          ...running,
+          source: {
+            ...running.source,
+            lineage: { ...lineage, rootThreadId: id("tower-1"), parentEnvironmentId: mac },
+          },
+        },
+      ]),
+    ).toEqual(all);
+  });
+
   it("shares by token mix when a model has no price", () => {
     const work = run([
       report(mac, undefined, [
@@ -161,6 +219,36 @@ describe("planWork", () => {
     const { days } = run([report(mac, 1, [item("lead", 1)])], [], window);
     expect(days.map(({ percent }) => percent)).toEqual([2, 0, 7, 0, 3]);
     expect(days.at(-1)?.day).toBe("2026-12-23");
+  });
+
+  it("lists the day clocks go forward, also when the week began just before its midnight", async () => {
+    vi.stubEnv("TZ", "America/New_York");
+    vi.resetModules();
+    try {
+      // The module's formatters take the zone when it loads.
+      const { planWork: inNewYork } = await import("./planWork.ts");
+      const window = weekly({
+        usedPercent: 12,
+        resetsAt: "2026-03-15T00:30:00-04:00",
+        dailyRise: [{ day: "2026-03-08", percent: 9 }],
+      });
+      const { days } = inNewYork(
+        { window },
+        { readings: [report(mac, 1, [item("lead", 1)])] },
+        [],
+        { account: { limits: limits(window) }, now: Date.parse("2026-03-11T12:00:00-04:00") },
+      );
+      expect(days.map(({ day }) => day)).toEqual([
+        "2026-03-07",
+        "2026-03-08",
+        "2026-03-09",
+        "2026-03-10",
+        "2026-03-11",
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
   });
 
   it("shows the days before counting began as one, so the bars add up to the limit", () => {

@@ -28,6 +28,7 @@ import {
   type PreparedConnection,
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import { CONNECTION_DROPPED_MESSAGE } from "../errors/plainFailure.ts";
 import * as Persistence from "../platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
@@ -42,6 +43,7 @@ import {
   resolveServerConfigValue,
   resolveServerWelcomeState,
   resolveServerUpdateProgressResult,
+  serverUpdateFailureMessage,
   serverUpdateStateForProgressEvent,
   serverUpdateStateForServerVersion,
   validateServerUpdateReadyEvent,
@@ -278,6 +280,14 @@ describe("server state projection", () => {
     expect(isLegacyUpdateHandoffLoss(Cause.fail(new Error("Install failed.")))).toBe(false);
   });
 
+  it("words an update that lost its connection for a person", () => {
+    const closed = new RpcClientError.RpcClientError({
+      reason: new Socket.SocketCloseError({ code: 1006 }),
+    });
+    expect(serverUpdateFailureMessage(closed)).toBe(CONNECTION_DROPPED_MESSAGE);
+    expect(serverUpdateFailureMessage(new Error("Install failed."))).toBe("Install failed.");
+  });
+
   it.effect("resumes after the progress stream disconnects following completion", () => {
     const result = {
       targetVersion: "0.0.31",
@@ -380,7 +390,17 @@ describe("server state projection", () => {
       const rollback = yield* Effect.flip(
         validateServerUpdateReadyEvent(result, ready("rolled-back")),
       );
-      expect(rollback.message).toBe("prepared-timeout");
+      expect(rollback.reason).toBe("prepared-timeout");
+      expect(rollback.message).toBe(
+        "The update to 0.0.31 did not work: the new version took too long to start. The computer is back on the version before.",
+      );
+      const unknown = yield* Effect.flip(
+        validateServerUpdateReadyEvent(result, {
+          ...ready("rolled-back"),
+          payload: { ...ready("rolled-back").payload, updateOutcome: undefined },
+        } as unknown as Parameters<typeof matchesServerUpdateReadyEvent>[1]),
+      );
+      expect(unknown.message).toBe("The update to 0.0.31 did not work.");
     }),
   );
 

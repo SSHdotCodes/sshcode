@@ -87,7 +87,7 @@ move to the target model and use the target's price. Clear **Map to** or reset t
 the model on its own again.
 
 Each destination reports whether the change saved. Offline or unavailable environments are
-marked **Not saved**. Reconnect them and choose **Retry failed saves** to finish the same change
+marked **Not saved**. Reconnect them and choose **Try again** to finish the same change
 without writing again to environments that already saved. Changes are not queued after you close
 the dialog.
 

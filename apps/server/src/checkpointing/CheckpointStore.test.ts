@@ -18,6 +18,7 @@ import * as CheckpointStore from "./CheckpointStore.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ServerConfig from "../config.ts";
+import { showSignatures } from "../testUtils/signedCommits.ts";
 
 const layerServerConfig = ServerConfig.ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-checkpoint-store-test-",
@@ -195,6 +196,45 @@ it.layer(layerTest)("CheckpointStore.layer", (it) => {
         });
 
         expect(diff).toContain("diff --git a/README.md b/README.md");
+      }),
+    );
+
+    it.effect("names edits by their path in the repository with diff.relative on", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        yield* git(tmp, ["config", "diff.relative", "true"]);
+        const project = NodePath.join(tmp, "app");
+        yield* FileSystem.FileSystem.use((fileSystem) => fileSystem.makeDirectory(project));
+        yield* writeTextFile(NodePath.join(project, "page.ts"), "page\n");
+        yield* writeTextFile(NodePath.join(project, "other.ts"), "other\n");
+        yield* git(tmp, ["add", "-A"]);
+        yield* git(tmp, ["commit", "-m", "app"]);
+        const checkpointStore = yield* CheckpointStore.CheckpointStore;
+        const threadId = ThreadId.make("thread-checkpoint-store-relative");
+        const refs = {
+          cwd: project,
+          fromCheckpointRef: checkpointRefForThreadTurn(threadId, 0),
+          toCheckpointRef: checkpointRefForThreadTurn(threadId, 1),
+        };
+
+        yield* checkpointStore.captureCheckpoint({
+          cwd: project,
+          checkpointRef: refs.fromCheckpointRef,
+        });
+        yield* writeTextFile(NodePath.join(project, "other.ts"), "committed\n");
+        yield* git(tmp, ["commit", "-am", "other"]);
+        yield* writeTextFile(NodePath.join(project, "page.ts"), "changed\n");
+        yield* checkpointStore.captureCheckpoint({
+          cwd: project,
+          checkpointRef: refs.toCheckpointRef,
+        });
+
+        const diff = yield* checkpointStore.diffCheckpoints({ ...refs, ignoreWhitespace: false });
+        expect(diff).toContain("diff --git a/app/page.ts b/app/page.ts");
+        expect(yield* checkpointStore.listAuthoredPaths(refs)).toEqual(
+          new Set(["app/other.ts", "app/page.ts"]),
+        );
       }),
     );
 
@@ -594,6 +634,40 @@ it.layer(layerTest)("CheckpointStore.layer", (it) => {
 
         expect(yield* checkpointStore.listAuthoredPaths(refs)).toEqual(new Set(["feature.txt"]));
       }),
+    );
+
+    it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+      "names the files of a signed commit where Git is set to show signatures",
+      () =>
+        Effect.gen(function* () {
+          const tmp = yield* makeTmpDir();
+          yield* initRepoWithCommit(tmp);
+          yield* showSignatures(yield* makeTmpDir(), (args) => git(tmp, args));
+          const checkpointStore = yield* CheckpointStore.CheckpointStore;
+          const threadId = ThreadId.make("checkpoint-authored-paths-signed");
+          const refs = {
+            cwd: tmp,
+            fromCheckpointRef: checkpointRefForThreadTurn(threadId, 0),
+            toCheckpointRef: checkpointRefForThreadTurn(threadId, 1),
+          };
+          yield* checkpointStore.captureCheckpoint({
+            cwd: tmp,
+            checkpointRef: refs.fromCheckpointRef,
+          });
+          yield* writeTextFile(NodePath.join(tmp, "one.txt"), "one\n");
+          yield* writeTextFile(NodePath.join(tmp, "two.txt"), "two\n");
+          yield* git(tmp, ["add", "."]);
+          yield* git(tmp, ["commit", "-S", "-m", "both"]);
+          expect(yield* git(tmp, ["log", "-1", "--format=%s"])).toContain("Good signature");
+          yield* checkpointStore.captureCheckpoint({
+            cwd: tmp,
+            checkpointRef: refs.toCheckpointRef,
+          });
+
+          expect(yield* checkpointStore.listAuthoredPaths(refs)).toEqual(
+            new Set(["one.txt", "two.txt"]),
+          );
+        }),
     );
   });
 });

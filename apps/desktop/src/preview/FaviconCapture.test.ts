@@ -1,3 +1,5 @@
+import * as NodeEvents from "node:events";
+
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -311,11 +313,13 @@ function makeWebContents(options?: {
     async (_worldId: number, scripts: ReadonlyArray<{ readonly code: string }>) =>
       options?.rasterize ? options.rasterize(scripts[0]?.code ?? "") : PNG,
   );
+  const events = new NodeEvents.EventEmitter();
   return {
-    webContents: {
+    webContents: Object.assign(events, {
       session: { fetch },
       executeJavaScriptInIsolatedWorld,
-    } as never,
+    }) as never,
+    events,
     executeJavaScriptInIsolatedWorld,
     fetch,
   };
@@ -897,6 +901,31 @@ describe("captureFavicon", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("draws the next page's icon although the page before was left while its icon was drawn", async () => {
+    let executions = 0;
+    const { events, webContents } = makeWebContents({
+      // Electron never answers for a page that is gone.
+      rasterize: () => (++executions === 1 ? new Promise(() => undefined) : Promise.resolve(PNG)),
+    });
+    const input = {
+      webContents,
+      pageUrl: "https://example.com/page",
+      candidates: [SOURCE_PNG_URL],
+    };
+    const left = new AbortController();
+    const first = captureFavicon({ ...input, signal: left.signal });
+    expect(executions).toBe(1);
+    left.abort();
+    expect(await first).toEqual({ kind: "none" });
+    events.emit("did-navigate");
+
+    expect(await captureFavicon({ ...input, signal: AbortSignal.timeout(1_000) })).toEqual({
+      kind: "captured",
+      dataUrl: PNG,
+    });
+    expect(events.listenerCount("did-navigate")).toBe(0);
   });
 
   it("ends candidate fallback after a rasterization timeout", async () => {

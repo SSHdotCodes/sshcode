@@ -58,6 +58,7 @@ describe("botActivityLabel", () => {
       ]),
     ).toBe("Checked 4 chats, messaged 1 chat");
     expect(botActivityLabel(["t3_thread_list"])).toBe("Checked the chat list");
+    expect(botActivityLabel(["t3_thread_search"])).toBe("Searched the chat list");
     expect(botActivityLabel(["Bash", "Read"])).toBe("Took 2 steps");
     expect(botActivityLabel([])).toBe("");
   });

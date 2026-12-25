@@ -628,9 +628,9 @@ describe("Kimi Code steering stage", () => {
       "0002-steer-session.patch",
     ]);
     expect(NodeFS.lstatSync(fixture.patches).mode & 0o077).toBe(0);
-    expect(NodeFS.lstatSync(NodePath.join(fixture.patches, "0001-steer-server.patch")).mode & 0o077).toBe(
-      0,
-    );
+    expect(
+      NodeFS.lstatSync(NodePath.join(fixture.patches, "0001-steer-server.patch")).mode & 0o077,
+    ).toBe(0);
     expect(NodeFS.existsSync(legacy)).toBe(false);
 
     // Subsequent runs read directly from the tool home without scratch.
@@ -1178,10 +1178,7 @@ describe("Mistral Vibe PEP 740 provenance", () => {
   // PyPI's provenance for this wheel, verbatim; Remote's verifier checks the same file.
   const published: { version: number; attestation_bundles: PublishedBundle[] } = JSON.parse(
     NodeFS.readFileSync(
-      new URL(
-        "./fixtures/mistral-vibe-3.2.4-manylinux-x86_64.provenance.json",
-        import.meta.url,
-      ),
+      new URL("./fixtures/mistral-vibe-3.2.4-manylinux-x86_64.provenance.json", import.meta.url),
       "utf8",
     ),
   );

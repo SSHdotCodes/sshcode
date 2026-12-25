@@ -321,6 +321,67 @@ describe("new chat dashboard preference", () => {
   );
 });
 
+it.effect("a setting changed while the database can't be read keeps all the others", () =>
+  Effect.gen(function* () {
+    const unused = Effect.die("Unexpected cache operation");
+    const secureItems = new Map<string, string>();
+    let stored: MobileDatabase.StoredPreferencesJson = {
+      payload: '{"themeMode":"dark","casualVoice":true}',
+      updatedAt: 1,
+    };
+    const start = (readable: boolean, writable = readable) => {
+      const failed = new MobileDatabase.MobileDatabaseError({ operation: "open", cause: "full" });
+      const database = MobileDatabase.MobileDatabase.of({
+        loadCache: () => unused,
+        listCache: () => unused,
+        saveCache: () => unused,
+        removeCache: () => unused,
+        clearCacheKind: () => unused,
+        clearEnvironmentCache: () => unused,
+        clearAllCaches: unused,
+        inspectCaches: unused,
+        loadPreferencesJson: readable
+          ? Effect.sync(() => Option.some(stored))
+          : Effect.fail(failed),
+        savePreferencesJson: (payload, updatedAt) =>
+          writable
+            ? Effect.sync(() => {
+                stored = { payload, updatedAt };
+              })
+            : Effect.fail(failed),
+      });
+      const secure = MobileSecureStorage.MobileSecureStorage.of({
+        getItem: (key) => Effect.sync(() => secureItems.get(key) ?? null),
+        setItem: (key, value) => Effect.sync(() => void secureItems.set(key, value)),
+        removeItem: (key) => Effect.sync(() => void secureItems.delete(key)),
+      });
+      return MobilePreferences.make().pipe(
+        Effect.provideService(MobileDatabase.MobileDatabase, database),
+        Effect.provideService(MobileSecureStorage.MobileSecureStorage, secure),
+      );
+    };
+
+    const broken = yield* start(false);
+    yield* broken.savePatch({ bedsideScreenEnabled: false });
+    yield* broken.savePatch({ codeWordBreak: true });
+    expect(yield* broken.load).toEqual({ bedsideScreenEnabled: false, codeWordBreak: true });
+
+    const all = {
+      themeMode: "dark",
+      casualVoice: true,
+      bedsideScreenEnabled: false,
+      codeWordBreak: true,
+    };
+    expect(yield* (yield* start(true)).load).toEqual(all);
+    expect(secureItems.size).toBe(0);
+
+    // A later launch: one failed read, with a database that still takes writes.
+    stored = { ...stored, updatedAt: 1 };
+    yield* (yield* start(false, true)).savePatch({ casualVoice: false });
+    expect(yield* (yield* start(true)).load).toEqual({ ...all, casualVoice: false });
+  }),
+);
+
 describe("website icons preference", () => {
   it.effect("stays unset until this device chooses, then keeps the choice", () =>
     Effect.gen(function* () {
@@ -444,6 +505,75 @@ describe("MobilePreferences.load concurrency", () => {
       yield* Deferred.await(fallbackStarted);
       yield* Deferred.succeed(releaseDb, undefined);
       expect(yield* Fiber.join(loading)).toEqual({ themeMode: "dark" });
+    }),
+  );
+});
+
+describe("a launch that cannot open the database", () => {
+  const makeStorage = (payload: string) => {
+    let stored: MobileDatabase.StoredPreferencesJson = { payload, updatedAt: 1 };
+    let mode: "ok" | "closed" | "full" = "ok";
+    const keychain = new Map<string, string>();
+    const unused = Effect.die("Unexpected cache operation");
+    const failure = (operation: "open" | "save-preferences") =>
+      Effect.fail(new MobileDatabase.MobileDatabaseError({ operation, cause: "test" }));
+    const database = MobileDatabase.MobileDatabase.of({
+      loadCache: () => unused,
+      listCache: () => unused,
+      saveCache: () => unused,
+      removeCache: () => unused,
+      clearCacheKind: () => unused,
+      clearEnvironmentCache: () => unused,
+      clearAllCaches: unused,
+      inspectCaches: unused,
+      loadPreferencesJson: Effect.suspend(() =>
+        mode === "closed" ? failure("open") : Effect.succeed(Option.some(stored)),
+      ),
+      savePreferencesJson: (next, updatedAt) =>
+        Effect.suspend(() => {
+          if (mode !== "ok") return failure("save-preferences");
+          stored = { payload: next, updatedAt };
+          return Effect.void;
+        }),
+    });
+    const secure = MobileSecureStorage.MobileSecureStorage.of({
+      getItem: (key) => Effect.sync(() => keychain.get(key) ?? null),
+      setItem: (key, value) => Effect.sync(() => void keychain.set(key, value)),
+      removeItem: (key) => Effect.sync(() => void keychain.delete(key)),
+    });
+    return {
+      launch: (next: typeof mode) => {
+        mode = next;
+        return MobilePreferences.make().pipe(
+          Effect.provideService(MobileDatabase.MobileDatabase, database),
+          Effect.provideService(MobileSecureStorage.MobileSecureStorage, secure),
+        );
+      },
+      keychain,
+    };
+  };
+
+  it.effect("adds what was changed then to the saved settings instead of replacing them", () =>
+    Effect.gen(function* () {
+      const storage = makeStorage('{"themeMode":"dark","baseFontSize":18}');
+      const closed = yield* storage.launch("closed");
+      expect(yield* closed.load).toEqual({});
+      yield* closed.savePatch({ baseFontSize: 20 });
+      const closedAgain = yield* storage.launch("closed");
+      yield* closedAgain.savePatch({ codeWordBreak: true });
+      const expected = { themeMode: "dark", baseFontSize: 20, codeWordBreak: true };
+      expect(yield* (yield* storage.launch("ok")).load).toEqual(expected);
+      expect(storage.keychain.size).toBe(0);
+      expect(yield* (yield* storage.launch("ok")).load).toEqual(expected);
+    }),
+  );
+
+  it.effect("keeps a removed setting removed when only the write had failed", () =>
+    Effect.gen(function* () {
+      const storage = makeStorage('{"themeMode":"dark","newChatEnvironmentId":"tower"}');
+      const full = yield* storage.launch("full");
+      yield* full.savePatch({ newChatEnvironmentId: undefined });
+      expect(yield* (yield* storage.launch("ok")).load).toEqual({ themeMode: "dark" });
     }),
   );
 });

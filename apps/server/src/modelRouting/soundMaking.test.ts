@@ -11,6 +11,9 @@ describe("makesSound", () => {
       "create 30 seconds of calm piano music",
       "Compose an original soundtrack for the trailer at /tmp/trailer.mp4",
       "Record a voiceover that says: the last train is now boarding",
+      "Make me a set of soft UI sounds",
+      "Generate intro and outro music for the podcast",
+      "Create a few short, bright chimes in C major",
       "Does the sound plugin (skill generate-audio) work here?",
     ])
       expect(makesSound(brief), brief).toBe(true);
@@ -26,6 +29,18 @@ describe("makesSound", () => {
       "Make sound effects with Tone.js for the keyboard",
       "Build the settings page",
       "Create a video with music and captions",
+      "Rewrite the intro and make sure the text sounds human",
+      "Make sure the notification sounds play only once per chat",
+      "Make sure music keeps playing when the window is hidden",
+      "Create unit tests for the sounds module",
+      "Create a migration for the music table",
+      "Create a branch and fix the music volume slider",
+      "Create a PR that removes the unused sounds",
+      "Generate a report of every place where sounds are played",
+      "Generate captions from the narration",
+      "Produce a list of music licences used in assets/",
+      "Make the button sounds quieter",
+      "Record how often sounds are cut off",
     ])
       expect(makesSound(brief), brief).toBe(false);
   });

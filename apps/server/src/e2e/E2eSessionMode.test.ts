@@ -5,6 +5,7 @@
  * The last one is the proof asked for: what a relay between the client and the Mac can read.
  */
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 
@@ -222,6 +223,7 @@ const makeServer = Effect.fnUntraced(function* (browser?: ServerBrowser.ServerBr
   return {
     port: address.port,
     directory: Context.get(services, Config.ServerConfig).baseDir,
+    secretsDir: Context.get(services, Config.ServerConfig).secretsDir,
     auth: Context.get(services, EnvironmentAuth.EnvironmentAuth),
     sessions: Context.get(services, SessionStore.SessionStore),
     store,
@@ -511,6 +513,7 @@ const connect = async (port: number, payload: Payload, options: ConnectOptions =
     offered,
     sizes: { message1: built.length, message2: second.length },
     session,
+    controls,
     first,
     control,
     request,
@@ -865,6 +868,51 @@ it.live("revoking the login closes its encrypted socket, as it closes /ws", () =
         reason: "session-invalid",
       });
       client.close();
+    }),
+  ),
+);
+
+it.live(
+  "a login's open session hears when the encrypted-only switch changes, and nothing else",
+  () =>
+    withServer((server) =>
+      Effect.gen(function* () {
+        const login = yield* issueLogin(server);
+        const client = yield* Effect.promise(() => connect(server.port, { session: login.login }));
+        yield* Effect.addFinalizer(() => Effect.sync(client.close));
+        expect(yield* Effect.promise(client.first)).toMatchObject({ t: "ready", require: false });
+        // Not for a login: which web address or guest link the owner allowed.
+        yield* server.store
+          .updatePolicy(() => ({ allowedWebOrigins: ["https://fixture.example"] }))
+          .pipe(Effect.orDie);
+        yield* server.store.updatePolicy(() => ({ require: true })).pipe(Effect.orDie);
+        expect(yield* Effect.promise(() => client.control("require-changed"))).toEqual({
+          t: "require-changed",
+          require: true,
+        });
+        expect(client.controls.map((message) => message.t)).toEqual(["ready", "require-changed"]);
+      }),
+    ),
+);
+
+it.live("keys that can't be saved don't tell a login the encrypted-only switch was turned on", () =>
+  withServer((server) =>
+    Effect.gen(function* () {
+      const login = yield* issueLogin(server);
+      const client = yield* Effect.promise(() => connect(server.port, { session: login.login }));
+      yield* Effect.addFinalizer(() => Effect.sync(client.close));
+      yield* Effect.promise(client.first);
+      // The store locks and says `require-on`; with the switch off it still refuses nobody.
+      yield* Effect.acquireRelease(
+        Effect.sync(() => NodeFS.chmodSync(server.secretsDir, 0o500)),
+        () => Effect.sync(() => NodeFS.chmodSync(server.secretsDir, 0o700)),
+      );
+      yield* server.store.updatePolicy(() => ({ guestsAllowed: true })).pipe(Effect.ignore);
+      expect((yield* server.store.state).status).toBe("locked");
+      expect(yield* Effect.promise(() => client.control("require-changed"))).toEqual({
+        t: "require-changed",
+        require: false,
+      });
     }),
   ),
 );

@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import {
   presentSessionBoxCached,
@@ -26,6 +27,7 @@ export function ChatLookDialogFor({
   readonly onClose: () => void;
 }) {
   const shell = useThreadShell(threadRef);
+  const privateLabel = usePrivacyLabel();
   const allThreads = useTopLevelThreadShells();
   const look = useThreadAppearance(threadRef.environmentId, threadRef.threadId);
   const faces = useMemo(() => sessionBoxFacesFor(sessionBoxFaceThreads(allThreads)), [allThreads]);
@@ -85,7 +87,7 @@ export function ChatLookDialogFor({
 
   return (
     <ChatLookDialog
-      title={shell.title}
+      title={privateLabel("Chat", shell.id, shell.title)}
       seed={shell.id}
       base={base}
       current={current}

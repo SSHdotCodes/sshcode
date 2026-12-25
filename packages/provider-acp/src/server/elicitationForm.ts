@@ -235,6 +235,8 @@ export function parseElicitationForm(
         ? {}
         : { allowCustomAnswer: false }),
       ...(kind === "multiChoice" ? { multiSelect: true } : {}),
+      // "true" comes first only because this form lists it so: silence is no yes.
+      ...(kind === "boolean" ? { waitsForUser: true } : {}),
       ...((kind === "text" || kind === "number") && !required.has(id) ? { required: false } : {}),
     });
   }

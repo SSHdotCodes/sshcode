@@ -5,23 +5,28 @@ import {
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 
+import { isEditableFocused } from "~/lib/editableFocus";
+import { requestConfirmDialog } from "~/confirmDialog";
 import { cn } from "~/lib/utils";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/textarea";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
+import { dropPullRequestEdit, keepPullRequestEdit, usePullRequestEdits } from "./pullRequestEdits";
 import { PullRequestMarkdown } from "./PullRequestMarkdown";
 
 /**
- * The box a body is rewritten in — a description, or a remark already posted. It owns the draft
- * and nothing else: the caller sends the request and says whether it is still in flight, so the
- * same box serves every mutation without knowing which one it is.
+ * The box a body is rewritten in — a description, or a remark already posted. It keeps the draft
+ * under `editKey` and nothing else: the caller sends the request, says whether it is still in
+ * flight and drops the edit once it is saved, so the same box serves every mutation without knowing
+ * which one it is.
  *
  * Preview renders through the same component the saved body will be read through, which is the
  * only way to see what a host's markdown will actually become before it is sent.
  */
 export function PullRequestMarkdownEditor({
+  editKey,
   value,
   cwd,
   environmentId,
@@ -34,6 +39,8 @@ export function PullRequestMarkdownEditor({
   onSave,
   onCancel,
 }: {
+  /** From `pullRequestEditKey`. */
+  readonly editKey: string;
   readonly value: string;
   readonly cwd: string | undefined;
   readonly environmentId: EnvironmentId;
@@ -46,20 +53,34 @@ export function PullRequestMarkdownEditor({
   readonly allowEmpty?: boolean;
   readonly className?: string | undefined;
   readonly onSave: (next: string) => void;
+  /** The box is to go; its words are already given up. */
   readonly onCancel: () => void;
 }) {
   const canWriteSourceControl = useEnvironmentScope(environmentId, AuthSourceControlWriteScope);
-  const [draft, setDraft] = useState(value);
+  const edit = usePullRequestEdits((edits) => edits[editKey]);
+  // Different words mean a different subject, and the draft starts again from them.
+  const draft = edit?.from === value ? edit.text : value;
   const [preview, setPreview] = useState(false);
-  // The words this draft started from. React keeps a component instance wherever the same
-  // position and key come round again, so an editor opened on one remark can be handed another's
-  // words without being rebuilt — and saving would then write the first remark's text onto the
-  // second. Different words mean a different subject, and the draft starts again from them.
-  const [seed, setSeed] = useState(value);
-  if (seed !== value) {
-    setSeed(value);
-    setDraft(value);
-  }
+  // A box that comes back by itself leaves the cursor to whoever is typing somewhere else, also in
+  // the same edit shown twice, and does not scroll the page to it.
+  const [takeCursor] = useState(() => (box: HTMLTextAreaElement | null) => {
+    if (box && !isEditableFocused()) box.focus({ preventScroll: edit !== undefined });
+  });
+  const cancel = () => {
+    dropPullRequestEdit(editKey);
+    onCancel();
+  };
+  // Escape is easy to hit, and rewritten words cannot be brought back. Cancel is a choice.
+  const cancelByKey = () => {
+    const answer =
+      draft === value
+        ? undefined
+        : requestConfirmDialog("Discard your changes?", { variant: "destructive" });
+    if (!answer) return cancel();
+    void answer.then((discard) => {
+      if (discard) cancel();
+    });
+  };
   const empty = draft.trim().length === 0;
   const saveDisabled = !canWriteSourceControl || saving || (empty && !allowEmpty);
 
@@ -87,7 +108,7 @@ export function PullRequestMarkdownEditor({
         if (event.key !== "Escape" || saving) return;
         event.preventDefault();
         event.stopPropagation();
-        onCancel();
+        cancelByKey();
       }}
     >
       <ToggleGroup
@@ -118,17 +139,19 @@ export function PullRequestMarkdownEditor({
         </div>
       ) : (
         <Textarea
-          autoFocus
+          ref={takeCursor}
           disabled={saving}
           value={draft}
           rows={6}
           placeholder={placeholder}
           aria-label={label}
-          onChange={(event) => setDraft(event.target.value)}
+          onChange={(event) =>
+            keepPullRequestEdit(editKey, { from: value, text: event.target.value })
+          }
         />
       )}
       <div className="flex justify-end gap-2">
-        <Button size="xs" variant="ghost" disabled={saving} onClick={onCancel}>
+        <Button size="xs" variant="ghost" disabled={saving} onClick={cancel}>
           Cancel
         </Button>
         <Button

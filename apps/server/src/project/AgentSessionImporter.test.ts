@@ -87,6 +87,11 @@ it.effect("imports messages once and preserves the provider native resume bindin
             imported
               ? Effect.succeed({
                   thread: { id: threadId, projectId, historyOrigin: "v1_import" },
+                  runs: [],
+                  messages: [
+                    { role: "user", text: "Fix it" },
+                    { role: "assistant", text: "Fixed" },
+                  ],
                 } as never)
               : Effect.fail(new Orchestrator.OrchestratorProjectionError({ threadId })),
         }),
@@ -266,6 +271,7 @@ it.effect(
                       historyOrigin: "v1_import",
                       deletedAt: null,
                     },
+                    runs: [],
                   } as never)
                 : Effect.fail(new Orchestrator.OrchestratorProjectionError({ threadId })),
           }),
@@ -281,6 +287,10 @@ it.effect(
             list: () => Effect.succeed([]),
             upsert: (input) => Effect.sync(() => void upserts.push(input)),
             recordImportedTranscript: () => Effect.void,
+            getByThreadId: () =>
+              Effect.succeedSome({
+                runtimePayload: { importedTranscripts: [outcome.source] },
+              } as never),
           }),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             findNativeSessionThreads: () =>
@@ -291,8 +301,8 @@ it.effect(
               ),
           }),
           IdAllocator.layer,
-        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
-        ThreadCommandExecutor.layer,
+          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+          ThreadCommandExecutor.layer,
         ),
       ),
     );

@@ -5,7 +5,14 @@ import { useAtomCommand } from "~/state/use-atom-command";
  * trigger and mode toggle, and each pending card can be dropped from the diff, so neither is
  * repeated here. The popover around it belongs to PullRequestComposer.
  */
-import type { EnvironmentId, PullRequestRef, PullRequestReviewVerdict } from "@t3tools/contracts";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import {
+  PullRequestOperationError,
+  type EnvironmentId,
+  type PullRequestRef,
+  type PullRequestReviewVerdict,
+} from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import { CheckIcon, MessageSquareIcon, XCircleIcon } from "lucide-react";
 import { useState, type ReactNode, type RefObject } from "react";
 
@@ -16,6 +23,7 @@ import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "../ui/select";
 import { Textarea } from "../ui/textarea";
 import { toastManager } from "../ui/toast";
+import { refusedPostToast } from "./pullRequestDetail.logic";
 import {
   pullRequestReviewKey,
   usePendingReviewComments,
@@ -48,24 +56,32 @@ const VERDICTS: ReadonlyArray<{
   },
 ];
 
+/** The host answered; a lost connection may not have reached it. */
+const isRefusal = Schema.is(PullRequestOperationError);
+
 export function PullRequestReviewForm({
   environmentId,
   reference,
+  headSha,
   verdicts,
   requestChangesSummaryRequired,
   textareaRef,
   pending,
   onPendingChange,
   onSubmitted,
+  onRefused,
 }: {
   environmentId: EnvironmentId;
   reference: PullRequestRef;
+  /** The commit the page shows, which is the one the review is about. */
+  headSha: string | undefined;
   verdicts: ReadonlyArray<PullRequestReviewVerdict>;
   requestChangesSummaryRequired: boolean;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   pending: boolean;
   onPendingChange: (pending: boolean) => void;
   onSubmitted: () => void;
+  onRefused: () => void;
 }) {
   const [requestedVerdict, setRequestedVerdict] = useState<PullRequestReviewVerdict>("comment");
   const comments = usePendingReviewComments(reference);
@@ -85,8 +101,18 @@ export function PullRequestReviewForm({
   const selectedVerdict =
     offered.find((verdict) => verdict.value === requestedVerdict) ?? offered[0];
 
+  // Line numbers count in the commit they were read in, so comments written before a push are sent
+  // for that commit and the host carries them over. An approval is about what is there now.
+  const [refusedSha, setRefusedSha] = useState<string | null>(null);
+  const reviewedSha = (verdict: PullRequestReviewVerdict) => {
+    const written = new Set(comments.map((comment) => comment.headSha ?? headSha));
+    const [only] = written;
+    return verdict === "approve" || written.size !== 1 || only === refusedSha ? headSha : only;
+  };
+
   const submit = async (verdict: (typeof VERDICTS)[number]) => {
     if (pending) return;
+    const commit = reviewedSha(verdict.value);
     const submittedBody = body;
     const submittedComments = comments;
     const review = {
@@ -95,13 +121,21 @@ export function PullRequestReviewForm({
       comments: submittedComments,
     };
     onPendingChange(true);
-    const result = await sendOnce([environmentId, reference, review], (clientRequestId) =>
-      submitReview({ environmentId, input: { ...reference, clientRequestId, ...review } }),
+    // Approving the next push is another approval, not the one whose answer was lost.
+    const words = [environmentId, reference, review, verdict.value === "approve" ? commit : null];
+    const result = await sendOnce(words, (clientRequestId) =>
+      submitReview({
+        environmentId,
+        input: { ...reference, clientRequestId, ...(commit ? { headSha: commit } : {}), ...review },
+      }),
     );
     onPendingChange(false);
     if (result._tag === "Failure") {
       // The draft is kept: whatever went wrong, retyping the review is not the answer.
-      toastManager.add({ type: "error", title: "The review could not be submitted" });
+      toastManager.add(refusedPostToast("The review could not be submitted", result));
+      // A commit that a force push removed takes no review; the next try is for the one on the page.
+      if (isRefusal(squashAtomCommandFailure(result))) setRefusedSha(commit ?? null);
+      onRefused();
       return;
     }
     // More remarks may have been added while the host was accepting this snapshot. Leave those,

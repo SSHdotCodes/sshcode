@@ -400,7 +400,7 @@ describe("BrowserSession", () => {
       assert.strictEqual(storageError.cause, storageCause);
       assert.equal(
         storageError.message,
-        `Failed to clear desktop preview browser storage for partition ${secondPartition}.`,
+        "This browser profile's data could not be deleted. Close its tabs, then try again.",
       );
       assert.notInclude(storageError.message, storageCause.message);
       for (const browserSession of sessions.values()) {
@@ -416,7 +416,7 @@ describe("BrowserSession", () => {
       assert.strictEqual(cacheError.cause, cacheCause);
       assert.equal(
         cacheError.message,
-        `Failed to clear the desktop preview browser cache for partition ${firstPartition}.`,
+        "This browser profile's cache could not be cleared. Close its tabs, then try again.",
       );
       assert.notInclude(cacheError.message, cacheCause.message);
       for (const browserSession of sessions.values()) {

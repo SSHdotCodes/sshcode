@@ -1,12 +1,24 @@
-import { describe, expect, it } from "vite-plus/test";
+import { createMemoryHistory, createRootRoute, createRouter } from "@tanstack/react-router";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
+  type ChatTabsCommand,
+  EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ThreadId,
   type ServerProvider,
   type ServerProviderModel,
 } from "@t3tools/contracts";
 import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
-import { comparisonModelPresentation } from "./ModelComparisonView.logic";
+import {
+  arriveAtComparison,
+  comparisonModelPresentation,
+  startCompared,
+  sendFollowUpToCompared,
+  useComparisonFollowUps,
+} from "./ModelComparisonView.logic";
+import { toastManager } from "./ui/toast";
 
 function provider(
   instanceId = "account",
@@ -112,5 +124,147 @@ describe("comparison model presentation", () => {
       settings: DEFAULT_UNIFIED_SETTINGS,
     });
     expect(result.traits).toMatchObject({ label: "Fast", speedIcon: "fast" });
+  });
+});
+
+describe("starting compared chats", () => {
+  const ids = ["opus", "sol", "grok"].map((id) => ThreadId.make(id));
+  const comparison = { id: "compare", title: "Build", threadIds: ids };
+  /** A computer that has a group's chats only once they started, and may accept a group early. */
+  const computer = (early: boolean) => {
+    const chats = new Set<ThreadId>();
+    const groups = new Map<string, ReadonlyArray<ThreadId>>();
+    const update = async (command: ChatTabsCommand) => {
+      if (command.action === "continue-comparison") return groups.delete(command.comparisonId);
+      if (command.action !== "compare") return false;
+      const { id, threadIds } = command.comparison;
+      if (!threadIds.every((chat) => chats.has(chat)) && !(early && chats.size === 0)) return false;
+      groups.set(id, threadIds);
+      return true;
+    };
+    const start = async (started: ReadonlyArray<ThreadId>, uncertain = false) => {
+      for (const id of started) chats.add(id);
+      return { started, uncertain };
+    };
+    return { groups, update, start };
+  };
+
+  it("has them grouped when the window goes away before they all started", async () => {
+    const { groups, update } = computer(true);
+    const starting = vi.fn(() => new Promise<never>(() => {}));
+    void startCompared({ comparison, update, start: starting });
+    await vi.waitFor(() => expect(starting).toHaveBeenCalled());
+    expect([...groups]).toEqual([["compare", ids]]);
+  });
+
+  it("groups them afterwards on a computer that has to have them first", async () => {
+    const { groups, update, start } = computer(false);
+    const started = [ids[0]!, ids[2]!];
+    expect(await startCompared({ comparison, update, start: () => start(started) })).toEqual({
+      started,
+      grouped: true,
+    });
+    expect([...groups]).toEqual([["compare", started]]);
+  });
+
+  it("ends the group of a single chat, unless another may have started", async () => {
+    for (const uncertain of [false, true]) {
+      const { groups, update, start } = computer(true);
+      const only = [ids[1]!];
+      expect(
+        await startCompared({ comparison, update, start: () => start(only, uncertain) }),
+      ).toEqual({ started: only, grouped: false });
+      expect(groups.size).toBe(uncertain ? 1 : 0);
+    }
+  });
+});
+
+describe("arriving at a started comparison", () => {
+  const chat = scopeThreadRef(EnvironmentId.make("computer"), ThreadId.make("first"));
+  const sendFromDraft = async () => {
+    const router = createRouter({
+      routeTree: createRootRoute(),
+      history: createMemoryHistory({ initialEntries: ["/draft/one"] }),
+    });
+    await router.load();
+    return { router, sentFrom: router.state.location.pathname };
+  };
+
+  it("opens it for someone still on the draft", async () => {
+    const { router, sentFrom } = await sendFromDraft();
+    arriveAtComparison(router, sentFrom, chat);
+    await vi.waitFor(() => expect(router.state.location.pathname).toBe("/computer/first"));
+  });
+
+  it("leaves someone in another chat there and offers to open it", async () => {
+    const add = vi.spyOn(toastManager, "add");
+    const { router, sentFrom } = await sendFromDraft();
+    router.history.push("/computer/other");
+    await router.load();
+    arriveAtComparison(router, sentFrom, chat);
+    await router.load();
+    expect(router.state.location.pathname).toBe("/computer/other");
+    const toast = add.mock.calls.at(-1)![0];
+    expect(toast.title).toBe("Comparison started");
+    toast.actionProps?.onClick?.({} as never);
+    await vi.waitFor(() => expect(router.state.location.pathname).toBe("/computer/first"));
+    add.mockRestore();
+  });
+});
+
+describe("a follow-up to all compared chats", () => {
+  const members = ["opus", "sol"].map((model) => ({
+    id: ThreadId.make(model),
+    modelSelection: { model },
+  }));
+  const followUp = () => useComparisonFollowUps.getState().compare;
+
+  it("goes again only to the chats without it, as the same message", async () => {
+    const got: Array<readonly [string, string]> = [];
+    let off = true;
+    const send = (text: string) =>
+      sendFollowUpToCompared({
+        key: "compare",
+        text,
+        members,
+        send: async ({ id }, { messageId }) => {
+          got.push([id, messageId]);
+          if (off && id === "sol") throw new Error("Account is off.");
+        },
+      });
+    expect(await send("And tests?")).toBe(false);
+    expect(followUp()).toMatchObject({ error: "sol: Account is off.", sending: false });
+    expect([...followUp()!.missing.keys()]).toEqual(["sol"]);
+    off = false;
+    expect(await send("And tests?")).toBe(true);
+    expect(got.map(([id]) => id)).toEqual(["opus", "sol", "sol"]);
+    expect(got[2]![1]).toBe(got[1]![1]);
+    expect(followUp()).toBeUndefined();
+    // The same words later are a new follow-up.
+    await send("And tests?");
+    expect(got.map(([id]) => id).slice(3)).toEqual(["opus", "sol"]);
+  });
+
+  it("starts over when the text changed, and never sends twice at once", async () => {
+    const got: string[] = [];
+    let open = () => {};
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const send = (text: string, fails: boolean) =>
+      sendFollowUpToCompared({
+        key: "compare",
+        text,
+        members,
+        send: async ({ id }) => {
+          got.push(`${id}: ${text}`);
+          await gate;
+          if (fails) throw new Error("Offline.");
+        },
+      });
+    const first = send("One", true);
+    expect(await send("One", true)).toBe(false);
+    open();
+    await first;
+    expect(await send("Two", false)).toBe(true);
+    expect(got).toEqual(["opus: One", "sol: One", "opus: Two", "sol: Two"]);
   });
 });

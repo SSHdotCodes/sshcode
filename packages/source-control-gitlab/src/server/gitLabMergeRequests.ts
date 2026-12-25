@@ -21,6 +21,8 @@ export interface NormalizedGitLabMergeRequestRecord {
   readonly isCrossRepository?: boolean;
   readonly headRepositoryNameWithOwner?: string | null;
   readonly headRepositoryOwnerLogin?: string | null;
+  /** The fork the branch is in, when GitLab gave its id and not its path. */
+  readonly forkProjectId?: number;
 }
 
 const GitLabProjectReferenceSchema = Schema.Struct({
@@ -90,7 +92,7 @@ function projectPathWithNamespace(
   return namespacePath;
 }
 
-function ownerLoginFromPathWithNamespace(pathWithNamespace: string | null): string | null {
+export function ownerLoginFromPathWithNamespace(pathWithNamespace: string | null): string | null {
   const [owner] = pathWithNamespace?.split("/") ?? [];
   return trimOptionalString(owner);
 }
@@ -100,8 +102,9 @@ function normalizeGitLabMergeRequestRecord(
 ): NormalizedGitLabMergeRequestRecord {
   const sourceProjectPath = projectPathWithNamespace(raw.source_project);
   const targetProjectPath = projectPathWithNamespace(raw.target_project);
+  // A null source is a deleted fork: a merge request cannot outlive the project it goes to.
   const isCrossRepository =
-    typeof raw.source_project_id === "number" && typeof raw.target_project_id === "number"
+    raw.source_project_id !== undefined && typeof raw.target_project_id === "number"
       ? raw.source_project_id !== raw.target_project_id
       : sourceProjectPath !== null && targetProjectPath !== null
         ? sourceProjectPath.toLowerCase() !== targetProjectPath.toLowerCase()
@@ -122,6 +125,9 @@ function normalizeGitLabMergeRequestRecord(
     ...(typeof isCrossRepository === "boolean" ? { isCrossRepository } : {}),
     ...(sourceProjectPath ? { headRepositoryNameWithOwner: sourceProjectPath } : {}),
     ...(headRepositoryOwnerLogin ? { headRepositoryOwnerLogin } : {}),
+    ...(isCrossRepository === true && !sourceProjectPath && raw.source_project_id
+      ? { forkProjectId: raw.source_project_id }
+      : {}),
   };
 }
 

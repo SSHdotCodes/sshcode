@@ -9,6 +9,7 @@ import {
   formatComposerContextHref,
   formatComposerContextReference,
 } from "@t3tools/shared/composerContextReferences";
+import { settleStreamingMarkdown } from "@t3tools/shared/streamingMarkdown";
 import {
   expandAbbreviatedInlineCodePaths,
   linkInlineCodeUrls,
@@ -176,7 +177,14 @@ export function MobileEnrichedMarkdownText(
   },
 ) {
   const { renderImage, resolveImageSource } = props;
-  const sourceMarkdown = useMemo(() => markdownWithBlockImages(props.markdown), [props.markdown]);
+  const { isStreaming = false } = props;
+  const sourceMarkdown = useMemo(
+    () =>
+      markdownWithBlockImages(
+        isStreaming ? settleStreamingMarkdown(props.markdown, " ") : props.markdown,
+      ),
+    [props.markdown, isStreaming],
+  );
   const [emoji, setEmoji] = useState<typeof import("@t3tools/shared/emojiMarkdown") | null>(null);
   const needsEmoji = hasEmojiShortcode(props.markdown);
   useEffect(() => {
@@ -195,7 +203,7 @@ export function MobileEnrichedMarkdownText(
   const [mathTypesetter, setMathTypesetter] = useState<typeof import("../lib/mathTypeset") | null>(
     null,
   );
-  const mayContainMath = mayRenderMath(props.markdown, props.isStreaming ?? false);
+  const mayContainMath = mayRenderMath(props.markdown, isStreaming);
   useEffect(() => {
     if (!mayContainMath || mathParser) return;
     let active = true;

@@ -5,6 +5,7 @@ import {
   linkWriteWarning,
   pendingRemoteLinkMatchCode,
   remoteLinkErrorText,
+  remoteLinkOutcomeText,
 } from "@t3tools/client-runtime/thread-links";
 import {
   CommandId,
@@ -156,6 +157,8 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
   // Older hosts send the code a moment later, on the link itself.
   const matchCode =
     pasted === null ? null : pendingRemoteLinkMatchCode(source, pasted.linkId, pasted.matchCode);
+  const pastedOutcome = remoteLinkOutcomeText(source, pasted?.linkId);
+  const inviteOutcome = remoteLinkOutcomeText(source, invite?.linkId);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const permitted = useAtomValue(
@@ -244,7 +247,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
             invites !== "ok" ? (
               <Text className="text-sm text-foreground-muted">
                 {invites === "encryption-required"
-                  ? 'Turn off "require end-to-end encryption" to link with another computer.'
+                  ? remoteLinkErrorText({ message: "", reason: "encryption-required" })
                   : "Sign in to T3 Connect in Settings › Connections to create invites here. Or paste their invite below."}
               </Text>
             ) : (
@@ -254,6 +257,8 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
                 onPress={() => void createInvite()}
               />
             )
+          ) : inviteOutcome !== null ? (
+            <Text className="text-base text-foreground">{inviteOutcome}</Text>
           ) : (
             <>
               <TextInput
@@ -305,6 +310,8 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
                 onPress={() => void pasteInvite()}
               />
             </>
+          ) : pastedOutcome !== null ? (
+            <Text className="text-base text-foreground">{pastedOutcome}</Text>
           ) : (
             <View className="gap-1">
               <Text className="text-base text-foreground">

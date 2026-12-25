@@ -1,8 +1,10 @@
+import { filePreviewReadErrorMessage } from "@t3tools/client-runtime/file-read-error";
 import { useEnvironmentObjectUrl } from "~/assets/useEnvironmentObjectUrl";
 import {
   AuthPreviewOperateScope,
   type EditorId,
   type EnvironmentId,
+  type ProjectReadFileError,
   type ResolvedKeybindingsConfig,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
@@ -40,7 +42,7 @@ import { mediaFileReference } from "@t3tools/client-runtime/media-reference";
 import { DownloadIcon, FolderTree, Globe2, WrapTextIcon } from "lucide-react";
 import { Check, Code2, Copy, Eye, Table2 } from "lucide";
 import * as Schema from "effect/Schema";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import {
   isBrowserPreviewFile,
@@ -48,7 +50,7 @@ import {
   opensAsEncryptedDownload,
 } from "~/browser/openFileInPreview";
 import { isEncryptedEnvironmentUrl } from "~/lib/environmentFetch";
-import { useAssetUrlState } from "~/assets/assetUrls";
+import { useAssetUrlRefresh, useAssetUrlState } from "~/assets/assetUrls";
 import { OpenInPicker } from "~/components/chat/OpenInPicker";
 import { useMediaSource } from "../media/useMediaSource";
 import { cancelDetachedImage } from "../media/cancelDetachedImage";
@@ -56,6 +58,7 @@ import { MediaVideoPlayer } from "~/components/media/MediaVideoPlayer";
 import { MediaActions, type MediaActionSource } from "~/components/media/MediaActions";
 import { MorphIcon } from "~/components/MorphIcon";
 import { useRemoteOpenState } from "~/remoteOpen";
+import { useKeptScrollTop } from "~/hooks/useKeptScrollTop";
 import { useClientSettings, useUpdateClientSettings } from "~/hooks/useSettings";
 import { useResolvedTheme } from "~/hooks/useTheme";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
@@ -67,6 +70,7 @@ import { cn } from "~/lib/utils";
 import type { ChatFileAttachment } from "~/types";
 import { isAbsolutePath } from "@t3tools/shared/path";
 import { resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
+import { Button } from "~/components/ui/button";
 import { ScrollArea } from "~/components/ui/scroll-area";
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { type DraftId, useComposerDraftStore } from "~/composerDraftStore";
@@ -97,32 +101,34 @@ import {
   nextFileCommentId,
   normalizeFileCommentRange,
   fileCommentsAfterReload,
+  fileCommentsInMessageBox,
   remapFileCommentAnnotations,
 } from "./fileCommentAnnotations";
 import { installFileEditorDismissal } from "./fileEditorDismissal";
 import {
-  FILE_LINK_REVEAL_ATTRIBUTE,
   FILE_LINK_REVEAL_UNSAFE_CSS,
   FILE_SURFACE_SUBHEADER_CLASS,
   FileSurfaceAction,
   FileSurfaceFailure,
   FileSurfaceLoading,
+  FileSurfaceNoPreview,
   FileSurfaceNotice,
 } from "./fileSurfaceChrome";
 import SourceFilePreview from "./ReadOnlySourcePreview";
-import { resolveCenteredFileLineScrollTop } from "./fileLineReveal";
 import { DiffCommentAnnotation } from "../diffs/DiffCommentAnnotation";
 import { projectFileCacheKey } from "./fileContentRevision";
 import {
   copyableFilePreviewContents,
-  filePreviewReadErrorMessage,
   isMarkdownPreviewFile,
   resolveFilePreviewPath,
   setMarkdownTaskChecked,
   shouldShowFileExplorer,
   workspaceAssetResource,
 } from "./filePreviewMode";
+import { editBetween } from "./mergeFileEdits";
+import { type FilePostRender, useFileLineReveal } from "./useFileLineReveal";
 import { useFileSaveCoordinator } from "./useFileSaveCoordinator";
+import { useSaveLinkedFile } from "./useSaveLinkedFile";
 import {
   getOptimisticProjectFileQueryData,
   getProjectFileContents,
@@ -153,13 +159,6 @@ const FILE_EXPLORER_STORAGE_KEY = "t3code.fileExplorerOpen";
 const RENDER_MARKDOWN_STORAGE_KEY = "t3code.renderMarkdown";
 const RENDER_BROWSER_FILE_STORAGE_KEY = "t3code.renderBrowserFile";
 const RENDER_TABLE_STORAGE_KEY = "t3code.renderTable";
-// Shared by the read-only and annotated surfaces, so it is generic over annotation metadata.
-type FilePostRender = <LAnnotation>(
-  fileContainer: HTMLElement,
-  instance: FileInstance<LAnnotation, undefined>,
-  phase: PostRenderPhase,
-) => void;
-
 export function WorkspaceImagePreview(props: {
   readonly environmentId: EnvironmentId;
   readonly threadRef: ScopedThreadRef;
@@ -182,7 +181,7 @@ export function WorkspaceImagePreview(props: {
       }),
     [props.threadRef, props.draft, props.workspaceRoot, props.absolutePath],
   );
-  const { src, revision, failed } = useWorkspaceMedia(
+  const { src, revision, failed, again } = useWorkspaceMedia(
     props.environmentId,
     resource,
     props.workspaceMutationId,
@@ -207,8 +206,8 @@ export function WorkspaceImagePreview(props: {
   if (loadError || failed || (imageUrl !== null && failedUrl === imageUrl)) {
     return (
       <MediaActions source={actionsSource}>
-        <div className="flex min-h-0 flex-1 items-center justify-center px-6 text-center text-xs leading-relaxed text-destructive">
-          Unable to load workspace image.
+        <div className="flex min-h-0 flex-1 flex-col">
+          <FileSurfaceFailure message="Could not load the image." onRetry={again} />
         </div>
       </MediaActions>
     );
@@ -236,13 +235,7 @@ export function WorkspaceImagePreview(props: {
   );
 }
 
-/**
- * Renders an HTML or PDF file in place from its signed asset URL. HTML runs in
- * a sandboxed frame with an opaque origin, so a page cannot reach the app's
- * session or storage. A file inside the workspace may load sibling assets; a
- * host file outside it is served on its own.
- */
-function WorkspaceBrowserPreview(props: {
+interface WorkspaceBrowserPreviewProps {
   readonly environmentId: EnvironmentId;
   readonly threadRef: ScopedThreadRef;
   /** The thread is a draft the server does not know yet. */
@@ -251,57 +244,97 @@ function WorkspaceBrowserPreview(props: {
   readonly workspaceRoot: string;
   readonly title: string;
   readonly workspaceMutationId: string | null;
-}) {
+}
+
+/**
+ * Renders an HTML or PDF file in place from its signed asset URL. HTML runs in
+ * a sandboxed frame with an opaque origin, so a page cannot reach the app's
+ * session or storage. An HTML file inside the workspace may load sibling
+ * assets; every other one is served on its own.
+ */
+export function WorkspaceBrowserPreview(props: WorkspaceBrowserPreviewProps) {
   const insideWorkspace =
     mediaFileReference(props.absolutePath, props.workspaceRoot).relativePath !== undefined;
-  const isWorkspaceHtml = insideWorkspace && !isPdfPreviewFile(props.absolutePath);
+  return insideWorkspace && !isPdfPreviewFile(props.absolutePath) ? (
+    <WorkspaceHtmlPreview {...props} />
+  ) : (
+    <SingleDocumentPreview {...props} />
+  );
+}
+
+/** A document of one file. It loads again only when that file changed, so its reader keeps the page. */
+function SingleDocumentPreview(props: WorkspaceBrowserPreviewProps) {
+  const resource = useMemo(
+    () =>
+      workspaceAssetResource({
+        kind: "media-file",
+        threadRef: props.threadRef,
+        draft: props.draft,
+        workspaceRoot: props.workspaceRoot,
+        absolutePath: props.absolutePath,
+      }),
+    [props.threadRef, props.draft, props.workspaceRoot, props.absolutePath],
+  );
+  const {
+    src: latest,
+    revision,
+    failed,
+    again,
+  } = useWorkspaceMedia(props.environmentId, resource, props.workspaceMutationId);
+  const { src: shown } = useMediaSource(latest, revision, { failed, holdPending: true });
+  const pdf = isPdfPreviewFile(props.absolutePath);
+  if (failed) return <FilePreviewFailed onRetry={again} />;
+  // An encrypted PDF is a button to download it, which needs an address that is still good.
+  const src = pdf && latest !== null && isEncryptedEnvironmentUrl(latest) ? latest : shown;
+  if (src === null) return <FileSurfaceLoading label="Loading file preview…" />;
+  return <BrowserDocumentFrame src={src} title={props.title} pdf={pdf} onRetry={again} />;
+}
+
+function FilePreviewFailed(props: { readonly onRetry: () => void }) {
+  return <FileSurfaceFailure message="Could not load the preview." onRetry={props.onRetry} />;
+}
+
+function WorkspaceHtmlPreview(props: WorkspaceBrowserPreviewProps) {
   const [scriptsAllowed, setScriptsAllowed] = useWorkspaceHtmlScripts(
     props.environmentId,
     props.absolutePath,
   );
   const resource = useMemo(() => {
     const asset = workspaceAssetResource({
-      kind: insideWorkspace ? "workspace-file" : "media-file",
+      kind: "workspace-file",
       threadRef: props.threadRef,
       draft: props.draft,
       workspaceRoot: props.workspaceRoot,
       absolutePath: props.absolutePath,
     });
-    return isWorkspaceHtml &&
-      (asset._tag === "workspace-file" || asset._tag === "draft-workspace-file")
+    return asset._tag === "workspace-file" || asset._tag === "draft-workspace-file"
       ? { ...asset, scriptsAllowed }
       : asset;
-  }, [
-    insideWorkspace,
-    isWorkspaceHtml,
-    props.threadRef,
-    props.draft,
-    props.workspaceRoot,
-    props.absolutePath,
-    scriptsAllowed,
-  ]);
+  }, [props.threadRef, props.draft, props.workspaceRoot, props.absolutePath, scriptsAllowed]);
   const assetUrl = useAssetUrlState(props.environmentId, resource);
+  const refresh = useAssetUrlRefresh(props.environmentId, resource);
+  const [attempt, setAttempt] = useState(0);
+  const again = () =>
+    void refresh()
+      .catch(() => undefined)
+      .then(() => setAttempt((last) => last + 1));
+  const revision =
+    attempt === 0
+      ? props.workspaceMutationId
+      : JSON.stringify([props.workspaceMutationId, attempt]);
   const revisionSuffix =
-    props.workspaceMutationId === null
+    revision === null
       ? ""
-      : `${assetUrl._tag === "Success" && assetUrl.url.includes("?") ? "&" : "?"}workspace-revision=${encodeURIComponent(props.workspaceMutationId)}`;
+      : `${assetUrl._tag === "Success" && assetUrl.url.includes("?") ? "&" : "?"}workspace-revision=${encodeURIComponent(revision)}`;
 
-  if (assetUrl._tag === "Failure") {
-    return (
-      <div className="flex min-h-0 flex-1 items-center justify-center px-6 text-center text-xs leading-relaxed text-destructive">
-        Unable to load file preview.
-      </div>
-    );
-  }
+  if (assetUrl._tag === "Failure") return <FilePreviewFailed onRetry={again} />;
   if (assetUrl._tag !== "Success") {
     return <FileSurfaceLoading label="Loading file preview…" />;
   }
   return (
     <>
-      {isWorkspaceHtml ? (
-        <WorkspaceHtmlScriptsBar allowed={scriptsAllowed} onChange={setScriptsAllowed} />
-      ) : null}
-      {isWorkspaceHtml && isEncryptedEnvironmentUrl(assetUrl.url) ? (
+      <WorkspaceHtmlScriptsBar allowed={scriptsAllowed} onChange={setScriptsAllowed} />
+      {isEncryptedEnvironmentUrl(assetUrl.url) ? (
         <FileSurfaceNotice>
           Some files can’t load over an encrypted remote connection.
         </FileSurfaceNotice>
@@ -309,8 +342,9 @@ function WorkspaceBrowserPreview(props: {
       <BrowserDocumentFrame
         src={`${assetUrl.url}${revisionSuffix}`}
         title={props.title}
-        pdf={isPdfPreviewFile(props.absolutePath)}
-        scriptsAllowed={isWorkspaceHtml ? scriptsAllowed : undefined}
+        pdf={false}
+        scriptsAllowed={scriptsAllowed}
+        onRetry={again}
       />
     </>
   );
@@ -397,7 +431,7 @@ function WorkspaceAudioPreview(props: {
   if (failed || (url !== null && failedUrl === url)) {
     return (
       <FileSurfaceFailure
-        message="Unable to load audio."
+        message="Could not load audio."
         onRetry={() => {
           setFailedUrl(null);
           void refresh().catch(() => undefined);
@@ -413,223 +447,6 @@ function WorkspaceAudioPreview(props: {
       name={props.name}
       onError={() => setFailedUrl(url)}
     />
-  );
-}
-
-function clampFileLine(contents: string, requestedLine: number): number {
-  let lineCount = 1;
-  for (let index = 0; index < contents.length; index += 1) {
-    const character = contents.charCodeAt(index);
-    if (character === 10) {
-      lineCount += 1;
-    } else if (character === 13) {
-      lineCount += 1;
-      if (contents.charCodeAt(index + 1) === 10) index += 1;
-    }
-  }
-  return Math.min(Math.max(1, requestedLine), lineCount);
-}
-
-function updateFileLinkReveal(fileContainer: HTMLElement, line: number | null): void {
-  const root = fileContainer.shadowRoot ?? fileContainer;
-  for (const element of root.querySelectorAll<HTMLElement>(`[${FILE_LINK_REVEAL_ATTRIBUTE}]`)) {
-    element.removeAttribute(FILE_LINK_REVEAL_ATTRIBUTE);
-  }
-  if (line === null) return;
-
-  root
-    .querySelector<HTMLElement>(`[data-line="${line}"]`)
-    ?.setAttribute(FILE_LINK_REVEAL_ATTRIBUTE, "");
-  root
-    .querySelector<HTMLElement>(`[data-column-number="${line}"]`)
-    ?.setAttribute(FILE_LINK_REVEAL_ATTRIBUTE, "");
-}
-
-/**
- * Frames to keep retrying while the file contents or line metrics are not
- * available yet (fresh mounts hydrate asynchronously).
- */
-const REVEAL_MAX_ATTEMPTS = 30;
-/**
- * After scrolling to the target, hold it for a short window so late
- * programmatic scroll resets (editable-editor focus and state restoration)
- * cannot silently snap the file back to the top. Real user input cancels the
- * guard immediately.
- */
-const REVEAL_GUARD_FRAMES = 20;
-const REVEAL_GUARD_TOLERANCE_PX = 2;
-
-interface FileRevealState {
-  frameId: number | null;
-  cancelGuard: (() => void) | null;
-  handledRequestId: number | null;
-  latestRequestId: number | null;
-}
-
-function useFileLineReveal(
-  relativePath: string | null,
-  revealLine: number | null,
-  revealRequestId: number,
-): FilePostRender {
-  const [revealStatesByPath] = useState(() => new Map<string, FileRevealState>());
-
-  return useCallback<FilePostRender>(
-    (fileContainer, instance, phase) => {
-      if (relativePath === null) return;
-
-      const existingState = revealStatesByPath.get(relativePath);
-      const state: FileRevealState = existingState ?? {
-        frameId: null,
-        cancelGuard: null,
-        handledRequestId: null,
-        latestRequestId: null,
-      };
-      if (!existingState) revealStatesByPath.set(relativePath, state);
-
-      const cancelPendingReveal = () => {
-        if (state.frameId !== null) {
-          cancelAnimationFrame(state.frameId);
-          state.frameId = null;
-        }
-        state.cancelGuard?.();
-      };
-
-      if (phase === "unmount") {
-        cancelPendingReveal();
-        return;
-      }
-
-      const contents = instance.file?.contents;
-      const targetLine =
-        revealLine === null || contents === undefined ? null : clampFileLine(contents, revealLine);
-      updateFileLinkReveal(fileContainer, targetLine);
-
-      if (!(instance instanceof VirtualizedFile)) return;
-
-      if (state.latestRequestId !== revealRequestId) {
-        cancelPendingReveal();
-        state.latestRequestId = revealRequestId;
-        state.handledRequestId = null;
-      }
-
-      if (revealLine === null) {
-        fileContainer.style.minHeight = "";
-        return;
-      }
-
-      const scrollContainer = fileContainer.closest<HTMLElement>(".file-preview-virtualizer");
-      if (!scrollContainer) return;
-      fileContainer.style.minHeight = `${Math.ceil(
-        Math.max(instance.height, scrollContainer.clientHeight),
-      )}px`;
-
-      if (state.handledRequestId === revealRequestId || state.frameId !== null) {
-        return;
-      }
-
-      const resolveScrollTarget = (line: number): number | null => {
-        const linePosition = instance.getLinePosition(line);
-        if (!linePosition) return null;
-
-        const scrollContainerRect = scrollContainer.getBoundingClientRect();
-        const fileTop =
-          scrollContainer.scrollTop +
-          fileContainer.getBoundingClientRect().top -
-          scrollContainerRect.top;
-        const root = fileContainer.shadowRoot ?? fileContainer;
-        const renderedLineElement = root.querySelector<HTMLElement>(`[data-line="${line}"]`);
-        const renderedLineRect = renderedLineElement?.getBoundingClientRect();
-
-        return resolveCenteredFileLineScrollTop({
-          scrollTop: scrollContainer.scrollTop,
-          scrollHeight: scrollContainer.scrollHeight,
-          viewportTop: scrollContainerRect.top,
-          viewportHeight: scrollContainer.clientHeight,
-          fileTop,
-          estimatedLine: linePosition,
-          ...(renderedLineRect && renderedLineRect.height > 0
-            ? {
-                renderedLine: {
-                  top: renderedLineRect.top,
-                  height: renderedLineRect.height,
-                },
-              }
-            : {}),
-        });
-      };
-
-      const guardScrollTarget = (line: number) => {
-        let framesLeft = REVEAL_GUARD_FRAMES;
-        let guardFrameId: number | null = null;
-        const cancelGuard = () => {
-          if (guardFrameId !== null) {
-            cancelAnimationFrame(guardFrameId);
-            guardFrameId = null;
-          }
-          scrollContainer.removeEventListener("wheel", cancelGuard);
-          scrollContainer.removeEventListener("touchstart", cancelGuard);
-          scrollContainer.removeEventListener("pointerdown", cancelGuard, true);
-          window.removeEventListener("keydown", cancelGuard, true);
-          if (state.cancelGuard === cancelGuard) state.cancelGuard = null;
-        };
-        scrollContainer.addEventListener("wheel", cancelGuard, { passive: true });
-        scrollContainer.addEventListener("touchstart", cancelGuard, { passive: true });
-        // Pierre stops gutter pointer events from bubbling. Listen in capture
-        // so starting a comment cancels the reveal guard before the row expands.
-        scrollContainer.addEventListener("pointerdown", cancelGuard, {
-          passive: true,
-          capture: true,
-        });
-        window.addEventListener("keydown", cancelGuard, true);
-        const holdTarget = () => {
-          guardFrameId = null;
-          framesLeft -= 1;
-          if (framesLeft <= 0 || !scrollContainer.isConnected) {
-            cancelGuard();
-            return;
-          }
-          const targetTop = resolveScrollTarget(line);
-          if (
-            targetTop !== null &&
-            Math.abs(scrollContainer.scrollTop - targetTop) > REVEAL_GUARD_TOLERANCE_PX
-          ) {
-            scrollContainer.scrollTop = targetTop;
-          }
-          guardFrameId = requestAnimationFrame(holdTarget);
-        };
-        guardFrameId = requestAnimationFrame(holdTarget);
-        state.cancelGuard = cancelGuard;
-      };
-
-      const scheduleReveal = (attempt: number) => {
-        state.frameId = requestAnimationFrame(() => {
-          state.frameId = null;
-          if (state.latestRequestId !== revealRequestId || !fileContainer.isConnected) {
-            return;
-          }
-
-          // Contents and line metrics can lag the first post-render on fresh
-          // mounts; clamping against missing contents would scroll to line 1
-          // and wrongly mark the request handled.
-          const currentContents = instance.file?.contents;
-          const line =
-            currentContents === undefined ? null : clampFileLine(currentContents, revealLine);
-          const targetTop = line === null ? null : resolveScrollTarget(line);
-          if (line === null || targetTop === null) {
-            if (attempt < REVEAL_MAX_ATTEMPTS) scheduleReveal(attempt + 1);
-            return;
-          }
-          updateFileLinkReveal(fileContainer, line);
-
-          scrollContainer.scrollTop = targetTop;
-          state.handledRequestId = revealRequestId;
-          guardScrollTarget(line);
-        });
-      };
-
-      scheduleReveal(0);
-    },
-    [revealStatesByPath, relativePath, revealLine, revealRequestId],
   );
 }
 
@@ -712,6 +529,12 @@ interface FileSelectionOverride {
   range: SelectedLineRange | null;
 }
 
+/** The unfinished comment of each open file, kept while its tab or its chat is another. Session-only. */
+const unfinishedComments = new Map<
+  string,
+  { readonly entry: FileCommentAnnotationEntry; readonly contents: string }
+>();
+
 function EditableFileSurface({
   environmentId,
   cwd,
@@ -726,7 +549,35 @@ function EditableFileSurface({
 }: EditableFileSurfaceProps) {
   const addReviewComment = useComposerDraftStore((store) => store.addReviewComment);
   const removeReviewComment = useComposerDraftStore((store) => store.removeReviewComment);
-  const [lineAnnotations, setLineAnnotations] = useState<FileCommentLineAnnotation[]>([]);
+  const heldComments = useComposerDraftStore(
+    (store) => store.getComposerDraft(composerDraftTarget)?.reviewComments,
+  );
+  const commentKey = JSON.stringify([composerDraftTarget, environmentId, cwd, relativePath]);
+  const [lineAnnotations, setLineAnnotations] = useState<FileCommentLineAnnotation[]>(() => {
+    const held = fileCommentsInMessageBox(heldComments ?? [], relativePath, contents);
+    const unfinished = unfinishedComments.get(commentKey);
+    if (!unfinished) return held;
+    const { entry } = unfinished;
+    const annotation = { lineNumber: entry.endLine, metadata: { entries: [entry] } };
+    return [...held, ...fileCommentsAfterReload([annotation], unfinished.contents, contents)];
+  });
+  const [draftText, setDraftText] = useState(
+    () => unfinishedComments.get(commentKey)?.entry.text ?? "",
+  );
+  // Coming back to an unfinished comment leaves the focus where it is.
+  const [begunCommentId, setBegunCommentId] = useState<string | null>(null);
+  // A comment lives in the message box. Once it was sent or taken out there it goes here too, or
+  // the next letter typed in the file would put it back.
+  const isGone = (entry: FileCommentAnnotationEntry) =>
+    entry.kind === "comment" && !heldComments?.some((comment) => comment.id === entry.id);
+  if (lineAnnotations.some((annotation) => annotation.metadata.entries.some(isGone))) {
+    setLineAnnotations(
+      lineAnnotations.flatMap((annotation) => {
+        const entries = annotation.metadata.entries.filter((entry) => !isGone(entry));
+        return entries.length > 0 ? [{ ...annotation, metadata: { entries } }] : [];
+      }),
+    );
+  }
   const [selectionOverride, setSelectionOverride] = useState<FileSelectionOverride | null>(null);
   const selectedRange =
     selectionOverride?.revealRequestId === revealRequestId ? selectionOverride.range : null;
@@ -750,12 +601,14 @@ function EditableFileSurface({
     editableFileContents(environmentId, cwd, relativePath, contents),
   );
   const [editedContents, setEditedContents] = useState<string | null>(null);
-  if (contents !== (editedContents ?? externalFile.contents)) {
+  const editorContents = editedContents ?? externalFile.contents;
+  // While someone is at work in the editor, a change from elsewhere goes in as an edit. A new file
+  // would take the caret away, and what they type next would land in the chat's message box.
+  const [editorFocused, setEditorFocused] = useState(false);
+  if (contents !== editorContents && !editorFocused) {
     setExternalFile(editableFileContents(environmentId, cwd, relativePath, contents));
     setEditedContents(null);
-    setLineAnnotations(
-      fileCommentsAfterReload(lineAnnotations, editedContents ?? externalFile.contents, contents),
-    );
+    setLineAnnotations(fileCommentsAfterReload(lineAnnotations, editorContents, contents));
   }
   const { ready: editable, onPostRender: onEditablePostRender } =
     useEditableAfterHighlight(externalFile);
@@ -767,10 +620,26 @@ function EditableFileSurface({
       },
       onComplete: () => {
         editorRef.current = null;
+        setEditorFocused(false);
+      },
+      onFocus: () => setEditorFocused(true),
+      onBlur: () => {
+        // Another app's window in front leaves the caret here.
+        if (!surfaceRef.current?.contains(document.activeElement)) setEditorFocused(false);
       },
     }),
     [],
   );
+
+  useLayoutEffect(() => {
+    const editor = editorRef.current;
+    if (contents === editorContents || !editor) return;
+    const text = editor.getText();
+    if (text === contents) return;
+    editor.applyEdits([editBetween(text, contents)]);
+    // Undoing this would save the earlier contents over an agent's change.
+    editor.getEditState()?.document?.clearHistory();
+  }, [contents, editorContents]);
 
   // Mirrors the draft out to the save queue, the optimistic file query and the
   // composer's review comments.
@@ -786,7 +655,13 @@ function EditableFileSurface({
         editor.getEditState()?.document?.clearHistory();
       }
       // Adopting an external change reports it as an edit; it is already on disk.
-      if (file.contents === getProjectFileContents(environmentId, cwd, relativePath)) return;
+      if (file.contents === getProjectFileContents(environmentId, cwd, relativePath)) {
+        setEditedContents(file.contents === externalFile.contents ? null : file.contents);
+        setLineAnnotations((current) =>
+          fileCommentsAfterReload(current, editorContents, file.contents),
+        );
+        return;
+      }
       setEditedContents(file.contents);
       setProjectFileQueryData(environmentId, cwd, relativePath, file.contents);
       saveCoordinator.change(file.contents);
@@ -816,6 +691,7 @@ function EditableFileSurface({
       composerDraftTarget,
       cwd,
       editedContents,
+      editorContents,
       environmentId,
       externalFile,
       relativePath,
@@ -883,13 +759,16 @@ function EditableFileSurface({
     editorRef.current?.setSelections([]);
     editorRef.current?.blur();
     const { startLine, endLine } = normalizeFileCommentRange(range);
+    const id = nextFileCommentId();
+    setBegunCommentId(id);
     const draftEntry: FileCommentAnnotationEntry = {
-      id: nextFileCommentId(),
+      id,
       kind: "draft",
       startLine,
       endLine,
       text: "",
     };
+    setDraftText("");
     setLineAnnotations((current) => {
       const withoutDraft = current.flatMap((annotation) => {
         const entries = annotation.metadata.entries.filter((entry) => entry.kind !== "draft");
@@ -917,9 +796,19 @@ function EditableFileSurface({
       );
     });
   }, []);
-  const hasOpenCommentForm = lineAnnotations.some((annotation) =>
-    annotation.metadata.entries.some((entry) => entry.kind === "draft"),
-  );
+  const unfinishedComment = lineAnnotations
+    .flatMap((annotation) => annotation.metadata.entries)
+    .find((entry) => entry.kind === "draft");
+  const hasOpenCommentForm = unfinishedComment !== undefined;
+  useEffect(() => {
+    if (!unfinishedComment) unfinishedComments.delete(commentKey);
+    else {
+      unfinishedComments.set(commentKey, {
+        entry: { ...unfinishedComment, text: draftText },
+        contents: editorContents,
+      });
+    }
+  }, [commentKey, draftText, editorContents, unfinishedComment]);
   useEffect(() => {
     const root = surfaceRef.current;
     if (!root) return;
@@ -998,7 +887,9 @@ function EditableFileSurface({
                     key={entry.id}
                     kind={entry.kind}
                     rangeLabel={formatFileCommentRange(entry.startLine, entry.endLine)}
-                    text={entry.text}
+                    text={entry.kind === "draft" ? draftText : entry.text}
+                    focusOnMount={entry.id === begunCommentId}
+                    onTextChange={setDraftText}
                     onCancel={() => removeAnnotationEntry(entry.id)}
                     onComment={(text) => submitAnnotationEntry(entry.id, text)}
                     onDelete={() => removeAnnotationEntry(entry.id)}
@@ -1021,6 +912,7 @@ function RenderedMarkdownSurface({
   contents,
   threadRef,
   readOnly,
+  placeKey,
   onPendingChange,
 }: Omit<
   EditableFileSurfaceProps,
@@ -1033,7 +925,9 @@ function RenderedMarkdownSurface({
 > & {
   threadRef: ScopedThreadRef;
   readOnly: boolean;
+  placeKey: string;
 }) {
+  const keptScrollTop = useKeptScrollTop(placeKey);
   const saveCoordinator = useFileSaveCoordinator({
     environmentId,
     cwd,
@@ -1042,7 +936,7 @@ function RenderedMarkdownSurface({
   });
 
   return (
-    <ScrollArea className="min-h-0 flex-1">
+    <ScrollArea ref={keptScrollTop} className="min-h-0 flex-1">
       <FileMarkdownPreview
         text={contents}
         cwd={cwd}
@@ -1070,6 +964,13 @@ function renderedToggleLabel(mode: "markdown" | "html" | "table", rendered: bool
   if (mode === "markdown") return rendered ? "Show markdown source" : "Show rendered markdown";
   if (mode === "table") return rendered ? "Show source" : "Show table";
   return rendered ? "Show HTML source" : "Show rendered page";
+}
+
+/** Why the contents on screen stay although the file could not be read again. */
+function keptFileNotice(error: ProjectReadFileError): string {
+  return error.failure === "operation_failed" && error.operation === "realpath-target"
+    ? "This file was deleted or moved. What you see here is no longer on disk."
+    : `${filePreviewReadErrorMessage(error)} What you see here may be out of date.`;
 }
 
 function initialExplorerOpen(): boolean {
@@ -1252,16 +1153,30 @@ export default function FilePreviewPanel({
   const copyableContents = copyableFilePreviewContents(file.data, !isMedia && !isPdf);
   const encrypted =
     environmentHttpBaseUrl !== null && isEncryptedEnvironmentUrl(environmentHttpBaseUrl);
-  const openAsDownload = encrypted && previewPath !== null && opensAsEncryptedDownload(previewPath);
+  const absolutePath =
+    relativePath && attachment === undefined ? resolvePathLinkTarget(relativePath, cwd) : null;
+  // Only a file that is there: its contents came, or are nothing to read as text.
+  const isBinary = file.readError?.failure === "binary_file";
+  const linkedFile = useSaveLinkedFile(
+    threadRef,
+    previewPath !== null && (isBinary || file.data !== null) ? absolutePath : null,
+  );
+  // Then the button stands in the place of the preview, and not in the bar as well.
+  const saveInstead = linkedFile !== null && isBinary && !isMedia && !renderBrowserFile;
+  // Saving covers it where the computer knows how.
+  const openAsDownload =
+    encrypted &&
+    linkedFile === null &&
+    previewPath !== null &&
+    opensAsEncryptedDownload(previewPath);
   const canOpenInBrowser =
     previewPath !== null &&
     attachment === undefined &&
     !isVideo &&
     (openAsDownload ||
       (!encrypted && canOperatePreview && previewAvailable && isBrowserPreviewFile(previewPath)));
-  const absolutePath =
-    relativePath && attachment === undefined ? resolvePathLinkTarget(relativePath, cwd) : null;
-  const onFilePostRender = useFileLineReveal(relativePath, revealLine, revealRequestId);
+  const placeKey = JSON.stringify([environmentId, threadRef.threadId, cwd, relativePath]);
+  const onFilePostRender = useFileLineReveal(relativePath, placeKey, revealLine, revealRequestId);
   useWorkspaceMutationRefresh({
     enabled:
       attachment === undefined &&
@@ -1320,7 +1235,7 @@ export default function FilePreviewPanel({
       toastManager.add(
         stackedThreadToast({
           type: "error",
-          title: "Unable to open file in browser",
+          title: "Could not open file in browser",
           description: error instanceof Error ? error.message : "An error occurred.",
         }),
       );
@@ -1378,6 +1293,7 @@ export default function FilePreviewPanel({
               keybindings={keybindings}
               availableEditors={availableEditors}
               openInCwd={absolutePath}
+              isFile={!isDirectory}
               compact
             />
           ) : null}
@@ -1419,6 +1335,15 @@ export default function FilePreviewPanel({
               contents={copyableContents}
             />
           ) : null}
+          {linkedFile && !saveInstead ? (
+            <FileSurfaceAction
+              label={linkedFile.saving ? "Saving file…" : "Save file"}
+              disabled={linkedFile.saving}
+              onPress={linkedFile.save}
+            >
+              <DownloadIcon className="size-3.5" />
+            </FileSurfaceAction>
+          ) : null}
           {canOpenInBrowser ? (
             <FileSurfaceAction
               label={openAsDownload ? "Download file" : "Open file in preview browser"}
@@ -1454,6 +1379,14 @@ export default function FilePreviewPanel({
       file.data?.truncated ? (
         <div className="shrink-0 border-b border-warning/20 bg-warning-surface px-3 py-1.5 text-2xs text-warning-foreground">
           Preview limited to the first 1 MB of a {file.data.byteLength.toLocaleString()} byte file.
+        </div>
+      ) : null}
+      {previewPath && file.data !== null && file.readError !== null && !saveInstead ? (
+        <div
+          role="status"
+          className="shrink-0 border-b border-warning/20 bg-warning-surface px-3 py-1.5 text-2xs text-warning-foreground"
+        >
+          {keptFileNotice(file.readError)}
         </div>
       ) : null}
       <div className="@container/file-preview relative flex min-h-0 flex-1 overflow-hidden">
@@ -1515,6 +1448,26 @@ export default function FilePreviewPanel({
               title={relativePath}
               workspaceMutationId={workspaceMutationId}
             />
+          ) : relativePath && saveInstead ? (
+            // In a narrow panel the file explorer lies over the content. It must not hide the button.
+            <div
+              className={cn(
+                "flex min-h-0 flex-1 flex-col",
+                showExplorer && "@max-[34rem]/file-preview:pr-64",
+              )}
+            >
+              <FileSurfaceNoPreview name={relativePath}>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={linkedFile.saving}
+                  onClick={linkedFile.save}
+                >
+                  <DownloadIcon />
+                  {linkedFile.saving ? "Saving…" : "Save file"}
+                </Button>
+              </FileSurfaceNoPreview>
+            </div>
           ) : relativePath && file.error && file.data === null ? (
             <div
               role="alert"
@@ -1541,6 +1494,15 @@ export default function FilePreviewPanel({
                     . Check the link's path or locate the file in Files.
                   </p>
                 ) : null}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  className="self-center"
+                  onClick={file.refresh}
+                >
+                  Try again
+                </Button>
               </div>
             </div>
           ) : relativePath && file.data === null ? (
@@ -1557,7 +1519,9 @@ export default function FilePreviewPanel({
                 relativePath={relativePath}
                 threadRef={threadRef}
                 contents={file.data.contents}
-                readOnly={isHostFile || !canWriteFiles}
+                // Saving a part of a long file would drop the rest of it.
+                readOnly={isHostFile || !canWriteFiles || file.data.truncated}
+                placeKey={placeKey}
                 onPendingChange={onPendingChange}
               />
             ) : tableDelimiter && renderTable ? (
@@ -1566,6 +1530,7 @@ export default function FilePreviewPanel({
                 name={relativePath}
                 text={file.data.contents}
                 delimiter={tableDelimiter}
+                placeKey={placeKey}
               />
             ) : file.data.truncated || isHostFile || !canWriteFiles ? (
               <SourceFilePreview
@@ -1577,7 +1542,7 @@ export default function FilePreviewPanel({
             ) : (
               <DiffWorkerPoolProvider>
                 <EditableFileSurface
-                  key={`${relativePath}:${resolvedTheme}`}
+                  key={relativePath}
                   environmentId={environmentId}
                   cwd={cwd}
                   relativePath={relativePath}

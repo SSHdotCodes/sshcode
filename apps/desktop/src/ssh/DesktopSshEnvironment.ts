@@ -93,14 +93,15 @@ export function toSshPasswordPromptError(
   let message: string;
   switch (cause._tag) {
     case "DesktopSshPromptRequestIdGenerationError":
-      message = "Secure randomness is unavailable.";
+      message = "SSHCode could not ask for the password. Try connecting again.";
       break;
     case "DesktopSshPromptWindowUnavailableError":
     case "DesktopSshPromptPresentationError":
-      message = "SSHCode window is not available for SSH authentication.";
+      message =
+        "SSHCode could not ask for the password, because its window is closed. Open it, then connect again.";
       break;
     case "DesktopSshPromptTimedOutError":
-      message = `SSH authentication timed out for ${cause.destination}.`;
+      message = `No password was entered in time for ${cause.destination}. Try connecting again.`;
       break;
     case "DesktopSshPromptCancelledError":
       message = `SSH authentication cancelled for ${cause.destination}.`;
@@ -109,7 +110,7 @@ export function toSshPasswordPromptError(
       message = "SSH authentication was cancelled because the app window closed.";
       break;
     case "DesktopSshPromptServiceStoppedError":
-      message = "SSH password prompt service stopped.";
+      message = "SSHCode is closing, so the password was not asked for.";
       break;
     default:
       return unexpectedPasswordPromptError(cause);

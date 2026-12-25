@@ -7,7 +7,13 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
-import { discardResponseBody, responsePayloads } from "@t3tools/shared/mcpResponsePayloads";
+import {
+  discardResponseBody,
+  type McpHttpResponse,
+  responsePayloads,
+} from "@t3tools/shared/mcpResponsePayloads";
+
+import { loopbackFetch } from "./loopbackFetch.ts";
 
 /**
  * Stdio-to-HTTP bridge for T3's MCP endpoint.
@@ -34,6 +40,12 @@ const bridgeError = (cause: unknown): AcpMcpBridgeError =>
     ? cause
     : new AcpMcpBridgeError(cause instanceof Error ? cause.message : String(cause), { cause });
 
+type FetchImplementation = (url: string, init?: RequestInit) => Promise<McpHttpResponse>;
+
+/** T3's own endpoint is plain HTTP on this computer; a user's server can be anywhere. */
+const fetchFor = (endpoint: string, authorization: string): FetchImplementation =>
+  authorization !== "" && endpoint.startsWith("http://127.0.0.1:") ? loopbackFetch : fetch;
+
 interface JsonRpcEnvelope {
   readonly id?: unknown;
   readonly method?: unknown;
@@ -51,7 +63,7 @@ export interface AcpMcpStdioBridgeOptions {
   readonly headers?: Readonly<Record<string, string>>;
   readonly input: NodeJS.ReadableStream;
   readonly output: { write(chunk: string): unknown };
-  readonly fetchImplementation?: (url: string, init?: RequestInit) => Promise<Response>;
+  readonly fetchImplementation?: FetchImplementation;
 }
 
 function asEnvelope(value: unknown): JsonRpcEnvelope | null {
@@ -78,7 +90,7 @@ export interface AcpMcpToolCallOptions {
   readonly authorization: string;
   readonly tool: string;
   readonly arguments: Readonly<Record<string, unknown>>;
-  readonly fetchImplementation?: (url: string, init?: RequestInit) => Promise<Response>;
+  readonly fetchImplementation?: FetchImplementation;
 }
 
 /**
@@ -91,7 +103,8 @@ export interface AcpMcpToolCallOptions {
 export function callAcpMcpTool(
   options: AcpMcpToolCallOptions,
 ): Effect.Effect<unknown, AcpMcpBridgeError> {
-  const fetchImplementation = options.fetchImplementation ?? fetch;
+  const fetchImplementation =
+    options.fetchImplementation ?? fetchFor(options.endpoint, options.authorization);
   return Effect.gen(function* () {
     // The bridge is single-fibered at creation time; concurrent sends only
     // read these after the sequential handshake, so plain locals suffice.
@@ -180,11 +193,14 @@ export function callAcpMcpTool(
 }
 
 export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.Effect<void> {
-  const fetchImplementation = options.fetchImplementation ?? fetch;
+  const fetchImplementation =
+    options.fetchImplementation ?? fetchFor(options.endpoint, options.authorization);
   const identity = {
     ...options.headers,
     ...(options.authorization === "" ? {} : { authorization: options.authorization }),
   };
+  // Agents read these errors, so a user's own server is not called SSHCode's.
+  const target = options.authorization === "" ? "The MCP server" : "T3 Code MCP endpoint";
   return Effect.gen(function* () {
     // Dispatch happens synchronously on the single stream fiber, so plain
     // locals carry the shared session state; forwards mutate them in
@@ -274,7 +290,7 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
             if (envelope.id !== undefined) {
               yield* respondWithError(
                 envelope.id,
-                `SSHCode MCP endpoint responded with HTTP ${response.status}.`,
+                `${target} responded with HTTP ${response.status}.`,
               );
             }
             return yield* discardResponseBody(response);
@@ -296,7 +312,7 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
           const error = Cause.squash(cause);
           return respondWithError(
             envelope.id,
-            `SSHCode MCP bridge request failed: ${error instanceof Error ? error.message : String(error)}`,
+            `${options.authorization === "" ? "The MCP server could not be reached" : "SSHCode MCP bridge request failed"}: ${error instanceof Error ? error.message : String(error)}`,
           );
         }),
       );

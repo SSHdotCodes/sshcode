@@ -3,6 +3,7 @@ import {
   MonitorError,
   OrchestratorMcpFailure,
   type MonitorListResult,
+  type MonitorStopAnswer,
   type MonitorStartInput,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -14,6 +15,7 @@ import { monitorBufferingProblem } from "../monitors/monitorCommandBuffering.ts"
 import * as MonitorService from "../monitors/MonitorService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
+import { compactAge } from "./compactAge.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { makeRepeatChecks, unchangedNotice } from "./repeatChecks.ts";
 import { assertFullAccess, assertLiveCaller, readCaller, unavailable } from "./threadAccess.ts";
@@ -36,7 +38,7 @@ export class MonitorMcpService extends Context.Service<
     readonly stop: (
       scope: McpInvocationContext.McpInvocationScope,
       monitorId: string,
-    ) => Effect.Effect<{ readonly stopped: boolean }, OrchestratorMcpFailure>;
+    ) => Effect.Effect<typeof MonitorStopAnswer.Type, OrchestratorMcpFailure>;
     readonly list: (
       scope: McpInvocationContext.McpInvocationScope,
       includeOutput: boolean,
@@ -50,9 +52,21 @@ const monitorFailure = (error: MonitorError) =>
     message: error.message,
   });
 
-/** `(?i)` before a pattern is how most languages ignore case; JavaScript wants a group. */
+/**
+ * `(?i)` before a pattern is how most languages ignore case; JavaScript wants a group. `/error/i`
+ * is how it writes one in code: read as text it would wait for the slashes and never wake. Flags
+ * tell it from a path; of the rest only `i`, `m` and `s` change what one line matches.
+ */
 const readWakePattern = (pattern: string) => {
-  const source = pattern.startsWith("(?i)") ? `(?i:${pattern.slice(4)})` : pattern;
+  const literal = /^\/(.+)\/([dgimsuvy]+)$/s.exec(pattern);
+  const flags = [...new Set(literal?.[2])].filter((flag) => "ims".includes(flag)).join("");
+  const source = pattern.startsWith("(?i)")
+    ? `(?i:${pattern.slice(4)})`
+    : literal
+      ? flags === ""
+        ? literal[1]!
+        : `(?${flags}:${literal[1]})`
+      : pattern;
   return Effect.try({
     try: () => {
       void new RegExp(source);
@@ -119,7 +133,7 @@ const make = Effect.gen(function* () {
           const ignored = input.durable
             ? [restartable && "restartable", silenceMs !== undefined && "silenceMs"].filter(Boolean)
             : [];
-          const started = yield* monitors
+          const { ended, ...started } = yield* monitors
             .start({
               ...(input.durable ? options : input),
               ...(typeof input.wakeOn === "string"
@@ -130,6 +144,13 @@ const make = Effect.gen(function* () {
               requestNamespace: scope.requestNamespace,
             })
             .pipe(Effect.mapError(monitorFailure));
+          if (ended === true)
+            return {
+              ...started,
+              wakePolicy: "None",
+              warning:
+                "Nothing was started: the monitor with this clientRequestId has ended. Use a new clientRequestId to run it again.",
+            };
           // Shell is too flexible to refuse on a guess: start it and say why it may stay silent.
           const warning =
             [
@@ -149,17 +170,39 @@ const make = Effect.gen(function* () {
       ),
     stop: (scope, monitorId) =>
       withCaller(scope, "monitor_stop", (thread) =>
-        monitors.stop(thread.id, monitorId).pipe(
-          Effect.map((stopped) => ({ stopped })),
-          Effect.mapError(monitorFailure),
-        ),
+        Effect.gen(function* () {
+          const stopped = yield* monitors
+            .stop(thread.id, monitorId)
+            .pipe(Effect.mapError(monitorFailure));
+          if (stopped) return { stopped };
+          // Ended before, or an id that never was: only the list tells them apart.
+          const running = (yield* monitors.list(thread.id)).map(
+            (monitor) => `${monitor.monitorId} (${monitor.description})`,
+          );
+          return running.length === 0 ? { stopped } : { stopped, running };
+        }),
       ),
     list: (scope, includeOutput) =>
       withCaller(scope, "monitor_list", (thread) =>
         Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
           const listed = (yield* monitors.list(thread.id)).map(
-            ({ threadId: _threadId, output, ...monitor }) => ({
+            ({
+              threadId: _threadId,
+              output,
+              startedAt,
+              timeoutMs,
+              persistent,
+              restartable,
+              silenceMs,
+              ...monitor
+            }) => ({
               ...monitor,
+              age: compactAge(now - startedAt),
+              ...(timeoutMs === null ? {} : { timeoutMs }),
+              ...(persistent ? { persistent } : {}),
+              ...(restartable ? { restartable } : {}),
+              ...(silenceMs == null ? {} : { silenceMs }),
               ...(includeOutput && output !== undefined ? { output } : {}),
             }),
           );
@@ -167,7 +210,7 @@ const make = Effect.gen(function* () {
           const since = repeatListChecks(
             thread.id,
             listed.map((monitor) => `${monitor.monitorId}:${monitor.state ?? "running"}`).join(","),
-            yield* Clock.currentTimeMillis,
+            now,
           );
           return since === undefined
             ? { monitors: listed }

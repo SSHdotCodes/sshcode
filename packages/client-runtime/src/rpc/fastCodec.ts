@@ -1,15 +1,22 @@
 import {
+  OrchestrationV2ArchivedShellSnapshot,
+  OrchestrationV2ArchivedShellStreamItem,
   OrchestrationV2ShellSnapshot,
   OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadBoundedSnapshot,
   OrchestrationV2ThreadFamily,
   OrchestrationV2ThreadHistoryPage,
+  OrchestrationV2ThreadLaunchResult,
+  OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadStreamItem,
+  ServerConfig,
+  ServerSettings,
   TrimmedNonEmptyString,
   TrimmedString,
   UsageSummary,
   type OrchestrationV2ShellSnapshot as ShellSnapshotType,
 } from "@t3tools/contracts";
+import { ServerConfigStreamWireEvent } from "@t3tools/contracts/serverConfigWire";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -20,6 +27,8 @@ import * as SchemaAST from "effect/SchemaAST";
 import type * as SchemaIssue from "effect/SchemaIssue";
 import * as SchemaParser from "effect/SchemaParser";
 import * as SchemaTransformation from "effect/SchemaTransformation";
+
+import { readPastUnknownWords } from "./unknownWords.ts";
 
 /** Returned by a compiled fast decoder when input is rejected and must fall back to Schema. */
 export const FAST_DECODE_FAILED = Symbol("fastCodec.failed");
@@ -535,8 +544,10 @@ export function makeFastEffectDecoder<S extends Schema.Top>(schema: S) {
   };
 }
 
-export function makeFastJsonCodec<S extends Schema.Top>(schema: S): AnyCodec<S> {
-  const decode = makeFastEffectDecoder(schema);
+export function makeFastJsonCodec<S extends Schema.Top>(
+  schema: S,
+  decode = makeFastEffectDecoder(schema),
+): AnyCodec<S> {
   return Schema.Unknown.pipe(
     Schema.decodeTo(
       Schema.Unknown,
@@ -552,25 +563,29 @@ export function makeFastJsonCodec<S extends Schema.Top>(schema: S): AnyCodec<S> 
   ) as unknown as AnyCodec<S>;
 }
 
+/** For chats and settings, which a newer server may send with words this build does not know. */
+const makeTolerantDecoder = <S extends Schema.Top>(schema: S) =>
+  readPastUnknownWords(schema, makeFastEffectDecoder(schema));
+
 export const decodeShellSnapshotFastEffect: (
   raw: unknown,
   options?: SchemaAST.ParseOptions,
-) => Effect.Effect<ShellSnapshotType, Schema.SchemaError> = makeFastEffectDecoder(
+) => Effect.Effect<ShellSnapshotType, Schema.SchemaError> = makeTolerantDecoder(
   OrchestrationV2ShellSnapshot,
 );
 
-export const decodeThreadBoundedSnapshotFastEffect = makeFastEffectDecoder(
+export const decodeThreadBoundedSnapshotFastEffect = makeTolerantDecoder(
   OrchestrationV2ThreadBoundedSnapshot,
 );
 
-export const decodeThreadHistoryPageFastEffect = makeFastEffectDecoder(
+export const decodeThreadHistoryPageFastEffect = makeTolerantDecoder(
   OrchestrationV2ThreadHistoryPage,
 );
 
-const fastShellChunkCodec = makeFastJsonCodec(Schema.NonEmptyArray(OrchestrationV2ShellStreamItem));
-const fastThreadChunkCodec = makeFastJsonCodec(
-  Schema.NonEmptyArray(OrchestrationV2ThreadStreamItem),
-);
+const ShellChunk = Schema.NonEmptyArray(OrchestrationV2ShellStreamItem);
+const ThreadChunk = Schema.NonEmptyArray(OrchestrationV2ThreadStreamItem);
+const fastShellChunkCodec = makeFastJsonCodec(ShellChunk, makeTolerantDecoder(ShellChunk));
+const fastThreadChunkCodec = makeFastJsonCodec(ThreadChunk, makeTolerantDecoder(ThreadChunk));
 
 const isNonEmptyArrayOf = (s: Schema.Top, target: Schema.Top): boolean =>
   s.ast._tag === "Arrays" &&
@@ -581,6 +596,17 @@ const isNonEmptyArrayOf = (s: Schema.Top, target: Schema.Top): boolean =>
 
 /** Answers that can hold thousands of entries: a lead's finished subagents, months of usage. */
 const LARGE_ANSWERS = new Set<Schema.Top>([OrchestrationV2ThreadFamily, UsageSummary]);
+
+/** Streams and answers with chats or settings that Effect's own decoder reads. */
+const TOLERANT_ITEMS = [ServerConfigStreamWireEvent, OrchestrationV2ArchivedShellStreamItem];
+const TOLERANT_ANSWERS = new Set<Schema.Top>([
+  ServerConfig,
+  ServerSettings,
+  OrchestrationV2ThreadFamily,
+  OrchestrationV2ArchivedShellSnapshot,
+  OrchestrationV2ThreadProjection,
+  OrchestrationV2ThreadLaunchResult,
+]);
 
 const isAnswer = <S extends Schema.Top>(schema: S): schema is S & { readonly value: Schema.Top } =>
   "value" in schema && "error" in schema && "defect" in schema;
@@ -612,9 +638,12 @@ function answerCodec<S extends Schema.Top>(
             Effect.mapError((error) => error.issue),
           );
           if (!isObj(raw) || raw._tag !== "Success" || !("value" in raw)) return whole;
-          read ??= LARGE_ANSWERS.has(value)
-            ? makeFastEffectDecoder(value)
-            : Schema.decodeUnknownEffect(Schema.toCodecJson(value));
+          if (read === undefined) {
+            read = LARGE_ANSWERS.has(value)
+              ? makeFastEffectDecoder(value)
+              : Schema.decodeUnknownEffect(Schema.toCodecJson(value));
+            if (TOLERANT_ANSWERS.has(value)) read = readPastUnknownWords(value, read);
+          }
           return read(raw.value, options).pipe(
             Effect.map((read): unknown => Exit.succeed(read)),
             Effect.catch(() => whole),
@@ -634,6 +663,11 @@ export function withFastStreamCodecs(
     if (isNonEmptyArrayOf(schema, OrchestrationV2ShellStreamItem)) return fastShellChunkCodec;
     if (isNonEmptyArrayOf(schema, OrchestrationV2ThreadStreamItem)) return fastThreadChunkCodec;
     const codec = baseCodecFor(schema);
+    if (TOLERANT_ITEMS.some((item) => isNonEmptyArrayOf(schema, item)))
+      return makeFastJsonCodec(
+        schema,
+        readPastUnknownWords(schema, Schema.decodeUnknownEffect(codec)),
+      );
     return isAnswer(schema) ? answerCodec(codec, schema) : codec;
   }) as typeof baseCodecFor;
 }

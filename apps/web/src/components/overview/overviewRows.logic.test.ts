@@ -3,6 +3,7 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  groupOverviewRowsByProject,
   needsYouLeadTitle,
   overviewNamesComputers,
   withoutRepeatedRequests,
@@ -39,9 +40,9 @@ describe("overviewNamesComputers", () => {
   it("names every row once a second computer is connected or still listed", () => {
     expect(overviewNamesComputers([mac, workstation], [{ environmentId: mac }])).toBe(true);
     // Workstation went offline, but its cached chat still shows beside the Mac's.
-    expect(overviewNamesComputers([mac], [{ environmentId: mac }, { environmentId: workstation }])).toBe(
-      true,
-    );
+    expect(
+      overviewNamesComputers([mac], [{ environmentId: mac }, { environmentId: workstation }]),
+    ).toBe(true);
   });
 });
 
@@ -75,5 +76,27 @@ describe("needsYouLeadTitle", () => {
     expect(needsYouLeadTitle({ title: "Release", leadTitle: "Release" })).toBeNull();
     expect(needsYouLeadTitle({ title: "Check logs", leadTitle: "Release" })).toBe("Release");
     expect(needsYouLeadTitle({ title: "Release", leadTitle: null })).toBeNull();
+  });
+});
+
+describe("groupOverviewRowsByProject", () => {
+  const rows = [
+    { title: "a", project: "notes" },
+    { title: "b", project: "sshcode" },
+    { title: "c", project: "tools" },
+    { title: "d", project: "sshcode" },
+    { title: "e", project: "tools" },
+    { title: "f", project: "sshcode" },
+  ];
+
+  it("leads with the busiest project and keeps each chat where the list had it", () => {
+    const groups = groupOverviewRowsByProject(rows, (row) => row.project);
+    expect(groups.map((group) => group.project)).toEqual(["sshcode", "tools", "notes"]);
+    expect(groups[0]!.rows.map((row) => row.title)).toEqual(["b", "d", "f"]);
+  });
+
+  it("keeps projects with as many chats in the order their first chat came", () => {
+    const groups = groupOverviewRowsByProject(rows.slice(0, 3), (row) => row.project);
+    expect(groups.map((group) => group.project)).toEqual(["notes", "sshcode", "tools"]);
   });
 });

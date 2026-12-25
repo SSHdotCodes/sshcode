@@ -1,11 +1,13 @@
 import { assert, it } from "@effect/vitest";
+import { NodeId, ThreadId, type OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as TestClock from "effect/testing/TestClock";
 
 import { v2ThreadShell } from "../../../../packages/client-runtime/src/state/orchestrationV2TestFixtures.ts";
-import { makeCache, overviewSummaryDigest } from "./OverviewSummary.ts";
+import { omitIdleSubagentShells } from "../orchestration-v2/ShellStream.ts";
+import { makeCache, overviewSummaryDigest, readOverviewDigest } from "./OverviewSummary.ts";
 
 it.effect("shares one write between two clients and refreshes only on a new key or force", () =>
   Effect.gen(function* () {
@@ -108,3 +110,108 @@ it("omitting archived chats leaves the summary and its cache key unchanged", () 
     overviewSummaryDigest([], [question], now),
   );
 });
+
+it.effect("reads the same digest without reading every idle subagent", () =>
+  Effect.gen(function* () {
+    const now = Date.UTC(2026, 11, 7, 6);
+    const ago = (minutes: number) => DateTime.makeUnsafe(now - minutes * 60_000);
+    const chat = (
+      name: string,
+      parent: string | null,
+      fields: Partial<OrchestrationV2ThreadShell>,
+    ): OrchestrationV2ThreadShell => ({
+      ...v2ThreadShell,
+      id: ThreadId.make(name),
+      title: name,
+      createdBy: parent === null ? "user" : "agent",
+      status: "completed",
+      latestRunCompletedAt: ago(5),
+      lineage: {
+        parentThreadId: parent === null ? null : ThreadId.make(parent),
+        relationshipToParent: parent === null ? null : "subagent",
+        rootThreadId: ThreadId.make(parent ?? name),
+      },
+      ...(parent === null
+        ? {}
+        : { forkedFrom: { type: "node" as const, nodeId: NodeId.make(`task:${name}`) } }),
+      ...fields,
+    });
+    const working = { status: "running", activityRunStatus: "running" } as const;
+    const waitingOn = (child: string) =>
+      ({
+        ...working,
+        blockedOnThreadWait: true,
+        overviewWaitTargets: [{ reference: NodeId.make(`task:${child}`) }],
+      }) as const;
+    const all = [
+      chat("waits on a finished subagent", null, waitingOn("done")),
+      chat("done", "waits on a finished subagent", {}),
+      chat("holds a finished task", null, {
+        ...working,
+        pendingBackgroundTasks: [
+          { taskId: "t", kind: "subagent", childThreadId: ThreadId.make("finished task") },
+        ],
+      }),
+      chat("finished task", "holds a finished task", {}),
+      chat("has a working subagent", null, {}),
+      chat("working", "has a working subagent", working),
+      chat("has a failed subagent", null, {}),
+      chat("failed", "has a failed subagent", { status: "failed", lastError: "No network" }),
+      chat("has a subagent with a question", null, {}),
+      chat("stopped", "has a subagent with a question", { status: "interrupted" }),
+      chat("has old subagents", null, {}),
+      ...Array.from({ length: 5 }, (_, index) => chat(`old ${index}`, "has old subagents", {})),
+    ];
+    const items = [
+      { kind: "stopped", id: "s", threadId: ThreadId.make("stopped"), at: ago(1), text: "Stopped" },
+    ];
+    const read = new Set<string>();
+    const projections = {
+      getShellSnapshot: (options?: Parameters<typeof familyOf>[0]) => {
+        const threads = familyOf(options);
+        for (const thread of threads) read.add(thread.id);
+        return Effect.succeed({
+          schemaVersion: 1,
+          snapshotSequence: 1,
+          threads,
+          archivedThreads: [],
+        });
+      },
+      getThreadShell: (threadId: ThreadId) => {
+        read.add(threadId);
+        return Effect.succeed(all.find((thread) => thread.id === threadId) ?? null);
+      },
+    };
+    const familyOf = (options?: {
+      readonly omitIdleSubagents?: "provider" | "all" | undefined;
+      readonly subagentFamilyOf?: ThreadId;
+    }) =>
+      options?.subagentFamilyOf === undefined
+        ? omitIdleSubagentShells(
+            // The database leaves idle subagents out before it knows who waits for them.
+            all.filter(
+              (thread) =>
+                options?.omitIdleSubagents === undefined ||
+                thread.lineage.parentThreadId === null ||
+                thread.status !== "completed",
+            ),
+            options?.omitIdleSubagents,
+          )
+        : all.filter(
+            (thread) =>
+              thread.lineage.parentThreadId !== null &&
+              thread.lineage.rootThreadId === options.subagentFamilyOf,
+          );
+
+    const digest = yield* readOverviewDigest(
+      projections,
+      { list: () => Effect.succeed({ items }) },
+      now,
+    );
+    assert.deepEqual(digest, overviewSummaryDigest(all, items, now));
+    for (const expected of ["its subagents are done", "No network", "Stopped"])
+      assert.include(digest.text, expected);
+    assert.equal(digest.text.split("its subagents are done").length - 1, 2);
+    assert.isFalse([...read].some((id) => id.startsWith("old ")));
+  }),
+);

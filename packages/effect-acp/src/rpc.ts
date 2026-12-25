@@ -2,6 +2,7 @@ import * as AcpCompat from "./compat.ts";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Schema from "effect/Schema";
+import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import * as AcpSchema from "./_generated/schema.gen.ts";
 import * as AcpSchemaV1 from "./_generated/schema-v1.gen.ts";
@@ -28,6 +29,21 @@ export const V1_CLIENT_METHODS = {
   terminal_kill: "terminal/kill",
 } as const;
 
+/**
+ * An answer that has nothing it must say. Agents send `null` for it instead of an empty object, as
+ * the protocol's own examples do (`session/load`).
+ */
+const answerOrNull = <S extends Schema.Top & { readonly Type: object }>(answer: S) =>
+  Schema.NullOr(answer).pipe(
+    Schema.decodeTo(
+      Schema.toType(answer),
+      SchemaTransformation.transform<S["Type"], S["Type"] | null>({
+        decode: (sent) => sent ?? {},
+        encode: (sent) => sent,
+      }),
+    ),
+  );
+
 const InitializeRpc = Rpc.make(AGENT_METHODS.initialize, {
   payload: AcpSchema.InitializeRequest,
   success: AcpSchema.InitializeResponse,
@@ -36,13 +52,13 @@ const InitializeRpc = Rpc.make(AGENT_METHODS.initialize, {
 
 const LoginRpc = Rpc.make(AGENT_METHODS.auth_login, {
   payload: AcpSchema.LoginAuthRequest,
-  success: AcpSchema.LoginAuthResponse,
+  success: answerOrNull(AcpSchema.LoginAuthResponse),
   error: AcpSchema.Error,
 });
 
 const LogoutRpc = Rpc.make(AGENT_METHODS.auth_logout, {
   payload: AcpSchema.LogoutAuthRequest,
-  success: AcpSchema.LogoutAuthResponse,
+  success: answerOrNull(AcpSchema.LogoutAuthResponse),
   error: AcpSchema.Error,
 });
 
@@ -78,7 +94,7 @@ const CloseSessionRpc = Rpc.make(AGENT_METHODS.session_close, {
 
 const DeleteSessionRpc = Rpc.make(AGENT_METHODS.session_delete, {
   payload: AcpSchema.DeleteSessionRequest,
-  success: AcpSchema.DeleteSessionResponse,
+  success: answerOrNull(AcpSchema.DeleteSessionResponse),
   error: AcpSchema.Error,
 });
 
@@ -90,13 +106,13 @@ const ListProvidersRpc = Rpc.make(AGENT_METHODS.providers_list, {
 
 const SetProviderRpc = Rpc.make(AGENT_METHODS.providers_set, {
   payload: AcpSchema.SetProviderRequest,
-  success: AcpSchema.SetProviderResponse,
+  success: answerOrNull(AcpSchema.SetProviderResponse),
   error: AcpSchema.Error,
 });
 
 const DisableProviderRpc = Rpc.make(AGENT_METHODS.providers_disable, {
   payload: AcpSchema.DisableProviderRequest,
-  success: AcpSchema.DisableProviderResponse,
+  success: answerOrNull(AcpSchema.DisableProviderResponse),
   error: AcpSchema.Error,
 });
 
@@ -155,13 +171,13 @@ const CompatInitializeRpc = Rpc.make(AGENT_METHODS.initialize, {
 
 const CompatAuthenticateV1Rpc = Rpc.make(V1_AGENT_METHODS.authenticate, {
   payload: AcpSchemaV1.AuthenticateRequest,
-  success: AcpSchemaV1.AuthenticateResponse,
+  success: answerOrNull(AcpSchemaV1.AuthenticateResponse),
   error: AcpSchemaV1.Error,
 });
 
 const CompatLogoutV1Rpc = Rpc.make(V1_AGENT_METHODS.logout, {
   payload: AcpSchemaV1.LogoutRequest,
-  success: AcpSchemaV1.LogoutResponse,
+  success: answerOrNull(AcpSchemaV1.LogoutResponse),
   error: AcpSchemaV1.Error,
 });
 
@@ -179,10 +195,12 @@ const CompatNewSessionRpc = Rpc.make(AGENT_METHODS.session_new, {
 
 const CompatLoadSessionV1Rpc = Rpc.make(V1_AGENT_METHODS.session_load, {
   payload: AcpSchemaV1.LoadSessionRequest,
-  success: Schema.Struct({
-    ...AcpSchemaV1.LoadSessionResponse.fields,
-    models: Schema.optionalKey(Schema.NullOr(AcpCompat.SessionModelState)),
-  }),
+  success: answerOrNull(
+    Schema.Struct({
+      ...AcpSchemaV1.LoadSessionResponse.fields,
+      models: Schema.optionalKey(Schema.NullOr(AcpCompat.SessionModelState)),
+    }),
+  ),
   error: AcpSchemaV1.Error,
 });
 
@@ -206,25 +224,29 @@ const CompatForkSessionRpc = Rpc.make(AGENT_METHODS.session_fork, {
 
 const CompatResumeSessionRpc = Rpc.make(AGENT_METHODS.session_resume, {
   payload: Schema.Union([AcpSchema.ResumeSessionRequest, AcpSchemaV1.ResumeSessionRequest]),
-  success: Schema.Union([
-    Schema.Struct({
-      ...AcpSchemaV1.ResumeSessionResponse.fields,
-      models: Schema.optionalKey(Schema.NullOr(AcpCompat.SessionModelState)),
-    }),
-    AcpSchema.ResumeSessionResponse,
-  ]),
+  success: answerOrNull(
+    Schema.Union([
+      Schema.Struct({
+        ...AcpSchemaV1.ResumeSessionResponse.fields,
+        models: Schema.optionalKey(Schema.NullOr(AcpCompat.SessionModelState)),
+      }),
+      AcpSchema.ResumeSessionResponse,
+    ]),
+  ),
   error: AcpSchema.Error,
 });
 
 const CompatCloseSessionRpc = Rpc.make(AGENT_METHODS.session_close, {
   payload: Schema.Union([AcpSchema.CloseSessionRequest, AcpSchemaV1.CloseSessionRequest]),
-  success: Schema.Union([AcpSchema.CloseSessionResponse, AcpSchemaV1.CloseSessionResponse]),
+  success: answerOrNull(
+    Schema.Union([AcpSchema.CloseSessionResponse, AcpSchemaV1.CloseSessionResponse]),
+  ),
   error: AcpSchema.Error,
 });
 
 const CompatDeleteSessionRpc = Rpc.make(AGENT_METHODS.session_delete, {
   payload: AcpSchema.DeleteSessionRequest,
-  success: AcpSchema.DeleteSessionResponse,
+  success: answerOrNull(AcpSchema.DeleteSessionResponse),
   error: AcpSchema.Error,
 });
 
@@ -236,19 +258,28 @@ const CompatListProvidersRpc = Rpc.make(AGENT_METHODS.providers_list, {
 
 const CompatSetProviderRpc = Rpc.make(AGENT_METHODS.providers_set, {
   payload: AcpSchema.SetProviderRequest,
-  success: AcpSchema.SetProviderResponse,
+  success: answerOrNull(AcpSchema.SetProviderResponse),
   error: AcpSchema.Error,
 });
 
 const CompatDisableProviderRpc = Rpc.make(AGENT_METHODS.providers_disable, {
   payload: AcpSchema.DisableProviderRequest,
-  success: AcpSchema.DisableProviderResponse,
+  success: answerOrNull(AcpSchema.DisableProviderResponse),
   error: AcpSchema.Error,
 });
 
 const CompatPromptRpc = Rpc.make(AGENT_METHODS.session_prompt, {
   payload: Schema.Union([AcpSchema.PromptRequest, AcpSchemaV1.PromptRequest]),
-  success: Schema.Union([AcpSchemaV1.PromptResponse, AcpSchema.PromptResponse]),
+  success: Schema.Union([
+    AcpSchemaV1.PromptResponse,
+    // Usage is still unstable in v1. Token counts of another shape must not cost the stop reason,
+    // which the v2 answer below does not have.
+    Schema.Struct({
+      stopReason: AcpSchemaV1.StopReason,
+      _meta: AcpSchemaV1.PromptResponse.fields._meta,
+    }),
+    AcpSchema.PromptResponse,
+  ]),
   error: AcpSchema.Error,
 });
 
@@ -266,13 +297,13 @@ const CompatSetSessionConfigOptionRpc = Rpc.make(AGENT_METHODS.session_set_confi
 
 const CompatSetSessionModelRpc = Rpc.make(V1_AGENT_METHODS.session_set_model, {
   payload: AcpCompat.SetSessionModelRequest,
-  success: AcpCompat.SetSessionModelResponse,
+  success: answerOrNull(AcpCompat.SetSessionModelResponse),
   error: AcpSchemaV1.Error,
 });
 
 const CompatSetSessionModeRpc = Rpc.make(V1_AGENT_METHODS.session_set_mode, {
   payload: AcpSchemaV1.SetSessionModeRequest,
-  success: AcpSchemaV1.SetSessionModeResponse,
+  success: answerOrNull(AcpSchemaV1.SetSessionModeResponse),
   error: AcpSchemaV1.Error,
 });
 

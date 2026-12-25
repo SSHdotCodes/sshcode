@@ -9,7 +9,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import type * as Scope from "effect/Scope";
 
-import { SshPasswordPromptError } from "./errors.ts";
+import { SshCommandError, SshPasswordPromptError } from "./errors.ts";
 
 export interface SshPasswordRequest {
   readonly destination: string;
@@ -59,6 +59,24 @@ export interface SshChildEnvironmentOptions {
   readonly baseEnv?: NodeJS.ProcessEnv;
   readonly askpassDirectory?: string;
   readonly authSecret?: string | null;
+  readonly expectedHosts?: ReadonlyArray<string>;
+}
+
+function normalizeExpectedHosts(hosts: ReadonlyArray<string> | undefined): string | undefined {
+  if (!hosts || hosts.length === 0) return undefined;
+  const cleaned = [
+    ...new Set(
+      hosts
+        .map((host) =>
+          host
+            .trim()
+            .toLowerCase()
+            .replace(/^\[([^\]]+)\](?::\d+)?$/u, "$1"),
+        )
+        .filter((host) => host.length > 0 && !/[\s|]/u.test(host)),
+    ),
+  ];
+  return cleaned.length > 0 ? `|${cleaned.join("|")}|` : undefined;
 }
 
 const SSH_ASKPASS_DIR_NAME = "t3code-ssh-askpass";
@@ -74,14 +92,75 @@ function joinSshAskpassPath(
 
 const ASKPASS_POSIX_SCRIPT = `#!/bin/sh
 # Invoked by ssh via SSH_ASKPASS when SSHCode re-runs ssh with a cached password
-# from the renderer's in-app prompt. We never expose a native dialog here - if
-# T3_SSH_AUTH_SECRET is missing, that's a caller bug and we fail loudly.
-if [ "\${T3_SSH_AUTH_SECRET+x}" = "x" ]; then
-  printf "%s\\n" "$T3_SSH_AUTH_SECRET"
-  exit 0
+# from the renderer's in-app prompt. Refuse host-key confirmations, key
+# passphrases, and prompts naming a different server.
+if [ "\${T3_SSH_AUTH_SECRET+x}" != "x" ]; then
+  printf 'SSHCode ssh-askpass invoked without T3_SSH_AUTH_SECRET.\\n' >&2
+  exit 1
 fi
-printf 'SSHCode ssh-askpass invoked without T3_SSH_AUTH_SECRET.\\n' >&2
-exit 1
+case "\${SSH_ASKPASS_PROMPT:-}" in
+  confirm|none)
+    printf 'SSHCode ssh-askpass refused non-password prompt.\\n' >&2
+    exit 1
+    ;;
+esac
+PROMPT="\${1:-}"
+case "$PROMPT" in
+  ""|*'
+'*)
+    printf 'SSHCode ssh-askpass refused unexpected prompt.\\n' >&2
+    exit 1
+    ;;
+esac
+PROMPT_LOWER="$(printf '%s' "$PROMPT" | tr '[:upper:]' '[:lower:]' | sed 's/[[:space:]]*$//')"
+PROMPT_HOST=""
+# Newer ssh puts "(user@host) " before what the server asks.
+case "$PROMPT_LOWER" in
+  "("*"@"*") "*)
+    BEFORE="\${PROMPT_LOWER%%) *}"
+    PROMPT_HOST="\${BEFORE##*@}"
+    PROMPT_LOWER="\${PROMPT_LOWER#*) }"
+    case "$PROMPT_LOWER" in
+      # FreeBSD and others ask "Password for user@name:", with the name the server has for itself.
+      "password:"|"password for "*":") ;;
+      *)
+        printf 'SSHCode ssh-askpass refused unexpected prompt.\\n' >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  *"@"*"'s password:")
+    BEFORE="\${PROMPT_LOWER%\\'s password:}"
+    PROMPT_HOST="\${BEFORE##*@}"
+    ;;
+  "password:"|"password for "*":")
+    ;;
+  *)
+    printf 'SSHCode ssh-askpass refused unexpected prompt.\\n' >&2
+    exit 1
+    ;;
+esac
+if [ -n "$PROMPT_HOST" ] && [ -n "\${T3_SSH_AUTH_HOSTS:-}" ]; then
+  case "$PROMPT_HOST" in
+    "["*"]":*) PROMPT_HOST="\${PROMPT_HOST#\\[}"; PROMPT_HOST="\${PROMPT_HOST%%\\]*}" ;;
+    "["*"]") PROMPT_HOST="\${PROMPT_HOST#\\[}"; PROMPT_HOST="\${PROMPT_HOST%\\]}" ;;
+  esac
+  case "$PROMPT_HOST" in
+    *"|"*)
+      printf 'SSHCode ssh-askpass refused prompt for unexpected host.\\n' >&2
+      exit 1
+      ;;
+  esac
+  case "$T3_SSH_AUTH_HOSTS" in
+    *"|$PROMPT_HOST|"*) ;;
+    *)
+      printf 'SSHCode ssh-askpass refused prompt for unexpected host.\\n' >&2
+      exit 1
+      ;;
+  esac
+fi
+printf "%s\\n" "$T3_SSH_AUTH_SECRET"
+exit 0
 `;
 
 const ASKPASS_WINDOWS_LAUNCHER_SCRIPT = `@echo off\r
@@ -89,15 +168,42 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0ssh-askpass.ps1" %*\r
 `;
 
 const ASKPASS_WINDOWS_SCRIPT = `# Invoked by ssh via SSH_ASKPASS (through ssh-askpass.cmd) when SSHCode re-runs\r
-# ssh with a cached password from the renderer's in-app prompt. We never expose\r
-# a native dialog here - if T3_SSH_AUTH_SECRET is missing, that's a caller bug\r
-# and we fail loudly.\r
-if ($null -ne $env:T3_SSH_AUTH_SECRET) {\r
-  [Console]::Out.WriteLine($env:T3_SSH_AUTH_SECRET)\r
-  exit 0\r
+# ssh with a cached password from the renderer's in-app prompt. Refuse host-key\r
+# confirmations, key passphrases, and prompts naming a different server.\r
+if ($null -eq $env:T3_SSH_AUTH_SECRET) {\r
+  [Console]::Error.WriteLine("SSHCode ssh-askpass invoked without T3_SSH_AUTH_SECRET.")\r
+  exit 1\r
 }\r
-[Console]::Error.WriteLine("SSHCode ssh-askpass invoked without T3_SSH_AUTH_SECRET.")\r
-exit 1\r
+if ($env:SSH_ASKPASS_PROMPT -in "confirm", "none") {\r
+  [Console]::Error.WriteLine("SSHCode ssh-askpass refused non-password prompt.")\r
+  exit 1\r
+}\r
+$prompt = $args -join " "\r
+if ($prompt -eq "" -or $prompt -match "[\\r\\n]") {\r
+  [Console]::Error.WriteLine("SSHCode ssh-askpass refused unexpected prompt.")\r
+  exit 1\r
+}\r
+$lower = $prompt.TrimEnd().ToLowerInvariant()\r
+$promptHost = $null\r
+if ($lower -match "^[^@]+@([^'\\s]+)'s password:$") {\r
+  $promptHost = $Matches[1]\r
+} elseif ($lower -match "^\\([^@]+@([^)\\s]+)\\) password(:| for .*:)$") {\r
+  $promptHost = $Matches[1]\r
+} elseif ($lower -match "^password(:| for .*:)$") {\r
+  $promptHost = ""\r
+} else {\r
+  [Console]::Error.WriteLine("SSHCode ssh-askpass refused unexpected prompt.")\r
+  exit 1\r
+}\r
+if ($promptHost -ne "" -and -not [string]::IsNullOrEmpty($env:T3_SSH_AUTH_HOSTS)) {\r
+  if ($promptHost -match "^\\[([^\\]]+)\\](?::\\d+)?$") { $promptHost = $Matches[1] }\r
+  if ($promptHost.Contains("|") -or -not $env:T3_SSH_AUTH_HOSTS.Contains("|$promptHost|")) {\r
+    [Console]::Error.WriteLine("SSHCode ssh-askpass refused prompt for unexpected host.")\r
+    exit 1\r
+  }\r
+}\r
+[Console]::Out.WriteLine($env:T3_SSH_AUTH_SECRET)\r
+exit 0\r
 `;
 
 // Lives as long as the scope of the ssh process that uses it, then is removed.
@@ -195,20 +301,27 @@ export const buildSshChildEnvironment = Effect.fn("ssh/auth.buildSshChildEnviron
   const directory = input.askpassDirectory ?? (yield* getDefaultSshAskpassDirectory());
   const sshAskpass = yield* ensureSshAskpassHelpers({ directory });
 
+  const expectedHosts = normalizeExpectedHosts(input.expectedHosts);
   return {
     ...baseEnv,
     SSH_ASKPASS: sshAskpass,
     SSH_ASKPASS_REQUIRE: "force",
     ...(input.authSecret === undefined ? {} : { T3_SSH_AUTH_SECRET: input.authSecret ?? "" }),
+    ...(expectedHosts === undefined ? {} : { T3_SSH_AUTH_HOSTS: expectedHosts }),
     ...(platform === "win32" || baseEnv.DISPLAY || hostDisplay ? {} : { DISPLAY: "t3code" }),
   };
 });
 
 export function isSshAuthFailure(error: unknown): boolean {
+  // ssh ends with 255 when it fails itself. Any other code comes from the remote command,
+  // whose output can quote the sign-in failure of another program.
+  if (error instanceof SshCommandError && error.exitCode !== null && error.exitCode !== 255) {
+    return false;
+  }
   const message = error instanceof Error ? error.message : String(error);
   const normalized = message.toLowerCase();
   return (
-    /permission denied \((?:publickey|password|keyboard-interactive|hostbased|gssapi-with-mic)[^)]*\)/u.test(
+    /permission denied \((?:publickey|password|keyboard-interactive|hostbased|gssapi-keyex|gssapi-with-mic)[^)]*\)/u.test(
       normalized,
     ) ||
     /authentication failed/u.test(normalized) ||

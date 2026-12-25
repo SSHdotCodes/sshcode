@@ -186,7 +186,8 @@ it.layer(NodeServices.layer)("GitWorkflowService", (it) => {
         _tag: "GitManagerError",
         operation: "GitWorkflowService.status",
         cwd: "/repo",
-        detail: "Failed to detect a VCS repository for this Git workflow.",
+        detail:
+          "Git could not look at this folder. Check that it is there and that Git is installed.",
       });
       expect(error.message).not.toContain(cause.detail);
     }).pipe(
@@ -214,7 +215,8 @@ it.layer(NodeServices.layer)("GitWorkflowService", (it) => {
         operation: "GitWorkflowService.listRefs",
         command: "vcs-route",
         cwd: "/repo",
-        detail: "Failed to detect a VCS repository for this Git command.",
+        detail:
+          "Git could not look at this folder. Check that it is there and that Git is installed.",
       });
       expect(error.message).not.toContain(cause.detail);
     }).pipe(

@@ -6,8 +6,8 @@ import { onWindowMessage, postToOtherWindows, type WindowMessage } from "./windo
 
 /**
  * The on-device corrector takes about a gigabyte, so a chat's own window has none: it asks the
- * main window's. While that window is closed or still loading its corrector nobody answers, and
- * the word goes unchecked like any word typed before a corrector is ready.
+ * main window's. While that window is closed nobody answers, and the word goes unchecked like any
+ * word typed before a corrector is ready.
  */
 export function mainWindowCorrector(): RemoteCorrector {
   const waiting = new Map<string, (fix: AutocorrectFix | "skipped" | null) => void>();
@@ -46,7 +46,10 @@ export function answerChatWindow(
     for (const word of message.words) getCorrector()?.learnWord(word);
   if (message.type !== "autocorrect-ask") return;
   const { id, request } = message;
-  void getCorrector()
-    ?.correct(request)
-    .then((fix) => postToOtherWindows({ type: "autocorrect-answer", id, fix }));
+  const answer = (fix: AutocorrectFix | "skipped" | null) =>
+    postToOtherWindows({ type: "autocorrect-answer", id, fix });
+  // Unanswered, the word would hold up the ones after it for 20 seconds.
+  const corrector = getCorrector();
+  if (corrector) void corrector.correct(request).then(answer);
+  else answer(null);
 }

@@ -125,6 +125,26 @@ describe("deriveThreadCheckpointSummaries", () => {
     ]);
   });
 
+  it("finds the last answer of a turn that only has rows, loaded with an earlier page", () => {
+    const answer = (runId: string, messageId: string) =>
+      ({ item: { type: "assistant_message", runId, messageId } }) as never;
+    const summaries = deriveThreadCheckpointSummaries({
+      checkpoints: [checkpoint("older"), checkpoint("recent"), checkpoint("silent")],
+      messages: [message("recent", "recent-last")],
+      visibleTurnItems: [
+        answer("older", "older-first"),
+        answer("older", "older-last"),
+        { item: { type: "command_execution", runId: "older" } } as never,
+        answer("recent", "recent-row"),
+      ],
+    });
+    expect(summaries.map((summary) => summary.assistantMessageId)).toEqual([
+      "older-last",
+      "recent-last",
+      null,
+    ]);
+  });
+
   it("returns null for absent runs and runs containing only user or system messages", () => {
     const summaries = deriveThreadCheckpointSummaries({
       checkpoints: [checkpoint("absent"), checkpoint("user-only"), checkpoint("system-only")],
@@ -310,6 +330,56 @@ describe("deriveMessageRewindPlan", () => {
       startsNewSession: false,
       skipConfirmation: false,
     });
+  });
+
+  it("goes back past runs an earlier rewind took out and messages that never ran", () => {
+    const again = (gone: ReadonlyArray<unknown>, status: OrchestrationV2Checkpoint["status"]) => {
+      const base = projection({ status });
+      const source = 2 + gone.length;
+      return deriveMessageRewindPlan(
+        {
+          ...base,
+          runs: [...base.runs, ...(gone as never[]), run("resent", source, "completed")],
+          checkpoints: [
+            ...base.checkpoints,
+            checkpoint("run-2", {
+              appRunOrdinal: 2,
+              status: status === "ready" ? "stale" : status,
+            }),
+            checkpoint("resent", { appRunOrdinal: source, status }),
+          ],
+        },
+        RunId.make("resent"),
+      );
+    };
+    const removed = { ...(run("removed", 3, "cancelled") as object), startedAt: null };
+    for (const status of ["ready", "missing"] as const) {
+      expect(again([run("run-2", 2, "rolled_back"), removed], status)).toMatchObject({
+        turnCount: 1,
+        canRestoreFiles: false,
+      });
+    }
+    // A run that did start stays in the way: the chat shows it, and going past it would drop it.
+    const stopped = { ...(run("run-2", 2, "cancelled") as object), startedAt: "earlier" };
+    expect(again([stopped], "ready")).toBeNull();
+  });
+
+  it("restores the files saved before a message that replaced a rewound one", () => {
+    const base = projection({ status: "ready" });
+    expect(
+      deriveMessageRewindPlan(
+        {
+          ...base,
+          runs: [...base.runs, run("run-2", 2, "rolled_back"), run("resent", 3, "completed")],
+          checkpoints: [
+            ...base.checkpoints,
+            checkpoint("before-resent", { runId: null, ordinalWithinScope: 2, appRunOrdinal: 2 }),
+            checkpoint("resent", { ordinalWithinScope: 3, appRunOrdinal: 3 }),
+          ],
+        },
+        RunId.make("resent"),
+      ),
+    ).toMatchObject({ turnCount: 2, canRestoreFiles: true });
   });
 
   it("rewinds only the conversation in the project's own folder", () => {

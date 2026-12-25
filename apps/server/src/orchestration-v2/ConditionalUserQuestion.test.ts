@@ -145,9 +145,12 @@ const fakeQuestionImages: LocalFiles.LocalFileAttachments["Service"]["storeQuest
   );
 };
 
-const threadScope = (threadId: ThreadId): McpInvocationContext.McpInvocationScope => ({
+const threadScope = (
+  threadId: ThreadId,
+  requestNamespace = `session:${threadId}`,
+): McpInvocationContext.McpInvocationScope => ({
   environmentId: EnvironmentId.make("environment:test"),
-  requestNamespace: `session:${threadId}`,
+  requestNamespace,
   thread: {
     threadId,
     providerSessionId: `session:${threadId}`,
@@ -196,10 +199,11 @@ const askViaMcp = (
   threadId: ThreadId,
   key: string,
   questions: OrchestratorMcpAskUserInput["questions"],
+  requestNamespace?: string,
 ) =>
   Effect.gen(function* () {
     const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
-    return yield* mcp.askUser(threadScope(threadId), {
+    return yield* mcp.askUser(threadScope(threadId, requestNamespace), {
       clientRequestId: key,
       questions,
     });
@@ -225,6 +229,45 @@ const asyncAnswerMessages = (threadId: ThreadId) =>
     const records = yield* projections.getThreadRecords(threadId, ["messages"]);
     return records.messages.filter((message) => message.id.startsWith("async-answer:"));
   });
+
+describe("ask_user with a key used before", () => {
+  it.effect("finds its card after a restart, and refuses the key for another question", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { threadId } = yield* createThreadWithRun("asked-before");
+      const questions = [
+        { question: "Which target?", options: [askOption("Web"), askOption("Phone")] },
+        { question: "Which phone?", when: "Phone" },
+        { question: "When?" },
+      ];
+      const first = yield* askViaMcp(threadId, "target", questions);
+      // The agent's program came back with new credentials.
+      const again = yield* askViaMcp(threadId, "target", questions, "session:after-restart");
+      assert.deepEqual(again, first);
+      assert.lengthOf(yield* pendingUserInputs(threadId), 1);
+
+      const other = yield* askViaMcp(threadId, "target", [{ question: "Ship it now?" }]).pipe(
+        Effect.flip,
+      );
+      assert.equal(
+        other.message,
+        'clientRequestId target already asked "Which target?". Use a new one for another question.',
+      );
+
+      yield* orchestrator.dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("respond:asked-before"),
+        threadId,
+        requestId: first.requestId,
+        answers: { q1: "Web", q3: "Today" },
+      });
+      const answered = yield* askViaMcp(threadId, "target", questions);
+      assert.equal(answered.requestId, first.requestId);
+      assert.equal(answered.note, "The user already answered or closed this card.");
+      assert.lengthOf(yield* pendingUserInputs(threadId), 0);
+    }).pipe(Effect.provide(makeLayer())),
+  );
+});
 
 describe("ask_user pictures", () => {
   it.effect("put each picture on its question or option and keep the picked one in history", () =>

@@ -64,16 +64,18 @@ describe("Overview work", () => {
       overviewDigestByEnvironment(both, [], now, now).working.map((r) => r.environmentId),
     ).toEqual(["mac", "workstation"]);
   });
-  it("keeps an old key request and old failures out of current decisions", () => {
+  it("keeps an old key request and an old failure out of current decisions", () => {
     const rows = [
       { kind: "secret", since: now - 12 * 24 * 60 * minute },
       { kind: "approval", since: now - 20 * minute },
-      { kind: "failed", since: now - 10 * minute },
+      { kind: "failed", since: now - 2 * 24 * 60 * minute },
       { kind: "question", since: now - 2 * minute },
+      { kind: "failed", since: now - 10 * minute },
+      { kind: "monitor-died", since: now - 5 * minute },
     ] as const;
     const groups = overviewAttention(rows, now);
-    expect(groups.current).toEqual([rows[3], rows[1]]);
-    expect(groups.earlier).toEqual([rows[2], rows[0]]);
+    expect(groups.current).toEqual([rows[3], rows[4], rows[1]]);
+    expect(groups.earlier).toEqual([rows[5], rows[2], rows[0]]);
   });
   it("uses a clear reason and keeps an error response out of the list", () => {
     expect(
@@ -185,7 +187,8 @@ describe("Overview work", () => {
       taskId: "m",
       description: "Watch Workstation (read-only) and wake me when training finishes",
       lastEventAt: iso(1),
-      lastEventSummary: "Watch Workstation (read-only) and wake me when training finishes: Epoch 12 saved",
+      lastEventSummary:
+        "Watch Workstation (read-only) and wake me when training finishes: Epoch 12 saved",
     } as const;
     const watching = {
       ...shell,
@@ -207,8 +210,20 @@ describe("Overview work", () => {
     expect(job.source).toBe("Workstation · New update 1m ago");
     expect(job).toMatchObject({ note: job.source, isNew: false });
     const finished = overviewJob(row, false, now, row.at - 1, false, "Workstation", history);
-    expect(finished).toMatchObject({ source: "Workstation · New", note: "Workstation", isNew: true });
+    expect(finished).toMatchObject({
+      source: "Workstation · New",
+      note: "Workstation",
+      isNew: true,
+    });
     expect(overviewJob(row, false, now, row.at, false, null, history).isNew).toBe(false);
+    // Read in its chat since it finished: the chat list has no unread mark for it either.
+    const read = {
+      ...row,
+      shell: { ...row.shell, lastVisitedAt: DateTime.makeUnsafe(row.at + 1) },
+    };
+    expect(overviewJob(read, false, now, row.at - 1, false, "Workstation", history).isNew).toBe(
+      false,
+    );
     expect(job.earlier[0]?.text).toContain("167 of 171 passed.");
     expect(overviewReportAt(row, history)).toBe(now - minute);
     expect(overviewJob(row, true, now, 0, true, "Workstation", history).latest).toBeNull();
@@ -271,7 +286,7 @@ describe("Overview work", () => {
     };
     const result = overviewWork(group, true, now, { ...history, updates: [{ at: iso(1), text }] });
     expect(result.latest).toEqual({ text: "Validation started.", at: now - minute });
-    expect(result.current).toBe("3/5 subagents finished");
+    expect(result.current).toBe("3/5 subagents done");
     expect(result.earlier).toEqual([]);
     expect(
       overviewWork({ ...shell, replyPreview: "The importer returned: 300 rows." }, true, now).latest

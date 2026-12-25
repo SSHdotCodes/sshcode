@@ -48,7 +48,7 @@ export function prepareComposerSendAttachments(input: {
           return uploaded;
         }
         if (attachment.type !== "image") {
-          throw new Error("This server does not support file attachments.");
+          throw new Error("This computer does not take files yet. Update SSHCode on it.");
         }
         return {
           type: "image" as const,

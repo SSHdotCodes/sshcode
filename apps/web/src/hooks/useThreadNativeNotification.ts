@@ -2,6 +2,7 @@ import { answeredRequestsAtom } from "../components/chat/answeredRequests";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { derivePendingThreadRequests } from "@t3tools/client-runtime/state/thread-requests";
+import { sanitizeDiagnosticText } from "@t3tools/shared/secretText";
 import type {
   DesktopNotificationResponse,
   EnvironmentId,
@@ -25,7 +26,8 @@ export interface ThreadNotificationHandle {
   readonly close: () => void;
 }
 
-function notificationRequest(
+/** What an alert says and offers. macOS keeps it in its list and on the locked screen, so no key or password. */
+export function notificationRequest(
   projection: OrchestrationV2ThreadProjection,
   requestId: RuntimeRequestId,
 ) {
@@ -34,7 +36,7 @@ function notificationRequest(
   if (approval?.responseCapability === "live") {
     return {
       type: "approval" as const,
-      body: approval.detail,
+      body: approval.detail && sanitizeDiagnosticText(approval.detail),
       actions: [
         { label: "Approve", decision: "accept" as const },
         { label: "Decline", decision: "decline" as const },
@@ -52,7 +54,7 @@ function notificationRequest(
   const canAnswer = input.questions.length === 1 && !question.multiSelect;
   return {
     type: "question" as const,
-    body: input.questions.map((question) => question.question).join("\n\n"),
+    body: sanitizeDiagnosticText(input.questions.map(({ question }) => question).join("\n\n")),
     question,
     actions: canAnswer
       ? question.options.toSorted(

@@ -253,7 +253,8 @@ describe("environmentBootstrap", () => {
     expect(error).toMatchObject({
       hasHttpBaseUrl: true,
       hasWsBaseUrl: false,
-      message: "Desktop bootstrap is missing wsBaseUrl for the local environment.",
+      message:
+        "The app started without the address of SSHCode on this computer. Quit SSHCode and open it again.",
     });
   });
 
@@ -269,7 +270,7 @@ describe("environmentBootstrap", () => {
     expect(readPrimaryEnvironmentTarget()).toBeNull();
     expect(getPrimaryKnownEnvironment()).toBeNull();
     expect(() => resolvePrimaryEnvironmentHttpUrl("/api/auth/session")).toThrow(
-      "The local environment is disabled.",
+      "SSHCode is turned off on this computer. Turn it on in Settings › Connections.",
     );
   });
 

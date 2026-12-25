@@ -13,7 +13,11 @@ import { persist } from "zustand/middleware";
 import { persistUnsentText } from "~/lib/storage";
 import { randomUUID } from "~/lib/utils";
 
-export type PendingReviewComment = PullRequestReviewCommentDraft & { readonly id: string };
+export type PendingReviewComment = PullRequestReviewCommentDraft & {
+  readonly id: string;
+  /** The head commit its line number counts in, where the host reports one. */
+  readonly headSha?: string;
+};
 
 /**
  * Random rather than anything derived from the comment: two remarks on one line can be the

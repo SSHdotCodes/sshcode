@@ -84,9 +84,13 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
     if (Option.isNone(project)) return yield* failed("Project unavailable");
     const cwd = project.value.workspaceRoot;
     if (managedOnly && (isUncPath(cwd) || cwd.startsWith("//"))) return;
-    yield* git
-      .pruneWorktrees({ cwd })
+    const real = (yield* resolveDeepestRealPath(worktreePath, path)) ?? worktreePath;
+    // A folder on a drive that is not plugged in cannot be made. Stop at that, before Git forgets
+    // the checkout: it is whole again as soon as the drive is back.
+    yield* fs
+      .makeDirectory(path.dirname(worktreePath), { recursive: true })
       .pipe(
+        Effect.andThen(git.pruneWorktrees({ cwd, only: { path: real, branch } })),
         Effect.andThen(git.createWorktree({ cwd, refName: branch, path: worktreePath })),
         Effect.mapError(failed),
       );

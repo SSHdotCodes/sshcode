@@ -372,7 +372,21 @@ it.layer(NodeServices.layer)("checkGrokProviderStatus", (it) => {
       expect(snapshot.enabled).toBe(true);
       expect(snapshot.installed).toBe(false);
       expect(snapshot.status).toBe("error");
-      expect(snapshot.message).toMatch(/not installed|not on PATH|Failed to execute/);
+      expect(snapshot.message).toBe(
+        "Could not find Grok at `/definitely/not/installed/grok-binary`. Check its binary path in Settings › Providers.",
+      );
+    }),
+  );
+
+  it.effect("gives the command that installs Grok when the computer has none", () =>
+    Effect.gen(function* () {
+      const snapshot = yield* checkGrokProviderStatus(decodeGrokSettings({ enabled: true }), {
+        PATH: "/definitely/not/installed",
+      });
+      expect(snapshot.installed).toBe(false);
+      expect(snapshot.message).toMatch(
+        /^Grok is not installed on this computer\. In a terminal here, run `.*x\.ai\/cli\/install/,
+      );
     }),
   );
 
@@ -402,7 +416,9 @@ it.layer(NodeServices.layer)("checkGrokProviderStatus", (it) => {
       expect(snapshot.enabled).toBe(true);
       expect(snapshot.installed).toBe(true);
       expect(snapshot.status).toBe("error");
-      expect(snapshot.message).toBe("Grok CLI is installed but failed to run.");
+      expect(snapshot.message).toBe(
+        "Grok is installed, but it did not start. Run it in a terminal to see why.",
+      );
       expect(snapshot.message).not.toContain(secretStderr);
     }),
   );
@@ -412,14 +428,14 @@ it.layer(NodeServices.layer)("checkGrokProviderStatus", (it) => {
       label: "answers after 6 s",
       versionDelay: "6 seconds",
       version: "1.0.52",
-      message: "Grok CLI is installed but ACP initialize failed. Model options may be incomplete.",
+      message: "Grok is installed, but it did not list its models. Some may be missing.",
       probesAfterVersion: true,
     },
     {
       label: "never answers",
       versionDelay: "Infinity",
       version: null,
-      message: "Grok CLI is installed but timed out while running `grok --version`.",
+      message: "Grok is installed, but `grok --version` took too long to answer.",
       probesAfterVersion: false,
     },
   ] as const)("gives `grok --version` 10 s when it $label", (row) =>
@@ -636,7 +652,7 @@ it.layer(NodeServices.layer)("checkGrokProviderStatus", (it) => {
         ["grok-4.6", true],
         ["grok-4.5", false],
       ]);
-      expect(snapshot.message).toContain("ACP initialize failed");
+      expect(snapshot.message).toContain("did not list its models");
       expect(snapshot.slashCommands.map((command) => command.name)).toEqual(["compact"]);
     }),
   );

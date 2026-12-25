@@ -22,6 +22,7 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as References from "effect/References";
 import * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -1375,6 +1376,202 @@ describe("EnvironmentThreads", () => {
       }),
   );
 
+  it.effect("keeps what an older row became while its page was still loading", () =>
+    Effect.gen(function* () {
+      const at = "2026-06-20T00:00:00.000Z";
+      const command = {
+        id: "item:older-command",
+        threadId: THREAD_ID,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 2,
+        status: "pending",
+        title: null,
+        startedAt: at,
+        completedAt: null,
+        updatedAt: at,
+        type: "command_execution",
+        input: "sleep 60",
+      };
+      const requests = yield* Queue.unbounded<Deferred.Deferred<void>>();
+      const harness = yield* makeHarness({
+        historyHttpClient: HttpClient.make((request) =>
+          Effect.gen(function* () {
+            const answer = yield* Deferred.make<void>();
+            yield* Queue.offer(requests, answer);
+            yield* Deferred.await(answer);
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                snapshotSequence: 14,
+                items: [
+                  {
+                    position: 0,
+                    visibility: "local",
+                    sourceThreadId: THREAD_ID,
+                    sourceItemId: command.id,
+                    item: command,
+                  },
+                ],
+                nextCursor: null,
+                hasMoreHistory: false,
+              }),
+            );
+          }),
+        ),
+      });
+      yield* Queue.offer(harness.inputs, {
+        ...snapshot(BASE_PROJECTION, 14),
+        historyCursor: "older-cursor",
+        hasMoreHistory: true,
+        latestLocalTurnOrdinal: 47,
+      });
+      yield* awaitThreadState(
+        harness.observed,
+        (state) => state.history.historyCursor === "older-cursor",
+      );
+      const update = Effect.fnUntraced(function* (sequence: number, status: string) {
+        const occurredAt = DateTime.makeUnsafe(at);
+        yield* Queue.offer(harness.inputs, {
+          kind: "event",
+          sequence,
+          event: {
+            id: EventId.make(`event-command-${sequence}`),
+            type: "turn-item.updated",
+            threadId: THREAD_ID,
+            occurredAt,
+            payload: {
+              ...command,
+              status,
+              startedAt: occurredAt,
+              updatedAt: occurredAt,
+            } as unknown as OrchestrationV2TurnItem,
+          },
+        });
+        yield* awaitThreadState(harness.observed, (state) => state.appliedSequence === sequence);
+      });
+      const shown = SubscriptionRef.get(harness.threadState).pipe(
+        Effect.map(({ data }) =>
+          Option.getOrThrow(data).visibleTurnItems.map((row) => row.item.status),
+        ),
+      );
+
+      // Going to a message reads its part of the chat twice, the conversation first.
+      const loading = yield* harness.loadEarlier(command.id).pipe(Effect.forkScoped);
+      const conversation = yield* Queue.take(requests);
+      yield* update(15, "running");
+      yield* Deferred.succeed(conversation, undefined);
+      const everything = yield* Queue.take(requests);
+      expect(yield* shown).toEqual(["running"]);
+      yield* update(16, "completed");
+      yield* Deferred.succeed(everything, undefined);
+      expect(yield* Fiber.join(loading)).toEqual({ _tag: "loaded" });
+      expect(yield* shown).toEqual(["completed"]);
+    }),
+  );
+
+  it.effect("keeps an older row's update when a page asked for before the chat's reset ends", () =>
+    Effect.gen(function* () {
+      const at = "2026-06-20T00:00:00.000Z";
+      const command = {
+        id: "item:older-command",
+        threadId: THREAD_ID,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 2,
+        status: "running",
+        title: null,
+        startedAt: at,
+        completedAt: null,
+        updatedAt: at,
+        type: "command_execution",
+        input: "sleep 60",
+      };
+      const requests = yield* Queue.unbounded<Deferred.Deferred<void>>();
+      const harness = yield* makeHarness({
+        historyHttpClient: HttpClient.make((request) =>
+          Effect.gen(function* () {
+            const answer = yield* Deferred.make<void>();
+            yield* Queue.offer(requests, answer);
+            yield* Deferred.await(answer);
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                snapshotSequence: 21,
+                items: [
+                  {
+                    position: 0,
+                    visibility: "local",
+                    sourceThreadId: THREAD_ID,
+                    sourceItemId: command.id,
+                    item: command,
+                  },
+                ],
+                nextCursor: null,
+                hasMoreHistory: false,
+              }),
+            );
+          }),
+        ),
+      });
+      const reset = Effect.fnUntraced(function* (sequence: number, historyCursor: string) {
+        yield* Queue.offer(harness.inputs, {
+          ...snapshot(BASE_PROJECTION, sequence),
+          historyCursor,
+          hasMoreHistory: true,
+          latestLocalTurnOrdinal: 47,
+        });
+        yield* awaitThreadState(
+          harness.observed,
+          (state) => state.history.historyCursor === historyCursor,
+        );
+      });
+      yield* reset(14, "first-cursor");
+      const first = yield* harness.loadEarlier().pipe(Effect.forkScoped);
+      const firstPage = yield* Queue.take(requests);
+      // The server sends the chat fresh, and the reader asks for the older part again.
+      yield* reset(21, "second-cursor");
+      const second = yield* harness.loadEarlier().pipe(Effect.forkScoped);
+      const secondPage = yield* Queue.take(requests);
+      yield* Deferred.succeed(firstPage, undefined);
+      expect(yield* Fiber.join(first)).toEqual({ _tag: "noop" });
+
+      const occurredAt = DateTime.makeUnsafe(at);
+      yield* Queue.offer(harness.inputs, {
+        kind: "event",
+        sequence: 22,
+        event: {
+          id: EventId.make("event-command-22"),
+          type: "turn-item.updated",
+          threadId: THREAD_ID,
+          occurredAt,
+          payload: {
+            ...command,
+            status: "completed",
+            startedAt: occurredAt,
+            updatedAt: occurredAt,
+          } as unknown as OrchestrationV2TurnItem,
+        },
+      });
+      yield* awaitThreadState(harness.observed, (state) => state.appliedSequence === 22);
+      yield* Deferred.succeed(secondPage, undefined);
+      expect(yield* Fiber.join(second)).toEqual({ _tag: "loaded" });
+
+      const { data } = yield* SubscriptionRef.get(harness.threadState);
+      expect(Option.getOrThrow(data).visibleTurnItems.map((row) => row.item.status)).toEqual([
+        "completed",
+      ]);
+    }),
+  );
+
   it.effect("restores compact socket snapshot turnItems before reducing and caching", () =>
     Effect.gen(function* () {
       const at = DateTime.makeUnsafe("2026-06-20T00:00:00.000Z");
@@ -2444,6 +2641,30 @@ describe("EnvironmentThreads", () => {
     }),
   );
 
+  it.effect("drops the error of a failed look at a not-found chat once the chat loads", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        httpSnapshots: [
+          ...Array.from({ length: 1 + MISS_RECHECKS }, () => ({ _tag: "missing" as const })),
+          { _tag: "unavailable" },
+          PRESENT_SNAPSHOT,
+        ],
+      });
+      yield* waitOutMissRechecks;
+      yield* awaitThreadState(harness.observed, (value) => value.status === "deleted");
+
+      yield* harness.replaceSession;
+      yield* settle;
+      yield* Queue.offer(harness.inputs, new Error("Chat not found."));
+      yield* settle;
+      yield* TestClock.adjust("1 second");
+      const state = yield* awaitThreadState(harness.observed, (value) => Option.isSome(value.data));
+
+      expect(Option.getOrThrow(state.data)).toEqual(BASE_PROJECTION);
+      expect(Option.getOrNull(state.error)).toBeNull();
+    }),
+  );
+
   it.effect("checks a not-found thread again when it is opened again", () =>
     Effect.gen(function* () {
       const resumeCache: NonNullable<Parameters<typeof makeEnvironmentThreadState>[1]> = {
@@ -2802,6 +3023,57 @@ describe("EnvironmentThreads", () => {
     }),
   );
 
+  it.effect("ends the sync label when the marker lands while an older page waits its turn", () =>
+    Effect.gen(function* () {
+      const stuck: number[] = [];
+      // Lets the marker and the page meet at every point of either one's way.
+      for (let step = 0; step < 20; step += 1) {
+        yield* Effect.gen(function* () {
+          const requested = yield* Deferred.make<void>();
+          const answer = yield* Deferred.make<void>();
+          const harness = yield* makeHarness({
+            completionMarker: true,
+            historyHttpClient: HttpClient.make((request) =>
+              Deferred.succeed(requested, undefined).pipe(
+                Effect.andThen(Deferred.await(answer)),
+                Effect.as(
+                  HttpClientResponse.fromWeb(
+                    request,
+                    Response.json({
+                      snapshotSequence: 14,
+                      items: [],
+                      nextCursor: null,
+                      hasMoreHistory: false,
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          });
+          yield* Queue.offer(harness.inputs, {
+            ...snapshot(BASE_PROJECTION, 14),
+            historyCursor: "older-cursor",
+            hasMoreHistory: true,
+            latestLocalTurnOrdinal: 47,
+          });
+          yield* awaitThreadState(harness.observed, (state) => state.history.hasMoreHistory);
+          expect((yield* SubscriptionRef.get(harness.threadState)).status).toBe("synchronizing");
+
+          const loading = yield* harness.loadEarlier().pipe(Effect.forkScoped);
+          yield* Deferred.await(requested);
+          yield* Deferred.succeed(answer, undefined);
+          for (let count = 0; count < step; count += 1) yield* Effect.yieldNow;
+          yield* Queue.offer(harness.inputs, synchronized());
+          expect(yield* Fiber.join(loading)).toEqual({ _tag: "loaded" });
+          yield* settle;
+          yield* settle;
+          if ((yield* SubscriptionRef.get(harness.threadState)).status !== "live") stuck.push(step);
+        }).pipe(Effect.scoped);
+      }
+      expect(stuck).toEqual([]);
+    }).pipe(Effect.provideService(References.MaxOpsBeforeYield, 8)),
+  );
+
   it.effect("does not overwrite a live snapshot when the supervisor becomes ready", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({ cached: BASE_PROJECTION });
@@ -2847,7 +3119,7 @@ describe("EnvironmentThreads", () => {
       const failed = yield* awaitThreadState(harness.observed, (value) =>
         Option.isSome(value.error),
       );
-      expect(Option.getOrThrow(failed.error)).toBe("Could not synchronize the thread.");
+      expect(Option.getOrThrow(failed.error)).toBe("Could not load the chat.");
 
       // The backoff starts after the error is shown, so step the clock until it resubscribes.
       const resubscribed = yield* TestClock.adjust("250 millis").pipe(
@@ -3138,6 +3410,38 @@ describe("EnvironmentThreads", () => {
       }),
   );
 
+  it.effect("drops the failure of the old connection once the prewarmed one takes over", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ cached: BASE_PROJECTION, completionMarker: true });
+      yield* Queue.offer(harness.inputs, synchronized());
+      yield* awaitThreadState(harness.observed, (value) => value.status === "live");
+      yield* Queue.offer(harness.inputs, new Error("Could not read the chat"));
+      yield* awaitThreadState(harness.observed, (value) => Option.isSome(value.error));
+
+      const spareSubscribed = yield* Deferred.make<void>();
+      const spareInputs = yield* Queue.unbounded<TestThreadInput>();
+      const spareClient = {
+        [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: () =>
+          Stream.fromEffect(Deferred.succeed(spareSubscribed, undefined)).pipe(
+            Stream.drain,
+            Stream.concat(Stream.fromQueue(spareInputs)),
+          ),
+      } as unknown as WsRpcProtocolClient;
+      const spareSession = testSession(spareClient, { completionMarker: true });
+      yield* SubscriptionRef.set(harness.openingSession, Option.some(spareSession));
+      yield* Deferred.await(spareSubscribed);
+      yield* SubscriptionRef.set(harness.supervisorSession, Option.some(spareSession));
+      yield* SubscriptionRef.set(harness.openingSession, Option.none());
+      // Nothing happened in the chat meanwhile, so only the marker follows.
+      yield* Queue.offer(spareInputs, synchronized());
+
+      for (let i = 0; i < 200; i++) yield* Effect.yieldNow;
+      const state = yield* SubscriptionRef.get(harness.threadState);
+      expect(Option.isNone(state.error)).toBe(true);
+      expect(state.status).toBe("live");
+    }),
+  );
+
   it.effect(
     "keeps live thread status live and skips HTTP loads when prewarming on the refresh/no-data branch",
     () =>
@@ -3203,6 +3507,83 @@ describe("EnvironmentThreads", () => {
         expect((yield* SubscriptionRef.get(harness.threadState)).status).toBe("live");
         expect(yield* Ref.get(harness.loaderCalls)).toBe(loaderCallsBeforePrewarm);
       }),
+  );
+
+  it.effect.each(["the live connection", "the first load", "a saved copy"] as const)(
+    "a chat deleted long ago reads as deleted from %s",
+    (source) =>
+      Effect.gen(function* () {
+        // The server keeps events for two days. After that it answers with the whole chat, marked.
+        const deletedProjection: OrchestrationV2ThreadProjection = {
+          ...BASE_PROJECTION,
+          thread: { ...BASE_PROJECTION.thread, deletedAt: v2Now },
+        };
+        const harness = yield* makeHarness(
+          source === "the live connection"
+            ? { cached: BASE_PROJECTION, completionMarker: true }
+            : {
+                completionMarker: true,
+                ...(source === "a saved copy" ? { cached: deletedProjection } : {}),
+                httpSnapshot: {
+                  _tag: "present",
+                  snapshot: { snapshotSequence: 9, projection: deletedProjection },
+                },
+              },
+        );
+        if (source === "the live connection") {
+          yield* Queue.offer(harness.inputs, snapshot(deletedProjection, 9));
+        }
+        yield* Queue.offer(harness.inputs, synchronized());
+
+        yield* awaitThreadState(
+          harness.observed,
+          (value) => value.status === "live" || value.status === "deleted",
+        );
+        const state = yield* SubscriptionRef.get(harness.threadState);
+        expect(state.status).toBe("deleted");
+        expect(Option.isNone(state.data)).toBe(true);
+        expect(yield* Ref.get(harness.removedThreads)).toEqual([THREAD_ID]);
+      }),
+  );
+
+  it.effect("a prewarmed connection resumes a chat that finished loading in the meantime", () =>
+    Effect.gen(function* () {
+      const loadGate = yield* Deferred.make<void>();
+      const harness = yield* makeHarness({
+        httpSnapshot: {
+          _tag: "present",
+          snapshot: { snapshotSequence: 5, projection: BASE_PROJECTION },
+        },
+        onSnapshotLoad: Deferred.await(loadGate),
+        completionMarker: true,
+      });
+      const spareConfig = yield* Deferred.make<never>();
+      const spareInput = yield* Deferred.make<{ readonly afterSequence?: number }>();
+      const spareClient = {
+        [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: (input: {
+          readonly afterSequence?: number;
+        }) =>
+          Stream.fromEffect(Deferred.succeed(spareInput, input)).pipe(
+            Stream.drain,
+            Stream.concat(Stream.never),
+          ),
+      } as unknown as WsRpcProtocolClient;
+      yield* SubscriptionRef.set(
+        harness.openingSession,
+        Option.some({
+          ...testSession(spareClient, { completionMarker: true }),
+          initialConfig: Deferred.await(spareConfig),
+        }),
+      );
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+
+      yield* Deferred.succeed(loadGate, undefined);
+      yield* awaitThreadState(harness.observed, (value) => Option.isSome(value.data));
+      yield* Deferred.succeed(spareConfig, { threadResumeCompletionMarker: true } as never);
+
+      // A whole new snapshot would leave older rows, loaded in between, with their old text.
+      expect((yield* Deferred.await(spareInput)).afterSequence).toBe(5);
+    }),
   );
 
   it.effect(

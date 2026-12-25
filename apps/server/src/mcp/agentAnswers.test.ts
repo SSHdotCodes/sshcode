@@ -15,6 +15,10 @@ import {
 } from "@t3tools/contracts";
 import {
   agentCapabilities,
+  agentThreadInterrupt,
+  agentThreadList,
+  agentThreadWait,
+  PROVIDER_DISABLED,
   agentThreadRead,
   agentThreadSend,
   agentUsageLimits,
@@ -23,6 +27,7 @@ import { compactDelegateTaskResult } from "./delegateTaskDetails.ts";
 import type { UsageLimitsResult } from "./OrchestratorUsageLimits.ts";
 
 const threadId = ThreadId.make("5b0e2d70-1111-4222-8333-944445555666");
+const lead = ThreadId.make("9a1c44d2-1111-4222-8333-944445555666");
 const runId = RunId.make(`run:thread:${threadId}:ordinal:12`);
 const at = "2026-03-04T05:06:07.890Z";
 const claude = ProviderInstanceId.make("claudeAgent");
@@ -75,7 +80,7 @@ const page = (items: ReadonlyArray<Item>): OrchestratorMcpThreadReadResult => ({
 const read = (
   result: OrchestratorMcpThreadReadResult,
   input: Partial<OrchestratorMcpThreadReadInput> = {},
-) => agentThreadRead(result, { threadId, ...input });
+) => agentThreadRead(result, { threadId, ...input }, lead);
 
 it("describes a chat once, without defaults", () => {
   const first = read(page([item(1, {})]));
@@ -98,6 +103,24 @@ it("describes a chat once, without defaults", () => {
   });
   for (const input of [{ beforePosition: 9 }, { afterPosition: 9 }])
     assert.deepEqual(read(page([]), input).thread, { threadId, title: "Lead", status: "running" });
+});
+
+it("leaves out what a lead shares with its own subagent", () => {
+  const { thread, ...rest } = page([]);
+  const child = { createdBy: "agent", parentThreadId: lead } as const;
+  const own = read({ ...rest, thread: { ...thread, ...child, relationshipToParent: "subagent" } });
+  assert.deepEqual(own.thread, {
+    threadId,
+    title: "Lead",
+    status: "running",
+    providerInstanceId: claude,
+    model: "claude-opus-5-6",
+    worktreePath: "/work/lead",
+    itemCount: 340,
+    updatedAt: at,
+  });
+  const fork = { ...child, relationshipToParent: "fork" } as const;
+  assert.include(read({ ...rest, thread: { ...thread, ...fork } }).thread, fork);
 });
 
 it("keeps every state of a chat that is not the default", () => {
@@ -152,7 +175,6 @@ it("names a chat it sent to by the handle the agent uses", () => {
     delivery: "steered",
   } as const;
   assert.deepEqual(agentThreadSend({ ...sent, runId }), {
-    threadId,
     runId,
     status: "running",
     delivery: "steered",
@@ -320,4 +342,91 @@ it("names a model once, and says what its id does not", () => {
     },
   ]);
   assert.equal(listing({ interactionMode: "plan" }).interactionMode, "plan");
+});
+
+it("lists the providers the user switched off by id alone", () => {
+  const provider = (id: string, constraint?: string) => ({
+    providerInstanceId: ProviderInstanceId.make(id),
+    models: constraint === undefined ? [{ id: "m" }] : [],
+    ...(constraint === undefined
+      ? {}
+      : { canRunChildTask: false as const, constraints: [constraint] }),
+  });
+  const on = provider("on");
+  const signedOut = provider("out", "Sign in first.");
+  const answer = agentCapabilities({
+    parentThreadId: threadId,
+    inheritedProviderInstanceId: claude,
+    inheritedModel: "m",
+    runtimeMode: "full-access",
+    providers: [provider("a", PROVIDER_DISABLED), on, provider("b", PROVIDER_DISABLED), signedOut],
+  });
+  assert.deepEqual(answer.disabled, [ProviderInstanceId.make("a"), ProviderInstanceId.make("b")]);
+  // One that can be fixed keeps its reason.
+  assert.deepEqual(answer.providers, [on, signedOut]);
+});
+
+it("answers a wait with the outcome, and with the run only while one is left to wait for", () => {
+  assert.deepEqual(agentThreadWait({ threadId, runId, status: "completed", timedOut: false }), {
+    status: "completed",
+  });
+  assert.deepEqual(
+    agentThreadWait({ threadId, runId, status: "running", timedOut: true, notice: "Longer." }),
+    { status: "running", timedOut: true, runId, notice: "Longer." },
+  );
+  assert.deepEqual(agentThreadInterrupt({ threadId, runId, status: "no_active_run" }), {
+    status: "no_active_run",
+  });
+});
+
+it("lists chats without what most rows share", () => {
+  const row = {
+    threadId,
+    title: "Fix the build",
+    status: "running" as const,
+    providerInstanceId: claude,
+    model: "claude-opus-5-6",
+  };
+  const list = agentThreadList({
+    threads: [
+      {
+        ...row,
+        createdBy: "user",
+        settled: false,
+        snoozed: false,
+        updatedAt: "2026-12-24T21:51:27.145Z",
+      },
+      { ...row, createdBy: "agent", settled: true, snoozed: true, updatedAt: "2026-12-24" },
+    ],
+    nextCursor: null,
+    total: 2,
+    projectId: ProjectId.make("project"),
+    currentThreadId: threadId,
+  });
+  assert.deepEqual(list.threads, [
+    { ...row, updatedAt: "2026-12-24T21:51Z" },
+    { ...row, createdBy: "agent", settled: true, snoozed: true, updatedAt: "2026-12-24" },
+  ]);
+  assert.notProperty(list, "nextCursor");
+  const taskId = NodeId.make("tHandle");
+  const [own] = agentThreadList({
+    threads: [
+      {
+        ...row,
+        taskId,
+        parentThreadId: threadId,
+        relationshipToParent: "subagent",
+        createdBy: "agent",
+        settled: false,
+        snoozed: false,
+        updatedAt: "2026-12-24T21:51:27.145Z",
+      },
+    ],
+    nextCursor: null,
+    total: 1,
+    projectId: ProjectId.make("project"),
+    currentThreadId: threadId,
+  }).threads;
+  const { threadId: _long, ...rest } = row;
+  assert.deepEqual(own, { ...rest, taskId, updatedAt: "2026-12-24T21:51Z" });
 });

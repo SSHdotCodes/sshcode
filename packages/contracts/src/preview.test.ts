@@ -14,6 +14,8 @@ import {
 import {
   PreviewAutomationHost,
   PreviewAutomationError,
+  PreviewAutomationEvaluateInput,
+  PreviewAutomationNavigateInput,
   PreviewAutomationOpenInput,
   PreviewAutomationResizeInput,
   PreviewAutomationResizeResult,
@@ -28,6 +30,8 @@ const decodeConfiguredLocalServerUrls = Schema.decodeUnknownSync(ConfiguredLocal
 const decodeViewport = Schema.decodeUnknownSync(PreviewViewportSetting);
 const decodeResizeInput = Schema.decodeUnknownSync(PreviewAutomationResizeInput);
 const decodeOpenInput = Schema.decodeUnknownSync(PreviewAutomationOpenInput);
+const decodeNavigateInput = Schema.decodeUnknownSync(PreviewAutomationNavigateInput);
+const decodeEvaluateInput = Schema.decodeUnknownSync(PreviewAutomationEvaluateInput);
 const decodeResizeResult = Schema.decodeUnknownSync(PreviewAutomationResizeResult);
 const decodeAutomationHost = Schema.decodeUnknownSync(PreviewAutomationHost);
 const decodeAutomationError = Schema.decodeUnknownSync(PreviewAutomationError);
@@ -41,6 +45,21 @@ describe("PreviewAutomationOpenInput", () => {
 
   it("retains the legacy show visibility alias", () => {
     expect(decodeOpenInput({ show: false })).toEqual({ show: false });
+  });
+});
+
+describe("scripts and addresses with spaces around them", () => {
+  it("cuts them off instead of refusing the call", () => {
+    expect(decodeEvaluateInput({ expression: "\n(() => {\n  return 1;\n})()\n" })).toEqual({
+      expression: "(() => {\n  return 1;\n})()",
+    });
+    expect(decodeNavigateInput({ url: "https://t3.chat\n" })).toEqual({ url: "https://t3.chat" });
+    expect(decodeOpenInput({ url: " localhost:5173 " })).toEqual({ url: "localhost:5173" });
+  });
+
+  it("still refuses an empty one", () => {
+    expect(() => decodeEvaluateInput({ expression: " \n" })).toThrow();
+    expect(() => decodeNavigateInput({ url: " " })).toThrow();
   });
 });
 

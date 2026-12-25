@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useState, useSyncExternalStore } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -13,6 +14,7 @@ import {
   remoteLinkInviteChats,
   remoteLinkInviteNote,
   remoteLinkInviteRequest,
+  remoteLinkOutcomeText,
 } from "@t3tools/client-runtime/thread-links";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { randomUUID } from "~/lib/utils";
@@ -95,6 +97,7 @@ function RemoteLinkInviteDialog({
   const unsupported =
     !connecting &&
     ![...configs.values()].some((config) => config.settings.remoteLinks !== undefined);
+  const privateLabel = usePrivacyLabel();
   const manyComputers = new Set(chats.map((entry) => entry.environmentId)).size > 1;
 
   const cancel = () => pendingRemoteLinkInviteStore.clear();
@@ -170,16 +173,20 @@ function RemoteLinkInviteDialog({
                     onValueChange={(next) => setPicked(String(next))}
                   >
                     {chats.map((entry) => {
-                      const computer = manyComputers
+                      const label = manyComputers
                         ? configs.get(entry.environmentId)?.environment.label
                         : undefined;
+                      const computer =
+                        label && privateLabel("Computer", entry.environmentId, label);
                       return (
                         <label
                           key={chatKey(entry)}
                           className="flex min-w-0 items-center gap-2 rounded-md px-1 py-1 text-sm hover:bg-accent/40"
                         >
                           <Radio value={chatKey(entry)} />
-                          <span className="min-w-0 truncate">{entry.title || "New chat"}</span>
+                          <span className="min-w-0 truncate">
+                            {privateLabel("Chat", entry.id, entry.title || "New chat")}
+                          </span>
                           {computer ? (
                             <span className="ms-auto shrink-0 text-xs text-muted-foreground">
                               {computer}
@@ -233,6 +240,7 @@ function RemoteLinkWaitingDialog({
   const shell = useLinkedThreadShell(ref);
   // Older hosts send the code a moment later, on the link itself.
   const matchCode = pendingRemoteLinkMatchCode(shell, linked.linkId, linked.matchCode);
+  const outcome = remoteLinkOutcomeText(shell, linked.linkId);
   return (
     <Dialog
       open
@@ -242,18 +250,22 @@ function RemoteLinkWaitingDialog({
     >
       <DialogPopup showCloseButton>
         <DialogHeader>
-          <DialogTitle>Waiting for approval</DialogTitle>
-          <DialogDescription>
-            {linked.host} sees the same code and presses Approve. Tell them the code if you're not
-            sure it's them.
-          </DialogDescription>
+          <DialogTitle>{outcome ?? "Waiting for approval"}</DialogTitle>
+          {outcome === null ? (
+            <DialogDescription>
+              {linked.host} sees the same code and presses Approve. Tell them the code if you're not
+              sure it's them.
+            </DialogDescription>
+          ) : null}
         </DialogHeader>
-        <DialogPanel>
-          <p className="text-sm text-muted-foreground">Match code</p>
-          <p className="font-mono text-3xl font-semibold tracking-widest text-foreground">
-            {matchCode ?? "…"}
-          </p>
-        </DialogPanel>
+        {outcome === null ? (
+          <DialogPanel>
+            <p className="text-sm text-muted-foreground">Match code</p>
+            <p className="font-mono text-3xl font-semibold tracking-widest text-foreground">
+              {matchCode ?? "…"}
+            </p>
+          </DialogPanel>
+        ) : null}
         <DialogFooter>
           <Button type="button" variant="ghost" onClick={onClose}>
             Done

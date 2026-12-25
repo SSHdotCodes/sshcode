@@ -156,6 +156,8 @@ export function ThreadDetailsPrRow({
   const { actionPending, perform } = usePullRequestActionRunner({
     environmentId,
     reference,
+    headSha: detail?.headSha,
+    onMergeRefused: detailQuery.refresh,
     onSuccess: () => {
       detailQuery.refresh();
       checksQuery.refresh();

@@ -21,6 +21,7 @@ import type {
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
+import { patchNeedsReading } from "@t3tools/client-runtime/state/review";
 import { reviewEnvironment } from "../../state/review";
 import {
   filterPullRequestTestFiles,
@@ -220,16 +221,16 @@ export function useReviewDiffData(input: {
   useEffect(() => {
     const previous = previousPreview.current;
     previousPreview.current = { scope, revision: input.revision, queries };
-    for (const query of queries) {
+    const shown = new Set(previous.queries);
+    const renewed = previous.scope === scope && previous.revision !== input.revision;
+    for (const [index, query] of queries.entries()) {
       if (!query) continue;
-      const changed = previous.scope === scope && previous.revision !== input.revision;
-      const cached =
-        !previous.queries.includes(query) &&
-        registry.get(query)._tag !== "Initial" &&
-        !registry.get(query).waiting;
-      if (changed || cached) registry.refresh(query);
+      const version = lazyFiles?.[index]?.version;
+      const result = registry.get(query);
+      if (patchNeedsReading(query, { version, result, opened: !shown.has(query), renewed }))
+        registry.refresh(query);
     }
-  }, [input.revision, queries, registry, scope]);
+  }, [input.revision, lazyFiles, queries, registry, scope]);
   const loadVisibleFile = useCallback(
     (fileId: string | null, retry = false) => {
       if (!lazyFiles) return;

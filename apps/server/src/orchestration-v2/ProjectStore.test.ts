@@ -51,5 +51,22 @@ it.layer(ProjectStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemor
         );
       }),
     );
+
+    it.effect("lists every project after going back from a version with a newer script icon", () =>
+      Effect.gen(function* () {
+        const projects = yield* ProjectStore.ProjectStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const known = (yield* projects.list()).map(({ projectId }) => projectId);
+        const script = { id: "dev", name: "Dev", command: "run", runOnWorktreeCreate: false };
+        const scripts = JSON.stringify([{ ...script, icon: "of-2027" }]);
+        yield* sql`UPDATE projection_projects SET scripts_json = ${scripts}`;
+        const listed = yield* projects.list();
+        assert.deepStrictEqual(
+          listed.map(({ projectId }) => projectId),
+          known,
+        );
+        assert.deepStrictEqual(listed[0]?.scripts, [{ ...script, icon: "play" }]);
+      }),
+    );
   },
 );

@@ -347,6 +347,15 @@ function LimitRings({
   );
 }
 
+/** `elsewhere` are the chats a chosen tab or computer leaves out of the list. */
+function needsYouText(here: number, elsewhere: number): string {
+  const chats = here === 1 ? "1 chat needs" : `${here} chats need`;
+  if (elsewhere === 0) return here === 0 ? "Nothing needs you" : `${chats} you`;
+  return here === 0
+    ? `Nothing here needs you, but ${elsewhere === 1 ? "1 other chat does" : `${elsewhere} other chats do`}`
+    : `${chats} you here, and ${elsewhere} elsewhere`;
+}
+
 /**
  * The sidebar's bottom bar: a ring per subscription plan at the left, as on the phone's
  * status row, then the count of chats waiting for the user and the `trailing` controls.
@@ -354,6 +363,7 @@ function LimitRings({
  */
 export const SidebarStatusDock = memo(function SidebarStatusDock(props: {
   readonly needsYouCount: number;
+  readonly needsYouElsewhere: number;
   readonly needsYouActive: boolean;
   readonly onToggleNeedsYou: () => void;
   readonly trailing?: ReactNode;
@@ -382,16 +392,13 @@ export const SidebarStatusDock = memo(function SidebarStatusDock(props: {
     (plan: string | null) => {
       if (isMobile) setOpenMobile(false);
       saveUsagePagePreferences({ ...readUsagePagePreferences(), metric: "limits" });
-      if (plan !== null) focusUsageLimitsPlan(plan);
+      focusUsageLimitsPlan(plan);
       void navigate({ to: "/usage" });
     },
     [isMobile, navigate, setOpenMobile],
   );
   const { needsYouCount } = props;
-  const needsYouLabel =
-    needsYouCount === 0
-      ? "Nothing needs you"
-      : `${needsYouCount} ${needsYouCount === 1 ? "chat needs" : "chats need"} you`;
+  const needsYouLabel = needsYouText(needsYouCount, props.needsYouElsewhere);
 
   const showBars = asBars && rings.length > 0;
   const icons = (

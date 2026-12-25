@@ -21,6 +21,13 @@ import {
 import { stepTourPosition, stopFilePaths } from "@t3tools/client-runtime/review-guide-tour";
 import { useGuideDiffFiles } from "./useGuideDiffFiles";
 
+/** What an excerpt offers, where a comment also says which commit its line counts in. */
+export interface GuideCommenting extends Omit<ExcerptCommenting, "onComment"> {
+  readonly onComment: (
+    comment: Parameters<ExcerptCommenting["onComment"]>[0] & { readonly headSha: string },
+  ) => void;
+}
+
 /**
  * The guide as a tour: a rail of stops beside the stop being read. Progress is kept per guide
  * head for as long as the app is open, so the same guide in another panel opens where the reader
@@ -32,6 +39,7 @@ export function GuideTour({
   environmentId,
   reference,
   guide,
+  currentHeadSha,
   banner,
   active,
   commenting,
@@ -42,17 +50,19 @@ export function GuideTour({
   environmentId: EnvironmentId;
   reference: PullRequestRef;
   guide: PullRequestReviewGuide;
+  /** The head the host has now, null where it is not known. */
+  currentHeadSha: string | null;
   /** The stale or failed notice, shown above whichever view is open. */
   banner: ReactNode;
   /** Whether the tour is the tab on screen, which is when J and K step through it. */
   active: boolean;
-  commenting: ExcerptCommenting | null;
+  commenting: GuideCommenting | null;
   /** Opens an agent thread about a stop. Null where the reader cannot start one. */
   onAsk: ((stop: number, question: string) => void) | null;
   onFinish: (() => void) | null;
   onOpenFile: (path: string) => void;
 }) {
-  const key = guideProgressKey(guideRunKey(environmentId, reference), guide.headSha);
+  const key = guideProgressKey(guideRunKey(environmentId, reference), guide);
   const tour = useGuideProgress(key);
   const update = (change: (current: GuideProgress) => Partial<GuideProgress>) =>
     useGuideRunStore.getState().setProgress(key, (current) => ({ ...current, ...change(current) }));
@@ -68,8 +78,20 @@ export function GuideTour({
     environmentId,
     reference,
     headSha: guide.headSha,
+    currentHeadSha,
     wantedPaths,
   });
+  const readHeadSha = diff.readHeadSha;
+  const excerptCommenting = useMemo<ExcerptCommenting | null>(
+    () =>
+      commenting === null
+        ? null
+        : {
+            ...commenting,
+            onComment: (comment) => commenting.onComment({ ...comment, headSha: readHeadSha }),
+          },
+    [commenting, readHeadSha],
+  );
   // The same file reads the Code tab uses, so the bars between hunks load what lies between.
   const getDiffFileContents = useAtomCommand(pullRequestEnvironment.diffFileContents);
   const loadDiffFiles = useMemo(
@@ -153,7 +175,7 @@ export function GuideTour({
               files={diff.files}
               loadDiffFiles={loadDiffFiles}
               diffLoading={diff.loading}
-              commenting={commenting}
+              commenting={excerptCommenting}
               onStep={step}
               onAsk={onAsk === null ? null : (question) => onAsk(position, question)}
               onFinish={

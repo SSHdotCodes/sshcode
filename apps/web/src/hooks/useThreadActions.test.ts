@@ -21,7 +21,7 @@ describe("navigateAfterThreadDeletion", () => {
     expect(addToast).toHaveBeenCalledOnce();
     expect(addToast).toHaveBeenCalledWith(
       expect.objectContaining({
-        title: "Chat deleted, but navigation failed",
+        title: "The chat was deleted, but the next one could not be opened",
         description: "route unavailable",
       }),
     );
@@ -47,7 +47,7 @@ describe("ThreadArchiveBlockedError", () => {
       environmentId: "environment-1",
       threadId: "thread-1",
     });
-    expect(error.message).toBe("Cannot archive while the provider is active.");
+    expect(error.message).toBe("This chat is still working. Stop it, then archive it.");
   });
 });
 

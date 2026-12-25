@@ -1,5 +1,7 @@
 import type { EnvironmentId } from "@t3tools/contracts";
-import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { AsyncResult } from "effect/reactivity";
+import * as Cause from "effect/Cause";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { visitElements } from "../../test/reactElementTree";
 import { reactHookHarness as hooks } from "../../test/reactHookHarness";
@@ -8,6 +10,9 @@ const state = vi.hoisted(() => ({
   canOperate: false,
   canWriteSettings: true,
   connected: true,
+  second: false,
+  hideNames: false,
+  toast: vi.fn(),
   openEditor: vi.fn(),
   upsert: vi.fn(),
   remove: vi.fn(),
@@ -52,6 +57,7 @@ vi.mock("./SettingsScopeContext", () => ({
   useSettingsScope: () => {
     const environment = {
       environmentId: "primary-settings",
+      label: "Mac",
       serverConfig: {
         keybindings: [],
         keybindingsConfigPath: "/fixture/keybindings.json",
@@ -59,23 +65,36 @@ vi.mock("./SettingsScopeContext", () => ({
       },
     };
     return state.connected
-      ? { environment, connectedEnvironments: [environment] }
+      ? {
+          environment,
+          connectedEnvironments: state.second
+            ? [environment, { ...environment, environmentId: "second", label: "Tower" }]
+            : [environment],
+        }
       : { environment: null, connectedEnvironments: [] };
   },
 }));
 
 vi.mock("../../state/session", () => {
   const hasScope = (environmentId: EnvironmentId | null, scope: string) =>
-    environmentId === "primary-settings" &&
+    (environmentId === "primary-settings" || (state.second && environmentId === "second")) &&
     (scope === "orchestration:operate"
       ? state.canOperate
       : scope === "settings:write" && state.canWriteSettings);
   return {
     useEnvironmentScope: hasScope,
     readEnvironmentScope: hasScope,
-    useEnvironmentsWithScope: () => new Set(state.canWriteSettings ? ["primary-settings"] : []),
+    useEnvironmentsWithScope: () =>
+      new Set(state.canWriteSettings ? ["primary-settings", "second"] : []),
   };
 });
+
+vi.mock("../../hooks/usePrivacyMode", () => ({
+  privateNameNow: (kind: string, _identity: string, label: string) =>
+    state.hideNames ? kind : label,
+}));
+
+vi.mock("../ui/toast", () => ({ toastManager: { add: state.toast } }));
 
 vi.mock("../../state/use-atom-command", () => ({
   useAtomCommand: (command: unknown) => command,
@@ -169,6 +188,113 @@ describe("KeybindingsSettings write notice", () => {
     state.canWriteSettings = false;
     expect(noticeText(renderPanel())).toBe(
       "This connection can view keybindings but cannot change them.",
+    );
+  });
+});
+
+describe("KeybindingsSettings clash warnings", () => {
+  beforeEach(() => {
+    hooks.reset();
+    state.canWriteSettings = true;
+    state.connected = true;
+  });
+
+  it("still knows the shortcuts that the filter hides", () => {
+    const find = () => {
+      const panel = renderPanel();
+      return {
+        filter: visitElements(panel, (element) => typeof element.props.query === "string"),
+        groups: visitElements(panel, (element) => Array.isArray(element.props.groups)),
+      };
+    };
+    const everything = (find().groups!.props.allRows as unknown[]).length;
+    (find().filter!.props.onChange as (query: string) => void)("split");
+    const { groups } = find();
+
+    expect((groups!.props.groups as unknown[]).length).toBe(1);
+    expect((groups!.props.allRows as unknown[]).length).toBe(everything);
+  });
+});
+
+describe("KeybindingsSettings new keybinding form", () => {
+  beforeEach(() => {
+    hooks.reset();
+    state.canWriteSettings = true;
+    state.connected = true;
+    state.upsert.mockReset().mockResolvedValue({ _tag: "Success", value: undefined });
+  });
+
+  it("stays open when another row is saved, and closes when it is saved itself", async () => {
+    const form = () =>
+      visitElements(renderPanel(), (element) => Array.isArray(element.props.commandOptions));
+    const add = visitElements(
+      renderPanel(),
+      (element) =>
+        Array.isArray(element.props.children) &&
+        element.props.children.includes("Add keybinding") &&
+        typeof element.props.onClick === "function",
+    );
+    (add!.props.onClick as () => void)();
+    const save = form()!.props.onSave as (input: object) => void;
+
+    save({
+      command: "terminal.toggle",
+      key: "mod+l",
+      replace: { command: "terminal.toggle", key: "mod+j" },
+    });
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(state.upsert).toHaveBeenCalledOnce();
+    expect(form()).not.toBeNull();
+
+    save({ command: "terminal.toggle", key: "mod+m" });
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(form()).toBeNull();
+  });
+});
+
+describe("KeybindingsSettings for several computers", () => {
+  beforeEach(() => {
+    hooks.reset();
+    state.canWriteSettings = true;
+    state.connected = true;
+    state.second = true;
+    state.toast.mockReset();
+  });
+  afterEach(() => {
+    state.second = false;
+  });
+
+  it("names the computer that did not take a change", async () => {
+    const answer = async ({ environmentId }: { environmentId: string }) =>
+      environmentId === "second"
+        ? AsyncResult.failure(Cause.fail(new Error("Disk full")))
+        : AsyncResult.success(undefined);
+    state.upsert.mockReset().mockImplementation(answer);
+    state.remove.mockReset().mockImplementation(answer);
+    const groups = visitElements(renderPanel(), (element) => Array.isArray(element.props.groups))!;
+
+    (groups.props.onSave as (input: object) => void)({ command: "terminal.toggle", key: "mod+l" });
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(state.toast).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        title: "Could not save keybinding on Tower",
+        description: "Disk full",
+      }),
+    );
+
+    const [row] = groups.props.allRows as unknown[];
+    (groups.props.onRemove as (row: unknown) => void)(row);
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(state.toast).toHaveBeenLastCalledWith(
+      expect.objectContaining({ title: "Could not remove keybinding on Tower" }),
+    );
+
+    state.hideNames = true;
+    (groups.props.onRemove as (row: unknown) => void)(row);
+    await new Promise((resolve) => setTimeout(resolve));
+    state.hideNames = false;
+    expect(state.toast).toHaveBeenLastCalledWith(
+      expect.objectContaining({ title: "Could not remove keybinding on Computer" }),
     );
   });
 });

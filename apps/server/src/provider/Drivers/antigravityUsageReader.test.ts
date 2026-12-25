@@ -1,10 +1,10 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Effect's File.Info has no ctime or sub-millisecond mtime, which the cache tests compare.
 import * as NodeFSP from "node:fs/promises";
-import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, it, vi } from "@effect/vitest";
+import { assert, describe, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { watchSqliteWorkerReads } from "@t3tools/shared/testing/sqliteWorkerReads";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -751,23 +751,10 @@ describe("readAntigravityUsage", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  /** Counts the rows each StatementSync.all() call returns, by its SQL. */
+  /** Counts the rows each statement returns, by its SQL. */
   const recordReads = Effect.gen(function* () {
     const reads: Array<{ sql: string; rows: number }> = [];
-    const all = NodeSqlite.StatementSync.prototype.all;
-    yield* Effect.acquireRelease(
-      Effect.sync(() =>
-        vi.spyOn(NodeSqlite.StatementSync.prototype, "all").mockImplementation(function (
-          this: NodeSqlite.StatementSync,
-          ...params
-        ) {
-          const result = all.apply(this, params);
-          reads.push({ sql: this.sourceSQL, rows: result.length });
-          return result;
-        }),
-      ),
-      (spy) => Effect.sync(() => spy.mockRestore()),
-    );
+    yield* watchSqliteWorkerReads((sql, rows) => reads.push({ sql, rows: rows.length }));
     return reads;
   });
 

@@ -1,4 +1,6 @@
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import type * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 
 import {
@@ -27,6 +29,7 @@ import {
   type ThreadPullRequestLink,
   type VcsRef,
 } from "@t3tools/contracts";
+import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import {
   legacyThreadPullRequestKey,
   resolveThreadCurrentPullRequestLink,
@@ -620,6 +623,8 @@ export function buildPullRequestTimeline(
     "createdAt" | "author" | "commits" | "comments" | "mergedAt" | "closedAt"
   >,
 ): ReadonlyArray<PullRequestTimelineEvent> {
+  // Oldest first and then turned around: a rebase gives all its commits one second, and the last
+  // of them is still the newest.
   return [
     {
       id: "created",
@@ -709,7 +714,9 @@ export function buildPullRequestTimeline(
           },
         ]
       : []),
-  ].toSorted((left, right) => right.at.localeCompare(left.at));
+  ]
+    .toSorted((left, right) => left.at.localeCompare(right.at))
+    .toReversed();
 }
 
 const FINDING_LIMIT = 20;
@@ -717,14 +724,23 @@ const FINDING_BODY_MAX_LENGTH = 1_000;
 
 function bounded(value: string): string {
   const trimmed = value.trim();
-  return trimmed.length <= FINDING_BODY_MAX_LENGTH
-    ? trimmed
-    : `${trimmed.slice(0, FINDING_BODY_MAX_LENGTH - 3)}...`;
+  if (trimmed.length <= FINDING_BODY_MAX_LENGTH) return trimmed;
+  // Codex never answers a message with half an emoji in it.
+  const end = FINDING_BODY_MAX_LENGTH - 3;
+  return `${trimmed.slice(0, splitsSurrogatePair(trimmed, end) ? end - 1 : end)}...`;
 }
 
 /** Single-line form, for the parts that are read inside a sentence of the prompt. */
 function boundedField(value: string): string {
   return bounded(value.replace(/\s+/gu, " "));
+}
+
+/** A failing check with the address of its run, which is where the log is. */
+function quotedCheck(check: PullRequestCheck): string {
+  const text = boundedField(
+    check.description ? `${check.name} — ${check.description}` : check.name,
+  );
+  return check.url === null ? text : `${text} (${boundedField(check.url)})`;
 }
 
 /**
@@ -909,9 +925,7 @@ export function buildFixFindingsHandoff(input: {
     });
   const failingChecks = input.checks
     .filter((check) => check.status === "failure" || check.status === "cancelled")
-    .map((check) =>
-      boundedField(check.description ? `${check.name} — ${check.description}` : check.name),
-    );
+    .map(quotedCheck);
   // Threads and checks share one bound, taken from the end: current failures and recent review
   // threads, not stale ones.
   const includedChecks = failingChecks.slice(-FINDING_LIMIT);
@@ -1028,9 +1042,11 @@ export function buildFixFindingHandoff(input: {
   const check = input.finding.check;
   return {
     prompt: [
-      "Fix the failing check quoted below. Reproduce it locally first — the name is all the host reported, and the run may fail for a reason the code cannot show.",
+      check.url === null
+        ? "Fix the failing check quoted below. Reproduce it locally first — the name is all the host reported, and the run may fail for a reason the code cannot show."
+        : "Fix the failing check quoted below. Read its log first, then reproduce it locally.",
       ...preamble,
-      `> ${boundedField(check.description ? `${check.name} — ${check.description}` : check.name)}`,
+      `> ${quotedCheck(check)}`,
     ].join("\n"),
     reviewComments: [],
   };
@@ -1103,13 +1119,14 @@ function pullRequestContextComment(
 /**
  * A neutral pull request reference inserted directly from the message composer. It is the
  * reader's own chip, so it sits outside the `pull-request-` namespace a hand-off owns and
- * sweeps: a later hand-off must not delete a reference the reader put there themselves.
+ * sweeps: a later hand-off must not delete a reference the reader put there themselves. Named by
+ * its address: a pull request linked from another repository can have the same number.
  */
 export function buildPullRequestReferenceContext(
   input: PullRequestContextMetadata,
 ): ReviewCommentContext {
   const comment = pullRequestContextComment(input, []);
-  return { ...comment, id: `pr-reference:${input.number}` };
+  return { ...comment, id: `pr-reference:${input.url}` };
 }
 
 /** What the agent is asked to do with a question, as opposed to a task. */
@@ -1174,7 +1191,8 @@ export function buildAddSelectionToAgentHandoff(input: {
   readonly request: string;
 }): FixFindingsHandoff {
   return {
-    prompt: bounded(input.request),
+    // What the reader typed goes over whole.
+    prompt: input.request.trim(),
     reviewComments: [pullRequestContextComment(input, []), { ...input.comment, text: "" }],
   };
 }
@@ -1213,7 +1231,7 @@ export function buildAskAboutGuideStopHandoff(input: {
       `- ${excerpt.path} lines ${excerpt.start}-${excerpt.end}${excerpt.side === "old" ? " (removed; numbered as in the base branch)" : ""}`,
   );
   return {
-    prompt: bounded(input.question),
+    prompt: input.question.trim(),
     reviewComments: [
       pullRequestContextComment(input, ANSWER_INSTRUCTIONS),
       {
@@ -1247,6 +1265,11 @@ const isPullRequestOperationError = Schema.is(PullRequestOperationError);
 
 export function isPullRequestNotFound(failure: unknown): boolean {
   return isPullRequestOperationError(failure) && failure.reason === "not-found";
+}
+
+/** Whether a rewrite or tick was refused because the host holds something else than was on screen. */
+export function isPullRequestTextChanged(failure: unknown): failure is PullRequestOperationError {
+  return isPullRequestOperationError(failure) && failure.reason === "changed";
 }
 
 /**
@@ -1285,6 +1308,15 @@ export function readableFailure(failure: unknown, hint: string): string {
   // The host's words alone: the hint is a guess about why, and a guess printed under a reason
   // that contradicts it is worse than no guess at all.
   return bounded;
+}
+
+/** A post the host refused, with its reason: the text is kept, so that is what decides what next. */
+export function refusedPostToast(title: string, result: { readonly cause: Cause.Cause<unknown> }) {
+  return {
+    type: "error",
+    title,
+    description: readableFailure(squashAtomCommandFailure(result), "The host gave no reason."),
+  } as const;
 }
 
 /**
@@ -1361,7 +1393,7 @@ export function canDeletePullRequestBranch(
   );
 }
 
-type SnapshotStorage = Pick<Storage, "getItem" | "setItem">;
+type SnapshotStorage = Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
 
 export function resolvePullRequestReferenceHost(
   reference: PullRequestRef,
@@ -1379,13 +1411,21 @@ export interface PullRequestDetailSnapshotRef {
   readonly number: number;
 }
 
+const DETAIL_SNAPSHOT_PREFIX = "t3.pullRequests.detail:";
+
+/**
+ * How many pull requests stay saved. The window's storage is small and shared with everything
+ * else in it, unsent messages too, so the pull requests opened longest ago make room.
+ */
+const MAX_DETAIL_SNAPSHOTS = 40;
+
 const pullRequestDetailSnapshotKey = (
   environmentId: string,
   reference: PullRequestDetailSnapshotRef,
 ) =>
   reference.host
-    ? `t3.pullRequests.detail:${JSON.stringify([environmentId, reference.projectId, reference.host.toLowerCase(), reference.repository.toLowerCase(), reference.number])}`
-    : `t3.pullRequests.detail:${environmentId}:${reference.projectId}:${reference.repository}#${reference.number}`;
+    ? `${DETAIL_SNAPSHOT_PREFIX}${JSON.stringify([environmentId, reference.projectId, reference.host.toLowerCase(), reference.repository.toLowerCase(), reference.number])}`
+    : `${DETAIL_SNAPSHOT_PREFIX}${environmentId}:${reference.projectId}:${reference.repository}#${reference.number}`;
 
 const decodeDetailSnapshot = Schema.decodeUnknownOption(PullRequestDetail);
 
@@ -1418,17 +1458,33 @@ export function readPullRequestDetailSnapshot(
   }
 }
 
+/** Leaves room for one more. One saved before the times were is the oldest. */
+function dropOldestDetailSnapshots(storage: SnapshotStorage): void {
+  const saved: Array<{ readonly key: string; readonly at: number }> = [];
+  for (let index = 0; index < storage.length; index += 1) {
+    const key = storage.key(index);
+    if (!key?.startsWith(DETAIL_SNAPSHOT_PREFIX)) continue;
+    const at = Number(/^\{"savedAt":(\d+)/u.exec(storage.getItem(key) ?? "")?.[1] ?? 0);
+    saved.push({ key, at });
+  }
+  if (saved.length < MAX_DETAIL_SNAPSHOTS) return;
+  saved.sort((left, right) => left.at - right.at);
+  for (const { key } of saved.slice(0, saved.length - MAX_DETAIL_SNAPSHOTS + 1)) {
+    storage.removeItem(key);
+  }
+}
+
 export function writePullRequestDetailSnapshot(
   storage: SnapshotStorage | undefined,
   environmentId: string,
   reference: PullRequestDetailSnapshotRef,
   detail: PullRequestDetail,
 ): void {
+  if (storage === undefined) return;
   try {
-    storage?.setItem(
-      pullRequestDetailSnapshotKey(environmentId, reference),
-      JSON.stringify(detail),
-    );
+    const key = pullRequestDetailSnapshotKey(environmentId, reference);
+    if (storage.getItem(key) === null) dropOldestDetailSnapshots(storage);
+    storage.setItem(key, JSON.stringify({ savedAt: Date.now(), ...detail }));
   } catch {
     // Quota or a private-mode store: the next open waits on the live read, which is the
     // cold start this snapshot exists to avoid, not a failure of its own.

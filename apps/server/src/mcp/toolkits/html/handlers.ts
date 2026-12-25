@@ -34,10 +34,12 @@ const pageSource = Effect.fn("HtmlToolkit.pageSource")(function* (input: {
   readonly html?: string | undefined;
   readonly path?: string | undefined;
 }) {
-  if (input.html !== undefined && input.path === undefined) {
+  // Some models fill in the unused `html` with a space, and repeat the call when it is refused.
+  const html = input.path !== undefined && input.html?.trim() === "" ? undefined : input.html;
+  if (html !== undefined && input.path === undefined) {
     const context = yield* loadCaller();
     if (context.caller !== undefined && context.limits.runtimeMode === "full-access") {
-      return { html: input.html };
+      return { html };
     }
     const allowedImageRoots: Array<string> = [];
     if (context.caller !== undefined) {
@@ -53,9 +55,9 @@ const pageSource = Effect.fn("HtmlToolkit.pageSource")(function* (input: {
         }
       }
     }
-    return { html: input.html, allowedImageRoots };
+    return { html, allowedImageRoots };
   }
-  if (input.path === undefined || input.html !== undefined) {
+  if (input.path === undefined || html !== undefined) {
     return yield* new OrchestratorMcpFailure({
       code: "invalid_request",
       message: "Pass exactly one of html or path.",

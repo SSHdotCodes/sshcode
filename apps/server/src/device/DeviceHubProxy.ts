@@ -21,7 +21,8 @@ import { HttpClient, HttpClientRequest, HttpServerRequest, HttpServerResponse } 
 import * as Socket from "effect/socket/Socket";
 import * as Stream from "effect/Stream";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
-import * as SessionStore from "../auth/SessionStore.ts";
+import * as SessionInvalidation from "../auth/SessionInvalidation.ts";
+import type * as SessionStore from "../auth/SessionStore.ts";
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
 
 import { authenticateMediaRequest } from "../auth/http.ts";
@@ -293,8 +294,13 @@ const handler = Effect.gen(function* () {
   const session = yield* authenticateMediaRequest(
     controlsDevice ? AuthOrchestrationOperateScope : AuthOrchestrationReadScope,
   );
-  const sessions = yield* SessionStore.SessionStore;
-  const invalidated = sessions.awaitInvalidation(session.sessionId).pipe(Effect.ignore);
+  // Inside the encrypted socket the login or paired device decides, not a `SessionStore` row.
+  // Bound to this request's context: a streamed body may run outside it.
+  const context = yield* Effect.context<SessionStore.SessionStore>();
+  const invalidated = SessionInvalidation.awaitFor(session).pipe(
+    Effect.ignore,
+    Effect.provideContext(context),
+  );
   const devices = yield* DeviceService.DeviceService;
   const ready = yield* devices.currentReadiness(dispatch.hostId);
   if (!ready) {

@@ -25,6 +25,7 @@ import { buildThreadRouteParams } from "../../threadRoutes";
 import { useThreadShell } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
+import { sendOnceWithinMinutes } from "../../state/sendOnce";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useUiStateStore } from "../../uiStateStore";
 import { resolveSidebarThreadStatus, sidebarThreadIsUnread } from "../Sidebar.logic";
@@ -172,7 +173,12 @@ export function useBotCommand() {
       operation: BotOperation,
       failureTitle: string,
     ): Promise<BotCommandResult> => {
-      const result = await mutate({ environmentId, input: operation });
+      const result =
+        operation.type === "send"
+          ? await sendOnceWithinMinutes([environmentId, operation], (clientRequestId) =>
+              mutate({ environmentId, input: { ...operation, clientRequestId } }),
+            )
+          : await mutate({ environmentId, input: operation });
       if (result._tag === "Success") return { ok: true, result: result.value };
       if (!isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);

@@ -79,6 +79,8 @@ export const TeamBoardSnapshot = Schema.Struct({
   /** An incremental frame uses the preceding frame of this subscription as its cursor. */
   delta: Schema.optionalKey(Schema.Boolean),
   removedPostIds: Schema.optionalKey(Schema.Array(Schema.String)),
+  /** Why the board somebody opened has nothing to show, in words for them. Older servers stay silent. */
+  problem: Schema.optionalKey(Schema.String),
 });
 export type TeamBoardSnapshot = typeof TeamBoardSnapshot.Type;
 

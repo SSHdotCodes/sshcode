@@ -28,6 +28,14 @@ export const callRpc = <A>(
               }),
         ),
     }),
+    // The RPC client dies on an answer that breaks its schema, which no caller expects.
+    Effect.catchDefect((defect) =>
+      Schema.isSchemaError(defect)
+        ? Effect.fail(
+            AcpError.AcpProtocolParseError.fromSchemaError("decode-response", method, defect),
+          )
+        : Effect.die(defect),
+    ),
   );
 
 /**

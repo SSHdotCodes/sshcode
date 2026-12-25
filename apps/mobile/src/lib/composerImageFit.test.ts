@@ -38,7 +38,7 @@ vi.mock("expo-file-system", () => ({
   },
 }));
 
-import { renderPhoto } from "./composerImageFit";
+import { fitComposerImage, renderPhoto } from "./composerImageFit";
 
 // Every four base64 characters encode three bytes; the contents need no decoding here.
 const oversized = "AAAA".repeat(Math.ceil((PROVIDER_SEND_TURN_MAX_IMAGE_BYTES + 1) / 3));
@@ -100,5 +100,77 @@ describe("renderPhoto", () => {
 
     await expect(renderPhoto("file:///photos/source.png", "png")).rejects.toThrow("has no bytes");
     expect(native.release).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("fitComposerImage", () => {
+  // JPEG with one EXIF entry (the orientation) and a 1600 by 1200 frame.
+  const photo = (orientation: number) => {
+    const bytes = [
+      // Start of image, then the EXIF segment.
+      0xff,
+      0xd8,
+      0xff,
+      0xe1,
+      0,
+      34,
+      0x45,
+      0x78,
+      0x69,
+      0x66,
+      0,
+      0,
+      0x4d,
+      0x4d,
+      0,
+      0x2a,
+      0,
+      0,
+      0,
+      8,
+      0,
+      1,
+      1,
+      0x12,
+      0,
+      3,
+      0,
+      0,
+      0,
+      1,
+      0,
+      orientation,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      // The frame header with its height and width.
+      0xff,
+      0xc0,
+      0,
+      17,
+      8,
+      0x04,
+      0xb0,
+      0x06,
+      0x40,
+    ];
+    return btoa(String.fromCharCode(...bytes));
+  };
+
+  it("redraws a small photo only when it is stored on its side", async () => {
+    native.save.mockReset();
+    native.save.mockResolvedValue({ base64: "YWJj", uri: "file:///cache/upright.jpg" });
+    const fit = (orientation: number) =>
+      fitComposerImage({
+        uri: "file:///photo.jpg",
+        mimeType: "image/jpeg",
+        base64: photo(orientation),
+      });
+    expect(await fit(1)).toBeNull();
+    expect(native.save).not.toHaveBeenCalled();
+    expect(await fit(6)).toMatchObject({ base64: "YWJj", uri: "file:///cache/upright.jpg" });
   });
 });

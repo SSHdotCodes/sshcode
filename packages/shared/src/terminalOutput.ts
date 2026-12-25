@@ -42,6 +42,7 @@ interface TerminalScreen {
   readonly settled: readonly [head: string, tail: string];
   /** Never empty. */
   readonly lines: ReadonlyArray<Line>;
+  /** Past the last line after a jump to a row nothing was written on yet. */
   readonly row: number;
   readonly col: number;
   readonly pen: string;
@@ -86,17 +87,20 @@ function lineLength(line: Line): number {
 // already caps spans, and it keeps per-write work bounded on colour-per-character output.
 const MAX_LINE_RUNS = 2_048;
 
-/** Runs covering columns [start, end) of `line`. */
-function sliceLine(line: Line, start: number, end: number): Array<Run> {
+/**
+ * Runs covering columns [start, end) of `line`. Half of an emoji cut in two becomes a blank, as in
+ * a terminal; with `joined`, the other half follows and it stays.
+ */
+function sliceLine(line: Line, start: number, end: number, joined = false): Array<Run> {
   const out: Array<Run> = [];
   let offset = 0;
   for (const run of line) {
     const runEnd = offset + run.text.length;
     if (runEnd > start && offset < end) {
-      out.push({
-        pen: run.pen,
-        text: run.text.slice(Math.max(0, start - offset), Math.min(run.text.length, end - offset)),
-      });
+      let text = run.text.slice(Math.max(0, start - offset), end - offset);
+      if (start > offset) text = text.replace(/^[\udc00-\udfff]/, " ");
+      if (runEnd > end && !joined) text = text.replace(/[\ud800-\udbff]$/, " ");
+      out.push({ pen: run.pen, text });
     }
     offset = runEnd;
     if (offset >= end) break;
@@ -141,7 +145,9 @@ function writeLine(line: Line, col: number, text: string, pen: string): Line {
     return runs;
   }
   const runs: Array<Run> = [];
-  for (const run of sliceLine(line, 0, Math.min(col, length))) pushRun(runs, run);
+  // A chunk can end between the two halves of an emoji.
+  const joined = /^[\udc00-\udfff]/.test(text);
+  for (const run of sliceLine(line, 0, Math.min(col, length), joined)) pushRun(runs, run);
   if (col > length) pushRun(runs, { pen: "", text: " ".repeat(col - length) });
   pushRun(runs, { pen, text });
   for (const run of sliceLine(line, col + text.length, length)) pushRun(runs, run);
@@ -256,9 +262,10 @@ function applySgr(attributes: Attributes, params: ReadonlyArray<number>): void {
       attributes.bg = String(code);
     else if (code === 39) attributes.fg = "";
     else if (code === 49) attributes.bg = "";
-    else if (code === 38 || code === 48) {
+    else if (code === 38 || code === 48 || code === 58) {
+      // 58 colours the underline, which isn't shown; its numbers are no codes of their own.
       const [color, next] = extendedColor(code, params, index);
-      if (color !== undefined) attributes[code === 38 ? "fg" : "bg"] = color;
+      if (color !== undefined && code !== 58) attributes[code === 38 ? "fg" : "bg"] = color;
       index = next;
       continue;
     }
@@ -323,7 +330,13 @@ function csiParams(params: string): Array<number> {
       continue;
     }
     const sub = part.split(":").map(Number);
-    if ((sub[0] === 38 || sub[0] === 48) && sub[1] === 2 && sub.length >= 6) sub.splice(2, 1);
+    if (sub[0] === 4) {
+      // Underline styles: `4:0` is none, `4:3` curly.
+      numbers.push(sub[1] === 0 ? 24 : 4);
+      continue;
+    }
+    const extended = sub[0] === 38 || sub[0] === 48 || sub[0] === 58;
+    if (extended && sub[1] === 2 && sub.length >= 6) sub.splice(2, 1);
     numbers.push(...sub);
   }
   return numbers;
@@ -355,6 +368,7 @@ class Terminal {
   }
 
   write(text: string): void {
+    this.reachRow();
     let line = this.lines[this.row]!;
     const length = lineLength(line);
     if (this.col === length && this.owned.has(line)) {
@@ -403,10 +417,15 @@ class Terminal {
     this.lines[this.row] = line;
   }
 
+  /** Makes the blank rows between the last line and the cursor. */
+  reachRow(): void {
+    while (this.lines.length <= this.row) this.lines.push([]);
+  }
+
   newline(): void {
     this.row += 1;
     this.col = 0;
-    if (this.row === this.lines.length) this.lines.push([]);
+    this.reachRow();
     while (this.lines.length > LIVE_LINES) this.scrollOut();
   }
 
@@ -431,14 +450,31 @@ class Terminal {
     }
   }
 
-  moveTo(row: number, col: number): void {
-    this.row = Math.max(0, Math.min(this.lines.length - 1, row));
+  moveTo(row: number, col: number, lastRow = Math.max(this.lines.length - 1, this.row)): void {
+    this.row = Math.max(0, Math.min(lastRow, row));
     // A huge column (ESC[999999999C) would otherwise pad a line past any string limit.
     this.col = Math.max(0, Math.min(TERMINAL_OUTPUT_TAIL_CHARS, col));
   }
 
+  /**
+   * To a row counted from the top of the window, as `watch` draws its screen. One further down
+   * than the window can be is a program looking for the bottom: the last line.
+   */
+  moveToRow(row: number, col: number): void {
+    this.moveTo(row, col, row < LIVE_LINES ? row : this.lines.length - 1);
+  }
+
   csi(params: string, final: string): void {
-    if (/^[?>=]/u.test(params)) return; // Mode switches (cursor visibility, bracketed paste).
+    if (/^[?>=<]/u.test(params)) {
+      // Leaving a full-screen program: what comes next goes below its last picture. Other mode
+      // switches (cursor visibility, bracketed paste) show nothing.
+      if (final === "l" && /^\?(?:47|1047|1049)$/u.test(params)) {
+        this.row = this.lines.length - 1;
+        this.col = 0;
+        if (lineLength(this.lines[this.row]!) > 0) this.newline();
+      }
+      return;
+    }
     if (final === "m") {
       const key = `${this.pen}|${params}`;
       let pen = penTransitions.get(key);
@@ -472,13 +508,18 @@ class Terminal {
       case "H":
       case "f":
         // Rows count from the top of the window: there is no fixed screen height.
-        return this.moveTo(count - 1, Math.max(1, numbers[1] || 1) - 1);
+        return this.moveToRow(count - 1, Math.max(1, numbers[1] || 1) - 1);
+      case "d":
+        return this.moveToRow(count - 1, this.col);
       case "K":
+        if (this.row >= this.lines.length) return;
         this.lines[this.row] = eraseLine(this.lines[this.row]!, this.col, numbers[0] ?? 0);
         return;
       case "J": {
         const mode = numbers[0] ?? 0;
-        if (mode === 0) {
+        if (mode <= 1 && this.row >= this.lines.length) {
+          if (mode === 1) this.lines = this.lines.map(() => []);
+        } else if (mode === 0) {
           this.lines[this.row] = eraseLine(this.lines[this.row]!, this.col, 0);
           this.lines.length = this.row + 1;
         } else if (mode === 1) {
@@ -636,7 +677,8 @@ export function appendTerminalOutput(
   let truncated = state.truncated;
   // The window as a whole stays within the tail too: oldest lines scroll out early.
   let windowChars = terminal.lines.reduce((total, line) => total + lineLength(line), 0);
-  while (windowChars > maxChars && terminal.row > 0) windowChars -= terminal.scrollOut();
+  while (windowChars > maxChars && terminal.row > 0 && terminal.lines.length > 1)
+    windowChars -= terminal.scrollOut();
   // Lines below a cursor that moved up can't scroll out; they keep only their ends.
   if (windowChars > maxChars) {
     let budget = maxChars;
@@ -694,7 +736,9 @@ export function terminalOutputResumeText(state: TerminalOutputState): string {
   replay += screen.lines.map(serializeLine).join("\n");
   const up = (row: number) => lastRow - row;
   const goTo = (row: number, col: number) =>
-    (up(row) > 0 ? `${ESC}[${up(row)}A` : "") + `${ESC}[${col + 1}G`;
+    row > lastRow
+      ? `${ESC}[${row + 1};${col + 1}H`
+      : (up(row) > 0 ? `${ESC}[${up(row)}A` : "") + `${ESC}[${col + 1}G`;
   let suffix = "";
   if (screen.saved !== null) {
     if (screen.saved.row > lastRow) {
@@ -710,7 +754,7 @@ export function terminalOutputResumeText(state: TerminalOutputState): string {
   }
   if (
     screen.saved !== null ||
-    screen.row < lastRow ||
+    screen.row !== lastRow ||
     screen.col !== lineLength(screen.lines[screen.row]!)
   ) {
     suffix += goTo(screen.row, screen.col);

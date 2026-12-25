@@ -14,6 +14,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as ServerConfig from "../config.ts";
+import { countingSleeps } from "../testUtils/countingSleeps.ts";
 import { getTelemetryIdentifier } from "./Identify.ts";
 import * as AnalyticsService from "./AnalyticsService.ts";
 
@@ -68,9 +69,9 @@ const layerAcceptThenFailClient = (batches: Array<ReadonlyArray<{ readonly uuid:
     HttpClient.make((request) =>
       Effect.gen(function* () {
         if (request.body._tag === "Uint8Array") {
-          const body = yield* decodeSentBatch(
-            new TextDecoder().decode(request.body.body),
-          ).pipe(Effect.orDie);
+          const body = yield* decodeSentBatch(new TextDecoder().decode(request.body.body)).pipe(
+            Effect.orDie,
+          );
           batches.push(body.batch);
         }
         return yield* new HttpClientError.HttpClientError({
@@ -275,6 +276,29 @@ it.layer(NodeServices.layer)("AnalyticsService test", (it) => {
       assert.deepEqual(capturedPaths, []);
     }),
   );
+
+  it.effect("sets no timer while telemetry is off", () => {
+    const sleeps = { count: 0 };
+    return Effect.gen(function* () {
+      const analytics = yield* AnalyticsService.AnalyticsService;
+      yield* analytics.record("test.off");
+      for (let second = 0; second < 60; second += 1) yield* TestClock.adjust("1 second");
+      assert.equal(sleeps.count, 0);
+    }).pipe(
+      Effect.provide(
+        AnalyticsService.layer.pipe(
+          Layer.provideMerge(
+            ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "t3-telemetry-off-" }),
+          ),
+          Layer.provide(
+            ConfigProvider.layer(ConfigProvider.fromUnknown({ T3CODE_TELEMETRY_ENABLED: false })),
+          ),
+          Layer.provide(layerAcceptThenFailClient([])),
+        ),
+      ),
+      countingSleeps(sleeps),
+    );
+  });
 
   it.effect.each([
     { name: "until a PostHog project is named", env: { T3CODE_TELEMETRY_ENABLED: true } },

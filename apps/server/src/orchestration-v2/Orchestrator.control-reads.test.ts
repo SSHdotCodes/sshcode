@@ -428,6 +428,65 @@ it.effect(
     }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect.each([
+  ["default", "superseded", false],
+  // Questions and changes in Plan mode are still about the plan.
+  ["plan", "active", true],
+] as const)("a message in %s mode leaves an earlier plan %s", ([interactionMode, status, ready]) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make(`thread:answered-plan-${interactionMode}`);
+    const planId = PlanId.make(`plan:answered-plan-${interactionMode}`);
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make(`create-answered-plan-${interactionMode}`),
+      threadId,
+      projectId: ProjectId.make("project:answered-plan"),
+      title: "Plan",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode,
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* projections.apply({
+      id: EventId.make(`plan:answered-plan-${interactionMode}`),
+      type: "plan.updated",
+      threadId,
+      occurredAt: yield* DateTime.now,
+      payload: {
+        id: planId,
+        threadId,
+        runId: null,
+        nodeId: NodeId.make(`node:answered-plan-${interactionMode}`),
+        kind: "proposed_plan",
+        status: "active",
+        markdown: "# Plan",
+      },
+    });
+    const say = (text: string, createdBy: "user" | "agent") =>
+      orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`${text}:${interactionMode}`),
+        threadId,
+        messageId: MessageId.make(`${text}:${interactionMode}`),
+        text,
+        attachments: [],
+        dispatchMode: { type: "defer_start" },
+        createdBy,
+        creationSource: createdBy === "user" ? "web" : "mcp",
+      });
+    yield* say("News from another chat", "agent");
+    assert.equal((yield* projections.getPlan(threadId, planId))?.status, "active");
+    yield* say("Go ahead, but skip the last step", "user");
+    assert.equal((yield* projections.getPlan(threadId, planId))?.status, status);
+    assert.equal((yield* projections.getThreadShell(threadId))?.hasActionableProposedPlan, ready);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("implements a proposed plan that the command projection leaves out", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -2088,6 +2147,105 @@ it.effect.each(["child wake", "parent follow-up", "restart continuation"] as con
       ),
     );
   },
+);
+
+it.effect("a subagent resumed after a restart keeps the time it first started", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const parentId = ThreadId.make("parent:resumed-subagent");
+    const now = yield* DateTime.now;
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create:resumed-subagent"),
+      threadId: parentId,
+      projectId: ProjectId.make("project:resumed-subagent"),
+      title: "Parent",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("start:resumed-subagent"),
+      threadId: parentId,
+      messageId: MessageId.make("message:resumed-subagent"),
+      text: "Delegate",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const parentRun = (yield* projections.getThreadProjection(parentId)).runs[0]!;
+    yield* orchestrator.dispatch({
+      type: "delegated_task.request",
+      commandId: CommandId.make("delegate:resumed-subagent"),
+      parentThreadId: parentId,
+      parentRunId: parentRun.id,
+      parentNodeId: parentRun.rootNodeId!,
+      task: "Work for hours",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      completionWake: "always",
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    const task = (yield* projections.getThreadProjection(parentId)).subagents[0]!;
+    const childId = task.childThreadId!;
+    const cut = (yield* projections.getThreadProjection(childId)).runs[0]!;
+    const applyRun = (run: typeof cut) =>
+      projections.apply({
+        type: "run.updated",
+        id: EventId.make(`run:${run.id}:${run.status}`),
+        threadId: childId,
+        occurredAt: now,
+        payload: run,
+      });
+    const resumedAt = DateTime.add(now, { hours: 2 });
+    const finishedAt = DateTime.add(resumedAt, { seconds: 5 });
+    const resumed = {
+      ...cut,
+      id: RunId.make("resumed-after-restart"),
+      ordinal: cut.ordinal + 1,
+      restartContinuationOfRunId: cut.id,
+      status: "completed" as const,
+      requestedAt: resumedAt,
+      startedAt: resumedAt,
+      completedAt: finishedAt,
+    };
+    yield* applyRun({ ...cut, status: "cancelled", completedAt: resumedAt });
+    yield* applyRun(resumed);
+    yield* projections.apply({
+      type: "subagent.updated",
+      id: EventId.make("finished:resumed-subagent"),
+      threadId: parentId,
+      occurredAt: finishedAt,
+      payload: { ...task, status: "completed", result: "Done", completedAt: finishedAt },
+    });
+    // The last update of the resumed turn can arrive after its result was handed over.
+    assert.deepEqual(yield* projections.getSubagentActivityState(childId), []);
+
+    // A turn after the result is new activity.
+    const later = {
+      ...cut,
+      id: RunId.make("asked-again"),
+      ordinal: resumed.ordinal + 1,
+      status: "running" as const,
+      requestedAt: DateTime.add(finishedAt, { minutes: 1 }),
+      startedAt: DateTime.add(finishedAt, { minutes: 1 }),
+      completedAt: null,
+    };
+    yield* applyRun(later);
+    assert.deepEqual(
+      (yield* projections.getSubagentActivityState(childId)).map(({ run }) => run?.id),
+      [later.id],
+    );
+  }).pipe(Effect.provide(layerTest)),
 );
 
 const traceStatements = () => {

@@ -22,11 +22,13 @@ import {
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
@@ -34,6 +36,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
+import { USAGE_LIMIT_STALE_AFTER_MS } from "../provider/usageLimitFreshness.ts";
 import * as Settings from "../serverSettings.ts";
 import { makeCliproxyApi } from "./cliproxyApi.ts";
 
@@ -45,6 +48,11 @@ export class UsageLimitSources extends Context.Service<
     readonly streamChanges: Stream.Stream<ReadonlyArray<UsageLimitSourceSnapshot>>;
     /** Re-read every source now. Never fails; failures land on the snapshot. */
     readonly refresh: Effect.Effect<void>;
+    /**
+     * For a reading someone asks for: reads the sources again when they were last read too long
+     * ago, which happens while nobody is there. Waits at most three seconds. Never fails.
+     */
+    readonly refreshStale: Effect.Effect<void>;
     readonly consumeResetCredit: (
       input: UsageLimitSourceConsumeResetCreditInput,
     ) => Effect.Effect<ProviderConsumeResetCreditResult, UsageLimitSourceError>;
@@ -66,7 +74,10 @@ export const make = Effect.gen(function* () {
   const api = yield* makeCliproxyApi;
   const settingsService = yield* Settings.ServerSettingsService;
   const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
+  const scope = yield* Effect.scope;
   const stateRef = yield* Ref.make<ReadonlyArray<UsageLimitSourceSnapshot>>([]);
+  let readAt = 0;
+  let readingStale = false;
   const changes = yield* Effect.acquireRelease(
     PubSub.unbounded<ReadonlyArray<UsageLimitSourceSnapshot>>(),
     PubSub.shutdown,
@@ -114,7 +125,21 @@ export const make = Effect.gen(function* () {
       { concurrency: 4 },
     );
     yield* publish(snapshots);
+    readAt = yield* Clock.currentTimeMillis;
   }).pipe(refreshLock.withPermits(1), Effect.ignoreCause({ log: true }));
+
+  const refreshStale = Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    // A changed setting is read at once, so without sources there is nothing to read.
+    if (readingStale || now - readAt <= USAGE_LIMIT_STALE_AFTER_MS) return;
+    if ((yield* Ref.get(stateRef)).length === 0) return;
+    readingStale = true;
+    const reading = yield* refresh.pipe(
+      Effect.ensuring(Effect.sync(() => (readingStale = false))),
+      Effect.forkIn(scope),
+    );
+    yield* Fiber.await(reading).pipe(Effect.timeoutOption("3 seconds"));
+  });
 
   // Shares the refresh lock so a stale in-flight read cannot overwrite a redemption.
   const consumeResetCredit = (input: UsageLimitSourceConsumeResetCreditInput) =>
@@ -172,6 +197,7 @@ export const make = Effect.gen(function* () {
     current: Ref.get(stateRef),
     consumeResetCredit,
     refresh,
+    refreshStale,
     get streamChanges() {
       return Stream.unwrap(
         Effect.gen(function* () {

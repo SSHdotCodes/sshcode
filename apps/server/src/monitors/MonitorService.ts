@@ -55,11 +55,13 @@ export interface MonitorEvent {
   readonly durable?: boolean;
   /** A job that looks stuck: delivered at once, like its end. */
   readonly urgent?: boolean;
+  /** Lines its wakeOn asked for, not just whatever it printed. */
+  readonly picked?: boolean;
   readonly text: string;
   readonly notification: OrchestrationV2Notification;
 }
 
-type EndReason = "stopped" | "timeout" | "runaway";
+type EndReason = "stopped" | "timeout";
 
 interface RunningMonitor {
   readonly info: MonitorInfo;
@@ -68,6 +70,13 @@ interface RunningMonitor {
   readonly done: Deferred.Deferred<void, MonitorError>;
   readonly cwd: string;
   readonly shutdown?: Effect.Effect<void, MonitorError>;
+}
+
+export interface StartedMonitor {
+  readonly monitorId: string;
+  readonly logPath?: string;
+  /** Nothing was started: its `clientRequestId` names a monitor whose result was told already. */
+  readonly ended?: true;
 }
 
 /** How a thread whose monitors outlived a restart can take them back. */
@@ -86,7 +95,7 @@ export class MonitorService extends Context.Service<
         readonly cwd: string;
         readonly requestNamespace: string;
       },
-    ) => Effect.Effect<{ readonly monitorId: string; readonly logPath?: string }, MonitorError>;
+    ) => Effect.Effect<StartedMonitor, MonitorError>;
     /**
      * Adopts recoverable durable jobs and relaunches `restartable` monitors whose
      * thread still allows them and wakes the others' threads with a notice.
@@ -111,9 +120,36 @@ export class MonitorService extends Context.Service<
 
 const MAX_TEXT = 8_000;
 const MAX_LINES = 50;
+/** Lines kept from the start of a longer batch. The rest go to its end, where the result is. */
+const MAX_FIRST_LINES = 25;
 const DURABLE_WAKE_DETAIL_LIMIT = 1_500;
 const TRUNCATED_LINE = " [line truncated]";
+/** Whether a line goes back to its start and writes over itself, as a progress bar does. */
+const redrawsItself = (line: string) => /\r[^\r]/.test(line);
+/** A line within the limit: its start, or its newest text when it keeps redrawing itself. */
+const boundedLine = (line: string, limit = MAX_TEXT) =>
+  line.length <= limit ? line : redrawsItself(line) ? line.slice(-limit) : line.slice(0, limit);
+/** A complete line, without its line end and colours. */
+const shownLine = (line: string) => boundedLine(ErrorLoop.uncoloured(line)).replace(/\r$/, "");
+/** A line in parts within the limit, so that a `wakeOn` also sees the end of a very long one. */
+const lineParts = (line: string) =>
+  line.length <= MAX_TEXT || redrawsItself(line)
+    ? [boundedLine(line)]
+    : line.match(new RegExp(`[^]{1,${MAX_TEXT}}`, "g"))!;
+/** The complete lines of some output, and the start of the next one. */
+const splitLines = (output: string) => {
+  const lines = output.split("\n").flatMap(lineParts);
+  const partial = lines.pop()!;
+  return { complete: lines.map(shownLine), partial };
+};
 const DEFAULT_TIMEOUT_MS = 3_600_000;
+/** Least time between two wakes of one monitor: it doubles while output keeps coming. */
+const FIRST_WAKE_GAP_MS = 1_000;
+const MAX_WAKE_GAP_MS = 60_000;
+/** Lines the agent asked for come sooner, but a pattern that keeps matching must not wake it every second. */
+const MAX_PICKED_WAKE_GAP_MS = 10_000;
+/** Output read at full speed each minute; past it, reading takes a fifth of the time at most. */
+const FULL_SPEED_BYTES = 1_048_576;
 /** Hashes of reported lines a relaunched monitor skips; older ones may repeat. */
 const MAX_DELIVERED_HASHES = 500;
 
@@ -147,7 +183,6 @@ const MonitorJournalEntry = Schema.Struct({
   /** The overdue wake went out; a restart never repeats it. */
   overdue: Schema.optional(Schema.Boolean),
   errors: Schema.optional(Schema.Array(ErrorLoop.ErrorLoopEntry)),
-  recoveryFailure: Schema.optional(Schema.Boolean),
   pendingMatches: Schema.optional(
     Schema.Array(
       Schema.Struct({
@@ -230,11 +265,11 @@ const lineHash = (line: string) => {
 };
 
 const formatQuiet = (ms: number) =>
-  ms % 3_600_000 === 0
-    ? `${ms / 3_600_000} h`
-    : ms >= 3_600_000
-      ? `${Math.round(ms / 360_000) / 10} h`
-      : `${Math.round(ms / 60_000)} min`;
+  ms >= 3_600_000
+    ? `${Math.round(ms / 360_000) / 10} h`
+    : ms >= 600_000 || ms % 60_000 === 0
+      ? `${Math.round(ms / 60_000)} min`
+      : `${Math.round(ms / 1_000)} s`;
 /** Longer descriptions are accepted and shortened, so an agent never fails on a long label. */
 const MAX_DESCRIPTION_LENGTH = 200;
 
@@ -272,7 +307,7 @@ const make = Effect.gen(function* () {
   const publishWatcherEvent = (
     entry: Pick<
       MonitorJournalEntry,
-      "monitorId" | "threadId" | "description" | "generation" | "sequence"
+      "monitorId" | "threadId" | "description" | "generation" | "sequence" | "wakeOn"
     >,
     summary: string,
     detail: string,
@@ -289,6 +324,7 @@ const make = Effect.gen(function* () {
         sequence,
         ...(sequences ? { sequences } : {}),
         ...(urgent ? { urgent } : {}),
+        ...(typeof entry.wakeOn === "string" ? { picked: true } : {}),
         text: `Monitor "${description}" (${monitorId}): ${summary}${detail ? `\n${detail}` : ""}`,
         notification: {
           source: { kind: "monitor" },
@@ -344,7 +380,13 @@ const make = Effect.gen(function* () {
       : undefined;
   const journal = new Map<string, MonitorJournalEntry>();
   const journalLock = yield* Semaphore.make(1);
+  /** Something changed after the last save that worked began. */
+  let unsaved = false;
+  const markUnsaved = Effect.sync(() => {
+    unsaved = true;
+  });
   const persistJournal = Effect.gen(function* () {
+    unsaved = false;
     if (journalPath === undefined || stateDir === undefined || Option.isNone(fileSystem)) return;
     const fs = fileSystem.value;
     const partial = `${journalPath}.partial`;
@@ -361,12 +403,38 @@ const make = Effect.gen(function* () {
         Effect.andThen(fs.chmod(partial, 0o600)),
         Effect.andThen(fs.rename(partial, journalPath)),
       );
-  }).pipe(journalLock.withPermits(1));
-  const writeJournal = persistJournal.pipe(
+  }).pipe(
+    Effect.onError(() => markUnsaved),
+    journalLock.withPermits(1),
+    (save) => Effect.andThen(markUnsaved, save),
+  );
+  const saveJournal = persistJournal.pipe(
     Effect.timeoutOption("5 seconds"),
     Effect.asVoid,
     Effect.catchCause((cause) => Effect.logWarning("Could not save the monitor journal", cause)),
   );
+  let savingAgain = false;
+  /** Saves now, else each minute: a monitor that ended must not come back after a restart. */
+  const writeJournal = saveJournal.pipe(
+    Effect.andThen(
+      Effect.suspend(() => {
+        if (!unsaved || savingAgain) return Effect.void;
+        savingAgain = true;
+        return Effect.sleep("1 minute").pipe(
+          Effect.andThen(Effect.suspend(() => (unsaved ? saveJournal : Effect.void))),
+          Effect.repeat({ while: () => unsaved }),
+          Effect.ensuring(
+            Effect.sync(() => {
+              savingAgain = false;
+            }),
+          ),
+          Effect.forkIn(serviceScope),
+        );
+      }),
+    ),
+    Effect.asVoid,
+  );
+  yield* Effect.addFinalizer(() => Effect.suspend(() => (unsaved ? saveJournal : Effect.void)));
   const journalPut = (entry: MonitorJournalEntry, required = false) =>
     journalPath === undefined
       ? Effect.void
@@ -530,7 +598,7 @@ const make = Effect.gen(function* () {
     const prefix = description.length < 64 ? `${description}: ` : "";
     return Effect.map(DateTime.now, (at) => ({
       lastEventAt: DateTime.formatIso(at),
-      lastEventSummary: `${prefix}${line}`.trim().slice(0, 120).trimEnd(),
+      lastEventSummary: `${prefix}${line}`.trim().slice(0, 120).toWellFormed().trimEnd(),
     }));
   };
   const updateProgress = (monitorId: string, lastEvent: MonitorJournalEntry["lastEvent"]) => {
@@ -575,6 +643,8 @@ const make = Effect.gen(function* () {
         let cursor = current.job;
         let lines: string[] = [];
         let length = 0;
+        /** Matching lines that no longer fit into this wake. */
+        let omitted = 0;
         let lastFlush = yield* Clock.currentTimeMillis;
         const publish = (
           summary: string,
@@ -591,6 +661,7 @@ const make = Effect.gen(function* () {
               sequence,
               durable: true,
               ...(urgent ? { urgent } : {}),
+              ...(typeof saved.wakeOn === "string" ? { picked: true } : {}),
               text: `Monitor "${saved.description}" (${saved.monitorId}): ${summary}${detail ? `\n${detail}` : ""}`,
               notification: {
                 source: { kind: "monitor" },
@@ -652,7 +723,7 @@ const make = Effect.gen(function* () {
             ? undefined
             : saved.startedAt + ErrorLoop.overdueAfterMs(saved.expectMinutes);
         const flushMatches = Effect.gen(function* () {
-          const detail = lines.join("\n");
+          const detail = lines.join("\n") + (omitted > 0 ? `\n[${omitted} more in the log]` : "");
           const next = withErrors({
             ...current,
             lastEvent: yield* progressEvent(saved.description, "output", detail),
@@ -666,6 +737,7 @@ const make = Effect.gen(function* () {
           yield* publish("output", detail, "updated", current.sequence);
           lines = [];
           length = 0;
+          omitted = 0;
           lastFlush = yield* Clock.currentTimeMillis;
         }).pipe(Effect.uninterruptible);
         /** A stuck-job wake, after the matches batched before it and with their checkpoint. */
@@ -675,48 +747,47 @@ const make = Effect.gen(function* () {
             current = withErrors({ ...current, ...update, job: cursor });
             yield* emit(summary, "", "updated", true);
           });
+        const matchingOff = (error: MonitorError) =>
+          Effect.logWarning("Monitor output matching disabled", {
+            monitorId: saved.monitorId,
+            error,
+          }).pipe(
+            Effect.andThen(
+              emit(
+                "wakeOn disabled",
+                "Output matching failed or took too long. The job is still running; its log and exit notice remain available.",
+                "updated",
+              ),
+            ),
+          );
         const follow = Effect.gen(function* () {
           let match =
             typeof saved.wakeOn !== "string"
               ? undefined
               : yield* WakeMatcher.make(saved.wakeOn).pipe(
-                  Effect.catch((error) =>
-                    Effect.logWarning("Could not start monitor output matcher", error).pipe(
-                      Effect.as(undefined),
-                    ),
-                  ),
+                  Effect.catch((error) => matchingOff(error).pipe(Effect.as(undefined))),
                 );
           while (true) {
             const read = yield* retryJobIo(jobs.read(cursor));
-            const parts = (cursor.partial + read.output).split("\n");
-            const partial = parts.pop()!.slice(0, MAX_TEXT);
-            const complete = parts.map((line) => line.slice(0, MAX_TEXT).replace(/\r$/, ""));
+            const { complete, partial } = splitLines(cursor.partial + read.output);
             if (match !== undefined && complete.length > 0) {
               const matched = yield* match(complete).pipe(
-                Effect.catch((error) =>
-                  Effect.gen(function* () {
-                    match = undefined;
-                    yield* Effect.logWarning("Monitor output matching disabled", {
-                      monitorId: saved.monitorId,
-                      error,
-                    });
-                    yield* emit(
-                      "wakeOn disabled",
-                      "Output matching failed or took too long. The job is still running; its log and exit notice remain available.",
-                      "updated",
-                    );
-                    return [];
-                  }),
-                ),
+                Effect.catch((error) => {
+                  match = undefined;
+                  return matchingOff(error).pipe(Effect.as([]));
+                }),
               );
-              for (const bounded of matched) {
+              for (const [index, line] of matched.entries()) {
+                const bounded = ErrorLoop.lastDrawn(line);
                 const separatorLength = lines.length > 0 ? 1 : 0;
                 const available = DURABLE_WAKE_DETAIL_LIMIT - length - separatorLength;
                 if (
                   lines.length === 10 ||
                   (bounded.length > available && available < TRUNCATED_LINE.length)
-                )
+                ) {
+                  omitted += matched.length - index;
                   break;
+                }
                 const detail =
                   bounded.length <= available
                     ? bounded
@@ -765,16 +836,26 @@ const make = Effect.gen(function* () {
             yield* Effect.sleep("1 second");
           }
         }).pipe(Effect.scoped);
-        const remaining =
-          saved.timeoutMs === null
+        const { timeoutMs } = saved;
+        const timedOut =
+          timeoutMs === null
             ? Effect.never
-            : Effect.sleep(
-                Math.max(0, saved.startedAt + saved.timeoutMs - (yield* Clock.currentTimeMillis)),
-              ).pipe(Effect.as("timeout" as const));
+            : Effect.gen(function* () {
+                const now = yield* Clock.currentTimeMillis;
+                yield* Effect.sleep(Math.max(0, saved.startedAt + timeoutMs - now));
+                // It may have ended by itself while no server was there to see it.
+                const exitCode = yield* jobs.read(current.job).pipe(
+                  Effect.timeout("5 seconds"),
+                  Effect.map((read) => read.exitCode),
+                  Effect.orElseSucceed(() => undefined),
+                );
+                return exitCode === undefined ? { reason: "timeout" as const } : { exitCode };
+              });
         const result = yield* Effect.raceFirst(
           follow.pipe(Effect.map((exitCode) => ({ exitCode }))),
-          Effect.raceFirst(Deferred.await(stop), remaining).pipe(
-            Effect.map((reason) => ({ reason })),
+          Effect.raceFirst(
+            Deferred.await(stop).pipe(Effect.map((reason) => ({ reason }))),
+            timedOut,
           ),
         );
         yield* shutdown;
@@ -783,6 +864,8 @@ const make = Effect.gen(function* () {
           .pipe(
             Effect.orElseSucceed(() => "Output unavailable; read the log after storage recovers."),
           );
+        // Matches still waiting for their turn come with the end.
+        const held = lines.filter((line) => !tail.includes(line));
         if (!("reason" in result) && result.exitCode === undefined) yield* recordDied(saved);
         yield* emit(
           "reason" in result
@@ -792,7 +875,7 @@ const make = Effect.gen(function* () {
             : result.exitCode !== undefined
               ? `exited with code ${result.exitCode}`
               : "process disappeared without an exit receipt",
-          `Log: ${current.job.logPath}\n${tail}`,
+          [`Log: ${current.job.logPath}`, tail, ...held].join("\n"),
           "reason" in result && result.reason === "stopped"
             ? "cancelled"
             : "exitCode" in result && result.exitCode === 0
@@ -849,7 +932,7 @@ const make = Effect.gen(function* () {
       /** Relaunching a journaled monitor after a restart: same id, clock and history. */
       readonly resume?: MonitorJournalEntry;
     },
-  ): Effect.Effect<{ readonly monitorId: string; readonly logPath?: string }, MonitorError> =>
+  ): Effect.Effect<StartedMonitor, MonitorError> =>
     admitStart(input)(
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
@@ -927,10 +1010,17 @@ const make = Effect.gen(function* () {
               if (previous.fingerprint !== fingerprint) {
                 return yield* new MonitorError({ reason: "invalid-request" });
               }
+              const { monitorId } = previous;
               const logPath = "job" in previous ? previous.job?.logPath : cached?.logPath;
+              // The retry of a lost answer still has its result coming; anything later is another run.
+              const ended =
+                !running.has(monitorId) &&
+                !recoverable.has(monitorId) &&
+                ![...pending.keys()].some((key) => key.startsWith(`${monitorId}:`));
               return {
-                monitorId: previous.monitorId,
+                monitorId,
                 ...(logPath === undefined ? {} : { logPath }),
+                ...(ended ? { ended } : {}),
               };
             }
           }
@@ -1123,14 +1213,17 @@ const make = Effect.gen(function* () {
             }
             const delivered = [...(input.resume?.delivered ?? [])];
             let lastActivity = yield* Clock.currentTimeMillis;
-            const recordActivity = (now: number) => {
+            /** A repeat of a reported line shows life too, but does not end a reported silence. */
+            const recordActivity = (now: number, fresh: boolean) => {
               lastActivity = now;
-              if (!silenceReported) return Effect.void;
+              if (!silenceReported || !fresh) return Effect.void;
               silenceReported = false;
               const saved = journal.get(monitorId);
               return saved === undefined ? Effect.void : journalPut({ ...saved, silenceReported });
             };
             let lines: string[] = [];
+            /** How many of `lines` stand before the ones left out. */
+            let firstLines = 0;
             let lineCount = 0;
             let textLength = 0;
             let partial = "";
@@ -1144,10 +1237,13 @@ const make = Effect.gen(function* () {
             let lastOutput = info.startedAt;
             let batchStartedAt = info.startedAt;
             let lastFlush = info.startedAt;
+            let lastWake = -Infinity;
+            let wakeGap = FIRST_WAKE_GAP_MS;
             let windowStart = info.startedAt;
             let windowBytes = 0;
-            let windowLines = 0;
-            let windowWakes = 0;
+            /** Whether there is output to wake the agent with. */
+            const holdsOutput = () =>
+              input.wakeOn === undefined ? lineCount > 0 : matchedOutput !== "";
             const emit = (
               summary: string,
               detail: string,
@@ -1163,9 +1259,7 @@ const make = Effect.gen(function* () {
                 // Save unmatched lines with notices, but never get ahead of an
                 // unflushed match or a batch whose journal write is in flight.
                 const previous = journal.get(monitorId);
-                const pendingOutput =
-                  savingOutput ||
-                  (input.wakeOn === undefined ? lineCount > 0 : matchedOutput !== "");
+                const pendingOutput = savingOutput || holdsOutput();
                 const saved = {
                   ...journalEntry(
                     eventSequence,
@@ -1199,13 +1293,21 @@ const make = Effect.gen(function* () {
                   ? Effect.void
                   : emit(ErrorLoop.loopSummary(loop), "", "updated", true);
               });
-            const resetWindow = (now: number) => {
-              if (now - windowStart < 60_000) return;
-              windowStart = now;
-              windowBytes = 0;
-              windowLines = 0;
-              windowWakes = 0;
-            };
+            /** A flood waits in its pipe and never takes the server's time; no command is ended for it. */
+            const paced = <E, R>(bytes: number, read: Effect.Effect<void, E, R>) =>
+              Effect.gen(function* () {
+                const startedAt = yield* Clock.currentTimeNanos;
+                yield* read;
+                const now = yield* Clock.currentTimeMillis;
+                if (now - windowStart >= 60_000) {
+                  windowStart = now;
+                  windowBytes = 0;
+                }
+                windowBytes += bytes;
+                if (windowBytes <= FULL_SPEED_BYTES) return;
+                const spentMs = Number((yield* Clock.currentTimeNanos) - startedAt) / 1e6;
+                yield* Effect.sleep(Math.min(1_000, spentMs * 4));
+              });
             let match =
               typeof input.wakeOn === "string"
                 ? yield* WakeMatcher.make(input.wakeOn).pipe(
@@ -1245,7 +1347,7 @@ const make = Effect.gen(function* () {
                   );
                 }
                 if (matched.length > 0)
-                  matchedOutput = [matchedOutput, ...matched]
+                  matchedOutput = [matchedOutput, ...matched.map(ErrorLoop.lastDrawn)]
                     .filter((line) => line.length > 0)
                     .join("\n")
                     .slice(-MAX_TEXT);
@@ -1253,21 +1355,30 @@ const make = Effect.gen(function* () {
             /** The batched lines as one notification detail; empties the batch. */
             const takeBatch = () => {
               const omitted = lineCount - lines.length;
-              const detail = [
-                ...lines,
-                ...(omitted > 0 ? [`[${omitted} lines omitted]`] : []),
-              ].join("\n");
+              if (omitted > 0) lines.splice(firstLines, 0, `[${omitted} lines omitted]`);
+              const detail = lines.join("\n");
               lines = [];
               lineCount = 0;
               textLength = 0;
               return detail;
             };
             const flush = Effect.gen(function* () {
-              lastFlush = yield* Clock.currentTimeMillis;
+              const now = yield* Clock.currentTimeMillis;
+              lastFlush = now;
               if (output !== publishedOutput) {
                 publishedOutput = output;
-                running.set(monitorId, { ...entry, info: { ...info, ...lastEvent, output } });
+                running.set(monitorId, {
+                  ...entry,
+                  info: { ...info, ...lastEvent, output: output.toWellFormed() },
+                });
                 yield* publishRoster();
+              }
+              if (
+                holdsOutput() &&
+                (now - lastWake < wakeGap || (yield* Queue.size(events)) >= 128)
+              ) {
+                if (input.wakeOn !== undefined) takeBatch();
+                return;
               }
               const batch = takeBatch();
               const detail = input.wakeOn === undefined ? batch : matchedOutput;
@@ -1275,15 +1386,18 @@ const make = Effect.gen(function* () {
               if (detail.length === 0) return;
               const hashes = info.restartable ? [...delivered] : undefined;
               savingOutput = true;
-              const now = yield* Clock.currentTimeMillis;
-              resetWindow(now);
-              if (++windowWakes > 30 || (yield* Queue.size(events)) >= 128) {
-                yield* Deferred.succeed(stop, "runaway");
-                return;
-              }
-              lastFlush = now;
+              wakeGap =
+                now - lastWake < 4 * wakeGap
+                  ? Math.min(
+                      input.wakeOn === undefined ? MAX_WAKE_GAP_MS : MAX_PICKED_WAKE_GAP_MS,
+                      wakeGap * 2,
+                    )
+                  : FIRST_WAKE_GAP_MS;
+              lastWake = now;
               yield* emit("output", detail, "updated", false, hashes);
             }).pipe(
+              // The command's end must not cut a batch that is taken but not delivered yet.
+              Effect.uninterruptible,
               Effect.ensuring(
                 Effect.sync(() => {
                   savingOutput = false;
@@ -1305,75 +1419,84 @@ const make = Effect.gen(function* () {
               return true;
             };
             const addLine = (line: string) => {
-              const bounded = line.replace(/\r$/, "");
+              const bounded = shownLine(line);
               if (!isNewLine(bounded, "stdout")) return undefined;
+              if (lineCount === lines.length)
+                firstLines = Math.min(MAX_FIRST_LINES, Math.ceil(lines.length / 2));
               lineCount++;
-              windowLines++;
-              if (lines.length < MAX_LINES && textLength + bounded.length + 1 <= MAX_TEXT) {
-                lines.push(bounded);
-                textLength += bounded.length + 1;
+              const drawn = ErrorLoop.lastDrawn(bounded);
+              lines.push(drawn);
+              textLength += drawn.length + 1;
+              while (lines.length > MAX_LINES || textLength > MAX_TEXT) {
+                // The newest line always stays, so a long one takes the place of first lines.
+                firstLines = Math.min(firstLines, lines.length - 2);
+                textLength -= lines.splice(firstLines, 1)[0]!.length + 1;
               }
               return bounded;
             };
             const stdout = child.stdout.pipe(
               Stream.decodeText(),
+              Stream.map(ErrorLoop.withoutZeroBytes),
               Stream.runForEach((chunk) =>
                 Effect.gen(function* () {
                   const now = yield* Clock.currentTimeMillis;
-                  resetWindow(now);
                   lastOutput = now;
                   if (lineCount === 0 && matchedOutput === "" && output === publishedOutput)
                     batchStartedAt = now;
-                  output = (output + chunk).slice(-MAX_TEXT);
-                  windowBytes += Buffer.byteLength(chunk);
+                  output = ErrorLoop.redrawn(output + chunk).slice(-MAX_TEXT);
                   const completeLines: string[] = [];
+                  /** What the limit cut off a line. A `wakeOn` still sees it. */
+                  const cut: string[] = [];
                   for (const part of chunk.split(/(?<=\n)/)) {
                     const complete = part.endsWith("\n");
-                    const available = Math.max(0, MAX_TEXT - 32 - partial.length);
-                    partial += part.slice(0, available);
-                    if (part.length > available) truncatedLine = true;
+                    const whole = partial + (complete ? part.slice(0, -1) : part);
+                    const redraws = redrawsItself(whole);
+                    partial = boundedLine(whole, MAX_TEXT - 32);
+                    truncatedLine = !redraws && (truncatedLine || partial.length < whole.length);
+                    if (match !== undefined && !redraws && partial.length < whole.length)
+                      cut.push(...lineParts(whole.slice(partial.length)).map(shownLine));
                     if (complete) {
-                      const line = addLine(
-                        `${partial.replace(/\n$/, "")}${truncatedLine ? " [line truncated]" : ""}`,
-                      );
+                      const line = addLine(`${partial}${truncatedLine ? " [line truncated]" : ""}`);
                       if (line !== undefined) completeLines.push(line);
                       partial = "";
                       truncatedLine = false;
                     }
                   }
-                  if (completeLines.length > 0 || (partial && replayed.size === 0))
-                    yield* recordActivity(now);
-                  yield* matchLines(completeLines, "stdout");
+                  yield* recordActivity(
+                    now,
+                    completeLines.length > 0 || (partial !== "" && replayed.size === 0),
+                  );
+                  yield* matchLines(
+                    [...completeLines, ...cut.filter((line) => isNewLine(line, "stdout"))],
+                    "stdout",
+                  );
                   yield* checkErrors(completeLines, now, "stdout");
                   yield* Queue.offer(outputReady, undefined);
-                  if (windowBytes > 1_048_576 || windowLines > 10_000)
-                    yield* Deferred.succeed(stop, "runaway");
-                }),
+                }).pipe((read) => paced(Buffer.byteLength(chunk), read)),
               ),
             );
             const stderrReader = child.stderr.pipe(
               Stream.decodeText(),
+              Stream.map(ErrorLoop.withoutZeroBytes),
               Stream.runForEach((chunk) =>
                 Effect.gen(function* () {
                   const now = yield* Clock.currentTimeMillis;
-                  resetWindow(now);
                   if (lineCount === 0 && matchedOutput === "" && output === publishedOutput)
                     batchStartedAt = now;
                   lastOutput = now;
-                  output = (output + chunk).slice(-MAX_TEXT);
-                  windowBytes += Buffer.byteLength(chunk);
-                  stderr = (stderr + chunk).slice(-4_000);
-                  const parts = (stderrPartial + chunk).split("\n");
-                  stderrPartial = parts.pop()!.slice(-MAX_TEXT);
-                  const complete = parts.map((line) => line.slice(0, MAX_TEXT).replace(/\r$/, ""));
+                  output = ErrorLoop.redrawn(output + chunk).slice(-MAX_TEXT);
+                  stderr = ErrorLoop.redrawn(stderr + chunk).slice(-4_000);
+                  const { complete, partial } = splitLines(stderrPartial + chunk);
+                  stderrPartial = partial;
                   const fresh = complete.filter((line) => isNewLine(line, "stderr"));
-                  if (fresh.length > 0 || (stderrPartial && replayed.size === 0))
-                    yield* recordActivity(now);
+                  yield* recordActivity(
+                    now,
+                    fresh.length > 0 || (stderrPartial !== "" && replayed.size === 0),
+                  );
                   yield* matchLines(fresh, "stderr");
                   yield* checkErrors(fresh, now, "stderr");
                   yield* Queue.offer(outputReady, undefined);
-                  if (windowBytes > 1_048_576) yield* Deferred.succeed(stop, "runaway");
-                }),
+                }).pipe((read) => paced(Buffer.byteLength(chunk), read)),
               ),
             );
             const stdoutFiber = yield* Effect.forkScoped(stdout);
@@ -1385,17 +1508,20 @@ const make = Effect.gen(function* () {
                     Effect.gen(function* () {
                       if (output === publishedOutput && lineCount === 0 && matchedOutput === "")
                         return;
-                      while (true) {
-                        const now = yield* Clock.currentTimeMillis;
-                        const wait = Math.max(
-                          1_000 - (now - lastFlush),
-                          Math.min(1_000 - (now - lastOutput), 5_000 - (now - batchStartedAt)),
-                        );
-                        if (wait <= 0 || (lineCount >= MAX_LINES && now - lastFlush >= 1_000))
-                          break;
-                        yield* Effect.sleep(wait);
-                      }
-                      yield* flush;
+                      do {
+                        while (true) {
+                          const now = yield* Clock.currentTimeMillis;
+                          const wait = Math.max(
+                            1_000 - (now - lastFlush),
+                            Math.min(1_000 - (now - lastOutput), 5_000 - (now - batchStartedAt)),
+                          );
+                          if (wait <= 0 || (lineCount >= MAX_LINES && now - lastFlush >= 1_000))
+                            break;
+                          yield* Effect.sleep(wait);
+                        }
+                        yield* flush;
+                        // Held back: the next look also shows newer output in the monitor list.
+                      } while (holdsOutput());
                     }),
                   ),
                 ),
@@ -1408,18 +1534,26 @@ const make = Effect.gen(function* () {
                 : yield* Effect.forkScoped(
                     Effect.forever(
                       Effect.gen(function* () {
-                        const quiet = (yield* Clock.currentTimeMillis) - lastActivity;
+                        const lookedAt = yield* Clock.currentTimeMillis;
+                        const quiet = lookedAt - lastActivity;
                         if (!silenceReported && quiet >= silenceMs) {
                           silenceReported = true;
                           yield* emit(
                             `no output for ${formatQuiet(silenceMs)}`,
                             "It is still running but printed nothing on stdout or stderr; the job may be stuck. This wakes you again after its next output and another quiet stretch.",
                             "updated",
+                            true,
                           );
                         }
-                        yield* Effect.sleep(
-                          Math.max(1_000, silenceReported ? silenceMs : silenceMs - quiet),
+                        const wait = Math.max(
+                          1_000,
+                          Math.min(60_000, silenceReported ? silenceMs : silenceMs - quiet),
                         );
+                        yield* Effect.sleep(wait);
+                        // The computer slept meanwhile, and the command with it: not a quiet stretch.
+                        const now = yield* Clock.currentTimeMillis;
+                        if (now - lookedAt > wait + 10_000)
+                          lastActivity = Math.min(now, lastActivity + now - lookedAt);
                       }),
                     ),
                   );
@@ -1473,7 +1607,12 @@ const make = Effect.gen(function* () {
               addLine(`${partial}${truncatedLine ? " [line truncated]" : ""}`);
             // Output still batched when the process ends goes out with its end,
             // so a check that prints its answer and exits wakes the agent once.
-            const finalOutput = input.wakeOn === undefined ? takeBatch() : output;
+            const finalOutput =
+              input.wakeOn === undefined
+                ? takeBatch()
+                : output.includes(matchedOutput)
+                  ? output
+                  : `${matchedOutput}\n${output}`;
             const termination = (yield* Deferred.isDone(stop))
               ? { reason: yield* Deferred.await(stop) }
               : result;
@@ -1485,9 +1624,7 @@ const make = Effect.gen(function* () {
               "reason" in termination
                 ? termination.reason === "timeout"
                   ? "timed out"
-                  : termination.reason === "runaway"
-                    ? "stopped: output rate limit exceeded"
-                    : "stopped"
+                  : "stopped"
                 : "code" in termination
                   ? `exited with code ${termination.code}`
                   : signal !== undefined
@@ -1661,7 +1798,8 @@ const make = Effect.gen(function* () {
             const stopped =
               saved.stopRequested === true ||
               (generations.get(saved.threadId) ?? 0) !== (saved.generation ?? 0);
-            if (allowed !== "ok" || stopped) {
+            // A saved result only has to reach its chat, whatever that chat allows by now.
+            if (allowed === "gone" || stopped || (allowed === "denied" && !saved.completion)) {
               yield* jobs.stop(saved.job);
               if (recoverable.get(saved.monitorId) !== saved) return;
               recoverable.delete(saved.monitorId);
@@ -1697,10 +1835,10 @@ const make = Effect.gen(function* () {
             yield* notifySettled(saved.threadId);
             return;
           }
-          if (saved.completion !== undefined && (allowed === "ok" || saved.recoveryFailure)) {
+          if (saved.completion !== undefined) {
             recoverable.delete(saved.monitorId);
             const { summary, detail, outcome } = saved.completion;
-            if (saved.restartable && allowed === "ok") yield* replayMatches(saved);
+            if (saved.restartable) yield* replayMatches(saved);
             yield* publishWatcherEvent(saved, summary, detail, outcome);
             return;
           }
@@ -1751,7 +1889,6 @@ const make = Effect.gen(function* () {
               const terminal = {
                 ...saved,
                 sequence: saved.sequence + 1,
-                recoveryFailure: true,
                 completion: { summary, detail, outcome: "failed" as const },
               };
               yield* journalPut(terminal, true);

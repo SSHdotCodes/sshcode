@@ -34,17 +34,19 @@ import { UsageSessionDetail } from "./usageSessionDetails.ts";
 // way, so v4 entries still load; see `decodeScanCache` for v4 stateful entries.
 // v6: response timing and request/link reducer state; older live files re-read once.
 // v7: Grok keys include turn time. Re-read old Grok files to recover resumed turns.
-const USAGE_SCAN_CACHE_VERSION = 7 as const;
+// v8: Claude records carry hour-long cache writes, which cost more. Re-read Claude files once.
+const USAGE_SCAN_CACHE_VERSION = 8 as const;
 const SPEED_COMPATIBLE_SINCE_VERSION = 4;
 
 /**
  * Each cache version writes its own file in the state directory. An older
  * server sharing that directory cannot read a newer cache and would replace
  * it, dropping saved usage for deleted transcripts. Separate files keep both.
- * A v7 server reads older history once, when its own file is missing.
+ * A v8 server reads older history once, when its own file is missing.
  */
-export const SCAN_CACHE_FILE_NAME = "usage-scan-cache-v7.json";
+export const SCAN_CACHE_FILE_NAME = "usage-scan-cache-v8.json";
 export const LEGACY_SCAN_CACHE_FILE_NAMES = [
+  "usage-scan-cache-v7.json",
   "usage-scan-cache-v6.json",
   "usage-scan-cache-v5.json",
   "usage-scan-cache.json",
@@ -118,6 +120,7 @@ type SerializedRecord = readonly [
   rateModelIndex?: number | null,
   responseStartMs?: number | null,
   responseEndMs?: number | null,
+  hourCacheCreationTokens?: number,
 ];
 
 interface SerializedFile {
@@ -183,6 +186,9 @@ function serializeFile(entry: CachedFile, tables: InternTables): SerializedFile 
       : intern(tables.models, tables.modelIndex, record.rateModel),
     record.responseTiming?.startMs ?? null,
     record.responseTiming?.endMs ?? null,
+    ...(record.hourCacheCreationTokens === undefined
+      ? ([] as const)
+      : ([record.hourCacheCreationTokens] as const)),
   ];
   return {
     ...(entry.details ? { d: entry.details, td: entry.tailDetails ?? [] } : {}),
@@ -317,6 +323,7 @@ export function decodeScanCache(
         rateModelIndex,
         responseStartMs,
         responseEndMs,
+        hourCacheCreation,
       ] = row as SerializedRecord;
       const speed = typeof speedIndex === "number" ? SPEEDS[speedIndex] : undefined;
 
@@ -335,7 +342,8 @@ export function decodeScanCache(
         speed === undefined ||
         (responseStartMs != null && !Number.isFinite(responseStartMs)) ||
         (responseEndMs != null && !Number.isFinite(responseEndMs)) ||
-        (responseStartMs == null) !== (responseEndMs == null)
+        (responseStartMs == null) !== (responseEndMs == null) ||
+        (hourCacheCreation !== undefined && !Number.isFinite(hourCacheCreation))
       ) {
         return null;
       }
@@ -365,6 +373,7 @@ export function decodeScanCache(
           outputTokens: output,
           reasoningTokens: reasoning,
         },
+        ...(hourCacheCreation === undefined ? {} : { hourCacheCreationTokens: hourCacheCreation }),
         reportedCostUsd: typeof reportedCostUsd === "number" ? reportedCostUsd : null,
         speed,
         ...(responseStartMs == null || responseEndMs == null
@@ -404,9 +413,10 @@ export function decodeScanCache(
     ) {
       continue;
     }
-    // Keep deleted history. Invalidate live files missing timing, and Grok
-    // files that may have collapsed turns, without re-reading other v6 files.
-    const legacy = version < 6 || (entry.p === "grok" && version < 7);
+    // Keep deleted history. Invalidate live files missing timing, Grok files that may
+    // have collapsed turns, and Claude files without cache lifetimes; nothing else re-reads.
+    const legacy =
+      version < 6 || (entry.p === "grok" && version < 7) || (entry.p === "claude" && version < 8);
     // A corrupt state disqualifies the entry: resuming with it would attach
     // appended usage to the wrong model or replay fork-copied history.
     if (!legacy && !isValidState.get(entry.p)?.(entry.cs)) continue;

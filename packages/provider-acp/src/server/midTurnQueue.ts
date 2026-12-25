@@ -1,69 +1,57 @@
-import type { ProviderDriverKind } from "@t3tools/contracts";
-import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import * as Deferred from "effect/Deferred";
+import type { MessageId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
 import type { AcpAdapterV2ExtensionContext, AcpAdapterV2Flavor } from "./adapter.ts";
 
 /**
- * A pull-based steering extension (Qwen Code 0.26): during a turn the agent asks
- * the client for queued user input with `craft/drainMidTurnQueue` after every
- * tool step, and, once nudged with `craft/midTurnSendNow`, while a reply streams
- * (it then stops that reply and answers the input). Agents announce nothing at
- * initialize, so a flavor opts in per agent.
+ * A pull-based steering extension (Qwen Code): during a turn the agent asks the client for queued
+ * user input with `craft/drainMidTurnQueue` after every tool step, and, once nudged with
+ * `craft/midTurnSendNow`, while a reply streams (it then stops that reply and answers the input).
+ * Agents announce nothing at initialize, so a flavor opts in per agent, with `steerReportsRead`.
  */
 export const MID_TURN_DRAIN_METHOD = "craft/drainMidTurnQueue";
 export const MID_TURN_SEND_NOW_METHOD = "craft/midTurnSendNow";
 
-/** How long a steer waits for the agent to take it before handing it back to the host. */
-const TAKE_WINDOW = "2500 millis";
-
 const DrainRequest = Schema.Struct({ sessionId: Schema.String });
 
-type SteerInput = Parameters<NonNullable<AcpAdapterV2Flavor["steer"]>>[0] & {
-  readonly driver: ProviderDriverKind;
-};
+type SteerInput = Parameters<NonNullable<AcpAdapterV2Flavor["steer"]>>[0];
 
 interface QueuedSteer {
   readonly text: string;
-  readonly taken: Deferred.Deferred<"taken" | "dropped">;
+  readonly messageId: MessageId;
   readonly turnOver: SteerInput["turnOver"];
 }
 
 export const makeAcpMidTurnQueue = Effect.gen(function* () {
   const queued = yield* Ref.make(new Map<string, ReadonlyArray<QueuedSteer>>());
   const withdraw = (sessionId: string, steer: QueuedSteer) =>
-    Ref.modify(queued, (current) => {
-      const items = current.get(sessionId) ?? [];
-      if (!items.includes(steer)) return [false, current] as const;
+    Ref.update(queued, (current) => {
+      const remaining = (current.get(sessionId) ?? []).filter((item) => item !== steer);
       const next = new Map(current);
-      const remaining = items.filter((item) => item !== steer);
       if (remaining.length === 0) next.delete(sessionId);
       else next.set(sessionId, remaining);
-      return [true, next] as const;
+      return next;
     });
 
-  /** Hands every live steer for the session to the agent; ones from ended turns are dropped. */
-  const drain = (sessionId: string) =>
+  /**
+   * Hands every live steer for the session to the agent. One whose turn has ended is dropped: the
+   * chat has queued it again.
+   */
+  const drain = (sessionId: string, steerRead: AcpAdapterV2ExtensionContext["steerRead"]) =>
     Effect.gen(function* () {
       const items = yield* Ref.modify(queued, (current) => {
         const next = new Map(current);
         next.delete(sessionId);
         return [current.get(sessionId) ?? [], next] as const;
       });
-      const live: QueuedSteer[] = [];
-      for (const item of items) {
-        if (yield* item.turnOver.isDone) {
-          yield* Deferred.succeed(item.taken, "dropped");
-          yield* Effect.logWarning("acp.mid-turn-steer.dropped-after-turn", { sessionId });
-          continue;
-        }
-        live.push(item);
-        yield* Deferred.succeed(item.taken, "taken");
-      }
+      const live = yield* Effect.filter(items, (item) =>
+        Effect.map(item.turnOver.isDone, (done) => !done),
+      );
+      yield* Effect.forEach(live, ({ messageId }) => steerRead({ sessionId, messageId }), {
+        discard: true,
+      });
       return {
         items: live.map((item) => ({
           content: [{ type: "text", text: item.text }],
@@ -75,51 +63,33 @@ export const makeAcpMidTurnQueue = Effect.gen(function* () {
 
   const registerExtensions = (context: AcpAdapterV2ExtensionContext) =>
     context.runtime.handleExtRequest(MID_TURN_DRAIN_METHOD, DrainRequest, ({ sessionId }) =>
-      // The reply it stopped for the input ends here, and its answer is the next message.
-      Effect.tap(drain(sessionId), ({ items }) =>
-        items.length === 0 ? Effect.void : context.endReply({ sessionId }),
-      ),
+      drain(sessionId, context.steerRead),
     );
 
   /**
-   * Queues the text and nudges the agent. Taken: steered. Not taken within the
-   * window (a long tool is running) or the turn ends first: withdrawn and
-   * reported unsupported, so the host sends it as the next message. A queued
-   * steer never outlives its call, so none is ever dropped unseen. Never holds
-   * a worker for long.
+   * Queues the text for the agent's next drain and, while it writes, nudges it to drain now. During
+   * a tool a nudge does harm (Qwen Code 0.31): it moves a command to the background and cancels any
+   * other tool, a subagent included, and the turn with it. The tool's end drains by itself.
    */
-  const steer = (input: SteerInput) =>
-    Effect.gen(function* () {
-      const item: QueuedSteer = {
-        text: input.text,
-        taken: yield* Deferred.make<"taken" | "dropped">(),
-        turnOver: input.turnOver,
-      };
-      return yield* Effect.acquireUseRelease(
-        Ref.update(queued, (current) =>
-          new Map(current).set(input.sessionId, [...(current.get(input.sessionId) ?? []), item]),
-        ),
-        () =>
-          Effect.gen(function* () {
-            yield* input.runtime
+  const steer = (input: SteerInput) => {
+    const item: QueuedSteer = {
+      text: input.text,
+      messageId: input.messageId,
+      turnOver: input.turnOver,
+    };
+    return Ref.update(queued, (current) =>
+      new Map(current).set(input.sessionId, [...(current.get(input.sessionId) ?? []), item]),
+    ).pipe(
+      Effect.andThen(
+        input.toolRunning
+          ? Effect.void
+          : input.runtime
               .request(MID_TURN_SEND_NOW_METHOD, { sessionId: input.sessionId })
-              .pipe(Effect.timeoutOption("2 seconds"), Effect.ignore);
-            const outcome = yield* Effect.raceFirst(
-              Deferred.await(item.taken),
-              input.turnOver.await.pipe(Effect.as("ended" as const)),
-            ).pipe(Effect.timeoutOption(TAKE_WINDOW));
-            if (Option.isSome(outcome) && outcome.value === "taken") return;
-            // Removal alone is not delivery: a concurrent drain may have dropped it.
-            const withdrawn = yield* withdraw(input.sessionId, item);
-            if (!withdrawn && (yield* Deferred.await(item.taken)) === "taken") return;
-            return yield* new ProviderAdapter.ProviderAdapterSteerRunUnsupportedError({
-              driver: input.driver,
-              providerThreadId: input.providerThreadId,
-            });
-          }),
-        () => withdraw(input.sessionId, item),
-      );
-    });
+              .pipe(Effect.timeoutOption("2 seconds"), Effect.ignore),
+      ),
+      Effect.onInterrupt(() => withdraw(input.sessionId, item)),
+    );
+  };
 
   return { registerExtensions, steer } as const;
 });

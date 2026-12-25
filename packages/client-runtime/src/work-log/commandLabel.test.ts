@@ -11,6 +11,7 @@ describe("commandProgramName", () => {
     ["/bin/zsh -lc 'vp test run apps/web/src/session-logic.test.ts'", "vp"],
     ["/bin/bash --noprofile --norc -l -c 'sed -n 1,270p file.ts'", "sed"],
     ["/bin/bash -o pipefail -lc 'vp test run'", "vp"],
+    ["bash -euo pipefail -c 'git status'", "git"],
     ["/bin/bash --rcfile /tmp/config -c 'git status'", "git"],
     ["fish --command 'rg --files'", "rg"],
     ['bash -lc -- "printf ok"', "printf"],
@@ -48,6 +49,14 @@ describe("commandProgramName", () => {
     'zsh -lc "git \\\"',
   ])("falls back for missing or malformed scripts: %s", (command) => {
     expect(commandProgramName(command)).toBeNull();
+  });
+
+  it.each([
+    [`git commit -m "$(cat <<'EOF'\nSay "won't" and "can't" and "don't"\nEOF\n)"`, "git"],
+    [`cd app && git commit -m "$(cat <<'EOF'\nSay "won't" once\nEOF\n)" && git push`, "git"],
+    ["printf $'it\\'s\\n' && ls", "printf"],
+  ])("names the program although the quotes behind it do not pair up: %s", (command, program) => {
+    expect(commandProgramName(command)).toBe(program);
   });
 
   it.each([
@@ -315,6 +324,7 @@ describe("commandProgramName", () => {
     ],
     ["SCP=(/usr/bin/scp -i /tmp/key); if true; then ${SCP[@]} file user@example:/tmp; fi", "scp"],
     ['TOOL="/Applications/My Tool/bin/check"; "$TOOL" --verbose', "check"],
+    ['ADB=/opt/android/adb; EMU=/opt/android/emulator; "$ADB" devices; "$EMU" -list-avds', "adb"],
   ])("resolves literal command aliases from earlier shell segments: %s", (command, program) => {
     expect(commandProgramName(command)).toBe(program);
   });
@@ -362,6 +372,8 @@ describe("commandProgramName", () => {
     ["cd /tmp <<A <<B\none\nA\ntwo\nB\ngit status", "git"],
     ["cd /tmp <<EOF; # setup\nnot-a-command\nEOF\nnpm test", "npm"],
     ["cd /tmp <<EOF && pnpm test\nnot-a-command\nEOF\nbun test", "pnpm"],
+    ['read -r name value <<< "$line"; npm test', "npm"],
+    ["cd /tmp <<<input && pnpm test", "pnpm"],
   ])("skips heredoc bodies before finding the next command: %s", (command, program) => {
     expect(commandProgramName(command)).toBe(program);
   });
@@ -420,6 +432,8 @@ describe("commandDisplayText", () => {
     ['bash -c "printf \\"%s\\" hello; git status"', 'printf "%s" hello; git status'],
     ["/usr/bin/fish --command 'rg TODO src | head -20'", "rg TODO src | head -20"],
     ["zsh -lc 'pwd\nls'", "pwd\nls"],
+    ["bash -euo pipefail -c 'git status'", "git status"],
+    ["bash -euo pipefail script.sh", "bash -euo pipefail script.sh"],
     ["git status", "git status"],
     ["zsh script.sh", "zsh script.sh"],
     ["zsh -lc 'echo $1' name value", "zsh -lc 'echo $1' name value"],

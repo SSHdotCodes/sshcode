@@ -49,7 +49,7 @@ export class DesktopSshPromptRequestIdGenerationError extends Schema.TaggedError
   },
 ) {
   override get message(): string {
-    return "Secure randomness is unavailable.";
+    return "SSHCode could not ask for the password. Try connecting again.";
   }
 }
 
@@ -62,8 +62,7 @@ export class DesktopSshPromptWindowUnavailableError extends Schema.TaggedError<D
   },
 ) {
   override get message(): string {
-    const request = this.requestId === null ? "before a request id was assigned" : this.requestId;
-    return `SSHCode window is unavailable during ${this.stage} for SSH authentication to ${this.destination} (request: ${request}).`;
+    return `SSHCode could not ask for the password of ${this.destination}, because its window is closed. Open it, then connect again.`;
   }
 }
 
@@ -77,7 +76,7 @@ export class DesktopSshPromptPresentationError extends Schema.TaggedError<Deskto
   },
 ) {
   override get message(): string {
-    return `Failed to present SSH password prompt for ${this.destination}.`;
+    return `SSHCode could not ask for the password of ${this.destination}. Try connecting again.`;
   }
 }
 
@@ -89,7 +88,7 @@ export class DesktopSshPromptTimedOutError extends Schema.TaggedError<DesktopSsh
   },
 ) {
   override get message(): string {
-    return `SSH authentication timed out for ${this.destination}.`;
+    return `No password was entered in time for ${this.destination}. Try connecting again.`;
   }
 }
 
@@ -125,7 +124,7 @@ export class DesktopSshPromptServiceStoppedError extends Schema.TaggedError<Desk
   },
 ) {
   override get message(): string {
-    return "SSH password prompt service stopped.";
+    return "SSHCode is closing, so the password was not asked for.";
   }
 }
 
@@ -136,7 +135,7 @@ export class DesktopSshPromptInvalidRequestIdError extends Schema.TaggedError<De
   },
 ) {
   override get message(): string {
-    return "Invalid SSH password prompt id.";
+    return "SSH password prompt expired. Try connecting again.";
   }
 }
 
@@ -357,6 +356,13 @@ export const make = Effect.fn("desktop.sshPasswordPrompts.make")(function* (
         ),
       );
     };
+    // A page that loads again has lost the question, and its next try would wait behind this one.
+    const cancelOnPageLoad = (details: {
+      readonly isMainFrame: boolean;
+      readonly isSameDocument: boolean;
+    }) => {
+      if (details.isMainFrame && !details.isSameDocument) cancelOnWindowClosed();
+    };
     const runPresentationOperation = <A>(
       operation: DesktopSshPromptPresentationOperation,
       evaluate: () => A,
@@ -374,6 +380,7 @@ export const make = Effect.fn("desktop.sshPasswordPrompts.make")(function* (
     const cleanup = runPresentationOperation("remove-window-close-listener", () => {
       if (!window.value.isDestroyed()) {
         window.value.removeListener("closed", cancelOnWindowClosed);
+        window.value.webContents.removeListener("did-start-navigation", cancelOnPageLoad);
       }
     }).pipe(Effect.orDie, Effect.ensuring(removePending(pendingRef, requestId)), Effect.asVoid);
     const waitForPassword = Deferred.await(deferred).pipe(
@@ -418,9 +425,10 @@ export const make = Effect.fn("desktop.sshPasswordPrompts.make")(function* (
           stage: "before-presentation",
         });
       }
-      yield* runPresentationOperation("register-window-close-listener", () =>
-        window.value.once("closed", cancelOnWindowClosed),
-      );
+      yield* runPresentationOperation("register-window-close-listener", () => {
+        window.value.once("closed", cancelOnWindowClosed);
+        window.value.webContents.on("did-start-navigation", cancelOnPageLoad);
+      });
       return yield* Effect.gen(function* () {
         yield* runPresentationOperation("send-prompt-request", () =>
           window.value.webContents.send(SSH_PASSWORD_PROMPT_CHANNEL, promptRequest),
@@ -454,7 +462,11 @@ export const make = Effect.fn("desktop.sshPasswordPrompts.make")(function* (
             stage: "after-restore",
           });
         }
-        yield* runPresentationOperation("focus-window", () => window.value.focus());
+        yield* runPresentationOperation("focus-window", () => {
+          // A window the user closed on a Mac is only hidden, and would ask where nobody sees it.
+          if (!window.value.isVisible()) window.value.show();
+          window.value.focus();
+        });
         return yield* waitForPassword;
       }).pipe(Effect.catch(preferSubmittedPassword));
     }).pipe(Effect.ensuring(cleanup));

@@ -5,12 +5,12 @@ import { SEND_DEADLINE_MS } from "./sendInFlight";
 import { useSendWhenLoaded } from "./useSendWhenLoaded";
 
 const send = vi.fn();
-const onDraftChanged = vi.fn();
+const onNotSent = vi.fn();
 let draft = "hello";
 const readDraftFingerprint = () => draft;
 let result: ReturnType<typeof useSendWhenLoaded>;
 function Chat({ threadKey, ready }: { readonly threadKey: string; readonly ready: boolean }) {
-  result = useSendWhenLoaded({ threadKey, ready, readDraftFingerprint, send, onDraftChanged });
+  result = useSendWhenLoaded({ threadKey, ready, readDraftFingerprint, send, onNotSent });
   return null;
 }
 let renderer: ReactTestRenderer;
@@ -51,7 +51,7 @@ it("keeps a draft that changed while the chat loaded", async () => {
   draft = "hello and mo";
   await show("a", true);
   expect(send).not.toHaveBeenCalled();
-  expect(onDraftChanged).toHaveBeenCalledTimes(1);
+  expect(onNotSent.mock.calls).toEqual([["changed"]]);
 });
 
 it("never sends into another chat, and does not send long after the person left", async () => {
@@ -61,6 +61,19 @@ it("never sends into another chat, and does not send long after the person left"
   expect(result.waiting).toBe(false);
   expect(send).not.toHaveBeenCalled();
   vi.advanceTimersByTime(SEND_DEADLINE_MS + 1);
+  await show("a", true);
+  expect(send).not.toHaveBeenCalled();
+  expect(onNotSent.mock.calls).toEqual([["late"]]);
+});
+
+it("stops waiting for a chat that never loads, and says so", async () => {
+  await show("a", false);
+  await act(() => result.hold("auto", "foreground"));
+  await act(() => {
+    vi.advanceTimersByTime(SEND_DEADLINE_MS + 1);
+  });
+  expect(result.waiting).toBe(false);
+  expect(onNotSent.mock.calls).toEqual([["late"]]);
   await show("a", true);
   expect(send).not.toHaveBeenCalled();
 });

@@ -45,6 +45,12 @@ const layerSetup = Layer.effectDiscard(
     // analyzes tables whose indexes lack stats or whose row count changed 10x,
     // under a temporary analysis_limit. Otherwise it only checks table sizes.
     yield* sql`PRAGMA optimize = 0x10012;`;
+    // An update inside a transaction keeps the old pages of its row until the statement ends, for
+    // every table with triggers. Past 64 KB SQLite writes them to a file in the system's temp
+    // folder, on the main thread: once per save of a long step, on a disk agents may keep busy.
+    // This keeps them in memory, which has no limit of its own. So migrations above, which can
+    // sort all of the history, still use files, and so do the reader workers.
+    yield* sql`PRAGMA temp_store = MEMORY;`;
   }),
 );
 

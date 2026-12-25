@@ -6,7 +6,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
 import { request } from "../rpc/client.ts";
-import { Atom } from "effect/reactivity";
+import { Atom, type AsyncResult } from "effect/reactivity";
 
 import {
   createAtomCommandScheduler,
@@ -15,6 +15,36 @@ import {
   createEnvironmentRpcQueryAtomFamily,
 } from "./runtime.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
+
+/** The content version each file's patch was last read at. */
+const readVersions = new WeakMap<object, string | undefined>();
+
+/**
+ * Whether the patch of `query` has to be read again now that its file is at `version`, which counts
+ * as read from here on. A file without a version is read again for every `renewed` preview and
+ * whenever its patch is `opened` from an earlier visit; a versioned one only once it changed.
+ */
+export function patchNeedsReading(
+  query: object,
+  input: {
+    readonly version: string | undefined;
+    readonly result: AsyncResult.AsyncResult<unknown, unknown>;
+    readonly opened: boolean;
+    readonly renewed: boolean;
+  },
+): boolean {
+  const { version, result, opened, renewed } = input;
+  const known = readVersions.get(query);
+  readVersions.set(query, version);
+  if (known !== undefined && known !== version) return true;
+  if (opened && (result._tag === "Initial" || result.waiting)) return false;
+  return (opened || renewed) && (known === undefined || result._tag === "Failure");
+}
+
+/** Has the next preview read this patch again, whatever its version. */
+export function forgetPatchVersion(query: object): void {
+  readVersions.delete(query);
+}
 
 export function createReviewEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,

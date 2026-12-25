@@ -272,6 +272,14 @@ function systemdManager(input: {
         command: "systemctl",
         args: ["--user", "enable", BOOT_SERVICE_UNIT_FILE],
       },
+      // After StartLimitBurst crashes systemd refuses every start for StartLimitIntervalSec,
+      // also this one, which is how a person repairs exactly that.
+      {
+        step: "clearing earlier failed starts",
+        command: "systemctl",
+        args: ["--user", "reset-failed", BOOT_SERVICE_UNIT_FILE],
+        optional: true,
+      },
       // Start last. No administrative state write occurs after this succeeds.
       {
         step: "starting the service",
@@ -441,7 +449,7 @@ export class BootServiceInstallError extends Schema.TaggedError<BootServiceInsta
   { cause: Schema.Defect() },
 ) {
   override get message(): string {
-    return "Could not set up the SSHCode background service.";
+    return "Could not set up SSHCode's background service.";
   }
 }
 
@@ -467,7 +475,7 @@ export function formatBootServiceProblem(problem: BootServiceProblem): string {
     case "service-disabled":
       return "The service is not enabled to start automatically. Run `sshcode service install` to repair it.";
     case "service-stopped":
-      return "The service is not running. Check the service log and `systemctl --user status t3code.service`, then run `sshcode service install`.";
+      return "The service is not running. Check the service log (on Linux also `systemctl --user status sshcode-shared.service`), then run `sshcode service install`.";
     case "restart-pending":
       return "A newer version is installed but the service is still running the previous one. Run `sshcode service restart` to switch.";
   }
@@ -487,7 +495,7 @@ export class BootServiceUpdatePendingError extends Schema.TaggedError<BootServic
   {},
 ) {
   override get message(): string {
-    return "A remote server update is still pending. Wait for it to finish, then retry.";
+    return "This computer is still being updated. Wait until it is done, then try again.";
   }
 }
 
@@ -690,6 +698,19 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       { discard: true },
     );
 
+  /**
+   * Stopping the service also closes its terminals. `sshcode update` typed in one of them, the usual way
+   * from another computer, must live on to start the service again, and an uninstall to finish.
+   */
+  const outliveTerminal = Effect.acquireRelease(
+    Effect.sync(() => {
+      const ignore = () => {};
+      process.on("SIGHUP", ignore);
+      return ignore;
+    }),
+    (ignore) => Effect.sync(() => process.off("SIGHUP", ignore)),
+  );
+
   const probe = (command: string, args: ReadonlyArray<string>) =>
     runner.run({ command, args, timeout: Duration.seconds(5) }).pipe(Effect.option);
   const succeeded = (result: Option.Option<ProcessRunner.ProcessRunOutput>) =>
@@ -850,11 +871,12 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     // written, from the same read the downgrade check uses; the stop that
     // normally serialises against the launcher is skipped on purpose.
     const start = options?.start !== false;
-    if (installed && start) {
-      yield* runSteps(manager.stop);
-    }
 
     yield* Effect.gen(function* () {
+      if (installed && start) {
+        yield* outliveTerminal;
+        yield* runSteps(manager.stop);
+      }
       if (installed) {
         const previousStateText = yield* fs.readFileString(statePath).pipe(Effect.option);
         if (Option.isSome(previousStateText)) {
@@ -923,6 +945,9 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       Effect.tapError(() =>
         installed && start ? runSteps(manager.restart).pipe(Effect.ignore) : Effect.void,
       ),
+      Effect.scoped,
+      // Ctrl+C while the service stops must not leave it stopped.
+      Effect.uninterruptible,
     );
     return plan;
   });
@@ -938,11 +963,14 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     ) {
       return false;
     }
-    yield* runSteps(manager.stop);
-    yield* runSteps(manager.activate).pipe(
+    yield* outliveTerminal.pipe(
+      Effect.andThen(runSteps([...manager.stop, ...manager.activate])),
       // Same recovery as a failed repair: a service that was running should
-      // not be left stopped because daemon-reload or enable failed.
+      // not be left stopped because a step failed.
       Effect.tapError(() => runSteps(manager.restart).pipe(Effect.ignore)),
+      Effect.scoped,
+      // Ctrl+C while the service stops must not leave it stopped.
+      Effect.uninterruptible,
     );
     yield* fs.remove(restartPendingPath, { force: true });
     return true;
@@ -961,11 +989,18 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause }))))
     )
       return false;
-    yield* runSteps(manager.deactivate);
-    yield* fs
-      .remove(unitPath)
-      .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
-    yield* runSteps(manager.finalize);
+    yield* outliveTerminal.pipe(
+      Effect.andThen(runSteps(manager.deactivate)),
+      Effect.andThen(
+        fs
+          .remove(unitPath)
+          .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause }))),
+      ),
+      Effect.andThen(runSteps(manager.finalize)),
+      Effect.scoped,
+      // A service that is stopped but still installed comes back at the next login.
+      Effect.uninterruptible,
+    );
     return true;
   }).pipe(Effect.withSpan("cloud.boot_service.uninstall"));
 

@@ -1013,8 +1013,24 @@
       "id": "gpt-6.3-astra",
       "label": "GPT-6.3 Astra",
       "vendor": "OpenAI",
+      "scores": {
+        "aaIntelligenceIndex": {
+          "value": 64,
+          "variant": "GPT-6.3 Astra (Max); AA Intelligence Index v5.0.2; displayed effort=max",
+          "url": "https://artificialanalysis.ai/models/gpt-6-3-astra",
+          "asOf": "2026-12-12"
+        }
+      },
       "efforts": {
         "persistent": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 63,
+              "variant": "GPT-6.3 Astra (Persistent); AA Intelligence Index v5.0.2; displayed effort=persistent",
+              "url": "https://artificialanalysis.ai/models/gpt-6-3-astra-persistent",
+              "asOf": "2026-12-12"
+            }
+          },
           "outputTokensPerTask": {
             "value": 83469.00880126821,
             "variant": "GPT-6.3 Astra (Persistent); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
@@ -1023,6 +1039,14 @@
           }
         },
         "max": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 64,
+              "variant": "GPT-6.3 Astra (Max); AA Intelligence Index v5.0.2; displayed effort=max",
+              "url": "https://artificialanalysis.ai/models/gpt-6-3-astra",
+              "asOf": "2026-12-12"
+            }
+          },
           "outputTokensPerTask": {
             "value": 44632.85899155213,
             "variant": "GPT-6.3 Astra (Max); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
@@ -1031,6 +1055,14 @@
           }
         },
         "xhigh": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 62,
+              "variant": "GPT-6.3 Astra (Xhigh); AA Intelligence Index v5.0.2; displayed effort=xhigh",
+              "url": "https://artificialanalysis.ai/models/gpt-6-3-astra-xhigh",
+              "asOf": "2026-12-12"
+            }
+          },
           "outputTokensPerTask": {
             "value": 20163.50012833574,
             "variant": "GPT-6.3 Astra (Xhigh); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
@@ -1039,6 +1071,14 @@
           }
         },
         "high": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 61,
+              "variant": "GPT-6.3 Astra (High); AA Intelligence Index v5.0.2; displayed effort=high",
+              "url": "https://artificialanalysis.ai/models/gpt-6-3-astra-high",
+              "asOf": "2026-12-12"
+            }
+          },
           "outputTokensPerTask": {
             "value": 13992.226557578495,
             "variant": "GPT-6.3 Astra (High); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
@@ -1047,6 +1087,14 @@
           }
         },
         "medium": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 57,
+              "variant": "GPT-6.3 Astra (Medium); AA Intelligence Index v5.0.2; displayed effort=medium",
+              "url": "https://artificialanalysis.ai/models/gpt-6-3-astra-medium",
+              "asOf": "2026-12-12"
+            }
+          },
           "outputTokensPerTask": {
             "value": 7939.07099327803,
             "variant": "GPT-6.3 Astra (Medium); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
@@ -1055,6 +1103,14 @@
           }
         },
         "low": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 43,
+              "variant": "GPT-6.3 Astra (Low); AA Intelligence Index v5.0.2; displayed effort=low",
+              "url": "https://artificialanalysis.ai/models/gpt-6-3-astra-low",
+              "asOf": "2026-12-12"
+            }
+          },
           "outputTokensPerTask": {
             "value": 3127.6619647326793,
             "variant": "GPT-6.3 Astra (Low); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
@@ -1068,14 +1124,39 @@
         "variant": "GPT-6.3 Astra (Max); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
         "url": "https://artificialanalysis.ai/models/gpt-6-3-astra",
         "asOf": "2026-12-12"
+      },
+      "price": {
+        "inputPerMTok": 8,
+        "outputPerMTok": 40,
+        "cachedInputPerMTok": 0.4,
+        "cacheWritePerMTok": 10,
+        "url": "https://developers.openai.com/api/docs/pricing",
+        "asOf": "2026-12-25",
+        "variant": "OpenAI API; Standard mode; short context <=272K input tokens; global routing; cacheWritePerMTok is 30-minute write"
       }
     },
     {
       "id": "gpt-6.2-sol",
       "label": "GPT-6.2 Sol",
       "vendor": "OpenAI",
+      "scores": {
+        "aaIntelligenceIndex": {
+          "value": 57,
+          "variant": "GPT-6.2 Sol (Max); AA Intelligence Index v5.0.2; displayed effort=max",
+          "url": "https://artificialanalysis.ai/models/gpt-6-2-sol",
+          "asOf": "2026-11-27"
+        }
+      },
       "efforts": {
         "xhigh": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 56,
+              "variant": "GPT-6.2 Sol (Xhigh); AA Intelligence Index v5.0.2; displayed effort=xhigh",
+              "url": "https://artificialanalysis.ai/models/gpt-6-2-sol-xhigh",
+              "asOf": "2026-11-27"
+            }
+          },
           "outputTokensPerTask": {
             "value": 24322.55664789305,
             "variant": "GPT-6.2 Sol (Xhigh); AA Intelligence Index v5.0.1; displayed effort=xhigh",
@@ -1084,6 +1165,14 @@
           }
         },
         "max": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 57,
+              "variant": "GPT-6.2 Sol (Max); AA Intelligence Index v5.0.2; displayed effort=max",
+              "url": "https://artificialanalysis.ai/models/gpt-6-2-sol",
+              "asOf": "2026-11-27"
+            }
+          },
           "outputTokensPerTask": {
             "value": 40360.42741824378,
             "variant": "GPT-6.2 Sol (Max); AA Intelligence Index v5.0.1; displayed effort=max",
@@ -1092,6 +1181,14 @@
           }
         },
         "high": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 55,
+              "variant": "GPT-6.2 Sol (High); AA Intelligence Index v5.0.2; displayed effort=high",
+              "url": "https://artificialanalysis.ai/models/gpt-6-2-sol-high",
+              "asOf": "2026-11-27"
+            }
+          },
           "outputTokensPerTask": {
             "value": 20160.48197625647,
             "variant": "GPT-6.2 Sol (High); AA Intelligence Index v5.0.1; displayed effort=high",
@@ -1100,6 +1197,14 @@
           }
         },
         "medium": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 52,
+              "variant": "GPT-6.2 Sol (Medium); AA Intelligence Index v5.0.2; displayed effort=medium",
+              "url": "https://artificialanalysis.ai/models/gpt-6-2-sol-medium",
+              "asOf": "2026-11-27"
+            }
+          },
           "outputTokensPerTask": {
             "value": 13650.936026844996,
             "variant": "GPT-6.2 Sol (Medium); AA Intelligence Index v5.0.1; displayed effort=medium",
@@ -1108,6 +1213,14 @@
           }
         },
         "low": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 41,
+              "variant": "GPT-6.2 Sol (Low); AA Intelligence Index v5.0.2; displayed effort=low",
+              "url": "https://artificialanalysis.ai/models/gpt-6-2-sol-low",
+              "asOf": "2026-11-27"
+            }
+          },
           "outputTokensPerTask": {
             "value": 5979.721113848633,
             "variant": "GPT-6.2 Sol (Low); AA Intelligence Index v5.0.1; displayed effort=low",
@@ -1121,14 +1234,39 @@
         "variant": "GPT-6.2 Sol (Max); AA Intelligence Index v5.0.1; displayed effort=max",
         "url": "https://artificialanalysis.ai/models/gpt-6-2-sol",
         "asOf": "2026-11-18"
+      },
+      "price": {
+        "inputPerMTok": 2,
+        "outputPerMTok": 10,
+        "cachedInputPerMTok": 0.1,
+        "cacheWritePerMTok": 2.5,
+        "url": "https://developers.openai.com/api/docs/pricing",
+        "asOf": "2026-12-25",
+        "variant": "OpenAI API; Standard mode; short context <=272K input tokens; global routing; cacheWritePerMTok is 30-minute write"
       }
     },
     {
       "id": "gpt-6.2-astra",
       "label": "GPT-6.2 Astra",
       "vendor": "OpenAI",
+      "scores": {
+        "aaIntelligenceIndex": {
+          "value": 62,
+          "variant": "GPT-6.2 Astra (Max); AA Intelligence Index v5.0.2; displayed effort=max",
+          "url": "https://artificialanalysis.ai/models/gpt-6-2-astra",
+          "asOf": "2026-11-27"
+        }
+      },
       "efforts": {
         "xhigh": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 62,
+              "variant": "GPT-6.2 Astra (Xhigh); AA Intelligence Index v5.0.2; displayed effort=xhigh",
+              "url": "https://artificialanalysis.ai/models/gpt-6-2-astra-xhigh",
+              "asOf": "2026-11-27"
+            }
+          },
           "outputTokensPerTask": {
             "value": 22237.60486937058,
             "variant": "GPT-6.2 Astra (Xhigh); AA Intelligence Index v5.0.1; displayed effort=xhigh",
@@ -1137,6 +1275,14 @@
           }
         },
         "max": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 62,
+              "variant": "GPT-6.2 Astra (Max); AA Intelligence Index v5.0.2; displayed effort=max",
+              "url": "https://artificialanalysis.ai/models/gpt-6-2-astra",
+              "asOf": "2026-11-27"
+            }
+          },
           "outputTokensPerTask": {
             "value": 41029.480551164736,
             "variant": "GPT-6.2 Astra (Max); AA Intelligence Index v5.0.1; displayed effort=max",
@@ -1145,6 +1291,14 @@
           }
         },
         "high": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 60,
+              "variant": "GPT-6.2 Astra (High); AA Intelligence Index v5.0.2; displayed effort=high",
+              "url": "https://artificialanalysis.ai/models/gpt-6-2-astra-high",
+              "asOf": "2026-11-27"
+            }
+          },
           "outputTokensPerTask": {
             "value": 17827.901540110804,
             "variant": "GPT-6.2 Astra (High); AA Intelligence Index v5.0.1; displayed effort=high",
@@ -1153,6 +1307,14 @@
           }
         },
         "medium": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 57,
+              "variant": "GPT-6.2 Astra (Medium); AA Intelligence Index v5.0.2; displayed effort=medium",
+              "url": "https://artificialanalysis.ai/models/gpt-6-2-astra-medium",
+              "asOf": "2026-11-27"
+            }
+          },
           "outputTokensPerTask": {
             "value": 13164.558935210907,
             "variant": "GPT-6.2 Astra (Medium); AA Intelligence Index v5.0.1; displayed effort=medium",
@@ -1161,6 +1323,14 @@
           }
         },
         "low": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 46,
+              "variant": "GPT-6.2 Astra (Low); AA Intelligence Index v5.0.2; displayed effort=low",
+              "url": "https://artificialanalysis.ai/models/gpt-6-2-astra-low",
+              "asOf": "2026-11-27"
+            }
+          },
           "outputTokensPerTask": {
             "value": 5216.372947587495,
             "variant": "GPT-6.2 Astra (Low); AA Intelligence Index v5.0.1; displayed effort=low",
@@ -1174,6 +1344,15 @@
         "variant": "GPT-6.2 Astra (Max); AA Intelligence Index v5.0.1; displayed effort=max",
         "url": "https://artificialanalysis.ai/models/gpt-6-2-astra",
         "asOf": "2026-11-18"
+      },
+      "price": {
+        "inputPerMTok": 8,
+        "outputPerMTok": 40,
+        "cachedInputPerMTok": 0.4,
+        "cacheWritePerMTok": 10,
+        "url": "https://developers.openai.com/api/docs/pricing",
+        "asOf": "2026-12-25",
+        "variant": "OpenAI API; Standard mode; short context <=272K input tokens; global routing; cacheWritePerMTok is 30-minute write"
       }
     },
     {

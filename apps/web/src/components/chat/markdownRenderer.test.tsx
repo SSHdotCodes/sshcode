@@ -42,6 +42,15 @@ describe("createMarkdownRenderer", () => {
     expect(render(source)).toBe(element);
   });
 
+  it.each([
+    ["<svg><template></template></svg>\n\nafter", "<svg><template></template></svg>"],
+    ["before <svg><template></template></svg> after", "before <svg>"],
+  ])("shows HTML its parser fails on as written: %j", (source, shown) => {
+    const markup = renderToStaticMarkup(render(source));
+    expect(markup).toContain(shown.replaceAll("<", "&lt;").replaceAll(">", "&gt;"));
+    expect(markup).toContain("after");
+  });
+
   it("keeps cached messages when one far larger than the cache is rendered", () => {
     const element = render("Kept *message*");
     render.remember("Kept *message*", element);

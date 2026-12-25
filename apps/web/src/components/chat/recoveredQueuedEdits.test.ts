@@ -1,4 +1,5 @@
 import { EnvironmentId, MessageId, RunId, ThreadId } from "@t3tools/contracts";
+import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
 import { describe, expect, it } from "vite-plus/test";
 import { createEmptyThreadDraft, DraftId } from "../../composerDraftStore";
 import {
@@ -90,5 +91,10 @@ describe("an edit whose message another device changed", () => {
     expect(queuedEditFromNewerMessage(removed, typed("older words"), newer)).toBeNull();
     const same = { text: "older words", attachments: entry.existingAttachments };
     expect(queuedEditFromNewerMessage(entry, typed("older words"), same)).toBeNull();
+    // Files without words: the sentence for the agent is not a change.
+    const wordless = { ...same, text: ATTACHMENT_ONLY_BOOTSTRAP_PROMPT };
+    expect(
+      queuedEditFromNewerMessage({ ...entry, originalText: "" }, typed(""), wordless),
+    ).toBeNull();
   });
 });

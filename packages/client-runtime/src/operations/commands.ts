@@ -44,7 +44,12 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { getInitialServerConfig, request } from "../rpc/client.ts";
-import { awaitSendSession, sendWithSocketRecovery, withSendTimeout } from "../rpc/pendingSend.ts";
+import {
+  awaitSendSession,
+  sendStopWithSocketRecovery,
+  sendWithSocketRecovery,
+  withSendTimeout,
+} from "../rpc/pendingSend.ts";
 import { runToStop } from "../state/threadExecution.ts";
 
 interface CommandMetadata {
@@ -247,6 +252,10 @@ export interface RespondToThreadUserInputInput extends ThreadCommandInput {
 }
 
 export interface DismissThreadUserInputInput extends ThreadCommandInput {
+  readonly requestId: RuntimeRequestId;
+}
+
+export interface KeepThreadUserInputOpenInput extends ThreadCommandInput {
   readonly requestId: RuntimeRequestId;
 }
 
@@ -929,13 +938,15 @@ export const interruptThreadTurn = Effect.fn("EnvironmentCommands.interruptThrea
     const projection = yield* getProjection(input.threadId);
     const subagent = projection.subagents.find((agent) => agent.id === input.subagentId);
     if (subagent?.runId == null) return { sequence: 0 };
-    return yield* dispatch({
-      type: "subagent.stop",
-      commandId: yield* allocateCommandId(input),
-      threadId: input.threadId,
-      runId: subagent.runId,
-      subagentId: subagent.id,
-    });
+    return yield* sendStopWithSocketRecovery(
+      dispatch({
+        type: "subagent.stop",
+        commandId: yield* allocateCommandId(input),
+        threadId: input.threadId,
+        runId: subagent.runId,
+        subagentId: subagent.id,
+      }),
+    );
   }
   let runId = input.runId ?? (input.turnId as RunId | undefined);
   if (runId === undefined) {
@@ -967,17 +978,20 @@ export const interruptThreadTurn = Effect.fn("EnvironmentCommands.interruptThrea
     }
   }
   if (runId === undefined) return { sequence: 0 };
-  return yield* dispatch({
-    type: "run.interrupt",
-    commandId: yield* allocateCommandId(input),
-    threadId: input.threadId,
-    runId,
-    ...(input.sendQueuedRunId !== undefined
-      ? { keepHelpers: true, sendQueuedRunId: input.sendQueuedRunId }
-      : input.keepHelpers === true
-        ? { keepHelpers: true }
-        : { holdQueue: true }),
-  });
+  // A Stop lost with its connection would leave the agent working without a word.
+  return yield* sendStopWithSocketRecovery(
+    dispatch({
+      type: "run.interrupt",
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      runId,
+      ...(input.sendQueuedRunId !== undefined
+        ? { keepHelpers: true, sendQueuedRunId: input.sendQueuedRunId }
+        : input.keepHelpers === true
+          ? { keepHelpers: true }
+          : { holdQueue: true }),
+    }),
+  );
 });
 
 export const respondToThreadApproval = Effect.fn("EnvironmentCommands.respondToThreadApproval")(
@@ -1013,8 +1027,21 @@ export const respondToThreadUserInput = Effect.fn("EnvironmentCommands.respondTo
 
 export const dismissThreadUserInput = Effect.fn("EnvironmentCommands.dismissThreadUserInput")(
   function* (input: DismissThreadUserInputInput) {
-    return yield* dispatch({
+    const attempt = dispatch({
       type: "thread.user-input.dismiss",
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      requestId: input.requestId,
+    });
+    return yield* sendWithSocketRecovery(attempt);
+  },
+);
+
+/** The user is working on the question, so the server lets it wait longer. */
+export const keepThreadUserInputOpen = Effect.fn("EnvironmentCommands.keepThreadUserInputOpen")(
+  function* (input: KeepThreadUserInputOpenInput) {
+    return yield* dispatch({
+      type: "thread.user-input.keep-open",
       commandId: yield* allocateCommandId(input),
       threadId: input.threadId,
       requestId: input.requestId,

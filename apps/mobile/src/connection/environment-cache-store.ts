@@ -282,6 +282,8 @@ export const make = Effect.fn("MobileEnvironmentCacheStore.make")(function* () {
         environmentId,
         snapshot: firstScreenShellSnapshot(snapshot, environmentId),
       }).pipe(Effect.mapError((cause) => persistenceError("save-shell", cause)));
+      // The computer can also be removed between the two writes.
+      if (!isCurrent()) return;
       yield* database
         .saveCache(environmentId, "shell", "first-screen", schemaVersion, preview)
         .pipe(Effect.mapError(mapDatabaseError("save-shell")));

@@ -792,3 +792,19 @@ export const COMMON_TECH_TARGET_ENTRIES: ReadonlyArray<readonly [string, number]
   ["worktree", 15_000_000],
   ["worktrees", 15_000_000],
 ];
+
+/**
+ * Words the English list has because the web uses them, but that German, French, Spanish, Dutch,
+ * Italian, Portuguese, Swedish or Polish use at least twenty times as often as English does. One
+ * of them near a word says nothing about the language of the text.
+ */
+export const SHARED_WITH_OTHER_LANGUAGES: ReadonlySet<string> = new Set(
+  (
+    "al ale att aus auto aux barn ben bent bin bis bon bra casa che chi chose co com comment " +
+    "como con dan dat de del dell della dem den der die dig din dir doe dom dos dove encore " +
+    "era est fare favor grand han hans hat hay heel hon la las lat les lite los mag mai male " +
+    "mann maria marie mas med mia min mon nam non nos och ont pan par para pas per plus pod " +
+    "pour que sam sans sem ser sig sin solo som soy sta sur tag tan tempo ter till ton tot " +
+    "una van var vet"
+  ).split(" "),
+);

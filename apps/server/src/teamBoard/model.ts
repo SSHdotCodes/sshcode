@@ -618,17 +618,21 @@ export function readPosts(input: {
       }
       selected.pop();
       // Let the next read try the complete post first unless it exceeds even
-      // an otherwise empty receipt.
-      if (delivered.length > 0 || conflicts.length > 0 || effectiveNotice() !== undefined) break;
+      // an otherwise empty receipt. A notice is no reason to wait: the one about
+      // who waits for whom comes with every read.
+      if (delivered.length > 0 || conflicts.length > 0) break;
     }
     const parts = fragmentPost(full);
     for (const [index, part] of parts.entries()) {
       const cursor = `${post.id}/${index + 1}`;
       if (input.read.has(cursor)) continue;
       selected.push(part);
-      if (jsonBytes(receipt()) > RECEIPT_BYTES) {
+      while (jsonBytes(receipt()) > RECEIPT_BYTES) {
         selected.pop();
-        return { result: receipt(), delivered, completed };
+        // Pins come again with every read, so they make room for the first new part.
+        if (delivered.length > 0 || conflicts.length > 0 || !dropPin())
+          return { result: receipt(), delivered, completed };
+        selected.push(part);
       }
       delivered.push(index === parts.length - 1 ? post.id : cursor);
     }

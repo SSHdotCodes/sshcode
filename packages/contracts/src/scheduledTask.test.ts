@@ -68,6 +68,13 @@ describe("one-shot schedules", () => {
   ])("rejects an ambiguous or invalid date %s", (runAt) => {
     expect(() => decodeUpsertSchedule({ type: "once", runAt })).toThrow();
   });
+  it("says in words what a time looks like", () => {
+    const refused = (schedule: unknown, words: string) =>
+      expect(() => decodeUpsertSchedule(schedule)).toThrow(words);
+    refused({ type: "once", runAt: "2027-01-15 14:30" }, "a UTC time such as 2027-01-15T14:30:00Z");
+    refused({ type: "once", runAt: "2027-02-30T14:30:00Z" }, "a date that exists");
+    refused({ type: "fixed_time", timeOfDay: "9am" }, "a 24-hour time such as 09:30");
+  });
 });
 
 const decodeTask = Schema.decodeUnknownSync(ScheduledTask);

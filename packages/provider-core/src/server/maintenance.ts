@@ -54,6 +54,11 @@ export interface ProviderInstallation {
   /** Selected by a fresh installer for each rollout. Empty means no evidence. */
   readonly sourceChecks?: () => ReadonlyArray<ProviderSourceCheck>;
   readonly check: (file: string, version: string, signal: AbortSignal) => Promise<void>;
+  /**
+   * For an installer without `stage`, whose one step downloads, checks and switches: whether what
+   * ended it says nothing about the release, so that automatic updates try it again later.
+   */
+  readonly retryLater?: (error: unknown) => boolean;
   readonly restorePreferences?: (signal: AbortSignal) => Promise<void>;
 }
 

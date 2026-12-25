@@ -18,6 +18,7 @@ import {
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -49,6 +50,8 @@ const CacheEntry = Schema.Struct({
   threadId: Schema.String,
   text: Schema.NullOr(Schema.String),
   decision: Schema.optionalKey(CasualVoiceDecision),
+  /** How often in a row the model gave no usable rewrite. */
+  failures: Schema.optionalKey(Schema.Number),
   at: Schema.Number,
 });
 const Document = Schema.Struct({
@@ -165,20 +168,21 @@ export function planDatasetAppend(
 }
 export const CACHE_LIMIT = 256;
 export const CACHE_BYTES = 2 * 1024 * 1024;
-const FAILURE_AGE_MS = 60_000;
 export const CACHE_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+/** After each failure the wait is longer: showing a message is no reason to pay again and again. */
+const maySkip = (entry: typeof CacheEntry.Type, now: number) =>
+  entry.text !== null ||
+  entry.decision !== undefined ||
+  now - entry.at < 60_000 * 4 ** ((entry.failures ?? 1) - 1);
 export function boundedEntries(entries: ReadonlyArray<typeof CacheEntry.Type>, now: number) {
   let size = 0;
   return [...new Map(entries.map((entry) => [entry.key, entry])).values()]
-    .filter(
-      (entry) =>
-        now - entry.at <
-          (entry.text === null && entry.decision === undefined ? FAILURE_AGE_MS : CACHE_AGE_MS) &&
-        entry.at <= now,
-    )
+    .filter((entry) => now - entry.at < CACHE_AGE_MS && entry.at <= now)
     .toSorted((a, b) => b.at - a.at)
     .filter((entry) => {
-      size += (entry.text?.length ?? 0) * 2 + 200;
+      const text = entry.text ?? "";
+      // A Chinese character takes three bytes in the file, and a file that grew too long is not read.
+      size += Math.max(text.length * 2, Buffer.byteLength(text)) + 200;
       return size <= CACHE_BYTES;
     })
     .slice(0, CACHE_LIMIT);
@@ -195,7 +199,13 @@ const LocalReply = Schema.Struct({
   choices: Schema.Array(Schema.Struct({ message: Schema.Struct({ content: Schema.String }) })),
 });
 const decodeLocalReply = Schema.decodeUnknownEffect(Schema.fromJsonString(LocalReply));
-const decodeDocument = Schema.decodeUnknownEffect(Schema.fromJsonString(Document));
+// Each rewrite on its own: a word one of them has from a newer version must not cost the choices.
+const decodeStored = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({ ...Document.fields, entries: Schema.Array(Schema.Unknown) }),
+  ),
+);
+const decodeEntry = Schema.decodeUnknownOption(CacheEntry);
 const encodeDocument = Schema.encodeEffect(Schema.fromJsonString(Document));
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 /** Omits keys an older file never had, so a cache save cannot invent a mode. */
@@ -223,7 +233,10 @@ export function localRewriter(url: string, model: string): ProseRewriter {
           endpoint.hash
         )
           return yield* Effect.fail(
-            new TextGenerationError({ operation: "rewriteProse", detail: "Invalid endpoint." }),
+            new TextGenerationError({
+              operation: "rewriteProse",
+              detail: "This web address is not valid. Check it in Settings.",
+            }),
           );
         const inputJson = yield* encodeKey(input);
         const client = yield* HttpClient.HttpClient;
@@ -250,7 +263,7 @@ export function localRewriter(url: string, model: string): ProseRewriter {
               ? Effect.fail(
                   new TextGenerationError({
                     operation: "rewriteProse",
-                    detail: "Response too large.",
+                    detail: "The answer was too long.",
                   }),
                 )
               : Effect.succeed(chunk);
@@ -270,7 +283,7 @@ export function localRewriter(url: string, model: string): ProseRewriter {
           (cause) =>
             new TextGenerationError({
               operation: "rewriteProse",
-              detail: "The endpoint could not rewrite this message.",
+              detail: "The model could not rewrite this message.",
               cause,
             }),
         ),
@@ -507,24 +520,36 @@ export const layer = Layer.effect(
       Effect.orElseSucceed(() => null),
     );
     let seen: string | null = null;
+    /** False while the file holds choices that could not be read: nothing may be saved over them. */
     const load = Effect.gen(function* () {
       const current = yield* version;
-      if (current === seen || current === null) return;
-      const stored = yield* fs.stat(file).pipe(
-        Effect.flatMap((stat) =>
-          Number(stat.size) > CACHE_BYTES + 256_000
-            ? Effect.succeed(null)
-            : fs.readFileString(file),
+      if (current === seen || current === null) return true;
+      const text = yield* fs.stat(file).pipe(
+        Effect.flatMap((info) =>
+          Number(info.size) > CACHE_BYTES + 256_000 ? Effect.succeed("") : fs.readFileString(file),
         ),
-        Effect.flatMap((text) => (text === null ? Effect.succeed(null) : decodeDocument(text))),
-        Effect.catch(() => Effect.succeed(null)),
+        Effect.option,
       );
-      if (stored)
+      if (Option.isNone(text)) return false;
+      const stored = yield* decodeStored(text.value).pipe(Effect.option);
+      const now = yield* Clock.currentTimeMillis;
+      if (Option.isSome(stored))
         document = {
-          ...stored,
-          entries: boundedEntries(stored.entries, yield* Clock.currentTimeMillis),
+          ...stored.value,
+          entries: boundedEntries(
+            stored.value.entries.flatMap((entry) => Option.toArray(decodeEntry(entry))),
+            now,
+          ),
         };
+      // With choices in memory these replace a damaged file. Without, it is all that is left of them.
+      else if (seen === null) {
+        const kept = `${file}.unreadable-${now}`;
+        if (Option.isNone(yield* fs.rename(file, kept).pipe(Effect.option))) return false;
+        yield* Effect.logWarning("Set a casual voice file aside that could not be read", { kept });
+        return true;
+      }
       seen = current;
+      return true;
     });
     yield* load;
     const writeDataset = (record: unknown) =>
@@ -545,9 +570,10 @@ export const layer = Layer.effect(
           seen = current;
         }),
       );
+    const serviceScope = yield* Effect.scope;
     const pending = new Map<
       string,
-      Effect.Effect<{
+      Fiber.Fiber<{
         display: CasualVoiceDisplay | null;
         decision: CasualVoiceDecision | null;
       } | null>
@@ -584,7 +610,10 @@ export const layer = Layer.effect(
         if (input.action === "configure") {
           yield* mutex.withPermit(
             Effect.gen(function* () {
-              yield* load;
+              if (!(yield* load))
+                return yield* new CasualVoiceError({
+                  message: "Could not read your casual voice settings. Try again.",
+                });
               if (!listed(input.backend) || !listed(input.cloudBackend))
                 return yield* new CasualVoiceError({ message: "Choose an available model." });
               if (input.cloudBackend?.kind === "local")
@@ -601,7 +630,7 @@ export const layer = Layer.effect(
                   );
                 }).pipe(Effect.orElseSucceed(() => false));
                 if (!valid)
-                  return yield* new CasualVoiceError({ message: "Enter a valid endpoint URL." });
+                  return yield* new CasualVoiceError({ message: "Enter a valid web address." });
               }
               if (
                 input.enabled !== undefined &&
@@ -735,13 +764,12 @@ export const layer = Layer.effect(
         ]);
         const digest = yield* crypto.digest("SHA-256", new TextEncoder().encode(keyData));
         const key = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
-        const cached = boundedEntries(document.entries, yield* Clock.currentTimeMillis).find(
-          (entry) => entry.key === key,
-        );
+        const now = yield* Clock.currentTimeMillis;
+        const cached = boundedEntries(document.entries, now).find((entry) => entry.key === key);
         const cachedDisplay = cached?.text ? parseCasualDecisions(source, cached.text) : null;
         // Layout protection can invalidate older segmentation; regenerate those decisions.
         const cachedDecision = sourceKind === "reasoning" ? cached?.decision : undefined;
-        if (cached && (cached.text === null || cachedDisplay))
+        if (cached && maySkip(cached, now) && (cached.text === null || cachedDisplay))
           return {
             ...state(),
             ...(cachedDisplay ? { display: cachedDisplay } : {}),
@@ -813,13 +841,13 @@ export const layer = Layer.effect(
             }
             return yield* rewriteObserved(original, examples, rewriter, role, 10_000, replyTo);
           }).pipe(
-            workers.withPermit,
             Effect.timeoutOrElse({ duration: 10_000, orElse: () => Effect.succeed(null) }),
+            workers.withPermit,
             Effect.catchCause(() => Effect.succeed(null)),
             Effect.tap((result) =>
               mutex.withPermit(
                 Effect.gen(function* () {
-                  yield* load;
+                  const known = yield* load;
                   if (backend.kind === "provider" && document.saveTraining !== false && result)
                     yield* writeDataset({
                       kind: "rewrite",
@@ -845,13 +873,14 @@ export const layer = Layer.effect(
                           threadId: input.threadId,
                           text: result?.display ? result.output : null,
                           ...(result?.decision ? { decision: result.decision } : {}),
+                          ...(result?.display ? {} : { failures: (cached?.failures ?? 0) + 1 }),
                           at: yield* Clock.currentTimeMillis,
                         },
                       ],
                       yield* Clock.currentTimeMillis,
                     ),
                   };
-                  yield* save().pipe(Effect.ignore);
+                  if (known) yield* save().pipe(Effect.ignore);
                 }),
               ),
             ),
@@ -864,9 +893,13 @@ export const layer = Layer.effect(
               }),
             ),
           );
-          pending.set(key, yield* Effect.cached(work));
+          // It goes on when the asker leaves or waits no longer: the model is paid either way, and
+          // the next look finds its answer.
+          pending.set(key, yield* Effect.forkIn(work, serviceScope));
         }
-        const outcome = yield* pending.get(key)!;
+        const outcome = yield* Fiber.join(pending.get(key)!).pipe(
+          Effect.timeoutOrElse({ duration: 10_000, orElse: () => Effect.succeed(null) }),
+        );
         const current = routeCasualVoice(document, sourceKind);
         const visible = state().enabled && current.backend === backend;
         const display = outcome?.display ?? null;

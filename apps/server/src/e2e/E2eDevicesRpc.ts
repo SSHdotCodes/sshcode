@@ -129,7 +129,9 @@ export const removeE2eDevice = (
       });
     }
     if (!Devices.deviceIdPattern.test(input.id)) {
-      return yield* new E2eDeviceError({ message: "Invalid device ID." });
+      return yield* new E2eDeviceError({
+        message: "This device is not known here. Reload the page.",
+      });
     }
     const subjectDeviceId = currentE2eDeviceId(context.session);
     if (subjectDeviceId !== undefined && input.id === subjectDeviceId) {

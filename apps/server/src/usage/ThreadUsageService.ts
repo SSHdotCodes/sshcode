@@ -9,7 +9,11 @@ import * as Schema from "effect/Schema";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as UsageLimitSources from "./UsageLimitSources.ts";
-import { collectProviderUsageLimits } from "@t3tools/shared/usageLimits";
+import {
+  collectProviderUsageLimits,
+  currentAccountWeek,
+  weeklyWindowStart,
+} from "@t3tools/shared/usageLimits";
 import * as UsageService from "./UsageService.ts";
 import { aggregateThreadUsage, collectWeeklyAccountSessions } from "./threadUsageAggregation.ts";
 
@@ -67,14 +71,14 @@ const make = Effect.gen(function* () {
       const limits =
         report?.accounts.find((account) => account.instanceId === thread.providerInstanceId)
           ?.limits ?? provider?.usageLimits;
-      const window = limits?.windows.find(
+      // The week the Limits page counts, so a counter that restarted early leaves out earlier
+      // work here too. A plan that only has a week per model family shares out the first.
+      const week = currentAccountWeek(limits?.windows ?? [], now);
+      const family = limits?.windows.find(
         (w) => w.kind === "weekly" && w.resetsAt && Date.parse(w.resetsAt) > now,
       );
-      const weeklyEndMs = window?.resetsAt ? Date.parse(window.resetsAt) : null;
-      const weeklyStartMs =
-        weeklyEndMs === null
-          ? null
-          : weeklyEndMs - (window?.windowDurationMins ?? 7 * 24 * 60) * 60_000;
+      const weeklyEndMs = week?.end ?? (family?.resetsAt ? Date.parse(family.resetsAt) : null);
+      const weeklyStartMs = week?.start ?? (family ? (weeklyWindowStart(family) ?? null) : null);
       // Resolve only this chat's lineage family first; weekly account bindings
       // are looked up by exact active session id after reading the corpus.
       const [{ familyMapping, appRuns, descendantSet }, observed] = yield* Effect.all(

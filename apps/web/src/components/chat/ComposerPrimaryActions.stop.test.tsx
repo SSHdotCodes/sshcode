@@ -14,10 +14,11 @@ let root: Root;
 let container: HTMLDivElement;
 const stop = vi.fn();
 const stopReply = vi.fn();
+const resume = vi.fn();
 async function render(
   summary: string | null,
   canOperateThread = true,
-  run: { canInterrupt?: boolean; runId?: string | null; draft?: boolean } = {},
+  run: { canInterrupt?: boolean; runId?: string | null; draft?: boolean; ended?: boolean } = {},
 ) {
   await act(async () =>
     root.render(
@@ -25,7 +26,9 @@ async function render(
         compact={false}
         canOperateThread={canOperateThread}
         pendingAction={null}
-        isRunning
+        isRunning={run.ended !== true}
+        canResume={run.ended === true}
+        onResume={resume}
         canInterrupt={run.canInterrupt ?? true}
         runId={run.runId ?? "run-1"}
         showPlanFollowUpPrompt={false}
@@ -109,6 +112,19 @@ it("ignores the second click of a double click on Send, which lands on Stop", as
   );
   expect(stop).not.toHaveBeenCalled();
   expect(stopButton().getAttribute("aria-label")).toBe("Stop generation");
+});
+it("does not continue the agent when impatient clicks on Stop go on after it stopped", async () => {
+  await render(null, true, { ended: true, canInterrupt: false, runId: null });
+  const click = (detail: number) =>
+    act(async () => {
+      container
+        .querySelector("button")!
+        .dispatchEvent(new MouseEvent("click", { bubbles: true, detail }));
+    });
+  await click(5);
+  expect(resume).not.toHaveBeenCalled();
+  await click(1);
+  expect(resume).toHaveBeenCalledOnce();
 });
 it("offers Stop reply with named helpers and preserves Stop everything", async () => {
   await render("Keeps 2 subagents running: Review, Build");

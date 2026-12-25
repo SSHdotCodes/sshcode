@@ -92,3 +92,43 @@ it.effect(
       assert.isNotEmpty(servers.find((s) => s.name === "cmd")?.dropped ?? []);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+it.effect("finds the servers Grok, Kimi, Devin, Vibe and Hermes keep in their own files", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const home = yield* fs.makeTempDirectoryScoped();
+    const url = "https://example.org/mcp";
+    // As each program's own "mcp add" writes them.
+    const files = {
+      ".grok/config.toml": `[mcp_servers.grok]\nurl = "${url}"\nheaders = { "Authorization" = "Bearer fixture-private" }\nenabled = false\n\n[mcp_servers.old]\nurl = "https://example.org/sse"\ntype = "sse"\n`,
+      ".kimi-code/mcp.json": JSON.stringify({ mcpServers: { kimi: { url } } }),
+      ".config/devin/mcp_config.json": JSON.stringify({
+        mcpServers: { devin: { url, transport: "http" } },
+      }),
+      ".vibe/config.toml": `[[mcp_servers]]\nname = "vibe"\ntransport = "streamable-http"\nurl = "${url}"\n`,
+      ".hermes/config.yaml": `model: {}\nmcp_servers:\n  hermes:\n    command: uvx\n    args: ["mcp-server-time"]\n`,
+    };
+    for (const [file, text] of Object.entries(files)) {
+      yield* fs.makeDirectory(path.dirname(path.join(home, file)), { recursive: true });
+      yield* fs.writeFileString(path.join(home, file), text);
+    }
+    const { servers } = yield* AgentMcpServers.AgentMcpServers.use((service) => service.list).pipe(
+      Effect.provide(AgentMcpServers.layer),
+      Effect.provideService(HostProcess.HomeDirectory, home),
+      Effect.provideService(HostProcess.Environment, {}),
+    );
+    const byName = new Map(servers.map((server) => [server.name, server]));
+    for (const name of ["grok", "kimi", "devin", "vibe"])
+      assert.deepInclude(byName.get(name)?.transport, { type: "http", url }, name);
+    assert.deepEqual(byName.get("grok")?.valuesToEnter, ["Authorization header"]);
+    assert.isTrue(byName.get("grok")?.sources[0]?.disabled);
+    assert.equal(byName.get("old")?.unsupported, "sse");
+    assert.deepEqual(byName.get("devin")?.dropped, []);
+    assert.deepInclude(byName.get("hermes")?.transport, {
+      command: "uvx",
+      args: ["mcp-server-time"],
+    });
+    assert.isFalse(JSON.stringify(servers).includes("fixture-private"));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

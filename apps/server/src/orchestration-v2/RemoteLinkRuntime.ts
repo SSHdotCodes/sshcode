@@ -1,5 +1,6 @@
 import {
   CommandId,
+  LINK_LIMITS,
   type LinkFactsFrame,
   type LinkFileFrame,
   ThreadLinkError,
@@ -126,20 +127,18 @@ export function makeRuntimeTransport(input: {
               ),
             ),
     decline: (request) => host?.decline(request) ?? Effect.void,
-    pasteInvite: (request) =>
+    pasteInvite: (inviteUrl) =>
       Effect.gen(function* () {
-        if (host?.checkIncomingInvite) yield* host.checkIncomingInvite(request.inviteUrl);
-        const record = yield* runtime
-          .acceptInvite({
-            linkId: request.linkId,
-            inviteUrl: request.inviteUrl,
-            localFacts: request.facts,
-          })
-          .pipe(Effect.mapError(pasteError));
-        return {
-          origin: record.origin ?? "",
-          ...(record.matchCode === undefined ? {} : { matchCode: record.matchCode }),
-        };
+        if (host?.checkIncomingInvite) yield* host.checkIncomingInvite(inviteUrl);
+        const accept = yield* runtime.redeemInvite(inviteUrl).pipe(Effect.mapError(pasteError));
+        return ({ linkId, facts }) =>
+          accept({ linkId, localFacts: facts }).pipe(
+            Effect.mapError(pasteError),
+            Effect.map((record) => ({
+              origin: record.origin ?? "",
+              ...(record.matchCode === undefined ? {} : { matchCode: record.matchCode }),
+            })),
+          );
       }),
     send: ({ linkId, frame }) =>
       frame.t === "facts"
@@ -149,14 +148,17 @@ export function makeRuntimeTransport(input: {
           )
         : runtime.sendMessage(linkId, frame.text, frame.id).pipe(
             Effect.map((sent) => sent.delivery),
-            Effect.mapError(
-              (error) =>
-                new ThreadLinkError({
-                  message:
-                    error._tag === "LinkRuntimeError" && error.reason === "encryption-required"
-                      ? encryptionRequired.message
-                      : "This link has ended.",
-                }),
+            Effect.mapError((error) =>
+              error._tag === "LinkRemoteStoreError"
+                ? notSaved
+                : error.reason === "outbox-full"
+                  ? outboxFull
+                  : new ThreadLinkError({
+                      message:
+                        error.reason === "encryption-required"
+                          ? encryptionRequired.message
+                          : "This link has ended.",
+                    }),
             ),
           ),
     sendFileRequest: ({ linkId, request }) => runtime.sendFileRequest(linkId, request),
@@ -177,6 +179,7 @@ export function makeRuntimeTransport(input: {
                 seen: seen.get(linkId) ?? [],
                 received: received.get(linkId) ?? [],
                 nextMessage: inbox?.nextMessage ?? 0,
+                ...(inbox?.delivering === undefined ? {} : { delivering: inbox.delivering }),
                 factsRev: inbox?.factsRev ?? 0,
                 held: inbox?.held ?? [],
               },
@@ -189,7 +192,12 @@ export function makeRuntimeTransport(input: {
             linkId,
             state === undefined
               ? undefined
-              : { held: state.held, nextMessage: state.nextMessage, factsRev: state.factsRev },
+              : {
+                  held: state.held,
+                  nextMessage: state.nextMessage,
+                  ...(state.delivering === undefined ? {} : { delivering: state.delivering }),
+                  factsRev: state.factsRev,
+                },
           )
           .pipe(Effect.mapError(() => storeError));
         if (state === undefined) {
@@ -206,6 +214,15 @@ export function makeRuntimeTransport(input: {
 /** `link-remote.json` could not be read or written: nothing is acknowledged or changed. */
 const storeError = new ThreadLinkError({
   message: "This computer could not save the link's state.",
+});
+
+/** A message the agent sent and this computer could not write down; the link itself is fine. */
+const notSaved = new ThreadLinkError({
+  message: "Not sent: this computer could not save it. Its disk may be full. Send it again later.",
+});
+
+const outboxFull = new ThreadLinkError({
+  message: `Not sent: ${LINK_LIMITS.outboxMessages} messages already wait for the other computer. They go out by themselves; send this again later.`,
 });
 
 /** How each way an L4 link ends reads on this side's chat. */

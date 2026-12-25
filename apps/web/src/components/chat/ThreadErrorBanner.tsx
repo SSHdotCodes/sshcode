@@ -57,13 +57,10 @@ export function isThreadErrorShownInTimeline(
   if (!text) return false;
   for (let index = entries.length - 1; index >= Math.max(0, entries.length - 40); index -= 1) {
     const entry = entries[index]!;
-    if (
-      entry.kind === "work" &&
-      entry.entry?.sourceActivityKind === "runtime.error" &&
-      entry.entry.detail?.trim() === text
-    ) {
-      return true;
-    }
+    if (entry.kind !== "work" || entry.entry?.sourceActivityKind !== "runtime.error") continue;
+    const shown = entry.entry.detail?.trim();
+    // A turn that is tried again by itself says when, after the failure.
+    if (shown === text || shown?.startsWith(`${text} `)) return true;
   }
   return false;
 }

@@ -1,5 +1,7 @@
 import {
+  ProjectId,
   ThreadId,
+  WorkflowId,
   WorkflowNodeId,
   type WorkflowAgentNode,
   type WorkflowDefinition,
@@ -18,6 +20,7 @@ import {
   workflowAgentActions,
   workflowAgentsNeedingYou,
   workflowNeedsLabel,
+  workflowRunAgainRequest,
   workflowRunBoxes,
 } from "./workflowRun.ts";
 
@@ -153,8 +156,18 @@ describe("agentChatTarget", () => {
       kind: "web",
       url: "https://other.example/env-x/t-2",
     });
+    const known = { ...local, threadLink: "https://tower.example/env-tower/t-2" };
+    expect(agentChatTarget(known, "env-mac", () => false)).toEqual({
+      kind: "web",
+      url: "https://tower.example/env-tower/t-2",
+    });
     const script = { ...local, threadLink: "javascript:alert(1)" };
     expect(agentChatTarget(script, "env-mac", tower).kind).toBe("app");
+    const broken = { ...local, threadLink: "https://tower.example/%E0%A4%A/t-2" };
+    expect(agentChatTarget(broken, "env-mac", tower)).toEqual({
+      kind: "web",
+      url: "https://tower.example/%E0%A4%A/t-2",
+    });
   });
 });
 
@@ -197,5 +210,18 @@ describe("isRunLive", () => {
   it("keeps a run that waits for you or is still starting cancellable", () => {
     const all = ["starting", "running", "waiting", "completed", "failed", "cancelled"] as const;
     expect(all.filter(isRunLive)).toEqual(["starting", "running", "waiting"]);
+  });
+});
+
+it("runs a workflow again where the first run worked", () => {
+  const run = { workflowId: WorkflowId.make("wf") };
+  expect(workflowRunAgainRequest(run, "Once more", ProjectId.make("app"))).toEqual({
+    workflowId: "wf",
+    task: "Once more",
+    projectId: "app",
+  });
+  expect(workflowRunAgainRequest(run, "Once more", undefined)).toEqual({
+    workflowId: "wf",
+    task: "Once more",
   });
 });

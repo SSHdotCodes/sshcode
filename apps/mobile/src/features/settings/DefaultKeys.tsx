@@ -169,7 +169,7 @@ function KeySheet({
       refresh();
       fail("Couldn’t save. Check the key and provider, then reopen for the latest choices.");
     } catch {
-      fail("Couldn’t confirm the change. Check your keys before retrying.");
+      fail("Couldn’t confirm the change. Check your keys, then try again.");
     } finally {
       wipeKeyEdit(input);
       pending.current = false;

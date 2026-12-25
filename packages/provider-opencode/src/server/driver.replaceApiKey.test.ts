@@ -244,7 +244,7 @@ it.layer(layer)("OpenCode API key replacement", (it) => {
         Effect.flip,
       );
       assert.equal(error._tag, "ProviderDriverError");
-      assert.equal(error.detail, "Failed to replace the OpenCode API key.");
+      assert.equal(error.detail, "The OpenCode API key could not be saved. Try again.");
       assert.equal(test.state.closes, 0);
       test.state.status = 200;
       yield* test.instance.replaceApiKey!("opencode", "synthetic-new-key");

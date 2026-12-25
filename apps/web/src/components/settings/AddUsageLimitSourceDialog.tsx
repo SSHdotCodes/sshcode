@@ -24,7 +24,8 @@ import { Label } from "../ui/label";
 function sourceIdFromUrl(url: string): UsageLimitSourceId {
   let host = url;
   try {
-    host = new URL(url).host;
+    // Without a scheme ("hub.example:8318") the host comes out empty.
+    host = new URL(url).host || url;
   } catch {
     // Keep the raw text; the server reports the bad URL on its row.
   }

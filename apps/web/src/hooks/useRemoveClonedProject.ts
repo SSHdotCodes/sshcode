@@ -36,7 +36,7 @@ export function useRemoveClonedProject() {
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: "Failed to remove project",
+            title: "Could not remove project",
             description: error instanceof Error ? error.message : "An error occurred.",
           }),
         );

@@ -73,36 +73,14 @@ export type TeamBoardView =
   | { readonly kind: "history" }
   | { readonly kind: "push"; readonly push: TeamBoardPush; readonly taskId: NodeId | null };
 
-/** Which chat's board is open and how; pill, cards and the header menu share it. */
-export interface TeamBoardOpenState {
-  readonly view: TeamBoardView;
-  /** The pill anchors a popover; every other entry opens the same board in a dialog. */
-  readonly from: "pill" | "elsewhere";
-}
+/** What of a chat's board is open, in a dialog over the chat. */
 export const teamBoardOpenAtom = Atom.family((_key: string) =>
-  Atom.make<TeamBoardOpenState | null>(null),
+  Atom.make<TeamBoardView | null>(null),
 );
 
-// Boards whose pill is on screen. A subagent's chat shows its lead's board without the pill.
-const mountedPills = new Map<string, number>();
-
-/** The pill calls this while it is on screen; the returned function takes it off. */
-export function showTeamBoardPill(key: string) {
-  mountedPills.set(key, (mountedPills.get(key) ?? 0) + 1);
-  return () => {
-    const count = (mountedPills.get(key) ?? 1) - 1;
-    if (count === 0) mountedPills.delete(key);
-    else mountedPills.set(key, count);
-  };
-}
-
-/** Opens the live board: the pill's popover while that pill is on screen, otherwise a dialog. */
+/** Opens the live board. */
 export function openTeamBoard(ref: ScopedThreadRef, taskId: NodeId | null) {
-  const key = threadKey(ref);
-  appAtomRegistry.set(teamBoardOpenAtom(key), {
-    view: { kind: "live", taskId },
-    from: mountedPills.has(key) ? "pill" : "elsewhere",
-  });
+  appAtomRegistry.set(teamBoardOpenAtom(threadKey(ref)), { kind: "live", taskId });
 }
 
 /** The header menu's entry: the live board while one is open, else past pushes (or the one ended board a server without history keeps). */
@@ -114,8 +92,8 @@ export function openTeamBoardHistory(ref: ScopedThreadRef) {
   }
   const history = teamBoardHistory(summary);
   if (history === null) return;
-  appAtomRegistry.set(teamBoardOpenAtom(threadKey(ref)), {
-    view: history.kind === "pushes" ? { kind: "history" } : { kind: "live", taskId: null },
-    from: "elsewhere",
-  });
+  appAtomRegistry.set(
+    teamBoardOpenAtom(threadKey(ref)),
+    history.kind === "pushes" ? { kind: "history" } : { kind: "live", taskId: null },
+  );
 }

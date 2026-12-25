@@ -21,12 +21,14 @@ import {
 } from "@t3tools/contracts";
 
 import * as ServerConfig from "../config.ts";
+import { rawUserinfo, redactRemoteUrl } from "../git/remoteRefs.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
   parseGitCloneProgressLine,
   type GitCloneProgressLine,
 } from "../project/gitCloneProgress.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { GIT_NOT_INSTALLED, isGitNotInstalledError } from "../vcs/GitVcsDriverCore.ts";
 import * as BitbucketApi from "@t3tools/source-control-bitbucket/server/BitbucketApi";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -77,6 +79,8 @@ export interface SourceControlCloneOptions {
   readonly timeoutMs?: number | null;
 }
 
+export const DESTINATION_NOT_EMPTY = "Destination path already exists and is not empty.";
+
 // The synchronous RPC (older clients, mobile) keeps a deadline: nothing else
 // tells the user a clone stalled. The tracked path passes null and relies on
 // progress and Cancel instead.
@@ -90,7 +94,11 @@ const CLONE_ENV = {
   LC_ALL: "C",
 } satisfies NodeJS.ProcessEnv;
 
-function mapRepositoryError(operation: string, provider: SourceControlProviderKind) {
+function mapRepositoryError(
+  operation: string,
+  provider: SourceControlProviderKind,
+  options?: { readonly showProviderDetail?: boolean },
+) {
   return Effect.mapError((cause: unknown) =>
     isSourceControlRepositoryError(cause)
       ? cause
@@ -102,7 +110,9 @@ function mapRepositoryError(operation: string, provider: SourceControlProviderKi
             cause.provider === "bitbucket" &&
             isBitbucketRepositoryLocatorError(cause.cause)
               ? BitbucketApi.BitbucketRepositoryLocatorError.detail
-              : "The source control operation could not be completed.",
+              : options?.showProviderDetail === true && isSourceControlProviderError(cause)
+                ? cause.detail
+                : "The source control operation could not be completed.",
           cause,
         }),
   );
@@ -118,46 +128,6 @@ function toRepositoryInfo(
     url: urls.url,
     sshUrl: urls.sshUrl,
   };
-}
-
-/**
- * The URL clients see. A pasted `https://user:token@host/…` must not travel
- * back over `subscribeProjectClones` to every reader; git still gets the
- * original.
- */
-function redactRemoteUrl(remoteUrl: string): string {
-  // Some credentials parse as a host, port, path or hash, so look at the raw text first.
-  const userinfo = rawUserinfo(remoteUrl);
-  if (userinfo !== undefined) return remoteUrl.replace(`${userinfo}@`, "").split("?")[0]!;
-  try {
-    const url = new URL(remoteUrl);
-    // Clone URLs have no legitimate query; when one is present it is a token.
-    if (url.username.length === 0 && url.password.length === 0 && url.search.length === 0) {
-      return remoteUrl;
-    }
-    url.username = "";
-    url.password = "";
-    url.search = "";
-    return url.toString();
-  } catch {
-    return remoteUrl;
-  }
-}
-
-/**
- * A clone URL's raw `user:password`, as git echoes it when a `/` or space in
- * the password keeps git from removing it. A raw `#`, `?` or `/` in a password
- * makes the URL unparseable, or parse with the secret in its host, port, path
- * or hash, so a `user:…@` shape counts even where the parser sees no password.
- * A plain URL with an `@` in its path has no `:` before it and is left alone.
- */
-function rawUserinfo(remoteUrl: string): string | undefined {
-  const raw = /^[a-z][a-z0-9+.-]*:\/\/([^]*)@/i.exec(remoteUrl)?.[1];
-  if (raw === undefined) return undefined;
-  const parsed = URL.parse(remoteUrl);
-  if (parsed && parsed.username.length === 0 && parsed.password.length === 0 && !raw.includes(":"))
-    return undefined;
-  return raw;
 }
 
 // Userinfo may itself contain `@`; everything up to the last one before the
@@ -257,7 +227,7 @@ export const make = Effect.gen(function* () {
                 new SourceControlRepositoryError({
                   operation: "cloneRepository",
                   provider: SourceControlProviderKind.make("unknown"),
-                  detail: "Destination path already exists and is not a directory.",
+                  detail: "There is already a file at this path. Pick another folder.",
                   cause,
                 }),
             ),
@@ -266,7 +236,7 @@ export const make = Effect.gen(function* () {
           return yield* new SourceControlRepositoryError({
             operation: "cloneRepository",
             provider: SourceControlProviderKind.make("unknown"),
-            detail: "Destination path already exists and is not empty.",
+            detail: DESTINATION_NOT_EMPTY,
           });
         }
       } else {
@@ -374,7 +344,9 @@ export const make = Effect.gen(function* () {
               detail:
                 stderrTail.length > 0
                   ? stderrTail.join(" ")
-                  : "The repository could not be cloned.",
+                  : isGitNotInstalledError(cause)
+                    ? GIT_NOT_INSTALLED
+                    : "The repository could not be cloned.",
               cause,
             }),
         ),
@@ -421,7 +393,7 @@ export const make = Effect.gen(function* () {
           new SourceControlRepositoryError({
             operation: "discardClone",
             provider: SourceControlProviderKind.make("unknown"),
-            detail: "The clone destination could not be inspected.",
+            detail: "The folder to clone into could not be read. Try again.",
             cause,
           }),
       ),
@@ -430,7 +402,7 @@ export const make = Effect.gen(function* () {
       return yield* new SourceControlRepositoryError({
         operation: "discardClone",
         provider: SourceControlProviderKind.make("unknown"),
-        detail: "Destination path contains files that are not from the clone.",
+        detail: "This folder already holds other files. Pick an empty folder.",
       });
     }
     // The directory itself is the project's workspace root and must stay;
@@ -458,17 +430,22 @@ export const make = Effect.gen(function* () {
         provider: input.provider,
       });
       const provider = yield* providers.get(providerKind);
-      const urls = yield* provider.createRepository({
-        cwd: input.cwd,
-        repository: input.repository.trim(),
-        visibility: input.visibility,
-      });
-      const remoteUrl = selectRemoteUrl(urls, input.protocol);
-      const remoteName = yield* git.ensureRemote({
-        cwd: input.cwd,
-        preferredName: input.remoteName?.trim() || "origin",
-        url: remoteUrl,
-      });
+      // Together even when nobody waits any more: a repository without its remote cannot be
+      // published again, because its name is taken by then.
+      const { urls, remoteUrl, remoteName } = yield* Effect.gen(function* () {
+        const urls = yield* provider.createRepository({
+          cwd: input.cwd,
+          repository: input.repository.trim(),
+          visibility: input.visibility,
+        });
+        const remoteUrl = selectRemoteUrl(urls, input.protocol);
+        const remoteName = yield* git.ensureRemote({
+          cwd: input.cwd,
+          preferredName: input.remoteName?.trim() || "origin",
+          url: remoteUrl,
+        });
+        return { urls, remoteUrl, remoteName };
+      }).pipe(Effect.uninterruptible);
 
       // An empty local repo (no commits) would make `git push HEAD:...` fail
       // with an opaque "src refspec HEAD does not match any". Treat this as a
@@ -495,7 +472,17 @@ export const make = Effect.gen(function* () {
         };
       }
 
-      const pushResult = yield* git.pushCurrentBranch(input.cwd, null, { remoteName });
+      const pushResult = yield* git.pushCurrentBranch(input.cwd, null, { remoteName }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new SourceControlRepositoryError({
+              operation: "publishRepository",
+              provider: providerKind,
+              detail: `${urls.nameWithOwner} was created and added as ${remoteName}, but not pushed yet: ${cause.detail}`,
+              cause,
+            }),
+        ),
+      );
 
       return {
         repository: toRepositoryInfo(providerKind, urls),
@@ -530,7 +517,9 @@ export const make = Effect.gen(function* () {
         mapRepositoryError("discardClone", SourceControlProviderKind.make("unknown")),
       ),
     publishRepository: (input) =>
-      publishRepository(input).pipe(mapRepositoryError("publishRepository", input.provider)),
+      publishRepository(input).pipe(
+        mapRepositoryError("publishRepository", input.provider, { showProviderDetail: true }),
+      ),
   });
 });
 

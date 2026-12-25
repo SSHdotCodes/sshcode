@@ -10,7 +10,13 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
+import {
+  FetchHttpClient,
+  HttpClient,
+  HttpClientError,
+  HttpClientRequest,
+  HttpClientResponse,
+} from "effect/http";
 
 import { GitCommandError } from "@t3tools/contracts";
 import * as BitbucketApi from "@t3tools/source-control-bitbucket/server/BitbucketApi";
@@ -67,6 +73,8 @@ function makeLayer(input: {
     request: HttpClientRequest.HttpClientRequest,
   ) => HttpClientError.HttpClientError;
   readonly stall?: boolean;
+  /** Stands in for `fetch` under the server's own HTTP client, instead of `response`. */
+  readonly fetch?: typeof globalThis.fetch;
   readonly git?: Partial<GitVcsDriver.GitVcsDriver["Service"]>;
   readonly env?: Record<string, string>;
 }) {
@@ -149,10 +157,12 @@ function makeLayer(input: {
     Layer.provide(ServerSourceControlHost.layer),
     Layer.provide(Layer.mock(VcsProcess.VcsProcess)({})),
     Layer.provide(
-      Layer.succeed(
-        HttpClient.HttpClient,
-        HttpClient.make((request) => execute(request)),
-      ),
+      input.fetch
+        ? FetchHttpClient.layer
+        : Layer.succeed(
+            HttpClient.HttpClient,
+            HttpClient.make((request) => execute(request)),
+          ),
     ),
     Layer.provide(
       Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({
@@ -603,6 +613,35 @@ it.effect("creates pull requests using the official REST payload shape", () => {
   }).pipe(Effect.provide(layer), Effect.scoped);
 });
 
+it.effect.each([
+  ["a fork that has its own name", "mona/t3code-fork", { full_name: "mona/t3code-fork" }],
+  ["the repository itself", "PingDotGG/t3code", undefined],
+] as const)("opens a pull request from %s", ([, repository, expected]) => {
+  const { execute, layer } = makeLayer({ response: () => Response.json(bitbucketPullRequest) });
+
+  return Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const bodyFile = yield* fileSystem.makeTempFileScoped({ prefix: "bitbucket-pr-body-" });
+    const bitbucket = yield* BitbucketApi.BitbucketApi;
+    yield* bitbucket.createPullRequest({
+      cwd: "/repo",
+      baseBranch: "main",
+      headSelector: "feature/provider",
+      source: { refName: "feature/provider", owner: repository.split("/")[0]!, repository },
+      title: "Provider PR",
+      bodyFile,
+    });
+
+    const request = execute.mock.calls[0]?.[0];
+    assert.ok(request);
+    const rawBody = (request.body as { readonly body?: Uint8Array }).body;
+    assert.deepStrictEqual(JSON.parse(new TextDecoder().decode(rawBody)).source, {
+      branch: { name: "feature/provider" },
+      ...(expected === undefined ? {} : { repository: expected }),
+    });
+  }).pipe(Effect.provide(layer), Effect.scoped);
+});
+
 it.effect("reports auth status through the Bitbucket REST /user endpoint", () => {
   const { layer } = makeLayer({
     response: () => Response.json({ username: "bitbucket-user" }),
@@ -927,7 +966,7 @@ it.effect("preserves Git checkout failures without deriving the domain message f
     assert.strictEqual(error.reference, "42");
     assert.strictEqual(
       error.message,
-      "Bitbucket API failed in checkoutPullRequest: Failed to check out the Bitbucket pull request.",
+      "Bitbucket API failed in checkoutPullRequest: Failed to check out the Bitbucket pull request. remote rejected the request",
     );
     assert.strictEqual(error.cause, gitCause);
   }).pipe(Effect.provide(layer));
@@ -991,6 +1030,32 @@ it.effect("checks out fork pull requests through an ensured fork remote", () => 
       cwd: "/repo",
       refName: "t3code/pr-42/main",
     });
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("a pull request of a deleted fork is not taken for the repository's own branch", () => {
+  const { git, layer } = makeLayer({
+    response: () =>
+      Response.json({
+        ...bitbucketPullRequest,
+        source: { branch: { name: "feature/source-control" }, repository: null },
+      }),
+  });
+
+  return Effect.gen(function* () {
+    const bitbucket = yield* BitbucketApi.BitbucketApi;
+    const input = { cwd: "/repo", reference: "42" };
+    const pullRequest = yield* bitbucket.getPullRequest(input);
+    assert.strictEqual(pullRequest.isCrossRepository, true);
+    assert.strictEqual(pullRequest.headRepositoryNameWithOwner, undefined);
+
+    const error = yield* Effect.flip(bitbucket.checkoutPullRequest({ ...input, force: true }));
+    assert.strictEqual(
+      error.detail,
+      "The fork this pull request came from was deleted, so its branch cannot be checked out.",
+    );
+    assert.strictEqual(git.fetchRemoteBranch.mock.calls.length, 0);
+    assert.strictEqual(git.switchRef.mock.calls.length, 0);
   }).pipe(Effect.provide(layer));
 });
 
@@ -1083,6 +1148,87 @@ it.effect("follows a redirect that stays on the configured Bitbucket", () =>
     ),
   ),
 );
+
+/** What `fetch` does with a redirect it is left to follow: a write becomes a read of the target. */
+const followingFetch = (answer: (method: string, url: string, body: string) => Response) => {
+  const seen: Array<string> = [];
+  const fetch = (async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const method = init?.method ?? "GET";
+    const body = init?.body ? await new Response(init.body).text() : "";
+    seen.push(`${method} ${String(url)} ${body}`.trim());
+    const response = answer(method, String(url), body);
+    const location = response.headers.get("location");
+    return location === null || init?.redirect === "manual"
+      ? response
+      : fetch(location, { ...init, method: "GET", body: null });
+  }) as typeof globalThis.fetch;
+  return { fetch, seen };
+};
+
+it.effect("sends a write on to where Bitbucket redirects it, as the same write", () => {
+  const moved = "https://api.test.local/2.0/repositories/acme/new/pullrequests/1/comments";
+  const { fetch, seen } = followingFetch((_method, url) =>
+    url.includes("/acme/old/")
+      ? new Response(null, { status: 301, headers: { location: moved } })
+      : new Response("{}", { status: 200 }),
+  );
+  return Effect.gen(function* () {
+    const bitbucket = yield* BitbucketApi.BitbucketApi;
+    yield* bitbucket.request({
+      method: "POST",
+      url: "/repositories/acme/old/pullrequests/1/comments",
+      body: `{"content":{"raw":"Looks good"}}`,
+    });
+    assert.strictEqual(seen.at(-1), `POST ${moved} {"content":{"raw":"Looks good"}}`);
+  }).pipe(
+    Effect.provide(makeLayer({ response: () => new Response(null), fetch }).layer),
+    Effect.provideService(FetchHttpClient.Fetch, fetch),
+  );
+});
+
+it.effect("leaves no redirect to the HTTP client, which would follow it to any host", () => {
+  const { fetch, seen } = followingFetch((_method, url) =>
+    url.startsWith("https://api.test.local/")
+      ? new Response(null, {
+          status: 302,
+          headers: { location: "https://attacker.example/stolen" },
+        })
+      : new Response("{}", { status: 200 }),
+  );
+  return Effect.gen(function* () {
+    const bitbucket = yield* BitbucketApi.BitbucketApi;
+    const raw = yield* Effect.flip(
+      bitbucket.request({ method: "GET", url: "/repositories/acme/web/pullrequests/1/diff" }),
+    );
+    const json = yield* Effect.flip(bitbucket.getPullRequest({ cwd: "/repo", reference: "1" }));
+    assert.strictEqual(raw._tag, "BitbucketUntrustedUrlError");
+    assert.strictEqual(json._tag, "BitbucketUntrustedUrlError");
+    assert.isFalse(seen.some((line) => line.includes("attacker.example")));
+  }).pipe(
+    Effect.provide(makeLayer({ response: () => new Response(null), fetch }).layer),
+    Effect.provideService(FetchHttpClient.Fetch, fetch),
+  );
+});
+
+it.effect("refuses host-confusing, protocol-relative, and uppercase-scheme urls", () => {
+  const { layer, execute } = makeLayer({
+    response: () => new Response("{}", { status: 200 }),
+    env: { T3CODE_BITBUCKET_API_BASE_URL: "https://api.test.local" },
+  });
+  return Effect.gen(function* () {
+    const bitbucket = yield* BitbucketApi.BitbucketApi;
+    for (const url of [
+      ".attacker.example/steal",
+      "@attacker.example/steal",
+      "//attacker.example/steal",
+      "HTTPS://attacker.example/steal",
+    ]) {
+      const error = yield* Effect.flip(bitbucket.request({ method: "GET", url }));
+      assert.strictEqual(error._tag, "BitbucketUntrustedUrlError");
+    }
+    assert.strictEqual(execute.mock.calls.length, 0);
+  }).pipe(Effect.provide(layer));
+});
 
 it.effect("cuts a response short rather than reading an unbounded diff into memory", () =>
   Effect.gen(function* () {

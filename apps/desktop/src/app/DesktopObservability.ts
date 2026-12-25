@@ -652,9 +652,9 @@ const layerTelemetry = Layer.unwrap(
     // message twice.
     const layerLogger = Logger.layer(
       endpoints.logs === undefined
-        ? [Logger.consolePretty(), Logger.tracerLogger]
+        ? [SharedObservability.consoleLogger(), Logger.tracerLogger]
         : [
-            Logger.consolePretty(),
+            SharedObservability.consoleLogger(),
             OtlpLogger.make({
               url: endpoints.logs.url,
               exportInterval: `${endpoints.logs.export.exportIntervalMs} millis`,

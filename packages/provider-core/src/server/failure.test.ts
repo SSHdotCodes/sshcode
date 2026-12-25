@@ -23,7 +23,9 @@ import {
   MAX_PROVIDER_FAILURE_MESSAGE_LENGTH,
   ContextHandoffBudgetError,
   providerFailureRootCause,
+  UNREADABLE_OUTPUT,
 } from "./failure.ts";
+import { DISK_FULL_REASON } from "@t3tools/shared/diskFull";
 import * as IdAllocator from "./IdAllocator.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
@@ -31,7 +33,7 @@ it.each([
   [
     "This request would exceed your available credits given your current in-flight requests. Retry after in-flight requests settle, or add credits.",
     "provider.quota",
-    "Other requests are using the available credits. Retry after they finish or add credits.",
+    "Other requests are using the available credits. Try again after they finish, or add credits.",
     "usage_limit",
     false,
   ],
@@ -45,7 +47,7 @@ it.each([
   [
     'API error occurred: Status 429. Body: {"message":"Too many requests"}',
     null,
-    "The provider’s rate limit was reached, so wait before retrying.",
+    "The provider’s rate limit was reached, so wait before you try again.",
     "usage_limit",
     false,
   ],
@@ -57,9 +59,37 @@ it.each([
     false,
   ],
   [
+    "Insufficient balance or no resource package. Please recharge.",
+    "429",
+    "The account is out of credit, so add credits or choose another provider.",
+    "usage_limit",
+    false,
+  ],
+  [
+    "Your GLM Coding Plan package has expired and is temporarily unavailable.",
+    "429",
+    "The plan of this account has ended, so renew it or choose another provider.",
+    "usage_limit",
+    false,
+  ],
+  [
+    "Your newly created team doesn't have any credits yet.",
+    "403",
+    "The provider’s spending limit or credit balance blocked this turn, so add credits or raise the limit before you try again.",
+    "billing_error",
+    false,
+  ],
+  [
+    "API key not valid. Please pass a valid API key.",
+    "400",
+    "The provider refused the API key, so replace it and try again.",
+    "authentication_error",
+    false,
+  ],
+  [
     'API Error: 401 {"error":{"message":"OAuth token expired"}}',
     null,
-    "The provider’s sign-in expired, so sign in again and retry.",
+    "The provider’s sign-in expired, so sign in again, then try again.",
     "authentication_error",
     false,
   ],
@@ -71,16 +101,23 @@ it.each([
     false,
   ],
   [
+    "failed to write the session: No space left on device (os error 28)",
+    "other",
+    DISK_FULL_REASON,
+    "provider_error",
+    null,
+  ],
+  [
     "Error: upstream failed\n    at request (client.js:18:5)",
     null,
-    "The provider could not complete this turn, so retry or open the error details.",
+    "The provider could not complete this turn, so try again or open the error details.",
     "provider_error",
     null,
   ],
   [
     "503",
     null,
-    "The provider is temporarily unavailable, so retry in a moment.",
+    "The provider is temporarily unavailable, so try again in a moment.",
     "provider_error",
     true,
   ],
@@ -93,6 +130,80 @@ it.each([
     retryable,
   });
 });
+
+it.each([
+  ["Pi RPC read failed: pi process exited with code 1.", "The agent’s program did not work"],
+  ["Pi RPC prompt failed: timed out after 30000ms.", "The agent’s program did not work"],
+  [
+    "ACP transport operation call-rpc failed for method session/new.",
+    "The agent’s program did not",
+  ],
+  ["Codex App Server transport operation 'read-input-stream' failed.", "The agent’s program did"],
+  ["Failed to ensure codex provider thread for app thread t1.", "The agent’s program did not work"],
+  ["The ACP output queue was closed before accepting a message", "The agent’s program did not"],
+  ["Failed to handle an ACP permission request", "The agent’s program did not work"],
+  ["SQL error in Runs.get: database is locked", "SSHCode could not read or save this chat."],
+  // What the agent itself answered stays, without the name of the call.
+  ["Pi RPC prompt failed: No model is loaded.", "No model is loaded."],
+  ["Failed to open the file you named.", undefined],
+  // An adapter's own words stay, without the driver's name. Ids and protocol steps go.
+  [
+    "claudeAgent provider protocol error: Unsupported Claude image attachment type 'image/tiff'.",
+    "Unsupported Claude image attachment type 'image/tiff'.",
+  ],
+  [
+    "acpRegistry provider protocol error: The selected Vibe route is unavailable..",
+    "The selected Vibe route is unavailable.",
+  ],
+  [
+    "pi provider protocol error: A Pi extension cancelled the session switch.",
+    "A Pi extension cancelled the session switch.",
+  ],
+  [
+    "cursor provider protocol error: Provider thread pt:1 is missing its Cursor agent id..",
+    "The agent’s program did not work",
+  ],
+  [
+    "opencode provider protocol error: OpenCode session ses_1 is not registered.",
+    "The agent’s program did not work",
+  ],
+  [
+    "Failed while streaming codex provider session ps:1 events.",
+    "The agent’s program did not work",
+  ],
+  ["Failed to respond to codex runtime request r:1.", "The agent’s program did not work"],
+  [
+    "codex provider thread pt:1 does not support active-run steering.",
+    "The agent’s program did not work",
+  ],
+  [
+    "ENOENT: no such file or directory, open '/home/me/attachments/x.png'",
+    "A file this turn needs could not be read or saved.",
+  ],
+])("folds SSHCode's own technical text away: %s", (message, start) => {
+  const failure = makeProviderFailure({ message, class: "unknown", code: "StepError" });
+  assert.equal(failure.message, message);
+  if (start === undefined) assert.isUndefined(failure.summary);
+  else assert.isTrue(failure.summary?.startsWith(start), failure.summary);
+});
+
+it("does not show a mistake in the code by its variables", () => {
+  const failure = makeProviderFailure({
+    message: "Cannot read properties of undefined (reading 'id')",
+    class: "unknown",
+    code: "TypeError",
+  });
+  assert.equal(failure.summary, "Something in SSHCode went wrong. Try again.");
+});
+
+it.each([{ code: "ENOSPC" }, { code: "ERR_SQLITE_ERROR", errcode: 13 }])(
+  "names a full disk that an SDK in our own process ran into: %o",
+  (fields) => {
+    const thrown = Object.assign(new Error("could not write /private/path"), fields);
+    const cause = { _tag: "CursorAgentSdkRunnerError", method: "run.wait", cause: thrown };
+    assert.equal(makeProviderFailure({ cause }).message, DISK_FULL_REASON);
+  },
+);
 
 it("keeps an unrecognized failure that reads as a sentence in the provider's words", () => {
   const message = "QA provider error (requested)";
@@ -133,6 +244,28 @@ it.each([
   ["insufficient_user_balance", "Balance unavailable", "billing_error"],
   ["credit_balance_too_low", "Request rejected", "billing_error"],
   ["provider", "You exceeded your current quota", "usage_limit"],
+  // Kimi's, with the status of a refusal.
+  [
+    "403",
+    "You've reached your usage limit for this billing cycle. Your quota will be refreshed in the next cycle.",
+    "usage_limit",
+  ],
+  [
+    "Arrearage",
+    "Access denied, please make sure your account is in good standing.",
+    "billing_error",
+  ],
+  [
+    "403",
+    "Key limit exceeded (total limit). Manage it using https://openrouter.ai/settings/keys",
+    "billing_error",
+  ],
+  ["403", "Your subscription has expired.", "billing_error"],
+  [
+    "401",
+    "You have insufficient permissions for this operation. Missing scopes: model.request.",
+    "permission_error",
+  ],
   // A numeric 429 takes precedence over capacity wording.
   [
     "provider.rate-limit",
@@ -273,6 +406,28 @@ it("bounds provider-controlled failure strings", () => {
   assert.match(failure.code ?? "", /…$/u);
 });
 
+it("redacts keys by their shape and passwords inside commands and addresses", () => {
+  const secret = "madeUp0123456789abcdefABCDEF";
+  for (const [message, expected] of [
+    [`git: the server refused ghp_${secret}`, "git: the server refused [REDACTED]"],
+    [
+      `could not connect to postgres://me:${secret}@db/app`,
+      "could not connect to postgres://me:[REDACTED]@db/app",
+    ],
+    [
+      `Command failed: tool --password ${secret} run`,
+      "Command failed: tool --password [REDACTED] run",
+    ],
+    [`Command failed: mongosh -p ${secret} db`, "Command failed: mongosh -p [REDACTED] db"],
+    [
+      `Incorrect API key provided: ${secret}. Check it.`,
+      "Incorrect API key provided: [REDACTED]. Check it.",
+    ],
+  ] as const) {
+    assert.equal(makeProviderFailure({ message }).message, expected);
+  }
+});
+
 it("redacts credentials whose key names end in a credential word", () => {
   const failure = makeProviderFailure({
     code: '{"refresh_token":"code value"}',
@@ -307,7 +462,10 @@ it("does not expose arbitrary cause messages and preserves explicit messages", (
     "Session expired. Sign in again.",
     { message: "Session expired. Sign in again." },
   ]) {
-    assert.equal(makeProviderFailure({ cause: value }).message, "Provider turn failed.");
+    assert.equal(
+      makeProviderFailure({ cause: value }).message,
+      "The agent could not finish this turn. Try again.",
+    );
     assert.equal(
       makeProviderFailure({ cause: value, message: "Provider connection closed." }).message,
       "Provider connection closed.",
@@ -414,16 +572,40 @@ it.each([
   assert.equal(knownProviderFailureMessage(cause), expected);
 });
 
+it.each(["AcpProtocolParseError", "CodexAppServerProtocolParseError"])(
+  "says that the program sent something unreadable: %s",
+  (_tag) => {
+    const failed = (operation: string) =>
+      makeProviderFailure({
+        cause: {
+          _tag: "ProviderAdapterEventStreamError",
+          cause: { _tag, operation, cause: new Error("/private/path") },
+        },
+      }).message;
+    assert.equal(failed("decode-wire-message"), UNREADABLE_OUTPUT);
+    // A message we could not write ourselves is not the program's doing.
+    assert.notEqual(failed("encode-message"), UNREADABLE_OUTPUT);
+  },
+);
+
 it.each([
   ["Claude Code process terminated by signal SIGKILL", "Claude was killed by signal SIGKILL."],
   [
     "Claude Code process exited with code 1\nstderr: /private/path secret",
     "Claude exited unexpectedly with code 1.",
   ],
-  ["Something else in /private/path", "Provider turn failed."],
+  ["Something else in /private/path", "The agent could not finish this turn. Try again."],
 ])("says how Claude's process ended, without its error output: %s", (message, expected) => {
   const cause = { _tag: "ClaudeAgentSdkQueryRunnerError", cause: new Error(message) };
   assert.equal(makeProviderFailure({ cause, class: "transport_error" }).message, expected);
+});
+
+it("says that Claude sent a message that was cut off", () => {
+  const cause = {
+    _tag: "ClaudeAgentSdkQueryRunnerError",
+    cause: { _tag: "ClaudeCutMessageError" },
+  };
+  assert.equal(makeProviderFailure({ cause }).message, UNREADABLE_OUTPUT);
 });
 
 it.each([
@@ -443,7 +625,10 @@ it.each([
 
 it("keeps what else went wrong inside Cursor's SDK private", () => {
   const cause = { _tag: "CursorAgentSdkRunnerError", cause: new Error("ENOENT /private/path") };
-  assert.equal(makeProviderFailure({ cause }).message, "Provider turn failed.");
+  assert.equal(
+    makeProviderFailure({ cause }).message,
+    "The agent could not finish this turn. Try again.",
+  );
 });
 
 it("knows a request that never got out as a lost connection", () => {
@@ -465,7 +650,7 @@ it("does not expose defect text nested inside a known error category", () => {
       ),
     },
   });
-  assert.include(failure.message, "provider event stream closed unexpectedly");
+  assert.include(failure.message, "connection to the agent ended unexpectedly");
   assert.notInclude(failure.message, "Session rejected:");
   assert.notInclude(failure.message, "nested-secret");
   assert.notInclude(failure.message, "user:pass");
@@ -478,7 +663,10 @@ it("handles cyclic causes and throwing accessors", () => {
     message: "Provider disconnected. Retry the turn.",
   };
   cyclic.cause = cyclic;
-  assert.equal(makeProviderFailure({ cause: cyclic }).message, "Provider turn failed.");
+  assert.equal(
+    makeProviderFailure({ cause: cyclic }).message,
+    "The agent could not finish this turn. Try again.",
+  );
   assert.equal(
     makeProviderFailure({
       cause: {
@@ -490,7 +678,7 @@ it("handles cyclic causes and throwing accessors", () => {
         },
       },
     }).message,
-    "Provider turn failed.",
+    "The agent could not finish this turn. Try again.",
   );
 });
 
@@ -503,7 +691,10 @@ it("falls back when inspecting a provider cause throws", () => {
       },
     },
   );
-  assert.equal(makeProviderFailure({ cause }).message, "Provider turn failed.");
+  assert.equal(
+    makeProviderFailure({ cause }).message,
+    "The agent could not finish this turn. Try again.",
+  );
 });
 
 it("does not serialize arbitrary provider causes", () => {
@@ -517,7 +708,7 @@ it("does not serialize arbitrary provider causes", () => {
 
   assert.deepEqual(failure, {
     class: "transport_error",
-    message: "Provider turn failed.",
+    message: "The agent could not finish this turn. Try again.",
     code: null,
     retryable: null,
   });
@@ -607,12 +798,12 @@ it("names the ACP process exit and failure stage without exposing its output", (
     };
     assert.equal(
       makeProviderFailure({ cause: Cause.fail(failure) }).message,
-      `The provider session could not be opened: the provider process exited${status}. Check the server logs for the provider's output, then retry the turn.`,
+      `The agent's program stopped while it was starting${status}. Check it in Settings › Providers, then try again.`,
     );
   }
   assert.equal(
     makeProviderFailure({ cause: { _tag: "AcpProcessExitedError", code: 1 } }).message,
-    "The provider process exited with code 1. Check the server logs for the provider's output, then retry the turn.",
+    "The agent's program stopped unexpectedly with code 1. Try again to go on.",
   );
 });
 
@@ -643,6 +834,22 @@ describe("a program too old for the way it is started", () => {
     assert.equal(
       message,
       "This version of the provider’s program is too old, so update it in Settings › Providers.",
+    );
+  });
+
+  it("names the extension that keeps Pi from starting", () => {
+    assert.equal(
+      knownProviderFailureMessage(
+        inOpening(
+          {
+            _tag: "PiRpcError",
+            brokenExtension:
+              "its extension “mine” did not load: Cannot find module 'no-such-module'",
+          },
+          "pi",
+        ),
+      ),
+      "Pi could not start: its extension “mine” did not load: Cannot find module 'no-such-module'. Fix or remove it, then try again.",
     );
   });
 
@@ -692,7 +899,7 @@ it("says an ACP agent did not answer instead of naming the protocol call", () =>
   assert.equal(
     makeProviderFailure({ cause: { _tag: "ProviderAdapterOpenSessionError", cause: timeout } })
       .message,
-    "The provider session could not be opened: the provider did not answer in time. Check the server logs for the provider's output, then retry the turn.",
+    "The agent did not answer in time. Try again; if it happens again, check it in Settings › Providers.",
   );
   assert.isUndefined(
     knownProviderFailureMessage({ ...timeout, detail: "Failed to write an outgoing ACP message" }),
@@ -756,7 +963,7 @@ it.each([
   assert.equal(failure.class, "provider_error");
   assert.equal(
     failure.summary,
-    "This model does not exist or your account cannot use it, so choose another model and retry.",
+    "This model does not exist or your account cannot use it, so choose another model and try again.",
   );
   assert.isFalse(failure.retryable);
   assert.isFalse(isModelGoneFailure(failure));
@@ -842,7 +1049,7 @@ it("tells the user to sign in only when an ACP agent answers auth_required", () 
 
   assert.equal(
     makeProviderFailure({ cause: Cause.fail(sessionOpenFailure(-32000)) }).message,
-    "The provider needs you to sign in. Sign in from its provider settings or with its own CLI or app, then retry the turn.",
+    "The provider needs you to sign in. Sign in from its provider settings or with its own CLI or app, then try again.",
   );
   assert.isUndefined(knownProviderFailureMessage(sessionOpenFailure(-32603)));
 });
@@ -864,10 +1071,49 @@ it.each([
   "Sign-in timed out",
   "Auth-refresh timeout",
   "Antigravity sent nothing for 15 minutes",
+  // Without a network the name of the provider's server cannot be looked up. Each system and
+  // runtime says so in its own words: macOS, Linux, Rust, Go, curl, Bun, Node.
+  "[Errno 8] nodename nor servname provided, or not known",
+  "Cannot connect to host api.moonshot.ai:443 ssl:default [Name or service not known]",
+  "[Errno -3] Temporary failure in name resolution",
+  "dns error: failed to lookup address information: Try again",
+  'Post "https://api.x.ai/v1/chat": dial tcp: lookup api.x.ai: no such host',
+  "Could not resolve host: api.openai.com",
+  "tcp connect error: Network is unreachable (os error 101)",
+  "[Errno 50] Network is down",
+  "[Errno 113] No route to host",
+  "connect EHOSTUNREACH 1.2.3.4:443",
+  "net/http: TLS handshake timeout",
+  "The Internet connection appears to be offline.",
+  "Unable to connect. Is the computer able to access the url?",
+  "Client network socket disconnected before secure TLS connection was established",
 ])("recognizes terminal network failure %s", (message) => {
   const failure = makeProviderFailure({ class: "provider_error", message });
   assert.equal(failure.class, "transport_error");
   assert.isTrue(failure.retryable);
+});
+
+it.each([
+  { message: "page.goto: net::ERR_CONNECTION_REFUSED at http://localhost:5173/", code: null },
+  { message: "The request did not get through", code: "connection_reset" },
+])("names the lost connection also behind a code such as $code ($message)", (failure) => {
+  assert.equal(
+    makeProviderFailure({ class: "provider_error", ...failure }).summary,
+    "The connection to the provider was interrupted, so try again.",
+  );
+});
+
+it.each([
+  "The socket connection was closed unexpectedly. For more information, pass `verbose: true`",
+  "Server disconnected without sending a response.",
+  "peer closed connection without sending complete message body (incomplete chunked read)",
+  "The network connection was lost.",
+  "error decoding response body",
+])("tries again a few times, not for hours, after an answer cut off as %s", (message) => {
+  const failure = makeProviderFailure({ class: "provider_error", message });
+  assert.equal(failure.class, "provider_error");
+  assert.isTrue(failure.retryable);
+  assert.equal(failure.summary, "The connection to the provider was interrupted, so try again.");
 });
 
 it.each([
@@ -913,6 +1159,17 @@ it.each([
   assert.equal(failure.message, message);
 });
 
+it("does not show a gateway's web page as the reason", () => {
+  for (const message of [
+    "<html><head><title>502 Bad Gateway</title></head><body>nginx</body></html>",
+    '<!DOCTYPE html><html lang="en"><head><title>Just a moment...</title></head></html>',
+  ])
+    assert.equal(
+      makeProviderFailure({ message, class: "provider_error" }).summary,
+      "The provider could not complete this turn, so try again or open the error details.",
+    );
+});
+
 it("keeps the plain fallback when a JSON error body says nothing readable", () => {
   for (const message of ['{"error":{"code":17}}', '{"error":{"message":"HTTP 500"}}']) {
     assert.equal(
@@ -922,4 +1179,27 @@ it("keeps the plain fallback when a JSON error body says nothing readable", () =
       true,
     );
   }
+});
+
+it("words a crash the same for the session and for its turn, so the chat shows it once", () => {
+  const exited = { _tag: "AcpProcessExitedError", signal: "SIGKILL" };
+  const turn = makeProviderFailure({ cause: exited });
+  const session = makeProviderFailure({
+    cause: { _tag: "ProviderAdapterEventStreamError", cause: exited },
+  });
+  assert.equal(session.message, turn.message);
+  assert.include(turn.message, "SIGKILL");
+});
+
+it("says that OpenCode stopped while starting, without what it printed", () => {
+  const failure = makeProviderFailure({
+    cause: {
+      _tag: "OpenCodeRuntimeError",
+      operation: "startOpenCodeServerProcess",
+      detail: "OpenCode server exited before startup completed (code: 132). stderr: secret",
+      cause: { exitCode: 132, stdout: "", stderr: "secret" },
+    },
+  });
+  assert.include(failure.message, "OpenCode stopped");
+  assert.notInclude(failure.message, "secret");
 });

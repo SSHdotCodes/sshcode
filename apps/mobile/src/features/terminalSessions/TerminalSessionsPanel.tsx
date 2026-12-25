@@ -13,6 +13,7 @@ import { environmentCatalog } from "../../connection/catalog";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { useEnvironmentQuery } from "../../state/query";
 import { claudeRcEnvironment } from "../../state/claudeRc";
+import { usePrivacyLabel } from "../../state/use-privacy-mode";
 import {
   TERMINAL_SESSION_LABEL,
   filterTerminalSessions,
@@ -54,6 +55,7 @@ export function TerminalSessionsPanel(props: {
   });
   const navigation = useNavigation();
   const environmentLabel = useEnvironmentDisplayLabel(environmentId);
+  const privateLabel = usePrivacyLabel();
   const label = environmentLabel ?? config?.environment.label ?? "Machine";
 
   return (
@@ -61,7 +63,7 @@ export function TerminalSessionsPanel(props: {
       {host.phase === "ready" && environmentId !== null ? (
         <ReadyTerminalSessions
           environmentId={environmentId}
-          label={label}
+          label={privateLabel("Computer", environmentId, label)}
           query={props.searchQuery}
           onOpen={(session) =>
             navigation.navigate("TerminalSession", {
@@ -93,6 +95,9 @@ function ReadyTerminalSessions(props: {
     claudeRcEnvironment.sessions({ environmentId: props.environmentId, input: {} }),
   );
   const sessions = filterTerminalSessions(sessionsQuery.data ?? [], props.query);
+  const privateLabel = usePrivacyLabel();
+  const titleOf = (session: ClaudeRcSession) =>
+    privateLabel("Chat", session.id, session.title || TERMINAL_SESSION_LABEL);
   const loading = sessionsQuery.data === null && sessionsQuery.error === null;
   // With nothing to list, say so the way Home's other empty lists do: one calm block in the
   // middle of the screen, not a line of text under the tabs.
@@ -127,13 +132,13 @@ function ReadyTerminalSessions(props: {
         <Pressable
           key={session.id}
           accessibilityRole="button"
-          accessibilityLabel={`${session.title || TERMINAL_SESSION_LABEL}, ${TERMINAL_SESSION_LABEL}`}
+          accessibilityLabel={`${titleOf(session)}, ${TERMINAL_SESSION_LABEL}`}
           className="min-h-14 justify-center rounded-2xl px-1 py-2 active:opacity-70"
           onPress={() => props.onOpen(session)}
         >
           <View className="flex-row items-center gap-2">
             <Text className="min-w-0 flex-1 text-base text-foreground" numberOfLines={1}>
-              {session.title || TERMINAL_SESSION_LABEL}
+              {titleOf(session)}
             </Text>
             <Text className="text-xs text-foreground-muted">
               {terminalSessionRelativeTime(session.updatedAt)}

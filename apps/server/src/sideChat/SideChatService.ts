@@ -42,6 +42,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
+import { loadStateFile } from "../persistence/stateFile.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
@@ -56,6 +57,8 @@ const PUBLISH_INTERVAL = Duration.millis(80);
  * that is still streaming may take as long as it needs: only this long without progress fails it.
  */
 const ANSWER_STALL_TIMEOUT_MS = 2 * 60 * 1000;
+/** Claude and Grok send the whole answer at once, and others may think before each part of it. */
+const THINKING_TIMEOUT_MS = 10 * 60 * 1000;
 const STALL_CHECK_INTERVAL = Duration.seconds(5);
 /** A side chat nobody has used for this long is closed. */
 const IDLE_CLOSE_AFTER_MS = 30 * 60 * 1000;
@@ -68,7 +71,13 @@ const sideChatsJson = Schema.fromJsonString(
   Schema.Struct({ version: Schema.Literal(1), chats: Schema.Array(SavedSideChat) }),
 );
 
-const decodeSideChats = Schema.decodeEffect(sideChatsJson);
+// Each chat on its own: a word one of them has from a newer version must not cost the others.
+const decodeSideChats = Schema.decodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({ version: Schema.Literal(1), chats: Schema.Array(Schema.Unknown) }),
+  ),
+);
+const decodeSavedSideChat = Schema.decodeUnknownOption(SavedSideChat);
 const encodeSideChats = Schema.encodeEffect(sideChatsJson);
 
 export interface SideChatServiceShape {
@@ -97,6 +106,8 @@ interface SideChatEntry {
   lastUsedAt: number;
 }
 
+const RESTARTED = "SSHCode restarted before this answer was done. Ask again.";
+
 const failed = (reason: SideChatError["reason"], detail?: string) =>
   new SideChatError({ reason, ...(detail === undefined ? {} : { detail }) });
 
@@ -106,6 +117,30 @@ const errorText = (cause: unknown): string => {
     if (typeof message === "string" && message.length > 0) return message;
   }
   return "The side chat failed.";
+};
+
+/** Room for a few long answers; the newest go first. */
+const EARLIER_EXCHANGES_MAX_CHARS = 24_000;
+
+/**
+ * The question for a harness that was just opened: after a failure, an account change, a restart
+ * or an idle close it knows none of the exchanges the sheet still shows. The last two messages are
+ * this question and its answer to come.
+ */
+const withEarlierExchanges = (messages: ReadonlyArray<SideChatMessage>, prompt: string) => {
+  const earlier: string[] = [];
+  let room = EARLIER_EXCHANGES_MAX_CHARS;
+  for (let index = messages.length - 3; index > 0; index--) {
+    const question = messages[index - 1]!;
+    const answer = messages[index]!;
+    if (question.role !== "user" || answer.role !== "assistant" || answer.status !== "complete")
+      continue;
+    const exchange = `Earlier side question: ${question.text}\n\nYour answer: ${answer.text}`;
+    room -= exchange.length;
+    if (room < 0) break;
+    earlier.unshift(exchange);
+  }
+  return earlier.length === 0 ? prompt : [...earlier, `Side question: ${prompt}`].join("\n\n");
 };
 
 /** Send an append only when every other part of the previous snapshot is unchanged. */
@@ -177,20 +212,20 @@ const make = Effect.gen(function* () {
   const saveLock = yield* Semaphore.make(1);
   const publishLock = yield* Semaphore.make(1);
   const saved = new Map<ThreadId, typeof SavedSideChat.Type>();
-  const initial = yield* fs.readFileString(filePath).pipe(
-    Effect.flatMap(decodeSideChats),
-    Effect.catchIf(
-      (cause) => cause._tag === "PlatformError" && cause.reason._tag === "NotFound",
-      () => Effect.succeed({ version: 1 as const, chats: [] }),
-    ),
+  const initial = yield* loadStateFile({
+    filePath,
+    decode: decodeSideChats,
+    empty: { version: 1 as const, chats: [] },
+  }).pipe(
     Effect.catch((cause) =>
-      Effect.logWarning("Could not restore side chats.", { cause }).pipe(
-        Effect.as({ version: 1 as const, chats: [] }),
-      ),
+      Effect.logWarning("Could not restore side chats.", { cause }).pipe(Effect.as(null)),
     ),
   );
   const now = yield* Clock.currentTimeMillis;
-  for (const chat of initial.chats.slice(-MAX_SAVED_SIDE_CHATS)) {
+  const restored = (initial?.chats ?? []).flatMap((chat) =>
+    Option.toArray(decodeSavedSideChat(chat)),
+  );
+  for (const chat of restored.slice(-MAX_SAVED_SIDE_CHATS)) {
     if (now - chat.lastUsedAt >= HISTORY_TTL_MS) continue;
     const interrupted = chat.state.status === "starting" || chat.state.status === "running";
     saved.set(chat.state.threadId, {
@@ -201,9 +236,7 @@ const make = Effect.gen(function* () {
         messages: chat.state.messages.map((message) =>
           message.status === "streaming" ? { ...message, status: "failed" as const } : message,
         ),
-        error: interrupted
-          ? "The server restarted before this answer finished. Ask again to retry."
-          : chat.state.error,
+        error: interrupted ? RESTARTED : chat.state.error,
       },
     });
   }
@@ -211,23 +244,27 @@ const make = Effect.gen(function* () {
     new Map([...saved].map(([id, chat]) => [id, chat.state])),
   );
 
-  const save = saveLock
-    .withPermit(
-      Effect.gen(function* () {
-        const contents = yield* encodeSideChats({
-          version: 1,
-          chats: [...saved.values()],
-        });
-        yield* writeFileStringAtomically({ filePath, contents: `${contents}\n` }).pipe(
-          Effect.provideService(FileSystem.FileSystem, fs),
-          Effect.provideService(Path.Path, path),
-        );
-      }),
-    )
-    .pipe(
-      Effect.catch((cause) => Effect.logWarning("Could not save side chats.", { cause })),
-      Effect.uninterruptible,
-    );
+  // Nobody knows what a file that could not be read holds, so it stays until the next start.
+  const save =
+    initial === null
+      ? Effect.void
+      : saveLock
+          .withPermit(
+            Effect.gen(function* () {
+              const contents = yield* encodeSideChats({
+                version: 1,
+                chats: [...saved.values()],
+              });
+              yield* writeFileStringAtomically({ filePath, contents: `${contents}\n` }).pipe(
+                Effect.provideService(FileSystem.FileSystem, fs),
+                Effect.provideService(Path.Path, path),
+              );
+            }),
+          )
+          .pipe(
+            Effect.catch((cause) => Effect.logWarning("Could not save side chats.", { cause })),
+            Effect.uninterruptible,
+          );
 
   const newId = crypto.randomUUIDv4().pipe(Effect.orDie);
 
@@ -298,10 +335,12 @@ const make = Effect.gen(function* () {
     return updated;
   };
 
-  const closeEntry = (sideChatId: SideChatId, entry: SideChatEntry) =>
+  const closeEntry = (sideChatId: SideChatId, entry: SideChatEntry, serverStops = false) =>
     Effect.gen(function* () {
       if (entries.get(sideChatId) !== entry) return;
       entries.delete(sideChatId);
+      const answering = entry.state.status === "starting" || entry.state.status === "running";
+      const error = serverStops && answering ? RESTARTED : entry.state.error;
       if (entry.running !== null) yield* Fiber.interrupt(entry.running);
       yield* Scope.close(entry.scope, Exit.void);
       yield* update(
@@ -309,6 +348,7 @@ const make = Effect.gen(function* () {
         (state) => ({
           ...state,
           status: "closed",
+          error,
           messages: state.messages.map((message) =>
             message.status === "streaming" ? { ...message, status: "failed" } : message,
           ),
@@ -329,17 +369,23 @@ const make = Effect.gen(function* () {
   ) =>
     Effect.gen(function* () {
       let lastProgressAt = yield* Clock.currentTimeMillis;
-      const progressed = Clock.currentTimeMillis.pipe(
-        Effect.map((now) => {
-          lastProgressAt = now;
-        }),
-      );
+      let timeoutMs = ANSWER_STALL_TIMEOUT_MS;
+      const progressed = (nextTimeoutMs: number) =>
+        Clock.currentTimeMillis.pipe(
+          Effect.map((now) => {
+            lastProgressAt = now;
+            timeoutMs = nextTimeoutMs;
+          }),
+        );
       const answer = Effect.gen(function* () {
+        const question =
+          entry.chat === null ? withEarlierExchanges(entry.state.messages, prompt) : prompt;
         const chat = entry.chat ?? (yield* openChat);
         entry.chat = chat;
         yield* update(entry, (state) => ({ ...state, status: "running" }), { immediate: true });
+        yield* progressed(THINKING_TIMEOUT_MS);
         return yield* chat.ask({
-          prompt,
+          prompt: question,
           onUpdate: (event) =>
             (event.type === "text"
               ? updateLastAssistant(entry, (message) => ({ ...message, text: event.text }))
@@ -347,17 +393,21 @@ const make = Effect.gen(function* () {
                   ...message,
                   activities: upsertActivity(message.activities, event.activity),
                 }))
-            ).pipe(Effect.andThen(progressed)),
+            ).pipe(
+              Effect.andThen(
+                progressed(event.type === "text" ? ANSWER_STALL_TIMEOUT_MS : THINKING_TIMEOUT_MS),
+              ),
+            ),
         });
       });
       const stalled = Effect.gen(function* () {
         while (true) {
           yield* Effect.sleep(STALL_CHECK_INTERVAL);
-          if ((yield* Clock.currentTimeMillis) - lastProgressAt >= ANSWER_STALL_TIMEOUT_MS) {
+          if ((yield* Clock.currentTimeMillis) - lastProgressAt >= timeoutMs) {
             return yield* Effect.fail(
               failed(
                 "failed",
-                "The side answer timed out with no progress for 2 minutes. Try again.",
+                `The side answer timed out with no progress for ${timeoutMs / 60_000} minutes. Try again.`,
               ),
             );
           }
@@ -376,11 +426,15 @@ const make = Effect.gen(function* () {
       });
     }).pipe(
       Effect.catchCause((cause) => {
-        if (Cause.hasInterrupts(cause)) return Effect.void;
+        // Closing takes the entry out first. Any other interrupt came from the agent's own session.
+        const interrupted = Cause.hasInterrupts(cause);
+        if (interrupted && entries.get(entry.state.sideChatId) !== entry) return Effect.void;
         entry.running = null;
         // Retry opens a fresh side harness. Never interrupt the main thread's runtime.
         entry.chat = null;
-        const message = errorText(Cause.squash(cause));
+        const message = interrupted
+          ? "The agent stopped before this answer was done. Ask again."
+          : errorText(Cause.squash(cause));
         return updateLastAssistant(entry, (current) => ({
           ...current,
           status: "failed",
@@ -417,12 +471,14 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       const userId = messageId ?? (yield* newId);
       const assistantId = yield* newId;
+      const askedAt = yield* Clock.currentTimeMillis;
       yield* update(
         entry,
         (state) => ({
           ...state,
           error: null,
           status: "starting",
+          askedAt,
           messages: [
             ...state.messages,
             { id: userId, role: "user", text: prompt, status: "complete", activities: [] },
@@ -535,7 +591,7 @@ const make = Effect.gen(function* () {
         (cause) =>
           new ProviderAdapter.ProviderAdapterProtocolError({
             driver: adapter.driver,
-            detail: "Could not refresh the side chat's thread settings.",
+            detail: "The side chat could not take over the settings of this chat. Try again.",
             cause,
           }),
       ),
@@ -554,7 +610,7 @@ const make = Effect.gen(function* () {
         (cause) =>
           new ProviderAdapter.ProviderAdapterProtocolError({
             driver: adapter.driver,
-            detail: "Could not read the thread's transcript for the side chat.",
+            detail: "This chat could not be read for the side chat. Try again.",
             cause,
           }),
       ),
@@ -777,7 +833,7 @@ const make = Effect.gen(function* () {
     .pipe(Effect.repeat(Schedule.spaced("5 minutes")), Effect.forkIn(serviceScope));
 
   yield* Effect.addFinalizer(() =>
-    Effect.forEach([...entries], ([sideChatId, entry]) => closeEntry(sideChatId, entry), {
+    Effect.forEach([...entries], ([sideChatId, entry]) => closeEntry(sideChatId, entry, true), {
       discard: true,
     }),
   );

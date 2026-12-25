@@ -8,6 +8,7 @@ import {
 import { applyGitStatusStreamEvent } from "@t3tools/shared/git";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
@@ -19,6 +20,7 @@ import {
   createEnvironmentRpcCommand,
   createEnvironmentRpcSubscriptionAtomFamily,
   createEnvironmentSubscriptionAtomFamily,
+  setAtomWhileHidden,
 } from "./runtime.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
@@ -29,6 +31,7 @@ import { followStreamInEnvironment } from "./runtime.ts";
 import { vcsCommandConcurrency, vcsCommandScheduler } from "./vcsCommandScheduler.ts";
 import {
   invalidateCachedVcsRefs,
+  invalidateVcsRefsAndFiles,
   vcsRefsCacheStateAtom,
   withVcsRefsPersistenceLock,
 } from "./vcsRefInvalidation.ts";
@@ -38,6 +41,12 @@ const VCS_REFS_IDLE_TTL_MS = 30_000;
 // Rows keep the last status they rendered, so the live stream only needs a
 // short grace period when virtualization or scrolling releases its consumer.
 const VCS_STATUS_IDLE_TTL_MS = 10_000;
+/**
+ * How long the full feed stays after its last reader left. A chat that goes behind a page lets go
+ * of it and takes it again in the same moment, and each new full feed makes the server look at the
+ * remote again.
+ */
+const VCS_STATUS_FULL_LINGER = Duration.seconds(5);
 const VCS_REFS_RETRY_SCHEDULE = Schedule.exponential("1 second").pipe(
   Schedule.modifyDelay(({ duration }) =>
     Effect.succeed(Duration.min(duration, Duration.seconds(30))),
@@ -277,6 +286,14 @@ export function createVcsEnvironmentAtoms<R, E>(
       environmentId: target.environmentId,
       cwd: target.input.cwd,
     });
+  const invalidateRefsAndFiles = (
+    target: { readonly environmentId: EnvironmentId; readonly input: { readonly cwd: string } },
+    registry: AtomRegistry.AtomRegistry,
+  ) =>
+    invalidateVcsRefsAndFiles(registry, {
+      environmentId: target.environmentId,
+      cwd: target.input.cwd,
+    });
 
   const statusKey = (environmentId: EnvironmentId, cwd: string) =>
     JSON.stringify([environmentId, cwd]);
@@ -333,7 +350,7 @@ export function createVcsEnvironmentAtoms<R, E>(
       reconcileStatusMode(state);
     }, 0);
   };
-  // One shared stream per checkout; switching full/local cancels the outgoing feed immediately while keeping the last value.
+  // One shared stream per checkout; switching full/local cancels the outgoing feed while keeping the last value.
   const statusStream = createEnvironmentSubscriptionAtomFamily(runtime, {
     label: "environment-data:vcs:status",
     idleTtlMs: VCS_STATUS_IDLE_TTL_MS,
@@ -344,7 +361,16 @@ export function createVcsEnvironmentAtoms<R, E>(
           const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
           const key = statusKey(supervisor.target.environmentId, cwd);
           const state = statusModeFor(registry, key);
+          let asked = false;
           return SubscriptionRef.changes(state.wantFull).pipe(
+            Stream.changes,
+            Stream.switchMap((wantFull) => {
+              const wait = asked && !wantFull;
+              asked = true;
+              return wait
+                ? Stream.fromEffect(Effect.as(Effect.sleep(VCS_STATUS_FULL_LINGER), wantFull))
+                : Stream.succeed(wantFull);
+            }),
             Stream.changes,
             Stream.switchMap((wantFull) =>
               subscribe(
@@ -386,7 +412,16 @@ export function createVcsEnvironmentAtoms<R, E>(
       stream,
       (get) => {
         get(statusPresence(presenceKey));
-        return get(stream);
+        const next = get(stream);
+        // Every finished tool call reads the status again, mostly with nothing new in it, and
+        // each new object redraws the open chat, its header and the rows of that folder.
+        const kept = Option.getOrUndefined(get.self<typeof next>());
+        return kept?._tag === "Success" &&
+          next._tag === "Success" &&
+          kept.waiting === next.waiting &&
+          Equal.equals(kept.value, next.value)
+          ? kept
+          : next;
       },
       { initialValueTarget: stream },
     ).pipe(Atom.withLabel(`environment-data:vcs:status:${presenceKey}`));
@@ -399,15 +434,17 @@ export function createVcsEnvironmentAtoms<R, E>(
       readonly input: EnvironmentRpcInput<typeof WS_METHODS.subscribeVcsStatus>;
     }) => {
       const key = statusKey(target.environmentId, target.input.cwd);
-      const kind = target.input.includeRemote === false ? "local" : "full";
-      return statusReader(JSON.stringify([kind, key]));
+      const local = statusReader(JSON.stringify(["local", key]));
+      if (target.input.includeRemote === false) return local;
+      // Each full follower makes the server fetch and look every 30 seconds.
+      return setAtomWhileHidden(statusReader(JSON.stringify(["full", key])), local);
     },
     pull: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:vcs:pull",
       tag: WS_METHODS.vcsPull,
       scheduler: vcsCommandScheduler,
       concurrency: vcsCommandConcurrency,
-      onSettled: invalidateRefs,
+      onSettled: invalidateRefsAndFiles,
     }),
     refreshStatus: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:vcs:refresh-status",
@@ -447,14 +484,14 @@ export function createVcsEnvironmentAtoms<R, E>(
       tag: WS_METHODS.vcsCreateRef,
       scheduler: vcsCommandScheduler,
       concurrency: vcsCommandConcurrency,
-      onSettled: invalidateRefs,
+      onSettled: invalidateRefsAndFiles,
     }),
     switchRef: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:vcs:switch-ref",
       tag: WS_METHODS.vcsSwitchRef,
       scheduler: vcsCommandScheduler,
       concurrency: vcsCommandConcurrency,
-      onSettled: invalidateRefs,
+      onSettled: invalidateRefsAndFiles,
     }),
     init: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:vcs:init",
@@ -469,3 +506,4 @@ export function createVcsEnvironmentAtoms<R, E>(
 export * from "./gitActions.ts";
 export * from "./vcsAction.ts";
 export * from "./vcsRef.ts";
+export { vcsGitChangesAtom } from "./vcsRefInvalidation.ts";

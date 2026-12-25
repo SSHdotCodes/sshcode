@@ -4,7 +4,9 @@ import {
   USAGE_CONTRACT_VERSION,
   type UsageSummaryInput,
 } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { mergeUsage } from "@t3tools/shared/usageMerge";
+import { RegistryProvider } from "@effect/atom-react";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -13,6 +15,8 @@ const testState = vi.hoisted(() => ({
   useUsage: vi.fn(),
   navigate: vi.fn(),
   canGoBack: true,
+  starting: false,
+  hideNames: false,
 }));
 
 vi.mock("../../env", () => ({ isElectron: false }));
@@ -25,13 +29,34 @@ vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => testState.navigate,
   useCanGoBack: () => testState.canGoBack,
 }));
+vi.mock("../../hooks/useSettings", async (original) => ({
+  ...(await original<typeof import("../../hooks/useSettings")>()),
+  useClientSettings: (select: (settings: typeof DEFAULT_CLIENT_SETTINGS) => unknown) =>
+    select({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: testState.hideNames }),
+  useClientSettingsHydrated: () => true,
+}));
 vi.mock("../../state/usage", () => ({ useUsage: testState.useUsage }));
+vi.mock("../../state/environments", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../state/environments")>()),
+  usePrimaryEnvironmentPending: () => testState.starting,
+}));
+vi.mock("../../state/presentation", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../state/presentation")>();
+  const Atom = await import("effect/reactivity/Atom");
+  return {
+    ...actual,
+    environmentPresentations: {
+      ...actual.environmentPresentations,
+      presentationsAtom: Atom.make(new Map()),
+    },
+  };
+});
 vi.mock("../ui/scroll-area", () => ({ ScrollArea: "div" }));
 vi.mock("../ui/select", () => ({
   Select: "div",
   SelectItem: "div",
   SelectPopup: "div",
-  SelectTrigger: "div",
+  SelectTrigger: "button",
   SelectValue: "div",
 }));
 vi.mock("../ui/sidebar", () => ({ SidebarInset: "div" }));
@@ -70,14 +95,16 @@ vi.mock("./usageProviders", async (importOriginal) => {
     ...actual,
     PROVIDER_ORDER: ["codex", "claude"],
     PROVIDER_PRESENTATION: {
-      codex: { color: "white", label: "Codex", mark: "span" },
-      claude: { color: "orange", label: "Claude Code", mark: "span" },
+      codex: { ...actual.PROVIDER_PRESENTATION.codex, color: "white" },
+      claude: { ...actual.PROVIDER_PRESENTATION.claude, color: "orange" },
     },
   };
 });
 
+import { environmentPresentations } from "../../state/presentation";
 import { UsagePage } from "./UsagePage";
-import { saveUsagePagePreferences } from "./usagePagePreferences";
+import { clearUsageLimitsFocus, focusUsageLimitsPlan } from "./usageLimitsFocus";
+import { readUsagePagePreferences, saveUsagePagePreferences } from "./usagePagePreferences";
 const environments = [
   {
     environmentId: EnvironmentId.make("test-environment"),
@@ -180,6 +207,124 @@ describe("UsagePage Escape navigation", () => {
     expect(back).not.toHaveBeenCalled();
     expect(testState.navigate).not.toHaveBeenCalled();
   });
+});
+
+it("asks to connect a computer only once the app has looked for its own", async () => {
+  testState.useUsage.mockReturnValue({
+    merged: mergeUsage([], USAGE_CONTRACT_VERSION),
+    environments: [],
+    selectedEnvironments: [],
+    isPending: false,
+    shown: null,
+    isPartial: false,
+    refresh: vi.fn(),
+  });
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  const renderer = createRoot(container);
+  testState.starting = true;
+  await act(() => renderer.render(<UsagePage key="starting" />));
+  expect(container.textContent).not.toContain("Connect a computer");
+
+  testState.starting = false;
+  await act(() => renderer.render(<UsagePage key="started" />));
+  expect(container.textContent).toContain("Connect a computer to see");
+  await act(() => renderer.unmount());
+  vi.unstubAllGlobals();
+});
+
+it("drops the fault of a computer that is back, also when two others share a name", async () => {
+  const failing = (id: string, label: string) => ({
+    ...environments[0]!,
+    environmentId: EnvironmentId.make(id),
+    label,
+    error: `${id} did not answer`,
+    summary: null,
+  });
+  const show = async (statuses: readonly ReturnType<typeof failing>[]) => {
+    testState.useUsage.mockReturnValue({
+      merged: mergeUsage([], USAGE_CONTRACT_VERSION),
+      environments: statuses,
+      selectedEnvironments: statuses,
+      isPending: false,
+      shown: null,
+      isPartial: false,
+      refresh: vi.fn(),
+    });
+    await act(() => renderer.render(<UsagePage />));
+  };
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.body.appendChild(document.createElement("div"));
+  const renderer = createRoot(container);
+  saveUsagePagePreferences({ ...readUsagePagePreferences(), metric: "cost" });
+  const tower = failing("tower", "Tower");
+  const macs = [failing("mac-one", "MacBook"), failing("mac-two", "MacBook")];
+  await show([tower, ...macs]);
+  await act(() =>
+    container.querySelector<HTMLButtonElement>('[data-slot="menu-trigger"]')!.click(),
+  );
+  const faults = () =>
+    [...document.querySelectorAll('[role="menu"] span')]
+      .map((line) => line.textContent!)
+      .filter((text) => text.endsWith("did not answer"));
+  expect(faults()).toHaveLength(3);
+  await show([{ ...tower, error: null as never }, ...macs]);
+  expect(faults()).toEqual(["MacBook: mac-one did not answer", "MacBook: mac-two did not answer"]);
+
+  // While names are hidden, the filter and its faults name no computer.
+  testState.hideNames = true;
+  await show([{ ...tower, error: null as never }, ...macs]);
+  expect(faults()).toHaveLength(2);
+  expect(document.querySelectorAll('[role="menuitemcheckbox"]')).toHaveLength(4);
+  expect(document.body.innerHTML).not.toMatch(/MacBook|Tower/);
+  testState.hideNames = false;
+  await act(() => renderer.unmount());
+  container.remove();
+  vi.unstubAllGlobals();
+});
+
+describe("UsagePage opened from the sidebar's plans", () => {
+  let renderer: Root;
+  let container: HTMLDivElement;
+
+  beforeEach(async () => {
+    testState.useUsage.mockReturnValue({
+      merged: mergeUsage([], USAGE_CONTRACT_VERSION),
+      environments,
+      selectedEnvironments: [],
+      isPending: false,
+      shown: null,
+      isPartial: false,
+      refresh: vi.fn(),
+    });
+    saveUsagePagePreferences({ metric: "cost", windowDays: 30 });
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    container = document.createElement("div");
+    document.body.append(container);
+    renderer = createRoot(container);
+    await act(() => renderer.render(<UsagePage />));
+  });
+  afterEach(async () => {
+    await act(() => {
+      renderer.unmount();
+      clearUsageLimitsFocus();
+    });
+    container.remove();
+    window.localStorage.removeItem("t3code:usage-page-preferences:v1");
+    vi.unstubAllGlobals();
+  });
+
+  it.each([null, "claudeAgent:mac:pro"])(
+    "goes to Limits for %s, and back to Cost when that is chosen",
+    async (plan) => {
+      expect(container.textContent).toContain("Select a computer to see usage.");
+      await act(() => focusUsageLimitsPlan(plan));
+      expect(container.textContent).toContain("Select a computer to see limits.");
+
+      await act(() => container.querySelector<HTMLElement>('[data-value="cost"]')!.click());
+      expect(container.textContent).toContain("Select a computer to see usage.");
+    },
+  );
 });
 
 describe("UsagePage named instances", () => {
@@ -403,7 +548,159 @@ describe("UsagePage partial totals", () => {
   });
 });
 
+describe("UsagePage left open", () => {
+  let renderer: Root;
+  let container: HTMLDivElement;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime("2026-12-24T14:10:00.000Z");
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    container = document.createElement("div");
+    document.body.append(container);
+    renderer = createRoot(container);
+  });
+  afterEach(async () => {
+    await act(() => renderer.unmount());
+    container.remove();
+    window.localStorage.removeItem("t3code:usage-page-preferences:v1");
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+  const until = () =>
+    testState.useUsage.mock.calls
+      .map(([window]) => window as UsageSummaryInput)
+      .findLast((window) => window.resolution === "hour")
+      ?.untilTime?.slice(0, 16);
+
+  it("counts the past 24 hours from now when Limits was open since the morning", async () => {
+    saveUsagePagePreferences({ metric: "limits", windowDays: 1 });
+    await act(() => renderer.render(<UsagePage />));
+    expect(until()).toBe("2026-12-24T14:10");
+
+    vi.setSystemTime("2026-12-24T22:20:00.000Z");
+    await act(() => container.querySelector<HTMLElement>('[data-value="cost"]')!.click());
+    expect(until()).toBe("2026-12-24T22:20");
+  });
+
+  it("keeps the filter another tab chose when a metric is picked here", async () => {
+    saveUsagePagePreferences({ metric: "cost", windowDays: 30 });
+    await act(() => renderer.render(<UsagePage />));
+    saveUsagePagePreferences({ metric: "cost", windowDays: 30, hiddenProviders: ["claude"] });
+    await act(() => container.querySelector<HTMLElement>('[data-value="tokens"]')!.click());
+    expect(readUsagePagePreferences()).toEqual({
+      metric: "tokens",
+      windowDays: 30,
+      hiddenProviders: ["claude"],
+    });
+  });
+
+  it("counts them from now when its window comes back into sight hours later", async () => {
+    saveUsagePagePreferences({ metric: "cost", windowDays: 1 });
+    await act(() => renderer.render(<UsagePage />));
+    const comeBack = () => act(() => document.dispatchEvent(new Event("visibilitychange")));
+    vi.setSystemTime("2026-12-24T14:20:00.000Z");
+    await comeBack();
+    // Within the hour nothing is asked again.
+    expect(until()).toBe("2026-12-24T14:10");
+
+    vi.setSystemTime("2026-12-24T22:20:00.000Z");
+    await comeBack();
+    expect(until()).toBe("2026-12-24T22:20");
+  });
+});
+
 // @vitest-environment jsdom
+
+describe("UsagePage provider rows", () => {
+  it("shows no dollar amount for an account whose usage has no known price", async () => {
+    const summary = {
+      ...environments[0]!.summary,
+      buckets: ["priced", "unpriced"].map((id) => ({
+        provider: "claude" as const,
+        model: id,
+        sourcePath: `/${id}`,
+        day: UsageDay.make("2026-08-11"),
+        totals: {
+          uncachedInputTokens: 200,
+          cachedInputTokens: 0,
+          cacheCreationTokens: 0,
+          outputTokens: 0,
+          reasoningTokens: 0,
+        },
+        costUsd: id === "priced" ? 5 : 0,
+        cacheSavingsUsd: 0,
+        costSource: id === "priced" ? ("modelPriced" as const) : ("unpriced" as const),
+        records: 1,
+        unpricedRecords: id === "priced" ? 0 : 1,
+        sessions: 1,
+      })),
+      sources: ["priced", "unpriced"].map((id) => ({
+        fingerprint: {
+          hostId: "test",
+          provider: "claude" as const,
+          resolvedHomePath: `/${id}`,
+          volumeId: "test",
+        },
+        instanceId: id,
+        displayName: id,
+        status: "ok" as const,
+        scannedFiles: 1,
+        skippedFiles: 0,
+        malformedRecords: 0,
+        distinctSessions: 1,
+        message: null,
+      })),
+    };
+    const usageEnvironments = [{ ...environments[0]!, summary }];
+    const merged = mergeUsage(usageEnvironments, USAGE_CONTRACT_VERSION);
+    testState.useUsage.mockImplementation((window: UsageSummaryInput) => ({
+      merged,
+      environments: usageEnvironments,
+      selectedEnvironments: usageEnvironments,
+      shown: { merged, window },
+      isPartial: false,
+      refresh: vi.fn(),
+    }));
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    const container = document.body.appendChild(document.createElement("div"));
+    const renderer = createRoot(container);
+    const rows = () =>
+      [...container.querySelectorAll("section .usage-rise")].map((row) =>
+        row.textContent!.replace(/^CC/, ""),
+      );
+    saveUsagePagePreferences({ metric: "cost", windowDays: 30 });
+    await act(() => renderer.render(<UsagePage key="cost" />));
+    expect(rows()).toEqual([
+      "priced1 session$5.00100.0% of cost · 200 tokens",
+      "unpriced1 sessionUnpriced200 tokens",
+    ]);
+    saveUsagePagePreferences({ metric: "tokens", windowDays: 30 });
+    await act(() => renderer.render(<UsagePage key="tokens" />));
+    expect(rows()[1]).toBe("unpriced1 session20050.0% of tokens · Unpriced");
+    // Alone on the page, the total is as unknown as the account's own line.
+    const unpricedOnly = mergeUsage(
+      [{ ...environments[0]!, summary: { ...summary, buckets: summary.buckets.slice(1) } }],
+      USAGE_CONTRACT_VERSION,
+    );
+    testState.useUsage.mockImplementation((window: UsageSummaryInput) => ({
+      merged: unpricedOnly,
+      environments: usageEnvironments,
+      selectedEnvironments: usageEnvironments,
+      shown: { merged: unpricedOnly, window },
+      isPartial: false,
+      refresh: vi.fn(),
+    }));
+    saveUsagePagePreferences({ metric: "cost", windowDays: 30 });
+    await act(() => renderer.render(<UsagePage key="unpriced" />));
+    expect(container.querySelector("section .text-4xl")!.textContent).toBe("Unpriced");
+    await act(() => renderer.unmount());
+    container.remove();
+    window.localStorage.removeItem("t3code:usage-page-preferences:v1");
+    vi.unstubAllGlobals();
+  });
+});
 
 describe("UsagePage time breakdown costs", () => {
   it("shows a dash for a day whose usage is entirely unpriced", async () => {
@@ -478,5 +775,124 @@ describe("UsagePage time breakdown costs", () => {
     container.remove();
     window.localStorage.removeItem("t3code:usage-page-preferences:v1");
     vi.unstubAllGlobals();
+  });
+});
+
+describe("UsagePage opened again", () => {
+  const [mac, tower] = ["mac", "tower"].map((id) => ({
+    ...environments[0]!,
+    environmentId: EnvironmentId.make(id),
+    label: id,
+  }));
+  let presentations: ReadonlyMap<EnvironmentId, unknown>;
+  let renderer: Root;
+  let container: HTMLDivElement;
+
+  const open = async () => {
+    renderer = createRoot(container);
+    await act(() =>
+      renderer.render(
+        <RegistryProvider
+          initialValues={[[environmentPresentations.presentationsAtom, presentations] as never]}
+        >
+          <UsagePage />
+        </RegistryProvider>,
+      ),
+    );
+  };
+  const reopen = async () => {
+    await act(() => renderer.unmount());
+    await open();
+  };
+  const chosen = () =>
+    [...((testState.useUsage.mock.lastCall![1] as ReadonlySet<string> | null) ?? ["all"])].join();
+  const menu = async (label: string) => {
+    if (!document.querySelector('[role="menu"]')) {
+      await act(() => container.querySelector<HTMLElement>('[aria-haspopup="menu"]')!.click());
+    }
+    const item = [...document.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]')].find(
+      (entry) => entry.textContent!.startsWith(label),
+    )!;
+    await act(() => item.click());
+  };
+
+  beforeEach(() => {
+    presentations = new Map();
+    testState.useUsage.mockImplementation((_, ids: ReadonlySet<string> | null) => ({
+      merged: mergeUsage([], USAGE_CONTRACT_VERSION),
+      environments: [mac, tower],
+      selectedEnvironments: [mac, tower].filter(
+        (entry) => ids === null || ids.has(entry!.environmentId),
+      ),
+      isPending: false,
+      shown: null,
+      isPartial: false,
+      refresh: vi.fn(),
+    }));
+    saveUsagePagePreferences({ metric: "cost", windowDays: 7 });
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("matchMedia", () => ({ matches: false }));
+    container = document.body.appendChild(document.createElement("div"));
+  });
+  afterEach(async () => {
+    await act(() => renderer.unmount());
+    container.remove();
+    clearUsageLimitsFocus();
+    window.localStorage.removeItem("t3code:usage-page-preferences:v1");
+    vi.unstubAllGlobals();
+  });
+
+  it("still shows the computer that was chosen", async () => {
+    await open();
+    expect(chosen()).toBe("all");
+    await menu("mac");
+    expect(chosen()).toBe("tower");
+    await reopen();
+    expect(chosen()).toBe("tower");
+
+    // With nothing chosen there would be nothing to see.
+    await menu("tower");
+    expect(chosen()).toBe("");
+    await reopen();
+    expect(chosen()).toBe("all");
+  });
+
+  it("shows every computer once the chosen one is removed", async () => {
+    saveUsagePagePreferences({
+      metric: "cost",
+      windowDays: 7,
+      environmentIds: [EnvironmentId.make("gone")],
+    });
+    await open();
+    expect(chosen()).toBe("gone");
+    presentations = new Map([[mac!.environmentId, { connection: {}, serverConfig: null }]]);
+    await reopen();
+    expect(chosen()).toBe("all");
+  });
+
+  it("shows the plan a ring in the sidebar asks for, whichever computer it is on", async () => {
+    saveUsagePagePreferences({
+      metric: "cost",
+      windowDays: 7,
+      environmentIds: [tower!.environmentId],
+    });
+    await open();
+    await act(() => focusUsageLimitsPlan("claudeAgent:mac:pro"));
+    expect(chosen()).toBe("all");
+    expect(readUsagePagePreferences().environmentIds).toEqual(["tower"]);
+  });
+
+  it("shows that plan also when its agent is filtered out, and keeps the saved filter", async () => {
+    saveUsagePagePreferences({
+      metric: "cost",
+      windowDays: 7,
+      hiddenProviders: ["claude", "codex"],
+    });
+    const hidden = () => [...(testState.useUsage.mock.lastCall![2] as ReadonlySet<string>)].join();
+    await open();
+    expect(hidden()).toBe("claude,codex");
+    await act(() => focusUsageLimitsPlan("claudeAgent:mac:pro"));
+    expect(hidden()).toBe("codex");
+    expect(readUsagePagePreferences().hiddenProviders).toEqual(["claude", "codex"]);
   });
 });

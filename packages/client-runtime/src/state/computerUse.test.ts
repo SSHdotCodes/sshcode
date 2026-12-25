@@ -225,9 +225,9 @@ describe("computerUseChatStatus", () => {
     expect(computerUseChatStatus(makeStatus(), threadId)?.kind).toBe("ready");
   });
 
-  it("summarizes the active thread, app, and queue", () => {
+  it("summarizes the app and queue without internal ids", () => {
     expect(computerUseControllerSummary(makeStatus({ owner, queued: [threadId] }))).toBe(
-      "Thread thread-other · com.apple.Safari · 1 thread queued",
+      "A chat is using com.apple.Safari · 1 chat queued",
     );
     expect(computerUseControllerSummary(makeStatus())).toBe("No active controller");
   });

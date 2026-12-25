@@ -33,14 +33,16 @@ import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
-import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import { FetchHttpClient, HttpClient } from "effect/http";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- HttpClient has no way to accept an unknown certificate.
+import * as NodeHttps from "node:https";
 
 import * as ProcessRunner from "../processRunner.ts";
 
@@ -321,6 +323,41 @@ const parseWindowsListenerLine = (
   };
 };
 
+/** Node's code for a certificate it refuses, from anywhere in a request's causes. */
+const UNTRUSTED_CERTIFICATE = /CERT|ISSUER|LEAF_SIGNATURE/;
+const isUntrustedCertificate = (error: unknown): boolean => {
+  let cause = error;
+  for (let depth = 0; depth < 8 && typeof cause === "object" && cause !== null; depth += 1) {
+    if ("code" in cause && typeof cause.code === "string" && UNTRUSTED_CERTIFICATE.test(cause.code))
+      return true;
+    cause = "cause" in cause ? cause.cause : "reason" in cause ? cause.reason : undefined;
+  }
+  return false;
+};
+
+/**
+ * Asks a dev server with a certificate only the user's browser may know (self-signed, mkcert).
+ * Every probed URL is on loopback, nothing is sent along, and only the head of the answer is read.
+ */
+const probeUntrustedHttps = (url: string) =>
+  Effect.callback<
+    { readonly status: number; readonly headers: Readonly<Record<string, string | undefined>> },
+    Error
+  >((resume) => {
+    const request = NodeHttps.get(url, { rejectUnauthorized: false, agent: false }, (response) => {
+      const { location, "content-type": contentType } = response.headers;
+      resume(
+        Effect.succeed({
+          status: response.statusCode ?? 0,
+          headers: { location, "content-type": contentType },
+        }),
+      );
+      response.destroy();
+    });
+    request.on("error", (error) => resume(Effect.fail(error)));
+    return Effect.sync(() => request.destroy());
+  });
+
 /** `ProcessRunner` reports a nonzero exit as a result, not a failure. */
 const exitedWithError = (result: ProcessRunner.ProcessRunOutput): boolean =>
   result.code !== null && result.code !== 0;
@@ -545,6 +582,10 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
 
   const probeWebUrl = Effect.fn("PortDiscovery.probeWebUrl")((url: string) =>
     httpClient.get(url).pipe(
+      Effect.catchIf(
+        (error) => url.startsWith("https:") && isUntrustedCertificate(error),
+        () => probeUntrustedHttps(url),
+      ),
       Effect.map((response) => {
         const location = response.headers.location?.trim();
         if (NAVIGATION_REDIRECT_STATUSES.has(response.status) && location) return url;
@@ -869,18 +910,30 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     ),
   );
 
-  // Single layer-scoped polling fiber. Ticks skip the scan and its span when no
-  // client is currently retained, so the cost is one Ref.get every POLL_INTERVAL.
-  const pollIfRetained = Ref.get(stateRef).pipe(
-    Effect.flatMap((state) => (state.retainCount > 0 ? pollTick() : Effect.void)),
+  // Single layer-scoped polling fiber. While no client is retained it waits on the
+  // latch, so an unwatched server is not woken every POLL_INTERVAL for nothing.
+  const retained = yield* Latch.make();
+  const isRetained = Effect.map(Ref.get(stateRef), (state) => state.retainCount > 0);
+  // Closed first and checked again, so a client that comes in between is not missed.
+  const rest = retained.close.pipe(
+    Effect.andThen(isRetained),
+    Effect.flatMap((again) => (again ? retained.open : Effect.void)),
   );
-  yield* Effect.forkScoped(pollIfRetained.pipe(Effect.repeat(Schedule.spaced(POLL_INTERVAL))));
+  yield* retained.await.pipe(
+    // Retaining scans at once by itself, so the poll starts one interval later.
+    Effect.andThen(Effect.sleep(POLL_INTERVAL)),
+    Effect.andThen(isRetained),
+    Effect.flatMap((active) => (active ? pollTick() : rest)),
+    Effect.forever({ disableYield: true }),
+    Effect.forkScoped,
+  );
 
   const acquireRetention = Effect.fn("PortDiscovery.retain")(function* () {
     const wasIdle = yield* Ref.modify(stateRef, (state) => [
       state.retainCount === 0,
       { ...state, retainCount: state.retainCount + 1 },
     ]);
+    yield* retained.open;
     if (wasIdle) {
       // Run an immediate scan + broadcast so the new retainer doesn't have
       // to wait up to POLL_INTERVAL for the first emission.

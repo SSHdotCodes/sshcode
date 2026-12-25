@@ -114,6 +114,11 @@ describe("overview_offer_action", () => {
       const failed = yield* offerOverviewAction(caller, retry).pipe(
         withChat({ ...chat, status: "failed" }),
       );
+      // Between two tries nothing runs, but the chat goes on by itself unless it is stopped.
+      const retrying = yield* offerOverviewAction(caller, stop).pipe(
+        withChat({ ...chat, status: "failed", providerRetryAt: "2026-12-07T03:05:00.000Z" }),
+      );
+      assert.equal(retrying.runId, runId);
       assert.equal(running.runId, runId);
       assert.equal(failed.runId, runId);
     }),

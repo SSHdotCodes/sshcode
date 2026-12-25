@@ -1,3 +1,4 @@
+import { usePrivateComputers } from "../../hooks/usePrivacyMode";
 import type { ProviderInstanceId, UnifiedSettings } from "@t3tools/contracts";
 import { useCallback } from "react";
 
@@ -22,7 +23,7 @@ export function useScopedModelDisabledReason(
   entries: readonly ProviderInstanceEntry[],
 ) {
   const { targets } = useSettingsScope();
-  const { environments } = useEnvironments();
+  const environments = usePrivateComputers(useEnvironments().environments);
   return useCallback(
     (instanceId: ProviderInstanceId, model: string): string | null => {
       const sourceEntry = entries.find((entry) => entry.instanceId === instanceId);

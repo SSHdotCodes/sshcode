@@ -6,6 +6,7 @@ import {
   SourceControlProviderKind,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
+import { gitFailureDescription, trackHookOutput } from "@t3tools/client-runtime/state/vcs";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -42,22 +43,28 @@ import { RadioGroup } from "~/components/ui/radio-group";
 import { Spinner } from "~/components/ui/spinner";
 import { Toggle, ToggleGroup } from "~/components/ui/toggle-group";
 import { cn } from "~/lib/utils";
+import { create } from "zustand";
+import { useKeptWhileClosing } from "~/hooks/useKeptWhileClosing";
 import { useOpenPrLink } from "~/lib/openPullRequestLink";
+import {
+  type DefaultBranchConfirmableAction,
+  getGitActionDisabledReason,
+  type GitActionIconName,
+  requiresDefaultBranchConfirmation,
+  resolveDefaultBranchActionDialogCopy,
+} from "@t3tools/client-runtime/state/vcs";
 import {
   describeGitActionFailure,
   buildMenuItems,
   formatGitActionElapsed,
   GIT_ACTION_SUCCESS_VISIBLE_MS,
   type GitActionProgressPresentation,
-  type GitActionIconName,
   type GitActionMenuItem,
   type GitQuickAction,
-  type DefaultBranchConfirmableAction,
-  requiresDefaultBranchConfirmation,
-  resolveDefaultBranchActionDialogCopy,
   resolveGitActionProgressPresentation,
   resolveGitActionResultToastTiming,
   resolveLiveThreadBranchUpdate,
+  resolveAutoFeatureBranchName,
   resolveThreadBranchMetadataPatch,
   resolveQuickAction,
   resolveThreadBranchUpdate,
@@ -79,6 +86,7 @@ import { Group, GroupSeparator } from "~/components/ui/group";
 import { Input } from "~/components/ui/input";
 import {
   Menu,
+  MenuDisabledItem,
   MenuItem,
   MenuItemLabel,
   MenuPopup,
@@ -149,10 +157,44 @@ interface PendingDefaultBranchAction {
 
 type GitActionToastId = ReturnType<typeof toastManager.add>;
 
+/**
+ * What failed in each checkout. Such a message stays until it is closed, or
+ * until an action there works, since it then speaks of something in the past.
+ */
+const failureToasts = new Map<string, GitActionToastId[]>();
+
+function keepFailureToast(scopeKey: string, toastId: GitActionToastId) {
+  failureToasts.set(scopeKey, [...(failureToasts.get(scopeKey) ?? []), toastId]);
+}
+
+function closeFailureToasts(scopeKey: string) {
+  for (const toastId of failureToasts.get(scopeKey) ?? []) toastManager.close(toastId);
+  failureToasts.delete(scopeKey);
+}
+
+interface CommitDraft {
+  readonly message: string;
+  /** Null commits every file. Once some are chosen, one that an agent makes meanwhile is not. */
+  readonly files: ReadonlySet<string> | null;
+}
+
+/**
+ * Commits being written, by folder: the details they sit in can close with a click beside them.
+ * Kept until committed or cancelled: a hook can refuse the commit, a click can miss.
+ */
+const useCommitDrafts = create<Readonly<Record<string, CommitDraft>>>(() => ({}));
+
+function editCommitDraft(scopeKey: string, change: Partial<CommitDraft>) {
+  useCommitDrafts.setState((drafts) => ({
+    [scopeKey]: { message: "", files: null, ...drafts[scopeKey], ...change },
+  }));
+}
+
 interface RunGitActionWithToastInput {
   action: GitStackedAction;
   commitMessage?: string;
   onConfirmed?: () => void;
+  onDone?: () => void;
   skipDefaultBranchPrompt?: boolean;
   statusOverride?: VcsStatusResult | null;
   featureBranch?: boolean;
@@ -166,6 +208,8 @@ interface InlineGitActionSuccess {
 }
 
 const GIT_STATUS_WINDOW_REFRESH_DEBOUNCE_MS = 250;
+/** Names a branch for commits that already have their messages; the server names one it commits to. */
+const FEATURE_BRANCH_NAME = resolveAutoFeatureBranchName([]);
 
 type RefreshVcsStatus = (target: {
   readonly environmentId: ScopedThreadRef["environmentId"];
@@ -211,7 +255,7 @@ function getPublishProviderReadiness(input: {
   if (!discovered) {
     return {
       ready: false,
-      hint: "Provider status unavailable. Open Settings -> Source control and rescan.",
+      hint: "Provider status unavailable. Open Settings › Source control and rescan.",
     };
   }
   if (discovered.status !== "available") {
@@ -222,72 +266,10 @@ function getPublishProviderReadiness(input: {
       ready: false,
       hint:
         Option.getOrNull(discovered.auth.detail) ??
-        `${discovered.label} is not authenticated. Open Settings -> Source control for setup guidance.`,
+        `${discovered.label} is not authenticated. Open Settings › Source control for setup guidance.`,
     };
   }
   return { ready: true, hint: null };
-}
-
-function getMenuActionDisabledReason({
-  item,
-  gitStatus,
-  isBusy,
-  hasPrimaryRemote,
-}: {
-  item: GitActionMenuItem;
-  gitStatus: VcsStatusResult | null;
-  isBusy: boolean;
-  hasPrimaryRemote: boolean;
-}): string | null {
-  if (!item.disabled) return null;
-  if (isBusy) return "Git action in progress.";
-  if (!gitStatus) return "Git status is unavailable.";
-
-  const hasBranch = gitStatus.refName !== null;
-  const hasChanges = gitStatus.hasWorkingTreeChanges;
-  const isAhead = gitStatus.aheadCount > 0;
-  const isBehind = gitStatus.behindCount > 0;
-  const terminology = getSourceControlPresentation(gitStatus.sourceControlProvider).terminology;
-
-  if (item.id === "commit") {
-    if (!hasChanges) {
-      return "Worktree is clean. Make changes before committing.";
-    }
-    return "Commit is currently unavailable.";
-  }
-
-  if (item.id === "push") {
-    if (!hasBranch) {
-      return "Detached HEAD: check out a branch before pushing.";
-    }
-    if (hasChanges) {
-      return "Commit or stash local changes before pushing.";
-    }
-    if (isBehind) {
-      return "Branch is behind upstream. Pull/rebase before pushing.";
-    }
-    if (!gitStatus.hasUpstream && !hasPrimaryRemote) {
-      return 'Add an "origin" remote before pushing.';
-    }
-    if (!isAhead) {
-      return "No local commits to push.";
-    }
-    return "Push is currently unavailable.";
-  }
-
-  if (!hasBranch) {
-    return `Detached HEAD: check out a branch before creating a ${terminology.singular}.`;
-  }
-  if (!gitStatus.hasUpstream && !hasPrimaryRemote) {
-    return `Add an "origin" remote before creating a ${terminology.singular}.`;
-  }
-  if ((gitStatus.aheadOfDefaultCount ?? gitStatus.aheadCount) <= 0) {
-    return `No local commits to include in a ${terminology.singular}.`;
-  }
-  if (isBehind) {
-    return `Branch is behind upstream. Pull/rebase before creating a ${terminology.singular}.`;
-  }
-  return `Create ${terminology.singular} is currently unavailable.`;
 }
 
 const COMMIT_DIALOG_TITLE = "Commit changes";
@@ -354,7 +336,30 @@ function GitActionElapsedTime({
     return null;
   }
 
-  return <p className={className}>{elapsed}</p>;
+  // It ticks every second; the step beside it is what a screen reader should say.
+  return (
+    <p aria-live="off" className={className}>
+      {elapsed}
+    </p>
+  );
+}
+
+/** Nothing for a change without a line in it: a new name or mode, or a file that is no text. */
+function LineCounts({
+  files,
+}: {
+  files: ReadonlyArray<{ readonly insertions: number; readonly deletions: number }>;
+}) {
+  const insertions = files.reduce((sum, file) => sum + file.insertions, 0);
+  const deletions = files.reduce((sum, file) => sum + file.deletions, 0);
+  if (insertions === 0 && deletions === 0) return null;
+  return (
+    <>
+      <span className="text-diff-addition">+{formatDiffCount(insertions)}</span>
+      <span className="text-muted-foreground"> / </span>
+      <span className="text-diff-deletion">-{formatDiffCount(deletions)}</span>
+    </>
+  );
 }
 
 function GitActionProgressButtonContent({
@@ -502,6 +507,8 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
     [props.environmentId, props.gitCwd],
   );
   const publishRepositoryAction = useSourceControlPublishRepositoryAction(sourceControlScope);
+  // The computer asks each host's program first, which takes a moment.
+  const isCheckingHosts = sourceControlDiscovery.data === null && sourceControlDiscovery.isPending;
   const publishAccountByProvider = useMemo(() => {
     const accounts = new Map<string, string | null>();
     for (const provider of sourceControlDiscovery.data?.sourceControlProviders ?? []) {
@@ -581,6 +588,15 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
     selectedPublishProviderReadiness,
   ]);
 
+  // The dialog can be closed, and the chat left, while the repository is being published.
+  const openRef = useRef(false);
+  useEffect(() => {
+    openRef.current = props.open;
+    return () => {
+      openRef.current = false;
+    };
+  }, [props.open]);
+
   const submitPublishRepository = useCallback(() => {
     if (!canSubmitPublishRepository) {
       return;
@@ -599,9 +615,23 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
 
       if (result._tag === "Failure") {
         if (!isAtomCommandInterrupted(result)) {
-          const error = squashAtomCommandFailure(result);
-          setPublishError(error instanceof Error ? error.message : "An error occurred.");
+          const description = gitFailureDescription(squashAtomCommandFailure(result));
+          if (openRef.current) setPublishError(description);
+          else {
+            toastManager.add(
+              stackedThreadToast({ type: "error", title: "Publish failed", description }),
+            );
+          }
         }
+        return;
+      }
+
+      if (!openRef.current) {
+        toastManager.add({
+          type: "success",
+          title: result.value.status === "pushed" ? "Repository published" : "Repository created",
+          description: result.value.repository.nameWithOwner,
+        });
         return;
       }
 
@@ -622,32 +652,32 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
     publishVisibility,
   ]);
 
-  const resetState = useCallback(() => {
-    setPublishRemoteName("origin");
-    setPublishRepositoryOverride(null);
-    setPublishWizardStep(0);
-    setPublishAdvancedOpen(false);
-    setPublishError(null);
-    setPublishResult(null);
-  }, []);
-
-  const handleOpenChange = useCallback(
-    (open: boolean) => {
-      props.onOpenChange(open);
-      if (!open) {
-        resetState();
-      }
-    },
-    [props, resetState],
-  );
+  // Starts afresh when it opens, not when it closes: it still shows for a moment while it fades out.
+  const [wasOpen, setWasOpen] = useState(props.open);
+  if (props.open !== wasOpen) {
+    setWasOpen(props.open);
+    if (props.open) {
+      setPublishRemoteName("origin");
+      setPublishVisibility("private");
+      setPublishRepositoryOverride(null);
+      setPublishWizardStep(0);
+      setPublishAdvancedOpen(false);
+      setPublishError(null);
+      setPublishResult(null);
+    }
+  }
 
   const openSourceControlSettings = useCallback(() => {
-    handleOpenChange(false);
-    void navigate({ to: "/settings/source-control" });
-  }, [handleOpenChange, navigate]);
+    props.onOpenChange(false);
+    void navigate({
+      to: "/settings/source-control",
+      // The page can show another computer, whose accounts say nothing about this folder.
+      ...(props.environmentId === null ? {} : { search: { machine: props.environmentId } }),
+    });
+  }, [navigate, props]);
 
   return (
-    <Dialog open={props.open} onOpenChange={handleOpenChange}>
+    <Dialog open={props.open} onOpenChange={props.onOpenChange}>
       <WizardPopup>
         <WizardHeader
           title="Publish repository"
@@ -694,27 +724,31 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
                       <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
                         {option.label}
                       </span>
-                      <Tooltip>
-                        <TooltipTrigger
-                          render={
-                            <Button
-                              variant="warning-outline"
-                              size="micro"
-                              onClick={(event) => {
-                                event.preventDefault();
-                                event.stopPropagation();
-                                openSourceControlSettings();
-                              }}
-                            >
-                              Setup Required
-                            </Button>
-                          }
-                        />
-                        <TooltipPopup side="top" align="end">
-                          {readiness.hint ??
-                            "Open Settings -> Source control to configure this provider."}
-                        </TooltipPopup>
-                      </Tooltip>
+                      {isCheckingHosts ? (
+                        <span className="text-xs text-muted-foreground">Checking…</span>
+                      ) : (
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <Button
+                                variant="warning-outline"
+                                size="micro"
+                                onClick={(event) => {
+                                  event.preventDefault();
+                                  event.stopPropagation();
+                                  openSourceControlSettings();
+                                }}
+                              >
+                                Setup Required
+                              </Button>
+                            }
+                          />
+                          <TooltipPopup side="top" align="end">
+                            {readiness.hint ??
+                              "Open Settings › Source control to configure this provider."}
+                          </TooltipPopup>
+                        </Tooltip>
+                      )}
                     </div>
                   );
                 }
@@ -762,7 +796,7 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
                     setPublishRepositoryOverride(event.target.value);
                   }}
                   onKeyDown={(event) => {
-                    if (event.key === "Enter") {
+                    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
                       event.preventDefault();
                       submitPublishRepository();
                     }
@@ -951,7 +985,7 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
 
         <WizardFooter>
           {publishWizardStep === 2 ? (
-            <Button onClick={() => handleOpenChange(false)}>Done</Button>
+            <Button onClick={() => props.onOpenChange(false)}>Done</Button>
           ) : (
             <>
               <Button
@@ -959,7 +993,7 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
                 disabled={publishRepositoryAction.isPending}
                 onClick={() => {
                   if (publishWizardStep === 0) {
-                    handleOpenChange(false);
+                    props.onOpenChange(false);
                     return;
                   }
                   setPublishWizardStep((step) => Math.max(0, step - 1));
@@ -1051,13 +1085,25 @@ export default function GitActionsControl({
   const canChangeThreadBranch = canWriteSourceControl && (isLocalDraftThread || canOperateThread);
   const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
   const [isCommitDialogOpen, setIsCommitDialogOpen] = useState(false);
-  const [dialogCommitMessage, setDialogCommitMessage] = useState("");
-  const [excludedFiles, setExcludedFiles] = useState<ReadonlySet<string>>(new Set());
+  const commitDraft = useCommitDrafts((drafts) => drafts[successScopeKey]);
+  const dialogCommitMessage = commitDraft?.message ?? "";
+  const chosenFiles = commitDraft?.files ?? null;
+  const setDialogCommitMessage = (message: string) => editCommitDraft(successScopeKey, { message });
+  const setChosenFiles = (files: ReadonlySet<string> | null) =>
+    editCommitDraft(successScopeKey, { files });
   const [isEditingFiles, setIsEditingFiles] = useState(false);
   const [isPublishDialogOpen, setIsPublishDialogOpen] = useState(false);
   const [inlineSuccess, setInlineSuccess] = useState<InlineGitActionSuccess | null>(null);
   const [pendingDefaultBranchAction, setPendingDefaultBranchAction] =
     useState<PendingDefaultBranchAction | null>(null);
+  // A notification can bring another chat to the front, and a question must not follow it there.
+  const [dialogScopeKey, setDialogScopeKey] = useState(successScopeKey);
+  if (dialogScopeKey !== successScopeKey) {
+    setDialogScopeKey(successScopeKey);
+    setIsCommitDialogOpen(false);
+    setIsPublishDialogOpen(false);
+    setPendingDefaultBranchAction(null);
+  }
   const sourceControlScope = useMemo(
     () => ({ environmentId: activeEnvironmentId, cwd: gitCwd }),
     [activeEnvironmentId, gitCwd],
@@ -1144,6 +1190,17 @@ export default function GitActionsControl({
   const refreshVcsStatus = useAtomCommand(vcsEnvironment.refreshStatus, {
     reportFailure: false,
   });
+  const createRef = useAtomCommand(vcsEnvironment.createRef, { reportFailure: false });
+  const featureBranchNames = useEnvironmentQuery(
+    activeEnvironmentId !== null &&
+      gitCwd !== null &&
+      pendingDefaultBranchAction?.includesCommit === false
+      ? vcsEnvironment.listRefs({
+          environmentId: activeEnvironmentId,
+          input: { cwd: gitCwd, query: FEATURE_BRANCH_NAME, refKind: "local", limit: 100 },
+        })
+      : null,
+  ).data?.refs;
   const { data: gitStatus, error: gitStatusError } = gitStatusQuery;
   const sourceControlPresentation = useMemo(
     () => getSourceControlPresentation(gitStatus?.sourceControlProvider),
@@ -1158,13 +1215,16 @@ export default function GitActionsControl({
   // Matches the diff panel's Changes view. Older servers only report uncommitted totals.
   const changesTotals = gitStatusForActions?.branchChanges ?? gitStatusForActions?.workingTree;
   const changesSummary = isPanel && changesTotals ? formatDiffSummary(changesTotals) : undefined;
+  // A new name or mode, or another picture, changes a file without changing a line.
+  const changedFileCount =
+    gitStatusForActions?.branchChanges?.files ?? gitStatusForActions?.workingTree.files.length ?? 0;
 
   const allFiles = gitStatusForActions?.workingTree.files ?? [];
   // Changed-file paths are repository-relative, so they must resolve against
   // the worktree root from the same status snapshot, not the project cwd.
   const workingTreeRoot = gitStatusForActions?.workingTree.rootPath ?? null;
-  const selectedFiles = allFiles.filter((f) => !excludedFiles.has(f.path));
-  const allSelected = excludedFiles.size === 0;
+  const selectedFiles = allFiles.filter((f) => chosenFiles?.has(f.path) ?? true);
+  const allSelected = selectedFiles.length === allFiles.length;
   const noneSelected = selectedFiles.length === 0;
 
   const initAction = useVcsInitAction(sourceControlScope);
@@ -1221,11 +1281,15 @@ export default function GitActionsControl({
       ? (quickAction.hint ?? "This action is currently unavailable.")
       : null;
   const gitActionProgress = resolveGitActionProgressPresentation(vcsActionState);
-  const pendingDefaultBranchActionCopy = pendingDefaultBranchAction
+  const askedDefaultBranchAction = useKeptWhileClosing(
+    pendingDefaultBranchAction !== null,
+    pendingDefaultBranchAction,
+  );
+  const pendingDefaultBranchActionCopy = askedDefaultBranchAction
     ? resolveDefaultBranchActionDialogCopy({
-        action: pendingDefaultBranchAction.action,
-        branchName: pendingDefaultBranchAction.branchName,
-        includesCommit: pendingDefaultBranchAction.includesCommit,
+        action: askedDefaultBranchAction.action,
+        branchName: askedDefaultBranchAction.branchName,
+        includesCommit: askedDefaultBranchAction.includesCommit,
         terminology: changeRequestTerminology,
       })
     : null;
@@ -1270,6 +1334,7 @@ export default function GitActionsControl({
       action,
       commitMessage,
       onConfirmed,
+      onDone,
       skipDefaultBranchPrompt = false,
       statusOverride,
       featureBranch = false,
@@ -1319,9 +1384,11 @@ export default function GitActionsControl({
 
       const scopedToastData = threadToastData ? { ...threadToastData } : undefined;
       const actionId = randomUUID();
+      const hookOutput = trackHookOutput();
 
       const result = await runImmediateGitAction.run({
         actionId,
+        onProgress: hookOutput.onProgress,
         action,
         ...(commitMessage ? { commitMessage } : {}),
         ...(featureBranch ? { featureBranch } : {}),
@@ -1339,18 +1406,23 @@ export default function GitActionsControl({
 
         const error = squashAtomCommandFailure(result);
         const errorToastTiming = resolveGitActionResultToastTiming("error");
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            ...describeGitActionFailure(error),
-            timeout: errorToastTiming.timeout,
-            ...(scopedToastData !== undefined ? { data: scopedToastData } : {}),
-          }),
+        keepFailureToast(
+          successScopeKey,
+          toastManager.add(
+            stackedThreadToast({
+              type: "error",
+              ...describeGitActionFailure(error, hookOutput.text(), action),
+              timeout: errorToastTiming.timeout,
+              ...(scopedToastData !== undefined ? { data: scopedToastData } : {}),
+            }),
+          ),
         );
         return;
       }
 
+      closeFailureToasts(successScopeKey);
       const actionResult = result.value;
+      onDone?.();
       syncThreadBranchAfterGitAction(actionResult);
       if (isPanel) {
         setInlineSuccess({
@@ -1450,10 +1522,48 @@ export default function GitActionsControl({
     });
   };
 
-  const checkoutFeatureBranchAndContinuePendingAction = () => {
+  /** The server makes the branch only together with a commit; commits already made need it first. */
+  const moveToFeatureBranch = async (): Promise<boolean> => {
+    if (activeEnvironmentId === null || gitCwd === null) return false;
+    const result = await createRef({
+      environmentId: activeEnvironmentId,
+      input: {
+        cwd: gitCwd,
+        refName: resolveAutoFeatureBranchName((featureBranchNames ?? []).map(({ name }) => name)),
+        switchRef: true,
+      },
+    });
+    if (result._tag === "Success") {
+      persistThreadBranchSync(result.value.refName, true);
+      return true;
+    }
+    if (!isAtomCommandInterrupted(result)) {
+      keepFailureToast(
+        successScopeKey,
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: "Could not make the branch",
+            description: gitFailureDescription(squashAtomCommandFailure(result)),
+            timeout: resolveGitActionResultToastTiming("error").timeout,
+            ...(threadToastData !== undefined ? { data: threadToastData } : {}),
+          }),
+        ),
+      );
+    }
+    return false;
+  };
+
+  const checkoutFeatureBranchAndContinuePendingAction = async () => {
     if (!canChangeThreadBranch || !pendingDefaultBranchAction) return;
-    const { action, commitMessage, onConfirmed, filePaths } = pendingDefaultBranchAction;
+    const { action, includesCommit, commitMessage, onConfirmed, filePaths } =
+      pendingDefaultBranchAction;
     setPendingDefaultBranchAction(null);
+    if (!includesCommit) {
+      if (await moveToFeatureBranch())
+        void runGitActionWithToast({ action, skipDefaultBranchPrompt: true });
+      return;
+    }
     void runGitActionWithToast({
       action,
       ...(commitMessage ? { commitMessage } : {}),
@@ -1464,17 +1574,26 @@ export default function GitActionsControl({
     });
   };
 
+  const closeCommitDialog = () => {
+    setIsCommitDialogOpen(false);
+    setIsEditingFiles(false);
+  };
+
+  /** The message and the choice of files are only needed again when the commit fails. */
+  const forgetCommitDraft = () => {
+    const now = useCommitDrafts.getState()[successScopeKey];
+    if (now?.message === dialogCommitMessage) setDialogCommitMessage("");
+    if (now?.files === chosenFiles) setChosenFiles(null);
+  };
+
   const runDialogActionOnNewBranch = () => {
     if (!canChangeThreadBranch || !isCommitDialogOpen) return;
     const commitMessage = dialogCommitMessage.trim();
-
-    setIsCommitDialogOpen(false);
-    setDialogCommitMessage("");
-    setExcludedFiles(new Set());
-    setIsEditingFiles(false);
+    closeCommitDialog();
 
     void runGitActionWithToast({
       action: "commit",
+      onDone: forgetCommitDraft,
       ...(commitMessage ? { commitMessage } : {}),
       ...(!allSelected ? { filePaths: selectedFiles.map((f) => f.path) } : {}),
       featureBranch: true,
@@ -1497,18 +1616,22 @@ export default function GitActionsControl({
           }
           const error = squashAtomCommandFailure(result);
           const errorToastTiming = resolveGitActionResultToastTiming("error");
-          toastManager.add(
-            stackedThreadToast({
-              type: "error",
-              title: "Pull failed",
-              description: error instanceof Error ? error.message : "An error occurred.",
-              timeout: errorToastTiming.timeout,
-              ...(threadToastData !== undefined ? { data: threadToastData } : {}),
-            }),
+          keepFailureToast(
+            successScopeKey,
+            toastManager.add(
+              stackedThreadToast({
+                type: "error",
+                title: "Pull failed",
+                description: gitFailureDescription(error),
+                timeout: errorToastTiming.timeout,
+                ...(threadToastData !== undefined ? { data: threadToastData } : {}),
+              }),
+            ),
           );
           return;
         }
 
+        closeFailureToasts(successScopeKey);
         const pullResult = result.value;
         const title = pullResult.status === "pulled" ? "Pulled" : "Already up to date";
         const description =
@@ -1559,7 +1682,8 @@ export default function GitActionsControl({
       void runGitActionWithToast({ action: "create_pr" });
       return;
     }
-    setExcludedFiles(new Set());
+    // A choice whose files are all committed or gone by now chooses nothing.
+    if (chosenFiles !== null && noneSelected) setChosenFiles(null);
     setIsEditingFiles(false);
     setIsCommitDialogOpen(true);
   };
@@ -1567,12 +1691,10 @@ export default function GitActionsControl({
   const runDialogAction = () => {
     if (!isCommitDialogOpen) return;
     const commitMessage = dialogCommitMessage.trim();
-    setIsCommitDialogOpen(false);
-    setDialogCommitMessage("");
-    setExcludedFiles(new Set());
-    setIsEditingFiles(false);
+    closeCommitDialog();
     void runGitActionWithToast({
       action: "commit",
+      onDone: forgetCommitDraft,
       ...(commitMessage ? { commitMessage } : {}),
       ...(!allSelected ? { filePaths: selectedFiles.map((f) => f.path) } : {}),
     });
@@ -1583,7 +1705,8 @@ export default function GitActionsControl({
       if (workingTreeRoot === null) {
         toastManager.add({
           type: "error",
-          title: "Editor opening is unavailable.",
+          title: "Could not open the editor",
+          description: "This chat has no project folder.",
           data: threadToastData,
         });
         return;
@@ -1598,7 +1721,7 @@ export default function GitActionsControl({
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: "Unable to open file",
+            title: "Could not open file",
             description: error instanceof Error ? error.message : "An error occurred.",
             ...(threadToastData !== undefined ? { data: threadToastData } : {}),
           }),
@@ -1621,8 +1744,8 @@ export default function GitActionsControl({
       toastManager.add(
         stackedThreadToast({
           type: "error",
-          title: "Git initialization failed",
-          description: error instanceof Error ? error.message : "An error occurred.",
+          title: "Could not set up Git",
+          description: gitFailureDescription(error),
           ...(threadToastData !== undefined ? { data: threadToastData } : {}),
         }),
       );
@@ -1631,11 +1754,11 @@ export default function GitActionsControl({
   const gitItems = (
     <>
       {gitActionMenuItems.map((item) => {
-        const disabledReason = getMenuActionDisabledReason({
+        const disabledReason = getGitActionDisabledReason({
           item,
           gitStatus: gitStatusForActions,
           isBusy: isGitActionRunning,
-          hasPrimaryRemote,
+          hasOriginRemote: hasPrimaryRemote,
         });
         if (item.disabled && disabledReason && presentation === "menu") {
           return (
@@ -1650,25 +1773,10 @@ export default function GitActionsControl({
         }
         if (item.disabled && disabledReason) {
           return (
-            <Popover key={`${item.id}-${item.label}`}>
-              <PopoverTrigger
-                openOnHover
-                nativeButton={false}
-                render={<span className="block w-full cursor-not-allowed" />}
-              >
-                <MenuItem
-                  density={presentation === "menu" ? "touch" : "default"}
-                  className="w-full"
-                  disabled
-                >
-                  <GitActionItemIcon icon={item.icon} SourceControlIcon={SourceControlIcon} />
-                  <MenuItemLabel>{item.label}</MenuItemLabel>
-                </MenuItem>
-              </PopoverTrigger>
-              <PopoverPopup tooltipStyle side="left" align="center">
-                {disabledReason}
-              </PopoverPopup>
-            </Popover>
+            <MenuDisabledItem key={`${item.id}-${item.label}`} reason={disabledReason}>
+              <GitActionItemIcon icon={item.icon} SourceControlIcon={SourceControlIcon} />
+              <MenuItemLabel>{item.label}</MenuItemLabel>
+            </MenuDisabledItem>
           );
         }
 
@@ -1951,7 +2059,11 @@ export default function GitActionsControl({
                     ) : null}
                   </>
                 ) : (
-                  <span className="font-sans text-xs text-muted-foreground">None</span>
+                  <span className="font-sans text-xs text-muted-foreground">
+                    {changedFileCount === 0
+                      ? "None"
+                      : `${changedFileCount.toLocaleString()} ${changedFileCount === 1 ? "file" : "files"}`}
+                  </span>
                 )}
               </span>
             ) : null}
@@ -1963,12 +2075,7 @@ export default function GitActionsControl({
       <Dialog
         open={isCommitDialogOpen}
         onOpenChange={(open) => {
-          if (!open) {
-            setIsCommitDialogOpen(false);
-            setDialogCommitMessage("");
-            setExcludedFiles(new Set());
-            setIsEditingFiles(false);
-          }
+          if (!open) closeCommitDialog();
         }}
       >
         <DialogPopup>
@@ -1994,12 +2101,11 @@ export default function GitActionsControl({
                   <div className="flex items-center gap-2">
                     {isEditingFiles && allFiles.length > 0 && (
                       <Checkbox
+                        aria-label="All files"
                         checked={allSelected}
                         indeterminate={!allSelected && !noneSelected}
                         onCheckedChange={() => {
-                          setExcludedFiles(
-                            allSelected ? new Set(allFiles.map((f) => f.path)) : new Set(),
-                          );
+                          setChosenFiles(allSelected ? new Set() : null);
                         }}
                       />
                     )}
@@ -2028,7 +2134,7 @@ export default function GitActionsControl({
                       <ScrollArea>
                         <div className="space-y-1 p-1">
                           {allFiles.map((file) => {
-                            const isExcluded = excludedFiles.has(file.path);
+                            const isExcluded = chosenFiles?.has(file.path) === false;
                             return (
                               <div
                                 key={file.path}
@@ -2036,17 +2142,13 @@ export default function GitActionsControl({
                               >
                                 {isEditingFiles && (
                                   <Checkbox
-                                    checked={!excludedFiles.has(file.path)}
+                                    aria-label={file.path}
+                                    checked={!isExcluded}
                                     onCheckedChange={() => {
-                                      setExcludedFiles((prev) => {
-                                        const next = new Set(prev);
-                                        if (next.has(file.path)) {
-                                          next.delete(file.path);
-                                        } else {
-                                          next.add(file.path);
-                                        }
-                                        return next;
-                                      });
+                                      const next = new Set(selectedFiles.map((f) => f.path));
+                                      if (isExcluded) next.add(file.path);
+                                      else next.delete(file.path);
+                                      setChosenFiles(next);
                                     }}
                                   />
                                 )}
@@ -2065,15 +2167,7 @@ export default function GitActionsControl({
                                     {isExcluded ? (
                                       <span className="text-muted-foreground">Excluded</span>
                                     ) : (
-                                      <>
-                                        <span className="text-diff-addition">
-                                          +{formatDiffCount(file.insertions)}
-                                        </span>
-                                        <span className="text-muted-foreground"> / </span>
-                                        <span className="text-diff-deletion">
-                                          -{formatDiffCount(file.deletions)}
-                                        </span>
-                                      </>
+                                      <LineCounts files={[file]} />
                                     )}
                                   </span>
                                 </button>
@@ -2084,13 +2178,7 @@ export default function GitActionsControl({
                       </ScrollArea>
                     </div>
                     <div className="flex justify-end font-mono">
-                      <span className="text-diff-addition">
-                        +{formatDiffCount(selectedFiles.reduce((sum, f) => sum + f.insertions, 0))}
-                      </span>
-                      <span className="text-muted-foreground"> / </span>
-                      <span className="text-diff-deletion">
-                        -{formatDiffCount(selectedFiles.reduce((sum, f) => sum + f.deletions, 0))}
-                      </span>
+                      <LineCounts files={selectedFiles} />
                     </div>
                   </div>
                 )}
@@ -2099,6 +2187,7 @@ export default function GitActionsControl({
             <div className="space-y-1">
               <p className="text-sm font-medium">Commit message (optional)</p>
               <Textarea
+                aria-label="Commit message"
                 value={dialogCommitMessage}
                 onChange={(event) => setDialogCommitMessage(event.target.value)}
                 placeholder="Leave empty to auto-generate"
@@ -2111,10 +2200,8 @@ export default function GitActionsControl({
               variant="outline"
               size="sm"
               onClick={() => {
-                setIsCommitDialogOpen(false);
-                setDialogCommitMessage("");
-                setExcludedFiles(new Set());
-                setIsEditingFiles(false);
+                closeCommitDialog();
+                editCommitDraft(successScopeKey, { message: "", files: null });
               }}
             >
               Cancel
@@ -2139,6 +2226,7 @@ export default function GitActionsControl({
       </Dialog>
 
       <PublishRepositoryDialog
+        key={successScopeKey}
         open={isPublishDialogOpen}
         onOpenChange={setIsPublishDialogOpen}
         environmentId={activeEnvironmentId}
@@ -2182,7 +2270,7 @@ export default function GitActionsControl({
             <Button
               className="w-full max-w-full sm:w-auto"
               size="sm-multiline"
-              onClick={checkoutFeatureBranchAndContinuePendingAction}
+              onClick={() => void checkoutFeatureBranchAndContinuePendingAction()}
               disabled={!canChangeThreadBranch}
             >
               Check out feature branch & continue

@@ -2,6 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { TerminalIcon } from "lucide-react";
 
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
+import { ListState } from "../components/ui/list-state";
 import { SidebarInset } from "../components/ui/sidebar";
 import { isElectron } from "../env";
 
@@ -16,7 +17,13 @@ function TerminalSessionsLanding() {
         <TerminalIcon className="size-4 text-muted-foreground" />
         <h1 className="text-sm font-medium">Remote sessions</h1>
       </WorkspacePageHeader>
-      <p className="m-auto px-4 text-sm text-muted-foreground">Choose a session in the sidebar.</p>
+      <div className="m-auto">
+        <ListState
+          align="center"
+          title="No session open"
+          description="Choose one in the sidebar."
+        />
+      </div>
     </SidebarInset>
   );
 }

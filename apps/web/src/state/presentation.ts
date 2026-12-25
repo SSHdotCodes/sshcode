@@ -25,6 +25,19 @@ const EMPTY_ENVIRONMENT_PRESENTATION_ATOM = Atom.make<EnvironmentPresentation | 
   Atom.withLabel("web-environment-presentation:empty"),
 );
 
+/** One part of a computer's state, so a refresh of its limits or settings does not redraw the caller. */
+export function useEnvironmentPresentationValue<A>(
+  environmentId: EnvironmentId | null,
+  select: (presentation: EnvironmentPresentation | null) => A,
+): A {
+  return useAtomValue(
+    environmentId === null
+      ? EMPTY_ENVIRONMENT_PRESENTATION_ATOM
+      : environmentPresentations.presentationAtom(environmentId),
+    select,
+  );
+}
+
 export function useEnvironmentPresentation(environmentId: EnvironmentId | null) {
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
   const presentation = useAtomValue(

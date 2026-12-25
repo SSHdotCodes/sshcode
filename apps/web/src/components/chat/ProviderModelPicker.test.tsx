@@ -11,6 +11,27 @@ import { deriveProviderInstanceEntries } from "../../providerInstances";
 import { ProviderModelPicker } from "./ProviderModelPicker";
 import type { ModelEsque } from "./providerIconUtils";
 
+it("a picker with a label of its own still says which model is chosen", () => {
+  const label = (triggerLabel?: string) =>
+    /aria-label="([^"]*)"/.exec(
+      renderToStaticMarkup(
+        <ProviderModelPicker
+          environmentId={null}
+          activeInstanceId={ProviderInstanceId.make("codex")}
+          model="gpt-5.5"
+          lockedProvider={null}
+          instanceEntries={[providerEntry("codex", "codex")]}
+          modelOptionsByInstance={new Map()}
+          triggerAriaLabel="Bot model"
+          {...(triggerLabel === undefined ? {} : { triggerLabel })}
+          onInstanceModelChange={() => {}}
+        />,
+      ),
+    )?.[1];
+  expect(label()).toBe("Bot model: gpt-5.5");
+  expect(label("Mixed")).toBe("Bot model: Mixed");
+});
+
 function providerEntry(instanceId: string, driver: string) {
   const provider: ServerProvider = {
     instanceId: ProviderInstanceId.make(instanceId),

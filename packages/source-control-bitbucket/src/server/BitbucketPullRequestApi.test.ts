@@ -604,6 +604,55 @@ layer("BitbucketPullRequestApi.layer", (it) => {
     }),
   );
 
+  it.effect("keeps two statuses that share a display name but have different keys", () =>
+    Effect.gen(function* () {
+      mockedRequest.mockReturnValueOnce(
+        Effect.succeed(
+          response(
+            valuePage([
+              { key: "build", name: "Pipeline", state: "SUCCESSFUL" },
+              { key: "deploy", name: "Pipeline", state: "FAILED" },
+            ]),
+          ),
+        ),
+      );
+      const api = yield* BitbucketPullRequestApi.BitbucketPullRequestApi;
+
+      const checks = yield* api.listChecks({ repository: "acme/web", number: 7 });
+
+      expect(checks.map((check) => [check.name, check.status])).toEqual([
+        ["build / Pipeline", "success"],
+        ["deploy / Pipeline", "failure"],
+      ]);
+    }),
+  );
+
+  it.effect.each([
+    ["older", "newer"],
+    ["newer", "older"],
+  ] as const)(
+    "shows a build once with its newest result, the %s one on the first page",
+    ([first, second]) =>
+      Effect.gen(function* () {
+        const run = {
+          older: { state: "FAILED", updated_on: "2026-06-17T09:00:00.000001+00:00" },
+          newer: { state: "SUCCESSFUL", updated_on: "2026-06-18T09:00:00.000001+00:00" },
+        };
+        const next = "https://api.bitbucket.org/2.0/statuses?page=2";
+        const build = { key: "BUILD-1", name: "Build" };
+        mockedRequest
+          .mockReturnValueOnce(
+            Effect.succeed(response(valuePage([{ ...build, ...run[first] }], next))),
+          )
+          .mockReturnValueOnce(Effect.succeed(response(valuePage([{ ...build, ...run[second] }]))));
+        const api = yield* BitbucketPullRequestApi.BitbucketPullRequestApi;
+
+        const checks = yield* api.listChecks({ repository: "acme/web", number: 7 });
+
+        expect(checks.map((check) => [check.name, check.status])).toEqual([["Build", "success"]]);
+      }),
+  );
+
   it.effect("reads an empty conflict list as mergeable", () =>
     Effect.gen(function* () {
       mockedRequest.mockReturnValueOnce(Effect.succeed(response(page(0, 1))));

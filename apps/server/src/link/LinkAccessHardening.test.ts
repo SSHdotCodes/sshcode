@@ -56,6 +56,103 @@ import { LinkRuntime, makeLinkRuntime } from "./LinkRuntime.ts";
 import { layerFixed } from "./RemoteLinksSwitch.ts";
 import { parseLinkInviteUrl } from "./inviteUrl.ts";
 
+it.effect("LinkHost opens again once a state file it could not read becomes readable", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "link-host-unreadable-" });
+    const statePath = path.join(stateDir, LINK_HOST_STATE_FILE);
+    const start = makeLinkHost({
+      stateDir,
+      endpointOrigin: Effect.succeed("https://relay-host.example.test"),
+    }).pipe(Effect.provide(layerFixed("on")));
+    const first = yield* start;
+    const invite = yield* first.seam.createInvite({
+      linkId: CommandId.make("link-unreadable"),
+      threadId: ThreadId.make("thread-unreadable"),
+      audience: "other",
+    });
+    const { access_token: token } = yield* first.redeemInvite(
+      parseLinkInviteUrl(invite.inviteUrl)!.secret,
+    );
+
+    // Unreadable without a change to the file itself: its size, time and inode stay the same.
+    let unreadable = true;
+    const again = yield* start.pipe(
+      Effect.provideService(FileSystem.FileSystem, {
+        ...fs,
+        readFileString: (file, encoding) =>
+          fs.readFileString(unreadable ? path.join(stateDir, "gone") : file, encoding),
+      }),
+    );
+    assert.strictEqual(yield* again.authorizeSocket(token), "unknown");
+    assert.strictEqual(yield* again.anyLiveLink, false);
+    unreadable = false;
+    assert.isObject(yield* again.authorizeSocket(token));
+    // Content that is no use still counts as such until the file changes.
+    yield* fs.writeFileString(statePath, "{", { mode: 0o600 });
+    assert.strictEqual(yield* again.authorizeSocket(token), "unknown");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "LinkHost does not resurrect a revoked link after a failed save and a transient stat failure",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "link-host-revoked-reload-" });
+      let failWrites = false;
+      let failStats = false;
+      const emfile = (method: string, target: string) =>
+        PlatformError.systemError({
+          _tag: "Unknown",
+          module: "FileSystem",
+          method,
+          pathOrDescriptor: target,
+          description: "EMFILE: too many open files",
+        });
+      const host = yield* makeLinkHost({
+        stateDir,
+        endpointOrigin: Effect.succeed("https://relay-host.example.test"),
+      }).pipe(
+        Effect.provide(layerFixed("on")),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          writeFileString: (file, data, options) =>
+            Effect.suspend(() =>
+              failWrites
+                ? Effect.fail(emfile("writeFileString", file))
+                : fs.writeFileString(file, data, options),
+            ),
+          stat: (file) =>
+            Effect.suspend(() => (failStats ? Effect.fail(emfile("stat", file)) : fs.stat(file))),
+        }),
+      );
+      const linkId = CommandId.make("link-revoked-reload");
+      const invite = yield* host.seam.createInvite({
+        linkId,
+        threadId: ThreadId.make("thread-revoked-reload"),
+        audience: "other",
+      });
+      const { access_token: token } = yield* host.redeemInvite(
+        parseLinkInviteUrl(invite.inviteUrl)!.secret,
+      );
+      assert.isObject(yield* host.authorizeSocket(token));
+
+      // Revoking while writes fail leaves the old pre-revocation file on disk.
+      failWrites = true;
+      yield* host.seam.revokeInvite({ linkId: CommandId.make(invite.shareId) });
+      assert.strictEqual(yield* host.authorizeSocket(token), "ended");
+
+      // A transient stat failure locks the host down; recovering must not reload the stale file.
+      failStats = true;
+      assert.strictEqual(yield* host.authorizeSocket(token), "unknown");
+      failStats = false;
+      failWrites = false;
+      assert.notStrictEqual(typeof (yield* host.authorizeSocket(token)), "object");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect(
   "LinkHost reloads valid external edits, fails closed on corrupt state with owner recovery, enforces idle/ended bounds, and narrows redaction",
   () =>
@@ -236,6 +333,11 @@ it.effect(
       assert.include(scrubbed, "~/work");
       assert.include(scrubbed, "[host]");
       assert.include(scrubbed, "[email]");
+
+      assert.strictEqual(
+        redact(`Rotate ghp_${"madeUp0123456789".repeat(2)} today`),
+        "Rotate [REDACTED] today",
+      );
 
       const ordinary = "Home — chart-lite v1.2.3.4 at 12:34:56:00 (GPT-5.4) user guide";
       assert.strictEqual(redact(ordinary), ordinary);
@@ -594,6 +696,136 @@ it.effect("a link the other computer ends stays over when its request stops half
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
+it.effect("a link ended while the saved links cannot be read stays ended once they can", () =>
+  Effect.gen(function* () {
+    const { host, link, invite, access, file } = yield* fullDiskHosts;
+    const fs = yield* FileSystem.FileSystem;
+    const unlinked = yield* link("unlinked");
+    const kept = yield* link("kept");
+    const cancelled = yield* invite("cancelled");
+    const asked = yield* invite("asked");
+    yield* host.redeemInvite(asked.secret);
+    const saved = yield* fs.readFileString(file);
+
+    yield* fs.writeFileString(file, "{", { mode: 0o600 });
+    for (const pressed of [
+      host.seam.revokeInvite({ linkId: cancelled.id }),
+      host.seam.decline({ linkId: asked.id }),
+    ])
+      assert.include((yield* Effect.flip(pressed)).message, "link-host.json");
+    yield* host.seam.end!({ linkId: unlinked.id, reason: "unlinked" });
+
+    yield* fs.writeFileString(file, saved, { mode: 0o600 });
+    assert.strictEqual(yield* access(host, unlinked.token), "ended");
+    assert.strictEqual(yield* access(host, kept.token), "live");
+    assert.strictEqual((yield* Effect.flip(host.redeemInvite(cancelled.secret))).reason, "ended");
+    // Pressed again, both are over without a word.
+    yield* host.seam.revokeInvite({ linkId: cancelled.id });
+    yield* host.seam.decline({ linkId: asked.id });
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "a link ended while the file is unreadable stays ended even when recovering an earlier unsaved end",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "link-host-outlives-owed-" });
+      let readOnly = false;
+      let unreadable = false;
+      const eio = (method: string, pathOrDescriptor: string) =>
+        PlatformError.systemError({
+          _tag: "Unknown",
+          module: "FileSystem",
+          method,
+          pathOrDescriptor,
+          description: "EIO: i/o error",
+        });
+      const start = makeLinkHost({
+        stateDir,
+        endpointOrigin: Effect.succeed("https://relay-host.example.test"),
+      }).pipe(
+        Effect.provide(layerFixed("on")),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          stat: (file) =>
+            Effect.suspend(() => (unreadable ? Effect.fail(eio("stat", file)) : fs.stat(file))),
+          writeFileString: (file, data, options) =>
+            Effect.suspend(() =>
+              readOnly
+                ? Effect.fail(eio("writeFileString", file))
+                : fs.writeFileString(file, data, options),
+            ),
+        }),
+      );
+      const host = yield* start;
+      const makeApproved = Effect.fnUntraced(function* (name: string) {
+        const invite = yield* host.seam.createInvite({
+          linkId: CommandId.make(name),
+          threadId: ThreadId.make(`thread-${name}`),
+          audience: "other",
+        });
+        const { access_token: token } = yield* host.redeemInvite(
+          parseLinkInviteUrl(invite.inviteUrl)!.secret,
+        );
+        const id = CommandId.make(invite.shareId);
+        yield* host.seam.approve({ linkId: id });
+        return { id, token };
+      });
+      const first = yield* makeApproved("first");
+      const second = yield* makeApproved("second");
+      const kept = yield* makeApproved("kept");
+
+      // Non-disk-full save failure leaves fileOutlivesLink = true with the same policyStamp.
+      readOnly = true;
+      yield* host.seam.revokeInvite({ linkId: first.id });
+
+      // Then the file becomes temporarily unreadable and a second link is ended while locked down.
+      unreadable = true;
+      assert.strictEqual(yield* host.authorizeSocket(second.token), "unknown");
+      assert.include(
+        (yield* Effect.flip(host.seam.revokeInvite({ linkId: second.id }))).message,
+        "link-host.json",
+      );
+
+      // File returns with the same stamp and is writable again: both ends must hold.
+      unreadable = false;
+      readOnly = false;
+      assert.strictEqual(yield* host.authorizeSocket(first.token), "ended");
+      assert.strictEqual(yield* host.authorizeSocket(second.token), "ended");
+      assert.isObject(yield* host.authorizeSocket(kept.token));
+      assert.strictEqual(yield* (yield* start).authorizeSocket(second.token), "ended");
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("switching links off while the saved links cannot be read ends them all", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "link-host-off-" });
+    const file = path.join(stateDir, LINK_HOST_STATE_FILE);
+    const start = (state: "on" | "off") =>
+      makeLinkHost({
+        stateDir,
+        endpointOrigin: Effect.succeed("https://relay-host.example.test"),
+      }).pipe(Effect.provide(layerFixed(state)));
+    const invite = yield* (yield* start("on")).seam.createInvite({
+      linkId: CommandId.make("link-off"),
+      threadId: ThreadId.make("thread-off"),
+      audience: "other",
+    });
+    const saved = yield* fs.readFileString(file);
+    yield* fs.writeFileString(file, "{", { mode: 0o600 });
+    const off = yield* start("off");
+    yield* fs.writeFileString(file, saved, { mode: 0o600 });
+    yield* off.anyLiveLink;
+
+    const secret = parseLinkInviteUrl(invite.inviteUrl)!.secret;
+    const refused = yield* Effect.flip((yield* start("on")).redeemInvite(secret));
+    assert.strictEqual(refused.reason, "invalid");
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
 it.effect(
   "LinkRuntime keeps established dialer matchCode and refuses file requests on non-active or write-incapable links",
   () =>
@@ -724,5 +956,246 @@ it.effect(
       assert.strictEqual(writeFileRes.ok, false);
       assert.strictEqual(writeFileRes.error, "policy");
       assert.strictEqual(fileSeamCalls, 0);
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "LinkHost fails closed when link-host.json cannot be checked at start, preserving revocation and saved links",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "link-host-boot-emfile-" });
+      const stateFile = path.join(stateDir, LINK_HOST_STATE_FILE);
+
+      // 1. Seed a real approved link on disk.
+      const seeded = yield* makeLinkHost({
+        stateDir,
+        endpointOrigin: Effect.succeed("https://relay-host.example.test"),
+      }).pipe(Effect.provide(layerFixed("on")));
+      const inv = yield* seeded.seam.createInvite({
+        linkId: CommandId.make("kept-link"),
+        threadId: ThreadId.make("thread-kept"),
+        audience: "other",
+      });
+      const secret = parseLinkInviteUrl(inv.inviteUrl)!.secret;
+      const { access_token: token } = yield* seeded.redeemInvite(secret);
+      yield* seeded.seam.approve({ linkId: CommandId.make(inv.shareId) });
+      assert.strictEqual(typeof (yield* seeded.authorizeSocket(token)), "object");
+
+      const emfile = (method: string, file: string) =>
+        Effect.fail(
+          PlatformError.systemError({
+            _tag: "Unknown",
+            module: "FileSystem",
+            method,
+            pathOrDescriptor: file,
+            description: "EMFILE: too many open files",
+          }),
+        );
+
+      // 2. Restart with EMFILE on exists/stat/read while links are on: createInvite must fail
+      // closed instead of overwriting link-host.json and wiping the existing link.
+      let busy = true;
+      const busyFs: FileSystem.FileSystem = {
+        ...fs,
+        exists: (file) =>
+          Effect.suspend(() =>
+            busy && file === stateFile ? emfile("access", file) : fs.exists(file),
+          ),
+        stat: (file) =>
+          Effect.suspend(() => (busy && file === stateFile ? emfile("stat", file) : fs.stat(file))),
+        readFileString: (file, encoding) =>
+          Effect.suspend(() =>
+            busy && file === stateFile
+              ? emfile("readFile", file)
+              : fs.readFileString(file, encoding),
+          ),
+      };
+      const hostWhileBusy = yield* makeLinkHost({
+        stateDir,
+        endpointOrigin: Effect.succeed("https://relay-host.example.test"),
+      }).pipe(
+        Effect.provide(layerFixed("on")),
+        Effect.provideService(FileSystem.FileSystem, busyFs),
+      );
+
+      const createWhileBusy = yield* hostWhileBusy.seam
+        .createInvite({
+          linkId: CommandId.make("new-link"),
+          threadId: ThreadId.make("thread-new"),
+          audience: "other",
+        })
+        .pipe(Effect.result);
+      assert.strictEqual(createWhileBusy._tag, "Failure");
+      assert.include(yield* fs.readFileString(stateFile), inv.shareId);
+
+      // 3. Restart with EMFILE on exists/stat/read while links are switched OFF: startup endAll
+      // must queue and revoke the saved link as soon as EMFILE clears, never resurrecting it.
+      busy = true;
+      const hostSwitchedOff = yield* makeLinkHost({
+        stateDir,
+        endpointOrigin: Effect.succeed("https://relay-host.example.test"),
+      }).pipe(
+        Effect.provide(layerFixed("off")),
+        Effect.provideService(FileSystem.FileSystem, busyFs),
+      );
+      busy = false;
+      // Once disk access recovers and links are checked, the owed revocation runs and wipes it.
+      assert.strictEqual(yield* hostSwitchedOff.authorizeSocket(token), "unknown");
+      // Even after turning links back on in a fresh host, the link must stay revoked on disk.
+      const reopened = yield* makeLinkHost({
+        stateDir,
+        endpointOrigin: Effect.succeed("https://relay-host.example.test"),
+      }).pipe(Effect.provide(layerFixed("on")));
+      assert.strictEqual(yield* reopened.authorizeSocket(token), "unknown");
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect.each([
+  { when: "at start", early: true },
+  { when: "later", early: false },
+])("links work again after one failed look $when for a file that was never there", ({ early }) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "link-host-never-" });
+    const stateFile = path.join(stateDir, LINK_HOST_STATE_FILE);
+    let busy = early;
+    const emfile = Effect.fail(
+      PlatformError.systemError({
+        _tag: "Unknown",
+        module: "FileSystem",
+        method: "stat",
+        pathOrDescriptor: stateFile,
+        description: "EMFILE: too many open files",
+      }),
+    );
+    const host = yield* makeLinkHost({
+      stateDir,
+      endpointOrigin: Effect.succeed("https://relay-host.example.test"),
+    }).pipe(
+      Effect.provide(layerFixed("on")),
+      Effect.provideService(FileSystem.FileSystem, {
+        ...fs,
+        exists: (file) =>
+          Effect.suspend(() => (busy && file === stateFile ? emfile : fs.exists(file))),
+        stat: (file) => Effect.suspend(() => (busy && file === stateFile ? emfile : fs.stat(file))),
+      }),
+    );
+    busy = true;
+    const invite = host.seam
+      .createInvite({
+        linkId: CommandId.make("first-link"),
+        threadId: ThreadId.make("thread-new"),
+        audience: "other",
+      })
+      .pipe(Effect.result);
+    assert.strictEqual((yield* invite)._tag, "Failure");
+    busy = false;
+    assert.strictEqual((yield* invite)._tag, "Success");
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "LinkHost fails closed when stat fails at boot even if read succeeds, and stays closed if an observed unreadable file is deleted",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "link-host-boot-stat-" });
+      const stateFile = path.join(stateDir, LINK_HOST_STATE_FILE);
+
+      const seeded = yield* makeLinkHost({
+        stateDir,
+        endpointOrigin: Effect.succeed("https://relay-host.example.test"),
+      }).pipe(Effect.provide(layerFixed("on")));
+      const inv = yield* seeded.seam.createInvite({
+        linkId: CommandId.make("kept-link"),
+        threadId: ThreadId.make("thread-kept"),
+        audience: "other",
+      });
+      const secret = parseLinkInviteUrl(inv.inviteUrl)!.secret;
+      const { access_token: token } = yield* seeded.redeemInvite(secret);
+      yield* seeded.seam.approve({ linkId: CommandId.make(inv.shareId) });
+
+      const emfile = (method: string) =>
+        Effect.fail(
+          PlatformError.systemError({
+            _tag: "Unknown",
+            module: "FileSystem",
+            method,
+            pathOrDescriptor: stateFile,
+            description: "EMFILE: too many open files",
+          }),
+        );
+
+      // 1a. stat fails at boot while readFileString succeeds: deleting link-host.json before stat
+      //     recovers must NEVER leave the link authorized in memory.
+      let failStat = true;
+      const statFailedThenDeleted = yield* makeLinkHost({
+        stateDir,
+        endpointOrigin: Effect.succeed("https://relay-host.example.test"),
+      }).pipe(
+        Effect.provide(layerFixed("on")),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          stat: (file) =>
+            Effect.suspend(() => (failStat && file === stateFile ? emfile("stat") : fs.stat(file))),
+        }),
+      );
+      const savedState = yield* fs.readFileString(stateFile);
+      assert.strictEqual(yield* statFailedThenDeleted.authorizeSocket(token), "unknown");
+      yield* fs.remove(stateFile);
+      failStat = false;
+      assert.strictEqual(yield* statFailedThenDeleted.authorizeSocket(token), "unknown");
+
+      // 1b. Once the file is intact and stat recovers, the owner's working link works again.
+      yield* fs.writeFileString(stateFile, savedState, { mode: 0o600 });
+      failStat = true;
+      const statFailedAtBoot = yield* makeLinkHost({
+        stateDir,
+        endpointOrigin: Effect.succeed("https://relay-host.example.test"),
+      }).pipe(
+        Effect.provide(layerFixed("on")),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          stat: (file) =>
+            Effect.suspend(() => (failStat && file === stateFile ? emfile("stat") : fs.stat(file))),
+        }),
+      );
+      assert.strictEqual(yield* statFailedAtBoot.authorizeSocket(token), "unknown");
+      failStat = false;
+      assert.isObject(yield* statFailedAtBoot.authorizeSocket(token));
+
+      // 2. stat succeeds at boot (proving a file exists) while readFileString fails:
+      //    if that file is then deleted, recovery must NOT mistake it for "never existed".
+      let failRead = true;
+      const readFailedAtBoot = yield* makeLinkHost({
+        stateDir,
+        endpointOrigin: Effect.succeed("https://relay-host.example.test"),
+      }).pipe(
+        Effect.provide(layerFixed("on")),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          readFileString: (file, encoding) =>
+            Effect.suspend(() =>
+              failRead && file === stateFile
+                ? emfile("readFile")
+                : fs.readFileString(file, encoding),
+            ),
+        }),
+      );
+      yield* fs.remove(stateFile);
+      failRead = false;
+      const inviteAfterDelete = yield* readFailedAtBoot.seam
+        .createInvite({
+          linkId: CommandId.make("after-delete"),
+          threadId: ThreadId.make("thread-after-delete"),
+          audience: "other",
+        })
+        .pipe(Effect.result);
+      assert.strictEqual(inviteAfterDelete._tag, "Failure");
+      assert.strictEqual(yield* readFailedAtBoot.authorizeSocket(token), "unknown");
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

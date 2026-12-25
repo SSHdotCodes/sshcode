@@ -43,10 +43,34 @@ export function makeThreadSearchTitleStrength(query: string): (title: string) =>
   };
 }
 
+/** Words that hold a question together. A search has to find them only when there is nothing else. */
+export const SEARCH_FILLER_WORDS: ReadonlyArray<string> = (
+  "a about an and any are at be but by can chat chats conversation did do does for from had has " +
+  "have how i in is it its me my of on or our session so some something talk talked talking that " +
+  "the their them there these they this thread to us was we were what when where which who why " +
+  "with you your"
+).split(" ");
+
+/** Whether one letter too many, too few or wrong, or two swapped ones, tell the words apart. */
+export function isOneEditApart(left: string, right: string): boolean {
+  if (Math.abs(left.length - right.length) > 1) return false;
+  let index = 0;
+  while (index < left.length && left[index] === right[index]) index++;
+  if (left.length < right.length) return left.slice(index) === right.slice(index + 1);
+  if (left.length > right.length) return left.slice(index + 1) === right.slice(index);
+  if (left.slice(index + 1) === right.slice(index + 1)) return true;
+  return (
+    left[index] === right[index + 1] &&
+    left[index + 1] === right[index] &&
+    left.slice(index + 2) === right.slice(index + 2)
+  );
+}
+
 type ThreadSearchOrder = {
   readonly literal?: boolean | undefined;
   readonly about?: boolean;
   readonly matchStrength?: number | undefined;
+  readonly closeness?: number | undefined;
   readonly activityAt?: string | null;
 };
 
@@ -59,6 +83,8 @@ export function compareThreadSearchOrder(
     Number(right.matchStrength !== 0) - Number(left.matchStrength !== 0) ||
     Number(right.about === true) - Number(left.about === true) ||
     (right.matchStrength ?? 0) - (left.matchStrength ?? 0) ||
+    // Where the words alone say little, the closest in meaning comes first, not the newest.
+    (right.matchStrength === 0 ? (right.closeness ?? 0) - (left.closeness ?? 0) : 0) ||
     (right.activityAt ?? "").localeCompare(left.activityAt ?? "")
   );
 }
@@ -114,31 +140,6 @@ export function findThreadSearchOccurrences(text: string, query: string): number
   return offsets;
 }
 
-export function splitThreadSearchText(text: string, query: string): ThreadSearchTextPart[] {
-  const normalizedQuery = query.trim();
-  if (normalizedQuery.length === 0) {
-    return [{ text, highlighted: false, start: 0 }];
-  }
-
-  const parts: ThreadSearchTextPart[] = [];
-  let cursor = 0;
-  for (const offset of findThreadSearchOccurrences(text, normalizedQuery)) {
-    if (offset > cursor) {
-      parts.push({ text: text.slice(cursor, offset), highlighted: false, start: cursor });
-    }
-    parts.push({
-      text: text.slice(offset, offset + normalizedQuery.length),
-      highlighted: true,
-      start: offset,
-    });
-    cursor = offset + normalizedQuery.length;
-  }
-  if (cursor < text.length) {
-    parts.push({ text: text.slice(cursor), highlighted: false, start: cursor });
-  }
-  return parts;
-}
-
 function foldExcerpt(text: string): string {
   return text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().replace(/ς/g, "σ");
 }
@@ -160,16 +161,18 @@ function excerptOffsets(text: string) {
   return { folded, starts, ends };
 }
 
-/** Highlights the phrase and individual terms in a global search result. */
+/** Highlights the phrase and the terms that say something in a global search result. */
 export function splitThreadSearchExcerpt(
   text: string,
   query: string,
   correction?: string,
 ): ThreadSearchTextPart[] {
   const phrase = foldExcerpt(query.trim().replace(/\s+/g, " "));
+  const words = phrase.match(/[\p{L}\p{N}]+/gu) ?? [];
+  const telling = words.filter((word) => !SEARCH_FILLER_WORDS.includes(word));
   const terms = new Set([
     phrase,
-    ...(phrase.match(/[\p{L}\p{N}]+/gu) ?? []),
+    ...(telling.length > 0 ? telling : words),
     correction ? foldExcerpt(correction) : "",
   ]);
   const { folded, starts, ends } = excerptOffsets(text);

@@ -246,7 +246,7 @@ describe("mobile cloud link environment client", () => {
       expect(error).toMatchObject({
         _tag: "CloudEnvironmentLinkError",
         message:
-          "https://relay.example.test/v1/client/environment-links failed: Relay rejected the computer link proof (origin_not_allowed).",
+          "https://relay.example.test/v1/client/environment-links failed: T3 Connect could not confirm this computer. Link it again on that computer.",
         traceId: "trace-test",
       });
       expect(fetchMock).toHaveBeenCalledTimes(3);

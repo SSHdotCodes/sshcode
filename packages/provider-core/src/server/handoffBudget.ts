@@ -300,21 +300,33 @@ export function handoffMessage(
   };
 }
 
-function historicalSource(message: OrchestrationV2HistoricalMessage): string {
-  return `thread=${message.threadId}; run=${message.runId ?? "imported"}${message.runStatus === undefined ? "" : `; run-status=${message.runStatus}`}`;
+/** The chat's own run number, which the coverage line counts in; another id only when it has none. */
+const runNumber = (runId: string) => /:ordinal:(\d+)$/u.exec(runId)?.[1] ?? runId;
+
+/** Where an item comes from. The chat is named at the start and where it changes. */
+function historicalSource(
+  message: OrchestrationV2HistoricalMessage,
+  previous?: OrchestrationV2HistoricalMessage,
+): string {
+  const { threadId, runId, runStatus } = message;
+  return [
+    ...(previous?.threadId === threadId ? [] : [`thread=${threadId}`]),
+    `run=${runId === null ? "imported" : runNumber(runId)}`,
+    ...(runStatus === undefined || runStatus === "completed" ? [] : [`run-status=${runStatus}`]),
+  ].join("; ");
 }
 
-// The source line is shared by consecutive items. An item names its own status only when it is
-// not the usual one, and its id only when the text was cut and the rest can be read from it.
+// The source line is shared by consecutive items. An item or run names its status only when it
+// is not the usual one, and an item its id only when the text was cut and the rest can be read
+// from it.
 function renderHistoricalMessage(
   message: OrchestrationV2HistoricalMessage,
   previous?: OrchestrationV2HistoricalMessage,
 ): string {
-  const source = historicalSource(message);
   const header =
-    previous !== undefined && historicalSource(previous) === source
+    previous !== undefined && historicalSource(previous) === historicalSource(message)
       ? ""
-      : `[Historical source: ${source}]\n`;
+      : `[Historical source: ${historicalSource(message, previous)}]\n`;
   const status = message.status === "completed" ? "" : `; ${message.status}`;
   const item = message.shortened ? `; item=${message.itemId}` : "";
   const label =
@@ -615,7 +627,7 @@ export function selectHistory(input: {
   const actual = () => historyCost(ordered(), contextFor(chosen.size, shortenedCount()));
   // Each item was charged its own source line, which consecutive items share: hand the
   // difference back out.
-  const sources = new Set(messages.map(historicalSource));
+  const sources = new Set(messages.map((message) => historicalSource(message)));
   for (const source of sources)
     extra = Math.max(extra, Buffer.byteLength(JSON.stringify(`[Historical source: ${source}]\n`)));
   // Also when nothing was chosen: the first round charged the widest wrapper the
@@ -643,11 +655,9 @@ export function selectHistory(input: {
 export function handoffCoverage(input: {
   readonly threadId: string;
   readonly coveredRunOrdinals: OrchestrationV2ContextHandoff["coveredRunOrdinals"];
-  readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
 }): string {
   return [
     `Provider context handoff. Thread: ${input.threadId}. Covered app runs: ${input.coveredRunOrdinals.from}-${input.coveredRunOrdinals.to}.`,
-    `Source item range: ${input.items.at(0)?.id ?? "none"} through ${input.items.at(-1)?.id ?? "none"}.`,
     `Recover an omitted item only when the request needs it: find it with t3_thread_read({threadId:"${input.threadId}",view:"activity",query:"<words>"}), then read it by itemId, with textOffset=nextTextOffset until null. Items included below need no read. Run/item IDs identify historical activity; no foreign tool calls are replayed.`,
   ].join("\n");
 }

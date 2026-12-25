@@ -36,6 +36,12 @@ export function splitPaneIndex(split: SplitChat | null, active: ScopedThreadRef 
   return active && split ? split.panes.findIndex((ref) => sameSplitThread(ref, active)) : -1;
 }
 
+/** The chat beside this one in split view: where to go when this one is put away. */
+export function splitNeighbor(split: SplitChat | null, ref: ScopedThreadRef) {
+  const index = splitPaneIndex(split, ref);
+  return split === null || index === -1 ? null : split.panes[index === 0 ? 1 : 0];
+}
+
 export function clampSplitRatio(ratio: number, size?: number, minimum = SPLIT_MIN_WIDTH): number {
   const min =
     size === undefined

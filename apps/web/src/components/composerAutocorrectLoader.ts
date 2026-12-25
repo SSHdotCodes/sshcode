@@ -14,6 +14,7 @@ export const AUTOCORRECT_LEARNED_STORAGE_KEY = "sshcode:autocorrect-learned:v1";
 const MAX_LEARNED = 2000;
 const RETRY_AFTER_MS = 60_000;
 const PERSONAL_WORDS_TTL_MS = 30 * 60_000;
+const PERSONAL_WORDS_RETRY_MS = 5_000;
 
 let corrector: RemoteCorrector | null = null;
 let loading = false;
@@ -79,18 +80,34 @@ export function refreshComposerPersonalWords(
 ): void {
   const last = personalWordsFetchedAt.get(environmentId) ?? 0;
   if (Date.now() - last < PERSONAL_WORDS_TTL_MS) return;
-  personalWordsFetchedAt.set(environmentId, Date.now());
-  void read()
-    .then((result) => {
-      if (!result) return;
-      const words = new Map(personalWords ?? []);
-      for (const { word, count } of result.words) {
-        words.set(word, Math.max(words.get(word) ?? 0, count));
-      }
-      personalWords = words;
-      corrector?.setPersonalWords(words);
-    })
-    .catch(() => {
-      // An older server without the request: try again after the same wait.
-    });
+  fetchPersonalWords(environmentId, read, PERSONAL_WORDS_RETRY_MS);
+}
+
+/**
+ * A failed try is made again by itself, each time after twice as long: a message box opens before
+ * its computer is connected, and an older server never knows the request.
+ */
+function fetchPersonalWords(
+  environmentId: string,
+  read: () => Promise<ComposerPersonalWords | undefined>,
+  retryAfterMs: number,
+): void {
+  const askedAt = Date.now();
+  personalWordsFetchedAt.set(environmentId, askedAt);
+  const retry = () => {
+    setTimeout(() => {
+      // Another message box has asked since.
+      if (personalWordsFetchedAt.get(environmentId) !== askedAt) return;
+      fetchPersonalWords(environmentId, read, Math.min(retryAfterMs * 2, PERSONAL_WORDS_TTL_MS));
+    }, retryAfterMs);
+  };
+  void read().then((result) => {
+    if (!result) return retry();
+    const words = new Map(personalWords ?? []);
+    for (const { word, count } of result.words) {
+      words.set(word, Math.max(words.get(word) ?? 0, count));
+    }
+    personalWords = words;
+    corrector?.setPersonalWords(words);
+  }, retry);
 }

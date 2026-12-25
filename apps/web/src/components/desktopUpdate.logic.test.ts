@@ -60,7 +60,7 @@ describe("desktop update button state", () => {
       canRetry: true,
     };
     expect(resolveDesktopUpdateButtonAction(state)).toBe("download");
-    expect(getDesktopUpdateButtonTooltip(state)).toContain("Click to retry");
+    expect(getDesktopUpdateButtonTooltip(state)).toContain("Click to try again");
   });
 
   it("says when the same version did not apply before", () => {
@@ -72,7 +72,7 @@ describe("desktop update button state", () => {
       notAppliedVersion: "1.1.0",
     };
     expect(getDesktopUpdateButtonTooltip(state)).toBe(
-      "Update 1.1.0 did not apply. Click to retry.",
+      "Update 1.1.0 did not apply. Click to try again.",
     );
     expect(
       getDesktopUpdateButtonTooltip({
@@ -94,7 +94,7 @@ describe("desktop update button state", () => {
       canRetry: true,
     };
     expect(resolveDesktopUpdateButtonAction(state)).toBe("install");
-    expect(getDesktopUpdateButtonTooltip(state)).toContain("Click to retry");
+    expect(getDesktopUpdateButtonTooltip(state)).toContain("Click to try again");
   });
 
   it("keeps install action available after a background updater error", () => {
@@ -340,7 +340,9 @@ describe("getDesktopUpdateButtonTooltip", () => {
       errorContext: "download",
       canRetry: true,
     };
-    expect(getDesktopUpdateButtonTooltip(state)).toBe("Download failed for 1.1.0. Click to retry.");
+    expect(getDesktopUpdateButtonTooltip(state)).toBe(
+      "Download failed for 1.1.0. Click to try again.",
+    );
   });
 
   it("shows install retry wording when status stays 'downloaded' after an install failure", () => {
@@ -353,7 +355,9 @@ describe("getDesktopUpdateButtonTooltip", () => {
       errorContext: "install",
       canRetry: true,
     };
-    expect(getDesktopUpdateButtonTooltip(state)).toBe("Install failed for 1.1.0. Click to retry.");
+    expect(getDesktopUpdateButtonTooltip(state)).toBe(
+      "Install failed for 1.1.0. Click to try again.",
+    );
   });
 });
 

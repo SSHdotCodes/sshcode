@@ -15,6 +15,8 @@ import * as Layer from "effect/Layer";
 import {
   createPendingAttachmentId,
   parseThreadSegmentFromAttachmentId,
+  resolveAttachmentPath,
+  resolveAttachmentPathById,
 } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import {
@@ -187,6 +189,39 @@ describe("AttachmentClaims", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  // Real programs were measured: Pi repeats the declared type, and one refused picture then
+  // fails every later request of that chat.
+  it.effect("sends a picture under the type its bytes have, not the one its name claims", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46]);
+      const pending = yield* stagePendingUpload({
+        name: "saved from the web.png",
+        bytes: jpeg,
+        mimeType: "image/png",
+      });
+      const claimed = yield* claimPendingAttachments({
+        threadId: "thread-real-type",
+        attachments: [pending],
+      });
+      const attachment = claimed.attachments[0]!;
+      expect(attachment).toMatchObject({
+        type: "image",
+        name: "saved from the web.png",
+        mimeType: "image/jpeg",
+      });
+      const stored = resolveAttachmentPath({ attachmentsDir: config.attachmentsDir, attachment });
+      expect(claimed.claimedPaths).toEqual([stored]);
+      expect(new Uint8Array(NodeFS.readFileSync(stored!))).toEqual(jpeg);
+      expect(
+        resolveAttachmentPathById({
+          attachmentsDir: config.attachmentsDir,
+          attachmentId: attachment.id,
+        }),
+      ).toBe(stored);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("passes already-claimed attachments through untouched", () =>
     Effect.gen(function* () {
       const stored: ChatAttachment = {
@@ -246,7 +281,7 @@ describe("AttachmentClaims", () => {
       expect(result._tag).toBe("Failure");
       if (result._tag === "Failure") {
         const error = result.cause;
-        expect(String(error)).toContain("stored size does not match");
+        expect(String(error)).toContain("did not arrive whole");
       }
       // The successfully claimed first attachment was rolled back.
       const claimedFiles = NodeFS.readdirSync(config.attachmentsDir).filter((entry) =>
@@ -274,7 +309,7 @@ describe("AttachmentClaims", () => {
 
       expect(result._tag).toBe("Failure");
       if (result._tag === "Failure") {
-        expect(String(result.cause)).toContain("Duplicate attachment ids");
+        expect(String(result.cause)).toContain("in this message twice");
       }
       expect(
         NodeFS.readdirSync(config.attachmentsDir).filter((entry) =>

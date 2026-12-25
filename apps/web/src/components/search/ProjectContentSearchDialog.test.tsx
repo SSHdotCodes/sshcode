@@ -1,5 +1,10 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { AuthFilesystemReadScope, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import {
+  AuthFilesystemReadScope,
+  EnvironmentId,
+  type ProjectContentMatch,
+  ThreadId,
+} from "@t3tools/contracts";
 import type { ReactNode } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -10,6 +15,7 @@ const state = vi.hoisted(() => ({
   error: null as string | null,
   readScope: vi.fn(),
   openFile: vi.fn(),
+  matchLines: [3],
 }));
 
 const target = {
@@ -21,6 +27,10 @@ const target = {
     ThreadId.make("content-search-thread"),
   ),
 };
+
+// One list per answer, as the query keeps it: a new list starts the choice at the top.
+const NO_MATCHES: ReadonlyArray<ProjectContentMatch> = [];
+const matchesFor: Record<string, ReadonlyArray<ProjectContentMatch>> = {};
 
 vi.mock("~/hooks/useActiveProjectTarget", () => ({ useActiveProjectTarget: () => target }));
 vi.mock("~/hooks/useTheme", () => ({ useResolvedTheme: () => "light" }));
@@ -39,16 +49,13 @@ vi.mock("~/state/queries", () => ({
     invalidRegex: false,
     matches:
       state.canReadFiles && query.length > 0
-        ? [
-            {
-              resultIndex: 0,
-              path: "src/index.ts",
-              lineNumber: 3,
-              lineContent: "match",
-              matchRanges: [],
-            },
-          ]
-        : [],
+        ? (matchesFor[state.matchLines.join()] ??= state.matchLines.map((lineNumber) => ({
+            path: "src/index.ts",
+            lineNumber,
+            lineContent: "match",
+            matchRanges: [],
+          })))
+        : NO_MATCHES,
   }),
 }));
 vi.mock("../CommandPaletteContent", () => ({ CommandPaletteContent: "section" }));
@@ -71,6 +78,7 @@ beforeEach(() => {
   state.canReadFiles = true;
   state.isCheckingAccess = false;
   state.error = null;
+  state.matchLines = [3];
   state.readScope.mockReset().mockReturnValue(true);
   state.openFile.mockClear();
   onOpenChange.mockClear();
@@ -122,13 +130,32 @@ it.each(["pointer", "keyboard"])(
     state.readScope.mockReturnValue(false);
     await act(() => {
       if (action === "pointer") openResult();
-      else onKeyDown({ key: "Enter", preventDefault() {} });
+      else onKeyDown({ key: "Enter", nativeEvent: {}, preventDefault() {} });
     });
 
     expect(state.openFile).not.toHaveBeenCalled();
     expect(onOpenChange).not.toHaveBeenCalled();
   },
 );
+
+it("stays open when Enter only picks a word in an input method", async () => {
+  const root = await openSearch();
+  await act(() => root.findByType("section").props.onValueChange("match"));
+  const press = (isComposing: boolean) =>
+    act(() =>
+      root.findByType("section").props.inputProps.onKeyDown({
+        key: "Enter",
+        nativeEvent: { isComposing },
+        preventDefault() {},
+      }),
+    );
+
+  await press(true);
+  expect(state.openFile).not.toHaveBeenCalled();
+
+  await press(false);
+  expect(state.openFile).toHaveBeenCalledWith(target.threadRef, "src/index.ts", 3);
+});
 
 it("uses singular nouns when a search finds one result in one file", async () => {
   const root = await openSearch();
@@ -138,4 +165,30 @@ it("uses singular nouns when a search finds one result in one file", async () =>
     .flatMap((node) => node.children)
     .filter((child): child is string => typeof child === "string");
   expect(statusTexts).toContain("1 result in 1 file");
+});
+
+it("keeps the arrow keys' choice while the list scrolls under a resting pointer", async () => {
+  state.matchLines = [3, 7, 9];
+  const root = await openSearch();
+  await act(() => root.findByType("section").props.onValueChange("match"));
+  const press = (key: string) =>
+    act(() => {
+      root.findByType("section").props.inputProps.onKeyDown({
+        key,
+        nativeEvent: {},
+        preventDefault() {},
+      });
+    });
+  const row = (index: number) => root.findByProps({ "data-content-search-result": index }).props;
+
+  await press("ArrowDown");
+  await press("ArrowDown");
+  // The browser reports a row that scrolled under the pointer as entered, not as moved over.
+  await act(() => row(0).onMouseEnter?.());
+  await press("Enter");
+  expect(state.openFile).toHaveBeenLastCalledWith(target.threadRef, "src/index.ts", 9);
+
+  await act(() => row(0).onMouseMove());
+  await press("Enter");
+  expect(state.openFile).toHaveBeenLastCalledWith(target.threadRef, "src/index.ts", 3);
 });

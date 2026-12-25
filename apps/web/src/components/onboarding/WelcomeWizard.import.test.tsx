@@ -8,6 +8,8 @@ import {
   type AuthEnvironmentScope,
   type AuthSessionState,
 } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import * as Cause from "effect/Cause";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -26,6 +28,9 @@ const state = vi.hoisted(() => ({
   providers: null as Atom.Atom<ReadonlyArray<never>> | null,
   config: null as Atom.Atom<null> | null,
   candidates: [] as AgentSessionProjectCandidate[],
+  /** A second computer, whose projects are still being looked for while this is null. */
+  second: undefined as Atom.Writable<AgentSessionProjectCandidate[] | null> | undefined,
+  hideNames: false,
   createProject: vi.fn(),
   importThreads: vi.fn(),
   refreshProviders: vi.fn(),
@@ -40,6 +45,7 @@ vi.mock("../../connection/runtime", () => ({ connectionAtomRuntime: undefined })
 vi.mock("@t3tools/client-runtime/state/session", () => ({
   createEnvironmentSessionAtoms: () => ({
     sessionStateAtom: (id: EnvironmentId) => state.sessions.get(id)!,
+    ownerAccessAtom: () => Atom.make(() => "owner" as const),
   }),
 }));
 vi.mock("../../rpc/atomRegistry", () => ({
@@ -48,6 +54,12 @@ vi.mock("../../rpc/atomRegistry", () => ({
   },
 }));
 vi.mock("@clerk/react", () => ({ useAuth: () => ({ isLoaded: true, isSignedIn: false }) }));
+vi.mock("../../hooks/useSettings", async (original) => ({
+  ...(await original<typeof import("../../hooks/useSettings")>()),
+  useClientSettings: (select: (settings: typeof DEFAULT_CLIENT_SETTINGS) => unknown) =>
+    select({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: state.hideNames }),
+  useClientSettingsHydrated: () => true,
+}));
 vi.mock("../../hooks/useTheme", () => ({ mountOnboardingTheme: () => () => {} }));
 vi.mock("../../hooks/useLocalStorage", () => ({ useLocalStorage: () => [false, () => {}] }));
 vi.mock("../../hooks/useCopyToClipboard", () => ({
@@ -69,7 +81,12 @@ vi.mock("../../state/environments", () => {
   const primary = environment("primary");
   return {
     usePrimaryEnvironment: () => primary,
-    useEnvironments: () => ({ environments: [environment(state.selectedEnvironment)] }),
+    useEnvironments: () => ({
+      environments: [
+        environment(state.selectedEnvironment),
+        ...(state.second ? [environment("second")] : []),
+      ],
+    }),
   };
 });
 vi.mock("../../state/server", () => ({
@@ -91,19 +108,26 @@ vi.mock("../../state/agentSessions", () => ({
   agentSessionScan: (query: { environmentId: EnvironmentId }) => query,
   agentSessionImport: "importThreads",
 }));
-vi.mock("../../onboarding/useProjectScans", () => ({
-  useProjectScans: (ids: EnvironmentId[]) =>
-    ids.map((environmentId) => {
-      state.scan({ environmentId });
-      return {
-        environmentId,
-        data: { candidates: state.candidates, truncated: false },
-        isPending: false,
-        error: null,
-        refresh: state.refreshScan,
-      };
-    }),
-}));
+const NO_SECOND = Atom.make(null);
+vi.mock("../../onboarding/useProjectScans", async () => {
+  const { useAtomValue } = await import("@effect/atom-react");
+  return {
+    useProjectScans: (ids: EnvironmentId[]) => {
+      const second = useAtomValue(state.second ?? NO_SECOND);
+      return ids.map((environmentId) => {
+        state.scan({ environmentId });
+        const candidates = environmentId === "second" ? second : state.candidates;
+        return {
+          environmentId,
+          data: candidates && { candidates, truncated: false },
+          isPending: candidates === null,
+          error: null,
+          refresh: state.refreshScan,
+        };
+      });
+    },
+  };
+});
 vi.mock("../ui/dialog", () => ({
   Dialog: "div",
   DialogPopup: "div",
@@ -233,10 +257,12 @@ async function mountImport(remote = false) {
 }
 
 beforeEach(() => {
+  state.hideNames = false;
+  state.second = undefined;
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("document", { activeElement: null, body: {}, getElementById: () => null });
   state.registry = AtomRegistry.make();
-  for (const id of [primaryId, remoteId]) {
+  for (const id of [primaryId, remoteId, EnvironmentId.make("second")]) {
     state.sessions.set(
       id,
       Atom.make<SessionResult>(AsyncResult.success(session([AuthOrchestrationOperateScope]))).pipe(
@@ -385,6 +411,37 @@ it.each([false, true])(
   },
 );
 
+it("stays open and says why when none of the projects could be added", async () => {
+  state.createProject.mockImplementation(async () =>
+    AsyncResult.failure(Cause.fail(new Error("The disk is full."))),
+  );
+  await mountImport();
+  await click("Import 2 projects");
+  expect(state.onDone).not.toHaveBeenCalled();
+  expect(state.completeOnboarding).not.toHaveBeenCalled();
+  expect(text(renderer!.root)).toContain("Could not add the projects. The disk is full.");
+
+  // Once one is there, setup goes on, and the message is gone.
+  state.createProject.mockImplementation(async (input: CreateProjectInput) => recordProject(input));
+  await click("Import 2 projects");
+  expect(state.onDone).toHaveBeenCalledOnce();
+  expect(text(renderer!.root)).not.toContain("Could not add the projects.");
+});
+
+it("ticks the active projects of a computer that answers after something was unticked", async () => {
+  state.second = Atom.make<AgentSessionProjectCandidate[] | null>(null).pipe(Atom.keepAlive);
+  await mountImport();
+  const box = renderer!.root
+    .findAllByType("input")
+    .find((node) => text(node.parent!).includes("/projects/first"))!;
+  await act(async () => box.props.onCheckedChange(false));
+  expect(text(renderer!.root)).toContain("1 of 2 selected");
+  await act(async () => state.registry!.set(state.second!, [candidate("/projects/third")]));
+  expect(text(renderer!.root)).toContain("2 of 3 selected");
+  await click("Select none");
+  expect(text(renderer!.root)).toContain("0 of 3 selected");
+});
+
 it("completes accepted imports when permission is revoked after the final server write", async () => {
   state.candidates = state.candidates.slice(0, 1);
   const imported = deferred<{ importedCount: number; skippedCount: number }>();
@@ -402,4 +459,73 @@ it("completes accepted imports when permission is revoked after the final server
   expect(state.importThreads).toHaveBeenCalledOnce();
   expect(state.completeOnboarding).toHaveBeenCalledOnce();
   expect(state.onDone).toHaveBeenCalledOnce();
+});
+
+it("finishes setup when the computer drops before the imported project shows up", async () => {
+  state.candidates = state.candidates.slice(0, 1);
+  state.createProject.mockImplementation(async () => AsyncResult.success(undefined));
+  await mountImport();
+  vi.useFakeTimers();
+  try {
+    await click("Import 1 project");
+    expect(button("Importing…").props.disabled).toBe(true);
+    expect(state.onDone).not.toHaveBeenCalled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+  expect(state.completeOnboarding).toHaveBeenCalledOnce();
+  expect(state.onDone).toHaveBeenCalledExactlyOnceWith(undefined);
+});
+
+it("keeps a computer unticked while another one is being added", async () => {
+  vi.stubGlobal("requestAnimationFrame", () => 0);
+  const pairing = deferred<unknown>();
+  state.connectPairing.mockImplementationOnce(() => pairing.promise);
+  await act(async () => {
+    renderer = create(
+      <RegistryContext.Provider value={state.registry!}>
+        <WelcomeWizard localAvailable onDone={state.onDone} />
+      </RegistryContext.Provider>,
+    );
+  });
+  const box = () => renderer!.root.find((node) => node.props.onCheckedChange !== undefined);
+  await act(async () =>
+    renderer!.root
+      .findByProps({ id: "onboarding-pairing-url" })
+      .props.onChange({ currentTarget: { value: "https://remote.test/pair#token=code" } }),
+  );
+  await act(async () => renderer!.root.findByType("form").props.onSubmit({ preventDefault() {} }));
+  expect(box().props.checked).toBe(true);
+  await act(async () => box().props.onCheckedChange(false));
+  await act(async () => pairing.resolve(AsyncResult.success(remoteId)));
+  expect(box().props.checked).toBe(false);
+});
+
+it("names no computer, project or folder in any step while names are hidden", async () => {
+  state.hideNames = true;
+  state.selectedEnvironment = "remote";
+  await act(async () => {
+    renderer = create(
+      <RegistryContext.Provider value={state.registry!}>
+        <WelcomeWizard localAvailable={false} onDone={state.onDone} />
+      </RegistryContext.Provider>,
+    );
+  });
+  const computer = text(renderer!.root).match(/Computer [0-9a-z]{7}/)?.[0];
+  expect(computer).toBeDefined();
+  await click("Continue");
+  // The same computer under the same name in the next step.
+  expect(text(renderer!.root)).toContain(computer!);
+  expect(text(renderer!.root)).not.toContain("remote");
+  await click("Continue");
+  expect(text(renderer!.root)).toMatch(/Project [0-9a-z]{7}/);
+  expect(text(renderer!.root)).not.toMatch(/first|second|projects\//);
+  await click("Import 2 projects");
+  expect(state.createProject.mock.calls[0]![0].input).toMatchObject({
+    title: "first",
+    workspaceRoot: "/projects/first",
+  });
 });

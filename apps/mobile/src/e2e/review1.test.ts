@@ -42,7 +42,10 @@ describe("review 1 reproductions: mobile ExpoCryptoAES and SecureStore contracts
               sealed.delete(box);
             },
           };
-          sealed.set(box, { nonce: Uint8Array.from(nonce), bytes: Uint8Array.from(ciphertextWithTag) });
+          sealed.set(box, {
+            nonce: Uint8Array.from(nonce),
+            bytes: Uint8Array.from(ciphertextWithTag),
+          });
           return box;
         },
       },

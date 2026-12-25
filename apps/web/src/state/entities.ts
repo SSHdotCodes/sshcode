@@ -16,10 +16,17 @@ import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entitie
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
 import { turnWait, type TurnWait } from "@t3tools/shared/chatControls";
 import type { ScopedProjectRef, ScopedThreadRef, ServerConfig } from "@t3tools/contracts";
-import type { EnvironmentId, OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  OrchestrationV2ProjectedTurnItem,
+  OrchestrationV2ThreadFamily,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import * as Equal from "effect/Equal";
+import * as Option from "effect/Option";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { createKeeper } from "../lib/keepValue";
+import { makeThreadLoadFailedAtom } from "../threadSync";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentProjects } from "./projects";
 import { environmentServerConfigsAtom, serverEnvironment } from "./server";
@@ -135,6 +142,13 @@ export function useServerConfigs(): ReadonlyMap<EnvironmentId, ServerConfig> {
   return useAtomValue(environmentServerConfigsAtom);
 }
 
+/** One answer from the computers' settings; the caller redraws only when the answer changes. */
+export function useServerConfigsValue<A>(
+  select: (configs: ReadonlyMap<EnvironmentId, ServerConfig>) => A,
+): A {
+  return useAtomValue(environmentServerConfigsAtom, select);
+}
+
 /** Every thread shell. Pass `enabled: false` to read a stable empty list and
     skip re-rendering on each shell update while the caller does not need them. */
 export function useThreadShells(
@@ -234,9 +248,63 @@ export function useThreadShell(
   ref: ScopedThreadRef | null,
   loadMissing = false,
 ): EnvironmentThreadShell | null {
-  const shell = useAtomValue(
+  return useShellOrDetail(
     ref === null ? EMPTY_THREAD_SHELL_ATOM : environmentThreadShells.threadShellAtom(ref),
+    ref,
+    loadMissing,
   );
+}
+
+/** What a chat's row holds besides the step its agent is on, and the counts and time that move with it. */
+const apartFromProgress = (shell: EnvironmentThreadShell) => ({
+  ...shell,
+  updatedAt: null,
+  itemCount: 0,
+  visibleItemCount: 0,
+  runtime: { ...shell.runtime, updatedAt: null },
+  source: {
+    ...shell.source,
+    updatedAt: null,
+    itemCount: 0,
+    visibleItemCount: 0,
+    currentStep: null,
+    replyPreview: null,
+  },
+});
+
+const steadyThreadShellAtom = Atom.family((key: string) => {
+  const keep = createKeeper<EnvironmentThreadShell | null>(
+    (kept, next) =>
+      kept === next ||
+      (kept?.runtime?.status === "running" &&
+        next?.runtime?.status === "running" &&
+        Equal.equals(apartFromProgress(kept), apartFromProgress(next))),
+  );
+  return Atom.map(environmentThreadShells.threadShellAtom(parseThreadKey(key)), keep);
+});
+
+/**
+ * A chat's row for the open chat, which reads most of it. While an agent works, a new step alone
+ * hands back the same row, with its counts and time as they last were; both move several times a
+ * second. Once the chat stops, the row is exact.
+ */
+export function useSteadyThreadShell(
+  ref: ScopedThreadRef | null,
+  loadMissing = false,
+): EnvironmentThreadShell | null {
+  return useShellOrDetail(
+    ref === null ? EMPTY_THREAD_SHELL_ATOM : steadyThreadShellAtom(threadKey(ref)),
+    ref,
+    loadMissing,
+  );
+}
+
+function useShellOrDetail(
+  shellAtom: Atom.Atom<EnvironmentThreadShell | null>,
+  ref: ScopedThreadRef | null,
+  loadMissing: boolean,
+): EnvironmentThreadShell | null {
+  const shell = useAtomValue(shellAtom);
   const detail = useThreadProjection(loadMissing && shell === null ? ref : null);
   return useMemo(
     () =>
@@ -359,6 +427,20 @@ export function useThreadStatus(ref: ScopedThreadRef | null): EnvironmentThreadS
   );
 }
 
+const threadLoadFailedAtom = Atom.family((key: string) => {
+  const ref = parseThreadKey(key);
+  return makeThreadLoadFailedAtom({
+    error: environmentThreadDetails.errorAtom(ref),
+    status: environmentThreadDetails.statusAtom(ref),
+  }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`web-thread-load-failed:${key}`));
+});
+const NEVER_FAILED_ATOM = Atom.make(false).pipe(Atom.withLabel("web-thread-load-failed:empty"));
+
+/** Whether the messages of a chat could not be loaded, until a later try brings them. */
+export function useThreadLoadFailed(ref: ScopedThreadRef | null): boolean {
+  return useAtomValue(ref === null ? NEVER_FAILED_ATOM : threadLoadFailedAtom(threadKey(ref)));
+}
+
 export function useThreadHistory(ref: ScopedThreadRef | null): ThreadHistoryMeta {
   return useAtomValue(
     ref === null ? EMPTY_THREAD_HISTORY_ATOM : environmentThreadDetails.historyAtom(ref),
@@ -380,7 +462,7 @@ export function useThreadBootstrap(
   ref: ScopedThreadRef | null,
   options: { readonly waitForShell: boolean },
 ) {
-  const shell = useThreadShell(ref, !options.waitForShell);
+  const shell = useSteadyThreadShell(ref, !options.waitForShell);
   return {
     shell,
     detailRef: resolveThreadDetailRef(ref, {
@@ -451,11 +533,38 @@ export function readThreadShell(ref: ScopedThreadRef): EnvironmentThreadShell | 
   return appAtomRegistry.get(environmentThreadShells.threadShellAtom(ref));
 }
 
-export function waitForThreadShell(ref: ScopedThreadRef, timeoutMs = 5_000): Promise<boolean> {
+/**
+ * How many subagents an open chat has started, as far as this app has heard; 0 while its content
+ * is not loaded. The content names those of its newest turns, the list beside it the others.
+ */
+export function readSubagentCount(ref: ScopedThreadRef): number {
+  const detail = appAtomRegistry.get(environmentThreadDetails.threadAtom(ref));
+  if (detail === null) return 0;
+  // One that was woken again is recorded again.
+  const ids = new Set<string>(
+    detail.projection.subagents.flatMap(({ childThreadId }) => childThreadId ?? []),
+  );
+  const family = threadFamilies.familyAtom(ref.environmentId, ref.threadId, "newest");
+  const listed: OrchestrationV2ThreadFamily | null = appAtomRegistry.getNodes().has(family)
+    ? Option.getOrNull(AsyncResult.value(appAtomRegistry.get(family)))
+    : null;
+  for (const id of listed?.olderFinishedIds ?? []) ids.add(id);
+  for (const id of listed?.remoteFinishedIds ?? []) ids.add(id);
+  for (const { id, lineage } of listed?.threads ?? []) {
+    if (lineage.parentThreadId === ref.threadId) ids.add(id);
+  }
+  return ids.size;
+}
+
+export function waitForThreadShell(
+  ref: ScopedThreadRef,
+  timeoutMs = 5_000,
+  predicate: (thread: EnvironmentThreadShell | null) => boolean = (thread) => thread !== null,
+): Promise<boolean> {
   return waitForAtomValue({
     registry: appAtomRegistry,
     atom: environmentThreadShells.threadShellAtom(ref),
-    predicate: (thread) => thread !== null,
+    predicate,
     timeoutMs,
   });
 }

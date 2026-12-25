@@ -2180,8 +2180,8 @@ it.effect.each([
   },
   {
     label: "IP-literal HTTPS",
-    httpBaseUrl: "https://100.127.204.68:3774/",
-    wsBaseUrl: "wss://100.127.204.68:3774/",
+    httpBaseUrl: "https://100.90.80.70:3774/",
+    wsBaseUrl: "wss://100.90.80.70:3774/",
   },
   {
     label: "plain HTTP LAN",

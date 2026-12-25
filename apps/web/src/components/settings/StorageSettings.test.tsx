@@ -15,7 +15,22 @@ const state = vi.hoisted(() => ({
   run: vi.fn(),
   report: null as StorageCleanupReport | null,
   maintenanceSupported: true,
+  computers: ["env"],
+  namesHidden: false,
 }));
+
+vi.mock("../../hooks/usePrivacyMode", async () => {
+  const { privacyLabel } = await import("@t3tools/client-runtime/privacy");
+  type Kind = Parameters<typeof privacyLabel>[1];
+  return {
+    ...(await import("~/test/namesShown")),
+    usePrivacyMode: () => state.namesHidden,
+    privateNameNow: (kind: Kind, identity: string, label: string) =>
+      privacyLabel(state.namesHidden, kind, identity, label),
+    usePrivacyLabel: () => (kind: Kind, identity: string, label: string) =>
+      privacyLabel(state.namesHidden, kind, identity, label),
+  };
+});
 
 vi.mock("../../state/server", async () => {
   const { Atom } = await import("effect/reactivity");
@@ -31,9 +46,9 @@ vi.mock("../../state/server", async () => {
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => state.run }));
 vi.mock("./SettingsScopeContext", () => ({
   useSettingsScope: () => {
-    const environment = {
-      environmentId: "env",
-      label: "Machine",
+    const computers = state.computers.map((environmentId) => ({
+      environmentId,
+      label: environmentId === "env" ? "Machine" : environmentId,
       serverConfig: {
         settings: state.settings,
         environment: {
@@ -45,11 +60,11 @@ vi.mock("./SettingsScopeContext", () => ({
           },
         },
       },
-    };
+    }));
     return {
       scope: { kind: "environment" },
-      environments: [environment],
-      connectedEnvironments: [environment],
+      environments: computers,
+      connectedEnvironments: computers,
       targets: [],
       target: null,
     };
@@ -86,6 +101,7 @@ vi.mock("./settingsLayout", () => ({
 }));
 vi.mock("../ui/toast", () => ({ toastManager: { add: vi.fn() } }));
 
+import { toastManager } from "../ui/toast";
 import { StorageSettingsPanel, worktreesLocationDescription } from "./StorageSettings";
 
 let root: Root;
@@ -109,6 +125,8 @@ beforeEach(() => {
   };
   state.report = null;
   state.maintenanceSupported = true;
+  state.computers = ["env"];
+  state.namesHidden = false;
   state.run.mockReset();
   container = document.createElement("div");
   document.body.append(container);
@@ -212,6 +230,23 @@ it("allows a storage preview with retention off and does not run maintenance wit
   });
 });
 
+it("doesn't say it is deleting while storage is only reviewed", async () => {
+  state.settings = {
+    ...state.settings,
+    storageCleanup: { ...state.settings.storageCleanup, worktreeSettledAfterDays: 7 },
+  };
+  state.run.mockImplementation(() => new Promise(() => undefined));
+  const deleteNow = await render();
+  await act(async () =>
+    Array.from(container.querySelectorAll("button"))
+      .find((button) => button.textContent === "Review storage")!
+      .click(),
+  );
+  expect(deleteNow.disabled).toBe(true);
+  expect(deleteNow.textContent).toBe("Delete now");
+  expect(container.textContent).toContain("Working…");
+});
+
 it("hides maintenance actions for older servers so preview cannot fall back to legacy deletion", async () => {
   state.maintenanceSupported = false;
   await render();
@@ -284,7 +319,7 @@ it("shows an orphan's full path and size while keeping thread row titles unchang
         path: "/worktrees/repo/orphan",
         threadId: null,
         threadTitle: null,
-        reason: "No thread uses this folder, and it isn't a git worktree",
+        reason: "No chat uses this folder, and it is not a Git worktree",
         bytes: 6600000,
         files: null,
       },
@@ -294,7 +329,7 @@ it("shows an orphan's full path and size while keeping thread row titles unchang
         path: "/worktrees/repo/thread-checkout",
         threadId: ThreadId.make("thread"),
         threadTitle: "Thread title",
-        reason: "Thread is running or has pending work",
+        reason: "Its chat is still working or has work waiting",
         bytes: null,
         files: null,
       },
@@ -312,9 +347,7 @@ it("shows an orphan's full path and size while keeping thread row titles unchang
   expect(titles).toContain("/worktrees/repo/orphan");
   expect(titles).toContain("thread-checkout");
   expect(titles).not.toContain("/worktrees/repo/thread-checkout");
-  expect(container.textContent).toContain(
-    "No thread uses this folder, and it isn't a git worktree",
-  );
+  expect(container.textContent).toContain("No chat uses this folder, and it is not a Git worktree");
   expect(container.textContent).toContain("6.29 MB");
   expect(container.textContent).toContain("0 B recovered.");
 });
@@ -328,4 +361,135 @@ it("gives a worktree location example for the server's own OS", () => {
   expect(worktreesLocationDescription(["darwin", "windows"])).toContain(
     "such as ~/worktrees, or D:\\worktrees on Windows.",
   );
+});
+
+const preview = (staleQueuedRunCount: number) =>
+  ({
+    entries: [],
+    omittedCount: 0,
+    bytesFreed: 0,
+    counts: { removed: 0, kept: 0, failed: 0 },
+    finishedAt: "2026-12-25T12:00:00.000Z",
+    maintenance: {
+      previewId: "preview",
+      staleQueuedRunCount,
+      database: {
+        databaseBytes: 10,
+        freelistBytes: 5,
+        walBytes: 1,
+        estimatedGainBytes: 5,
+        freeDiskBytes: 100,
+        requiredFreeBytes: 20,
+        mode: "vacuum",
+        canReclaim: true,
+      },
+    },
+  }) as unknown as StorageCleanupReport;
+const buttonNames = () =>
+  [...container.querySelectorAll("button")].map((button) => button.textContent);
+
+it("says it is working only on the button that was pressed", async () => {
+  state.computers = ["Mac", "Tower"];
+  state.report = preview(0);
+  await render();
+  state.run.mockReturnValue(new Promise(() => {}));
+  const review = [...container.querySelectorAll("button")].filter(
+    (button) => button.textContent === "Review storage",
+  );
+  expect(review).toHaveLength(2);
+  await act(async () => review[0]!.click());
+  expect(buttonNames().filter((name) => name === "Working…")).toHaveLength(1);
+  expect(buttonNames().filter((name) => name === "Reclaim space")).toHaveLength(2);
+});
+
+it("counts one stale queued run as one", async () => {
+  state.report = preview(1);
+  await render();
+  expect(container.textContent).toContain("1 stale queued run. ");
+  expect(buttonNames()).toContain("Cancel 1 queued run");
+});
+
+it("does not call a review of the storage a cleanup that ran", async () => {
+  state.settings = {
+    ...state.settings,
+    storageCleanup: { ...state.settings.storageCleanup, logsAfterDays: 8 },
+  };
+  state.report = preview(0);
+  await render();
+  expect(container.textContent).toContain("Nothing was deleted.");
+  expect(container.textContent).not.toContain("recovered");
+});
+
+it("says what a storage action did, not that nothing was recovered", async () => {
+  state.settings = {
+    ...state.settings,
+    storageCleanup: { ...state.settings.storageCleanup, logsAfterDays: 8 },
+  };
+  const message = "Removed /worktrees/repo/old. Its chats and branch are kept.";
+  const report = preview(0);
+  state.report = { ...report, maintenance: { ...report.maintenance!, message } };
+  await render();
+  expect(container.textContent).toContain(message);
+  expect(container.textContent).not.toContain("0 B recovered");
+});
+
+it("shows no chat title or folder of a worktree while names are hidden", async () => {
+  state.settings = {
+    ...state.settings,
+    storageCleanup: { ...state.settings.storageCleanup, logsAfterDays: 8 },
+  };
+  const report = preview(0);
+  const worktree = { kind: "worktree", outcome: "kept", reason: "A chat uses it", files: null };
+  state.report = {
+    ...report,
+    entries: [
+      {
+        ...worktree,
+        path: "/worktrees/secret-plan/fold",
+        threadId: "chat",
+        threadTitle: "Secret chat",
+        bytes: 5,
+        removable: true,
+      },
+      { ...worktree, path: "/worktrees/secret-plan/orphan", threadId: null, threadTitle: null },
+    ],
+    maintenance: {
+      ...report.maintenance!,
+      message: "Removed /worktrees/secret-plan/old. Its chats and branch are kept.",
+    },
+  } as unknown as StorageCleanupReport;
+  const openLastRun = async () => {
+    await render();
+    const fold = [...container.querySelectorAll("button")].find((button) =>
+      button.textContent?.includes("Last run"),
+    )!;
+    if (!container.textContent?.includes("A chat uses it")) await act(async () => fold.click());
+  };
+  await openLastRun();
+  expect(container.textContent).toContain("/worktrees/secret-plan/fold");
+  expect(container.textContent).toContain("Secret chat");
+
+  state.namesHidden = true;
+  await act(async () => root.render(null));
+  await openLastRun();
+  expect(container.textContent).toContain("A chat uses it");
+  expect(container.innerHTML).not.toMatch(/secret/i);
+
+  const message = "Removed /worktrees/secret-plan/fold. Its chats and branch are kept.";
+  state.run.mockResolvedValue({ _tag: "Success", value: { maintenance: { message } } });
+  await act(async () =>
+    [...container.querySelectorAll("button")]
+      .find((button) => button.textContent === "Remove worktree")!
+      .click(),
+  );
+  expect(state.run).toHaveBeenLastCalledWith({
+    environmentId: "env",
+    input: {
+      action: "remove-worktree",
+      path: "/worktrees/secret-plan/fold",
+      previewId: "preview",
+    },
+  });
+  expect(JSON.stringify(vi.mocked(toastManager.add).mock.calls)).toContain("Its chats and branch");
+  expect(JSON.stringify(vi.mocked(toastManager.add).mock.calls)).not.toContain("secret");
 });

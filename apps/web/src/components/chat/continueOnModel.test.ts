@@ -233,6 +233,42 @@ describe("continueOnModelCandidates", () => {
     ).toEqual([["claudeAgent_work", "claude-opus-5-5"]]);
   });
 
+  it("offers the same model on the other account once this one is signed out", () => {
+    const now = Date.parse("2026-11-16T12:00:00.000Z");
+    const account = (instanceId: string, displayName: string, extra: Partial<ServerProvider>) =>
+      provider(instanceId, "claudeAgent", [{ slug: "claude-opus-5-5", name: "Opus 5.5" }], {
+        displayName,
+        continuation: { groupKey: "claude:home:/synthetic/.claude" },
+        usageLimits: {
+          checkedAt: "2026-11-16T12:00:00.000Z",
+          windows: [{ id: "seven_day", kind: "weekly", label: "Weekly", usedPercent: 40 }],
+        },
+        ...extra,
+      });
+    const candidates = continueOnModelCandidates({
+      providers: [
+        codex,
+        account("claudeAgent", "Claude", {
+          recentFailure: {
+            kind: "authentication_error",
+            message: "Signed out. Sign in again.",
+            occurredAt: "2026-11-16T11:59:00.000Z",
+          },
+        }),
+        account("claudeAgent_work", "Work", {}),
+      ],
+      settings,
+      failedInstanceId: ProviderInstanceId.make("claudeAgent"),
+      failedModel: "claude-opus-5-5",
+      now,
+    });
+    expect(candidates[0]).toMatchObject({
+      instanceId: "claudeAgent_work",
+      model: "claude-opus-5-5",
+      label: "Work",
+    });
+  });
+
   it.each(["disabled", "hidden"])(
     "excludes a project-%s sibling from the other-plan and fallback choices",
     (restriction) => {

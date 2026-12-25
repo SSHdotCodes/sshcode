@@ -337,6 +337,40 @@ describe("composer rich text document model", () => {
     { parts: [{ text: " hello ", marks: ["code"] }], expected: "` hello `" },
     { parts: [{ text: " hello ", marks: ["bold", "code"] }], expected: "**` hello `**" },
     { parts: [{ text: " ", marks: ["bold", "code"] }], expected: "**` `**" },
+    // Two styles that overlap, with the space between the words outside one of them.
+    {
+      parts: [
+        { text: "hello ", marks: ["bold"] },
+        { text: "big", marks: ["bold", "italic"] },
+        { text: " world", marks: ["italic"] },
+      ],
+      expected: "**hello *big*** *world*",
+    },
+    {
+      parts: [
+        { text: "a", marks: ["italic"] },
+        { text: "b", marks: ["italic", "strike"] },
+        { text: " ", marks: ["strike"] },
+        { text: "c", marks: ["strike"] },
+      ],
+      expected: "*a~~b~~* ~~c~~",
+    },
+    // Markers inside backticks would be code, so code is always the innermost style.
+    {
+      parts: [
+        { text: "run ", marks: ["code"] },
+        { text: "npm", marks: ["bold", "code"] },
+        { text: " install", marks: ["code"] },
+      ],
+      expected: "`run `**`npm`**` install`",
+    },
+    {
+      parts: [
+        { text: "it", marks: ["italic", "code"] },
+        { text: " now", marks: ["code"] },
+      ],
+      expected: "*`it`*` now`",
+    },
   ])("keeps boundary whitespace outside emphasis in $expected", ({ parts, expected }) => {
     const doc = schema.node("doc", null, [
       schema.node(
@@ -367,6 +401,20 @@ describe("composer rich text document model", () => {
         );
       }
     }
+  });
+
+  it.each([
+    "the key sk-****1234 is masked",
+    "1234********5678",
+    "a****b@x.com",
+    "call 555-****-1234",
+    "****-****-****-1234",
+    "***-****-***-1234",
+    "a~~~~b",
+    "**a****b**",
+    "*a**b*****c**",
+  ])("keeps every character of %j", (value) => {
+    expect(roundTrip(value).value).toBe(value);
   });
 
   it("keeps chip sources canonical through the document", () => {
@@ -731,6 +779,28 @@ describe("composer rich text document model", () => {
     expect(serializeEditorDoc(doc).value).toBe("```\ncode\n```\nafter");
     // At the end of the draft it stays unclosed, as it was written.
     expect(roundTrip("```\ncode").value).toBe("```\ncode");
+  });
+
+  it.each([
+    "``` @a.md\nsee @b.md now\n```\nafter",
+    "```ts @a.md\n```\nafter @b.md .",
+    "```ts @a.md\n",
+    "```\nsee @b.md\n```\nafter",
+    "```\nsee @b.md",
+    "~~~ $my-skill @a.md x\n$my-skill\n@b.md\n~~~",
+  ])("puts the caret of %j where the draft store counts it", (value) => {
+    const map = roundTrip(value);
+    for (let flat = 0; flat <= map.docLength; flat += 1) {
+      expect(flatToCollapsed(map, flat)).toBe(
+        collapseExpandedComposerCursor(map.value, flatToMarkdown(map, flat)),
+      );
+    }
+    // Back in the editor, each place the store can name is the same place.
+    const end = collapseExpandedComposerCursor(map.value, map.value.length);
+    for (let cursor = 0; cursor <= end; cursor += 1) {
+      const flat = collapsedToFlat(map, cursor);
+      expect(collapsedToFlat(map, flatToCollapsed(map, flat))).toBe(flat);
+    }
   });
 
   it("counts a chip's source in a fence as one cursor position, as the draft store does", () => {

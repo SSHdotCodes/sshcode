@@ -38,6 +38,7 @@ export const makeMemoryRemoteLinkTransport = Effect.gen(function* () {
   const offline = new Set<string>();
   const states = new Map<string, RemoteLinkLocalState>();
   let fileHandler: MemoryFileRequestHandler | undefined;
+  let slowRedeem: Effect.Effect<void> = Effect.void;
   const record = (call: string) => Ref.update(calls, (all) => [...all, call]);
 
   const layer = Layer.succeed(RemoteLinkTransport, {
@@ -54,10 +55,14 @@ export const makeMemoryRemoteLinkTransport = Effect.gen(function* () {
     revokeInvite: ({ linkId }) => record(`revoke-invite:${linkId}`),
     approve: ({ linkId }) => record(`approve:${linkId}`),
     decline: ({ linkId }) => record(`decline:${linkId}`),
-    pasteInvite: ({ linkId, inviteUrl }) =>
+    pasteInvite: (inviteUrl) =>
       inviteUrl.startsWith("https://host.example.test/link#")
-        ? record(`paste-invite:${linkId}`).pipe(
-            Effect.as({ origin: "https://host.example.test", matchCode: "4821" }),
+        ? Effect.suspend(() => slowRedeem).pipe(
+            Effect.as(({ linkId }) =>
+              record(`paste-invite:${linkId}`).pipe(
+                Effect.as({ origin: "https://host.example.test", matchCode: "4821" }),
+              ),
+            ),
           )
         : Effect.fail(
             new ThreadLinkError({
@@ -103,6 +108,20 @@ export const makeMemoryRemoteLinkTransport = Effect.gen(function* () {
     require,
     setOnline: (linkId: string, online: boolean) =>
       Effect.sync(() => (online ? offline.delete(linkId) : offline.add(linkId))),
+    /** Runs while the other computer takes its time to answer a pasted invite. */
+    setSlowRedeem: (wait: Effect.Effect<void>) =>
+      Effect.sync(() => {
+        slowRedeem = wait;
+      }),
+    /** The link's saved state as a crash left it. */
+    changeState: (
+      linkId: string,
+      change: (state: RemoteLinkLocalState) => Partial<RemoteLinkLocalState>,
+    ) =>
+      Effect.sync(() => {
+        const state = states.get(linkId);
+        if (state !== undefined) states.set(linkId, { ...state, ...change(state) });
+      }),
     /** The `count`-th frame of this type to the link, waiting for it to be sent. */
     awaitFrame: (linkId: CommandId, type: RemoteLinkOutgoingFrame["t"], count: number) =>
       Effect.scoped(

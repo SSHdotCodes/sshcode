@@ -25,6 +25,11 @@ export const ReviewDiffFileStat = Schema.Struct({
   previousPath: Schema.NullOr(Schema.String),
   additions: Schema.Number,
   deletions: Schema.Number,
+  /**
+   * Changes whenever this file's patch may have changed, so a patch that was read at the same
+   * version need not be read again. Absent where that is not known, and on older servers.
+   */
+  version: Schema.optionalKey(Schema.String),
 });
 export type ReviewDiffFileStat = typeof ReviewDiffFileStat.Type;
 

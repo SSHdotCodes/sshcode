@@ -546,8 +546,8 @@ export function acpRegistryProbeFailure(
   return new AcpRegistryOperationError({
     reason: authenticationFailed ? "authentication_failed" : "probe_failed",
     message: authenticationFailed
-      ? "The ACP agent could not complete authentication."
-      : "The ACP agent could not create a test session.",
+      ? "This agent is not signed in, or its sign-in did not work. Sign in again."
+      : "This agent did not start a test chat. Check that its program works in a terminal, then try again.",
     cause: error,
     ...(authMethods.length > 0 ? { authMethods } : {}),
     ...(authAction === undefined ? {} : { authAction }),
@@ -711,7 +711,7 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
           Effect.fail(
             new AcpRegistryOperationError({
               reason: "probe_failed",
-              message: `The ACP agent did not resolve and create a test session within ${PROBE_TIMEOUT_SECONDS} seconds. Package installation or agent startup may be slow; this check retries on the next provider refresh.`,
+              message: `This agent did not start within ${PROBE_TIMEOUT_SECONDS} seconds. It may still be installing. SSHCode checks again by itself.`,
             }),
           ),
       }),
@@ -847,27 +847,27 @@ function managementFailure(
     if (operation === "list") {
       return new AcpRegistryOperationError({
         reason: "session_list_unsupported",
-        message: "The ACP agent does not advertise session listing.",
+        message: "This agent has no list of its sessions.",
         cause: error,
       });
     }
     if (operation === "delete") {
       return new AcpRegistryOperationError({
         reason: "session_delete_unsupported",
-        message: "The ACP agent does not advertise session deletion.",
+        message: "This agent cannot delete its sessions.",
         cause: error,
       });
     }
     if (operation.startsWith("providers_")) {
       return new AcpRegistryOperationError({
         reason: "providers_unsupported",
-        message: "The ACP agent does not advertise provider configuration.",
+        message: "This agent has no provider settings.",
         cause: error,
       });
     }
     return new AcpRegistryOperationError({
       reason: "logout_unsupported",
-      message: "The ACP agent does not advertise logout.",
+      message: "This agent cannot sign out from here. Sign out in its own program.",
       cause: error,
     });
   }
@@ -875,13 +875,19 @@ function managementFailure(
   if (classified.reason === "authentication_failed") return classified;
   const failure =
     operation === "delete"
-      ? { reason: "session_delete_failed" as const, message: "Could not delete the ACP session." }
+      ? {
+          reason: "session_delete_failed" as const,
+          message: "This session could not be deleted. Try again.",
+        }
       : operation === "providers_list"
-        ? { reason: "providers_list_failed" as const, message: "Could not list ACP providers." }
+        ? {
+            reason: "providers_list_failed" as const,
+            message: "The providers of this agent could not be read. Try again.",
+          }
         : operation === "providers_set" || operation === "providers_disable"
           ? {
               reason: "provider_configuration_failed" as const,
-              message: "Could not update the ACP provider configuration.",
+              message: "The provider settings of this agent could not be saved. Try again.",
             }
           : undefined;
   return failure === undefined
@@ -940,7 +946,7 @@ export const listAcpRegistrySessions = Effect.fn("AcpRegistryProbe.listSessions"
           Effect.fail(
             new AcpRegistryOperationError({
               reason: "probe_failed",
-              message: "The ACP session list request timed out.",
+              message: "The agent took too long to list its sessions. Try again.",
             }),
           ),
       }),
@@ -962,7 +968,7 @@ export const deleteAcpRegistrySession = Effect.fn("AcpRegistryProbe.deleteSessio
           Effect.fail(
             new AcpRegistryOperationError({
               reason: "session_delete_failed",
-              message: "The ACP session delete request timed out.",
+              message: "The agent took too long to delete this session. Try again.",
             }),
           ),
       }),
@@ -1012,7 +1018,7 @@ export const listAcpRegistryProviders = Effect.fn("AcpRegistryProbe.listProvider
           Effect.fail(
             new AcpRegistryOperationError({
               reason: "providers_list_failed",
-              message: "The ACP provider list request timed out.",
+              message: "The agent took too long to list its providers. Try again.",
             }),
           ),
       }),
@@ -1039,7 +1045,7 @@ export const setAcpRegistryProvider = Effect.fn("AcpRegistryProbe.setProvider")(
           Effect.fail(
             new AcpRegistryOperationError({
               reason: "provider_configuration_failed",
-              message: "The ACP provider configuration request timed out.",
+              message: "The agent took too long to save its provider settings. Try again.",
             }),
           ),
       }),
@@ -1061,7 +1067,7 @@ export const disableAcpRegistryProvider = Effect.fn("AcpRegistryProbe.disablePro
           Effect.fail(
             new AcpRegistryOperationError({
               reason: "provider_configuration_failed",
-              message: "The ACP provider disable request timed out.",
+              message: "The agent took too long to turn off this provider. Try again.",
             }),
           ),
       }),
@@ -1083,7 +1089,7 @@ export const logoutAcpRegistry = Effect.fn("AcpRegistryProbe.logout")(
           Effect.fail(
             new AcpRegistryOperationError({
               reason: "probe_failed",
-              message: "The ACP logout request timed out.",
+              message: "The agent took too long to sign out. Try again.",
             }),
           ),
       }),

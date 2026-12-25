@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off - One test reads the heap after a collection.
+import * as NodeV8 from "node:v8";
+import * as NodeVM from "node:vm";
+
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -181,6 +185,31 @@ describe("toolOutputIndicatesFailure", () => {
       "exit code: 127",
     ])
       expect(toolOutputIndicatesFailure(text)).toBe(true);
+  });
+
+  it("looks only at the first characters when given a number", () => {
+    const text = `${"compiled\n".repeat(10)}command not found`;
+    expect([
+      toolOutputIndicatesFailure(text),
+      toolOutputIndicatesFailure(text, 90),
+      toolOutputIndicatesFailure(text, 1_000),
+    ]).toEqual([true, false, true]);
+  });
+
+  it("keeps no large output in memory", () => {
+    NodeV8.setFlagsFromString("--expose-gc");
+    const collect = NodeVM.runInNewContext("gc") as () => void;
+    const heapMb = () => {
+      collect();
+      return NodeV8.getHeapStatistics().used_heap_size / 1024 / 1024;
+    };
+    const before = heapMb();
+    for (let index = 0; index < 120; index += 1) {
+      const output = Buffer.alloc(512 * 1024, `${index} compiled\n`).toString("latin1");
+      expect(toolOutputIndicatesFailure(output, 32_768)).toBe(false);
+      expect(toolOutputIndicatesFailure(output)).toBe(false);
+    }
+    expect(heapMb() - before).toBeLessThan(16);
   });
 
   it("does not mark successful exit codes or incomplete failure phrases", () => {

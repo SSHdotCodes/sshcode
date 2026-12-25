@@ -179,6 +179,7 @@ describe("Backspace at the start of a line", () => {
   it.each([
     ["- a\n```\nl1\nl2\n```", "- a\nl1\nl2"],
     ["p\n```ts\nl1\n```", "p\nl1"],
+    ["> q\n```\nl1\nl2\n```\nend", "> q\nl1\nl2\nend"],
   ])("removes the fence of %j rather than joining its code up", (value, expected) => {
     const editor = makeEditor(value);
     placeCaret(editor, "l1");

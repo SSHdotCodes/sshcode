@@ -10,7 +10,15 @@ describe("server retry", () => {
     expect(isServerUnreachableError({ _tag: "PrimaryEnvironmentRequestError", status: 500 })).toBe(
       true,
     );
-    expect(isServerUnreachableError(new Error("Cannot read properties of undefined"))).toBe(false);
+    for (const message of [
+      "Load failed",
+      "NetworkError when attempting to fetch resource.",
+      "Failed to fetch dynamically imported module: http://localhost/assets/settings-1.js",
+    ])
+      expect(isServerUnreachableError(new TypeError(message))).toBe(true);
+    expect(isServerUnreachableError(new TypeError("Cannot read properties of undefined"))).toBe(
+      false,
+    );
     expect(isServerUnreachableError("boom")).toBe(false);
   });
 

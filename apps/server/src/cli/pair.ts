@@ -81,7 +81,7 @@ export class NoRunningServerError extends Schema.TaggedError<NoRunningServerErro
     return [
       "No running SSHCode server found.",
       ...this.checkedStatePaths.map((statePath) => `  checked ${statePath}`),
-      "Start one with `sshcode serve` or the SSHCode app, or connect this machine with T3 Connect: `sshcode connect`.",
+      "Open SSHCode, or start it with `sshcode serve`. To use T3 Connect instead, run `sshcode connect`.",
     ].join("\n");
   }
 }

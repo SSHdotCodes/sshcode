@@ -96,19 +96,19 @@ export class McpAppRequestError extends Schema.TaggedError<McpAppRequestError>()
   override get message(): string {
     switch (this.reason) {
       case "not-an-app":
-        return "This tool call has no MCP app.";
+        return "This step has no app to show.";
       case "provider-unsupported":
-        return "This thread's provider cannot run MCP app requests.";
+        return "This chat's agent program cannot run apps.";
       case "session-stopped":
         // A forked thread shows its source's apps, so this names the thread
         // that made the app rather than the one on screen.
-        return "The app's thread is not running. Send a message in the thread that created it to use the app again.";
+        return "The chat this app came from is not running. Send a message there to use the app again.";
       case "tool-not-callable":
         return "This app cannot call that tool.";
       case "unsupported-content":
-        return "Only text and structured content are supported.";
+        return "This app sent something other than text, which cannot be used here.";
       case "request-failed":
-        return "The app's MCP server request failed.";
+        return "The app's server did not answer as it should. Try again.";
     }
   }
 }

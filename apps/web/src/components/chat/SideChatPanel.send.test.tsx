@@ -114,6 +114,20 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+it("counts the time while an answer is on its way", () => {
+  expect(container.textContent).not.toContain("Answering");
+  const running: SideChatState = { ...complete, status: "running" };
+  // A server from before the time was sent shows the word alone.
+  act(() => registry.set(stateAtom, AsyncResult.success(running)));
+  expect(container.textContent).toMatch(/· Answering(?! ?\d)/);
+  act(() =>
+    registry.set(stateAtom, AsyncResult.success({ ...running, askedAt: Date.now() - 200_000 })),
+  );
+  expect(container.textContent).toMatch(/· Answering 3m (19|20|21)s/);
+  act(() => registry.set(stateAtom, AsyncResult.success({ ...complete, askedAt: Date.now() })));
+  expect(container.textContent).not.toContain("Answering");
+});
+
 it("clears a successfully sent draft including surrounding whitespace", async () => {
   draft("  follow up  ");
   act(enter);

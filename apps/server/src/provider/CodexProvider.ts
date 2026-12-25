@@ -52,7 +52,9 @@ import {
   buildServerProvider,
   CODEX_SIDE_SLASH_COMMAND,
   COMPACT_SLASH_COMMAND,
+  parseGenericCliVersion,
   providerModelsFromSettings,
+  spawnAndCollect,
   type ServerProviderDraft,
 } from "@t3tools/provider-core/server/snapshotProbe";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -63,10 +65,14 @@ import {
   type CodexRateLimitSnapshot,
   type CodexResetCreditsSummary,
 } from "./codexUsageLimits.ts";
+import { agentInstallCommand } from "@t3tools/shared/agentInstallCommands";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { codexSignInCommand } from "./Drivers/CodexHomeLayout.ts";
 import packageJson from "../../package.json" with { type: "json" };
+import { isProviderVersionTooOld } from "./ModelManifest.ts";
 const isCodexAppServerSpawnError = Schema.is(CodexErrors.CodexAppServerSpawnError);
 const CONFIG_PROBE_TIMEOUT_MS = 3_000;
+const VERSION_TIMEOUT_MS = 10_000;
 
 type CodexRateLimitsProbe =
   | {
@@ -102,6 +108,8 @@ export interface CodexAppServerProviderSnapshot {
   readonly desktopPlugins?: ServerProvider["desktopPlugins"];
   readonly account: CodexSchema.V2GetAccountResponse;
   readonly rateLimits?: CodexRateLimitsProbe;
+  /** Why Codex could not read its own settings. It then starts no chat until they are fixed. */
+  readonly configProblem?: string;
   readonly version: string | undefined;
   readonly models: ReadonlyArray<ServerProviderModel> | undefined;
   readonly skills: ReadonlyArray<ServerProviderSkill>;
@@ -309,6 +317,18 @@ function appendCustomCodexModels(
     ? createModelCapabilities({ optionDescriptors: descriptors })
     : null;
   return providerModelsFromSettings(models, customModels, fallbackCapabilities);
+}
+
+/**
+ * Codex answers `account/read` and `model/list` with a broken `config.toml` too, but every
+ * `thread/start` then fails with these words, which name the file and the line.
+ */
+function codexConfigProblem(error: CodexErrors.CodexAppServerError): string | undefined {
+  return error._tag === "CodexAppServerRequestError" &&
+    error.operation === "receive-response" &&
+    /\bconfiguration\b/i.test(error.errorMessage)
+    ? error.errorMessage.replace(/\s+/g, " ").trim().replace(/\.$/, "")
+    : undefined;
 }
 
 function parseCodexSkillsListResponse(
@@ -639,6 +659,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   }
 
   const deadlineMs = spawnedAtMs + CODEX_AUTH_PROBE_TIMEOUT_MS - CODEX_DISCOVERY_MARGIN_MS;
+  let configProblem: string | undefined;
   const [skillsResponse, listing, rateLimits, nativeConfig] = yield* Effect.all(
     [
       withCodexDiscoveryDeadline(
@@ -685,9 +706,12 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
         CONFIG_PROBE_TIMEOUT_MS,
       ).pipe(
         Effect.map((response) => response?.config),
-        Effect.catch((error) =>
-          Effect.logDebug("Codex config read failed.", { cause: error }).pipe(Effect.as(undefined)),
-        ),
+        Effect.catch((error) => {
+          configProblem = codexConfigProblem(error);
+          return Effect.logDebug("Codex config read failed.", { cause: error }).pipe(
+            Effect.as(undefined),
+          );
+        }),
       ),
     ],
     { concurrency: "unbounded" },
@@ -723,6 +747,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   return {
     account: accountResponse,
     ...(rateLimits ? { rateLimits } : {}),
+    ...(configProblem ? { configProblem } : {}),
     ...(desktop.length ? { desktopPlugins: desktop } : {}),
     ...(nativeConfig
       ? {
@@ -854,12 +879,15 @@ const makePendingCodexProvider = (
         version: null,
         status: "warning",
         auth: { status: "unknown" },
-        message: "Codex provider status has not been checked in this session yet.",
+        message: "Codex has not been checked yet.",
       },
     });
   });
 
-function accountProbeStatus({ account, rateLimits }: CodexAppServerProviderSnapshot): {
+function accountProbeStatus(
+  { account, rateLimits }: CodexAppServerProviderSnapshot,
+  signInCommand: string,
+): {
   readonly status: Exclude<ServerProviderState, "disabled">;
   readonly auth: ServerProvider["auth"];
   readonly message?: string;
@@ -888,12 +916,33 @@ function accountProbeStatus({ account, rateLimits }: CodexAppServerProviderSnaps
     return {
       status: "error",
       auth: { status: "unauthenticated" },
-      message: "Codex CLI is not authenticated. Run `codex login` and try again.",
+      message: `Codex is signed out. In a terminal on this computer, run \`${signInCommand}\`, then refresh.`,
     };
   }
 
   return { status: "ready", auth };
 }
+
+/** The version of a Codex whose app-server did not work. Null when it does not say. */
+const readCodexVersion = (binaryPath: string, environment: NodeJS.ProcessEnv) =>
+  Effect.gen(function* () {
+    const env = codexAppServerEnvironment(environment);
+    const launch = yield* resolveSpawnCommand(binaryPath, ["--version"], { env, extendEnv: true });
+    const { stdout } = yield* spawnAndCollect(
+      binaryPath,
+      ChildProcess.make(launch.command, launch.args, {
+        env,
+        extendEnv: true,
+        shell: launch.shell,
+        forceKillAfter: CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER,
+      }),
+    );
+    return parseGenericCliVersion(stdout);
+  }).pipe(
+    Effect.scoped,
+    Effect.timeout(VERSION_TIMEOUT_MS),
+    Effect.orElseSucceed(() => null),
+  );
 
 export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(function* (
   codexSettings: CodexSettings,
@@ -955,6 +1004,9 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
   if (Result.isFailure(probeResult)) {
     const error = probeResult.failure;
     const installed = !isCodexAppServerSpawnError(error);
+    const version = installed
+      ? yield* readCodexVersion(codexSettings.binaryPath, resolvedEnvironment)
+      : null;
     return buildServerProvider({
       presentation: CODEX_PRESENTATION,
       enabled: codexSettings.enabled,
@@ -964,15 +1016,16 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
       slashCommands: CODEX_SLASH_COMMANDS,
       probe: {
         installed,
-        version: null,
+        version,
         status: "error",
         auth: { status: "unknown" },
         message: installed
-          ? `Codex app-server provider probe failed: ${error.message}.`
-          : `Could not start Codex CLI (\`${codexSettings.binaryPath}\`). Check Settings › Providers › Codex › Binary path on the server.` +
-            (codexSettings.binaryPath === "codex"
-              ? " Installing ChatGPT or Codex desktop may not add codex to PATH."
-              : " Make sure the configured executable exists and can be run."),
+          ? isProviderVersionTooOld("codex", version)
+            ? `Codex ${version} is too old for SSHCode. Update it in Settings › Providers, or the way you installed it, then refresh.`
+            : `Codex is installed but did not start as expected: ${error.message}.`
+          : codexSettings.binaryPath === "codex"
+            ? `Codex is not installed on this computer; the ChatGPT app alone is not enough. Choose Continue with ChatGPT in Settings › Providers › Codex, or run \`${agentInstallCommand("codex", (yield* HostProcess.Platform) === "win32")}\` in a terminal here, then refresh. If it is installed somewhere unusual, set Settings › Providers › Codex › Binary path.`
+            : `Could not start Codex at \`${codexSettings.binaryPath}\`. Check Settings › Providers › Codex › Binary path.`,
       },
     });
   }
@@ -991,15 +1044,20 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
         status: "error",
         auth: { status: "unknown" },
         refreshing: true,
-        message: "Timed out while checking Codex app-server provider status.",
+        message: "Codex took too long to answer. SSHCode checks it again by itself.",
       },
     });
   }
 
+  const path = yield* Path.Path;
+  const home = yield* HostProcess.HomeDirectory;
+  const folder = codexSettings.homePath
+    ? expandHomePath(codexSettings.homePath, home)
+    : resolvedEnvironment.CODEX_HOME || path.join(home, ".codex");
   const snapshot = probeResult.success.value;
   const accountStatus = managedAuth
     ? { status: "ready" as const, auth: managedAuth, message: undefined }
-    : accountProbeStatus(snapshot);
+    : accountProbeStatus(snapshot, yield* codexSignInCommand(folder));
   const usageLimits =
     snapshot.account.account?.type === "apiKey"
       ? makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" })
@@ -1016,11 +1074,6 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
             checkedAt,
           });
 
-  const path = yield* Path.Path;
-  const home = yield* HostProcess.HomeDirectory;
-  const folder = codexSettings.homePath
-    ? expandHomePath(codexSettings.homePath, home)
-    : resolvedEnvironment.CODEX_HOME || path.join(home, ".codex");
   return buildServerProvider({
     presentation: CODEX_PRESENTATION,
     enabled: codexSettings.enabled,
@@ -1034,13 +1087,21 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     probe: {
       installed: true,
       version: snapshot.version ?? null,
-      status: snapshot.models === undefined ? "warning" : accountStatus.status,
+      status:
+        accountStatus.status === "ready" &&
+        (snapshot.models === undefined || snapshot.configProblem !== undefined)
+          ? "warning"
+          : accountStatus.status,
       auth: accountStatus.auth,
       ...(accountStatus.message
         ? { message: accountStatus.message }
-        : snapshot.models === undefined
-          ? { message: "Codex did not return its model catalog in time." }
-          : {}),
+        : snapshot.configProblem !== undefined
+          ? {
+              message: `Codex cannot read its settings and starts no chat until this is fixed: ${snapshot.configProblem}`,
+            }
+          : snapshot.models === undefined
+            ? { message: "Codex did not return its model catalog in time." }
+            : {}),
       ...(managedAuth ? {} : { usageLimits }),
     },
   });

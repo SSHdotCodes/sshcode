@@ -2,9 +2,11 @@ import type { EnvironmentId } from "@t3tools/contracts";
 import { ExternalLinkIcon } from "lucide-react";
 import { useState } from "react";
 
+import { requestConfirmDialog } from "../../confirmDialog";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { readGitHubSettings } from "@t3tools/client-runtime/source-control-clients";
 import { serverEnvironment } from "../../state/server";
+import { toastCommandFailure } from "../../state/commandFailureToast";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button, InlineButton } from "../ui/button";
 import { Input } from "../ui/input";
@@ -57,9 +59,18 @@ export function GitHubTokenSettings({
         setDraft("");
         onSaved();
       }
+      toastCommandFailure(result, "Could not save the GitHub token");
     } finally {
       setSaving(false);
     }
+  };
+
+  /** Nothing brings a saved token back, here or on GitHub. */
+  const remove = async (target: string) => {
+    const message = `Remove the saved token for ${target}?\nIt can't be shown or brought back.`;
+    const confirmed =
+      (await requestConfirmDialog(message, { variant: "destructive" })) ?? window.confirm(message);
+    if (confirmed) await save(target, "");
   };
 
   return (
@@ -125,7 +136,7 @@ export function GitHubTokenSettings({
                 size="xs"
                 variant="outline"
                 disabled={saving}
-                onClick={() => void save(normalizedHost, "")}
+                onClick={() => void remove(normalizedHost)}
               >
                 Remove
               </Button>

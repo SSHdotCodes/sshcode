@@ -61,6 +61,11 @@ describe("VcsProcess.run", () => {
       stderr: "fatal: Unable to create '/private/repo/index.lock': Permission denied",
       retryable: false,
     },
+    {
+      // Git's words where it keeps all branches in one database.
+      stderr: "fatal: update_ref failed for ref 'refs/t3/checkpoint': cannot lock references",
+      retryable: true,
+    },
     { stderr: 'error: open("/private/repo/file"): No such file or directory', retryable: true },
     {
       stderr: "fatal: unable to stat '/private/repo/file': No such file or directory",
@@ -336,7 +341,7 @@ describe("VcsProcess.run", () => {
         command: "node",
         argumentCount: 4,
         exitCode: 2,
-        detail: "Process exited with a non-zero status.",
+        detail: "It stopped with an error.",
         failureKind: "command-failed",
         stderrLength: secretStderr.length,
         stderrTruncated: false,

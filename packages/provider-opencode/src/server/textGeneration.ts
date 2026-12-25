@@ -168,7 +168,7 @@ export const makeOpenCodeTextGeneration = Effect.fn("makeOpenCodeTextGeneration"
     if (!parsedModel) {
       return yield* new TextGenerationError({
         operation: input.operation,
-        detail: "OpenCode model selection must use the 'provider/model' format.",
+        detail: "This OpenCode model has no provider in its name. Pick another one in Settings.",
       });
     }
 
@@ -286,7 +286,7 @@ export const makeOpenCodeTextGeneration = Effect.fn("makeOpenCodeTextGeneration"
           Effect.fail(
             new TextGenerationError({
               operation: cause.operation,
-              detail: "OpenCode session.create request failed.",
+              detail: "OpenCode did not answer. Try again.",
               cause,
             }),
           ),
@@ -294,7 +294,7 @@ export const makeOpenCodeTextGeneration = Effect.fn("makeOpenCodeTextGeneration"
           Effect.fail(
             new TextGenerationError({
               operation: cause.operation,
-              detail: "OpenCode session.create returned no session payload.",
+              detail: "OpenCode did not start correctly. Try again.",
               cause,
             }),
           ),
@@ -302,7 +302,7 @@ export const makeOpenCodeTextGeneration = Effect.fn("makeOpenCodeTextGeneration"
           Effect.fail(
             new TextGenerationError({
               operation: cause.operation,
-              detail: "OpenCode session.prompt request failed.",
+              detail: "OpenCode did not take the request. Try again.",
               cause,
             }),
           ),
@@ -318,7 +318,7 @@ export const makeOpenCodeTextGeneration = Effect.fn("makeOpenCodeTextGeneration"
           Effect.fail(
             new TextGenerationError({
               operation: cause.operation,
-              detail: "OpenCode returned empty output.",
+              detail: "OpenCode gave an empty answer. Try again.",
               cause,
             }),
           ),
@@ -345,7 +345,7 @@ export const makeOpenCodeTextGeneration = Effect.fn("makeOpenCodeTextGeneration"
           Effect.fail(
             new TextGenerationError({
               operation: input.operation,
-              detail: "OpenCode did not finish generating in time.",
+              detail: "OpenCode did not finish in time. Try again.",
             }),
           ),
       }),

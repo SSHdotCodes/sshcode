@@ -191,6 +191,8 @@ export function PreviewChromeRow({
                     setInputFocused(false);
                   }}
                   onKeyDown={(event) => {
+                    // Enter and Escape belong to an input method while it converts a word.
+                    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                     if (event.key === "Enter") submit(event);
                     if (event.key === "Escape") {
                       event.preventDefault();
@@ -198,6 +200,7 @@ export function PreviewChromeRow({
                       inputRef.current?.blur();
                     }
                   }}
+                  aria-label="Address"
                   placeholder="Search or enter URL"
                   spellCheck={false}
                   disabled={inputDisabled}

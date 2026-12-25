@@ -8,6 +8,7 @@ import type * as Effect from "effect/Effect";
 
 import type { DelegateTaskDetails } from "../mcp/delegateTaskDetails.ts";
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
+import { makeToolSwitch } from "../mcp/toolSwitch.ts";
 import type { WorkflowsService } from "./WorkflowsService.ts";
 
 /** Agent access follows the authoritative server setting and its change stream. */
@@ -16,14 +17,11 @@ export interface WorkflowsAgentAccess {
   readonly providers: Effect.Effect<ReadonlyArray<ServerProvider>>;
 }
 
-let enabled = false;
+const workflowsBeta = makeToolSwitch(false);
 let access: WorkflowsAgentAccess | null = null;
 
-export const workflowsBetaEnabled = () => enabled;
-
-export const setWorkflowsBetaEnabled = (value: boolean) => {
-  enabled = value;
-};
+export const workflowsBetaEnabled = workflowsBeta.isOn;
+export const setWorkflowsBetaEnabled = workflowsBeta.set;
 
 export const workflowsAgentAccess = () => access;
 

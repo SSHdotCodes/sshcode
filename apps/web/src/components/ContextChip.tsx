@@ -96,6 +96,8 @@ function ContextChip({ className, kind, state, render, ...props }: ContextChipPr
     className: cn(contextChipVariants({ kind, state }), className),
     "data-slot": "context-chip",
     "data-state": state,
+    // A plain span cannot carry a name; a chip that is a button or a link has its own role.
+    role: !render && props["aria-label"] ? "group" : undefined,
   };
   return useRender({
     defaultTagName: "span",

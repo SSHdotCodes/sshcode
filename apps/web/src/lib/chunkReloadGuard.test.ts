@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
   chunkLoadState,
@@ -143,5 +143,90 @@ describe("preloadChunk and trackRequiredChunkLoad", () => {
       chunkLoadState.chunkLoadFailed = false;
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("a chunk that fails in a window on screen", () => {
+  function openWindow({ answerMs = 0 } = {}) {
+    vi.useFakeTimers();
+    const reload = vi.fn();
+    const storage = createStorageStub();
+    const page = Object.assign(new EventTarget(), {
+      sessionStorage: storage,
+      location: { reload },
+    });
+    vi.stubGlobal("window", page);
+    chunkLoadState.reloadScheduled = false;
+    chunkLoadState.chunkLoadFailed = false;
+    chunkLoadState.rendered = true;
+    const server = { up: false };
+    const answers = async () => {
+      if (answerMs > 0) await new Promise((resolve) => setTimeout(resolve, answerMs));
+      return server.up;
+    };
+    handleChunkLoadErrors(answers);
+    const fail = (error: Error) =>
+      page.dispatchEvent(Object.assign(new Event("vite:preloadError"), { payload: error }));
+    return { answers, fail, reload, server, storage };
+  }
+  afterEach(() => {
+    chunkLoadState.rendered = false;
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+  const missing = () => new TypeError("Failed to fetch dynamically imported module: page.js");
+
+  it("keeps the window while the server is away and reloads once it answers", async () => {
+    const { fail, reload, server, storage } = openWindow();
+    fail(missing());
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(reload).not.toHaveBeenCalled();
+    // The router would otherwise reload on its own at once.
+    expect(storage.getItem(`tanstack_router_reload:${missing().message}`)).toBe("1");
+
+    server.up = true;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("reloads right away for a chunk a new version no longer has", async () => {
+    const { fail, reload, server } = openWindow();
+    server.up = true;
+    fail(missing());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks again for a part the user opened, without any reload", async () => {
+    const { answers, fail, reload, server } = openWindow();
+    const load = async () => {
+      if (server.up) return "panel";
+      const error = missing();
+      fail(error);
+      throw error;
+    };
+    const opened = trackRequiredChunkLoad(load, answers);
+    await vi.advanceTimersByTimeAsync(10_000);
+    server.up = true;
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(opened).resolves.toBe("panel");
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("still reloads for a page that failed at the same moment as such a part", async () => {
+    const { answers, fail, reload, server } = openWindow({ answerMs: 50 });
+    const load = async () => {
+      if (server.up) return "panel";
+      const error = missing();
+      fail(error);
+      throw error;
+    };
+    void trackRequiredChunkLoad(load, answers);
+    fail(missing());
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(reload).not.toHaveBeenCalled();
+    server.up = true;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 });

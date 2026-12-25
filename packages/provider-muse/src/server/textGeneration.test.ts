@@ -146,6 +146,16 @@ it.layer(NodeServices.layer)("Muse text generation", (it) => {
     }),
   );
 
+  it.effect("names a chat whose first message was cut through an emoji", () =>
+    Effect.gen(function* () {
+      const test = fixture(finish('{"title":"Fix login form"}'));
+      const service = yield* test.make;
+      yield* service.generateThreadTitle({ ...titleInput, message: "Fix it \ud83d" });
+      const sent = JSON.stringify(vi.mocked(test.host.connection.command).mock.calls);
+      expect(sent).toContain("Fix it \uFFFD");
+    }),
+  );
+
   it.effect("uses low effort by default and normalizes stale efforts against the model", () =>
     Effect.gen(function* () {
       for (const { saved, variants, expected } of [
@@ -208,7 +218,7 @@ it.layer(NodeServices.layer)("Muse text generation", (it) => {
       const service = yield* test.make;
       expect(yield* service.generateThreadTitle(titleInput).pipe(Effect.flip)).toMatchObject({
         _tag: "TextGenerationError",
-        detail: "Muse returned invalid structured output.",
+        detail: "Muse Code's answer could not be used. Try again.",
       });
       expect(test.host.close).toHaveBeenCalledOnce();
     }),

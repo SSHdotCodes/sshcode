@@ -108,6 +108,47 @@ describe("Claude CLI Remote Control boundary", () => {
     ).toEqual({ type: "item", item: { id: "msg_1", role: "assistant", text: "hello world" } });
   });
 
+  it("keeps every text of a message that arrives as one frame per content block", () => {
+    const decoder = new RcEventDecoder();
+    const block = (uuid: string, content: unknown) =>
+      decoder.decode(
+        frame({ type: "assistant", uuid, message: { id: "msg_1", content: [content] } }),
+      );
+    block("a", { type: "text", text: "I check the logs." });
+    block("b", { type: "tool_use", id: "toolu_1", name: "Bash", input: {} });
+    const whole = {
+      type: "item",
+      item: { id: "msg_1", role: "assistant", text: "I check the logs.\n\nThen the config." },
+    };
+    expect(block("c", { type: "text", text: "Then the config." })).toEqual([whole]);
+    // A frame that comes again adds nothing.
+    expect(block("c", { type: "text", text: "Then the config." })).toEqual([whole]);
+    expect(
+      decoder.decode(
+        frame({
+          type: "assistant",
+          uuid: "d",
+          message: { id: "msg_2", content: [{ type: "text", text: "Done." }] },
+        }),
+      ),
+    ).toEqual([{ type: "item", item: { id: "msg_2", role: "assistant", text: "Done." } }]);
+  });
+
+  it("keeps a turn working while Claude names its steps, and an idle CLI idle", () => {
+    const status = (decoder: RcEventDecoder, value: string | null) =>
+      decoder.decode(frame({ type: "system", subtype: "status", status: value }));
+    const working = [{ type: "status", phase: "connected", working: true }];
+    const idle = [{ type: "status", phase: "connected", working: false }];
+    const running = new RcEventDecoder(true);
+    // Each model request, a compaction in the middle of the turn, its end, a new permission mode.
+    for (const value of ["requesting", "compacting", null, "requesting", null])
+      expect(status(running, value)).toEqual(working);
+    expect(running.decode(frame({ type: "result", subtype: "success" }))).toEqual(idle);
+    const waiting = new RcEventDecoder();
+    expect(status(waiting, "compacting")).toEqual(working);
+    expect(status(waiting, null)).toEqual(idle);
+  });
+
   it("joins each tool result to its call, keeping labels small", () => {
     const decoder = new RcEventDecoder();
     const [call] = decoder.decode(

@@ -13,6 +13,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { mergeUsage } from "@t3tools/shared/usageMerge";
 import {
   EnvironmentId,
+  MODELSCOPE_QWEN_INSTANCE_ID,
   USAGE_CONTRACT_VERSION,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -28,6 +29,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as FileSystem from "effect/FileSystem";
 import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
@@ -676,6 +678,102 @@ describe("UsageService", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("asks for prices once a minute while they cannot be reached, not on every read", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-08-02T00:00:00Z"));
+      const { transcript, settings, home } = yield* setup;
+      yield* Effect.promise(() =>
+        NodeFSP.writeFile(transcript, claudeLine(1, 5, "claude-new-model")),
+      );
+      let requests = 0;
+      let online = true;
+      const serviceLayer = layerService({ prefix: "usage-offline-prices", home, settings });
+      const service = yield* UsageService.make.pipe(
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Effect.sync(() => {
+              requests += 1;
+              return HttpClientResponse.fromWeb(
+                request,
+                online
+                  ? Response.json({
+                      "claude-fable-5": { input_cost_per_token: 1e-5, output_cost_per_token: 5e-5 },
+                    })
+                  : new Response("", { status: 503 }),
+              );
+            }),
+          ),
+        ),
+        Effect.provide(serviceLayer),
+      );
+      yield* service.readSummary(WINDOW);
+      assert.strictEqual(requests, 1);
+
+      // A day later, without internet. Each try can take ten seconds, and reads wait in line for it.
+      online = false;
+      yield* TestClock.adjust(Duration.hours(25));
+      const offline = yield* service.readSummary(WINDOW);
+      assert.strictEqual(offline.pricing.status, "cached");
+      yield* service.readSummary(NARROW_WINDOW);
+      yield* service.readThreadRecords;
+      assert.strictEqual(requests, 2);
+
+      // The user's own refresh asks at once, and a later read finds the prices again.
+      assert.strictEqual((yield* service.refreshRates).status, "cached");
+      assert.strictEqual(requests, 3);
+      online = true;
+      yield* TestClock.adjust(Duration.minutes(2));
+      assert.strictEqual((yield* service.readSummary(WINDOW)).pricing.status, "fresh");
+      assert.strictEqual(requests, 4);
+    }).pipe(Effect.scoped),
+  );
+
+  it.live.each([{ saved: true }, { saved: false }])(
+    "a reading from memory does not wait for prices that hang (saved prices: $saved)",
+    ({ saved }) =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+        yield* Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          if (saved) {
+            yield* Effect.promise(async () => {
+              await NodeFSP.mkdir(config.stateDir, { recursive: true });
+              await NodeFSP.writeFile(
+                NodePath.join(config.stateDir, "usage-model-rates.json"),
+                JSON.stringify({
+                  fetchedAtMs: 1,
+                  document: {
+                    "claude-fable-5": { input_cost_per_token: 1e-5, output_cost_per_token: 5e-5 },
+                  },
+                }),
+              );
+            });
+          }
+          const asked = yield* Deferred.make<void>();
+          const service = yield* UsageService.make.pipe(
+            Effect.provideService(
+              HttpClient.HttpClient,
+              HttpClient.make(() =>
+                Effect.andThen(Deferred.succeed(asked, undefined), Effect.never),
+              ),
+            ),
+          );
+          const page = yield* service.readSummary(WINDOW).pipe(Effect.forkScoped);
+          yield* Deferred.await(asked);
+          const reading = yield* service
+            .readContributors({
+              instanceIds: [ProviderInstanceId.make("claudeAgent")],
+              since: null,
+            })
+            .pipe(Effect.timeoutOption("3 seconds"));
+          assert.isTrue(Option.isSome(reading));
+          yield* Fiber.interrupt(page);
+        }).pipe(Effect.provide(layerService({ prefix: "usage-hanging-prices", home, settings })));
+      }).pipe(Effect.scoped),
+  );
+
   it.live("includes keep-warm tokens under a distinct source across scans and restarts", () =>
     Effect.gen(function* () {
       const { home, settings } = yield* setup;
@@ -857,6 +955,53 @@ describe("UsageService", () => {
           ),
         );
       }).pipe(Effect.scoped),
+  );
+  it.live("counts the built-in ModelScope agent, which settings do not list", () =>
+    Effect.gen(function* () {
+      const { home, settings } = yield* setup;
+      yield* Effect.gen(function* () {
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const service = yield* UsageService.make;
+        const before = yield* service.readSummary(WINDOW);
+        assert.isUndefined(
+          before.sources.find((source) => source.instanceId === MODELSCOPE_QWEN_INSTANCE_ID),
+        );
+        const file = NodePath.join(
+          stateDir,
+          "qwen-modelscope/projects/project/chats/session.jsonl",
+        );
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(NodePath.dirname(file), { recursive: true });
+          await NodeFSP.writeFile(
+            file,
+            encodeUnknownJsonString({
+              type: "assistant",
+              uuid: "modelscope-request",
+              sessionId: "modelscope-session",
+              timestamp: "2026-08-01T10:00:00Z",
+              model: "Qwen-Ambassador/Qwen4-Max",
+              usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10 },
+            }) + "\n",
+          );
+        });
+        const summary = yield* (yield* UsageService.make).readSummary(WINDOW);
+        assert.deepStrictEqual(
+          summary.sources
+            .filter((source) => source.fingerprint.provider === "qwen-code")
+            .map((source) => [source.instanceId, source.displayName, source.distinctSessions]),
+          [[MODELSCOPE_QWEN_INSTANCE_ID, "Qwen Code · ModelScope", 1]],
+        );
+        assert.strictEqual(
+          summary.buckets
+            .filter((bucket) => bucket.provider === "qwen-code")
+            .reduce((sum, bucket) => sum + totalTokens(bucket.totals), 0),
+          110,
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(layerService({ prefix: "usage-modelscope", home, settings })),
+      );
+    }).pipe(Effect.scoped),
   );
   it.live(
     "reads Pi per-model usage and auxiliary costs once across forks and repeated entries",
@@ -2377,7 +2522,7 @@ describe("UsageService", () => {
 
         yield* Effect.gen(function* () {
           const { stateDir } = yield* ServerConfig.ServerConfig;
-          const cachePath = NodePath.join(stateDir, "usage-scan-cache-v7.json");
+          const cachePath = NodePath.join(stateDir, "usage-scan-cache-v8.json");
           const legacyPath = NodePath.join(stateDir, "usage-scan-cache.json");
           const first = yield* UsageService.make;
           yield* first.readSummary(WINDOW);
@@ -3335,7 +3480,7 @@ const persistedCodexFiles = (codexHome: string) =>
     return yield* Effect.promise(async () => {
       const home = await NodeFSP.realpath(codexHome);
       const document = decodeUnknownJsonString(
-        await NodeFSP.readFile(NodePath.join(stateDir, "usage-scan-cache-v7.json"), "utf8"),
+        await NodeFSP.readFile(NodePath.join(stateDir, "usage-scan-cache-v8.json"), "utf8"),
       ) as { files: Record<string, { p: string; gl: number }> };
       return Object.fromEntries(
         Object.entries(document.files)
@@ -3764,6 +3909,237 @@ describe("UsageService idle corpus release", () => {
           Effect.provide(layerService({ prefix: "usage-thread-changed-test", home, settings })),
         );
       }).pipe(Effect.scoped),
+  );
+
+  it.live("readContributors prices a finished turn's cache writes as the Usage page does", () =>
+    Effect.gen(function* () {
+      const { home, settings: baseSettings } = yield* setup;
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const isoAt = (offsetMs: number) => DateTime.formatIso(DateTime.makeUnsafe(nowMs + offsetMs));
+      const since = isoAt(-3_600_000);
+      const settings = {
+        ...baseSettings,
+        usagePriceOverrides: {
+          "custom-claude-model": {
+            inputCostPerMillionTokens: 10,
+            outputCostPerMillionTokens: 20,
+            cacheReadCostPerMillionTokens: 1,
+            cacheWriteCostPerMillionTokens: 40,
+          },
+        },
+      };
+      yield* Effect.gen(function* () {
+        const service = yield* UsageService.make;
+        const sql = yield* SqlClient.SqlClient;
+        const run = encodeUnknownJsonString({
+          modelSelection: { instanceId: "claudeAgent", model: "custom-claude-model" },
+        });
+        const turn = encodeUnknownJsonString({
+          turnTokenUsage: {
+            usageStatus: "complete",
+            inputTokens: 700_000,
+            cachedInputTokens: 500_000,
+            cacheCreationTokens: 100_000,
+            outputTokens: 50_000,
+          },
+        });
+        yield* sql`INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, provider_instance_id, runtime_mode, interaction_mode, created_at, updated_at, deleted_at, payload_json)
+          VALUES ('chat-1','project','Chat 1','claudeAgent','claudeAgent','full-access','default',${since},${since},NULL,'{}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_provider_threads
+          (provider_thread_id,thread_id,provider,driver,provider_instance_id,status,updated_at,payload_json)
+          VALUES ('pt-1','chat-1','claudeAgent','claudeAgent','claudeAgent','ready',${since},'{"nativeThreadRef":{"nativeId":"sess-1"}}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id,thread_id,ordinal,provider,provider_thread_id,status,provider_instance_id,requested_at,completed_at,payload_json)
+          VALUES ('r-1','chat-1',1,'claudeAgent','pt-1','completed','claudeAgent',${since},${isoAt(-60_000)},${run})`;
+        yield* sql`INSERT INTO orchestration_v2_projection_run_attempts
+          (attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,provider_instance_id,status,payload_json)
+          VALUES ('a-1','chat-1','r-1',1,'root','claudeAgent','pt-1','claudeAgent','completed','{}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_provider_turns
+          (provider_turn_id,thread_id,provider_thread_id,node_id,run_attempt_id,ordinal,status,started_at,completed_at,payload_json)
+          VALUES ('t-1','chat-1','pt-1','node','a-1',1,'completed',${isoAt(-3_000_000)},${isoAt(-60_000)},${turn})`;
+        const result = yield* service.readContributors({
+          instanceIds: [ProviderInstanceId.make("claudeAgent")],
+          since,
+        });
+        assert.strictEqual(result.totalTokens, 750_000);
+        // 100k fresh at $10, 500k cached at $1, 100k written at $40 and 50k out at $20 a million.
+        assert.closeTo(result.work?.total.costUsd ?? -1, 1 + 0.5 + 4 + 1, 1e-6);
+      }).pipe(
+        Effect.provide(layerService({ prefix: "usage-contrib-cache-write", home, settings })),
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.live("readContributors prices a finished turn at the speed its run asked for", () =>
+    Effect.gen(function* () {
+      const { home, settings } = yield* setup;
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const isoAt = (minutes: number) =>
+        DateTime.formatIso(DateTime.makeUnsafe(nowMs + minutes * 60_000));
+      const ratesDocument = {
+        "gpt-test": {
+          input_cost_per_token: 1e-6,
+          output_cost_per_token: 1e-6,
+          input_cost_per_token_priority: 2e-6,
+          output_cost_per_token_priority: 2e-6,
+        },
+      };
+      yield* Effect.gen(function* () {
+        const service = yield* UsageService.make;
+        yield* service.readSummary(WINDOW);
+        const sql = yield* SqlClient.SqlClient;
+        const turn = encodeUnknownJsonString({
+          turnTokenUsage: { usageStatus: "complete", inputTokens: 1_000_000, outputTokens: 0 },
+        });
+        for (const [id, options] of Object.entries({
+          standard: undefined,
+          fast: [{ id: "serviceTier", value: "fast" }],
+          toggle: [{ id: "fastMode", value: true }],
+          off: [{ id: "fastMode", value: false }],
+        })) {
+          const run = encodeUnknownJsonString({
+            modelSelection: { instanceId: "codex", model: "gpt-test", options },
+          });
+          yield* sql`INSERT INTO orchestration_v2_projection_threads
+            (thread_id, project_id, title, default_provider, provider_instance_id, runtime_mode, interaction_mode, created_at, updated_at, deleted_at, payload_json)
+            VALUES (${id},'project',${id},'codex','codex','full-access','default',${isoAt(-60)},${isoAt(-60)},NULL,'{}')`;
+          yield* sql`INSERT INTO orchestration_v2_projection_provider_threads
+            (provider_thread_id,thread_id,provider,driver,provider_instance_id,status,updated_at,payload_json)
+            VALUES (${id},${id},'codex','codex','codex','ready',${isoAt(-60)},'{}')`;
+          yield* sql`INSERT INTO orchestration_v2_projection_runs
+            (run_id,thread_id,ordinal,provider,provider_thread_id,status,provider_instance_id,requested_at,completed_at,payload_json)
+            VALUES (${id},${id},1,'codex',${id},'completed','codex',${isoAt(-55)},${isoAt(-45)},${run})`;
+          yield* sql`INSERT INTO orchestration_v2_projection_run_attempts
+            (attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,provider_instance_id,status,payload_json)
+            VALUES (${id},${id},${id},1,'root','codex',${id},'codex','completed','{}')`;
+          yield* sql`INSERT INTO orchestration_v2_projection_provider_turns
+            (provider_turn_id,thread_id,provider_thread_id,node_id,run_attempt_id,ordinal,status,started_at,completed_at,payload_json)
+            VALUES (${id},${id},${id},'node',${id},1,'completed',${isoAt(-55)},${isoAt(-45)},${turn})`;
+        }
+        const result = yield* service.readContributors({
+          instanceIds: [ProviderInstanceId.make("codex")],
+          since: isoAt(-60),
+        });
+        assert.deepEqual(
+          Object.fromEntries(
+            (result.work?.items ?? []).map((item) => [item.title, item.costUsd?.toFixed(6)]),
+          ),
+          { standard: "1.000000", fast: "2.000000", toggle: "2.000000", off: "1.000000" },
+        );
+      }).pipe(
+        Effect.provide(
+          layerService({ prefix: "usage-contrib-speed", home, settings, ratesDocument }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.live("readContributors counts Claude's own subagents, at their own model's price", () =>
+    Effect.gen(function* () {
+      const { home, settings: baseSettings } = yield* setup;
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const isoAt = (minutes: number) =>
+        DateTime.formatIso(DateTime.makeUnsafe(nowMs + minutes * 60_000));
+      const price = (perMillion: number) => ({
+        inputCostPerMillionTokens: perMillion,
+        outputCostPerMillionTokens: perMillion,
+      });
+      const settings = {
+        ...baseSettings,
+        usagePriceOverrides: { "lead-model": price(10), "sub-model": price(1) },
+      };
+      const claudeDir = NodePath.join(home, "claude", "projects", "proj");
+      const reply = (id: number, model: string, tokens: number, minutes: number) =>
+        encodeUnknownJsonString({
+          type: "assistant",
+          requestId: `req_${id}`,
+          sessionId: "sess-1",
+          message: { id: `msg_${id}`, model, usage: { input_tokens: tokens, output_tokens: 0 } },
+          timestamp: isoAt(minutes),
+        }) + "\n";
+      yield* Effect.promise(async () => {
+        await NodeFSP.mkdir(NodePath.join(claudeDir, "sess-1", "subagents"), { recursive: true });
+        await NodeFSP.writeFile(
+          NodePath.join(claudeDir, "sess-1.jsonl"),
+          reply(1, "lead-model", 100_000, -50) + reply(2, "lead-model", 10_000, -10),
+        );
+        // One reply while the turn ran, one after it had ended.
+        await NodeFSP.writeFile(
+          NodePath.join(claudeDir, "sess-1", "subagents", "agent-1.jsonl"),
+          reply(3, "sub-model", 200_000, -48) + reply(4, "sub-model", 300_000, -30),
+        );
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* UsageService.make;
+        yield* service.readSummary({
+          sinceDay: UsageDay.make(isoAt(-60).slice(0, 10)),
+          untilDay: UsageDay.make(isoAt(0).slice(0, 10)),
+          timeZone: "UTC",
+        });
+        const sql = yield* SqlClient.SqlClient;
+        const run = encodeUnknownJsonString({
+          modelSelection: { instanceId: "claudeAgent", model: "lead-model" },
+        });
+        const turn = (inputTokens: number, hasSubagents: boolean) =>
+          encodeUnknownJsonString({
+            turnTokenUsage: {
+              usageScope: "main_agent",
+              usageStatus: "complete",
+              inputTokens,
+              outputTokens: 0,
+              hasSubagents,
+            },
+          });
+        yield* sql`INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, provider_instance_id, runtime_mode, interaction_mode, created_at, updated_at, deleted_at, payload_json)
+          VALUES ('chat-1','project','Chat 1','claudeAgent','claudeAgent','full-access','default',${isoAt(-60)},${isoAt(-60)},NULL,'{}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_provider_threads
+          (provider_thread_id,thread_id,provider,driver,provider_instance_id,status,updated_at,payload_json)
+          VALUES ('pt-1','chat-1','claudeAgent','claudeAgent','claudeAgent','ready',${isoAt(-60)},'{"nativeThreadRef":{"nativeId":"sess-1"}}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id,thread_id,ordinal,provider,provider_thread_id,status,provider_instance_id,requested_at,completed_at,payload_json)
+          VALUES ('r-1','chat-1',1,'claudeAgent','pt-1','completed','claudeAgent',${isoAt(-55)},${isoAt(-5)},${run})`;
+        yield* sql`INSERT INTO orchestration_v2_projection_run_attempts
+          (attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,provider_instance_id,status,payload_json)
+          VALUES ('a-1','chat-1','r-1',1,'root','claudeAgent','pt-1','claudeAgent','completed','{}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_provider_turns
+          (provider_turn_id,thread_id,provider_thread_id,node_id,run_attempt_id,ordinal,status,started_at,completed_at,payload_json)
+          VALUES ('t-1','chat-1','pt-1','node','a-1',1,'completed',${isoAt(-55)},${isoAt(-45)},${turn(100_000, true)}),
+                 ('t-2','chat-1','pt-1','node','a-1',2,'completed',${isoAt(-15)},${isoAt(-5)},${turn(10_000, false)})`;
+        const result = yield* service.readContributors({
+          instanceIds: [ProviderInstanceId.make("claudeAgent")],
+          since: isoAt(-60),
+        });
+        assert.strictEqual(result.incompleteTurns, 0);
+        assert.strictEqual(result.totalTokens, 610_000);
+        assert.closeTo(result.work?.total.costUsd ?? -1, 1.1 + 0.5, 1e-6);
+        // A limit for the subagents' model alone counts them too, though the chat is on another.
+        const limit = yield* service.readContributors({
+          instanceIds: [ProviderInstanceId.make("claudeAgent")],
+          since: isoAt(-60),
+          modelIds: ["sub-model"],
+        });
+        assert.strictEqual(limit.totalTokens, 500_000);
+        assert.deepEqual(
+          limit.work?.items.map(({ title, tokens, costUsd }) => [title, tokens, costUsd]),
+          [["Chat 1", 500_000, 0.5]],
+        );
+        // Chats that never used such a model are not reported as missing.
+        const unused = yield* service.readContributors({
+          instanceIds: [ProviderInstanceId.make("claudeAgent")],
+          since: isoAt(-60),
+          modelIds: ["third-model"],
+        });
+        assert.deepEqual(
+          [unused.totalTokens, unused.incompleteTurns, unused.work?.items.length],
+          [0, 0, 0],
+        );
+        yield* service.awaitPersisted;
+      }).pipe(
+        Effect.provide(layerService({ prefix: "usage-contrib-own-subagents", home, settings })),
+      );
+    }).pipe(Effect.scoped),
   );
 
   it.live(

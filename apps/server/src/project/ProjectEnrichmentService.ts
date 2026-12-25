@@ -59,6 +59,10 @@ export class ProjectEnrichmentService extends Context.Service<
     readonly request: (workspaceRoot: string) => Effect.Effect<void>;
     /** Read immediately available metadata and schedule anything missing. */
     readonly getAvailable: (workspaceRoot: string) => Effect.Effect<ProjectEnrichment>;
+    /** The repository identity, waiting where the last answer expired or none was read yet. */
+    readonly awaitRepositoryIdentity: (
+      workspaceRoot: string,
+    ) => Effect.Effect<RepositoryIdentity | null>;
     /** Invalidate workspace-derived metadata. */
     readonly invalidate: (workspaceRoots: Iterable<string>) => Effect.Effect<void>;
     /** Subscribe to ephemeral completion notifications. */
@@ -283,6 +287,15 @@ export const make = Effect.fn("ProjectEnrichmentService.make")(function* (
     },
   );
 
+  // Requested first, so a worker shares the lookup and tells the subscribers its answer.
+  const awaitRepositoryIdentity: ProjectEnrichmentService["Service"]["awaitRepositoryIdentity"] = (
+    workspaceRoot,
+  ) =>
+    request(workspaceRoot).pipe(
+      Effect.andThen(Cache.get(repositoryIdentityCache, workspaceRoot)),
+      Effect.map((resolved) => availableValue(Option.some(resolved))),
+    );
+
   const invalidate: ProjectEnrichmentService["Service"]["invalidate"] = Effect.fn(
     "ProjectEnrichmentService.invalidate",
   )(function* (workspaceRoots) {
@@ -304,6 +317,7 @@ export const make = Effect.fn("ProjectEnrichmentService.make")(function* (
     peek,
     request,
     getAvailable,
+    awaitRepositoryIdentity,
     invalidate,
     subscribeChanges: PubSub.subscribe(changes),
   });

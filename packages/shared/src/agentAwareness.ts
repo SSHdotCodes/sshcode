@@ -1,4 +1,8 @@
-import { isHelperThreadId } from "@t3tools/contracts";
+import {
+  isHelperThreadId,
+  isProviderNativeSubagentThread,
+  SECRET_REQUEST_TURN_ITEM_ID_PREFIX,
+} from "@t3tools/contracts";
 import type {
   EnvironmentId,
   OrchestrationV2ThreadShell,
@@ -52,6 +56,7 @@ export interface ProjectThreadAwarenessV2Input {
     | "modelSelection"
     | "pendingBackgroundTasks"
     | "pendingRuntimeRequest"
+    | "providerRetryAt"
     | "status"
     | "title"
     | "updatedAt"
@@ -114,7 +119,8 @@ function resolveThreadAwarenessPhaseV2(
         ? "running"
         : "completed";
     case "failed":
-      return "failed";
+      // The chat goes on by itself in a moment: only the last try's failure is one.
+      return thread.providerRetryAt === undefined ? "failed" : "running";
     case "queued":
       return backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []) ? "running" : null;
     case "idle":
@@ -142,4 +148,45 @@ function headlineForPhase(phase: AgentAwarenessPhase): string {
     case "stale":
       return "Update delayed";
   }
+}
+
+// An async question outlives the subagent's run, but once that run ends the
+// parent is no longer waiting on the answer, so it stops counting as input.
+// The activity run stays set when a follow-up is queued behind a blocked run;
+// older servers omit it, so fall back to the latest run's status.
+const isChildRunLive = (
+  thread: Pick<OrchestrationV2ThreadShell, "activityRunStatus" | "status">,
+) =>
+  thread.activityRunStatus !== undefined
+    ? thread.activityRunStatus !== null
+    : thread.status === "preparing" ||
+      thread.status === "starting" ||
+      thread.status === "running" ||
+      thread.status === "waiting";
+
+/**
+ * Who a subagent's live run waits on, for every place that says so. An approval or
+ * a key is the user's to give. A delegated subagent's question (forked from a
+ * workflow node, or running on another computer) goes to its lead, which answers
+ * it or asks the user itself. Provider-native subagents ask on their parent.
+ */
+export function subagentWaitsOn(
+  thread: OrchestrationV2ThreadShell,
+): "approval" | "user_input" | "lead" | null {
+  const request = thread.pendingRuntimeRequest;
+  if (
+    request == null ||
+    request.kind === "auth_refresh" ||
+    thread.lineage.relationshipToParent !== "subagent" ||
+    isProviderNativeSubagentThread(thread) ||
+    !isChildRunLive(thread)
+  ) {
+    return null;
+  }
+  if (request.kind !== "user_input") return "approval";
+  const delegated =
+    thread.forkedFrom?.type === "node" || thread.lineage.parentEnvironmentId !== undefined;
+  return delegated && !request.id.startsWith(SECRET_REQUEST_TURN_ITEM_ID_PREFIX)
+    ? "lead"
+    : "user_input";
 }

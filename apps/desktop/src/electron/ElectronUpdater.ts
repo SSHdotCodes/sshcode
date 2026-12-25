@@ -21,8 +21,7 @@ export class ElectronUpdaterCheckForUpdatesError extends Schema.TaggedError<Elec
 ) {
   override get message(): string {
     return (
-      this.reason ??
-      `Electron updater failed to check for updates on channel ${this.channel ?? "default"}.`
+      this.reason ?? "SSHCode could not look for updates. Check the connection, then try again."
     );
   }
 }
@@ -38,8 +37,7 @@ export class ElectronUpdaterDownloadUpdateError extends Schema.TaggedError<Elect
 ) {
   override get message(): string {
     return (
-      this.reason ??
-      `Electron updater failed to download the update on channel ${this.channel ?? "default"}.`
+      this.reason ?? "The update could not be downloaded. Check the connection, then try again."
     );
   }
 }
@@ -56,10 +54,7 @@ export class ElectronUpdaterQuitAndInstallError extends Schema.TaggedError<Elect
   },
 ) {
   override get message(): string {
-    return (
-      this.reason ??
-      `Electron updater failed to quit and install the update on channel ${this.channel ?? "default"} (silent: ${this.isSilent}, force run after: ${this.isForceRunAfter}).`
-    );
+    return this.reason ?? "The update could not be installed. Try again.";
   }
 }
 

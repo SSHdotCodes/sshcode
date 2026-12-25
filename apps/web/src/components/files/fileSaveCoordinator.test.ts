@@ -45,6 +45,37 @@ describe("FileSaveCoordinator", () => {
     expect(onPendingChange.mock.calls).toEqual([[true], [true], [false]]);
   });
 
+  it("saves at once when the window is about to go, and ends when the last edit is saved", async () => {
+    vi.useFakeTimers();
+    const writes = [deferred(), deferred()];
+    const persist = vi.fn((_contents: string) => writes[persist.mock.calls.length - 1]!.promise);
+    const coordinator = new FileSaveCoordinator({
+      debounceMs: 500,
+      persist,
+      onPendingChange: () => {},
+      onConfirmed: () => {},
+    });
+    await coordinator.flush();
+    expect(persist).not.toHaveBeenCalled();
+
+    coordinator.change("first");
+    let ended = false;
+    const flushed = coordinator.flush().then(() => (ended = true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(persist.mock.calls).toEqual([["first"]]);
+
+    // Typed while the first save is still on its way.
+    coordinator.change("second");
+    writes[0]!.resolve(AsyncResult.success(undefined));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(persist.mock.calls).toEqual([["first"], ["second"]]);
+    expect(ended).toBe(false);
+    writes[1]!.resolve(AsyncResult.success(undefined));
+    await flushed;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(persist).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps pending state until an edit made during a write is also saved", async () => {
     vi.useFakeTimers();
     const firstWrite = deferred();

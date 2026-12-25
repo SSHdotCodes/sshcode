@@ -14,6 +14,7 @@ import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { waitForProject } from "~/state/entities";
 import { projectEnvironment } from "~/state/projects";
 import { sourceControlEnvironment } from "~/state/sourceControl";
+import { sendOnceWithinMinutes } from "~/state/sendOnce";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useNewThreadHandler } from "./useHandleNewThread";
 
@@ -83,10 +84,11 @@ export function useNewProject() {
       readonly name: string;
       readonly publishTo: NewProjectPublishTarget | null;
     }): Promise<boolean> => {
-      const result = await createNew({
-        environmentId: input.environmentId,
-        input: { name: input.name },
-      });
+      const { environmentId, name } = input;
+      const result = await sendOnceWithinMinutes(
+        ["new project", environmentId, name],
+        (clientRequestId) => createNew({ environmentId, input: { name, clientRequestId } }),
+      );
       if (result._tag === "Failure") {
         if (!isAtomCommandInterrupted(result)) {
           toastManager.add(
@@ -128,7 +130,7 @@ export function useNewProject() {
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: "Failed to open project",
+            title: "Could not open project",
             description: `${errorMessage(error)} It will appear in the sidebar once this client catches up.`,
           }),
         );
@@ -139,7 +141,7 @@ export function useNewProject() {
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: "Failed to open project",
+            title: "Could not open project",
             description: errorMessage(error),
           }),
         );

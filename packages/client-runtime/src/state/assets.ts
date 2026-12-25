@@ -286,6 +286,7 @@ export function createAssetEnvironmentAtoms<R, E>(
     // reconnect requests new links for an hour of offscreen media.
     revalidateOnRemount: true,
     refreshIntervalMs: ASSET_URL_REFRESH_INTERVAL_MS,
+    refreshWhileHidden: true,
     refreshTrigger: ({ input }) =>
       input.resource._tag === "media-file" ? localMediaEnvironment : undefined,
   });

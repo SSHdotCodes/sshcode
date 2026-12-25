@@ -10,12 +10,15 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { delegatedTaskHandle } from "@t3tools/shared/delegatedTaskHandle";
+import { shownRunStatus } from "@t3tools/shared/orchestrationV2ThreadError";
 import { sessionBoxActivity } from "@t3tools/shared/sessionBoxes";
 import * as DateTime from "effect/DateTime";
 
 import { failureWords, type NeedsYouRow } from "./needsYou.ts";
+import { displayThreadTitle } from "./privacy.ts";
 import { sessionBoxStepText } from "./state/sessionBoxes.ts";
 import { formatLocalClockTime } from "@t3tools/shared/liveProgress";
+import { linksAsWords } from "@t3tools/shared/messagePreview";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 
 export {
@@ -35,8 +38,7 @@ export { formatLocalClockTime as formatOverviewTime } from "@t3tools/shared/live
 
 /** The summary as one plain line for small places: link titles stay, markup and breaks go. */
 export function overviewSummaryPlainText(markdown: string): string {
-  return markdown
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+  return linksAsWords(markdown)
     .replace(/^\s{0,3}(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>\s?)/gm, "")
     .replace(/(\*\*|__|`)/g, "")
     .replace(/\s+/g, " ")
@@ -83,7 +85,7 @@ export function compactOverviewDigest(
     for (const { shell, at, detail } of rows) {
       if (seen.has(shell.id)) continue;
       seen.add(shell.id);
-      const title = clip(shell.title, 80);
+      const title = clip(displayThreadTitle(shell.title), 80);
       const eta =
         state === "Working" &&
         shell.liveProgress?.etaAt !== undefined &&
@@ -112,7 +114,7 @@ export function hasActiveRun(shell: OrchestrationV2ThreadShell): boolean {
     shell.activeRunId !== null ||
     isLiveSubagentShell({
       activityRunStatus: shell.activityRunStatus,
-      status: shell.status,
+      status: shownRunStatus(shell),
       pendingRuntimeRequest: null,
       pendingBackgroundTasks: [],
     })

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useInsertionEffect, useMemo, useRef, useState } from "react";
 
 import { environmentFetch, isEncryptedEnvironmentUrl } from "~/lib/environmentFetch";
 
@@ -10,6 +10,23 @@ async function readObjectUrl(source: string, signal: AbortSignal, mimeType?: str
   return URL.createObjectURL(mimeType ? bytes.slice(0, bytes.size, mimeType) : bytes);
 }
 
+/**
+ * Keeps what was downloaded for `request` until that changes or the component goes away. A chat
+ * that is only hidden keeps it: React ends ordinary effects then, but not this one.
+ */
+function useOwnedObjectUrls(request: unknown) {
+  const owned = useRef<{ request: unknown; urls: Set<string>; complete: boolean } | null>(null);
+  useInsertionEffect(() => {
+    const urls = new Set<string>();
+    owned.current = { request, urls, complete: false };
+    return () => {
+      for (const url of urls) URL.revokeObjectURL(url);
+      owned.current = null;
+    };
+  }, [request]);
+  return owned;
+}
+
 /** Lets native media elements and sandboxed frames display bytes read over the session. */
 export function useEnvironmentObjectUrl(source: string | null, mimeType?: string) {
   const encrypted = source !== null && isEncryptedEnvironmentUrl(source);
@@ -19,20 +36,21 @@ export function useEnvironmentObjectUrl(source: string | null, mimeType?: string
     url: string | null;
     error: Error | null;
   } | null>(null);
+  const owned = useOwnedObjectUrls(request);
 
   useEffect(() => {
     const { source, encrypted, mimeType } = request;
-    if (!encrypted || source === null) return;
+    if (!encrypted || source === null || owned.current?.complete) return;
     const controller = new AbortController();
-    let objectUrl: string | null = null;
     void readObjectUrl(source, controller.signal, mimeType).then(
       (url) => {
         if (url === null) return;
-        if (controller.signal.aborted) {
+        if (controller.signal.aborted || owned.current?.request !== request) {
           URL.revokeObjectURL(url);
           return;
         }
-        objectUrl = url;
+        owned.current.urls.add(url);
+        owned.current.complete = true;
         setResult({ request, url: url + new URL(source).hash, error: null });
       },
       (cause: unknown) => {
@@ -42,11 +60,8 @@ export function useEnvironmentObjectUrl(source: string | null, mimeType?: string
         }
       },
     );
-    return () => {
-      controller.abort();
-      if (objectUrl !== null) URL.revokeObjectURL(objectUrl);
-    };
-  }, [request]);
+    return () => controller.abort();
+  }, [request, owned]);
 
   if (!encrypted) return { url: source, error: null, encrypted };
   const current = result?.request === request ? result : null;
@@ -66,29 +81,29 @@ export function useEnvironmentObjectUrls(
     sources: ReadonlyArray<string | null>;
     urls: ReadonlyArray<string | null>;
   } | null>(null);
+  const owned = useOwnedObjectUrls(sources);
   useEffect(() => {
-    if (!encrypted) return;
+    if (!encrypted || owned.current?.complete) return;
     const controller = new AbortController();
-    const owned = new Set<string>();
     const load = async (source: string | null) => {
       if (source === null || !isEncryptedEnvironmentUrl(source)) return null;
       const url = await readObjectUrl(source, controller.signal).catch(() => null);
       if (url === null) return null;
-      if (controller.signal.aborted) {
+      if (controller.signal.aborted || owned.current?.request !== sources) {
         URL.revokeObjectURL(url);
         return null;
       }
-      owned.add(url);
+      owned.current.urls.add(url);
       return url;
     };
     void Promise.all(sources.map(load)).then((urls) => {
-      if (!controller.signal.aborted) setResult({ sources, urls });
+      if (controller.signal.aborted || owned.current?.request !== sources) return;
+      // One that failed is tried again on the next return to the chat.
+      owned.current.complete = urls.every((url, index) => url !== null || sources[index] === null);
+      setResult({ sources, urls });
     });
-    return () => {
-      controller.abort();
-      for (const url of owned) URL.revokeObjectURL(url);
-    };
-  }, [encrypted, sources]);
+    return () => controller.abort();
+  }, [encrypted, sources, owned]);
   if (!encrypted) return sources;
   return result?.sources === sources ? result.urls : unavailable;
 }

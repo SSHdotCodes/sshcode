@@ -54,10 +54,15 @@ const make = Effect.gen(function* () {
     get: (key) =>
       findGuide(key).pipe(
         Effect.map(Option.map((row) => row.guide)),
-        Effect.mapError((cause) =>
-          Schema.isSchemaError(cause)
-            ? PersistenceDecodeError.fromSchemaError("PullRequestReviewGuide", cause)
-            : new PersistenceSqlError({ operation: "getPullRequestReviewGuide", cause }),
+        // A guide can be made again, and making one reads this first.
+        Effect.catchTags({
+          SchemaError: (cause) =>
+            Effect.logWarning("A stored review guide cannot be read and counts as none", {
+              cause,
+            }).pipe(Effect.as(Option.none<PullRequestReviewGuide>())),
+        }),
+        Effect.mapError(
+          (cause) => new PersistenceSqlError({ operation: "getPullRequestReviewGuide", cause }),
         ),
       ),
     put: (key, guide) =>

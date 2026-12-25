@@ -15,7 +15,7 @@ const NodeRuntimeFeature = Schema.Literals([
 ]);
 
 export const nodeRuntimeUnavailableMessage = (feature: typeof NodeRuntimeFeature.Type): string =>
-  `${feature} requires Node.js. Install Node.js and make sure node is on PATH, then retry.`;
+  `${feature} requires Node.js. Install Node.js and make sure node is on PATH, then try again.`;
 
 export class NodeRuntimeUnavailableError extends Schema.TaggedError<NodeRuntimeUnavailableError>()(
   "NodeRuntimeUnavailableError",

@@ -93,8 +93,12 @@ vi.mock("../state/entities", () => ({
 vi.mock("../rightPanelStore", () => ({
   useRightPanelStore: { getState: () => ({ openFile: state.openFile }) },
 }));
+const LOCAL = { mode: "local-exec" };
+const NO_EDITORS: ReadonlyArray<string> = [];
 vi.mock("../remoteOpen", () => ({
   useRemoteOpenResolution: () => ({ state: { mode: "local-exec" }, isResolved: true }),
+  useRemoteOpenState: () => LOCAL,
+  useRemoteCapableEditors: () => NO_EDITORS,
 }));
 vi.mock("../hooks/useLocalStorage", () => ({
   useLocalStorage: () => ["vscode", vi.fn()],
@@ -204,7 +208,7 @@ it("removes host actions after revocation while keeping file preview and copying
   state.choose.mockResolvedValue("copy-full");
   await openContextMenu();
   expect(offeredActions()).toEqual(["copy-relative", "copy-full"]);
-  expect(state.copy).toHaveBeenCalledWith("/work/docs/readme.md");
+  expect(state.copy).toHaveBeenCalledWith("/work/docs/readme.md", "path");
   await act(async () => anchor().props.onClick(menuEvent()));
   expect(state.openFile).toHaveBeenCalledWith(threadRef, "docs/readme.md", undefined);
   expect(state.openEditor).not.toHaveBeenCalled();
@@ -241,7 +245,7 @@ it("says once that a file could not open, whether the editor fails or throws", a
   expect(state.toast).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({
       type: "error",
-      title: "Unable to open file",
+      title: "Could not open file",
       description: "Editor exited",
     }),
   );
@@ -250,7 +254,7 @@ it("says once that a file could not open, whether the editor fails or throws", a
   await openContextMenu();
   expect(state.toast).toHaveBeenCalledTimes(2);
   expect(state.toast).toHaveBeenLastCalledWith(
-    expect.objectContaining({ title: "Unable to open file", description: "Bridge closed" }),
+    expect.objectContaining({ title: "Could not open file", description: "Bridge closed" }),
   );
 });
 

@@ -10,11 +10,16 @@ import * as Clock from "effect/Clock";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Schedule from "effect/Schedule";
 
+import { agentInstallCommand } from "@t3tools/shared/agentInstallCommands";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createModelCapabilities, reportedContextWindow } from "@t3tools/shared/model";
+import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import {
   buildServerProvider,
@@ -72,6 +77,8 @@ function formatOpenCodeProbeError(input: {
   readonly isExternalServer: boolean;
   readonly phase: "version" | "inventory";
   readonly serverUrl: string;
+  readonly binaryPath: string;
+  readonly platform: NodeJS.Platform;
 }): { readonly installed: boolean; readonly message: string } {
   const detail = normalizedErrorMessage(input.cause);
   const lower = detail?.toLowerCase() ?? "";
@@ -85,7 +92,8 @@ function formatOpenCodeProbeError(input: {
     ) {
       return {
         installed: true,
-        message: "OpenCode server rejected authentication. Check the server URL and password.",
+        message:
+          "The OpenCode server did not accept the password. Check the server address and password.",
       };
     }
 
@@ -96,47 +104,58 @@ function formatOpenCodeProbeError(input: {
       lower.includes("networkerror") ||
       lower.includes("timed out") ||
       lower.includes("timeout") ||
+      lower.includes("took too long") ||
       lower.includes("socket hang up")
     ) {
       return {
         installed: true,
-        message: `Couldn't reach the configured OpenCode server at ${input.serverUrl}. Check that the server is running and the URL is correct.`,
+        message: `The OpenCode server did not answer at ${input.serverUrl}. Check that it is running and that the address is right.`,
       };
     }
 
     return {
       installed: true,
-      message: detail ?? "Failed to connect to the configured OpenCode server.",
+      message:
+        detail ?? "SSHCode could not connect to the OpenCode server. Check that it is running.",
     };
   }
 
-  if (lower.includes("enoent") || lower.includes("notfound")) {
+  // Once OpenCode said its version it is installed. What it prints afterwards can name any missing
+  // file of its own: a plugin, a config, a model.
+  if (input.phase === "version" && (lower.includes("enoent") || lower.includes("notfound"))) {
     return {
       installed: false,
-      message: "OpenCode CLI (`opencode`) is not installed or not on PATH.",
+      message:
+        input.binaryPath === "opencode"
+          ? `OpenCode is not installed on this computer. In a terminal here, run \`${agentInstallCommand("opencode", input.platform === "win32")}\`, then refresh.`
+          : `Could not find OpenCode at \`${input.binaryPath}\`. Check its binary path in Settings › Providers.`,
     };
   }
 
-  if (lower.includes("quarantine")) {
+  const mac = input.platform === "darwin";
+  if (mac && lower.includes("quarantine")) {
     return {
       installed: true,
       message:
-        "macOS is blocking the OpenCode binary (quarantine). Run `xattr -d com.apple.quarantine $(which opencode)` to fix this.",
+        "macOS does not let OpenCode start (quarantine). Run `xattr -d com.apple.quarantine $(which opencode)` to fix this.",
     };
   }
 
-  if (lower.includes("invalid code signature") || lower.includes("corrupted")) {
+  if (mac && (lower.includes("invalid code signature") || lower.includes("corrupted"))) {
     return {
       installed: true,
       message:
-        "macOS killed the OpenCode process due to an invalid code signature. The binary may be corrupted — try reinstalling OpenCode.",
+        "macOS stopped OpenCode because its signature is not valid. The program may be damaged, so install OpenCode again.",
     };
   }
+
+  // Its own sentence already says what failed.
+  if (detail?.startsWith("OpenCode ")) return { installed: true, message: detail };
 
   const failureLabel =
     input.phase === "inventory"
-      ? "Failed to load OpenCode provider inventory"
-      : "Failed to execute OpenCode CLI health check";
+      ? "OpenCode's models could not be loaded"
+      : "OpenCode could not be started";
   return {
     installed: true,
     message: detail ? `${failureLabel}: ${detail}` : `${failureLabel}.`,
@@ -390,7 +409,7 @@ export const makePendingOpenCodeProvider = (
         version: null,
         status: "warning",
         auth: { status: "unknown" },
-        message: "OpenCode provider status has not been checked in this session yet.",
+        message: "OpenCode has not been checked yet.",
       },
     });
   });
@@ -639,11 +658,12 @@ export function openCode2SkillsToServerProviderSkills(
   return skills
     .map((skill) => {
       const description = trimOptional(skill.description);
+      const displayName = trimOptional(skill.name);
       return {
         name: skill.id,
         path: skill.path,
         enabled: true,
-        ...(skill.name === skill.id ? {} : { displayName: skill.name }),
+        ...(displayName === undefined || displayName === skill.id ? {} : { displayName }),
         ...(description ? { description, shortDescription: description } : {}),
       };
     })
@@ -744,7 +764,8 @@ const checkOpenCode2 = Effect.fn("checkOpenCode2")(function* (
         const subProvider = subProviderLabelFor(model);
         return {
           slug: `${model.providerID}/${model.id}`,
-          name: model.name,
+          // One blank name would keep the whole account from every window and phone.
+          name: nonEmptyTrimmed(model.name) ?? model.id,
           ...(subProvider ? { subProvider } : {}),
           isCustom: false,
           capabilities: openCode2ModelCapabilities(model),
@@ -782,6 +803,33 @@ const checkOpenCode2 = Effect.fn("checkOpenCode2")(function* (
   });
 });
 
+const decodeConfigFile = Schema.decodeUnknownEffect(fromLenientJson(Schema.Unknown));
+
+/**
+ * OpenCode 2 starts without a word when a settings file of its own is no valid JSON, and the
+ * models and servers in it are simply missing. 1.x refuses to start and says so itself.
+ */
+export const nameBrokenOpenCodeConfig = Effect.fn("nameBrokenOpenCodeConfig")(function* (
+  provider: ServerProviderDraft,
+  files: ReadonlyArray<string>,
+) {
+  if (provider.status !== "ready" && provider.status !== "warning") return provider;
+  const fileSystem = yield* FileSystem.FileSystem;
+  for (const file of files) {
+    const text = yield* fileSystem.readFileString(file).pipe(Effect.orElseSucceed(() => ""));
+    if (text.trim() === "") continue;
+    // OpenCode fills these in before it reads the file, also outside quotes.
+    const filled = text.replace(/^\uFEFF/, "").replace(/\{(?:env|file):[^{}\n]*\}/g, "0");
+    if (Exit.isSuccess(yield* Effect.exit(decodeConfigFile(filled)))) continue;
+    return {
+      ...provider,
+      status: "warning" as const,
+      message: `OpenCode ignores ${file} because it is not valid JSON. Fix the file, then check again.`,
+    };
+  }
+  return provider;
+});
+
 /**
  * `probeRuntime` is the driver's memoized version probe: `opencode --version` for a local binary,
  * the version endpoints for a configured server. The status check refreshes it, so an in-place
@@ -803,6 +851,7 @@ export const checkOpenCodeProviderStatus = Effect.fn("checkOpenCodeProviderStatu
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   const customModels = openCodeSettings.customModels;
   const isExternalServer = openCodeSettings.serverUrl.trim().length > 0;
+  const platform = yield* HostProcess.Platform;
 
   const fallback = (
     cause: unknown,
@@ -815,6 +864,8 @@ export const checkOpenCodeProviderStatus = Effect.fn("checkOpenCodeProviderStatu
       isExternalServer,
       phase,
       serverUrl: openCodeSettings.serverUrl,
+      binaryPath: openCodeSettings.binaryPath,
+      platform,
     });
     return buildServerProvider({
       presentation: OPENCODE_PRESENTATION,
@@ -826,6 +877,11 @@ export const checkOpenCodeProviderStatus = Effect.fn("checkOpenCodeProviderStatu
         version,
         status: "error",
         auth: { status: "unknown" },
+        // A busy computer, not a broken program: asked again soon, and an account that worked
+        // with this version stays usable meanwhile.
+        ...(!isExternalServer && normalizedErrorMessage(cause)?.includes("took too long")
+          ? { refreshing: true }
+          : {}),
         message: failure.message,
       },
     });

@@ -38,6 +38,7 @@ const state = vi.hoisted(() => ({
   sessions: new Map<EnvironmentId, Atom.Writable<SessionResult>>(),
   providers: new Map<EnvironmentId, Atom.Writable<ReadonlyArray<ServerProvider>>>(),
   configs: new Map<EnvironmentId, Atom.Atom<SetupConfig>>(),
+  access: "owner" as "owner" | "not-owner",
   open: vi.fn<(request: Request<TerminalOpenInput>) => Promise<CommandResult>>(),
   write: vi.fn<(request: Request<TerminalWriteInput>) => Promise<CommandResult>>(),
   close: vi.fn<(request: Request<TerminalCloseInput>) => Promise<CommandResult>>(),
@@ -49,10 +50,12 @@ const state = vi.hoisted(() => ({
   done: vi.fn(),
 }));
 
+vi.mock("~/hooks/usePrivacyMode", () => import("~/test/namesShown"));
 vi.mock("../../connection/runtime", () => ({ connectionAtomRuntime: undefined }));
 vi.mock("@t3tools/client-runtime/state/session", () => ({
   createEnvironmentSessionAtoms: () => ({
     sessionStateAtom: (id: EnvironmentId) => state.sessions.get(id)!,
+    ownerAccessAtom: () => Atom.make(() => state.access),
   }),
 }));
 vi.mock("../../rpc/atomRegistry", () => ({
@@ -115,7 +118,7 @@ vi.mock("../../env", () => ({ isElectron: false }));
 vi.mock("../../providerInstances", () => ({ resolveDefaultProviderModelSelection: vi.fn() }));
 vi.mock("../settings/ChatGptWelcomeCoordinator", () => ({ ChatGptWelcomeCoordinator: () => null }));
 vi.mock("../settings/CodexSetupSection", () => ({
-  CodexSetupSection: () => null,
+  CodexSetupSection: () => <span>In-app ChatGPT sign-in</span>,
   AddManagedCodexAccountDialog: () => null,
 }));
 vi.mock("../settings/providerDriverMeta", () => ({
@@ -282,6 +285,7 @@ beforeEach(() => {
   state.open.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.write.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.close.mockReset().mockResolvedValue(AsyncResult.success(undefined));
+  state.access = "owner";
   state.refresh.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.pair.mockReset().mockResolvedValue(AsyncResult.success(remoteId));
   state.complete.mockReset().mockResolvedValue(undefined);
@@ -384,13 +388,110 @@ describe("welcome agent terminal setup", () => {
     expect(text(renderer!.root)).toContain("Review the command, then press Enter to run it.");
   });
 
+  it("notices an install while its terminal is open and offers the sign-in that comes next", async () => {
+    vi.useFakeTimers();
+    try {
+      await enterRemoteAgents();
+      await click("Install");
+      expect(button("Install").props.disabled).toBe(true);
+      state.refresh.mockClear();
+      await act(async () => void vi.advanceTimersByTime(5_000));
+      expect(state.refresh).toHaveBeenCalledExactlyOnceWith({
+        environmentId: remoteId,
+        input: { instanceId: missingClaude.instanceId },
+      });
+
+      const signedOut = {
+        ...missingClaude,
+        installed: true,
+        auth: { status: "unauthenticated" as const },
+      };
+      await act(async () => state.registry!.set(state.providers.get(remoteId)!, [signedOut]));
+      expect(text(renderer!.root)).toContain("Installed. Choose Sign in above.");
+      state.write.mockClear();
+      await click("Sign in");
+      expect(state.write.mock.calls[0]![0].input.data).toBe("claude auth login");
+      expect(text(renderer!.root)).toContain("Review the command, then press Enter to run it.");
+
+      const ready = {
+        ...signedOut,
+        status: "ready" as const,
+        auth: { status: "authenticated" as const },
+      };
+      await act(async () => state.registry!.set(state.providers.get(remoteId)!, [ready]));
+      expect(text(renderer!.root)).toContain("Signed in and ready to code.");
+      state.refresh.mockClear();
+      await act(async () => void vi.advanceTimersByTime(60_000));
+      expect(state.refresh).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("lets a second account sign in while the first one's terminal is open", async () => {
+    const second: ServerProvider = {
+      ...signedOutCodex,
+      instanceId: ProviderInstanceId.make("codex-private"),
+    };
+    const config = state.registry!.get(state.configs.get(remoteId)!);
+    const instances = config.settings.providerInstances;
+    state.configs.set(
+      remoteId,
+      Atom.make<SetupConfig>({
+        ...config,
+        settings: {
+          ...config.settings,
+          providerInstances: {
+            ...instances,
+            [second.instanceId]: instances[signedOutCodex.instanceId]!,
+          },
+        },
+      }),
+    );
+    state.registry!.set(state.providers.get(remoteId)!, [missingClaude, signedOutCodex, second]);
+    await enterRemoteAgents();
+    const signIns = () =>
+      renderer!.root.findAllByType("button").filter((node) => text(node) === "Sign in");
+    expect(signIns()).toHaveLength(2);
+    await act(async () => signIns()[0]!.props.onClick());
+    expect(signIns().map((node) => node.props.disabled)).toEqual([true, false]);
+    await act(async () => signIns()[1]!.props.onClick());
+    expect(state.open.mock.calls.map(([request]) => request.input.providerInstanceId)).toEqual([
+      signedOutCodex.instanceId,
+      second.instanceId,
+    ]);
+    expect(signIns().map((node) => node.props.disabled)).toEqual([false, true]);
+  });
+
+  it("signs in to Codex through the terminal where the in-app ChatGPT sign-in is refused", async () => {
+    // A fresh install has not chosen how Codex is set up.
+    state.configs.set(
+      remoteId,
+      Atom.make<SetupConfig>({
+        cwd: "/fixtures/paired-remote",
+        settings: DEFAULT_SERVER_SETTINGS,
+        environment: { platform: { os: "darwin" } },
+        keybindings: DEFAULT_RESOLVED_KEYBINDINGS,
+      }),
+    );
+    await enterRemoteAgents();
+    expect(text(renderer!.root)).toContain("In-app ChatGPT sign-in");
+    await act(async () => renderer!.unmount());
+
+    state.access = "not-owner";
+    await enterRemoteAgents();
+    expect(text(renderer!.root)).not.toContain("In-app ChatGPT sign-in");
+    await click("Sign in");
+    expect(state.write.mock.calls[0]![0].input.data).toBe("codex login");
+  });
+
   it("checks access when a queued retry starts and recovers after regrant", async () => {
     state.open.mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Could not open"))));
     await enterRemoteAgents();
     await click("Install");
     const closing = deferred<CommandResult>();
     state.close.mockReturnValueOnce(closing.promise);
-    await click("Retry");
+    await click("Try again");
     expect(state.close).toHaveBeenCalledOnce();
     expect(state.open).toHaveBeenCalledOnce();
     await act(async () => {
@@ -398,10 +499,10 @@ describe("welcome agent terminal setup", () => {
       closing.resolve(AsyncResult.success(undefined));
     });
     expect(state.open).toHaveBeenCalledOnce();
-    expect(button("Retry").props.disabled).toBe(true);
+    expect(button("Try again").props.disabled).toBe(true);
     expect(state.write).not.toHaveBeenCalled();
     await act(async () => setAccess(remoteId, true));
-    await click("Retry");
+    await click("Try again");
     expect(state.open).toHaveBeenCalledTimes(2);
     expect(state.write).toHaveBeenCalledOnce();
     expect(hasViewport()).toBe(true);

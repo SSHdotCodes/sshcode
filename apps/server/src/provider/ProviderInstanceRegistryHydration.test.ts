@@ -8,12 +8,24 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  type ProviderInstanceConfigMap,
   type ServerSettings,
+  ServerSettingsError,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
+import { it as effectIt } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as PubSub from "effect/PubSub";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+import * as Settings from "../serverSettings.ts";
+import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 
 import {
   deriveProviderInstanceConfigMap,
+  layerSettingsWatcher,
   modelScopeBuiltInInstances,
 } from "./ProviderInstanceRegistryHydration.ts";
 
@@ -127,6 +139,90 @@ describe("deriveProviderInstanceConfigMap", () => {
       enabled: true,
     });
   });
+});
+
+const settingsWatcher = Effect.fnUntraced(function* (settingsWereRead: boolean) {
+  const changes = yield* PubSub.unbounded<ServerSettings>();
+  const world = {
+    settings: DEFAULT_SERVER_SETTINGS as ServerSettings,
+    unreadable: 0,
+    reads: 0,
+    applied: [] as ReadonlyArray<string>[],
+    logs: [] as string[],
+  };
+  const logger = Logger.make(({ message }) => {
+    world.logs.push(JSON.stringify(message));
+  });
+  yield* Layer.build(
+    layerSettingsWatcher({}, settingsWereRead).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator, {
+            reconcile: (map: ProviderInstanceConfigMap) =>
+              Effect.sync(() => void world.applied.push(Object.keys(map))),
+            patch: () => Effect.void,
+          }),
+          Layer.mock(Settings.ServerSettingsService)({
+            subscribeChanges: PubSub.subscribe(changes).pipe(Effect.map(Stream.fromSubscription)),
+            withSettingsSnapshot: (use) =>
+              Effect.gen(function* () {
+                world.reads++;
+                if (world.unreadable === 0) return yield* use(world.settings);
+                world.unreadable--;
+                return yield* new ServerSettingsError({
+                  settingsPath: "/state/settings.json",
+                  operation: "read-secret",
+                  environmentVariable: "SOME_API_KEY",
+                  cause: new Error("sk-secret-text"),
+                });
+              }),
+          }),
+          Logger.layer([logger]),
+        ),
+      ),
+    ),
+  );
+  const save = (settings: ServerSettings) =>
+    Effect.suspend(() => {
+      world.settings = settings;
+      return PubSub.publish(changes, settings);
+    });
+  return { world, save };
+});
+
+describe("provider settings that can't be read for a moment", () => {
+  const work = settingsWith({
+    providerInstances: { [instanceId]: { driver: ProviderDriverKind.make("codex") } },
+  });
+  const instances = Object.keys(deriveProviderInstanceConfigMap(work));
+
+  effectIt.effect("applies the change once its saved key can be read again", () =>
+    Effect.gen(function* () {
+      const { world, save } = yield* settingsWatcher(true);
+      world.unreadable = 3;
+      yield* save(work);
+      yield* TestClock.adjust("1 second");
+      expect(world.applied).toEqual([]);
+      yield* TestClock.adjust("10 seconds");
+      expect(world.applied).toEqual([instances]);
+      // Read once more, it is not read again.
+      yield* TestClock.adjust("10 minutes");
+      expect(world.reads).toBe(4);
+      expect(world.logs.join("\n")).toContain("read-secret");
+      expect(world.logs.join("\n")).not.toContain("sk-secret");
+    }),
+  );
+
+  effectIt.effect(
+    "fills a registry that started empty because the settings could not be read",
+    () =>
+      Effect.gen(function* () {
+        const { world } = yield* settingsWatcher(false);
+        world.settings = work;
+        yield* TestClock.adjust("2 seconds");
+        expect(world.applied).toEqual([instances]);
+      }),
+  );
 });
 
 describe("modelScopeBuiltInInstances", () => {

@@ -7,6 +7,7 @@ const state = vi.hoisted(() => ({
   status: "success" as PullRequestCheck["status"],
   extraStatus: null as PullRequestCheck["status"] | null,
   perform: vi.fn(),
+  runner: vi.fn(),
 }));
 
 vi.mock("~/state/entities", () => ({ useServerConfig: () => null }));
@@ -21,6 +22,7 @@ vi.mock("~/state/query", () => ({
       isDraft: false,
       mergeability: "mergeable",
       headBranch: "feature",
+      headSha: "abc123",
       baseBranch: "main",
       changedFiles: 1,
       additions: 1,
@@ -41,7 +43,10 @@ vi.mock("~/state/query", () => ({
   }),
 }));
 vi.mock("../pullRequest/usePullRequestActions", () => ({
-  usePullRequestActionRunner: () => ({ actionPending: false, perform: state.perform }),
+  usePullRequestActionRunner: (options: unknown) => {
+    state.runner(options);
+    return { actionPending: false, perform: state.perform };
+  },
   usePullRequestHandoffs: () => ({ handoff: null, startHandoff: vi.fn() }),
 }));
 vi.mock("../ui/popover", () => ({
@@ -118,6 +123,8 @@ it("requires a new merge click after passing checks become pending and pass agai
   clickMerge();
   expect(dialogs()).toHaveLength(1);
   expect(state.perform).not.toHaveBeenCalled();
+  // The merge it confirms is of the commit whose checks it shows.
+  expect(state.runner).toHaveBeenLastCalledWith(expect.objectContaining({ headSha: "abc123" }));
 });
 
 it.each<[PullRequestCheck["status"], PullRequestCheck["status"], string]>([

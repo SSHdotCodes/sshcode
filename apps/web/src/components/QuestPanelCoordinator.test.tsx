@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
+import { __setClientSettingsForTests } from "../hooks/useSettings";
 import { makeThreadFixture } from "../test-fixtures";
 import { useQuestComposer } from "../questBridge";
 import { QuestPanelCoordinator } from "./QuestPanelCoordinator";
@@ -31,6 +33,7 @@ let root: ReturnType<typeof createRoot>;
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.useFakeTimers();
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   state.pathname = "/overview";
   state.threadRef = null;
   state.threads = [makeThreadFixture({ runtime: null })];
@@ -150,6 +153,29 @@ it("intercepts chat anchors only with the bridge present", async () => {
   );
   delete window.SSHCodeQuest;
   expect(click()).toBe(true);
+});
+
+it("names no chat in a Quest panel while names are hidden", async () => {
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: true });
+  sessionStorage.setItem("sshcodeFeed", "1");
+  const thread = { ...state.threads[0]!, title: "Quarterly layoffs" };
+  state.threads = [thread];
+  await act(async () => root.render(<QuestPanelCoordinator />));
+  await act(async () => vi.advanceTimersByTime(300));
+  state.threadRef = { environmentId: thread.environmentId, threadId: thread.id };
+  await act(async () => root.render(<QuestPanelCoordinator />));
+  const link = document.createElement("a");
+  link.href = `/${thread.environmentId}/${thread.id}`;
+  container.append(link);
+  link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+
+  const { postThreads, panelState, openThread } = window.SSHCodeQuest!;
+  const sent = [postThreads, panelState, openThread].map(
+    (method) => vi.mocked(method).mock.calls[0]![0],
+  );
+  // All three name the chat the way the sidebar does.
+  for (const payload of sent) expect(payload).toMatch(/"title":"Chat [0-9a-z]{7}"/);
+  expect(sent.join()).not.toContain("layoffs");
 });
 
 it("composer listeners read current actions and unregister on unmount", async () => {

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "@effect/vitest";
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
@@ -14,7 +14,94 @@ import {
   selectIncomingShareAttachmentsForServer,
 } from "./incoming-share-model";
 
+const createImage = vi.hoisted(() => vi.fn());
+vi.mock("../../lib/composerImages", () => ({ createComposerImageAttachment: createImage }));
+
+/** One picture shared from another app, as expo-sharing describes it. */
+function sharedPicture(name: string, mimeType: string, contentSize: number) {
+  const payload: SharePayload = { shareType: "image", value: `file:///shared/${name}`, mimeType };
+  const resolved: ResolvedSharePayload = {
+    ...payload,
+    contentUri: payload.value,
+    contentType: "image",
+    contentMimeType: mimeType,
+    contentSize,
+    originalName: name,
+  };
+  return { payloads: [payload], resolvedPayloads: [resolved] };
+}
+
 describe("incoming native shares", () => {
+  beforeEach(() => {
+    createImage.mockReset();
+    createImage.mockRejectedValue(new Error("No native renderer."));
+  });
+
+  it.each([
+    ["IMG_1.HEIC", "image/heic", 2_000_000],
+    ["48-megapixels.jpg", "image/jpeg", PROVIDER_SEND_TURN_MAX_IMAGE_BYTES + 1],
+  ])("sends %s as the picture a model can take", async (name, mimeType, contentSize) => {
+    createImage.mockResolvedValue({
+      id: "attachment-id",
+      type: "image",
+      name: "photo.jpg",
+      mimeType: "image/jpeg",
+      sizeBytes: 3,
+      dataUrl: "data:image/jpeg;base64,YWJj",
+      previewUri: "file:///cache/rendered.jpg",
+    });
+    const removeOwnedFile = vi.fn(() => Promise.resolve());
+
+    const result = await buildIncomingShareDraft({
+      id: "share-photo",
+      createdAt: "2026-07-15T10:00:00.000Z",
+      ...sharedPicture(name, mimeType, contentSize),
+      fileReader: { readBase64: async () => "unused", removeOwnedFile },
+    });
+
+    expect(createImage).toHaveBeenCalledWith({ uri: `file:///shared/${name}`, name, mimeType });
+    expect(result.warnings).toEqual([]);
+    expect(result.attachments).toEqual([
+      expect.objectContaining({
+        id: "share-photo-image-0",
+        type: "image",
+        mimeType: "image/jpeg",
+        previewUri: "data:image/jpeg;base64,YWJj",
+      }),
+    ]);
+    expect(removeOwnedFile).toHaveBeenCalledWith(`file:///shared/${name}`);
+  });
+
+  it.each([
+    ["diagram.svg", "image/svg+xml"],
+    ["scan.tiff", "image/tiff"],
+    ["undecodable.heic", "image/heic"],
+  ])("sends %s as a file instead of dropping it", async (name, mimeType) => {
+    const result = await buildIncomingShareDraft({
+      id: "share-file",
+      createdAt: "2026-07-15T10:00:00.000Z",
+      ...sharedPicture(name, mimeType, 42),
+      fileReader: {
+        readBase64: async () => "unused",
+        removeOwnedFile: async () => {},
+        persistFile: async () => `file:///documents/${name}`,
+        readSize: async () => 42,
+      },
+    });
+
+    expect(result.warnings).toEqual([]);
+    expect(result.attachments).toEqual([
+      {
+        id: "share-file-file-0",
+        type: "file",
+        name,
+        mimeType,
+        sizeBytes: 42,
+        fileUri: `file:///documents/${name}`,
+      },
+    ]);
+  });
+
   it("converts shared text, URLs, and images into a durable composer draft", async () => {
     const image: SharePayload = {
       shareType: "image",

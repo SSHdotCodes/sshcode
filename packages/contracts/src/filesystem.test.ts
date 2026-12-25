@@ -24,7 +24,9 @@ describe("FilesystemBrowseError", () => {
       cause,
     });
 
-    expect(error.message).toBe("Failed to browse filesystem path './src/mai' from '/workspace'.");
+    expect(error.message).toBe(
+      "The folder /workspace/src could not be opened. Check that it is there and that SSHCode is allowed to read it.",
+    );
     expect(error.message).not.toContain(cause.message);
     expect(error.cause).toBe(cause);
   });

@@ -93,6 +93,15 @@ describe("confirmOverviewAction", () => {
     });
   });
 
+  it("stops a failed turn that is about to be tried again", () => {
+    const stop = { ...base, action: "stop", runId } as const;
+    const failed = { ...v2ThreadShell, status: "failed", latestRunId: runId } as const;
+    expect(
+      overviewActionCommand(stop, { ...failed, providerRetryAt: "2026-12-07T03:05:00Z" }, true),
+    ).toMatchObject({ type: "stop", input: { runId } });
+    expect(overviewActionCommand(stop, failed, true)).toBeNull();
+  });
+
   it("retries the offered failure with the existing Continue command", async () => {
     const retry = { ...base, action: "retry", runId } as const;
     const failed = { ...v2ThreadShell, status: "failed", latestRunId: runId } as const;

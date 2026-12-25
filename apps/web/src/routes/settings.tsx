@@ -5,6 +5,7 @@ import { Button } from "../components/ui/button";
 import { useSettingsRestore } from "../components/settings/SettingsPanels";
 
 import { SettingsBreadcrumb } from "../components/settings/SettingsBreadcrumb";
+import { PanelLoading } from "../components/ui/panel-loading";
 import { SidebarInset } from "../components/ui/sidebar";
 import { useNavigateToMainApp } from "../components/sidebar/mainAppLocation";
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
@@ -14,6 +15,7 @@ import {
   SettingsScopeProvider,
   useSettingsScope,
 } from "../components/settings/SettingsScopeContext";
+import { useAllEnvironmentShellsBootstrapped } from "../state/entities";
 import { useEnvironments } from "../state/environments";
 import { SettingsScopeNotice } from "../components/settings/SettingsScopeNotice";
 import { SETTINGS_DEVICE_ONLY_PATHS } from "../components/settings/SettingsScopeSentence";
@@ -47,6 +49,7 @@ function RestoreDeviceDefaultsButton({ onRestored }: { onRestored: () => void })
 function SettingsScopeBoundary({ pathname, children }: { pathname: string; children: ReactNode }) {
   const { scope, connectedEnvironments } = useSettingsScope();
   const { environments } = useEnvironments();
+  const chatsLoaded = useAllEnvironmentShellsBootstrapped();
   const hash = useLocation({ select: (location) => location.hash });
   const searchTarget = getSettingsSearchTargetScope(hash);
   const autoSettlementAvailability = searchTarget?.requiresThreadAutoSettlement
@@ -92,6 +95,17 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
   if (SETTINGS_DEVICE_ONLY_PATHS.has(pathname) || pathname === "/settings/projects") {
     return children;
   }
+  // Computers and their projects arrive after the page: until then a missing one may still come.
+  const arriving =
+    scope.kind === "unavailable"
+      ? !chatsLoaded
+      : scope.kind === "environment" &&
+        connectedEnvironments.length === 0 &&
+        environments.some(
+          ({ environmentId, connection }) =>
+            environmentId === scope.environmentId && connection.phase === "connecting",
+        );
+  if (arriving) return <PanelLoading label="Loading settings…" toolbar={false} />;
   // Keep the scope sentence on screen so the selection can be changed back.
   if (scope.kind === "unavailable")
     return (

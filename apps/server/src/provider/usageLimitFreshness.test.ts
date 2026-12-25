@@ -1,9 +1,18 @@
-import type { ServerProviderUsageLimits } from "@t3tools/contracts";
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+  type ServerProviderUsageLimits,
+} from "@t3tools/contracts";
 import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { usageReadingWhileRefreshing, withLastUsageReading } from "./usageLimitFreshness.ts";
+import {
+  usageReadingWhileRefreshing,
+  withLastUsageReading,
+  withoutOldVerdicts,
+} from "./usageLimitFreshness.ts";
 
 const HOUR = 3_600_000;
 const BASE = Date.parse("2026-11-20T22:23:25.000Z");
@@ -136,5 +145,41 @@ describe("withLastUsageReading", () => {
     const expiredNow = Date.parse(at(25));
     expect(usageReadingWhileRefreshing(balanceReading, expiredNow)).toBeUndefined();
     expect(withLastUsageReading(failed, balanceReading, expiredNow)).toBe(failed);
+  });
+});
+
+describe("withoutOldVerdicts", () => {
+  const google = (usageLimits: ServerProviderUsageLimits): ServerProvider => ({
+    instanceId: ProviderInstanceId.make("antigravity"),
+    driver: ProviderDriverKind.make("antigravity"),
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: at(0),
+    models: [],
+    slashCommands: [],
+    skills: [],
+    usageLimits,
+  });
+  const usedUp: ServerProviderUsageLimits = {
+    ...last,
+    windows: [last.windows[0]!, { ...last.windows[1]!, usedPercent: 100, limited: true }],
+  };
+
+  it("counts a limit an old reading calls used up as nearly used up", () => {
+    const windows = withoutOldVerdicts(google(usedUp), NOW).usageLimits?.windows;
+    expect(windows).toEqual([
+      last.windows[0],
+      { ...last.windows[1], usedPercent: 99, limited: false },
+    ]);
+  });
+
+  it("changes nothing in a reading of the last hour, or with room left", () => {
+    const recent = google(usedUp);
+    expect(withoutOldVerdicts(recent, BASE + HOUR)).toBe(recent);
+    const roomy = google(last);
+    expect(withoutOldVerdicts(roomy, NOW)).toBe(roomy);
   });
 });

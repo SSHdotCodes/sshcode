@@ -1,4 +1,9 @@
-import { hasSavedBearerRoute, routeInUseDisplayUrl } from "@t3tools/client-runtime/connection";
+import {
+  editableRoute,
+  hasSavedBearerRoute,
+  routeHttpBaseUrl,
+  routeInUseDisplayUrl,
+} from "@t3tools/client-runtime/connection";
 import { environmentPresentations } from "../../state/presentation";
 import { ConnectionTraceId } from "./ConnectionTraceId";
 import { SymbolView } from "../../components/AppSymbol";
@@ -49,7 +54,6 @@ export function ConnectionEnvironmentRow(props: {
     updates: { readonly label: string; readonly displayUrl: string },
   ) => Promise<AtomCommandResult<unknown, unknown>>;
 }) {
-  const [url, setUrl] = useState(props.environment.displayUrl);
   const serverConfig = useAtomValue(
     serverEnvironment.configValueAtom(props.environment.environmentId),
   );
@@ -61,10 +65,14 @@ export function ConnectionEnvironmentRow(props: {
     environmentSession.preparedConnectionValueAtom(props.environment.environmentId),
   );
   const [label, setLabel] = useState(presentation?.entry.target.label ?? "");
+  const [url, setUrl] = useState(() => {
+    const route = presentation === null ? undefined : editableRoute(presentation.entry);
+    return (route && routeHttpBaseUrl(route)) ?? props.environment.displayUrl;
+  });
   const canRetry = presentation !== null && hasSavedBearerRoute(presentation.entry);
   const enabled = props.environment.isEnabled && !unsupported;
   const statusLabel = connectionStatusLabel(props.environment);
-  // The header names the route in use; the URL field still edits the saved preferred route.
+  // The header names the route in use; the URL field edits the saved direct one.
   const address =
     presentation === null
       ? props.environment.displayUrl

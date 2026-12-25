@@ -32,6 +32,7 @@ vi.mock("react", async (importOriginal) => ({
   useRef: (current: unknown) => ({ current }),
   useEffect: () => {},
 }));
+vi.mock("zustand", () => ({ create: () => () => "" }));
 vi.mock("@effect/atom-react", () => ({
   useAtomValue: (atom: unknown) => (atom === "vcs-state" ? { isRunning: false } : null),
 }));
@@ -145,6 +146,7 @@ vi.mock("~/components/ui/dialog", () => ({
 vi.mock("~/components/ui/group", () => ({ Group: "Group", GroupSeparator: "GroupSeparator" }));
 vi.mock("~/components/ui/menu", () => ({
   Menu: "Menu",
+  MenuDisabledItem: "MenuDisabledItem",
   MenuItem: "MenuItem",
   MenuItemLabel: "MenuItemLabel",
   MenuPopup: "MenuPopup",

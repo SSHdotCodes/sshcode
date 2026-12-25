@@ -41,13 +41,12 @@ const AUTH_TIMEOUT_MS = 300_000;
 const NO_RESPONSE_HINT_MS = 30_000;
 const STARTUP_HINT_MS = 90_000;
 const NOT_STARTED_MESSAGE =
-  "Antigravity has not started after 90 seconds. Its runtime may be stuck starting on this machine.";
-const NOT_RESPONDING_MESSAGE =
-  "Antigravity did not respond. Its runtime may not run on this machine.";
+  "Antigravity has not started after 90 seconds. It may be stuck on this computer.";
+const NOT_RESPONDING_MESSAGE = "Antigravity did not answer. It may not run on this computer.";
 const NO_RESPONSE_MESSAGE =
-  "Antigravity has not reached Google after 30 seconds. Check this machine's network connection. Broken IPv6 is a common cause.";
+  "Antigravity has not reached Google after 30 seconds. Check the network connection of this computer. Broken IPv6 is a common cause.";
 const UNREACHABLE_MESSAGE =
-  "Antigravity could not reach Google. Check this machine's network connection, then start sign-in again.";
+  "Antigravity could not reach Google. Check the network connection of this computer, then start sign-in again.";
 const FORWARDING_FAILED_MESSAGE = "Could not deliver the sign-in response. Start sign-in again.";
 const NO_TERMINAL_MESSAGE =
   "This computer has no screen to open Google's sign-in page. Run `agy acp --login` in a terminal there, then press Sign in again.";
@@ -161,16 +160,16 @@ function safeAuthFailure(cause: Cause.Cause<unknown>, usesBrowser: boolean): str
         return "Google sign-in was not approved. Start sign-in again.";
       }
       if (error.value.method === "session/new" && error.value.code === -32603) {
-        return "Antigravity authenticated, but could not initialize a session or load models.";
+        return "Antigravity is signed in, but it could not start a chat or list its models. Try again.";
       }
       if (!usesBrowser && error.value.code === -32602) {
-        return "Antigravity rejected the configured credentials. Check the provider settings.";
+        return "Antigravity did not accept the saved keys. Check them in Settings › Providers.";
       }
     }
   }
   return usesBrowser
     ? "Google sign-in failed. Start sign-in again."
-    : "Antigravity could not authenticate with the configured credentials.";
+    : "Antigravity could not sign in with the saved keys. Check them in Settings › Providers.";
 }
 
 function withoutLinks(message: string): string {
@@ -723,7 +722,10 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
               Effect.scoped,
               Effect.timeoutOrElse({
                 duration: "90 seconds",
-                orElse: () => Effect.fail(setupError("logout", "Antigravity sign-out timed out.")),
+                orElse: () =>
+                  Effect.fail(
+                    setupError("logout", "Signing out of Antigravity took too long. Try again."),
+                  ),
               }),
             ),
           ).pipe(Effect.exit);

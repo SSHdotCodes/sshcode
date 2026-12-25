@@ -12,9 +12,16 @@ export interface SentDraftIds {
   readonly messageId: MessageId;
 }
 
+/** What a message put back above newer text brought along: its words and the ids of the rest. */
+export interface SentDraftPart {
+  readonly prompt: string;
+  readonly ids: ReadonlyArray<string>;
+}
+
 /**
  * The saved copy of a message that left the composer and is not confirmed yet. Once it is back in
- * the composer only its ids are kept, with `restored` naming the content they stand for.
+ * the composer only its ids are kept, with `restored` naming the content they stand for, or `part`
+ * when newer text stands below it.
  */
 interface SentDraftEntry extends SentDraftIds {
   readonly composerKey: string;
@@ -22,10 +29,33 @@ interface SentDraftEntry extends SentDraftIds {
   readonly draft?: PersistedComposerThreadDraftState;
   readonly draftThread?: PersistedDraftThreadState;
   readonly restored?: string;
+  readonly part?: SentDraftPart;
 }
 
 export interface RestoredSentDraft extends SentDraftIds {
   readonly composerKey: string;
+  readonly part?: SentDraftPart;
+}
+
+const partOf = (draft: PersistedComposerThreadDraftState): SentDraftPart => ({
+  prompt: draft.prompt,
+  ids: [
+    ...draft.attachments.map((image) => image.id),
+    ...(draft.files ?? []).map((file) => file.id),
+    ...(draft.terminalContexts ?? []).map((context) => context.id),
+    ...(draft.previewAnnotations ?? []).map((annotation) => annotation.id),
+    ...(draft.reviewComments ?? []).map((comment) => comment.id),
+    ...(draft.threadContexts ?? []).map((record) => record.contextId),
+  ],
+});
+
+/** `prompt` without the message `withNewerDraft` put into it, or null once its words changed. */
+export function withoutSentText(prompt: string, sent: string): string | null {
+  if (sent === "") return prompt;
+  if (prompt === sent) return "";
+  if (prompt.startsWith(`${sent}\n\n`)) return prompt.slice(sent.length + 2);
+  const at = `${prompt}\n\n`.indexOf(`\n\n${sent}\n\n`);
+  return at < 0 ? null : prompt.slice(0, at) + prompt.slice(at + 2 + sent.length);
 }
 
 /** Names what the user wrote and attached. The same ids must never carry another message. */
@@ -96,22 +126,45 @@ export function createSentDraftStorage(input: {
     );
   };
 
+  const markPart = (
+    entry: Pick<SentDraftEntry, "composerKey" | "sentAt" | keyof SentDraftIds>,
+    part: SentDraftPart,
+  ) => {
+    const { composerKey, sentAt, commandId, messageId } = entry;
+    storage.setItem(
+      keyOf(messageId),
+      JSON.stringify({ composerKey, sentAt, commandId, messageId, part } satisfies SentDraftEntry),
+    );
+  };
+
   return {
     /** Throws when storage is full, like any write to it. */
     hold: (entry: Omit<SentDraftEntry, "restored">) =>
       storage.setItem(keyOf(entry.messageId), JSON.stringify(entry)),
     forget: (messageId: MessageId) => storage.removeItem(keyOf(messageId)),
     /** The message is a draft again, and the server may still have it. */
-    markRestored: (messageId: MessageId, draft: PersistedComposerThreadDraftState) => {
+    /** `composerKey` is where it is now: a new chat's draft can have become the chat meanwhile. */
+    markRestored: (
+      messageId: MessageId,
+      draft: PersistedComposerThreadDraftState,
+      composerKey: string,
+    ) => {
       const entry = read(keyOf(messageId));
-      if (entry) markRestored(entry, draft);
+      if (entry) markRestored({ ...entry, composerKey }, draft);
     },
-    /** Whether a saved draft is this very message, put back by a window opened meanwhile. */
-    isMessage: (messageId: MessageId, draft: PersistedComposerThreadDraftState): boolean => {
+    /**
+     * Whether a saved draft is this very message, put back by a window opened meanwhile. Without
+     * one, a draft with the same words is a second message the user typed.
+     */
+    isMessage: (messageId: MessageId, draft: PersistedComposerThreadDraftState): boolean =>
+      read(keyOf(messageId))?.restored === contentFingerprint(draft),
+    /** Newer text was added below the message, which was the whole draft until now. */
+    markPart: (messageId: MessageId, part: SentDraftPart) => {
       const entry = read(keyOf(messageId));
-      const content = entry?.draft ? contentFingerprint(entry.draft) : entry?.restored;
-      return content === contentFingerprint(draft);
+      if (entry) markPart(entry, part);
     },
+    /** The message as part of a draft that newer text was added to, if it was put back there. */
+    partOf: (messageId: MessageId): SentDraftPart | undefined => read(keyOf(messageId))?.part,
     messageIdOf: (key: string | null): MessageId | null =>
       key?.startsWith(prefix) ? (key.slice(prefix.length) as MessageId) : null,
     forgetWhere: (
@@ -123,27 +176,46 @@ export function createSentDraftStorage(input: {
     },
     /**
      * Adds what was still being sent to `drafts`, saving each through `save`. Returns the messages
-     * that are now a whole draft, so sending that draft unchanged is sending them again.
+     * that are now a whole draft, so sending that draft unchanged is sending them again, and those
+     * that are part of one.
      */
     restoreInto: (
       drafts: Record<string, PersistedComposerThreadDraftState>,
       draftThreads: Record<string, PersistedDraftThreadState>,
       save: (composerKey: string) => void,
     ): RestoredSentDraft[] => {
-      const restored = new Map<string, RestoredSentDraft>();
-      // Newest first, so each earlier message goes above the later ones.
+      const wholes = new Map<
+        string,
+        { readonly entry: SentDraftEntry; readonly draft: PersistedComposerThreadDraftState }
+      >();
+      const parts: RestoredSentDraft[] = [];
+      const asPart = (entry: SentDraftEntry, part: SentDraftPart) => {
+        const { composerKey, commandId, messageId } = entry;
+        parts.push({ composerKey, commandId, messageId, part });
+      };
+      // What is in a draft already comes first, while the draft still shows it unchanged. Then
+      // newest first, so each earlier message goes above the later ones.
       const pending = entries().toSorted(
-        (left, right) => (right.entry?.sentAt ?? 0) - (left.entry?.sentAt ?? 0),
+        (left, right) =>
+          Number(left.entry?.draft !== undefined) - Number(right.entry?.draft !== undefined) ||
+          (right.entry?.sentAt ?? 0) - (left.entry?.sentAt ?? 0),
       );
       for (const { key, entry } of pending) {
         const current = entry ? drafts[entry.composerKey] : undefined;
         const newer = current && hasUserContent(current) ? current : undefined;
-        if (!entry || (!entry.draft && entry.restored !== (newer && contentFingerprint(newer)))) {
+        const stillThere = entry?.part
+          ? newer !== undefined && withoutSentText(newer.prompt, entry.part.prompt) !== null
+          : entry?.draft !== undefined || entry?.restored === (newer && contentFingerprint(newer));
+        if (!entry || !stillThere) {
           // The user has changed, cleared or sent what was put back.
           storage.removeItem(key);
           continue;
         }
-        const { composerKey, commandId, messageId } = entry;
+        if (entry.part) {
+          asPart(entry, entry.part);
+          continue;
+        }
+        const { composerKey } = entry;
         if (entry.draft) {
           drafts[composerKey] = newer
             ? withNewerDraft(entry.draft, newer)
@@ -151,20 +223,34 @@ export function createSentDraftStorage(input: {
           if (entry.draftThread) draftThreads[composerKey] ??= entry.draftThread;
           try {
             // Storage may not have room for the same pictures twice.
-            if (newer) storage.removeItem(key);
+            if (newer) markPart(entry, partOf(entry.draft));
             else markRestored(entry, entry.draft);
             save(composerKey);
           } catch (error) {
             console.error("[composer-draft] could not save a restored message", error);
           }
           if (newer) {
-            restored.delete(composerKey);
+            asPart(entry, partOf(entry.draft));
+            // A message that was the whole draft until now is the part below this one.
+            const below = wholes.get(composerKey);
+            if (below) {
+              asPart(below.entry, partOf(below.draft));
+              markPart(below.entry, partOf(below.draft));
+              wholes.delete(composerKey);
+            }
             continue;
           }
         }
-        restored.set(composerKey, { composerKey, commandId, messageId });
+        wholes.set(composerKey, { entry, draft: entry.draft ?? newer! });
       }
-      return [...restored.values()];
+      return [
+        ...parts,
+        ...[...wholes.values()].map(({ entry: { composerKey, commandId, messageId } }) => ({
+          composerKey,
+          commandId,
+          messageId,
+        })),
+      ];
     },
   };
 }

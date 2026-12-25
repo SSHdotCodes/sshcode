@@ -35,6 +35,13 @@ describe("mermaid fences in native markdown", () => {
     expect([...diagrams.values()]).toEqual(["graph TD\n  A", "graph TD\n  B"]);
   });
 
+  it("draws a diagram whose fence says Mermaid with a capital", () => {
+    const input = `\`\`\`Mermaid\n${flowchart}\n\`\`\``;
+    expect([...markdownWithMermaidDiagrams(input, renderSource).diagrams.values()]).toEqual([
+      flowchart,
+    ]);
+  });
+
   it("leaves a fence that is still streaming as code", () => {
     const streaming = "```mermaid\nflowchart LR\n  A --> B";
     expect(markdownWithMermaidDiagrams(streaming, renderSource).markdown).toBe(streaming);

@@ -90,6 +90,54 @@ describe("Muse item presentation", () => {
     expect(museItemStatus(item({ status: "cancelled" }))).toBe("cancelled");
   });
 
+  it("shows what a command printed, not the JSON Muse wraps it in", () => {
+    // Recorded from Muse Code 1.5.5.
+    const ended = (more: object) =>
+      JSON.stringify({ chunk_id: "exec-1-1", command: "make", description: "build", ...more });
+    const shell = { tool: "bash", args: JSON.stringify({ command: "make" }) };
+    expect(
+      museToolPresentation(
+        item({
+          ...shell,
+          visibleOutput: ended({
+            exit_code: 0,
+            terminal_status: "completed",
+            output: "built\n",
+            original_output_bytes: 6,
+            truncated: false,
+          }),
+        }),
+      ),
+    ).toEqual({
+      status: "completed",
+      title: "bash",
+      type: "command_execution",
+      input: "make",
+      output: "built\n",
+      exitCode: 0,
+    });
+    expect(
+      museToolPresentation(
+        item({
+          ...shell,
+          status: "failed",
+          failureReason: "process exited with status 3",
+          visibleOutput: ended({ exit_code: 3, terminal_status: "failed", output: "no rule\n" }),
+        }),
+      ),
+    ).toMatchObject({ output: "process exited with status 3\nno rule\n", exitCode: 3 });
+    // While it runs, and a command that itself prints JSON.
+    for (const printed of ["built\n", '{"output":"mine"}'])
+      expect(museToolPresentation(item({ ...shell, visibleOutput: printed }))).toMatchObject({
+        output: printed,
+      });
+  });
+
+  it("keeps the plain name of a call cut off by a lost connection", () => {
+    const cut = item({ tool: "bash", status: "inProgress", visibleOutput: "half" });
+    expect(museToolPresentation(cut, "failed")).toMatchObject({ title: "bash", output: "half" });
+  });
+
   it("lists each web search hit and links a fetched page", () => {
     const search = item({
       tool: "web_search",

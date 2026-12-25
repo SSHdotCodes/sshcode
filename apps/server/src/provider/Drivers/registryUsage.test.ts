@@ -1,12 +1,15 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import { MODELSCOPE_QWEN_INSTANCE_ID, ProviderInstanceId } from "@t3tools/contracts";
 import { AcpRegistrySettings } from "@t3tools/provider-acp-registry/settings";
 import type { ProviderUsageInstance } from "@t3tools/provider-core/server/usage";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import * as ServerConfig from "../../config.ts";
 import { qwenUsageReader } from "./qwenUsage.ts";
 import { kimiUsageReader } from "./kimiUsage.ts";
 import { vibeUsageReader } from "./vibeUsage.ts";
@@ -57,12 +60,42 @@ describe("registry usage composition", () => {
       expect(yield* kimi.directories(instance("kimi", "two"))).toEqual([
         { dir: "/sandbox/kimi-two/sessions", fileName: "wire.jsonl" },
       ]);
+      const kimiHomes = (environment: NodeJS.ProcessEnv) =>
+        kimi
+          .directories({ ...instance("kimi"), environment })
+          .pipe(Effect.map((dirs) => dirs.map(({ dir }) => dir)));
+      // Kimi CLI 1.x writes to ~/.kimi, Kimi Code 2.x to ~/.kimi-code; each has its own variable.
+      expect(yield* kimiHomes({})).toEqual([
+        "/sandbox/.kimi/sessions",
+        "/sandbox/.kimi-code/sessions",
+      ]);
+      expect(yield* kimiHomes({ KIMI_CODE_HOME: "/work/kimi" })).toEqual(["/work/kimi/sessions"]);
+      expect(
+        yield* kimiHomes({ KIMI_SHARE_DIR: "/old/kimi", KIMI_CODE_HOME: "/work/kimi" }),
+      ).toEqual(["/old/kimi/sessions", "/work/kimi/sessions"]);
+      expect(
+        yield* kimiHomes({ KIMI_SHARE_DIR: "/work/kimi", KIMI_CODE_HOME: "/work/kimi" }),
+      ).toEqual(["/work/kimi/sessions"]);
+      // ModelScope runs in its own home; the driver ignores QWEN_HOME for it.
+      const qwen = readers.find((reader) => reader.provider === "qwen-code")!;
+      const path = yield* Path.Path;
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      expect(
+        yield* qwen.directories({
+          ...instance("qwen-code"),
+          instanceId: ProviderInstanceId.make(MODELSCOPE_QWEN_INSTANCE_ID),
+        }),
+      ).toEqual([{ dir: path.join(stateDir, "qwen-modelscope", "projects") }]);
       for (const config of [undefined, "hermes", "other-agent", ""]) {
         for (const reader of readers)
           expect(yield* reader.directories(instance(config))).toEqual([]);
       }
     }).pipe(
-      Effect.provide(NodeServices.layer),
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "registry-usage-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
       Effect.provideService(HostProcess.HomeDirectory, "/sandbox"),
     ),
   );

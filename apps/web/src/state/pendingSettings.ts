@@ -1,5 +1,5 @@
 import type { EnvironmentId, ServerSettings, ServerSettingsPatch } from "@t3tools/contracts";
-import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
+import { applyServerSettingsPatch, settingsShowPatch } from "@t3tools/shared/serverSettings";
 import { Atom, type AtomRegistry } from "effect/reactivity";
 
 /** How long a saved edit stays on screen while the server's own copy has not arrived. */
@@ -21,15 +21,6 @@ export const withPendingSettings = (
   pending: ReadonlyArray<ServerSettingsPatch>,
 ): ServerSettings => pending.reduce(applyServerSettingsPatch, settings);
 
-function shows(settings: ServerSettings | null, patch: ServerSettingsPatch): boolean {
-  if (settings === null) return false;
-  const patched: Readonly<Record<string, unknown>> = applyServerSettingsPatch(settings, patch);
-  const saved: Readonly<Record<string, unknown>> = settings;
-  return Object.keys(patch).every(
-    (key) => JSON.stringify(patched[key]) === JSON.stringify(saved[key]),
-  );
-}
-
 /** Saves an edit and shows it meanwhile. A refused edit leaves the screen at once. */
 export async function saveShowingPending<R extends { readonly _tag: "Success" | "Failure" }>(
   registry: AtomRegistry.AtomRegistry,
@@ -38,6 +29,11 @@ export async function saveShowingPending<R extends { readonly _tag: "Success" | 
     readonly patch: ServerSettingsPatch;
     readonly settingsAtom: Atom.Atom<ServerSettings | null>;
     readonly save: () => Promise<R>;
+    /** Whether the server's settings hold what it saved, when they do not just repeat the edit. */
+    readonly isShown?: (
+      settings: ServerSettings,
+      result: R & { readonly _tag: "Success" },
+    ) => boolean;
   },
 ): Promise<R> {
   const { settingsAtom } = input;
@@ -61,9 +57,13 @@ export async function saveShowingPending<R extends { readonly _tag: "Success" | 
   // The answer can beat the settings stream, and dropping the edit then would flash the old value.
   // Edits leave in the order they were made: a second click back to the old value would otherwise
   // look saved while the first is still on its way.
+  const saved = result as R & { readonly _tag: "Success" };
+  const isShown = (settings: ServerSettings | null) =>
+    settings !== null &&
+    (input.isShown ? input.isShown(settings, saved) : settingsShowPatch(settings, patch));
   let release: () => void = () => undefined;
   const settle = () => {
-    if (registry.get(pendingAtom)[0] !== patch || !shows(registry.get(settingsAtom), patch)) return;
+    if (registry.get(pendingAtom)[0] !== patch || !isShown(registry.get(settingsAtom))) return;
     release();
     drop();
   };

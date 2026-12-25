@@ -21,20 +21,52 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import { restartContinuationMessageId } from "./RestartBackgroundNote.ts";
 import type { ThreadManagementService } from "./ThreadManagementService.ts";
 
+/** Whether a run that was cut goes on by itself, now or in a moment: that run has the answer. */
+const isRetried = (sql: SqlClient.SqlClient, run: OrchestrationV2Run) => {
+  const retry = run.automaticProviderRetry?.status;
+  // A retry that ended keeps the "started" of the run it continues, so ask for a next one.
+  return run.status === "completed" || retry !== "started"
+    ? Effect.succeed(retry === "scheduled")
+    : sql`
+        SELECT 1 FROM orchestration_v2_projection_runs
+        WHERE thread_id = ${run.threadId}
+          AND json_extract(payload_json, '$.providerRetryContinuationOfRunId') = ${run.id}
+        LIMIT 1
+      `.pipe(Effect.map((next) => next.length > 0));
+};
+
 /** Called after applying the entire terminal batch, including any queued message promoted to a steer. */
 export const threadSendCompletionEffects = (sql: SqlClient.SqlClient, run: OrchestrationV2Run) =>
   Effect.gen(function* () {
-    // Follow restart ancestry by primary key. Ordinary completions only read this run's messages.
+    if (yield* isRetried(sql, run)) return [];
+    // Follow restarts, retries and resumes after a usage limit or a sign-out back to the asked
+    // run. Ordinary completions only read this run's messages.
     const assignedRuns =
-      run.restartContinuationOfRunId === undefined
+      run.restartContinuationOfRunId === undefined &&
+      run.providerRetryContinuationOfRunId === undefined &&
+      !/^(?:limit|signin)-resume:/.test(run.userMessageId)
         ? sql`= ${run.id}`
         : sql`IN (
       WITH RECURSIVE chain(id) AS (
         SELECT ${run.id}
         UNION
-        SELECT json_extract(r.payload_json, '$.restartContinuationOfRunId')
+        SELECT COALESCE(
+          json_extract(r.payload_json, '$.restartContinuationOfRunId'),
+          json_extract(r.payload_json, '$.providerRetryContinuationOfRunId'),
+          (
+            SELECT stopped.run_id FROM orchestration_v2_projection_runs stopped
+            WHERE stopped.thread_id = r.thread_id AND (
+              instr(
+                json_extract(r.payload_json, '$.userMessageId'),
+                'limit-resume:' || stopped.thread_id || ':' || stopped.run_id || ':'
+              ) = 1
+              OR json_extract(r.payload_json, '$.userMessageId') =
+                'signin-resume:' || stopped.thread_id || ':' || stopped.run_id
+            )
+          )
+        ) AS source
         FROM chain JOIN orchestration_v2_projection_runs r ON r.run_id = chain.id
-        WHERE json_extract(r.payload_json, '$.restartContinuationOfRunId') IS NOT NULL
+        WHERE source IS NOT NULL
       ) SELECT id FROM chain
     )`;
     const sends = yield* sql<{ message_id: MessageId; run_id: RunId; sender_id: ThreadId }>`

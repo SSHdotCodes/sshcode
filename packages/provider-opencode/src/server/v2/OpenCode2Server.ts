@@ -110,7 +110,7 @@ const describeInfoFailure = (cause: unknown) => {
     return "Could not reach the OpenCode server.";
   }
   const status = failure?.response?.status;
-  if (status === 401) return "The OpenCode server rejected the server password.";
+  if (status === 401) return "The OpenCode server did not accept the password.";
   if (status !== undefined && (status < 200 || status >= 300)) {
     return `The OpenCode server returned HTTP ${status}.`;
   }
@@ -132,7 +132,7 @@ export const verifyServer = (client: OpenCodeClient) =>
         Effect.fail(
           new OpenCodeRuntime.OpenCodeRuntimeError({
             operation: "server.info",
-            detail: "Timed out waiting for the OpenCode server.",
+            detail: "OpenCode took too long to start. Try again.",
           }),
         ),
     }),
@@ -141,7 +141,7 @@ export const verifyServer = (client: OpenCodeClient) =>
         Effect.fail(
           new OpenCodeRuntime.OpenCodeRuntimeError({
             operation: "server.info",
-            detail: "The OpenCode server rejected the server password.",
+            detail: "The OpenCode server did not accept the password.",
             cause,
           }),
         ),

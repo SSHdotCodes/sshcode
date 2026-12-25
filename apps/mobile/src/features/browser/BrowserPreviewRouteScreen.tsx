@@ -6,7 +6,7 @@ import {
   ThreadId,
   type PreviewSessionSnapshot,
 } from "@t3tools/contracts";
-import { normalizePreviewUrl } from "@t3tools/shared/preview";
+import { resolveAddressBarInput } from "@t3tools/shared/preview";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Alert, AppState, Platform, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -232,7 +232,7 @@ function BrowserAddressBar({
     const value = draft ?? url;
     setDraft(null);
     try {
-      onCommand({ type: "navigate", url: normalizePreviewUrl(value) });
+      onCommand({ type: "navigate", url: resolveAddressBarInput(value) });
     } catch {
       Alert.alert("Could not open this address", "Enter an http or https URL.");
     }
@@ -258,11 +258,12 @@ function BrowserAddressBar({
         onChangeText={setDraft}
         onBlur={() => setDraft(null)}
         onSubmitEditing={submit}
-        placeholder="Enter a URL"
+        placeholder="Search or enter URL"
         placeholderTextColorClassName="accent-placeholder"
         autoCapitalize="none"
         autoCorrect={false}
-        keyboardType="url"
+        // The iPhone's keyboard for addresses has no space bar.
+        keyboardType={Platform.OS === "ios" ? "web-search" : "url"}
         returnKeyType="go"
         selectTextOnFocus
         className="h-10 min-w-0 flex-1 rounded-full border border-input-border bg-input px-4 font-sans text-sm text-foreground"

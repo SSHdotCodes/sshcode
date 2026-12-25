@@ -1,3 +1,4 @@
+import { usePrivacyLabel, usePrivacyMode, usePrivateComputers } from "../../hooks/usePrivacyMode";
 import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { useAuth } from "@clerk/react";
 import { useAtomValue } from "@effect/atom-react";
@@ -33,8 +34,9 @@ import {
   MonitorIcon,
   TerminalIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
+import { isLoopbackHost } from "@t3tools/shared/preview";
 import { TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "../../appearanceFonts";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { hasCloudPublicConfig } from "../../cloud/publicConfig";
@@ -70,6 +72,7 @@ import {
   readEnvironmentScope,
   useEnvironmentScope,
   useEnvironmentsWithScope,
+  useOwnerActionsRefused,
 } from "../../state/session";
 import { terminalEnvironment } from "../../state/terminal";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -112,6 +115,8 @@ type WizardStep = "connection" | "agents" | "import";
 const NO_ENVIRONMENTS: readonly EnvironmentId[] = [];
 
 const AGENT_ONBOARDING_THREAD_ID = ThreadId.make("onboarding-agent-setup");
+/** How long setup waits for an imported project to show up before it opens the app without it. */
+const LANDING_WAIT_MS = 10_000;
 const ONBOARDING_STAGES = ["Connect", "Agents", "Projects"] as const;
 const SCAN_LIMIT_MESSAGE = "Scan limit reached. Some projects or conversations may be missing.";
 
@@ -271,7 +276,8 @@ export function WelcomeWizard({
                 startSetup(resolveOnboardingSetup(environments, selectedIds).environmentIds)
               }
               onPaired={(environmentId) => {
-                setSelection(new Set([...selectedIds, environmentId]));
+                // Pairing takes a while; keep what was ticked and unticked meanwhile.
+                setSelection((current) => new Set([...(current ?? selectedIds), environmentId]));
               }}
             />
           ) : step === "agents" ? (
@@ -310,7 +316,9 @@ function ConnectionStep({
   readonly onContinue: () => void;
   readonly onPaired: (environmentId: EnvironmentId) => void;
 }) {
-  const { environments } = useEnvironments();
+  const environments = usePrivateComputers(useEnvironments().environments);
+  const hideNames = usePrivacyMode();
+  const primaryEnvironment = usePrimaryEnvironment();
   const cloudEnabled = hasCloudPublicConfig();
   const directEnvironments = environments.filter(
     (environment) => !cloudEnabled || !isOnboardingRelayEnvironment(environment),
@@ -371,7 +379,12 @@ function ConnectionStep({
                 </span>
                 {environment.displayUrl ? (
                   <span className="mt-0.5 block text-xs break-all text-muted-foreground">
-                    {environment.displayUrl}
+                    {environment.environmentId === primaryEnvironment?.environmentId &&
+                    isLoopbackHost(new URL(environment.displayUrl).hostname)
+                      ? "This computer"
+                      : hideNames
+                        ? "Connection details hidden"
+                        : environment.displayUrl}
                   </span>
                 ) : null}
               </span>
@@ -419,7 +432,10 @@ function ConnectionStep({
           {skippedLabels.length === 1 ? "it" : "them"} up later from Settings.
         </p>
       ) : null}
-      <div className="mt-6 flex justify-end">
+      <div className="mt-6 flex flex-col-reverse gap-4 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
+        <p className="min-w-0 text-xs leading-relaxed text-muted-foreground">
+          SSHCode sends no usage data.
+        </p>
         <Button
           className="shrink-0"
           ref={continueRef}
@@ -630,12 +646,13 @@ function PairingForm({
           </div>
           <CollapsiblePanel>
             <p className="pt-3 text-sm text-muted-foreground">
-              Run this on the computer with your code.
+              Open SSHCode on the computer with your code and choose Create link in Settings ›
+              Connections. If it has no screen, run this there:
             </p>
             <CommandBlock command="sshcode pair" className="mt-2" />
             <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
-              Start SSHCode first, or run <code className="font-mono">sshcode serve</code>. Add{" "}
-              <code className="font-mono">--tailscale</code> to use your tailnet.
+              SSHCode has to be running; <code className="font-mono">sshcode serve</code> starts it.
+              Add <code className="font-mono">--tailscale</code> to use your tailnet.
             </p>
             <SshcodeCommandSource subcommand="pair" />
           </CollapsiblePanel>
@@ -656,6 +673,8 @@ interface AgentTerminalSession {
   readonly driver: OnboardingAgentDriver;
   readonly providerInstanceId: ServerProvider["instanceId"];
   readonly cwd: string;
+  /** Installs the agent, or signs in to one that is installed. */
+  readonly installs: boolean;
   readonly command: string;
   readonly keybindings: ServerConfig["keybindings"];
 }
@@ -668,13 +687,17 @@ function AgentsStep({
   readonly environmentIds: readonly EnvironmentId[];
   readonly onContinue: () => void;
 }) {
-  const { environments } = useEnvironments();
+  const environments = usePrivateComputers(useEnvironments().environments);
   return (
     <StepShell
       title="Connect your agents"
-      description="Choose an agent to start coding. You can add more later."
+      description="Choose an agent to start coding. Others, like Cursor, Grok and OpenCode, are in Settings › Providers."
     >
-      <ScrollArea scrollFade className="mt-5 -mr-3 h-auto w-auto max-h-[min(32rem,55dvh)]">
+      {/* Leaves room for the title above and Continue below, so only this list scrolls. */}
+      <ScrollArea
+        scrollFade
+        className="mt-5 -mr-3 h-auto w-auto max-h-[min(32rem,max(14rem,calc(100dvh-21.5rem)))]"
+      >
         <div className="space-y-5 pr-3">
           {environmentIds.map((environmentId) => (
             <ConnectedAgentsStep
@@ -712,6 +735,7 @@ function ConnectedAgentsStep({
   const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const [terminalSession, setTerminalSession] = useState<AgentTerminalSession | null>(null);
   const [addingAccount, setAddingAccount] = useState(false);
+  const inAppSignInRefused = useOwnerActionsRefused(environmentId);
   const [createdAccount, setCreatedAccount] = useState<{
     instanceId: ProviderInstanceId;
     displayName: string;
@@ -724,6 +748,28 @@ function ConnectedAgentsStep({
   useEffect(() => {
     void refreshProviders({ environmentId, input: {} });
   }, [environmentId, refreshProviders]);
+
+  // The command in the terminal finishes unseen, so look again while it is open: the card then
+  // follows an install, and offers the sign-in that comes next. A sign-in check starts the agent.
+  const watchedId = terminalSession?.providerInstanceId;
+  const watched = providers?.find((provider) => provider.instanceId === watchedId);
+  const watchEveryMs =
+    watched === undefined || getOnboardingProviderState(watched) === "ready"
+      ? undefined
+      : watched.installed
+        ? 10_000
+        : 5_000;
+  useEffect(() => {
+    if (watchedId === undefined || watchEveryMs === undefined) return;
+    const timer = setInterval(() => {
+      void refreshProviders({ environmentId, input: { instanceId: watchedId } });
+    }, watchEveryMs);
+    return () => clearInterval(timer);
+  }, [environmentId, refreshProviders, watchEveryMs, watchedId]);
+  const isTerminalOpenFor = (provider: ServerProvider | undefined): boolean =>
+    terminalSession !== null &&
+    terminalSession.providerInstanceId === provider?.instanceId &&
+    terminalSession.installs === !provider.installed;
 
   const byDriver = useMemo(() => selectOnboardingProvidersByDriver(providers), [providers]);
 
@@ -768,7 +814,7 @@ function ConnectedAgentsStep({
               onAutoStartConsumed={() =>
                 setCreatedAccount((account) => (account ? { ...account, autoStart: false } : null))
               }
-              terminalOpen={terminalSession?.driver === driver}
+              terminalOpen={isTerminalOpenFor(provider)}
               onOpenTerminal={() => {
                 if (
                   provider === undefined ||
@@ -780,6 +826,7 @@ function ConnectedAgentsStep({
                   driver,
                   providerInstanceId: provider.instanceId,
                   cwd: serverConfig.cwd,
+                  installs: !provider.installed,
                   command: provider.installed
                     ? resolveOnboardingProviderLoginCommand(
                         provider,
@@ -799,7 +846,7 @@ function ConnectedAgentsStep({
               key={driver}
               driver={driver}
               provider={provider}
-              terminalOpen={terminalSession?.driver === driver}
+              terminalOpen={isTerminalOpenFor(provider)}
               terminalAvailable={serverConfig !== null && canOperateTerminal}
               onOpenTerminal={() => {
                 if (
@@ -813,6 +860,7 @@ function ConnectedAgentsStep({
                   driver,
                   providerInstanceId: provider.instanceId,
                   cwd: serverConfig.cwd,
+                  installs: !provider.installed,
                   command: provider.installed
                     ? resolveOnboardingProviderLoginCommand(
                         provider,
@@ -830,7 +878,8 @@ function ConnectedAgentsStep({
           ),
         )}
       </div>
-      {providers?.some(
+      {!inAppSignInRefused &&
+      providers?.some(
         (provider) =>
           provider.driver === "codex" && getOnboardingProviderState(provider) === "ready",
       ) ? (
@@ -851,8 +900,15 @@ function ConnectedAgentsStep({
       ) : null}
       {terminalSession !== null ? (
         <AgentInstallTerminal
-          key={`${terminalSession.environmentId}:${terminalSession.providerInstanceId}:${terminalSession.driver}`}
+          key={`${terminalSession.environmentId}:${terminalSession.providerInstanceId}:${terminalSession.driver}:${terminalSession.command}`}
           session={terminalSession}
+          outcome={
+            watched && getOnboardingProviderState(watched) === "ready"
+              ? "Signed in and ready to code."
+              : terminalSession.installs && watched?.installed
+                ? "Installed. Choose Sign in above."
+                : null
+          }
           onClose={() => {
             setTerminalSession(null);
             void refreshProviders({ environmentId, input: {} });
@@ -885,6 +941,7 @@ function OnboardingCodexSetup({
   readonly onAutoStartConsumed: () => void;
 }) {
   const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
+  const inAppSignInRefused = useOwnerActionsRefused(environmentId);
   const update = useAtomCommand(serverEnvironment.updateSettings, "Codex setup settings");
   const instanceId =
     createdAccount?.instanceId ??
@@ -924,7 +981,8 @@ function OnboardingCodexSetup({
       },
     });
   };
-  return existingChosen ? (
+  // Where the ChatGPT button would be refused, the card with the terminal does the same job.
+  return existingChosen || (mode === "existing" && inAppSignInRefused) ? (
     <AgentCard
       driver="codex"
       provider={provider}
@@ -973,9 +1031,15 @@ function AgentCard({
       ? "Ready to code."
       : providerState === "disabled"
         ? "Turn it on in Settings › Providers."
-        : providerState === "attention" && summary.detail
-          ? summary.detail
-          : [summary.headline, summary.detail].filter(Boolean).join(" · ");
+        : providerState === "install"
+          ? "Not installed yet."
+          : providerState === "signIn"
+            ? "Installed. Sign in to start coding."
+            : providerState === "checking"
+              ? "Looking for it on this computer."
+              : providerState === "attention" && summary.detail
+                ? summary.detail
+                : [summary.headline, summary.detail].filter(Boolean).join(" · ");
 
   return (
     <div className="flex items-center gap-3 rounded-lg border border-border bg-background px-4 py-4">
@@ -1026,9 +1090,12 @@ function AgentCard({
  */
 function AgentInstallTerminal({
   session,
+  outcome,
   onClose,
 }: {
   readonly session: AgentTerminalSession;
+  /** What the command achieved, once a check has seen it. The card may be scrolled out of view. */
+  readonly outcome: string | null;
   readonly onClose: () => void;
 }) {
   const { command, cwd, driver, environmentId, keybindings, providerInstanceId } = session;
@@ -1132,7 +1199,9 @@ function AgentInstallTerminal({
     >
       <div className="flex items-center justify-between border-b border-border/60 bg-background/60 px-3 py-1.5">
         <span className="text-2xs font-medium text-muted-foreground">
-          {!canOperateTerminal ? (
+          {outcome !== null ? (
+            outcome
+          ) : !canOperateTerminal ? (
             "This connection cannot control terminals."
           ) : setupState === "writeFailed" ? (
             <>
@@ -1159,7 +1228,7 @@ function AgentInstallTerminal({
                 }
               }}
             >
-              Retry
+              Try again
             </Button>
           ) : null}
           <Button size="xs" variant="ghost-muted" onClick={onClose}>
@@ -1211,11 +1280,14 @@ function ImportStep({
   ) => Promise<boolean>;
 }) {
   const { environments } = useEnvironments();
+  const privateLabel = usePrivacyLabel();
   const writableEnvironments = useEnvironmentsWithScope(scans, AuthOrchestrationOperateScope);
   const createProject = useAtomCommand(projectEnvironment.create, { reportFailure: false });
   const importThreads = useAtomCommand(agentSessionImport, { reportFailure: false });
   const projects = useProjects();
-  const [selectedPaths, setSelectedPaths] = useState<ReadonlySet<string> | null>(null);
+  // What was on the page when a tick was changed. A computer that answers later starts with its
+  // own active projects ticked.
+  const [picked, setPicked] = useState<ReadonlyMap<string, boolean>>(() => new Map());
   const importWarningRef = useRef("");
   const importedThreadCountRef = useRef(0);
   const [landingProject, setLandingProject] = useState<ScopedProjectRef | null>(null);
@@ -1236,6 +1308,14 @@ function ImportStep({
     };
   }, []);
 
+  const landOn = useEffectEvent((projectRef?: ScopedProjectRef) => {
+    setLandingProject(null);
+    void onDone(projectRef, importWarningRef.current, importedThreadCountRef.current).then(
+      (completed) => {
+        if (!completed) setIsImporting(false);
+      },
+    );
+  });
   useEffect(() => {
     if (
       landingProject !== null &&
@@ -1245,14 +1325,15 @@ function ImportStep({
           project.environmentId === landingProject.environmentId,
       )
     ) {
-      setLandingProject(null);
-      void onDone(landingProject, importWarningRef.current, importedThreadCountRef.current).then(
-        (completed) => {
-          if (!completed) setIsImporting(false);
-        },
-      );
+      landOn(landingProject);
     }
-  }, [landingProject, onDone, projects, setIsImporting]);
+  }, [landingProject, projects]);
+  useEffect(() => {
+    if (landingProject === null) return;
+    // A computer that drops now never shows the project; setup ends without opening it.
+    const timer = setTimeout(() => landOn(), LANDING_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [landingProject]);
 
   const { available: candidates, recent } = useMemo(
     () =>
@@ -1267,16 +1348,28 @@ function ImportStep({
       ),
     [scans],
   );
-  const selectedKeys = useMemo(
-    () => selectedPaths ?? new Set(recent.map((candidate) => candidate.key)),
-    [selectedPaths, recent],
-  );
+  const selectedKeys = useMemo(() => {
+    const active = new Set(recent.map((candidate) => candidate.key));
+    return new Set(
+      candidates
+        .map((candidate) => candidate.key)
+        .filter((key) => picked.get(key) ?? active.has(key)),
+    );
+  }, [candidates, picked, recent]);
+  const setSelectedKeys = (next: ReadonlySet<string>) =>
+    setPicked(new Map(candidates.map(({ key }) => [key, next.has(key)])));
   const selected = candidates.filter((candidate) => selectedKeys.has(candidate.key));
 
   const canImport = selected.every((candidate) =>
     writableEnvironments.has(candidate.environmentId),
   );
   const [importError, setImportError] = useState("");
+  /** Stays on this step: nothing of the choice is there, and the app offers the import only here. */
+  const stopWithNothingAdded = (cause: unknown) => {
+    setIsImporting(false);
+    const reason = cause instanceof Error ? cause.message : "The computer did not answer.";
+    setImportError(`Could not add the projects. ${reason}`);
+  };
   const visibleImportError = !canImport
     ? IMPORT_PERMISSION_MESSAGE
     : importError === IMPORT_PERMISSION_MESSAGE
@@ -1316,6 +1409,7 @@ function ImportStep({
       return;
     }
     setIsImporting(true);
+    setImportError("");
     importWarningRef.current = "";
     importedThreadCountRef.current = 0;
     lastImportSelectionRef.current = selection.map((candidate) => candidate.key);
@@ -1333,6 +1427,8 @@ function ImportStep({
         : 0;
     let importedThreadCount = 0;
     let skippedThreadCount = 0;
+    let addedProjects = 0;
+    let addFailure: unknown;
     const refreshEnvironments = new Set<EnvironmentId>();
     for (const candidate of selection) {
       const { environmentId } = candidate;
@@ -1346,7 +1442,10 @@ function ImportStep({
         stopForDeniedAccess();
         return;
       }
-      if (importedProjects.has(candidate.key)) continue;
+      if (importedProjects.has(candidate.key)) {
+        addedProjects += 1;
+        continue;
+      }
       let projectId = resolveOnboardingProjectId(readProjects(), environmentId, candidate);
       if (projectId === null) {
         let attempt = projectAttempts.get(candidate.key);
@@ -1378,6 +1477,7 @@ function ImportStep({
         }
         if (result._tag !== "Success") {
           if (!isAtomCommandInterrupted(result)) {
+            addFailure = squashAtomCommandFailure(result);
             projectAttempts.delete(candidate.key);
             refreshEnvironments.add(environmentId);
           }
@@ -1389,6 +1489,7 @@ function ImportStep({
         stopForDeniedAccess();
         return;
       }
+      addedProjects += 1;
       const threadImportResult = await importThreads({
         environmentId,
         input: { projectId, expectedWorkspaceRoot: candidate.path },
@@ -1419,6 +1520,10 @@ function ImportStep({
     }
     for (const scan of scans) {
       if (refreshEnvironments.has(scan.environmentId)) scan.refresh();
+    }
+    if (addedProjects === 0) {
+      stopWithNothingAdded(addFailure);
+      return;
     }
     setIsImporting(false);
     importedThreadCountRef.current = importedThreadCount;
@@ -1473,7 +1578,7 @@ function ImportStep({
               variant="ghost"
               size="xs"
               disabled={isImporting || selected.length === candidates.length}
-              onClick={() => setSelectedPaths(new Set(candidates.map((item) => item.key)))}
+              onClick={() => setSelectedKeys(new Set(candidates.map((item) => item.key)))}
             >
               Select all
             </Button>
@@ -1481,7 +1586,7 @@ function ImportStep({
               variant="ghost"
               size="xs"
               disabled={isImporting || selected.length === 0}
-              onClick={() => setSelectedPaths(new Set())}
+              onClick={() => setSelectedKeys(new Set())}
             >
               Select none
             </Button>
@@ -1494,9 +1599,12 @@ function ImportStep({
             const scanCandidates = candidates.filter(
               (candidate) => candidate.environmentId === scan.environmentId,
             );
-            const label =
+            const label = privateLabel(
+              "Computer",
+              scan.environmentId,
               environments.find((environment) => environment.environmentId === scan.environmentId)
-                ?.label ?? "Computer";
+                ?.label ?? "Computer",
+            );
             return (
               <fieldset
                 key={scan.environmentId}
@@ -1518,7 +1626,7 @@ function ImportStep({
                   >
                     <span>Could not check projects. {scan.error}</span>
                     <Button variant="ghost" size="sm" onClick={scan.refresh}>
-                      Retry
+                      Try again
                     </Button>
                   </div>
                 ) : scanCandidates.length === 0 ? (
@@ -1534,7 +1642,7 @@ function ImportStep({
                 <ImportCandidateList
                   candidates={scanCandidates}
                   selectedKeys={selectedKeys}
-                  onSelectionChange={setSelectedPaths}
+                  onSelectionChange={setSelectedKeys}
                 />
               </fieldset>
             );
@@ -1542,7 +1650,9 @@ function ImportStep({
         </div>
       </ScrollArea>
       {visibleImportError ? (
-        <p className="mt-3 text-sm text-destructive">{visibleImportError}</p>
+        <p role="alert" className="mt-3 text-sm text-destructive">
+          {visibleImportError}
+        </p>
       ) : null}
       <div className="mt-6 flex flex-wrap items-center justify-end gap-3">
         {nothingToImport ? (
@@ -1617,6 +1727,7 @@ function ImportCandidateList({
         <Collapsible>
           <div className="flex items-center gap-2.5 rounded-md px-2 py-1.5 hover:bg-muted/40">
             <Checkbox
+              aria-label="Other folders"
               checked={otherSelected === other.length}
               indeterminate={otherSelected > 0 && otherSelected < other.length}
               onCheckedChange={(checked) =>
@@ -1661,6 +1772,8 @@ function ImportRepositoryGroup({
   readonly selectedKeys: ReadonlySet<string>;
   readonly onToggle: (keys: ReadonlyArray<string>, checked: boolean) => void;
 }) {
+  const privateLabel = usePrivacyLabel();
+  const label = privateLabel("Project", group.key, group.label);
   const keys = group.candidates.map((candidate) => candidate.key);
   const selectedCount = keys.filter((key) => selectedKeys.has(key)).length;
   const single = group.candidates.length === 1;
@@ -1669,7 +1782,7 @@ function ImportRepositoryGroup({
     return (
       <ImportCandidateRow
         candidate={only}
-        label={group.label}
+        label={label}
         path={only.path}
         checked={selectedKeys.has(only.key)}
         onCheckedChange={(checked) => onToggle([only.key], checked)}
@@ -1680,13 +1793,14 @@ function ImportRepositoryGroup({
     <Collapsible defaultOpen>
       <div className="flex items-center gap-2.5 rounded-md px-2 py-1.5 hover:bg-muted/40">
         <Checkbox
+          aria-label={label}
           checked={selectedCount === keys.length}
           indeterminate={selectedCount > 0 && selectedCount < keys.length}
           onCheckedChange={(checked) => onToggle(keys, checked === true)}
         />
         <CollapsibleTrigger className="group flex min-w-0 flex-1 items-center gap-1.5 text-left">
           <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground transition-transform group-data-panel-open:rotate-90" />
-          <span className="truncate text-sm font-medium">{group.label}</span>
+          <span className="truncate text-sm font-medium">{label}</span>
           <ImportRowMeta
             sources={[...new Set(group.candidates.flatMap((c) => c.sources))]}
             threadCount={group.threadCount}
@@ -1747,6 +1861,8 @@ function ImportCandidateRow({
   readonly checked: boolean;
   readonly onCheckedChange: (checked: boolean) => void;
 }) {
+  const privateLabel = usePrivacyLabel();
+  const shownPath = (real: string) => privateLabel("Folder", real, real);
   return (
     <label
       className={cn(
@@ -1764,12 +1880,12 @@ function ImportCandidateRow({
           ) : null}
           {path !== undefined ? (
             <ProjectPathText
-              path={path}
+              path={shownPath(path)}
               className={label === undefined ? "text-xs" : "text-2xs text-muted-foreground"}
             />
           ) : null}
         </TooltipTrigger>
-        <TooltipPopup variant="code">{candidate.path}</TooltipPopup>
+        <TooltipPopup variant="code">{shownPath(candidate.path)}</TooltipPopup>
       </Tooltip>
       <ImportRowMeta
         sources={nested ? null : candidate.sources}

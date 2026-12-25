@@ -385,7 +385,8 @@ const make = Effect.gen(function* () {
     function* (active) {
       if (!(yield* fs.exists(directory))) return;
       const cutoff = (yield* Clock.currentTimeMillis) - RETENTION_MS;
-      for (const name of yield* fs.readDirectory(directory)) {
+      const names = new Set(yield* fs.readDirectory(directory));
+      for (const name of names) {
         if (
           !name.endsWith(".jsonl") ||
           name === "stats.jsonl" ||
@@ -396,10 +397,23 @@ const make = Effect.gen(function* () {
         const info = yield* fs.stat(file);
         if (info.type !== "File") continue;
         if (info.mtime._tag === "Some" && info.mtime.value.getTime() < cutoff)
-          yield* fs.remove(file);
+          yield* Effect.andThen(
+            fs.remove(file),
+            Effect.sync(() => names.delete(name)),
+          );
         else if (Number(info.size) > MAX_BYTES)
           yield* Effect.logWarning("Large team board journal", { bytes: Number(info.size) });
       }
+      // The index would otherwise keep every lead that ever had a board.
+      const kept = new Map(
+        [...catalog].filter(([id]) => active.has(id) || names.has(path.basename(boardPath(id)))),
+      );
+      if (kept.size === catalog.size) return;
+      yield* replace({
+        filePath: catalogPath,
+        contents: encodeBoardCatalog(Object.fromEntries(kept)),
+      });
+      for (const id of catalog.keys()) if (!kept.has(id)) catalog.delete(id);
     },
     Effect.mapError(
       (cause) => new TeamBoardError({ message: "Could not prune team boards.", cause }),
@@ -426,7 +440,11 @@ const make = Effect.gen(function* () {
         continue;
       }
       const result = yield* Effect.option(load(leadId));
-      if (Option.isNone(result)) continue;
+      if (Option.isNone(result)) {
+        // Still a board, so whoever opens it hears that it could not be read.
+        repos.set(leadId, new Set());
+        continue;
+      }
       const ledger = result.value;
       for (const [id, stats] of Object.entries(ledger.stats)) yield* finish(leadId, id, stats);
       const openRepos = new Set(Object.values(ledger.open ?? {}).map(({ repo }) => repo));

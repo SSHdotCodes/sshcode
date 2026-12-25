@@ -65,6 +65,27 @@ export function runAtAfterClockSetBack(
 }
 
 /**
+ * The fixed time in the time zone of `now` that a run set in another zone stands for, or null
+ * while `dueAt` still stands. It is the nearest one, so no day gets a second run. A day whose
+ * time has passed here already keeps the run it had.
+ */
+export function runAtAfterZoneChange(
+  schedule: ScheduledTaskSchedule,
+  dueAt: DateTime.DateTime,
+  now: DateTime.Zoned,
+): DateTime.DateTime | null {
+  if (schedule.type !== "fixed_time") return null;
+  const here = DateTime.setZone(dueAt, now.zone);
+  let next = nextScheduledRunAt(schedule, DateTime.subtract(here, { hours: 12 }));
+  // Zones lie up to 26 hours apart. Without a run on every day, the nearest one can be further
+  // back than half a day, and the one after it days away.
+  if (next !== null && DateTime.isGreaterThan(next, DateTime.add(here, { hours: 12 })))
+    next = nextScheduledRunAt(schedule, DateTime.subtract(here, { hours: 26 }));
+  if (next === null || !DateTime.isGreaterThan(next, now)) return null;
+  return DateTime.toEpochMillis(next) === DateTime.toEpochMillis(dueAt) ? null : next;
+}
+
+/**
  * Canonical form of a weekday mask, mirroring how `nextScheduledRunAt` reads
  * it: order and duplicates are irrelevant, and an empty/omitted mask means the
  * same as explicitly listing all seven days — daily.

@@ -25,7 +25,6 @@ class E2eConfirmationError extends Schema.TaggedError<E2eConfirmationError>()(
   }
 }
 
-
 /** Require the machine name from an interactive terminal and explicit consent from scripts. */
 export const confirmE2eChange = Effect.fnUntraced(function* (input: {
   readonly isTty: boolean;

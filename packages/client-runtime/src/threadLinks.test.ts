@@ -1,4 +1,10 @@
-import { CommandId, EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  EnvironmentId,
+  ProviderInstanceId,
+  ThreadId,
+  type ThreadLinkRemoteShell,
+} from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { presentThreadShell, type EnvironmentThreadShell } from "./state/models.ts";
@@ -20,10 +26,12 @@ import {
   pendingRemoteLinkMatchCode,
   remoteLinkEndedReasonText,
   remoteLinkErrorText,
+  remoteLinkOutcomeText,
   remoteLinkRowLabel,
   remoteHeldNeedsYouText,
   supportsRemoteThreadLinks,
   threadLinkActionMenuItems,
+  standingLinkEntries,
   threadLinkEntries,
   threadLinkMenuItems,
 } from "./threadLinks.ts";
@@ -266,7 +274,7 @@ describe("remote thread link helpers", () => {
     ],
     [
       "encryption-required",
-      "Links to other computers are off while this computer requires end-to-end encryption.",
+      "Turn off “Only allow encrypted connections from away” on this computer to link with another one.",
     ],
     ["invite-invalid", "This is not a valid SSHCode link invite, or it has expired."],
     ["peer-too-old", "The other SSHCode is too old for linking."],
@@ -300,9 +308,48 @@ describe("remote thread link helpers", () => {
       ...base,
       remote: { ...base.remote, state: "pending" as const, peerName: "Requester" },
     };
-    expect(remoteLinkRowLabel(hostPending.remote)).toBe(
-      "Linked with “Requester” · another computer",
+    // Nobody is linked before the owner approves, whatever name the caller falls back to.
+    expect(remoteLinkRowLabel(hostPending.remote)).toBe("“Requester” wants to link");
+    expect(remoteLinkRowLabel(hostPending.remote, "Linked with “Requester”")).toBe(
+      "“Requester” wants to link",
     );
+    // The other computer sends its chat's title as it is stored, before it has one too.
+    expect(remoteLinkRowLabel({ ...hostPending.remote, peerName: "New thread" })).toBe(
+      "“New chat” wants to link",
+    );
+    expect(remoteLinkRowLabel({ ...active.remote, state: "invited", peerName: "" })).toBe(
+      "Link invite not used yet",
+    );
+    expect(remoteLinkRowLabel({ ...active.remote, state: "ended" }, "Linked with “Mac”")).toBe(
+      "Link with “Workstation” ended",
+    );
+  });
+
+  it("counts no ended link beside one that still stands", () => {
+    const ended = remoteLink("ended", "Old");
+    const over = { ...ended, remote: { ...ended.remote, state: "ended" as const } };
+    const shown = (...links: Array<typeof over | ReturnType<typeof remoteLink>>) =>
+      standingLinkEntries(threadLinkEntries(shell("own", { threadLinks: links }))).map(
+        (entry) => entry.link.id,
+      );
+    expect(shown(over, remoteLink("live", "New"))).toEqual(["live"]);
+    expect(shown(over)).toEqual(["ended"]);
+    expect(shown()).toEqual([]);
+  });
+
+  it("says what became of a link that was just made or pasted", () => {
+    const link = remoteLink("new-link", "");
+    const outcome = (change: Partial<ThreadLinkRemoteShell>) =>
+      remoteLinkOutcomeText(
+        shell("own", { threadLinks: [{ ...link, remote: { ...link.remote, ...change } }] }),
+        "new-link",
+      );
+    expect(remoteLinkOutcomeText(shell("own"), "new-link")).toBeNull();
+    expect(outcome({ role: "host", state: "invited" })).toBeNull();
+    expect(outcome({ role: "dialer", state: "pending" })).toBeNull();
+    expect(outcome({ role: "host", state: "pending" })).toContain("Approve the request");
+    expect(outcome({ state: "active", peerName: "Studio" })).toBe("Linked with “Studio”");
+    expect(outcome({ state: "ended", endedReason: "declined" })).toBe("The other side declined");
   });
 
   it("pluralizes the held-message Needs You row", () => {
@@ -328,8 +375,8 @@ describe("threadLinkActionMenuItems", () => {
   it("names and targets the remaining local peer when a remote link ends", () => {
     // Remote entries can still be in the shell while the capability change propagates.
     expect(threadLinkActionMenuItems({ ...input, remoteSupported: false })).toEqual([
-      { id: `open-linked-chat:${local.id}`, label: "Open B" },
-      { id: `unlink-chat:${local.id}`, label: "Unlink B", destructive: true },
+      { id: `open-linked-chat:${local.id}`, label: "Open B", icon: "square-arrow-out-up-right" },
+      { id: `unlink-chat:${local.id}`, label: "Unlink B", icon: "unlink-2", destructive: true },
     ]);
   });
 
@@ -341,7 +388,7 @@ describe("threadLinkActionMenuItems", () => {
     ).toEqual([]);
     expect(
       threadLinkActionMenuItems({ ...input, thread: unlinked, remoteSupported: true }),
-    ).toEqual([{ id: "link-chat", label: "Link to another chat…" }]);
+    ).toEqual([{ id: "link-chat", label: "Link to another chat…", icon: "link-2" }]);
     // A chat that already has a link can still see and end it.
     const items = threadLinkActionMenuItems({ ...input, remoteSupported: false });
     expect(items.some((item) => item.id === `unlink-chat:${local.id}`)).toBe(true);
@@ -365,14 +412,20 @@ describe("threadLinkActionMenuItems", () => {
       {
         id: "linked-chats",
         label: "Linked chats",
+        icon: "link-2",
         children: [local, second].map((entry, index) => ({
           id: `linked-chat:${entry.id}`,
           label: index === 0 ? "B" : "C",
           children: [
-            { id: `open-linked-chat:${entry.id}`, label: index === 0 ? "Open B" : "Open C" },
+            {
+              id: `open-linked-chat:${entry.id}`,
+              label: index === 0 ? "Open B" : "Open C",
+              icon: "square-arrow-out-up-right",
+            },
             {
               id: `unlink-chat:${entry.id}`,
               label: index === 0 ? "Unlink B" : "Unlink C",
+              icon: "unlink-2",
               destructive: true,
             },
           ],
@@ -386,26 +439,45 @@ describe("threadLinkActionMenuItems", () => {
       {
         id: "linked-chats",
         label: "Linked chats",
+        icon: "link-2",
         children: [
           {
             id: `linked-chat:${local.id}`,
             label: "B",
             children: [
-              { id: `open-linked-chat:${local.id}`, label: "Open B" },
-              { id: `unlink-chat:${local.id}`, label: "Unlink B", destructive: true },
+              {
+                id: `open-linked-chat:${local.id}`,
+                label: "Open B",
+                icon: "square-arrow-out-up-right",
+              },
+              {
+                id: `unlink-chat:${local.id}`,
+                label: "Unlink B",
+                icon: "unlink-2",
+                destructive: true,
+              },
             ],
           },
           {
             id: `linked-chat:${remote.id}`,
             label: "Workstation",
             children: [
-              { id: `link-settings:${remote.id}`, label: "Link settings for Workstation…" },
-              { id: `unlink-chat:${remote.id}`, label: "Unlink Workstation", destructive: true },
+              {
+                id: `link-settings:${remote.id}`,
+                label: "Link settings for Workstation…",
+                icon: "settings",
+              },
+              {
+                id: `unlink-chat:${remote.id}`,
+                label: "Unlink Workstation",
+                icon: "unlink-2",
+                destructive: true,
+              },
             ],
           },
         ],
       },
-      { id: "link-chat", label: "Link to another chat…" },
+      { id: "link-chat", label: "Link to another chat…", icon: "link-2" },
     ]);
   });
 
@@ -457,6 +529,17 @@ describe("linkModelDisplayName", () => {
         providers,
       ),
     ).toBe("Claude Sonnet 4.6");
+  });
+
+  it.each([
+    ["openrouter/anthropic/claude-opus-5.5", "Claude Opus 5.5"],
+    ["openrouter/z-ai/glm-5.4", "GLM 5.4"],
+    ["gpt-6.1-sol", "GPT-6.1-Sol"],
+    ['{"model":"a/b"}', '{"model":"a/b"}'],
+  ])("names a model whose account is gone, not its id: %s", (model, name) => {
+    expect(linkModelDisplayName({ instanceId: ProviderInstanceId.make("gone"), model }, [])).toBe(
+      name,
+    );
   });
 });
 

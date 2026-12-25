@@ -101,6 +101,8 @@ function CommandInput({
   return (
     <div className="px-[var(--command-shell-inset)] py-1.5 [&_[data-slot=autocomplete-start-addon]]:ps-[calc(var(--command-shell-inset)+0.0625rem)]">
       <AutocompleteInput
+        // Its list is always open below it. An inline autocomplete does not say so itself.
+        aria-expanded
         autoFocus
         className={cn(
           "border-transparent! bg-transparent! shadow-none before:hidden has-focus-visible:ring-0 placeholder:text-placeholder *:data-[slot=autocomplete-input]:ps-9! sm:*:data-[slot=autocomplete-input]:ps-[calc(var(--command-shell-inset)+1.5rem)]!",
@@ -188,6 +190,8 @@ function CommandItem({
   return (
     <AutocompleteItem
       className={cn(
+        // The palette is see-through and the row darker still, so quiet words on it need more ink.
+        "data-highlighted:[--contrast-muted-foreground:--alpha(var(--contrast-foreground)/72%)] data-highlighted:[--contrast-secondary-label:var(--contrast-muted-foreground)]",
         "py-1.5 data-selected:bg-foreground/[0.06] data-highlighted:bg-foreground/[0.09] data-highlighted:text-foreground [&[data-highlighted][data-selected]]:bg-foreground/[0.09] [&[data-highlighted][data-selected]]:text-foreground",
         active !== undefined &&
           "cursor-pointer hover:bg-transparent hover:text-inherit data-highlighted:bg-transparent data-highlighted:text-inherit data-selected:bg-transparent data-selected:text-inherit [&[data-highlighted][data-selected]]:bg-transparent [&[data-highlighted][data-selected]]:text-inherit",

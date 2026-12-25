@@ -24,3 +24,11 @@ it("says nothing for a success or an action its own caller cancelled", () => {
   toastCommandFailure(AsyncResult.failure(Cause.interrupt()), "Could not X");
   expect(add).not.toHaveBeenCalled();
 });
+
+it("still says that words were not saved when the request was cut off", () => {
+  toastCommandFailure(AsyncResult.failure(Cause.interrupt()), "Could not save", {
+    cutOffToo: true,
+  });
+  expect(add).toHaveBeenCalledTimes(1);
+  expect(add.mock.calls[0]![0]).toMatchObject({ type: "error", title: "Could not save" });
+});

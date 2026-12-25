@@ -133,6 +133,107 @@ describe("plan contributors", () => {
     });
   });
 
+  it("counts the work of Claude's own subagents, on after the turn that sent them too", () => {
+    const claude = { driver: "claudeAgent", model: "claude-opus-5-6" };
+    const sent = {
+      ...turn("chat", "08:00", "09:00", { tokens: 100, output: 10 }),
+      ...claude,
+      subagents: 1,
+      nextStart: iso("10:00"),
+    };
+    const next = { ...turn("chat", "10:00", "10:30", { tokens: 70 }), ...claude };
+    // Its replies are not in the logs yet: the turn's own count stands, marked as incomplete.
+    const unread = { ...turn("other", "08:00", "09:00", { tokens: 40 }), ...claude, subagents: 1 };
+    const said = (time: string, tokens: number, model = "claude-opus-5-6") => ({
+      ...reply("chat", time, tokens, 0, 0),
+      provider: "claude" as const,
+      model,
+    });
+    const records = [
+      said("08:30", 100),
+      // Claude notes a failed request as an empty reply of no real model.
+      said("08:35", 0, "<synthetic>"),
+      said("08:40", 1000, "claude-haiku-5-5"),
+      said("09:40", 2000, "claude-haiku-5-5"),
+      // The next turn has its own count.
+      said("10:10", 70),
+    ];
+    const work = (modelIds?: readonly string[]) => {
+      const turns = [sent, next, unread];
+      const activity = contributorSamples(
+        turns,
+        from,
+        now,
+        new Map([["claudeAgent", "claude" as const]]),
+        {
+          modelIds,
+          price: ({ model }) =>
+            model === "<synthetic>" ? undefined : model.includes("haiku") ? 0.01 : 1,
+        },
+      );
+      activity.collect("claude", records, () => true);
+      const result = aggregateContributors(
+        turns,
+        activity,
+        iso("00:00"),
+        iso("12:00"),
+        (_, mix) => mix.tokens,
+      );
+      return [
+        result.incompleteTurns,
+        ...result.chats.map(({ threadId, tokens }) => [threadId, tokens]),
+        result.work?.total.costUsd,
+      ];
+    };
+    expect(work()).toEqual([1, ["chat", 3170], ["other", 40], 1.02 + 70 + 40]);
+    // On a limit for some models only, the subagents on others do not count.
+    expect(work(["claude-opus-5-6"])).toEqual([1, ["chat", 170], ["other", 40], 1 + 70 + 40]);
+  });
+
+  it("prices cache writes by how long they are kept, from logs or from the turn's own count", () => {
+    const write = { ...EMPTY_TOTALS, uncachedInputTokens: 10, cacheCreationTokens: 90 };
+    const running = { ...turn("chat", "11:00", null), driver: "claudeAgent" };
+    const finished = {
+      ...turn("done", "01:00", "02:00", { tokens: 100 }),
+      driver: "claudeAgent",
+      cacheWrite: 90,
+    };
+    const other = { ...turn("other", "01:00", "02:00", { tokens: 100 }), cacheWrite: 90 };
+    const turns: ContributorTurn[] = [running, finished, other];
+    const activity = contributorSamples(
+      turns,
+      from,
+      now,
+      new Map([["claudeAgent", "claude"]]),
+      // Five-minute entries cost 1, hour-long ones 2.
+      {
+        price: ({ totals, hourCacheCreationTokens = 0 }) =>
+          totals.cacheCreationTokens + hourCacheCreationTokens,
+      },
+    );
+    activity.collect(
+      "claude",
+      [
+        { ...reply("chat", "11:30", 0, 0, 0), totals: write, hourCacheCreationTokens: 60 },
+        // A subagent's entries live five minutes.
+        { ...reply("chat", "11:40", 0, 0, 0), totals: write },
+      ],
+      () => true,
+    );
+    const { work } = aggregateContributors(
+      turns,
+      activity,
+      iso("00:00"),
+      iso("12:00"),
+      (_, mix) => mix.cacheWriteTokens + mix.hourCacheWriteTokens,
+    );
+    expect(Object.fromEntries(work!.items.map((item) => [item.threadId, item.costUsd]))).toEqual({
+      chat: 240,
+      done: 180,
+      other: 90,
+    });
+  });
+
   it("rolls subagents into the chat they worked for, by price when every model has one", () => {
     const done = (tokens: number, output = 0) => ({ tokens, output, cached: 0 });
     const turns: ContributorTurn[] = [

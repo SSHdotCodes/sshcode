@@ -12,8 +12,11 @@ import {
   type ThreadRemoteLinkCommand,
 } from "@t3tools/contracts";
 import { parseRemoteLinkInviteDeepLink } from "@t3tools/shared/linkInviteDeepLink";
-import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
+import { resolveSelectableModel } from "@t3tools/shared/model";
 
+import { goneModelName } from "./composerModelDisplay.ts";
+import { ENCRYPTED_ONLY_LABEL } from "./connection/encryptedOnly.ts";
+import { displayThreadTitle } from "./privacy.ts";
 import type { EnvironmentThreadShell } from "./state/models.ts";
 
 type LinkShell = Pick<EnvironmentThreadShell, "id" | "threadLink" | "threadLinks">;
@@ -136,7 +139,7 @@ export function linkModelDisplayName(
     (candidate) => candidate.slug === (resolvedSlug ?? modelSelection.model),
   );
   if (known) return known.name;
-  return formatModelSlugName(modelSelection.model);
+  return goneModelName(modelSelection.model);
 }
 
 export type LinkFolderChoice = "from" | "other" | "separate";
@@ -196,6 +199,19 @@ export function threadLinkEntries(
   });
 }
 
+/**
+ * The links a chat's header and list row speak of. An ended link stays on its chat until somebody
+ * unlinks it; it is only named while no other link is left, and is not counted beside one.
+ */
+export function standingLinkEntries(
+  entries: ReadonlyArray<ThreadLinkEntry>,
+): ReadonlyArray<ThreadLinkEntry> {
+  const standing = entries.filter(
+    (entry) => entry.kind === "local" || entry.remote.state !== "ended",
+  );
+  return standing.length > 0 ? standing : entries;
+}
+
 /** Remote links only, in link order. */
 export function remoteThreadLinkEntries(thread: LinkShell | null | undefined) {
   return threadLinkEntries(thread).filter(
@@ -243,7 +259,7 @@ export function remoteLinkErrorText(error: Pick<ThreadLinkError, "message" | "re
     case "no-guest-address":
       return "To create invites here, sign in to T3 Connect in Settings › Connections. Or paste their invite.";
     case "encryption-required":
-      return "Links to other computers are off while this computer requires end-to-end encryption.";
+      return `Turn off “${ENCRYPTED_ONLY_LABEL}” on this computer to link with another one.`;
     case "invite-invalid":
       return "This is not a valid SSHCode link invite, or it has expired.";
     case "peer-too-old":
@@ -257,10 +273,10 @@ export function remoteLinkErrorText(error: Pick<ThreadLinkError, "message" | "re
 
 /** A remote peer's screen name when its first facts have not arrived yet. */
 export function remoteLinkPeerName(remote: Pick<ThreadLinkRemoteShell, "peerName">): string {
-  return remote.peerName.trim() || "The other computer";
+  return displayThreadTitle(remote.peerName.trim()) || "The other computer";
 }
 
-/** The one-line remote-link row in the chat header. */
+/** The one-line remote-link row in the chat header. Only an approved link says "Linked with". */
 export function remoteLinkRowLabel(
   remote: Pick<ThreadLinkRemoteShell, "peerName" | "role" | "state">,
   fallbackLabel?: string | null,
@@ -268,6 +284,9 @@ export function remoteLinkRowLabel(
   if (remote.state === "pending" && remote.role === "dialer") {
     return "Waiting for approval on the other computer";
   }
+  if (remote.state === "pending") return `“${remoteLinkPeerName(remote)}” wants to link`;
+  if (remote.state === "invited") return "Link invite not used yet";
+  if (remote.state === "ended") return `Link with “${remoteLinkPeerName(remote)}” ended`;
   return fallbackLabel ?? `Linked with “${remoteLinkPeerName(remote)}” · another computer`;
 }
 
@@ -292,6 +311,8 @@ export function linkedChatsSummary(firstName: string | null, count: number): str
 export type ThreadLinkActionMenuEntry = {
   readonly id: string;
   readonly label: string;
+  /** Drawn by the web and desktop menus; the phone picks its own. */
+  readonly icon?: string;
   readonly destructive?: boolean;
   readonly children?: ReadonlyArray<ThreadLinkActionMenuEntry>;
 };
@@ -322,20 +343,34 @@ export function threadLinkActionMenuItems(input: {
     const linkId = entry.link.id;
     const actions: ThreadLinkActionMenuEntry[] = [
       entry.kind === "local"
-        ? { id: `open-linked-chat:${linkId}`, label: `Open ${name}` }
-        : { id: `link-settings:${linkId}`, label: `Link settings for ${name}…` },
+        ? {
+            id: `open-linked-chat:${linkId}`,
+            label: `Open ${name}`,
+            icon: "square-arrow-out-up-right",
+          }
+        : {
+            id: `link-settings:${linkId}`,
+            label: `Link settings for ${name}…`,
+            icon: "settings",
+          },
     ];
     if (input.permitted) {
-      actions.push({ id: `unlink-chat:${linkId}`, label: `Unlink ${name}`, destructive: true });
+      actions.push({
+        id: `unlink-chat:${linkId}`,
+        label: `Unlink ${name}`,
+        icon: "unlink-2",
+        destructive: true,
+      });
     }
     return { id: `linked-chat:${linkId}`, label: name, children: actions };
   });
 
   const items: ThreadLinkActionMenuEntry[] = [];
   if (peers.length === 1) items.push(...peers[0]!.children);
-  if (peers.length > 1) items.push({ id: "linked-chats", label: "Linked chats", children: peers });
+  if (peers.length > 1)
+    items.push({ id: "linked-chats", label: "Linked chats", icon: "link-2", children: peers });
   if (input.remoteSupported && input.permitted && peers.length < THREAD_LINKS_LIMIT) {
-    items.push({ id: "link-chat", label: "Link to another chat…" });
+    items.push({ id: "link-chat", label: "Link to another chat…", icon: "link-2" });
   }
   return items;
 }
@@ -394,6 +429,33 @@ export function pendingRemoteLinkMatchCode(
   if (fromShell) return fromShell;
   const fromInitial = initialMatchCode?.trim();
   return fromInitial ? fromInitial : null;
+}
+
+/**
+ * What became of a link a screen just made or pasted, for the box that waits on it. `null` while
+ * nothing has happened yet, also before the chat has heard of the link.
+ */
+export function remoteLinkOutcomeText(
+  thread: LinkShell | null | undefined,
+  linkId: string | null | undefined,
+): string | null {
+  const entry = linkId ? threadLinkEntryById(thread, linkId) : undefined;
+  if (entry?.kind !== "remote") return null;
+  const { remote } = entry;
+  switch (remote.state) {
+    case "active":
+      return `Linked with “${remoteLinkPeerName(remote)}”`;
+    case "ended":
+      return remote.endedReason
+        ? remoteLinkEndedReasonText(remote.endedReason)
+        : "This link has ended";
+    case "pending":
+      return remote.role === "host"
+        ? "Your invite was used. Approve the request in this chat."
+        : null;
+    case "invited":
+      return null;
+  }
 }
 
 /** Default in-memory retention for an unconsumed deep-linked invite (~10 minutes). */

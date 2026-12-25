@@ -1,4 +1,8 @@
-import { isWindowsAbsolutePath, stripSlashPrefixedWindowsDrive } from "./path.ts";
+import {
+  isWindowsAbsolutePath,
+  stripSlashPrefixedWindowsDrive,
+  workspaceRelativeFilePath,
+} from "./path.ts";
 import {
   type FilePathPosition,
   formatFilePathPosition,
@@ -14,6 +18,31 @@ const RELATIVE_FILE_PATH_PATTERN =
 
 const RELATIVE_FILE_NAME_PATTERN =
   /^[A-Za-z0-9._-]+(?: +[A-Za-z0-9._-]+)*\.[A-Za-z0-9_-]+(?::\d+){0,2}$/;
+
+// A link names its file on purpose, so any name in a folder counts: `app/(auth)/[id]/page.tsx`,
+// `src/routes/+page.svelte`, `docs/übung/a.md`, `src/components/`. Without a folder it needs an
+// extension, and `me@example.com` stays an address.
+const LINKED_SEGMENT = String.raw`[^\s\p{Cc}/\\:*?"<>|{}]+(?: +[^\s\p{Cc}/\\:*?"<>|{}]+)*`;
+const LINKED_FILE_PATH_PATTERN = new RegExp(
+  `^(?:${LINKED_SEGMENT}/)+(?:${LINKED_SEGMENT}(?::\\d+){0,2})?$`,
+  "u",
+);
+const LINKED_FILE_NAME_PATTERN = new RegExp(
+  String.raw`^(?!.*@)${LINKED_SEGMENT}\.[A-Za-z0-9_-]+$`,
+  "u",
+);
+
+// Inline code can as well be a flag, a variable or an import (`--out=dist/a.js`, `$HOME/.zshrc`,
+// `@/ui/button.tsx`), so beyond plain names only the forms routers use count, and those starting
+// with `@` or `$` not as the first folder.
+const ROUTE_WORD = String.raw`[\p{L}\p{M}\p{N}._+-]`;
+// One piece of a name. Only the pattern below repeats it: a repeat within a repeat takes twice as
+// long with each letter of a path that does not match.
+const ROUTE_PIECE = String.raw`${ROUTE_WORD}|\(${ROUTE_WORD}+\)|\[{1,2}${ROUTE_WORD}+\]{1,2}`;
+const INLINE_ROUTE_PATH_PATTERN = new RegExp(
+  String.raw`^(?!-)(?:${ROUTE_PIECE})+(?:/@?(?:${ROUTE_PIECE}|\$)+)+(?::\d+){0,2}$`,
+  "u",
+);
 
 const EXTERNAL_SCHEME_PATTERN = /^([A-Za-z][A-Za-z0-9+.-]*):(.*)$/;
 
@@ -225,6 +254,7 @@ export function inlineCodeFilePathCandidate(codeText: string): string | null {
         .at(-1) ?? "";
     if (VERSION_SUFFIX_PATTERN.test(basename)) return null;
     if (!hasPosition && !FILE_EXTENSION_PATTERN.test(basename)) return null;
+    if (!parsePlainFileLink(candidate) && !INLINE_ROUTE_PATH_PATTERN.test(candidate)) return null;
   }
   return candidate;
 }
@@ -374,7 +404,26 @@ function hasExternalScheme(path: string): boolean {
   return !POSITION_ONLY_PATTERN.test(rest);
 }
 
+/** The file a link's destination names, with its line. Null for web addresses, routes and prose. */
 export function parseMarkdownFileLink(href: string): FilePathPosition | null {
+  return parseFileLink(
+    href,
+    (path, authoredPath) =>
+      looksLikeFilePath(path, authoredPath) ||
+      (!path.startsWith("/") &&
+        (LINKED_FILE_PATH_PATTERN.test(authoredPath) || LINKED_FILE_NAME_PATTERN.test(path))),
+  );
+}
+
+/** Only the destinations that builds before app/(auth)/page.tsx was a link read as files too. */
+export function parsePlainFileLink(href: string): FilePathPosition | null {
+  return parseFileLink(href, looksLikeFilePath);
+}
+
+function parseFileLink(
+  href: string,
+  looksLikeFile: (path: string, authoredPath: string) => boolean,
+): FilePathPosition | null {
   const normalized = normalizeMarkdownLinkDestination(href);
   if (normalized.length === 0 || normalized.startsWith("#") || normalized.startsWith("//")) {
     return null;
@@ -389,7 +438,7 @@ export function parseMarkdownFileLink(href: string): FilePathPosition | null {
   if (path.length === 0 || hasExternalScheme(path)) return null;
 
   const position = splitFilePathPosition(path, hash);
-  return looksLikeFilePath(position.path, path) ? position : null;
+  return looksLikeFile(position.path, path) ? position : null;
 }
 
 const FENCED_CODE_SEGMENT_PATTERN = /(```[\s\S]*?(?:```|$))/;
@@ -532,6 +581,24 @@ function markdownLinkTailScanner(markdown: string) {
   };
 }
 
+/** How far past its first `)` an address is followed, so unfinished text costs no more than that. */
+const MAX_PAIRED_HREF_LENGTH = 512;
+
+/** `app/(auth)/page.tsx` goes on past the `)` of a pair. Null when what follows is no such address. */
+function pairedHrefEnd(markdown: string, start: number, firstEnd: number): number | null {
+  if (markdown[firstEnd] !== ")") return null;
+  let open = markdown.slice(start, firstEnd).split("(").length - 1;
+  if (open === 0) return null;
+  const limit = Math.min(markdown.length, firstEnd + MAX_PAIRED_HREF_LENGTH);
+  for (let index = firstEnd; index < limit; index++) {
+    const char = markdown[index]!;
+    if (char === "(") open += 1;
+    else if (char === ")") open -= 1;
+    if (open < 0 || (open === 0 && /\s/.test(char))) return index;
+  }
+  return null;
+}
+
 function markdownLinkDestinationScanner(markdown: string) {
   const whitespaceEnd = markdownRunEndFinder(markdown, /\S/g);
   const angleEnd = markdownRunEndFinder(markdown, /\\[\\<>]|[<>\r\n]/g);
@@ -551,6 +618,11 @@ function markdownLinkDestinationScanner(markdown: string) {
       }
     }
     const hrefEnd = bareEnd(hrefStart);
+    const pairedEnd = pairedHrefEnd(markdown, hrefStart, hrefEnd);
+    const pairedTail = pairedEnd === null ? null : bareTail(pairedEnd);
+    if (pairedEnd !== null && pairedTail !== null) {
+      return { hrefStart, hrefEnd: pairedEnd, end: pairedTail };
+    }
     const end = bareTail(hrefEnd);
     return end === null ? null : { hrefStart, hrefEnd, end };
   };
@@ -614,4 +686,29 @@ export function resolveMarkdownFileLinkTarget(
 
 export function isWindowsDrivePathHref(href: string): boolean {
   return /^[A-Za-z]:[\\/]/.test(safeDecodeURIComponent(href));
+}
+
+/** GitHub's heading anchor slug, so `[Setup](#setup)` table-of-contents links find their heading. */
+export function githubHeadingSlug(text: string): string {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, "")
+    .replace(/ /g, "-");
+}
+
+/**
+ * Prose in a workspace file names other files from the repo root (`docs/ai/design.md`),
+ * unlike an explicit link. Single-segment names (`design.md:12`) and `./`, `../`
+ * paths still read as siblings, and files outside the workspace keep their own base.
+ */
+export function inlineCodePathNamesFromWorkspaceRoot(
+  candidate: string,
+  cwd: string | undefined,
+  baseDir: string | undefined,
+): boolean {
+  if (!cwd || !baseDir || !isRelativeFilePath(candidate)) return false;
+  if (/^(?:~|\.{1,2})\//.test(candidate)) return false;
+  if (!splitFilePathPosition(candidate).path.includes("/")) return false;
+  return workspaceRelativeFilePath(baseDir, cwd) !== null;
 }

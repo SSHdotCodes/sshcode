@@ -49,6 +49,7 @@ import { Route as ChatDraftDraftIdRouteImport } from './routes/_chat.draft.$draf
 import { Route as ChatEnvironmentIdThreadIdRouteImport } from './routes/_chat.$environmentId.$threadId'
 import { Route as ChatWorkflowsEnvironmentIdWorkflowIdRouteImport } from './routes/_chat.workflows.$environmentId.$workflowId'
 import { Route as ChatTerminalEnvironmentIdSessionIdRouteImport } from './routes/_chat.terminal.$environmentId.$sessionId'
+import { Route as ChatTeamLeadEnvironmentIdLeadThreadIdRouteImport } from './routes/_chat.team.$leadEnvironmentId.$leadThreadId'
 import { Route as ChatWorkflowsEnvironmentIdRunsRunIdRouteImport } from './routes/_chat.workflows.$environmentId.runs.$runId'
 
 const WelcomeRoute = WelcomeRouteImport.update({
@@ -254,6 +255,12 @@ const ChatTerminalEnvironmentIdSessionIdRoute =
     path: '/terminal/$environmentId/$sessionId',
     getParentRoute: () => ChatRoute,
   } as any)
+const ChatTeamLeadEnvironmentIdLeadThreadIdRoute =
+  ChatTeamLeadEnvironmentIdLeadThreadIdRouteImport.update({
+    id: '/team/$leadEnvironmentId/$leadThreadId',
+    path: '/team/$leadEnvironmentId/$leadThreadId',
+    getParentRoute: () => ChatRoute,
+  } as any)
 const ChatWorkflowsEnvironmentIdRunsRunIdRoute =
   ChatWorkflowsEnvironmentIdRunsRunIdRouteImport.update({
     id: '/workflows/$environmentId/runs/$runId',
@@ -299,6 +306,7 @@ export interface FileRoutesByFullPath {
   '/draft/$draftId': typeof ChatDraftDraftIdRoute
   '/terminal/': typeof ChatTerminalIndexRoute
   '/workflows/': typeof ChatWorkflowsIndexRoute
+  '/team/$leadEnvironmentId/$leadThreadId': typeof ChatTeamLeadEnvironmentIdLeadThreadIdRoute
   '/terminal/$environmentId/$sessionId': typeof ChatTerminalEnvironmentIdSessionIdRoute
   '/workflows/$environmentId/$workflowId': typeof ChatWorkflowsEnvironmentIdWorkflowIdRoute
   '/workflows/$environmentId/runs/$runId': typeof ChatWorkflowsEnvironmentIdRunsRunIdRoute
@@ -341,6 +349,7 @@ export interface FileRoutesByTo {
   '/draft/$draftId': typeof ChatDraftDraftIdRoute
   '/terminal': typeof ChatTerminalIndexRoute
   '/workflows': typeof ChatWorkflowsIndexRoute
+  '/team/$leadEnvironmentId/$leadThreadId': typeof ChatTeamLeadEnvironmentIdLeadThreadIdRoute
   '/terminal/$environmentId/$sessionId': typeof ChatTerminalEnvironmentIdSessionIdRoute
   '/workflows/$environmentId/$workflowId': typeof ChatWorkflowsEnvironmentIdWorkflowIdRoute
   '/workflows/$environmentId/runs/$runId': typeof ChatWorkflowsEnvironmentIdRunsRunIdRoute
@@ -385,6 +394,7 @@ export interface FileRoutesById {
   '/_chat/draft/$draftId': typeof ChatDraftDraftIdRoute
   '/_chat/terminal/': typeof ChatTerminalIndexRoute
   '/_chat/workflows/': typeof ChatWorkflowsIndexRoute
+  '/_chat/team/$leadEnvironmentId/$leadThreadId': typeof ChatTeamLeadEnvironmentIdLeadThreadIdRoute
   '/_chat/terminal/$environmentId/$sessionId': typeof ChatTerminalEnvironmentIdSessionIdRoute
   '/_chat/workflows/$environmentId/$workflowId': typeof ChatWorkflowsEnvironmentIdWorkflowIdRoute
   '/_chat/workflows/$environmentId/runs/$runId': typeof ChatWorkflowsEnvironmentIdRunsRunIdRoute
@@ -429,6 +439,7 @@ export interface FileRouteTypes {
     | '/draft/$draftId'
     | '/terminal/'
     | '/workflows/'
+    | '/team/$leadEnvironmentId/$leadThreadId'
     | '/terminal/$environmentId/$sessionId'
     | '/workflows/$environmentId/$workflowId'
     | '/workflows/$environmentId/runs/$runId'
@@ -471,6 +482,7 @@ export interface FileRouteTypes {
     | '/draft/$draftId'
     | '/terminal'
     | '/workflows'
+    | '/team/$leadEnvironmentId/$leadThreadId'
     | '/terminal/$environmentId/$sessionId'
     | '/workflows/$environmentId/$workflowId'
     | '/workflows/$environmentId/runs/$runId'
@@ -514,6 +526,7 @@ export interface FileRouteTypes {
     | '/_chat/draft/$draftId'
     | '/_chat/terminal/'
     | '/_chat/workflows/'
+    | '/_chat/team/$leadEnvironmentId/$leadThreadId'
     | '/_chat/terminal/$environmentId/$sessionId'
     | '/_chat/workflows/$environmentId/$workflowId'
     | '/_chat/workflows/$environmentId/runs/$runId'
@@ -812,6 +825,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ChatTerminalEnvironmentIdSessionIdRouteImport
       parentRoute: typeof ChatRoute
     }
+    '/_chat/team/$leadEnvironmentId/$leadThreadId': {
+      id: '/_chat/team/$leadEnvironmentId/$leadThreadId'
+      path: '/team/$leadEnvironmentId/$leadThreadId'
+      fullPath: '/team/$leadEnvironmentId/$leadThreadId'
+      preLoaderRoute: typeof ChatTeamLeadEnvironmentIdLeadThreadIdRouteImport
+      parentRoute: typeof ChatRoute
+    }
     '/_chat/workflows/$environmentId/runs/$runId': {
       id: '/_chat/workflows/$environmentId/runs/$runId'
       path: '/workflows/$environmentId/runs/$runId'
@@ -833,6 +853,7 @@ interface ChatRouteChildren {
   ChatDraftDraftIdRoute: typeof ChatDraftDraftIdRoute
   ChatTerminalIndexRoute: typeof ChatTerminalIndexRoute
   ChatWorkflowsIndexRoute: typeof ChatWorkflowsIndexRoute
+  ChatTeamLeadEnvironmentIdLeadThreadIdRoute: typeof ChatTeamLeadEnvironmentIdLeadThreadIdRoute
   ChatTerminalEnvironmentIdSessionIdRoute: typeof ChatTerminalEnvironmentIdSessionIdRoute
   ChatWorkflowsEnvironmentIdWorkflowIdRoute: typeof ChatWorkflowsEnvironmentIdWorkflowIdRoute
   ChatWorkflowsEnvironmentIdRunsRunIdRoute: typeof ChatWorkflowsEnvironmentIdRunsRunIdRoute
@@ -849,6 +870,8 @@ const ChatRouteChildren: ChatRouteChildren = {
   ChatDraftDraftIdRoute: ChatDraftDraftIdRoute,
   ChatTerminalIndexRoute: ChatTerminalIndexRoute,
   ChatWorkflowsIndexRoute: ChatWorkflowsIndexRoute,
+  ChatTeamLeadEnvironmentIdLeadThreadIdRoute:
+    ChatTeamLeadEnvironmentIdLeadThreadIdRoute,
   ChatTerminalEnvironmentIdSessionIdRoute:
     ChatTerminalEnvironmentIdSessionIdRoute,
   ChatWorkflowsEnvironmentIdWorkflowIdRoute:

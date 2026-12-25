@@ -52,6 +52,7 @@ export async function renderRoot(app: ReactNode, ready: Promise<unknown>): Promi
         )}
       </StrictMode>,
     );
+    chunkLoadState.rendered = true;
   } catch (error) {
     // Let the bootstrap entry show the error unless a reload is already scheduled.
     if (chunkLoadState.reloadScheduled) return;

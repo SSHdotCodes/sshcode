@@ -1,4 +1,5 @@
 import type { McpServerVariable, ResolvedMcpServer } from "@t3tools/contracts";
+import type { LeftOutMcpServer } from "@t3tools/provider-core/server/mcpSession";
 
 const REFERENCE = /\$\{(?:env:)?([A-Za-z_][A-Za-z0-9_]*)\}|\{\{([A-Z_][A-Z0-9_]*)\}\}/g;
 
@@ -28,8 +29,13 @@ export function environmentReferenceNames(servers: ReadonlyArray<ResolvedMcpServ
 export function expandEnvironmentReferences(
   servers: ReadonlyArray<ResolvedMcpServer>,
   lookup: (name: string) => string | undefined,
-): { readonly servers: ReadonlyArray<ResolvedMcpServer>; readonly missing: ReadonlyArray<string> } {
+): {
+  readonly servers: ReadonlyArray<ResolvedMcpServer>;
+  readonly missing: ReadonlyArray<string>;
+  readonly leftOut: ReadonlyArray<LeftOutMcpServer>;
+} {
   const missing = new Set<string>();
+  const leftOut: Array<LeftOutMcpServer> = [];
   const expanded = servers.flatMap((server): ReadonlyArray<ResolvedMcpServer> => {
     const unset = new Set<string>();
     const expand = (value: string) =>
@@ -71,11 +77,15 @@ export function expandEnvironmentReferences(
           };
     if (unset.size > 0) {
       for (const name of unset) missing.add(name);
+      leftOut.push({
+        name: server.name,
+        reason: `${[...unset].join(" and ")} ${unset.size === 1 ? "is" : "are"} not set on this computer`,
+      });
       return [];
     }
     return [{ ...server, transport }];
   });
-  return { servers: expanded, missing: [...missing] };
+  return { servers: expanded, missing: [...missing], leftOut };
 }
 
 /** Report a missing name once across all servers and chats during the shell cache period. */

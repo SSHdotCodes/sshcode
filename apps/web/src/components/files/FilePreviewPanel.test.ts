@@ -1,3 +1,4 @@
+import { filePreviewReadErrorMessage } from "@t3tools/client-runtime/file-read-error";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { ProjectReadFileError } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
@@ -10,7 +11,6 @@ import {
 } from "./fileCommentAnnotations";
 import {
   copyableFilePreviewContents,
-  filePreviewReadErrorMessage,
   isMarkdownPreviewFile,
   resolveFilePreviewPath,
   setMarkdownTaskChecked,
@@ -38,13 +38,13 @@ describe("copyable file preview contents", () => {
 
 describe("file preview read errors", () => {
   it.each([
-    ["path_not_file", "The path is a directory or special file, not a regular file."],
-    ["binary_file", "The file is binary and cannot be displayed as text."],
-    ["workspace_path_outside_root", "The requested path is outside the workspace."],
-    ["resolved_path_outside_root", "The path resolves to a location outside the workspace."],
+    ["path_not_file", "This is a folder or a special file, so it cannot be opened here."],
+    ["binary_file", "This is not a text file, so it cannot be shown as text."],
+    ["workspace_path_outside_root", "This file is outside the project's folder."],
+    ["resolved_path_outside_root", "This is a link to a file outside the project's folder."],
     [
       "operation_failed",
-      "The file could not be accessed or read. It may be missing or inaccessible.",
+      "This file could not be read. It may be gone, or SSHCode is not allowed to read it.",
     ],
   ] as const)("describes %s without revealing the platform cause", (failure, message) => {
     const error = new ProjectReadFileError({
@@ -66,7 +66,9 @@ describe("file preview read errors", () => {
       operation: "realpath-workspace-root",
       operationPath: "/workspace",
     });
-    expect(filePreviewReadErrorMessage(error)).toBe("The workspace folder could not be accessed.");
+    expect(filePreviewReadErrorMessage(error)).toBe(
+      "The project's folder could not be opened. It may have been moved or deleted.",
+    );
   });
 
   it("preserves the public message from older servers", () => {

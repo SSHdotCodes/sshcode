@@ -7,6 +7,7 @@ import {
   BrowserPeer,
   browserPeerKey,
   browserOutbox,
+  deliverBrowserPacket,
   MacBrowserImports,
   type ProfileCookie,
 } from "@t3tools/shared/browserPeer";
@@ -41,6 +42,7 @@ describe("Mac browser pairing", () => {
       ({
         cookies: {
           on: vi.fn(),
+          flushStore: vi.fn(async () => {}),
           get: vi.fn(async () => [
             {
               domain: "login.example.com",
@@ -94,6 +96,70 @@ describe("Mac browser pairing", () => {
       for (const binding of attached.mock.results)
         if (binding.type === "return") binding.value.close();
     }
+  });
+
+  it("does not sign Remote out when the app dies right after a sign-in on the Mac", async () => {
+    const stateFor = async (name: string) => {
+      const state = tempDir(name);
+      await NodeFSP.mkdir(state + "/secrets", { mode: 0o700 });
+      return state;
+    };
+    const loadKey = async () => browserPeerKey(Buffer.alloc(32, 7));
+    const [macState, remoteState] = [await stateFor("mac-killed-"), await stateFor("remote-")];
+    // Electron keeps a new cookie in memory for up to 30 seconds unless the store is flushed.
+    let disk: Electron.Cookie[] = [];
+    const openApp = () => {
+      const jar = new Map(disk.map((cookie) => [cookie.name, cookie]));
+      const port = desktopProfilePort({
+        get: async () => [...jar.values()],
+        set: async (details) => {
+          const { name = "", value = "", expirationDate = 0 } = details;
+          if (expirationDate > 1) jar.set(name, signIn(value));
+          else jar.delete(name);
+        },
+        flushStore: async () => {
+          disk = [...jar.values()];
+        },
+      });
+      const peer = new BrowserPeer(macState, "Mac", loadKey);
+      return { jar, look: () => peer.update("default", port) };
+    };
+    const signIn = (value: string): Electron.Cookie => ({
+      domain: ".example.com",
+      hostOnly: false,
+      name: "session",
+      httpOnly: true,
+      secure: true,
+      path: "/",
+      session: false,
+      sameSite: "strict",
+      expirationDate: 4_000_000_000,
+      value,
+    });
+    const remoteJar = new Map<string, ProfileCookie>();
+    const remote = new BrowserPeer(remoteState, "Remote", loadKey);
+    const deliver = async () => {
+      await deliverBrowserPacket(remoteState, (await browserOutbox(macState))!);
+      await remote.update("default", {
+        read: async () => [...remoteJar.values()],
+        apply: async (remove, put) => {
+          for (const cookie of remove) remoteJar.delete(cookie.name);
+          for (const cookie of put) remoteJar.set(cookie.name, cookie);
+        },
+      });
+    };
+
+    const before = openApp();
+    before.jar.set("session", signIn("new"));
+    await before.look();
+    await deliver();
+    expect(remoteJar.get("session")?.value).toBe("new");
+    // The app is gone without a goodbye; what it had not written to disk is lost.
+    const after = openApp();
+    await after.look();
+    await deliver();
+    expect(remoteJar.get("session")?.value).toBe("new");
+    expect(after.jar.get("session")?.value).toBe("new");
   });
 
   it("omits the Electron domain for host-only sign-ins and expires only the target", async () => {

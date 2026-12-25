@@ -62,6 +62,8 @@ const HARNESS_CHANGED_NOTE =
 
 export interface ThreadDetailsUsageInput {
   readonly providerInstanceId: ProviderInstanceId | null;
+  /** The chat's model: a refused key can be about one maker's models only. */
+  readonly model?: string | undefined;
   readonly providers: readonly ServerProvider[];
   readonly sources: UsageLimitSourceSnapshots;
   readonly contextWindow: ContextWindowSnapshot | null;
@@ -113,9 +115,10 @@ export function chatUsageSummary(
  */
 export function ThreadDetailsAccountNotice({
   providerInstanceId,
+  model,
   providers,
   environmentId,
-}: Pick<ThreadDetailsUsageInput, "providerInstanceId" | "providers"> & {
+}: Pick<ThreadDetailsUsageInput, "providerInstanceId" | "model" | "providers"> & {
   readonly environmentId: EnvironmentId;
 }) {
   const clear = useAtomCommand(serverEnvironment.refreshProviders);
@@ -128,7 +131,9 @@ export function ThreadDetailsAccountNotice({
   const now = Date.parse(`${useNowMinute()}:00Z`);
   const provider = providers.find((entry) => entry.instanceId === providerInstanceId);
   const health =
-    provider && rememberedAccountFailure(provider) ? providerHealthNotice(provider, now) : null;
+    provider && rememberedAccountFailure(provider, model)
+      ? providerHealthNotice(provider, now, model)
+      : null;
   if (!health) return null;
   return (
     <div className="border-b border-border/65 px-4.5 py-2.5 text-xs text-warning-foreground">
@@ -536,6 +541,7 @@ function UsageRow({
           ) : (
             <div
               tabIndex={0}
+              role="img"
               aria-label={`${label}: ${ariaValue}`}
               className={cn(rowClass, "cursor-default")}
             />

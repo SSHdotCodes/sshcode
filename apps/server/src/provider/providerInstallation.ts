@@ -71,7 +71,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
           new ProviderSetupError({
             instanceId,
             operation,
-            detail: "Could not read provider installation settings.",
+            detail: "The settings of this account could not be read. Try again.",
           }),
       ),
     );
@@ -89,7 +89,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
       return yield* new ProviderSetupError({
         instanceId,
         operation,
-        detail: "Managed installation is not available for this provider instance.",
+        detail: "SSHCode cannot install this provider. Install it yourself, then check it here.",
       });
     }
     const installation = isCodex ? codexInstallation : antigravityInstallation;
@@ -98,7 +98,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
       new ProviderSetupError({
         instanceId,
         operation,
-        detail: "The provider instance configuration is invalid.",
+        detail: "The settings of this account are not valid. Check them first.",
       });
     const config = isCodex
       ? yield* decodeCodexSettings(entries[instanceId]?.config ?? {}).pipe(
@@ -111,7 +111,8 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
       return yield* new ProviderSetupError({
         instanceId,
         operation,
-        detail: "Choose managed setup to install Codex in SSHCode.",
+        detail:
+          "This account uses the Codex you installed yourself. Let SSHCode set up Codex to install it here.",
       });
     }
     if (managedOnly && config.binaryPath && (!isCodex || config.binaryPath !== "codex")) {
@@ -119,7 +120,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
         instanceId,
         operation,
         detail:
-          "This instance uses a custom executable. Clear its binary path to manage installation in SSHCode.",
+          "This account uses its own program. Clear its binary path to let SSHCode install and update it.",
       });
     }
     return { installation, driver: instance.driverKind };

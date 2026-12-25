@@ -892,6 +892,36 @@ describe("mergeUsage", () => {
     }
   });
 
+  it("adds every account of a day that only a later partial scan has", () => {
+    const source = { provider: "claude" as const, hostId: "mac", homePath: "/home/theo/.claude" };
+    const nextDay = { day: "2026-08-08" as UsageDay, sourcePath: source.homePath };
+    const partialSummary = summary(
+      [
+        bucket({ ...nextDay, instanceId: "first", costUsd: 6 }),
+        bucket({ ...nextDay, instanceId: "second", costUsd: 4 }),
+      ],
+      [source],
+    );
+    const partial = {
+      ...partialSummary,
+      readAt: "2026-08-08T01:00:00.000Z",
+      sources: partialSummary.sources.map((entry) => ({ ...entry, status: "partial" as const })),
+    };
+    const merged = mergeUsage(
+      [
+        environment("old", summary([bucket()], [source])),
+        environment("new", partial),
+        // Another server that read the same day must not add it again.
+        environment("newer", { ...partial, readAt: "2026-08-08T02:00:00.000Z" }),
+      ],
+      USAGE_CONTRACT_VERSION,
+    );
+    expect(merged.daily.map(({ day, costUsd }) => [day, costUsd])).toEqual([
+      ["2026-08-07", 10],
+      ["2026-08-08", 10],
+    ]);
+  });
+
   it("retains a complete cell when a larger partial cell may have skipped old records", () => {
     const source = { provider: "claude" as const, hostId: "mac", homePath: "/home/theo/.claude" };
     const complete = environment("old", summary([bucket()], [source]));

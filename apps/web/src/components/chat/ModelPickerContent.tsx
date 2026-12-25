@@ -162,6 +162,7 @@ import {
   useUpdateEnvironmentModelPreferences,
 } from "~/hooks/useSettings";
 import { modelRankingTierLookup } from "@t3tools/shared/modelRankings";
+import { reorderAccessibility } from "~/lib/reorderAccessibility";
 import { cn } from "~/lib/utils";
 import { getVirtualizedScrollFadeClassName } from "../ui/scroll-area";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
@@ -1834,6 +1835,22 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       ]),
     [offeredKeys, offeredModels, visibleModels],
   );
+  /** What a click or Enter on a row does. */
+  const runRow = (rowKey: string, additive: boolean) => {
+    const legacyMakerId = parseModelPickerLegacySectionKey(rowKey);
+    if (legacyMakerId) {
+      toggleLegacySection(legacyMakerId);
+      return;
+    }
+    if (parseModelPickerMacAppKey(rowKey)) {
+      skydive.open();
+      props.onRequestClose?.();
+      return;
+    }
+    // The keyboard reaches rows that a click cannot.
+    if (filteredModelByKey.get(rowKey)?.disabledReason) return;
+    pickModelKey(rowKey, additive);
+  };
   const [modelListContentSize, setModelListContentSize] = useState(
     () => filteredItemKeys.length * MODEL_LIST_ESTIMATED_ITEM_SIZE,
   );
@@ -1853,6 +1870,12 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   // Fit the list to its rows plus the combobox list `py-1` and LegendList `py-1.5`.
   const modelListHeight =
     filteredItemKeys.length === 0 ? 0 : `calc(${modelListContentSize}px + var(--spacing) * 5)`;
+  // Other rows start at their top: the list keeps its place, and the first match, which Enter
+  // picks, would be out of sight.
+  const listedRows = isSearching ? `search:${searchQuery.trim()}` : selectedInstanceId;
+  useLayoutEffect(() => {
+    void modelListRef.current?.scrollToOffset({ offset: 0, animated: false });
+  }, [listedRows]);
   const updateModelListScrollFades = useCallback(() => {
     const scrollElement = modelListRef.current?.getScrollableNode();
     if (!(scrollElement instanceof HTMLElement)) {
@@ -2139,20 +2162,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                 if (typeof modelKey !== "string") {
                   return;
                 }
-                const legacyMakerId = parseModelPickerLegacySectionKey(modelKey);
-                if (legacyMakerId) {
-                  toggleLegacySection(legacyMakerId);
-                  return;
-                }
-                if (parseModelPickerMacAppKey(modelKey)) {
-                  skydive.open();
-                  props.onRequestClose?.();
-                  return;
-                }
-                pickModelKey(
-                  modelKey,
-                  "shiftKey" in details.event && details.event.shiftKey === true,
-                );
+                runRow(modelKey, "shiftKey" in details.event && details.event.shiftKey === true);
               }}
             >
               <div
@@ -2247,21 +2257,20 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                       props.onRequestClose?.();
                       return;
                     }
-                    if (e.key === "Enter" && highlightedModelKeyRef.current) {
-                      (
-                        e as typeof e & { preventBaseUIHandler?: () => void }
-                      ).preventBaseUIHandler?.();
-                      e.preventDefault();
-                      e.stopPropagation();
-                      const legacyMakerId = parseModelPickerLegacySectionKey(
-                        highlightedModelKeyRef.current,
-                      );
-                      if (legacyMakerId) {
-                        toggleLegacySection(legacyMakerId);
-                        return;
+                    if (e.key === "Enter") {
+                      // An Enter that confirms an IME conversion is part of the typing.
+                      const confirmsText = e.nativeEvent.isComposing || e.keyCode === 229;
+                      const rowKey = highlightedModelKeyRef.current;
+                      if (confirmsText || rowKey) {
+                        (
+                          e as typeof e & { preventBaseUIHandler?: () => void }
+                        ).preventBaseUIHandler?.();
+                        e.stopPropagation();
                       }
-                      pickModelKey(highlightedModelKeyRef.current, e.shiftKey);
-                      return;
+                      if (!confirmsText && rowKey) {
+                        e.preventDefault();
+                        runRow(rowKey, e.shiftKey);
+                      }
                     }
                     e.stopPropagation();
                   }}
@@ -2302,6 +2311,10 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                       sensors={favoriteDragSensors}
                       collisionDetection={closestCenter}
                       modifiers={FAVORITE_DRAG_MODIFIERS}
+                      accessibility={reorderAccessibility(
+                        reorderableModelKeys,
+                        (modelKey) => filteredModelByKey.get(modelKey)?.name,
+                      )}
                       onDragEnd={handleFavoriteDragEnd}
                     >
                       <SortableContext
@@ -2571,7 +2584,16 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                     <InlineButton
                       onClick={() => {
                         props.onRequestClose?.();
-                        void navigate({ to: "/settings/providers" });
+                        // The page opens at the program that needs the update.
+                        void navigate({
+                          to: "/settings/providers",
+                          search: {
+                            ...(props.environmentId === null
+                              ? {}
+                              : { environmentId: props.environmentId }),
+                            instanceId,
+                          },
+                        });
                       }}
                     >
                       Provider settings

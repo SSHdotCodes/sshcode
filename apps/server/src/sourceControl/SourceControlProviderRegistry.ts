@@ -12,7 +12,6 @@ import {
   SourceControlProviderError,
   type SourceControlProviderDiscoveryItem,
 } from "@t3tools/contracts";
-import type {} from "@t3tools/contracts";
 import { detectSourceControlProviderFromRemoteUrl } from "@t3tools/shared/sourceControl";
 
 import * as BuiltInDrivers from "./builtInDrivers.ts";
@@ -34,12 +33,6 @@ const PROVIDER_DETECTION_CACHE_TTL = Duration.seconds(5);
 const UNKNOWN_REMOTE_CACHE_CAPACITY = 512;
 // Outlasts the one-minute pull request sweep. A login made since is noticed after this.
 const UNKNOWN_REMOTE_CACHE_TTL = Duration.minutes(5);
-
-export interface SourceControlProviderRegistration {
-  readonly kind: SourceControlProviderKind;
-  readonly provider: SourceControlProvider.SourceControlProvider["Service"];
-  readonly discovery: SourceControlProviderDiscoverySpec;
-}
 
 export interface SourceControlProviderHandle {
   readonly provider: SourceControlProvider.SourceControlProvider["Service"];
@@ -91,7 +84,7 @@ function unsupportedProvider(
         provider: kind,
         operation: "listChangeRequests",
         cwd: input.cwd,
-        detail: `No ${kind} source control provider is registered.`,
+        detail: "This repository is not on a site SSHCode works with. Check its Git remote.",
       }),
     getChangeRequest: (input) =>
       new SourceControlProviderError({
@@ -99,7 +92,7 @@ function unsupportedProvider(
         operation: "getChangeRequest",
         cwd: input.cwd,
         reference: SourceControlProvider.transportSafeSourceControlErrorValue(input.reference),
-        detail: `No ${kind} source control provider is registered.`,
+        detail: "This repository is not on a site SSHCode works with. Check its Git remote.",
       }),
     createChangeRequest: (input) =>
       new SourceControlProviderError({
@@ -107,7 +100,7 @@ function unsupportedProvider(
         operation: "createChangeRequest",
         cwd: input.cwd,
         reference: SourceControlProvider.transportSafeSourceControlErrorValue(input.headSelector),
-        detail: `No ${kind} source control provider is registered.`,
+        detail: "This repository is not on a site SSHCode works with. Check its Git remote.",
       }),
     getRepositoryCloneUrls: (input) =>
       new SourceControlProviderError({
@@ -115,7 +108,7 @@ function unsupportedProvider(
         operation: "getRepositoryCloneUrls",
         cwd: input.cwd,
         repository: SourceControlProvider.transportSafeSourceControlErrorValue(input.repository),
-        detail: `No ${kind} source control provider is registered.`,
+        detail: "This repository is not on a site SSHCode works with. Check its Git remote.",
       }),
     createRepository: (input) =>
       new SourceControlProviderError({
@@ -123,14 +116,14 @@ function unsupportedProvider(
         operation: "createRepository",
         cwd: input.cwd,
         repository: SourceControlProvider.transportSafeSourceControlErrorValue(input.repository),
-        detail: `No ${kind} source control provider is registered.`,
+        detail: "This repository is not on a site SSHCode works with. Check its Git remote.",
       }),
     getDefaultBranch: (input) =>
       new SourceControlProviderError({
         provider: kind,
         operation: "getDefaultBranch",
         cwd: input.cwd,
-        detail: `No ${kind} source control provider is registered.`,
+        detail: "This repository is not on a site SSHCode works with. Check its Git remote.",
       }),
     checkoutChangeRequest: (input) =>
       new SourceControlProviderError({
@@ -138,7 +131,7 @@ function unsupportedProvider(
         operation: "checkoutChangeRequest",
         cwd: input.cwd,
         reference: SourceControlProvider.transportSafeSourceControlErrorValue(input.reference),
-        detail: `No ${kind} source control provider is registered.`,
+        detail: "This repository is not on a site SSHCode works with. Check its Git remote.",
       }),
   });
 }
@@ -313,7 +306,8 @@ const makeRegistry = Effect.fn("makeSourceControlProviderRegistry")(function* (i
               provider: SourceControlProviderKind.make("unknown"),
               operation: "detectProvider",
               cwd,
-              detail: "Failed to detect source control provider.",
+              detail:
+                "SSHCode could not find out where this repository is hosted. Check its Git remote.",
               cause: error,
             }),
         ),
@@ -325,7 +319,8 @@ const makeRegistry = Effect.fn("makeSourceControlProviderRegistry")(function* (i
               provider: SourceControlProviderKind.make("unknown"),
               operation: "detectProvider",
               cwd,
-              detail: "Failed to detect source control provider.",
+              detail:
+                "SSHCode could not find out where this repository is hosted. Check its Git remote.",
               cause: error,
             }),
         ),
@@ -395,24 +390,6 @@ const makeRegistry = Effect.fn("makeSourceControlProviderRegistry")(function* (i
       ),
   });
 });
-
-/** @public Service construction is part of the canonical Effect module API. */
-export const makeWithProviders = Effect.fn("makeSourceControlProviderRegistryWithProviders")(
-  function (registrations: ReadonlyArray<SourceControlProviderRegistration>) {
-    const providers = new Map(
-      registrations.map((registration) => [registration.kind, registration.provider]),
-    );
-    return makeRegistry({
-      get: (kind) => Effect.succeed(providers.get(kind) ?? null),
-      discoverySpecs: (kind) =>
-        Effect.succeed(
-          registrations.flatMap((registration) =>
-            kind === undefined || registration.kind === kind ? [registration.discovery] : [],
-          ),
-        ),
-    });
-  },
-);
 
 export const make = Effect.gen(function* () {
   const drivers = yield* BuiltInDrivers.SourceControlDrivers;

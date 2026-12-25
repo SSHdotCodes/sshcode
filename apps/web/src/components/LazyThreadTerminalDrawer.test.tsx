@@ -27,29 +27,30 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+const noop = () => {};
+const props = {
+  threadRef: { environmentId: EnvironmentId.make("qa"), threadId: ThreadId.make("thread") },
+  threadId: ThreadId.make("thread"),
+  cwd: "/workspace",
+  visible: false,
+  height: 320,
+  terminalIds: [] as string[],
+  activeTerminalId: "",
+  terminalGroups: [],
+  activeTerminalGroupId: "",
+  focusRequestId: 0,
+  onSplitTerminal: noop,
+  onSplitTerminalVertical: noop,
+  onNewTerminal: noop,
+  onActiveTerminalChange: noop,
+  onCloseTerminal: noop,
+  onHeightChange: noop,
+  onAddTerminalContext: noop,
+  keybindings: [],
+};
+
 it("loads only for visible or retained sessions and preserves the terminal across closure", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  const noop = () => {};
-  const props = {
-    threadRef: { environmentId: EnvironmentId.make("qa"), threadId: ThreadId.make("thread") },
-    threadId: ThreadId.make("thread"),
-    cwd: "/workspace",
-    visible: false,
-    height: 320,
-    terminalIds: [] as string[],
-    activeTerminalId: "",
-    terminalGroups: [],
-    activeTerminalGroupId: "",
-    focusRequestId: 0,
-    onSplitTerminal: noop,
-    onSplitTerminalVertical: noop,
-    onNewTerminal: noop,
-    onActiveTerminalChange: noop,
-    onCloseTerminal: noop,
-    onHeightChange: noop,
-    onAddTerminalContext: noop,
-    keybindings: [],
-  };
   await act(async () => {
     renderer = create(<LazyThreadTerminalDrawer {...props} />);
   });
@@ -82,4 +83,30 @@ it("loads only for visible or retained sessions and preserves the terminal acros
     renderer = create(<LazyThreadTerminalDrawer {...props} terminalIds={["retained-session"]} />);
   });
   expect(state.mounts).toBe(2);
+});
+
+it("does not say a chat has no terminals before its computer has listed them", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const show = (sessionsPending: boolean, terminalIds: string[] = []) => (
+    <LazyThreadTerminalDrawer
+      {...props}
+      visible
+      sessionsPending={sessionsPending}
+      terminalIds={terminalIds}
+    />
+  );
+  await act(async () => {
+    renderer = create(show(true));
+    await import("./ThreadTerminalDrawer");
+  });
+  expect(renderer!.root.findAllByProps({ "aria-label": "Loading terminal" })).not.toEqual([]);
+  expect(renderer!.root.findAllByType("button")).toEqual([]);
+
+  // Listed, and there are none: now it may say so.
+  await act(async () => renderer!.update(show(false)));
+  expect(renderer!.root.findAllByType("button")).toHaveLength(1);
+
+  // A terminal opened meanwhile shows at once.
+  await act(async () => renderer!.update(show(true, ["new"])));
+  expect(renderer!.root.findAllByType("button")).toHaveLength(1);
 });

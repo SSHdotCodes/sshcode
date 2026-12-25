@@ -3,6 +3,13 @@ import { useEffect, useRef } from "react";
 import { type SlowRpcAckRequest, useSlowRpcAckRequests } from "../rpc/requestLatencyState";
 import { toastManager } from "./ui/toast";
 
+/** "orchestration.getFullThreadDiff · <computer>" as "Get full thread diff". */
+const requestName = (tag: string) => {
+  const words = (tag.split(" · ")[0] ?? tag).split(".").at(-1) ?? tag;
+  const plain = words.replaceAll(/([a-z])([A-Z])/g, "$1 $2").toLowerCase();
+  return plain.charAt(0).toUpperCase() + plain.slice(1);
+};
+
 function describeSlowRequests(requests: ReadonlyArray<SlowRpcAckRequest>): string {
   const count = requests.length;
   // Thresholds vary per method, so report the smallest one the batch has passed.
@@ -10,7 +17,7 @@ function describeSlowRequests(requests: ReadonlyArray<SlowRpcAckRequest>): strin
     Math.min(...requests.map((request) => request.thresholdMs)) / 1000,
   );
 
-  return `${count} request${count === 1 ? "" : "s"} waiting longer than ${thresholdSeconds}s.`;
+  return `${count === 1 ? "One answer is" : `${count} answers are`} taking longer than ${thresholdSeconds} s. This goes away when ${count === 1 ? "it arrives" : "they arrive"}.`;
 }
 
 function SlowRequestDetails({ requests }: { requests: ReadonlyArray<SlowRpcAckRequest> }) {
@@ -21,7 +28,9 @@ function SlowRequestDetails({ requests }: { requests: ReadonlyArray<SlowRpcAckRe
           className="min-w-0 border-border/50 border-b pb-2 last:border-b-0 last:pb-0"
           key={request.requestId}
         >
-          <div className="wrap-break-word font-medium text-foreground">{request.tag}</div>
+          <div className="wrap-break-word font-medium text-foreground">
+            {requestName(request.tag)}
+          </div>
           <div className="mt-0.5 text-3xs opacity-75">
             Started {new Date(request.startedAt).toLocaleTimeString()}
           </div>
@@ -52,7 +61,7 @@ export function SlowRpcRequestToastCoordinator() {
       },
       description: describeSlowRequests(slowRequests),
       timeout: 0,
-      title: "Some requests are slow",
+      title: "This is taking long",
       type: "warning" as const,
     };
 

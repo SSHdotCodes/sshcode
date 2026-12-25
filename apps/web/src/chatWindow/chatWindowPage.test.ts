@@ -56,6 +56,9 @@ it("loads a chat window without the app's once-only work", () => {
   expect(MAIN_WINDOW_ONLY.filter((file) => !main.has(file))).toEqual([]);
   expect(MAIN_WINDOW_ONLY.filter((file) => own.has(file))).toEqual([]);
   expect(own.has("components/ChatView.tsx")).toBe(true);
+  // Both show the same dialogs, so what a chat's menu asks for opens in either window.
+  expect(main.has("components/AppDialogHosts.tsx")).toBe(true);
+  expect(own.has("components/AppDialogHosts.tsx")).toBe(true);
   // Nor does the main window carry the chat window's page.
   expect(main.has("chatWindow/ChatWindowShell.tsx")).toBe(false);
 });

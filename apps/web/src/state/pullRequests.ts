@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import {
   createLinkedPullRequestSummaryAtomFamily,
@@ -26,12 +27,14 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { useCallback, useLayoutEffect, useMemo } from "react";
 
 import { connectionAtomRuntime } from "../connection/runtime";
+import { usePrivacyMode } from "../hooks/usePrivacyMode";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import {
   mergePullRequestLists,
   type EnvironmentPullRequestStat,
   type MergedPullRequestList,
 } from "../components/pullRequest/pullRequestList.logic";
+import { environmentPresentations } from "./presentation";
 import { formatEnvironmentQueryError } from "./query";
 import { environmentThreadShells } from "./threads";
 
@@ -261,6 +264,15 @@ interface MergedEnvironmentQueryView<A> {
   readonly observations: ReadonlyArray<readonly [EnvironmentId, A, number]>;
 }
 
+/** The own name of a computer whose connection failed and is being tried again, or null. */
+const awayComputerAtom = Atom.family((environmentId: EnvironmentId) =>
+  Atom.make((get) => {
+    const presentation = get(environmentPresentations.presentationAtom(environmentId));
+    const phase = presentation?.connection.phase;
+    return phase === "reconnecting" || phase === "error" ? presentation!.entry.target.label : null;
+  }),
+);
+
 /**
  * The same per-environment query read across several environments at once. React cannot subscribe
  * to a list of atoms whose length changes, so the fan-out happens inside one derived atom keyed by
@@ -279,15 +291,29 @@ function createMergedEnvironmentQuery<Input, A>(
     observations: MergedEnvironmentQueryView<A>["observations"],
   ) => string | null,
 ) {
+  const parseKey = (key: string) =>
+    JSON.parse(key) as readonly [
+      hideNames: boolean,
+      targets: ReadonlyArray<EnvironmentQueryTarget<Input>>,
+    ];
   const family = Atom.family((key: string) =>
     Atom.make((get): MergedEnvironmentQueryView<A> => {
-      const targets = JSON.parse(key) as ReadonlyArray<EnvironmentQueryTarget<Input>>;
+      const [hideNames, targets] = parseKey(key);
       const values: Array<readonly [EnvironmentId, A]> = [];
       const observations: Array<readonly [EnvironmentId, A, number]> = [];
       const failures: Cause.Cause<unknown>[] = [];
       let isPending = false;
       for (const target of targets) {
         const result = get(atomFor(target));
+        // A read asked while its computer is away starts once that computer is back, which may be
+        // never. The page must not go on waiting for it.
+        const unanswered = result.waiting && Option.isNone(AsyncResult.value(result));
+        const away = unanswered ? get(awayComputerAtom(target.environmentId)) : null;
+        if (away !== null) {
+          const name = privacyLabel(hideNames, "Computer", target.environmentId, away);
+          failures.push(Cause.fail(new Error(`${name} is not connected.`)));
+          continue;
+        }
         isPending ||= result.waiting;
         if (result._tag === "Failure") {
           if (Cause.hasInterruptsOnly(result.cause)) isPending = true;
@@ -315,13 +341,12 @@ function createMergedEnvironmentQuery<Input, A>(
     isPending: false,
   }).pipe(Atom.withLabel(`${label}:empty`));
   return function useMergedQuery(targets: ReadonlyArray<EnvironmentQueryTarget<Input>>) {
-    const key = JSON.stringify(targets);
+    const hideNames = usePrivacyMode();
+    const key = JSON.stringify([hideNames, targets]);
     const view = useAtomValue(targets.length === 0 ? empty : family(key));
     const refresh = useCallback(
       (override?: ReadonlyArray<EnvironmentQueryTarget<Input>>) => {
-        const refreshTargets =
-          override ?? (JSON.parse(key) as ReadonlyArray<EnvironmentQueryTarget<Input>>);
-        for (const atom of new Set(refreshTargets.map(atomFor))) {
+        for (const atom of new Set((override ?? parseKey(key)[1]).map(atomFor))) {
           appAtomRegistry.refresh(atom);
         }
       },

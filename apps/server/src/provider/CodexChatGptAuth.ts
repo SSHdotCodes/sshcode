@@ -196,7 +196,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
           ...(result.revocation_endpoint ? [result.revocation_endpoint] : []),
         ].some((url) => new URL(url).origin !== result.issuer))
     )
-      return yield* failure("discover", "ChatGPT sign-in configuration could not be verified.");
+      return yield* failure("discover", "ChatGPT's sign-in page could not be checked. Try again.");
     metadata = result;
     jwks = createRemoteJWKSet(new URL(result.jwks_uri));
     return result;
@@ -211,7 +211,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
               "sessions" in saved ? saved : { activeClientId: saved.clientId, sessions: [saved] },
             ),
             Effect.mapError(() =>
-              failure("read", "The saved ChatGPT connection is invalid. Sign in again."),
+              failure("read", "The saved ChatGPT sign-in is not valid any more. Sign in again."),
             ),
           ),
     ),
@@ -232,7 +232,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
   // Accept the original single-registration record until it is next saved.
   const readRegistrations = registrationStore.get.pipe(
     Effect.mapError(() =>
-      failure("registration", "Could not read the ChatGPT sign-in registration. Try again."),
+      failure("registration", "The saved ChatGPT sign-in could not be read. Try again."),
     ),
     Effect.flatMap((bytes) =>
       Option.isNone(bytes)
@@ -259,7 +259,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
               };
             }),
             Effect.mapError(() =>
-              failure("registration", "The saved ChatGPT sign-in registration is invalid."),
+              failure("registration", "The saved ChatGPT sign-in could not be read. Try again."),
             ),
           ),
     ),
@@ -327,7 +327,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
     }).pipe(
       Effect.flatMap((json) => registrationStore.set(new TextEncoder().encode(json))),
       Effect.mapError(() =>
-        failure("registration", "Could not save the ChatGPT sign-in registration. Try again."),
+        failure("registration", "The ChatGPT sign-in could not be saved. Try again."),
       ),
     );
   });
@@ -426,8 +426,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
     }
     return yield* Effect.try({
       try: () => decodeTokens(response.raw),
-      catch: () =>
-        failure("exchange", "ChatGPT returned an invalid token response. Sign in again."),
+      catch: () => failure("exchange", "ChatGPT's answer could not be read. Sign in again."),
     });
   });
   const earliest = (value: (typeof TokenResponse.Type)["earliest_refresh_at"]) => {
@@ -493,14 +492,16 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
                   } catch {
                     response
                       .writeHead(400)
-                      .end("This redirect URL does not belong to the active ChatGPT sign-in.");
+                      .end(
+                        "This address belongs to another sign-in. Copy the one from the page that just opened.",
+                      );
                   }
                 });
                 server.once("error", reject);
                 server.listen(0, "127.0.0.1", () => resolve(server));
               }),
             catch: () =>
-              failure("callback", "Could not start the local sign-in callback. Try again."),
+              failure("callback", "SSHCode could not wait for the browser's answer. Try again."),
           }),
           (server) =>
             Effect.promise(
@@ -513,7 +514,10 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
         );
     const address = server?.address();
     if (!clientCallback && (!address || typeof address === "string"))
-      return yield* failure("callback", "Could not start the local sign-in callback.");
+      return yield* failure(
+        "callback",
+        "SSHCode could not wait for the browser's answer. Try again.",
+      );
     // Only the port may vary between attempts; token exchange uses this exact URI.
     const port =
       address && typeof address !== "string" ? address.port : NodeCrypto.randomInt(49_152, 65_536);
@@ -557,12 +561,15 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
             if (!acceptCallback(callbackUrl)) throw new Error("used");
           },
           catch: () =>
-            failure("complete", "This redirect URL does not belong to the active ChatGPT sign-in."),
+            failure(
+              "complete",
+              "This address belongs to another sign-in. Copy the one from the page that just opened.",
+            ),
         }),
     );
     const received = yield* Effect.tryPromise({
       try: () => callback.promise,
-      catch: () => failure("callback", "ChatGPT sign-in could not be completed."),
+      catch: () => failure("callback", "The ChatGPT sign-in did not work. Start again."),
     });
     const returned = received.url;
     yield* Effect.gen(function* () {
@@ -571,7 +578,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
           "callback",
           returned.searchParams.get("error") === "access_denied"
             ? "ChatGPT sign-in was declined. Sign in again when you are ready."
-            : "ChatGPT sign-in could not be completed. Start again.",
+            : "The ChatGPT sign-in did not work. Start again.",
         );
       const code = returned.searchParams.get("code");
       const clientId = registeredClientId ?? returned.searchParams.get("client_id");
@@ -730,7 +737,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
         Effect.gen(function* () {
           const saved = yield* read;
           if (Option.isNone(saved))
-            return yield* failure("access", "Sign in with ChatGPT to use managed Codex.");
+            return yield* failure("access", "Sign in with ChatGPT to use Codex.");
           let record = saved.value;
           if (!record.scopes.includes(REQUIRED_SCOPE))
             return yield* failure(
@@ -761,16 +768,18 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
             Effect.interruptible,
             Effect.timeout("20 seconds"),
             Effect.mapError((error) =>
-              error._tag === "ProviderSetupError" && error.operation === "client"
+              // "refresh" means the connection is gone: trying again can't help.
+              error._tag === "ProviderSetupError" &&
+              (error.operation === "client" || error.operation === "refresh")
                 ? error
                 : failure(
                     "refresh",
-                    "Could not renew the ChatGPT connection. Retry, or sign in again.",
+                    "The ChatGPT sign-in could not be renewed. Try again, or sign in again.",
                   ),
             ),
           );
           if (!tokens.refresh_token || tokens.token_type.toLowerCase() !== "bearer") {
-            return yield* failure("refresh", "ChatGPT returned an invalid renewal. Sign in again.");
+            return yield* failure("refresh", "ChatGPT's answer could not be read. Sign in again.");
           }
           record = {
             ...record,
@@ -917,7 +926,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
     if (!credentials?.idToken || !credentials.issuer || !registration)
       return yield* failure(
         "export",
-        "Complete ChatGPT sign-in before transferring this connection.",
+        "Finish the ChatGPT sign-in before you copy it to another computer.",
       );
     return {
       registration,
@@ -939,7 +948,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
       )
         return yield* failure(
           "import",
-          "The transferred ChatGPT connection is invalid or expired.",
+          "The ChatGPT sign-in that arrived is not valid any more. Send it again.",
         );
       const identity = yield* Effect.tryPromise({
         try: () =>
@@ -949,7 +958,11 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
             algorithms: ["RS256", "ES256"],
             clockTolerance: 5,
           }),
-        catch: () => failure("import", "The transferred ChatGPT identity could not be verified."),
+        catch: () =>
+          failure(
+            "import",
+            "The ChatGPT sign-in that arrived could not be checked. Send it again.",
+          ),
       });
       if (
         identity.payload.sub !== credentials.subject ||
@@ -960,7 +973,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
       )
         return yield* failure(
           "import",
-          "The transferred ChatGPT identity does not match its profile.",
+          "The ChatGPT sign-in that arrived belongs to another account.",
         );
     });
     const saveImported = Effect.gen(function* () {
@@ -971,7 +984,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
       if (existing?.subject && existing.subject !== profile.credentials.subject)
         return yield* failure(
           "import",
-          "The transferred identity conflicts with the saved ChatGPT connection.",
+          "Another ChatGPT account is already signed in here. Sign it out first.",
         );
       yield* saveRegistration(registration);
       yield* save(profile.credentials, true);

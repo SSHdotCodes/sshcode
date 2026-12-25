@@ -1,10 +1,10 @@
 import type { EnvironmentId } from "@t3tools/contracts";
-import { useServerConfigs } from "~/state/entities";
+import { useServerConfigsValue } from "~/state/entities";
 
 export function useSupportsMultiplePullRequests(environmentId: EnvironmentId | null): boolean {
-  const configs = useServerConfigs();
-  return (
-    environmentId !== null &&
-    configs.get(environmentId)?.environment.capabilities.threadPullRequests === true
+  return useServerConfigsValue(
+    (configs) =>
+      environmentId !== null &&
+      configs.get(environmentId)?.environment.capabilities.threadPullRequests === true,
   );
 }

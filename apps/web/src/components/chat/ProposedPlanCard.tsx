@@ -1,6 +1,12 @@
-import { proposedPlanTitle, stripDisplayedPlanMarkdown } from "@t3tools/shared/proposedPlanText";
+import {
+  buildCollapsedProposedPlanPreviewMarkdown,
+  proposedPlanFolds,
+  proposedPlanTitle,
+  stripDisplayedPlanMarkdown,
+} from "@t3tools/shared/proposedPlanText";
 import { memo, useCallback, useState, useId } from "react";
 import { useFindRevealRef } from "./markdownFindContext";
+import { usePersistentDisclosure } from "./usePersistentDisclosure";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -11,7 +17,6 @@ import {
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import {
-  buildCollapsedProposedPlanPreviewMarkdown,
   buildProposedPlanMarkdownFilename,
   downloadPlanAsTextFile,
   normalizePlanMarkdownForExport,
@@ -44,6 +49,9 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
   threadRef,
   cwd,
   workspaceRoot,
+  entryId,
+  expandedEntries,
+  onToggle,
   findActive = false,
 }: {
   planMarkdown: string;
@@ -51,9 +59,14 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
   threadRef?: ScopedThreadRef | undefined;
   cwd: string | undefined;
   workspaceRoot: string | undefined;
+  entryId: string;
+  /** The chat's opened rows, so an open plan is still open after scrolling away and back. */
+  expandedEntries: Set<string>;
+  /** Called as the plan opens or closes, so the chat holds its place instead of following its end. */
+  onToggle: (entryId: string, collapsed: boolean) => void;
   findActive?: boolean;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = usePersistentDisclosure(expandedEntries, `plan:${entryId}`);
   const canWriteFiles = useEnvironmentScope(environmentId, AuthFilesystemWriteScope);
   const [isSaveDialogOpen, setIsSaveDialogOpen] = useState(false);
   const [savePath, setSavePath] = useState("");
@@ -75,8 +88,7 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
   });
   const savePathInputId = useId();
   const title = proposedPlanTitle(planMarkdown) ?? "Proposed plan";
-  const lineCount = planMarkdown.split("\n").length;
-  const canCollapse = planMarkdown.length > 900 || lineCount > 20;
+  const canCollapse = proposedPlanFolds(planMarkdown);
   const displayedPlanMarkdown = stripDisplayedPlanMarkdown(planMarkdown);
   const collapsedPreview = canCollapse
     ? buildCollapsedProposedPlanPreviewMarkdown(planMarkdown, { maxLines: 10 })
@@ -85,7 +97,7 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
   // While finding, the full plan stays mounted but clipped, so a match past the
   // preview can be counted and then opened only once it is selected.
   const showPreview = isCollapsed && !findActive;
-  const revealForFind = useCallback(() => setExpanded(true), []);
+  const revealForFind = useCallback(() => setExpanded(true), [setExpanded]);
   const findRevealRef = useFindRevealRef(revealForFind);
   const downloadFilename = buildProposedPlanMarkdownFilename(planMarkdown);
   const saveContents = normalizePlanMarkdownForExport(planMarkdown);
@@ -226,8 +238,12 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
             <Button
               size="sm"
               variant="outline"
+              aria-expanded={expanded}
               data-scroll-anchor-ignore
-              onClick={() => setExpanded((value) => !value)}
+              onClick={() => {
+                onToggle(entryId, expanded);
+                setExpanded(!expanded);
+              }}
             >
               {expanded ? "Collapse plan" : "Expand plan"}
             </Button>

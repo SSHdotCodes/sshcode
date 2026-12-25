@@ -112,3 +112,16 @@ it("leaves an untouched or cancelled markup without asking", async () => {
   expect(confirm).not.toHaveBeenCalled();
   expect(onClose).toHaveBeenCalledOnce();
 });
+
+it("says a picture that loads but cannot be drawn may be damaged", async () => {
+  await act(async () =>
+    root.render(
+      <ExpandedImageDialog
+        preview={{ index: 0, images: [{ name: "cut.png", src: "data:image/png;base64,AA" }] }}
+        onClose={onClose}
+      />,
+    ),
+  );
+  await act(async () => find("img[alt='cut.png']")!.dispatchEvent(new Event("error")));
+  expect(document.body.textContent).toContain("may be damaged");
+});

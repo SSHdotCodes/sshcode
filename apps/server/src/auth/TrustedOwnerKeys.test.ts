@@ -2,11 +2,12 @@
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { afterEach, expect, it } from "vite-plus/test";
+import { afterEach, expect, it, vi } from "vite-plus/test";
 import * as OwnerKeys from "./TrustedOwnerKeys.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
+  vi.restoreAllMocks();
   OwnerKeys.resetTrustedOwnerKeysForTest();
   for (const dir of dirs.splice(0)) NodeFS.rmSync(dir, { recursive: true, force: true });
 });
@@ -160,4 +161,77 @@ it("reports only what a file said, and remembers a removal across a restart", ()
   NodeFS.rmSync(file);
   expect(OwnerKeys.listOwnerKeys()).toEqual([]);
   expect(OwnerKeys.ownerPhoneForSync()).toBeNull();
+});
+
+it("trusts the phone again once its file can be read again", () => {
+  const key = "owner-phone-key-7777777777777777777777";
+  const file = pairedPhone(key);
+  const warned = vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
+  let now = Date.UTC(2100, 0);
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  const later = () => {
+    now += 5_000;
+    return OwnerKeys.isTrustedOwnerKey(key);
+  };
+
+  // Unreadable for a moment, as with too many open files: the file itself never changes.
+  NodeFS.chmodSync(file, 0);
+  expect(OwnerKeys.listOwnerKeys()).toEqual([]);
+  expect(later()).toBe(false);
+  expect(later()).toBe(false);
+  expect(warned).toHaveBeenCalledTimes(1);
+
+  NodeFS.chmodSync(file, 0o600);
+  expect(later()).toBe(true);
+  expect(OwnerKeys.ownerPhoneForSync()).toBe(key);
+});
+
+it("notices a phone removed from the file after the clock was set back", () => {
+  const key = "owner-phone-key-8888888888888888888888";
+  const file = pairedPhone(key);
+  let now = Date.UTC(2100, 0);
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  expect(OwnerKeys.listOwnerKeys()).toHaveLength(1);
+
+  now -= 60 * 60_000;
+  NodeFS.rmSync(file);
+  now += 5_000;
+  expect(OwnerKeys.isTrustedOwnerKey(key)).toBe(false);
+});
+
+it("tells listeners when a phone key file is deleted after being temporarily unreadable", () => {
+  const key = "owner-phone-key-9999999999999999999999";
+  const file = pairedPhone(key);
+  vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
+  let now = Date.UTC(2100, 0);
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  const changed = vi.fn();
+  OwnerKeys.onOwnerPhoneChange(changed);
+
+  NodeFS.chmodSync(file, 0);
+  expect(OwnerKeys.listOwnerKeys()).toEqual([]);
+  expect(OwnerKeys.ownerPhoneForSync()).toBeUndefined();
+  changed.mockClear();
+
+  // File deleted while unreadable: a listener still trusts the phone until it is told.
+  NodeFS.rmSync(file);
+  now += 5_000;
+  expect(OwnerKeys.isTrustedOwnerKey(key)).toBe(false);
+  expect(OwnerKeys.ownerPhoneForSync()).toBeNull();
+  expect(changed).toHaveBeenCalledTimes(1);
+});
+
+it("tells listeners when every phone is removed while the key file can't be read", () => {
+  const key = "owner-phone-key-9999999999999999999999";
+  const file = pairedPhone(key);
+  vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
+  const changed = vi.fn();
+  OwnerKeys.onOwnerPhoneChange(changed);
+
+  NodeFS.chmodSync(file, 0);
+  expect(OwnerKeys.listOwnerKeys()).toEqual([]);
+  changed.mockClear();
+  expect(OwnerKeys.clearOwnerKeys()).toBe(true);
+  expect(OwnerKeys.ownerPhoneForSync()).toBeNull();
+  expect(changed).toHaveBeenCalledTimes(1);
 });

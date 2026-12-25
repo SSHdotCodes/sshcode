@@ -348,11 +348,11 @@ describe("toComposerContextId", () => {
 
 describe("plainContextText", () => {
   it("writes chips as their labels, including links cut off by truncation", () => {
-    expect(plainContextText("[AI Tracker Bot megathread](t3-context://v1/thread/abc)")).toBe(
-      "AI Tracker Bot megathread",
+    expect(plainContextText("[AI Garden Bot megathread](t3-context://v1/thread/abc)")).toBe(
+      "AI Garden Bot megathread",
     );
-    expect(plainContextText("[AI Tracker Bot megathread](t3-context://v1/thread...")).toBe(
-      "AI Tracker Bot megathread",
+    expect(plainContextText("[AI Garden Bot megathread](t3-context://v1/thread...")).toBe(
+      "AI Garden Bot megathread",
     );
     expect(plainContextText("![IMG_1877.png](t3-context://v1/image/482d2441-ea3…")).toBe(
       "IMG_1877.png",

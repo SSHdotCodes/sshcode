@@ -5,7 +5,7 @@ import { Atom } from "effect/reactivity";
 
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { appAtomRegistry } from "../../state/atom-registry";
-import { buildReviewParsedDiff, type ReviewParsedDiff } from "./reviewModel";
+import { buildReviewParsedDiff, trimDiffLineBreaks, type ReviewParsedDiff } from "./reviewModel";
 
 const EMPTY_GIT_REVIEW_SECTIONS = Object.freeze<ReadonlyArray<ReviewDiffPreviewSource>>([]);
 const EMPTY_REVIEW_TURN_DIFFS = Object.freeze<Readonly<Record<string, string>>>({});
@@ -274,7 +274,7 @@ export function getReviewParsedDiffSourceCharacterCount(input: {
   const sourceCharacterCount = input.diff?.length ?? 0;
   const cache = appAtomRegistry.get(reviewParsedDiffCacheAtom);
   const cached = cache.entries.get(buildSectionCacheKey(input.threadKey, input.sectionId));
-  return cached && cached.diff === (input.diff?.trim() ?? null)
+  return cached && cached.diff === (input.diff === null ? null : trimDiffLineBreaks(input.diff))
     ? Math.max(sourceCharacterCount, cached.sourceCharacterCount)
     : sourceCharacterCount;
 }
@@ -289,7 +289,7 @@ export function getCachedReviewParsedDiff(input: {
   }
 
   const cacheKey = buildSectionCacheKey(input.threadKey, input.sectionId);
-  const normalizedDiff = input.diff?.trim() ?? null;
+  const normalizedDiff = input.diff == null ? null : trimDiffLineBreaks(input.diff);
   const cache = appAtomRegistry.get(reviewParsedDiffCacheAtom);
   const cached = cache.entries.get(cacheKey);
   if (cached && cached.diff === normalizedDiff) {

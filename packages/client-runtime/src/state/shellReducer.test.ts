@@ -230,6 +230,28 @@ describe("applyShellStreamEvent", () => {
     expect(next.projects[0]?.repositoryIdentity).toEqual(repositoryIdentity);
   });
 
+  it("keeps a project the same object when a list, its details or an update repeat it", () => {
+    const project = { ...v2Project, repositoryIdentity };
+    const previous = { ...v2ShellSnapshot, projects: [project] };
+    // As decoded from a new message: equal, but every object is a new one.
+    const again = () => structuredClone(project);
+    const incoming = { ...v2ShellSnapshot, projects: [again()] };
+    expect(mergeShellSnapshotProjects(previous, incoming).projects[0]).toBe(project);
+    expect(
+      mergeShellSnapshotProjects(previous, incoming, {
+        resolvedRepositoryIdentityRoots: [project.workspaceRoot],
+      }).projects[0],
+    ).toBe(project);
+    const event = { kind: "project.updated", sequence: 9 } as const;
+    expect(
+      applyShellStreamEvent(previous, { ...event, project: again() } as never).projects[0],
+    ).toBe(project);
+    expect(
+      applyShellStreamEvent(previous, { ...event, project: { ...again(), title: "New" } } as never)
+        .projects[0]?.title,
+    ).toBe("New");
+  });
+
   it("lets an enrichment frame patch only the box fields of threads the client has", () => {
     const threads = ["a", "b"].map((id) => ({ ...v2ThreadShell, id: ThreadId.make(id) }));
     const previous = { ...v2ShellSnapshot, snapshotSequence: 7, threads };
@@ -602,6 +624,15 @@ describe("reuseUnchangedThreadShells", () => {
     expect(next.threads[0]).toBe(linked);
     expect(next.threads[1]).not.toBe(other);
     expect(next.threads[1]?.title).toBe("Renamed");
+  });
+
+  it("keeps the links of a changed row until its own fill in", () => {
+    const { pullRequests: _links, ...withoutLinks } = linked;
+    const next = reuseUnchangedThreadShells(
+      { ...v2ShellSnapshot, threads: [linked] },
+      { ...v2ShellSnapshot, threads: [{ ...withoutLinks, title: "Renamed" }] },
+    );
+    expect(next.threads[0]).toEqual({ ...linked, title: "Renamed" });
   });
 
   it("returns the incoming snapshot when no row is unchanged", () => {

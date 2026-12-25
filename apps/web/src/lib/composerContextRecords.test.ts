@@ -8,11 +8,13 @@ import {
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { upgradeLegacyContextMessage } from "@t3tools/shared/composerContextLegacy";
+import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 
 import {
   formatInlineContextReference,
   removeInlineContextReference,
 } from "./composerContextReferences";
+import { buildFileReviewComment } from "~/reviewCommentContext";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -418,6 +420,39 @@ describe("composerContextRecords", () => {
     expect(removeInlineContextReference(prompt, reference.contextId).prompt).toBe("prose tail");
   });
 
+  it("sends the end of a terminal selection too long for one message", () => {
+    const agentReads = (text: string, lineStart: number, lineEnd: number) => {
+      const context = {
+        id: "term-1",
+        threadId: ThreadId.make("thread-1"),
+        createdAt: "2026-01-01T00:00:00.000Z",
+        terminalId: "default",
+        terminalLabel: "Terminal 1",
+        lineStart,
+        lineEnd,
+        text,
+      };
+      const lines = projectComposerContextForProvider({
+        text: formatInlineContextReference(terminalContextReference(context)),
+        records: decodeMessageContext({ version: 1, records: [terminalContextRecord(context)] })
+          .records,
+      }).split("\n");
+      return lines.slice(lines.indexOf("terminal: Terminal 1") + 1, -2);
+    };
+
+    const output = Array.from({ length: 5_000 }, (_, index) => `compiled file ${index + 11}`);
+    output[4_999] = "error: the last line";
+    const lines = agentReads(output.join("\n"), 11, 5_010);
+    expect(lines[0]).toMatch(/^\d+ \| … earlier output left out …$/);
+    expect(lines.at(-2)).toBe("5009 | compiled file 5009");
+    expect(lines.at(-1)).toBe("5010 | error: the last line");
+
+    expect(agentReads(`${"x".repeat(70_000)}end`, 3, 3)).toEqual([
+      expect.stringMatching(/^3 \| … earlier output left out … x+end$/),
+    ]);
+    expect(agentReads("fits", 3, 3)).toEqual(["3 | fits"]);
+  });
+
   it("clamps an oversized review selection so the record still encodes", () => {
     const build = (diffLength: number) =>
       reviewCommentContextRecord({
@@ -440,6 +475,62 @@ describe("composerContextRecords", () => {
     expect(overLimit.diff.endsWith("… truncated …")).toBe(true);
     expect(() => decodeMessageContext({ version: 1, records: [atLimit] })).not.toThrow();
     expect(() => decodeMessageContext({ version: 1, records: [overLimit] })).not.toThrow();
+  });
+
+  it("sends a comment on a file deep down in the packages", () => {
+    const filePath = `node_modules/.pnpm/${"@scope+package@1.2.3_".repeat(12)}/node_modules/index.js`;
+    const record = reviewCommentContextRecord(
+      buildFileReviewComment({
+        id: "comment-1",
+        filePath,
+        startLine: 1,
+        endLine: 1,
+        text: "Why this one?",
+        contents: "export {};",
+      }),
+    );
+    expect(decodeMessageContext({ version: 1, records: [record] }).records).toEqual([
+      expect.objectContaining({ filePath, text: "Why this one?" }),
+    ]);
+  });
+
+  it("sends an annotation of a page whose address, texts or picks are over the limits", () => {
+    const long = (start: string) => start + "x".repeat(20_000);
+    const element = {
+      ...annotation.elements[0]!.element,
+      pageUrl: long("https://example.com/?session="),
+      pageTitle: long("Title "),
+      selector: long("#root > "),
+      componentName: long("Styled"),
+      source: { functionName: long("f"), fileName: long("/app/"), lineNumber: 3, columnNumber: 1 },
+      styles: long("--sprite: "),
+    };
+    const record = previewAnnotationContextRecord({
+      ...annotation,
+      pageUrl: element.pageUrl,
+      pageTitle: element.pageTitle,
+      comment: `Make this bigger. ${"Because. ".repeat(2_000)}`,
+      elements: Array.from({ length: 60 }, (_, index) => ({
+        ...annotation.elements[0]!,
+        id: `el_${index}`,
+        element,
+      })),
+      styleChanges: Array.from({ length: 210 }, () => ({
+        targetId: "el_1",
+        selector: element.selector,
+        property: "background-image",
+        previousValue: long("url(data:"),
+        value: long("url(data:"),
+      })),
+    });
+    const [sent] = decodeMessageContext({ version: 1, records: [record] }).records;
+    expect(sent).toMatchObject({
+      kind: "preview-annotation",
+      pageUrl: expect.stringMatching(/^https:\/\/example\.com\/\?session=x+…$/),
+      comment: expect.stringMatching(/^Make this bigger\. .*\n… truncated …$/),
+      targetSummary: "60 selected elements",
+    });
+    expect((sent as typeof record).elements).toHaveLength(50);
   });
 
   it("keeps a region-only annotation's target summary and screenshot across a round trip", () => {

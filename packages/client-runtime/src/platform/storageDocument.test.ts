@@ -32,6 +32,7 @@ import {
   putRemoteDpopTokenInCatalog,
   registerConnectionInCatalog,
   removeConnectionFromCatalog,
+  salvageConnectionCatalog,
   setConnectionEnabledInCatalog,
 } from "./storageDocument.ts";
 
@@ -458,5 +459,47 @@ describe("ConnectionCatalogDocument", () => {
     expect(
       setRoutesInCatalog(document, ENVIRONMENT_ID, [BEARER_TARGET, RELAY_TARGET]).targets,
     ).toEqual([BEARER_TARGET, RELAY_TARGET, other]);
+  });
+
+  it("salvageConnectionCatalog drops orphaned credentials and tokens of targets not kept, and rejects non-catalog JSON", () => {
+    expect(salvageConnectionCatalog("{}")).toBeNull();
+    const removedEnv = EnvironmentId.make("removed-env");
+    const removedToken = new TokenStore.RemoteDpopAccessToken({
+      ...REMOTE_TOKEN,
+      environmentId: removedEnv,
+    });
+    const raw = JSON.stringify({
+      schemaVersion: 1,
+      targets: [
+        { _tag: "RelayConnectionTarget", environmentId: ENVIRONMENT_ID, label: "Kept" },
+        { _tag: "FromANewerVersion", environmentId: removedEnv, label: "Dropped" },
+      ],
+      profiles: [
+        {
+          _tag: "BearerConnectionProfile",
+          connectionId: "orphaned-conn",
+          environmentId: removedEnv,
+          label: "Dropped",
+          httpBaseUrl: "https://dropped.example.test",
+          wsBaseUrl: "wss://dropped.example.test",
+        },
+      ],
+      credentials: [
+        {
+          connectionId: "orphaned-conn",
+          credential: { _tag: "BearerConnectionCredential", token: "leaked-token" },
+        },
+      ],
+      remoteDpopTokens: [REMOTE_TOKEN, removedToken],
+      disabledEnvironmentIds: [ENVIRONMENT_ID, removedEnv],
+    });
+
+    const salvaged = salvageConnectionCatalog(raw);
+    expect(salvaged).not.toBeNull();
+    expect(salvaged!.targets.map((t) => t.environmentId)).toEqual([ENVIRONMENT_ID]);
+    expect(salvaged!.profiles).toEqual([]);
+    expect(salvaged!.credentials).toEqual([]);
+    expect(salvaged!.remoteDpopTokens.map((t) => t.environmentId)).toEqual([ENVIRONMENT_ID]);
+    expect(salvaged!.disabledEnvironmentIds).toEqual([ENVIRONMENT_ID]);
   });
 });

@@ -71,6 +71,10 @@ export function makeTestAdapter(input: {
   readonly invalidated?: boolean;
   readonly brokenRunOrdinals?: ReadonlySet<number>;
   readonly runtimeStarts?: Ref.Ref<ReadonlyArray<string>>;
+  /** Each rewind of a session: whose it was, the last run it kept, and whether injected history goes. */
+  readonly rollbacks?: Ref.Ref<ReadonlyArray<readonly [ProviderDriverKind, number, boolean]>>;
+  /** The runs whose turns each rewind was told its session holds. */
+  readonly rewoundTurns?: Ref.Ref<ReadonlyArray<ReadonlyArray<number>>>;
   readonly failedRunOrdinals?: ReadonlySet<number>;
   readonly limitedRunOrdinals?: ReadonlySet<number>;
   readonly capturedCompactions?: Ref.Ref<ReadonlyArray<ModelSelection>>;
@@ -411,8 +415,42 @@ export function makeTestAdapter(input: {
           respondToRuntimeRequest: () => Effect.void,
           readThreadSnapshot: () =>
             unimplemented(input.driver, "readThreadSnapshot unused in provider switch test"),
-          rollbackThread: () =>
-            unimplemented(input.driver, "rollbackThread unused in provider switch test"),
+          rollbackThread: ({
+            providerThread,
+            target,
+            providerThreadTurns,
+            dropsInjectedHistory,
+          }) =>
+            input.rollbacks === undefined
+              ? unimplemented(input.driver, "rollbackThread unused in provider switch test")
+              : Ref.update(input.rollbacks, (all) => [
+                  ...all,
+                  [input.driver, target.appRunOrdinal, dropsInjectedHistory === true] as const,
+                ]).pipe(
+                  Effect.andThen(
+                    input.rewoundTurns === undefined
+                      ? Effect.void
+                      : Ref.update(input.rewoundTurns, (all) => [
+                          ...all,
+                          providerThreadTurns.map((turn) => turn.ordinal),
+                        ]),
+                  ),
+                  Effect.as({
+                    // A session that keeps nothing starts over, as Claude's and ACP's do.
+                    providerThread:
+                      target.appRunOrdinal > 0 || providerThread.nativeThreadRef === null
+                        ? providerThread
+                        : {
+                            ...providerThread,
+                            nativeThreadRef: {
+                              ...providerThread.nativeThreadRef,
+                              nativeId: `${providerThread.nativeThreadRef.nativeId}:blank`,
+                            },
+                          },
+                    messages: [],
+                    runtimeRequests: [],
+                  }),
+                ),
           forkThread: () =>
             unimplemented(input.driver, "forkThread unused in provider switch test"),
         };

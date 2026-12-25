@@ -59,7 +59,7 @@ export function makeChatKeyScope(
       if (!privateNow()) return yield* commandDenied();
       const project = yield* projects.getById(shell.projectId).pipe(Effect.mapError(commandDenied));
       if (Option.isNone(project)) return yield* commandDenied();
-      const { title, id, workspaceRoot, repositoryIdentity } = project.value;
+      const { title, id, workspaceRoot } = project.value;
       const live = yield* threads.getThreadRecords(thread, []).pipe(Effect.mapError(commandDenied));
       if (
         live.thread.projectId !== shell.projectId ||
@@ -73,7 +73,6 @@ export function makeChatKeyScope(
         chat: keyChat(commands.machine, thread, shell.title),
         project: { id, name: title },
         repo,
-        repositoryIdentity,
         ancestors,
         privateNow,
       };

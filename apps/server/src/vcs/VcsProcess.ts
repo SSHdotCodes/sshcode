@@ -19,6 +19,7 @@ import {
   VcsProcessTimeoutError,
 } from "@t3tools/contracts";
 import * as ProcessRunner from "../processRunner.ts";
+import { englishGitMessages } from "./gitLocale.ts";
 
 export interface VcsProcessInput {
   readonly operation: string;
@@ -111,6 +112,8 @@ const classifyNonZeroExit = (command: string, stderr: string): VcsProcessExitFai
 // Classify before discarding stderr; keep paths and process output out of errors.
 const isTransientGitExit = (stderr: string) =>
   /unable to create [^\n]*\.lock['"]?: file exists/i.test(stderr) ||
+  // Repositories that keep all branches in one database (`reftable`) have one lock for them.
+  /: cannot lock references$/im.test(stderr) ||
   /(?:unable to stat|lstat\(|error: open\()[^\n]+: no such file or directory/i.test(stderr);
 
 export const make = Effect.gen(function* () {
@@ -134,7 +137,11 @@ export const make = Effect.gen(function* () {
         ...(input.spawnCwd !== undefined ? { spawnCwd: input.spawnCwd } : {}),
         ...(input.stdin !== undefined ? { stdin: input.stdin } : {}),
         ...(input.onStdoutChunk !== undefined ? { onStdoutChunk: input.onStdoutChunk } : {}),
-        ...(input.env !== undefined ? { env: input.env } : {}),
+        ...(input.command === "git"
+          ? { env: { ...englishGitMessages(process.env), ...input.env } }
+          : input.env !== undefined
+            ? { env: input.env }
+            : {}),
         timeout: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         maxOutputBytes: input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
         outputMode: input.outputMode ?? "truncate",

@@ -85,6 +85,7 @@ import Migration0068 from "./Migrations/068_UsageReadIndexes.ts";
 import Migration0069 from "./Migrations/069_BigChatLookups.ts";
 import Migration0070 from "./Migrations/070_ScheduleQuietRuns.ts";
 import Migration0071 from "./Migrations/071_DropUnusedIndexes.ts";
+import Migration0072 from "./Migrations/072_LongChatIndexes.ts";
 
 /**
  * Migration loader with all migrations defined inline.
@@ -170,6 +171,7 @@ export const migrationEntries = [
   [69, "BigChatLookups", Migration0069],
   [70, "ScheduleQuietRuns", Migration0070],
   [71, "DropUnusedIndexes", Migration0071],
+  [72, "LongChatIndexes", Migration0072],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
@@ -221,7 +223,7 @@ const assertV2MigrationsCanRun = Effect.fn("assertV2MigrationsCanRun")(function*
   if (skipped.length === 0) return;
   return yield* new Migrator.MigrationError({
     kind: "BadState",
-    message: `This database's migration history would skip required schema migrations: ${skipped.join(", ")}. The migrator skips every id up to the highest recorded id (${latestRecordedId}), regardless of name. It was probably written by a different build. Start the build that wrote it, or report this migration history so an upgrade path can be added.`,
+    message: `The database was last used by a different build of SSHCode, and this build cannot upgrade it safely. Start that build again, or report this. (Missing: ${skipped.join(", ")}. The highest recorded id is ${latestRecordedId}, and every id up to it counts as done.)`,
   });
 });
 

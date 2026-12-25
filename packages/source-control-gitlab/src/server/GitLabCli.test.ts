@@ -175,6 +175,79 @@ layer("GitLabCli.layer", (it) => {
     }),
   );
 
+  it.effect("names the fork of a merge request, which GitLab gives by id alone, once", () =>
+    Effect.gen(function* () {
+      const row = (iid: number, sourceProjectId: number | null) => ({
+        iid,
+        title: `MR ${iid}`,
+        web_url: `https://gitlab.com/pingdotgg/t3code/-/merge_requests/${iid}`,
+        source_branch: "feature/x",
+        target_branch: "main",
+        state: "opened",
+        source_project_id: sourceProjectId,
+        target_project_id: 100,
+      });
+      mockedRun.mockImplementation((input) => {
+        const last = input.args[1] ?? "";
+        if (last === "list") {
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify([row(1, 100), row(2, 101), row(3, 101), row(4, 102), row(5, null)]),
+            ),
+          );
+        }
+        if (last === "view") return Effect.succeed(processOutput(JSON.stringify(row(2, 101))));
+        if (last === "projects/101") {
+          return Effect.succeed(
+            processOutput('{"id":101,"path":"t3code","path_with_namespace":"octo/team/t3code"}'),
+          );
+        }
+        return Effect.fail(
+          new VcsProcessExitError({
+            operation: "GitLabCli.execute",
+            command: "glab",
+            cwd: input.cwd,
+            exitCode: 1,
+            detail: "404 Project Not Found",
+            failureKind: "not-found",
+          }),
+        );
+      });
+
+      const glab = yield* GitLabCli.GitLabCli;
+      const list = glab.listMergeRequests({
+        cwd: "/forks",
+        headSelector: "feature/x",
+        state: "all",
+      });
+      const identity = (item: GitLabCli.GitLabMergeRequestSummary) => [
+        item.number,
+        item.isCrossRepository,
+        item.headRepositoryNameWithOwner,
+        item.headRepositoryOwnerLogin,
+      ];
+      const expected = [
+        [1, false, undefined, undefined],
+        [2, true, "octo/team/t3code", "octo"],
+        [3, true, "octo/team/t3code", "octo"],
+        // A private fork and a deleted one stay unnamed, and are still no branch of this project.
+        [4, true, undefined, undefined],
+        [5, true, undefined, undefined],
+      ];
+      assert.deepStrictEqual((yield* list).map(identity), expected);
+      assert.deepStrictEqual((yield* list).map(identity), expected);
+      assert.deepStrictEqual(
+        identity(yield* glab.getMergeRequest({ cwd: "/forks", reference: "2" })),
+        expected[1],
+      );
+      const projectReads = mockedRun.mock.calls.filter(([call]) => call.args[0] === "api");
+      assert.deepStrictEqual(projectReads.map(([call]) => call.args[1]).sort(), [
+        "projects/101",
+        "projects/102",
+      ]);
+    }),
+  );
+
   it.effect("reads repository clone URLs", () =>
     Effect.gen(function* () {
       mockedRun.mockReturnValueOnce(
@@ -206,39 +279,138 @@ layer("GitLabCli.layer", (it) => {
     }),
   );
 
-  it.effect("creates merge requests through the GitLab API without placing the body in argv", () =>
-    Effect.gen(function* () {
-      mockedRun.mockReturnValueOnce(Effect.succeed(processOutput("{}")));
+  /** Two projects as GitLab serves them; the second is a fork that carries its own name. */
+  const answerProjects = () =>
+    mockedRun.mockImplementation((input) => {
+      const path = input.args.find((arg) => arg.startsWith("projects/")) ?? "";
+      if (input.args.includes("POST"))
+        return Effect.succeed(
+          processOutput(
+            JSON.stringify({
+              iid: 31,
+              title: "Provider MR",
+              web_url: "https://gitlab.com/acme/web/-/merge_requests/31",
+              source_branch: "feature/provider",
+              target_branch: "main",
+            }),
+          ),
+        );
+      const project = {
+        "projects/:fullpath": { id: 3, path: "web" },
+        "projects/acme%2Fweb": { id: 3, path: "web" },
+        "projects/mona%2Fweb": { id: 7, path: "web" },
+        "projects/mona%2Fweb-fork": { id: 8, path: "web-fork" },
+      }[path];
+      return project === undefined
+        ? Effect.fail(
+            new VcsProcessExitError({
+              operation: input.operation,
+              command: input.command,
+              cwd: input.cwd,
+              exitCode: 1,
+              failureKind: "not-found",
+              detail: "404",
+            }),
+          )
+        : Effect.succeed(processOutput(JSON.stringify(project)));
+    });
 
+  /** The project the merge request was opened in, and the fields sent with it. */
+  const createdWith = () => {
+    const args = mockedRun.mock.calls
+      .map(([input]) => input.args)
+      .find((it) => it.includes("POST"));
+    return {
+      path: args?.find((arg) => arg.startsWith("projects/")),
+      fields: args?.filter((arg) => arg.includes("=")),
+    };
+  };
+
+  it.effect.each([
+    ["another remote", { headSelector: "mona:feature/provider" }, 7],
+    [
+      "another remote whose project has its own name",
+      {
+        headSelector: "mona:feature/provider",
+        source: { refName: "feature/provider", owner: "mona", repository: "mona/web-fork" },
+      },
+      8,
+    ],
+    [
+      "its own clone",
+      {
+        headSelector: "feature/provider",
+        source: { refName: "feature/provider", owner: "mona", repository: "mona/web-fork" },
+      },
+      8,
+    ],
+  ] as const)("opens a merge request from a fork in %s", ([, head, forkId]) =>
+    Effect.gen(function* () {
+      answerProjects();
+      const glab = yield* GitLabCli.GitLabCli;
+      const created = yield* glab.createMergeRequest({
+        cwd: "/repo",
+        baseBranch: "main",
+        title: "Provider MR",
+        bodyFile: "/tmp/t3-mr-body.md",
+        ...head,
+      });
+
+      // GitLab opens it in the project that has the branch, and is told where it goes.
+      assert.deepStrictEqual(createdWith(), {
+        path: `projects/${forkId}/merge_requests`,
+        fields: [
+          "source_branch=feature/provider",
+          "target_branch=main",
+          "target_project_id=3",
+          "title=Provider MR",
+          "description=@/tmp/t3-mr-body.md",
+        ],
+      });
+      assert.deepStrictEqual(created, {
+        number: 31,
+        url: "https://gitlab.com/acme/web/-/merge_requests/31",
+      });
+    }),
+  );
+
+  it.effect.each([
+    ["the same project", "acme/web"],
+    // The remote of a server installed below a path names that path too.
+    ["a project the API spells another way", "gitlab/acme/web"],
+  ] as const)("opens a merge request within %s", ([, repository]) =>
+    Effect.gen(function* () {
+      answerProjects();
       const glab = yield* GitLabCli.GitLabCli;
       yield* glab.createMergeRequest({
         cwd: "/repo",
         baseBranch: "main",
-        headSelector: "owner:feature/provider",
+        headSelector: "feature/provider",
+        source: { refName: "feature/provider", repository },
         title: "Provider MR",
         bodyFile: "/tmp/t3-mr-body.md",
       });
+      const { path, fields } = createdWith();
+      assert.strictEqual(path, "projects/3/merge_requests");
+      assert.isFalse(fields?.some((field) => field.startsWith("target_project_id")));
+    }),
+  );
 
-      expect(mockedRun).toHaveBeenCalledWith(
-        expect.objectContaining({
-          command: "glab",
+  it.effect("does not open a fork's merge request elsewhere when the fork cannot be read", () =>
+    Effect.gen(function* () {
+      answerProjects();
+      const glab = yield* GitLabCli.GitLabCli;
+      const result = yield* glab
+        .createMergeRequest({
           cwd: "/repo",
-          args: [
-            "api",
-            "--method",
-            "POST",
-            "projects/:fullpath/merge_requests",
-            "--raw-field",
-            "source_branch=feature/provider",
-            "--raw-field",
-            "target_branch=main",
-            "--raw-field",
-            "title=Provider MR",
-            "--field",
-            "description=@/tmp/t3-mr-body.md",
-          ],
-        }),
-      );
+          baseBranch: "main",
+          headSelector: "gone:feature/provider",
+          title: "Provider MR",
+          bodyFile: "/tmp/t3-mr-body.md",
+        })
+        .pipe(Effect.result);
+      assert.strictEqual(result._tag, "Failure");
+      assert.isUndefined(createdWith().path);
     }),
   );
 

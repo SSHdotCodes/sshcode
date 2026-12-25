@@ -1511,7 +1511,7 @@ describe("Encrypted-only remote connections switch (real handshakes)", () => {
                 canManage: true,
               });
 
-              // Plain `off` while locked tells owner to use Reset.
+              // Plain `off` while locked tells the owner to restart, and only then to use Reset.
               const offWhileLocked = yield* withPlainWsRpc(
                 server.port,
                 `/ws?wsTicket=${encodeURIComponent(desktopLogin.ticket)}`,
@@ -1522,6 +1522,9 @@ describe("Encrypted-only remote connections switch (real handshakes)", () => {
                   ),
               );
               expect(Exit.isFailure(offWhileLocked)).toBe(true);
+              expect(String(offWhileLocked)).toContain(
+                "Restart SSHCode on it. If that doesn't help, use Reset",
+              );
 
               // Explicit `reset` recovers to `off` with fresh encryption keys.
               const resetRes = yield* withPlainWsRpc(

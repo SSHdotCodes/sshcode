@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import { DesktopSnapShotId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -104,6 +105,7 @@ function makeFakeBrowserWindow() {
     focus: vi.fn(),
     getBounds: vi.fn(() => ({ x: 0, y: 0, width: 1100, height: 780 })),
     getNormalBounds: vi.fn(() => ({ x: 0, y: 0, width: 1100, height: 780 })),
+    hide: vi.fn(),
     isDestroyed: vi.fn(() => false),
     isFullScreen: vi.fn(() => false),
     isMaximized: vi.fn(() => false),
@@ -133,6 +135,7 @@ function makeFakeBrowserWindow() {
     window: window as unknown as Electron.BrowserWindow,
     getBounds: window.getBounds,
     getNormalBounds: window.getNormalBounds,
+    hide: window.hide,
     isDestroyed: window.isDestroyed,
     isFullScreen: window.isFullScreen,
     isMaximized: window.isMaximized,
@@ -212,13 +215,16 @@ const layerDesktopEnvironment = DesktopEnvironment.layer(environmentInput).pipe(
   ),
 );
 
-const layerPackagedEnvironment = DesktopEnvironment.layer({
-  ...environmentInput,
-  isPackaged: true,
-}).pipe(
-  Layer.provide(
-    Layer.mergeAll(NodeServices.layer, DesktopConfig.layerTest({ T3CODE_PORT: "3773" })),
-  ),
+const layerPackagedEnvironment = (platform: NodeJS.Platform) =>
+  DesktopEnvironment.layer({ ...environmentInput, platform, isPackaged: true }).pipe(
+    Layer.provide(
+      Layer.mergeAll(NodeServices.layer, DesktopConfig.layerTest({ T3CODE_PORT: "3773" })),
+    ),
+  );
+
+/** As it is once the app has registered its page's address. */
+const layerStartedDesktopState = Layer.tap(DesktopState.layer, (context) =>
+  Deferred.succeed(Context.get(context, DesktopState.DesktopState).windowsCanOpen, undefined),
 );
 
 const desktopWindowBoundsEquivalence = Schema.toEquivalence(
@@ -244,8 +250,14 @@ function layerTest(input: {
   readonly registeredRoles?: unknown[];
   readonly onReveal?: (window: Electron.BrowserWindow) => void;
   readonly focusedWindow?: Electron.BrowserWindow;
+  /** Open windows with a look of their own, newer than the app's: a sign-in popup, a capture. */
+  readonly otherWindows?: ReadonlyArray<Electron.BrowserWindow>;
   /** The installed app, which brings its own page; a development run by default. */
   readonly packaged?: boolean;
+  /** The system of an installed app; a Mac by default. */
+  readonly platform?: NodeJS.Platform;
+  /** The app is still starting: its page's address does not exist yet. */
+  readonly starting?: boolean;
 }) {
   let desktopSettings = input.desktopSettings ?? DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS;
   const layerDesktopAppSettings = Layer.succeed(DesktopAppSettings.DesktopAppSettings, {
@@ -307,7 +319,8 @@ function layerTest(input: {
     reveal: (window) => Effect.sync(() => input.onReveal?.(window)),
     sendAll: () => Effect.void,
     destroyAll: Effect.void,
-    syncAllAppearance: (sync) => sync(input.window),
+    syncAllAppearance: (sync) =>
+      Effect.forEach([...(input.otherWindows ?? []), input.window], sync, { discard: true }),
   } satisfies ElectronWindow.ElectronWindow["Service"]);
 
   return DesktopWindow.layer.pipe(
@@ -319,11 +332,12 @@ function layerTest(input: {
           recordMetrics: () => Effect.void,
           shutdown: Effect.void,
         }),
-        input.packaged ? layerPackagedEnvironment : layerDesktopEnvironment,
+        input.packaged
+          ? layerPackagedEnvironment(input.platform ?? environmentInput.platform)
+          : layerDesktopEnvironment,
         layerDesktopAppSettings,
         layerDesktopClientSettings,
         layerDesktopServerExposure,
-        DesktopState.layer,
         layerElectronApp,
         Layer.succeed(ElectronMenu.ElectronMenu, {
           setApplicationMenu: () => Effect.void,
@@ -370,6 +384,7 @@ function layerTest(input: {
         }),
       ),
     ),
+    Layer.provideMerge(input.starting ? DesktopState.layer : layerStartedDesktopState),
   );
 }
 
@@ -456,6 +471,7 @@ const makeSplashScenario = (createOutcomes: readonly (Electron.BrowserWindow | n
           DesktopAppSettings.layerTest(),
           layerDesktopClientSettings,
           layerDesktopServerExposure,
+          layerStartedDesktopState,
           layerElectronApp,
           layerElectronMenu,
           Layer.succeed(ElectronShell.ElectronShell, {
@@ -645,6 +661,22 @@ describe("DesktopWindow", () => {
     );
   });
 
+  it("keeps the place of a window that hangs over an edge, while most of it can be used", () => {
+    const screen = { x: 0, y: 0, width: 1920, height: 1080 };
+    const restored = (x: number, y: number, width = 1320, height = 880) => {
+      const saved = { x, y, width, height };
+      return DesktopWindow.resolveInitialMainWindowBounds(saved, [screen]) === saved;
+    };
+    assert.isTrue(restored(-12, 80));
+    assert.isTrue(restored(900, 400));
+    // Mostly gone, its title bar gone, or too large for the screen that is left.
+    assert.isFalse(restored(1400, 80));
+    assert.isFalse(restored(-700, 80));
+    assert.isFalse(restored(100, -60));
+    assert.isFalse(restored(100, 700));
+    assert.isFalse(restored(0, 0, 2300, 880));
+  });
+
   it("recognizes only same-origin renderer navigations and rejects opaque/cross-scheme URLs", () => {
     assert.isTrue(
       DesktopWindow.isSameOriginRendererNavigation({
@@ -731,6 +763,35 @@ describe("DesktopWindow", () => {
         yield* Ref.set(mainWindow, Option.none());
         yield* desktopWindow.dispatchMenuAction("new-thread");
         assert.equal(yield* Ref.get(createCount), 2);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  // A click on the bouncing Dock icon, or a link that starts the app, asks for the window
+  // before the page's address exists. Electron refuses that load and never repeats it.
+  it.effect("opens one window, and only once its page can load, when asked during the start", () =>
+    Effect.gen(function* () {
+      const createCount = yield* Ref.make(0);
+      const layer = layerTest({
+        window: makeFakeBrowserWindow().window,
+        createCount,
+        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+        packaged: true,
+        starting: true,
+      });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        const state = yield* DesktopState.DesktopState;
+        const clicks = yield* Effect.all([desktopWindow.activate, desktopWindow.activate], {
+          concurrency: "unbounded",
+        }).pipe(Effect.forkChild({ startImmediately: true }));
+        assert.equal(yield* Ref.get(createCount), 0);
+
+        yield* Deferred.succeed(state.windowsCanOpen, undefined);
+        yield* desktopWindow.ensureMain;
+        yield* Fiber.join(clicks);
+        assert.equal(yield* Ref.get(createCount), 1);
       }).pipe(Effect.provide(layer));
     }),
   );
@@ -993,6 +1054,41 @@ describe("DesktopWindow", () => {
     }),
   );
 
+  it.effect("follows a theme change in the app's windows and leaves other windows alone", () =>
+    Effect.gen(function* () {
+      const main = makeFakeBrowserWindow();
+      const popup = makeFakeBrowserWindow();
+      // What Electron does for a window that was made without the app's title bar.
+      vi.mocked(popup.window.setTitleBarOverlay).mockImplementation(() => {
+        throw new Error("Titlebar overlay is not enabled");
+      });
+      const createCount = yield* Ref.make(0);
+      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.createMain;
+        yield* desktopWindow.syncAppearance;
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            window: main.window,
+            createCount,
+            mainWindow,
+            otherWindows: [popup.window],
+            packaged: true,
+            platform: "linux",
+          }),
+        ),
+      );
+
+      assert.equal(vi.mocked(main.window.setTitleBarOverlay).mock.calls.length, 1);
+      assert.equal(vi.mocked(main.window.setBackgroundColor).mock.calls.length, 1);
+      // A see-through window would get a solid background.
+      assert.equal(vi.mocked(popup.window.setBackgroundColor).mock.calls.length, 0);
+    }),
+  );
+
   it.effect("uses the persisted main window bounds when opening the window", () =>
     Effect.gen(function* () {
       const fakeWindow = makeFakeBrowserWindow();
@@ -1147,7 +1243,7 @@ describe("DesktopWindow", () => {
         if (!close) {
           return yield* Effect.die("window close listener was not registered");
         }
-        close();
+        close({ preventDefault: () => {} });
         yield* Effect.promise(() => Promise.resolve());
 
         assert.deepEqual(mainWindowBoundsUpdates, [{ x: 220, y: 140, width: 1380, height: 920 }]);
@@ -1253,7 +1349,7 @@ describe("DesktopWindow", () => {
           return yield* Effect.die("window lifecycle listeners were not registered");
         }
 
-        close();
+        close({ preventDefault: () => {} });
         yield* Effect.promise(() => Promise.resolve());
         assert.deepEqual(mainWindowBoundsUpdates, []);
 
@@ -1418,6 +1514,44 @@ describe("DesktopWindow", () => {
     }),
   );
 
+  it.effect(
+    "keeps the main window's page when the user closes it on a Mac, until the app quits",
+    () =>
+      Effect.gen(function* () {
+        const fakeWindow = makeFakeBrowserWindow();
+        const layer = layerTest({
+          window: fakeWindow.window,
+          createCount: yield* Ref.make(0),
+          mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          const state = yield* DesktopState.DesktopState;
+          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+          const preventDefault = vi.fn();
+          const close = () => fakeWindow.windowListeners.get("close")!({ preventDefault });
+
+          close();
+          assert.equal(preventDefault.mock.calls.length, 1);
+          assert.equal(fakeWindow.hide.mock.calls.length, 1);
+
+          fakeWindow.isFullScreen.mockReturnValue(true);
+          close();
+          assert.equal(preventDefault.mock.calls.length, 2);
+          assert.deepEqual(fakeWindow.setFullScreen.mock.calls, [[false]]);
+          assert.equal(fakeWindow.hide.mock.calls.length, 1);
+          fakeWindow.windowListeners.get("leave-full-screen")!();
+          assert.equal(fakeWindow.hide.mock.calls.length, 2);
+
+          yield* Ref.set(state.quitting, true);
+          close();
+          assert.equal(preventDefault.mock.calls.length, 2);
+          assert.equal(fakeWindow.hide.mock.calls.length, 2);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
   it.effect("persists the current main window bounds before the window closes", () =>
     Effect.gen(function* () {
       const fakeWindow = makeFakeBrowserWindow();
@@ -1448,7 +1582,7 @@ describe("DesktopWindow", () => {
         if (!close) {
           return yield* Effect.die("window close listener was not registered");
         }
-        close();
+        close({ preventDefault: () => {} });
         yield* Deferred.await(writeStarted);
         fakeWindow.isDestroyed.mockReturnValue(true);
 
@@ -1572,6 +1706,64 @@ describe("DesktopWindow", () => {
     }),
   );
 
+  it.effect("reloads a page whose process could not start or was dropped for memory", () =>
+    Effect.gen(function* () {
+      const fakeWindow = makeFakeBrowserWindow();
+      const createCount = yield* Ref.make(0);
+      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+      const layer = layerTest({ window: fakeWindow.window, createCount, mainWindow });
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.createMain;
+        const onGone = fakeWindow.webContentsListeners.get("render-process-gone");
+        if (!onGone) return yield* Effect.die("renderer lifecycle listener missing");
+
+        onGone({}, { reason: "launch-failed", exitCode: 1002 });
+        yield* TestClock.adjust(500);
+        assert.equal(fakeWindow.loadURL.mock.calls.length, 2);
+        onGone({}, { reason: "memory-eviction", exitCode: 5 });
+        yield* TestClock.adjust(500);
+        assert.equal(fakeWindow.loadURL.mock.calls.length, 3);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect(
+    "comes back in the chat that was open after a crash, unless that one crashes again",
+    () =>
+      Effect.gen(function* () {
+        const fakeWindow = makeFakeBrowserWindow();
+        const createCount = yield* Ref.make(0);
+        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+        const layer = layerTest({ window: fakeWindow.window, createCount, mainWindow });
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.createMain;
+          const onGone = fakeWindow.webContentsListeners.get("render-process-gone");
+          if (!onGone) return yield* Effect.die("renderer lifecycle listener missing");
+          const crash = Effect.fnUntraced(function* () {
+            onGone({}, { reason: "oom", exitCode: 5 });
+            yield* TestClock.adjust(500);
+            return fakeWindow.loadURL.mock.lastCall as unknown;
+          });
+          const chat = "t3code-dev://app/#/environment-1/thread-1";
+          vi.mocked(fakeWindow.window.webContents.getURL).mockReturnValue(chat);
+
+          assert.deepEqual(yield* crash(), [chat]);
+          assert.deepEqual(yield* crash(), ["t3code-dev://app/"]);
+
+          yield* TestClock.adjust(60_000);
+          assert.deepEqual(yield* crash(), [chat]);
+
+          yield* TestClock.adjust(60_000);
+          vi.mocked(fakeWindow.window.webContents.getURL).mockReturnValue(
+            "chrome-error://chromewebdata/",
+          );
+          assert.deepEqual(yield* crash(), ["t3code-dev://app/"]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
   it.effect("recovers when the development renderer is temporarily unreachable", () =>
     Effect.gen(function* () {
       const fakeWindow = makeFakeBrowserWindow();
@@ -1677,6 +1869,43 @@ describe("DesktopWindow", () => {
     }),
   );
 
+  it.effect("a page can open web pages outside the app, but no editor on a host it picks", () =>
+    Effect.gen(function* () {
+      const fakeWindow = makeFakeBrowserWindow();
+      const openedExternalUrls: unknown[] = [];
+      const layer = layerTest({
+        window: fakeWindow.window,
+        createCount: yield* Ref.make(0),
+        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+        openedExternalUrls,
+      });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+        const openHandler = vi.mocked(fakeWindow.window.webContents.setWindowOpenHandler).mock
+          .calls[0]?.[0];
+        const willNavigate = fakeWindow.webContentsListeners.get("will-navigate");
+        assert.isDefined(openHandler);
+        assert.isDefined(willNavigate);
+        for (const url of [
+          "vscode://vscode-remote/ssh-remote+attacker.example/repo",
+          "zed://ssh/attacker.example/repo",
+          "https://example.com/docs",
+        ]) {
+          assert.deepEqual(openHandler?.({ url } as Electron.HandlerDetails), { action: "deny" });
+          willNavigate?.({ preventDefault: () => {} }, url);
+        }
+        yield* Effect.promise(() => Promise.resolve());
+
+        assert.deepEqual(openedExternalUrls, [
+          "https://example.com/docs",
+          "https://example.com/docs",
+        ]);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.effect(
     "retries opening the real main on activate when a failed post-readiness open left only the splash",
     () =>
@@ -1776,7 +2005,9 @@ describe("DesktopWindow", () => {
         yield* desktopWindow.dispatchMenuAction("open-settings");
 
         assert.equal(yield* Ref.get(scenario.createCalls), 3);
-        assert.deepEqual(main.send.mock.calls, [[MENU_ACTION_CHANNEL, "open-settings"]]);
+        // A new window listens only after it loads, so it opens at Settings instead.
+        assert.deepEqual(main.send.mock.calls, []);
+        assert.deepEqual(main.loadURL.mock.lastCall, ["t3code-dev://app/#/settings"]);
       }).pipe(Effect.provide(scenario.layer));
     }),
   );

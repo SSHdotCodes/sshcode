@@ -91,8 +91,12 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexInput) {
         'let seenReasoningEffort = "";',
         "for (let index = 0; index < args.length; index += 1) {",
         '  if (args[index] === "--image") {',
-        "    index += 1;",
-        "    if (args[index]) seenImage = true;",
+        "    // As Codex reads it: every value up to the next option is a picture.",
+        '    while (args[index + 1] === "-" || (args[index + 1] && !args[index + 1].startsWith("-"))) {',
+        "      index += 1;",
+        '      if (args[index] === "-") fail("read the prompt marker as an image", 10);',
+        "      seenImage = true;",
+        "    }",
         '  } else if (args[index] === "--config") {',
         "    index += 1;",
         '    const value = args[index] ?? "";',
@@ -904,7 +908,7 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
             expect(Result.isFailure(result)).toBe(true);
             if (Result.isFailure(result)) {
               expect(result.failure).toBeInstanceOf(TextGenerationError);
-              expect(result.failure.message).toContain("Codex returned invalid structured output");
+              expect(result.failure.message).toContain("Codex's answer could not be used");
             }
           }),
       ),
@@ -933,7 +937,7 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
           if (Result.isFailure(result)) {
             expect(result.failure).toBeInstanceOf(TextGenerationError);
             expect(result.failure.message).toContain(
-              "Codex CLI command failed: codex execution failed",
+              "Codex stopped with an error: codex execution failed",
             );
           }
         }),

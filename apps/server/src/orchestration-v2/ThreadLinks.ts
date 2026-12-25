@@ -32,6 +32,7 @@ import {
   linkPeerTitle,
   linkText,
   plainLinkText,
+  remoteLinkShortId,
   shortLinkId,
 } from "@t3tools/provider-core/server/linkedPeerText";
 import { exceededDispatchModeLimit } from "./DispatchModeLimit.ts";
@@ -46,6 +47,8 @@ export const LINK_SUBAGENT_DENIED = "Only the linked chat itself reaches its lin
 export const LINK_PEER_RESTART_DENIED = "Linked chats send with mode auto, queue or steer.";
 export const LINK_ATTACHED_SEND_NOTICE = "Sent. Its reply won’t come here.";
 export const LINK_FILES_TOOL = "t3_link_files";
+export const LINK_REMOTE_SEND_ONLY =
+  "That chat is on another computer: only t3_thread_send reaches it. Its replies arrive as messages.";
 
 type LinkHolder<L> = {
   readonly threadLink?: L | undefined;
@@ -240,6 +243,38 @@ export type RemoteThreadLink = ThreadLink & { readonly remote: ThreadLinkRemote 
 
 export const isRemoteLink = (link: ThreadLink | undefined): link is RemoteThreadLink =>
   link?.remote !== undefined;
+
+/**
+ * The link of `thread` to another computer that an agent means by `reference`: its address, or the
+ * short form every message from there carries (`[link:1a2b3c4d]`), with or without the decoration.
+ */
+export function remoteLinkNamed<L extends { readonly id: string; readonly remote?: unknown }>(
+  thread: LinkHolder<L> | null | undefined,
+  reference: string,
+): L | undefined {
+  const name = /^\[?(?:link:)?([0-9a-zA-Z_-]{8,36})\]?$/u.exec(reference.trim())?.[1];
+  if (name === undefined) return undefined;
+  const named = linksOf(thread).filter(
+    (link) =>
+      link.remote !== undefined && (link.id === name || remoteLinkShortId(link.id) === name),
+  );
+  return named.length === 1 ? named[0] : undefined;
+}
+
+/** Whether an agent wrote `reference` as the address of a chat on another computer. */
+export const looksLikeRemoteLink = (reference: string) => /^\[?link:/u.test(reference.trim());
+
+/** What an agent hears for a link address its chat does not hold: the ones it does. */
+export function unknownLinkMessage(
+  thread: LinkHolder<{ readonly id: string; readonly remote?: unknown }> | null | undefined,
+) {
+  const own = linksOf(thread)
+    .filter((link) => link.remote !== undefined)
+    .map((link) => remoteLinkAddress(link.id));
+  return own.length === 0
+    ? "This chat has no such link. It may have been removed."
+    : `Unknown link. This chat's: ${own.join(", ")}.`;
+}
 
 /** The peer's grant for this side. A pending or ended link grants no access. */
 export function remoteLinkFolderAccess(link: RemoteThreadLink) {

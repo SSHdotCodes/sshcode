@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { ApiKeyExpiryPicker } from "../chat/ApiKeyExpiryPicker";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -136,7 +137,7 @@ function EditDefault({
       refresh();
       fail("Couldn’t save. Check the provider and key, then reopen to see the latest choices.");
     } catch {
-      fail("Couldn’t confirm the change. Check your keys before retrying.");
+      fail("Couldn’t confirm the change. Check your keys, then try again.");
     } finally {
       wipeKeyEdit(input);
       pending.current = false;
@@ -413,6 +414,7 @@ function AccessList({
   });
   const [pending, setPending] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const privateLabel = usePrivacyLabel();
   const lock = useRef(false);
   const remove = async (approval: (typeof approvals)[number]) => {
     const host = approvalHost(approval, environmentId, mac);
@@ -437,37 +439,40 @@ function AccessList({
     <section className="mt-3 border-t border-border pt-3">
       <h3 className="text-sm font-medium">Key approvals</h3>
       <div className="mt-1 divide-y divide-border/60">
-        {approvals.map((a) => (
-          <div key={a.id} className="flex items-center justify-between gap-3 py-2">
-            <div className="min-w-0 space-y-0.5 wrap-anywhere">
-              <div className="text-sm">
-                {a.title}
-                <span className="ml-2 text-xs text-muted-foreground">{a.scope}</span>
-              </div>
-              <p className="text-xs text-muted-foreground">
-                {a.keys} · {a.date}
-              </p>
-              {a.paths.map((path) => (
-                <p key={path} className="text-xs text-muted-foreground">
-                  {path}
+        {approvals.map((a) => {
+          const title = privateLabel(a.paths.length > 0 ? "Project" : "Chat", a.id, a.title);
+          return (
+            <div key={a.id} className="flex items-center justify-between gap-3 py-2">
+              <div className="min-w-0 space-y-0.5 wrap-anywhere">
+                <div className="text-sm">
+                  {title}
+                  <span className="ml-2 text-xs text-muted-foreground">{a.scope}</span>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {a.keys} · {a.date}
                 </p>
-              ))}
+                {a.paths.map((path) => (
+                  <p key={path} className="text-xs text-muted-foreground">
+                    {privateLabel("Folder", path, path)}
+                  </p>
+                ))}
+              </div>
+              {approvalHost(a, environmentId, mac) ? (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  aria-label={"Revoke " + a.keys + " for " + title}
+                  disabled={pending !== null}
+                  onClick={() => void remove(a)}
+                >
+                  {pending === a.id ? "Revoking…" : "Revoke"}
+                </Button>
+              ) : (
+                <span className="shrink-0 text-xs text-muted-foreground">Managed on Mac</span>
+              )}
             </div>
-            {approvalHost(a, environmentId, mac) ? (
-              <Button
-                size="xs"
-                variant="outline"
-                aria-label={"Revoke " + a.keys + " for " + a.title}
-                disabled={pending !== null}
-                onClick={() => void remove(a)}
-              >
-                {pending === a.id ? "Revoking…" : "Revoke"}
-              </Button>
-            ) : (
-              <span className="shrink-0 text-xs text-muted-foreground">Managed on Mac</span>
-            )}
-          </div>
-        ))}
+          );
+        })}
       </div>
       {failed ? (
         <p role="alert" className="text-xs text-destructive">

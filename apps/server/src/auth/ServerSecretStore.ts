@@ -163,10 +163,15 @@ export class ServerSecretStore extends Context.Service<
       name: string,
       options?: { readonly privateMaxBytes: number },
     ) => Effect.Effect<Option.Option<Uint8Array>, SecretStoreError>;
+    /**
+     * After a power cut the secret is the old or the new one, never an empty file. `durable: true`
+     * returns only once it would be the new one. `durable: false` promises nothing, for values
+     * written with every request that may be lost.
+     */
     readonly set: (
       name: string,
       value: Uint8Array,
-      options?: { readonly durable: true },
+      options?: { readonly durable: boolean },
     ) => Effect.Effect<void, SecretStoreError>;
     readonly create: (name: string, value: Uint8Array) => Effect.Effect<void, SecretStoreError>;
     readonly getOrCreateRandom: (
@@ -199,6 +204,21 @@ export const make = Effect.gen(function* () {
     /[/\\\0]/.test(name) || (path.sep === "\\" && name.includes(":"))
       ? Effect.fail(new SecretStoreNameError())
       : Effect.succeed(path.join(serverConfig.secretsDir, `${name}.bin`));
+  // A secret renamed or linked into the folder is there after a power cut only once the folder is
+  // on the disk too. Windows (EPERM) and some mounted drives (EINVAL) cannot flush a folder; the
+  // secret itself is stored by then.
+  const syncSecretsDir = Effect.scoped(
+    Effect.flatMap(
+      fileSystem.open(serverConfig.secretsDir, { flag: "r" }),
+      (directory) => directory.sync,
+    ),
+  ).pipe(
+    Effect.catchIf(
+      ({ reason: { cause } }) =>
+        Predicate.hasProperty(cause, "code") && (cause.code === "EPERM" || cause.code === "EINVAL"),
+      () => Effect.void,
+    ),
+  );
   const emptySecretRepair = yield* Semaphore.make(1);
   let mutationVersion = 0;
   const bumpVersion = () => {
@@ -314,27 +334,20 @@ export const make = Effect.gen(function* () {
         Effect.flatMap((uuid) => {
           const tempPath = `${options?.durable ? secretPath.slice(0, -4) : secretPath}.${uuid}.tmp`;
           return Effect.gen(function* () {
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                const file = yield* fileSystem.open(tempPath, { flag: "wx", mode: 0o600 });
+                yield* fileSystem.chmod(tempPath, 0o600);
+                yield* file.writeAll(value);
+                if (options?.durable !== false) yield* file.sync;
+              }),
+            );
             if (options?.durable) {
-              yield* Effect.scoped(
-                Effect.gen(function* () {
-                  const file = yield* fileSystem.open(tempPath, { flag: "wx", mode: 0o600 });
-                  yield* fileSystem.chmod(tempPath, 0o600);
-                  yield* file.writeAll(value);
-                  yield* file.sync;
-                }),
-              );
               yield* fileSystem.rename(tempPath, secretPath);
               bumpVersion();
-              yield* Effect.scoped(
-                Effect.flatMap(
-                  fileSystem.open(serverConfig.secretsDir, { flag: "r" }),
-                  (dir) => dir.sync,
-                ),
-              );
+              yield* syncSecretsDir;
               return;
             }
-            yield* fileSystem.writeFile(tempPath, value);
-            yield* fileSystem.chmod(tempPath, 0o600);
             yield* fileSystem.rename(tempPath, secretPath);
             yield* fileSystem.chmod(secretPath, 0o600);
             bumpVersion();
@@ -395,6 +408,7 @@ export const make = Effect.gen(function* () {
             ),
           );
         bumpVersion();
+        yield* syncSecretsDir;
       }).pipe(
         Effect.ensuring(fileSystem.remove(tempPath).pipe(Effect.ignore)),
         Effect.mapError(

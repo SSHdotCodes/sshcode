@@ -56,7 +56,9 @@ export default function ProviderAuthTerminal({
         terminal.write(latest.current.output);
         written.current = latest.current.offset;
       })
-      .catch(() => setError("Could not load the sign-in terminal. Cancel and retry sign-in."));
+      .catch(() =>
+        setError("The sign-in terminal could not be loaded. Cancel, then sign in again."),
+      );
     return () => {
       disposed = true;
       surface.current?.dispose();
@@ -67,6 +69,7 @@ export default function ProviderAuthTerminal({
     <>
       <div
         ref={mount}
+        role="group"
         aria-label="Provider sign-in terminal"
         className="relative h-64 overflow-hidden rounded-md border border-border"
       />

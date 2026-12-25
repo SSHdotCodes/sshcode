@@ -15,6 +15,17 @@ import type * as ThreadManagementService from "./ThreadManagementService.ts";
 /** Marks a re-sent mid-turn message in a continuation prompt. */
 const UNREAD_MESSAGE_LABEL = "Sent while you were working, possibly unread:";
 
+/** Turn items only the agent's own tool calls make. */
+export const AGENT_WORK_ITEM_TYPES = [
+  "command_execution",
+  "dynamic_tool",
+  "file_change",
+  "file_search",
+  "web_search",
+  "subagent",
+  "todo_list",
+] as const satisfies ReadonlyArray<OrchestrationV2TurnItem["type"]>;
+
 type Run = Pick<
   OrchestrationV2Run,
   "id" | "restartContinuationOfRunId" | "providerRetryContinuationOfRunId"
@@ -99,6 +110,12 @@ export const unreadMidTurnMessages = Effect.fn("MidTurnMessageReplay.unreadMidTu
       const previousId: RunId | undefined =
         run.restartContinuationOfRunId ?? run.providerRetryContinuationOfRunId;
       if (previousId === undefined) break;
+      // So does anything else it did.
+      const { turnItems: work } = yield* threads.getThreadRecords(threadId, ["turnItems"], {
+        turnItemRunIds: [runId],
+        turnItemTypes: [...AGENT_WORK_ITEM_TYPES, "approval_request", "user_input_request"],
+      });
+      if (work.some((item) => item.runId === runId && item.providerTurnId !== null)) break;
       const previous: { readonly runs: ReadonlyArray<OrchestrationV2Run> } =
         yield* threads.getThreadRecords(threadId, ["runs"], { runIds: [previousId] });
       run = previous.runs.find((candidate) => candidate.id === previousId);

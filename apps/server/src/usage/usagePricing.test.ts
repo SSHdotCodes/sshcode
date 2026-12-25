@@ -138,6 +138,126 @@ describe("usage pricing", () => {
     );
   });
 
+  it("prices a Claude session the way Claude Code itself does, hour-long cache writes included", () => {
+    // Tokens and total_cost_usd as Claude Code 2.1.358 reported them for one session.
+    const table = parseRateTable({
+      "claude-opus-5-5": {
+        input_cost_per_token: 4e-6,
+        output_cost_per_token: 2e-5,
+        cache_read_input_token_cost: 2e-7,
+        cache_creation_input_token_cost: 5e-6,
+        cache_creation_input_token_cost_above_1hr: 8e-6,
+        provider_specific_entry: { fast: 2 },
+      },
+    });
+    const session = {
+      model: "claude-opus-5-5",
+      totals: {
+        uncachedInputTokens: 6,
+        cachedInputTokens: 10_000,
+        cacheCreationTokens: 3000,
+        outputTokens: 2100,
+        reasoningTokens: 0,
+      },
+      hourCacheCreationTokens: 3000,
+      reportedCostUsd: null,
+      speed: "standard",
+    } as const;
+    const priced = priceUsage(table, session);
+    expect(priced.costUsd).toBeCloseTo(0.068024, 9);
+    expect(priced.categoryCostUsd?.cacheWrite).toBeCloseTo(0.024, 9);
+    expect(priceUsage(table, { ...session, speed: "fast" }).costUsd).toBeCloseTo(0.136048, 9);
+    // A mix of lifetimes charges each part its own price.
+    expect(
+      priceUsage(table, { ...session, hourCacheCreationTokens: 1000 }).categoryCostUsd?.cacheWrite,
+    ).toBeCloseTo(0.018, 9);
+    // A custom price has one cache-write rate and applies to all of it.
+    const custom = createOverrideRateTable({
+      "claude-opus-5-5": {
+        inputCostPerMillionTokens: 4,
+        outputCostPerMillionTokens: 20,
+        cacheWriteCostPerMillionTokens: 1,
+      },
+    });
+    expect(priceUsage(table, session, custom).categoryCostUsd?.cacheWrite).toBeCloseTo(0.003, 9);
+  });
+
+  it("prices a long request the way Claude Code itself does", () => {
+    // Two requests of about 120,000 tokens each: Claude Code 2.1.358 reported $0.020253.
+    const table = parseRateTable({
+      "claude-haiku-5-5": {
+        input_cost_per_token: 1e-7,
+        output_cost_per_token: 5e-7,
+        cache_read_input_token_cost: 1e-8,
+        cache_creation_input_token_cost: 1.25e-7,
+        cache_creation_input_token_cost_above_1hr: 2e-7,
+        input_cost_per_token_above_100k_tokens: 5e-7,
+        output_cost_per_token_above_100k_tokens: 2.5e-6,
+        cache_read_input_token_cost_above_100k_tokens: 5e-8,
+        cache_creation_input_token_cost_above_100k_tokens: 6.25e-7,
+        cache_creation_input_token_cost_above_1hr_above_100k_tokens: 1e-6,
+      },
+    });
+    const request = (read: number, write: number, output: number) => ({
+      provider: "claude" as const,
+      model: "claude-haiku-5-5",
+      totals: {
+        uncachedInputTokens: 3,
+        cachedInputTokens: read,
+        cacheCreationTokens: write,
+        outputTokens: output,
+        reasoningTokens: 0,
+      },
+      hourCacheCreationTokens: write,
+      reportedCostUsd: null,
+      speed: "standard" as const,
+    });
+    const session = (read: number) =>
+      priceUsage(table, request(read, 1000, 700)).costUsd +
+      priceUsage(table, request(read, 2000, 1400)).costUsd;
+    expect(session(120_000)).toBeCloseTo(0.020253, 9);
+    expect(session(5000)).toBeCloseTo(0.0017506, 9);
+    expect(cacheSavingsUsd(table, request(120_000, 0, 0))).toBeCloseTo(120_000 * 4.5e-7, 9);
+    // The step is above the length, not at it.
+    expect(priceUsage(table, request(99_997, 0, 0)).costUsd).toBeCloseTo(0.00100027, 9);
+    // A turn's sum does not tell how long its requests were.
+    const { provider: _oneRequest, ...sum } = request(120_000, 1000, 700);
+    expect(priceUsage(table, sum).costUsd).toBeLessThan(0.002);
+  });
+
+  it("prices a long request at its own fast and ultrafast rates", () => {
+    const table = parseRateTable({
+      "gpt-6.2-sol": {
+        ...rate(2e-6),
+        input_cost_per_token_priority: 4e-6,
+        output_cost_per_token_priority: 2e-5,
+        input_cost_per_token_above_272k_tokens: 4e-6,
+        output_cost_per_token_above_272k_tokens: 1.5e-5,
+        input_cost_per_token_above_272k_tokens_priority: 8e-6,
+        output_cost_per_token_above_272k_tokens_priority: 3e-5,
+      },
+    });
+    const cost = (tokens: number, speed: UsageSpeed) =>
+      priceUsage(table, {
+        provider: "codex",
+        model: "gpt-6.2-sol",
+        totals: {
+          ...totals,
+          uncachedInputTokens: tokens,
+          cachedInputTokens: 0,
+          cacheCreationTokens: 0,
+          outputTokens: 0,
+        },
+        reportedCostUsd: null,
+        speed,
+      });
+    expect(cost(272_000, "fast").costUsd).toBeCloseTo(1.088, 9);
+    expect(cost(300_000, "standard").costUsd).toBeCloseTo(1.2, 9);
+    expect(cost(300_000, "fast")).toMatchObject({ costUsd: 2.4, speedPremiumUsd: 1.2 });
+    // No faster rate published for long requests: they bill at the long standard rate.
+    expect(cost(300_000, "ultrafast").costUsd).toBeCloseTo(1.2, 9);
+  });
+
   it("splits cost by category and prices the speed premium", () => {
     const table = parseRateTable({
       "claude-opus-5-5": {

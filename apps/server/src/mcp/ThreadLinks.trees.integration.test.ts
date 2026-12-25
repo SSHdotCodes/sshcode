@@ -11,7 +11,6 @@ import {
   ProviderInstanceId,
   ScheduledTaskId,
   ThreadId,
-  type OrchestrationSearchThreadsResult,
   type OrchestrationV2ThreadShell,
   type ScheduledTask,
   type ServerProvider,
@@ -215,12 +214,13 @@ const makeHarness = Effect.fnUntraced(function* (options?: { readonly holdTurns?
       }),
   });
 
-  const searchResult: OrchestrationSearchThreadsResult = {
+  const searchResult: Effect.Success<ReturnType<ThreadSearch.ThreadSearch["Service"]["said"]>> = {
     matches: [
       {
         threadId: leftId,
         projectId,
         source: "user",
+        by: "user",
         snippet: "left match",
         messageCreatedAt: taskTimestamp,
         title: "Left",
@@ -229,6 +229,7 @@ const makeHarness = Effect.fnUntraced(function* (options?: { readonly holdTurns?
         threadId: rightId,
         projectId,
         source: "user",
+        by: "user",
         snippet: "peer secret snippet",
         messageCreatedAt: taskTimestamp,
         title: "Right",
@@ -258,7 +259,7 @@ const makeHarness = Effect.fnUntraced(function* (options?: { readonly holdTurns?
     Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
     Layer.provide(
       Layer.mock(ThreadSearch.ThreadSearch)({
-        search: () => Effect.succeed(searchResult),
+        said: () => Effect.succeed(searchResult),
       }),
     ),
     Layer.provideMerge(McpServer.McpServer.layer),

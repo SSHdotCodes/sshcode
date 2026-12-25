@@ -616,7 +616,7 @@ export function presentPendingBackgroundWork(
       ? `${joinWithAnd(groups)} running${held}`
       : `${waiting ? "Waiting on" : "Running"} ${joinWithAnd(groups)}${held}`
     : heldCount > 0
-      ? `Held: ${heldCount} messages`
+      ? `Held: ${heldCount} ${heldCount === 1 ? "message" : "messages"}`
       : "";
   return { title: [title, paused].filter(Boolean).join(" · "), items, waiting, running };
 }
@@ -654,7 +654,14 @@ function monitorSubject(description: string, maxLength: number) {
       .replace(/(?:,?\s+(?:and |then )?(?:wake (?:me|the agent)|notify me|report back)\b).*$/iu, "")
       .replace(/\s+\(read[- ]only\)$/iu, "")
       .trim() || description;
-  return subject.length > maxLength ? subject.slice(0, maxLength - 1).trimEnd() + "…" : subject;
+  if (subject.length <= maxLength) return subject;
+  // Never end on the first half of an emoji.
+  return (
+    subject
+      .slice(0, maxLength - 1)
+      .replace(/[\uD800-\uDBFF]$/u, "")
+      .trimEnd() + "…"
+  );
 }
 
 /** A monitor's name describes what to watch. Only its notification reports a result. */
@@ -780,7 +787,8 @@ const PROVIDER_GOAL_TITLES: Record<OrchestrationV2ProviderGoal["status"], string
 
 function formatGoalTokens(tokens: number): string {
   if (tokens < 1_000) return `${tokens}`;
-  if (tokens < 1_000_000) return `${Math.round(tokens / 1_000)}k`;
+  // Anything from 999,500 rounds to 1000k, so it belongs to the next unit.
+  if (tokens < 999_500) return `${Math.round(tokens / 1_000)}k`;
   return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, "")}m`;
 }
 

@@ -18,6 +18,7 @@ import {
   pickRouteIcon,
   picksBasis,
   pickValueText,
+  editablePlanPrices,
   planPriceRows,
   plansFromProviders,
   routesFromCatalog,
@@ -304,6 +305,30 @@ describe("evidence", () => {
     ]);
   });
 
+  it("adds up two computers that know each other's runs without counting one twice", () => {
+    const seenFrom = (here: number, all: number) =>
+      ({
+        models: [
+          {
+            instanceId: "codex",
+            model: "apex-2",
+            family: "gpt",
+            yourRuns: "",
+            byKind: [],
+            stats: { runs: all, rated: all, average: 8, completed: all },
+            statsHere: { runs: here, rated: here, average: 8, completed: here },
+          },
+        ],
+        thumbs: [],
+      }) as unknown as SubagentRankingsSnapshot;
+    const counted = (...snapshots: ReadonlyArray<SubagentRankingsSnapshot | null>) =>
+      gradesFromSnapshots(snapshots).map(({ runs }) => runs);
+    expect(counted(seenFrom(3, 5), seenFrom(2, 5))).toEqual([3, 2]);
+    // One computer alone stands for both.
+    expect(counted(seenFrom(3, 5), null)).toEqual([5]);
+    expect(counted(seenFrom(5, 5), seenFrom(0, 5))).toEqual([5]);
+  });
+
   it("turns provider limit windows into instants and durations", () => {
     const limits = limitsFromProviders([
       provider("codex", {
@@ -362,6 +387,37 @@ describe("evidence", () => {
         dailyRise: [{ day: "2026-11-09", percent: 12 }],
       },
     ]);
+  });
+
+  it("leaves out allowances a provider only shows, and Cursor's sum of its two pools", () => {
+    const window = (id: string, label: string, more = {}) => ({
+      id,
+      kind: "monthly",
+      label,
+      usedPercent: 100,
+      ...more,
+    });
+    const limits = limitsFromProviders([
+      provider("vibe", {
+        driver: "acpRegistry",
+        usageLimits: {
+          checkedAt: "2026-11-10T12:00:00.000Z",
+          windows: [window("vibe", "Vibe & Studio"), window("api", "API", { informational: true })],
+        },
+      }),
+      provider("cursor", {
+        driver: "cursor",
+        usageLimits: {
+          checkedAt: "2026-11-10T12:00:00.000Z",
+          windows: [
+            window("totalPercentUsed", "Overall"),
+            window("autoPercentUsed", "Cursor Models"),
+            window("apiPercentUsed", "Other Models"),
+          ],
+        },
+      }),
+    ]);
+    expect(limits.map((limit) => limit.id)).toEqual(["vibe", "autoPercentUsed", "apiPercentUsed"]);
   });
 
   it("finds the local day an instant falls on and how much of it is left", () => {
@@ -453,6 +509,147 @@ describe("buildModelPicks", () => {
     expect(candidate).toMatchObject({ billing, route: { instanceId: "google" } });
     expect(candidate?.limit).toBeUndefined();
     if (billing === "subscription") expect(candidate?.paidPerMOutput).toBeUndefined();
+  });
+
+  it.each([
+    ["acpRegistry", "general:weekly", "Weekly"],
+    ["cursor", "apiPercentUsed", "Other Models"],
+    ["acpRegistry", "vibe", "Vibe & Studio"],
+  ])("knows a plan on %s is used up by its %s limit", (driver, id, limit) => {
+    const picks = buildModelPicks({
+      environments: [],
+      contractVersion: 6,
+      providers: [
+        provider("plan", {
+          driver,
+          usageLimits: {
+            checkedAt: "2026-11-10T12:00:00.000Z",
+            windows: [{ id, kind: "weekly", label: limit, usedPercent: 100 }],
+          },
+        }),
+      ],
+      snapshots: [],
+      table: benchmarks,
+      effort: undefined,
+      providerLabel: label,
+      planPrices: {},
+      timeZone: "UTC",
+      now: NOW,
+    });
+    expect(picks.candidates[0]).toMatchObject({
+      billing: "subscription",
+      limit: { label: limit, remainingPercent: 0 },
+    });
+    expect(picks.picks.frugal.winner).toBeNull();
+  });
+
+  it.each([
+    ["hidden", { hiddenModels: ["apex-2"] }],
+    [
+      "gone",
+      {
+        models: [
+          {
+            slug: "apex-2",
+            name: "Apex Two",
+            isCustom: false,
+            capabilities: null,
+            unavailableReason: "no longer offered",
+          },
+        ],
+      },
+    ],
+  ])("still offers a model %s on one computer that another one can start", (_why, onMac) => {
+    const account = { auth: { status: "authenticated", email: "me@example.com" } };
+    const picks = (usage: ReadonlyArray<ReturnType<typeof environment>>) =>
+      buildModelPicks({
+        environments: usage,
+        contractVersion: 6,
+        providers: [
+          { ...provider("codex", { ...account, ...onMac }), environmentId: "mac" as never },
+          { ...provider("codex", account), environmentId: "tower" as never },
+        ],
+        snapshots: [],
+        table: benchmarks,
+        effort: undefined,
+        providerLabel: label,
+        planPrices: {},
+        timeZone: "UTC",
+        now: NOW,
+      }).candidates.map((candidate) => [candidate.key, candidate.route.environmentId]);
+    expect(picks([])).toEqual([["apex-2", "tower"]]);
+    const ranOnMac = environment([bucket("2026-11-08", "apex-2", 60, 4_000_000)]);
+    expect(picks([{ ...(ranOnMac as object), environmentId: "mac" } as never])).toEqual([
+      ["apex-2", "tower"],
+    ]);
+  });
+
+  it.each(["apex-2-20261017", "apex"])("keeps a hidden model hidden when it ran as %s", (ran) => {
+    const picks = (hiddenModels: ReadonlyArray<string>) =>
+      buildModelPicks({
+        environments: [environment([bucket("2026-11-08", ran, 60, 4_000_000)])],
+        contractVersion: 6,
+        providers: [
+          {
+            ...provider("codex", {
+              models: [
+                {
+                  slug: "apex-2",
+                  name: "Apex Two",
+                  aliases: ["apex"],
+                  isCustom: false,
+                  capabilities: null,
+                },
+              ],
+            }),
+            hiddenModels,
+          },
+        ],
+        snapshots: [],
+        table: benchmarks,
+        effort: undefined,
+        providerLabel: label,
+        planPrices: {},
+        timeZone: "UTC",
+        now: NOW,
+      }).candidates.length;
+    expect(picks([])).toBeGreaterThan(0);
+    expect(picks(["apex-2"])).toBe(0);
+  });
+
+  it("keeps a plan's last reading while a check of it fails", () => {
+    const build = (unavailable?: { reason: string }) =>
+      buildModelPicks({
+        environments: [environment([bucket("2026-11-08", "solid-1", 60, 4_000_000)])],
+        contractVersion: 6,
+        providers: [
+          provider("codex", {
+            driver: "opencode",
+            models: [{ slug: "solid-1", name: "Solid 1", isCustom: false, capabilities: null }],
+            usageLimits: {
+              checkedAt: "2026-11-10T12:00:00.000Z",
+              windows: [
+                { id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 97 },
+                { id: "go_weekly", kind: "weekly", label: "Go · Weekly", usedPercent: 10 },
+              ],
+              ...(unavailable ? { unavailable } : {}),
+            },
+          }),
+        ],
+        snapshots: [],
+        table: benchmarks,
+        effort: undefined,
+        providerLabel: label,
+        planPrices: {},
+        timeZone: "UTC",
+        now: NOW,
+      });
+    const read = build();
+    expect(read.candidates[0]?.limit?.remainingPercent).toBe(3);
+    expect(read.plans[0]).toMatchObject({ label: "OpenCode Go", monthlyUsd: 10 });
+    expect(build({ reason: "probeFailed" })).toEqual(read);
+    // An account that cannot report limits has none, whatever was once saved for it.
+    expect(build({ reason: "unsupported" }).candidates[0]?.limit).toBeUndefined();
   });
 
   it("keeps past Google usage in plan totals after the catalog retires a family", () => {
@@ -767,6 +964,96 @@ describe("buildModelPicks", () => {
       expect(picks.candidates.map((candidate) => candidate.route.model)).toEqual(["apex-3"]);
     });
 
+    it("still counts the older one's work against the limit it used up", () => {
+      const limits = {
+        checkedAt: "2026-11-10T12:00:00.000Z",
+        windows: [
+          {
+            id: "primary",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 40,
+            windowDurationMins: 10080,
+            dailyRise: [{ day: "2026-11-08", percent: 40 }],
+          },
+        ],
+      };
+      // Club 10x offers only the new version by now; another account still lists both.
+      const club = provider("codex", {
+        displayName: "Club 10x",
+        models: [versions[0]],
+        usageLimits: limits,
+      });
+      const alone = build({ providers: [club] });
+      const beside = build({ providers: [club, provider("relay", { models: versions })] });
+      // $400 for 40 points: $1,000 a week.
+      expect(alone.plans[0]?.limitMonthlyUsd).toBeCloseTo((1_000 * 30.4375) / 7, 0);
+      expect(beside.plans.find((plan) => plan.instanceId === "codex")?.limitMonthlyUsd).toBe(
+        alone.plans[0]?.limitMonthlyUsd,
+      );
+    });
+
+    it("counts work a plan did on an older version, or before it was signed out, as work it had room for", () => {
+      const limits = {
+        checkedAt: "2026-11-10T12:00:00.000Z",
+        windows: [
+          {
+            id: "primary",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 40,
+            windowDurationMins: 10080,
+            dailyRise: [{ day: "2026-11-08", percent: 40 }],
+          },
+        ],
+      };
+      const capacity = (club: Record<string, unknown>, beside = {}) => {
+        const { plans } = build({
+          environments: [
+            environment([
+              // $8,000 in the month, of which the days the limit was seen rising hold $400.
+              bucket("2026-10-20", "apex-2", 7_600, 4_000_000),
+              bucket("2026-11-08", "apex-2", 400, 4_000_000),
+            ]),
+          ],
+          providers: [
+            provider("codex", { displayName: "Club 10x", usageLimits: limits, ...club }),
+            provider("relay", { models: versions, ...beside }),
+          ],
+        });
+        const plan = plans.find((entry) => entry.instanceId === "codex")!;
+        return [Math.round(plan.usedUsd), Math.round(plan.monthlyCapacityUsd ?? 0)];
+      };
+      const older = [{ slug: "apex-2", name: "Apex-2", isCustom: false, capabilities: null }];
+      // Its limits add up to about $4,348 a month, yet it did $8,000 of work.
+      expect(capacity({ models: older }, { models: older })).toEqual([8_000, 8_000]);
+      expect(capacity({ models: older })).toEqual([8_000, 8_000]);
+      expect(capacity({ models: older, auth: { status: "unauthenticated" } })).toEqual([
+        8_000, 8_000,
+      ]);
+    });
+
+    it("stays a pick where both versions end in the same tag", () => {
+      const picks = build({
+        environments: [],
+        providers: [
+          provider("relay", {
+            driver: "opencode",
+            displayName: "Relay",
+            models: ["lab/apex-3:latest", "lab/apex-2:latest"].map((slug) => ({
+              slug,
+              name: slug,
+              isCustom: false,
+              capabilities: null,
+            })),
+          }),
+        ],
+      });
+      expect(picks.candidates.map((candidate) => candidate.route.model)).toEqual([
+        "lab/apex-3:latest",
+      ]);
+    });
+
     it("borrows the older one's scores while its own row has none yet", () => {
       // The table lists the new release (its price, its speed) before anyone has scored it.
       const picks = build({
@@ -955,6 +1242,51 @@ describe("plans", () => {
     ]);
     // Apart, the one plan would be listed, and paid, twice.
     expect(rows.map((row) => row.label)).toEqual(["Max 1", "Max 2"]);
+  });
+
+  it("finds the price the user gave an account under any computer's name for it", () => {
+    const account = (environmentId: string, instanceId: string) => ({
+      ...provider(instanceId, {
+        auth: {
+          status: "authenticated",
+          email: "one@example.com",
+          label: "ChatGPT Pro 10x Subscription",
+        },
+      }),
+      environmentId: environmentId as never,
+      accountKey: "codex:one@example.com",
+    });
+    const providers = [account("mac", "codex"), account("tower", "codex_two")];
+    for (const listed of [providers, providers.toReversed()])
+      for (const id of ["codex", "codex_two"])
+        expect(plansFromProviders(listed, { [id]: 80 })).toMatchObject([{ monthlyUsd: 80 }]);
+  });
+
+  it("asks once what an account costs, whatever each computer calls it", () => {
+    const account = (environmentId: string, instanceId: string, email: string | undefined) => ({
+      ...provider(instanceId, {
+        auth: {
+          status: "authenticated",
+          label: "ChatGPT Pro 10x Subscription",
+          ...(email === undefined ? {} : { email }),
+        },
+      }),
+      environmentId: environmentId as never,
+    });
+    const rows = editablePlanPrices(
+      [
+        account("mac", "codex", "one@example.com"),
+        account("tower", "codex_two", "one@example.com"),
+        // Nothing says whose these are: they share the price kept under their one name.
+        account("mac", "grok", undefined),
+        account("tower", "grok", undefined),
+      ],
+      { codex_two: 80 },
+    );
+    expect(rows.map((row) => [row.instanceId, row.yourUsd, row.otherNames])).toEqual([
+      ["codex", 80, ["codex_two"]],
+      ["grok", undefined, []],
+    ]);
   });
 
   it("lets the user's own price win, and price a plan the table does not know", () => {

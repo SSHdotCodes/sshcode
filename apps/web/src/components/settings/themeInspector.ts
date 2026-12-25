@@ -46,6 +46,7 @@ const THEME_UTILITY_ROLES: Readonly<Partial<Record<string, ThemeColorRole>>> = {
   "accent-foreground": "accentSurfaceForeground",
   destructive: "error",
   "destructive-foreground": "errorForeground",
+  "destructive-solid": "error",
   error: "error",
   "error-foreground": "errorForeground",
   "error-surface": "errorSurface",
@@ -71,6 +72,8 @@ const THEME_UTILITY_ROLES: Readonly<Partial<Record<string, ThemeColorRole>>> = {
   border: "border",
   input: "input",
   ring: "focus",
+  code: "codeBackground",
+  "code-foreground": "codeForeground",
 };
 
 const THEME_UTILITY_PREFIXES: Readonly<Record<ThemePaintKind, ReadonlyArray<string>>> = {

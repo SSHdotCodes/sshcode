@@ -3,6 +3,7 @@ import { Link, useParams } from "@tanstack/react-router";
 import { useSidebar } from "../ui/sidebar";
 
 import { Button } from "../ui/button";
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useEnvironmentQuery } from "../../state/query";
 import { claudeRcEnvironment } from "../../state/claudeRc";
 import {
@@ -54,6 +55,7 @@ function ReadyTerminalSessions(props: {
 }) {
   const params = useParams({ strict: false });
   const { setOpenMobile } = useSidebar();
+  const privateLabel = usePrivacyLabel();
   const sessionsQuery = useEnvironmentQuery(
     claudeRcEnvironment.sessions({ environmentId: props.environmentId, input: {} }),
   );
@@ -78,14 +80,15 @@ function ReadyTerminalSessions(props: {
               <span className="min-w-0 flex-1">
                 <span className="flex items-center gap-2">
                   <span className="min-w-0 flex-1 truncate text-sidebar-foreground">
-                    {session.title || TERMINAL_SESSION_LABEL}
+                    {privateLabel("Chat", session.id, session.title || TERMINAL_SESSION_LABEL)}
                   </span>
                   <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
                     {terminalSessionRelativeTime(session.updatedAt)}
                   </span>
                 </span>
                 <span className="block truncate text-xs text-muted-foreground">
-                  {TERMINAL_SESSION_LABEL} · {props.label}
+                  {TERMINAL_SESSION_LABEL} ·{" "}
+                  {privateLabel("Computer", props.environmentId, props.label)}
                 </span>
                 {session.working ? (
                   <span className="block text-2xs text-info-foreground">Working</span>

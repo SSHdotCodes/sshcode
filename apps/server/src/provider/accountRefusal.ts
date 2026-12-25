@@ -6,9 +6,19 @@ import {
   type ServerSettings,
 } from "@t3tools/contracts";
 import { accountAcceptsModel } from "@t3tools/shared/accountBalance";
-import { modelFamilySupersessions, modelRankingSelectionKey } from "@t3tools/shared/modelRankings";
 
 import { accountUnavailable, heldAsBackup } from "./accountAvailability.ts";
+
+/**
+ * Whether its program takes work. One with a warning, such as a check that found nothing, does,
+ * unless the warning is that nobody is signed in.
+ */
+export const providerTakesWork = (provider: ServerProvider) =>
+  provider.enabled &&
+  provider.installed &&
+  (provider.status === "ready" ||
+    (provider.status === "warning" && provider.auth.status !== "unauthenticated")) &&
+  isProviderAvailable(provider);
 
 export function providerConstraints(
   provider: ServerProvider | undefined,
@@ -24,7 +34,8 @@ export function providerConstraints(
   if (!isProviderAvailable(provider)) {
     constraints.push(provider.unavailableReason ?? "Provider driver is unavailable.");
   }
-  if (provider.status === "error" || provider.status === "disabled") {
+  // How a person installs a missing program would only repeat the line above.
+  if (provider.installed && (provider.status === "error" || provider.status === "disabled")) {
     constraints.push(provider.message ?? `Provider status is ${provider.status}.`);
   }
   if (provider.auth.status === "unauthenticated") {
@@ -82,7 +93,8 @@ export function accountRefusal(
 
 /**
  * The catalog cut down to the models a new session nobody named could start on now, by
- * `accountRefusal`'s rules. What the model router chooses from.
+ * `accountRefusal`'s rules. What the model router chooses from. Older releases are still in it:
+ * the router leaves them out itself, by accounts that cannot start now as well.
  */
 export function startableProviders(input: {
   readonly providers: ReadonlyArray<ServerProvider>;
@@ -99,7 +111,6 @@ export function startableProviders(input: {
 }): ReadonlyArray<ServerProvider> {
   const { providers, now } = input;
   const acceptsModel = accountAcceptsModel(input.settings, input.projectId);
-  const superseded = modelFamilySupersessions(providers);
   return providers.flatMap((provider) => {
     const { instanceId } = provider;
     const models = provider.models.filter(
@@ -111,7 +122,7 @@ export function startableProviders(input: {
           supportsOrchestrationV2: input.orchestrationCapableInstanceIds?.has(instanceId) ?? true,
           acceptsModel,
           userNamedModel: false,
-          superseded: superseded.has(modelRankingSelectionKey({ instanceId, model: model.slug })),
+          superseded: false,
         }) === undefined,
     );
     return models.length === 0 ? [] : [{ ...provider, models }];

@@ -102,6 +102,6 @@ describe("queued message file edits", () => {
         uploadFiles: async () => [],
         readImage: async () => "image",
       }),
-    ).rejects.toThrow("Retry or remove");
+    ).rejects.toThrow("Try them again or remove them");
   });
 });

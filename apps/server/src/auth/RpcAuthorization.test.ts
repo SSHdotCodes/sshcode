@@ -26,6 +26,7 @@ import {
   WsRpcGroup,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as RpcTest from "effect/rpc/RpcTest";
@@ -39,6 +40,14 @@ import {
 import * as RpcAuthorization from "./RpcAuthorization.ts";
 
 describe("RPC authorization scopes", () => {
+  it("requires operate scope for projects.ensureScratch on both client and server", () => {
+    for (const required of [clientRpcRequiredScopes, RpcAuthorization.requiredScopesForRpcCall]) {
+      expect(required(WS_METHODS.projectsEnsureScratch, {})).toEqual([
+        AuthOrchestrationOperateScope,
+      ]);
+    }
+  });
+
   it("requires permission to see both usage data and the chats contributing it", () => {
     const scopes = [AuthDiagnosticsReadScope, AuthOrchestrationReadScope];
     for (const method of [WS_METHODS.serverGetUsageContributors, WS_METHODS.serverGetThreadUsage])
@@ -860,6 +869,34 @@ describe("settings mutation authorization", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("saves a settings change that carries an interval", () =>
+    Effect.gen(function* () {
+      const handled: Array<unknown> = [];
+      const client = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            group.toLayerHandler(WS_METHODS.serverUpdateSettings, ({ patch }) =>
+              Effect.sync(() => {
+                handled.push(patch);
+                return DEFAULT_SERVER_SETTINGS;
+              }),
+            ),
+            RpcAuthorization.layer([AuthSettingsWriteScope]),
+          ),
+        ),
+      );
+      const patch = {
+        backgroundActivity: {
+          profile: "custom" as const,
+          baseProfile: "balanced" as const,
+          overrides: { automaticGitFetchInterval: Duration.seconds(35) },
+        },
+      };
+      yield* client[WS_METHODS.serverUpdateSettings]({ patch });
+      expect(handled).toEqual([patch]);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("does not let a settings grant create or remove providers", () =>
     Effect.gen(function* () {
       let handled = false;
@@ -1144,6 +1181,11 @@ it("asks for the scopes of every file in a batch of asset URLs", () => {
     AuthOrchestrationReadScope,
     AuthOrchestrationOperateScope,
   ]);
+  // Saving any file needs what working on the whole computer needs.
+  expect(scopes([{ ...file, save: true }])).toEqual([
+    AuthFilesystemReadScope,
+    AuthOrchestrationOperateScope,
+  ]);
   expect(() => scopes([])).toThrow();
 });
 
@@ -1156,6 +1198,20 @@ it("requires an owner operate grant to mint a private picture URL", () => {
       }),
     ).toContain(AuthOrchestrationOperateScope);
   }
+});
+
+it("requires filesystem read scope when getWorktreeThreadIds counts loose commits", () => {
+  expect(
+    RpcAuthorization.requiredScopesForRpcCall(ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds, {
+      worktreePath: "/repo/wt",
+    }),
+  ).toEqual([AuthOrchestrationReadScope]);
+  expect(
+    RpcAuthorization.requiredScopesForRpcCall(ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds, {
+      worktreePath: "/repo/wt",
+      countLooseCommits: true,
+    }),
+  ).toEqual([AuthOrchestrationReadScope, AuthFilesystemReadScope]);
 });
 
 it("aligns client and server scopes for reading and changing encrypted-only remote connections", () => {

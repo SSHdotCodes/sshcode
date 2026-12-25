@@ -540,7 +540,7 @@ describe("AcpRegistrySupport", () => {
       yield* fileSystem.makeDirectory(`${versions}/2/bin`, { recursive: true });
       yield* fileSystem.writeFileString(`${versions}/2/bin/agent`, "#!/bin/sh\n");
       yield* fileSystem.chmod(`${versions}/2/bin/agent`, 0o755);
-      for (let poll = 0; poll < 5 && starting.pollUnsafe() === undefined; poll++) {
+      while (starting.pollUnsafe() === undefined) {
         yield* TestClock.adjust("2 seconds");
         yield* settle;
       }
@@ -648,7 +648,8 @@ describe("AcpRegistrySupport", () => {
           yield* resolver.resolve(localSettings, "/workspace", environment).pipe(Effect.flip),
         ).toMatchObject({
           reason: "runner_unavailable",
-          detail: "Local ACP executable is not available on this environment's PATH.",
+          detail:
+            "The program of this agent was not found on this computer. Check its name or path.",
         });
       }
     }).pipe(
@@ -941,9 +942,9 @@ describe("AcpRegistrySupport", () => {
         .pipe(Effect.flip);
 
       expect(error.reason).toBe("install_failed");
-      expect(error.detail).toContain("exited with code 1");
+      expect(error.detail).toContain("stopped with an error (code 1)");
       expect(error.detail).toMatch(/npm error see the complete log for details$/u);
-      expect(error.detail.split("exited with code 1: ")[1]?.length).toBeLessThanOrEqual(1_000);
+      expect(error.detail.split("(code 1): ")[1]?.length).toBeLessThanOrEqual(1_000);
     }).pipe(
       Effect.scoped,
       Effect.provide(
@@ -2913,6 +2914,86 @@ it.effect(
     ),
 );
 
+it.effect.each(["binary", "npx", "uvx"] as const)(
+  "starts a chat on the installed %s release while an update of it is still running",
+  (distribution) => {
+    let availableVersion = "1.2.3";
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const crypto = yield* Crypto.Crypto;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "acp-start-during-update-" });
+      const { environment } =
+        distribution === "uvx"
+          ? yield* makeFakeUvToolchain(root)
+          : yield* makeFakeNpmToolchain(root);
+      const archive = new TextEncoder().encode("#!/bin/sh\nexit 0\n");
+      const sha256 = Hex.encode(yield* crypto.digest("SHA-256", archive));
+      const agent = makeAgent(
+        distribution === "binary"
+          ? { binary: { "linux-x86_64": { archive: archiveUrl, cmd: "./agent", sha256 } } }
+          : distribution === "npx"
+            ? { npx: { package: "@example/acp@1.2.3" } }
+            : { uvx: { package: "fast-agent-acp==0.10.1" } },
+      );
+      const config = settings({ enabled: true, distribution });
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      // Runs in the middle of every download, before anything of it is on disk.
+      let duringDownload: Effect.Effect<void> = Effect.void;
+      const catalog = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+        cacheDir: root,
+        toolsDir: `${root}/tools`,
+        registryUrl,
+        validateUpdate: () => Effect.void,
+      }).pipe(
+        Effect.provideService(HostProcess.Environment, environment),
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make((command) =>
+            command._tag === "StandardCommand" && command.args.includes("install")
+              ? Effect.andThen(
+                  Effect.suspend(() => duringDownload),
+                  spawner.spawn(command),
+                )
+              : spawner.spawn(command),
+          ),
+        ),
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Effect.gen(function* () {
+              if (request.url !== registryUrl) yield* duringDownload;
+              return HttpClientResponse.fromWeb(
+                request,
+                request.url === registryUrl
+                  ? new Response(makeRegistry({ ...agent, version: availableVersion }))
+                  : new Response(archive),
+              );
+            }),
+          ),
+        ),
+      );
+      const start = catalog.resolve(config, root, environment).pipe(
+        Effect.map((resolved) => resolved.spawn.command),
+        Effect.scoped,
+      );
+      yield* catalog.prepare({ agentId: agent.id });
+      const installed = yield* start;
+      const startedDuringUpdate: string[] = [];
+      duringDownload = start.pipe(
+        Effect.map((command) => void startedDuringUpdate.push(command)),
+        Effect.orDie,
+      );
+
+      availableVersion = "1.2.4";
+      const maintenance = yield* catalog.maintenance(config, environment);
+      yield* maintenance.update!.run!;
+
+      expect(startedDuringUpdate).toEqual([installed]);
+      expect(yield* start).toContain("1.2.4");
+    }).pipe(Effect.scoped, Effect.provide(layerResolver(() => Effect.die("Unexpected network"))));
+  },
+);
+
 it.effect.each(["npx", "uvx"] as const)(
   "updates a managed %s distribution into a new version directory",
   (distribution) => {
@@ -3581,5 +3662,260 @@ it.effect(
         ),
       ),
     );
+  },
+);
+
+/** One binary agent whose list and download the test decides. */
+const binaryCatalog = Effect.fn("test.binaryCatalog")(function* (input: {
+  readonly archive?: string;
+  readonly registry?: () => Response;
+  readonly download: () => Response;
+}) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-acp-binary-" });
+  const agent = makeAgent({
+    binary: { "linux-x86_64": { archive: input.archive ?? archiveUrl, cmd: "./agent" } },
+  });
+  const make = AcpRegistrySupport.makeAcpRegistryCatalog({
+    cacheDir: root,
+    toolsDir: `${root}/tools`,
+    registryUrl,
+  }).pipe(
+    Effect.provideService(
+      HttpClient.HttpClient,
+      HttpClient.make((request) =>
+        Effect.sync(() =>
+          HttpClientResponse.fromWeb(
+            request,
+            request.url === registryUrl
+              ? (input.registry?.() ?? new Response(makeRegistry(agent)))
+              : input.download(),
+          ),
+        ),
+      ),
+    ),
+  );
+  return { root, fileSystem, make, catalog: yield* make };
+});
+const noNetwork = layerResolver(() => Effect.die("unexpected network"));
+
+it.effect("adding an agent again repairs its damaged details", () =>
+  Effect.gen(function* () {
+    const { root, fileSystem, catalog } = yield* binaryCatalog({
+      download: () => new Response("#!/bin/sh\nexit 0\n"),
+    });
+    yield* catalog.prepare({ agentId: "example-agent" });
+    // What a power cut leaves of a file that was just renamed into place.
+    yield* fileSystem.writeFileString(`${root}/acp-registry/active-agents/example-agent.json`, "");
+    const broken = yield* catalog.resolve(settings(), root).pipe(Effect.flip);
+    expect(broken.detail).toContain("Add it again");
+    yield* catalog.prepare({ agentId: "example-agent" });
+    expect((yield* catalog.resolve(settings(), root)).agent?.version).toBe("1.2.3");
+  }).pipe(Effect.scoped, Effect.provide(noNetwork)),
+);
+
+it.effect("starts an installed agent offline without the list of all agents", () =>
+  Effect.gen(function* () {
+    let online = true;
+    const { root, fileSystem, catalog, make } = yield* binaryCatalog({
+      registry: () => {
+        if (online)
+          return new Response(
+            makeRegistry(
+              makeAgent({
+                binary: { "linux-x86_64": { archive: archiveUrl, cmd: "./agent" } },
+              }),
+            ),
+          );
+        return new Response(null, { status: 503 });
+      },
+      download: () => new Response("#!/bin/sh\nexit 0\n"),
+    });
+    yield* catalog.prepare({ agentId: "example-agent" });
+    online = false;
+    yield* fileSystem.writeFileString(`${root}/acp-registry/registry.json`, "");
+    const restarted = yield* make;
+    expect((yield* restarted.resolve(settings(), root)).agent?.version).toBe("1.2.3");
+  }).pipe(Effect.scoped, Effect.provide(noNetwork)),
+);
+
+it.effect("a download that breaks off names the connection, not a full disk", () =>
+  Effect.gen(function* () {
+    const { catalog } = yield* binaryCatalog({
+      download: () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            pull(controller) {
+              controller.error(new TypeError("terminated"));
+            },
+          }),
+        ),
+    });
+    const error = yield* catalog.prepare({ agentId: "example-agent" }).pipe(Effect.flip);
+    expect(error).toMatchObject({ reason: "download_failed" });
+    expect(error.detail).toContain("internet connection");
+  }).pipe(Effect.scoped, Effect.provide(noNetwork)),
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "unpacks a zip that holds one name twice, as two names differing in case are on a Mac",
+  () =>
+    Effect.gen(function* () {
+      const { root, catalog } = yield* binaryCatalog({
+        archive: "https://registry.test/agent.zip",
+        download: () =>
+          new Response(
+            Buffer.from(
+              "UEsDBBQAAAAAAAAAIVzihkXDEQAAABEAAAAFAAAAYWdlbnQjIS9iaW4vc2gKZXhpdCAwClBLAwQUAAAAAAAAACFc4oZFwxEAAAARAAAABQAAAGFnZW50IyEvYmluL3NoCmV4aXQgMApQSwECFAMUAAAAAAAAACFc4oZFwxEAAAARAAAABQAAAAAAAAAAAAAA7YEAAAAAYWdlbnRQSwECFAMUAAAAAAAAACFc4oZFwxEAAAARAAAABQAAAAAAAAAAAAAA7YE0AAAAYWdlbnRQSwUGAAAAAAIAAgBmAAAAaAAAAAAA",
+              "base64",
+            ),
+          ),
+      });
+      yield* catalog.prepare({ agentId: "example-agent" });
+      expect((yield* catalog.resolve(settings(), root)).agent?.version).toBe("1.2.3");
+    }).pipe(Effect.scoped, Effect.provide(noNetwork)),
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "a package manager that ignores being stopped does not hold the agent for good",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-acp-stuck-npm-" });
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      yield* spawner.exitCode(ChildProcess.make("mkfifo", [`${root}/started`]));
+      yield* fileSystem.makeDirectory(`${root}/bin`);
+      yield* fileSystem.writeFileString(
+        `${root}/bin/npm`,
+        `#!/bin/sh\ntrap '' TERM\necho $$ > '${root}/started'\nwhile :; do sleep 0.1; done\n`,
+      );
+      yield* fileSystem.chmod(`${root}/bin/npm`, 0o755);
+      const catalog = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+        cacheDir: root,
+        toolsDir: `${root}/tools`,
+        registryUrl,
+      }).pipe(
+        Effect.provideService(HostProcess.Environment, {
+          PATH: `${root}/bin:${process.env.PATH ?? ""}`,
+        }),
+      );
+      const preparing = yield* catalog
+        .prepare({ agentId: "example-agent" })
+        .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+      const pid = Number(yield* fileSystem.readFileString(`${root}/started`));
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          try {
+            process.kill(-pid, "SIGKILL");
+          } catch {
+            // Ended by the catalog, as it should be.
+          }
+        }),
+      );
+      yield* TestClock.adjust("30 seconds");
+      expect((yield* Fiber.join(preparing)).detail).toContain("took too long");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        layerResolver((request) =>
+          Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              new Response(makeRegistry(makeAgent({ npx: { package: "@example/acp@1.2.3" } }))),
+            ),
+          ),
+        ),
+      ),
+    ),
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "after a failed download, but not after a failed start, an automatic update tries Qwen again",
+  () => {
+    let version = "1.0.0";
+    let publisher = "qwen";
+    const integrity = "sha512-" + "A".repeat(86) + "==";
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "acp-paired-offline-" });
+      const bin = `${root}/fake-npm/bin`;
+      yield* fs.makeDirectory(bin, { recursive: true });
+      yield* fs.writeFileString(
+        `${bin}/npm`,
+        pairedFakeNpm(integrity).replace(
+          "const args=",
+          `if(process.argv[2]==="ci"&&fs.existsSync("${root}/offline")){console.error("npm error network");process.exit(1);}\nconst args=`,
+        ),
+      );
+      yield* fs.chmod(`${bin}/npm`, 0o755);
+      yield* fs.symlink(process.execPath, `${bin}/node`);
+      const env = { HOME: root, PATH: `${bin}:${process.env.PATH ?? ""}` };
+      const make = Effect.suspend(() =>
+        AcpRegistrySupport.makeAcpRegistryCatalog({
+          cacheDir: root,
+          toolsDir: `${root}/tools`,
+          registryUrl,
+          npmTrustScript: `process.stdout.write(${JSON.stringify(
+            JSON.stringify({ publisher, repo: "QwenLM/qwen-code", provenance: true, integrity }),
+          )})`,
+          validateUpdate: () =>
+            Effect.fail(
+              new AcpRegistrySupport.AcpRegistryError({
+                reason: "install_failed",
+                detail: "The fake agent could not initialize",
+              }),
+            ),
+        }),
+      ).pipe(
+        Effect.provideService(HostProcess.Environment, env),
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                new Response(
+                  makeRegistry({
+                    id: "qwen-code",
+                    name: "Qwen Code",
+                    version,
+                    description: "ACP Registry test agent",
+                    repository: "https://github.com/QwenLM/qwen-code",
+                    distribution: {
+                      npx: { package: `@qwen-code/qwen-code@${version}`, args: ["--acp"] },
+                    },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      const config = settings({ enabled: true, agentId: "qwen-code" });
+      const attempt = Effect.gen(function* () {
+        const update = (yield* (yield* make).maintenance(config, env)).update!;
+        const error = yield* Effect.flip(update.run!);
+        return { message: error.message, again: update.installation!.retryLater!(error) };
+      });
+      yield* (yield* make).prepare({ agentId: "qwen-code" });
+      yield* fs.writeFileString(
+        `${root}/tools/qwen-code/1.0.0/npm/verified-npm.json`,
+        encodeUnknownJson({ publisher, repo: "QwenLM/qwen-code", provenance: true }),
+      );
+
+      version = "1.0.1";
+      yield* fs.writeFileString(`${root}/offline`, "");
+      const offline = yield* attempt;
+      expect(offline.message).toContain("could not be downloaded");
+      expect(offline.again).toBe(true);
+      yield* fs.remove(`${root}/offline`);
+      publisher = "somebody-else";
+      expect((yield* attempt).message).toContain("Could not verify the npm publisher");
+      publisher = "qwen";
+      expect(yield* attempt).toEqual({
+        message: "The fake agent could not initialize",
+        again: false,
+      });
+    }).pipe(Effect.scoped, Effect.provide(layerResolver(() => Effect.die("Unexpected network"))));
   },
 );

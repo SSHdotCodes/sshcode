@@ -9,6 +9,7 @@ import {
   type WorktreeMcpSetupScriptStatus,
   type WorktreeMcpStatusResult,
 } from "@t3tools/contracts";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
@@ -122,10 +123,14 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const readDefaultStartFromOrigin = serverSettings.getSettings.pipe(
-    Effect.map((settings) => settings.newWorktreesStartFromOrigin),
-    asOperationFailed("Unable to read server settings"),
-  );
+  const readDefaultStartFromOrigin = (projectId: ProjectId) =>
+    serverSettings.getSettings.pipe(
+      Effect.map(
+        (settings) =>
+          resolveProjectSettings(settings, projectId).settings.newWorktreesStartFromOrigin,
+      ),
+      asOperationFailed("Unable to read server settings"),
+    );
 
   const handoffIds = (scope: McpThreadInvocationScope) =>
     crypto.randomUUIDv4().pipe(
@@ -204,10 +209,11 @@ const make = Effect.gen(function* () {
     // existence check uses the complete local branch list (exact match); the
     // paginated substring search only enriches the message with the checkout
     // location when available.
-    const localBranchNames = yield* gitWorkflow
-      .listLocalBranchNames(projectCwd)
-      .pipe(asOperationFailed("Unable to list branches"));
-    if (localBranchNames.includes(input.branch)) {
+    const assertBranchAvailable = Effect.gen(function* () {
+      const localBranchNames = yield* gitWorkflow
+        .listLocalBranchNames(projectCwd)
+        .pipe(asOperationFailed("Unable to list branches"));
+      if (!localBranchNames.includes(input.branch)) return;
       const existingRef = yield* gitWorkflow
         .listRefs({ cwd: projectCwd, query: input.branch, refKind: "local" })
         .pipe(
@@ -225,7 +231,8 @@ const make = Effect.gen(function* () {
           checkoutPath === null ? "" : " and its worktree"
         } first.`,
       );
-    }
+    });
+    yield* assertBranchAvailable;
 
     let baseRef = input.baseRef;
     if (baseRef === undefined) {
@@ -238,21 +245,37 @@ const make = Effect.gen(function* () {
       baseRef = localStatus.refName;
     }
 
-    const startFromOrigin = input.startFromOrigin ?? (yield* readDefaultStartFromOrigin);
+    // The setting is only a wish: without the branch on origin, the local branch is the base, as
+    // in the window. An agent that names origin itself hears that it is not there.
+    const fallsBackToLocal = input.startFromOrigin === undefined;
+    let startFromOrigin =
+      input.startFromOrigin ?? (yield* readDefaultStartFromOrigin(projection.thread.projectId));
+    if (startFromOrigin && fallsBackToLocal) {
+      startFromOrigin = yield* gitWorkflow
+        .remoteExists({ cwd: projectCwd, remoteName: "origin" })
+        .pipe(asOperationFailed("Unable to read the project's remotes"));
+    }
 
     let worktreeBaseRef = baseRef;
     if (startFromOrigin) {
       yield* gitWorkflow
         .fetchRemote({ cwd: projectCwd, remoteName: "origin", refName: baseRef })
         .pipe(asOperationFailed("Unable to fetch origin"));
-      const resolvedRemoteBase = yield* gitWorkflow
+      const remoteBase = gitWorkflow
         .resolveRemoteTrackingCommit({
           cwd: projectCwd,
           refName: baseRef,
           fallbackRemoteName: "origin",
         })
         .pipe(asOperationFailed(`Unable to resolve the remote-tracking commit of '${baseRef}'`));
-      worktreeBaseRef = resolvedRemoteBase.commitSha;
+      const resolvedRemoteBase = yield* fallsBackToLocal
+        ? remoteBase.pipe(Effect.orElseSucceed(() => null))
+        : remoteBase;
+      if (resolvedRemoteBase === null) startFromOrigin = false;
+      else worktreeBaseRef = resolvedRemoteBase.commitSha;
+      // Network fetch may take seconds; re-check before creating so a branch created meanwhile is
+      // never treated as ours to delete.
+      yield* assertBranchAvailable;
     }
 
     const ids = yield* handoffIds(scope);
@@ -267,16 +290,78 @@ const make = Effect.gen(function* () {
     // request's connection and interrupt the fiber).
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
+        // Git makes the branch first, and stops there when the path is taken or a cancel cuts the
+        // checkout. The branch was not there before, so one without a commit of its own is ours.
+        const dropUnusedBranch = (refName: string) =>
+          Effect.gen(function* () {
+            const tip = yield* gitWorkflow.resolveCommit({
+              cwd: projectCwd,
+              revision: `refs/heads/${refName}`,
+            });
+            const start = yield* gitWorkflow.resolveCommit({
+              cwd: projectCwd,
+              revision: worktreeBaseRef,
+            });
+            if (tip.commitSha !== start.commitSha) return;
+            yield* gitWorkflow.deleteLocalBranch({
+              cwd: projectCwd,
+              refName,
+              force: true,
+            });
+          }).pipe(Effect.ignoreCause);
+
+        // Removing the worktree must succeed before deleting its freshly created branch;
+        // otherwise the branch may still be checked out there.
+        const removeCreated = (created: { readonly path: string; readonly refName: string }) =>
+          gitWorkflow
+            .removeWorktree({ cwd: projectCwd, path: created.path, force: true })
+            .pipe(
+              Effect.andThen(Effect.suspend(() => dropUnusedBranch(created.refName))),
+              Effect.ignoreCause({ log: true }),
+            );
+
+        // The folder can be there although its creation fails, as when the project's
+        // post-checkout hook does, or a cancel comes while its submodules are fetched.
+        let claimedPath: string | undefined;
+        let branchAlreadyExisted = false;
         const worktree = yield* restore(
           gitWorkflow
-            .createWorktree({
-              cwd: projectCwd,
-              refName: worktreeBaseRef,
-              newRefName: input.branch,
-              baseRefName: baseRef,
-              path: input.path ?? null,
-            })
-            .pipe(asOperationFailed("Unable to create the worktree")),
+            .createWorktree(
+              {
+                cwd: projectCwd,
+                refName: worktreeBaseRef,
+                newRefName: input.branch,
+                baseRefName: baseRef,
+                path: input.path ?? null,
+              },
+              {
+                progress: {
+                  onWorktreeClaimed: (claimed) =>
+                    Effect.sync(() => {
+                      claimedPath = claimed;
+                    }),
+                },
+              },
+            )
+            .pipe(
+              Effect.tapError((error) =>
+                Effect.sync(() => {
+                  const message = errorMessage(error);
+                  if (/a branch named .* already exists/i.test(message)) {
+                    branchAlreadyExisted = true;
+                  }
+                }),
+              ),
+              asOperationFailed("Unable to create the worktree"),
+            ),
+        ).pipe(
+          Effect.onError(() =>
+            claimedPath === undefined
+              ? branchAlreadyExisted
+                ? Effect.void
+                : dropUnusedBranch(input.branch)
+              : removeCreated({ path: claimedPath, refName: input.branch }),
+          ),
         );
         const worktreePath = worktree.worktree.path;
 
@@ -292,22 +377,8 @@ const make = Effect.gen(function* () {
             }).pipe(Effect.as({ status: "failed", detail } as const));
           });
 
-        // suspend: build the rollback only if cleanup actually runs. Removing
-        // the worktree must succeed before deleting its freshly created branch;
-        // otherwise the branch may still be checked out there.
-        const removeCreatedWorktree = Effect.suspend(() =>
-          gitWorkflow.removeWorktree({ cwd: projectCwd, path: worktreePath, force: true }).pipe(
-            Effect.andThen(
-              Effect.suspend(() =>
-                gitWorkflow.deleteLocalBranch({
-                  cwd: projectCwd,
-                  refName: worktree.worktree.refName,
-                  force: true,
-                }),
-              ),
-            ),
-          ),
-        ).pipe(Effect.ignoreCause({ log: true }));
+        // suspend: build the rollback only if cleanup actually runs.
+        const removeCreatedWorktree = Effect.suspend(() => removeCreated(worktree.worktree));
 
         let adoptedByThread = false;
         const recheckAndBind = Effect.gen(function* () {
@@ -527,7 +598,7 @@ const make = Effect.gen(function* () {
       const projection = yield* loadThread(scope);
       const project = yield* loadProject(scope, projection.thread.projectId);
 
-      const defaultStartFromOrigin = yield* readDefaultStartFromOrigin;
+      const defaultStartFromOrigin = yield* readDefaultStartFromOrigin(projection.thread.projectId);
 
       const result: WorktreeMcpStatusResult = {
         attached: projection.thread.worktreePath !== null,

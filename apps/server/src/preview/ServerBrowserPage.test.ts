@@ -22,7 +22,11 @@ import {
   vi,
 } from "vite-plus/test";
 
-import { persistentProfilePort, presentAsChrome } from "./ServerBrowserContexts.ts";
+import {
+  persistentProfilePort,
+  presentAsChrome,
+  ServerBrowserContexts,
+} from "./ServerBrowserContexts.ts";
 import * as ServerBrowserPage from "./ServerBrowserPage.ts";
 import {
   MISSING_TEST_CHROMIUM_REASON,
@@ -90,7 +94,6 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     ServerBrowserPage.snapshot({
       page,
       cdp,
-      renderScale: 1,
       consoleEntries: [],
       networkEntries: [],
       actionTimeline: [],
@@ -166,6 +169,39 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
       "row 3delete",
       "row 4delete",
     ]);
+  });
+
+  it("clicks in a page that draws itself anew at that moment", async () => {
+    await page.setContent(`<button onclick="document.title = 'saved'">Save</button>
+      <script>
+        let left = 30;
+        const draw = () => {
+          document.body.innerHTML = document.querySelector("button").outerHTML;
+          if (left-- > 0) requestAnimationFrame(draw);
+        };
+      </script>`);
+    await page.evaluate("draw()");
+    await ServerBrowserPage.click(page, { selector: "button", timeoutMs: 10_000 });
+    expect(await page.title()).toBe("saved");
+  });
+
+  it("presses a letter that a US keyboard does not have", async () => {
+    await page.setContent("<input autofocus>");
+    await page.focus("input");
+    for (const key of ["a", "ö", "€", "🎉"]) await ServerBrowserPage.press(page, { key });
+    expect(await page.locator("input").inputValue()).toBe("aö€🎉");
+    await expect(ServerBrowserPage.press(page, { key: "Nonsense" })).rejects.toThrow("Unknown key");
+  });
+
+  it("says that a field is read-only instead of missing", async () => {
+    await page.setContent('<input readonly value="fixed">');
+    const failure = await ServerBrowserPage.type(page, {
+      selector: "input",
+      text: "x",
+      clear: true,
+      timeoutMs: 1_000,
+    }).catch(ServerBrowserPage.toOperationError);
+    expect(failure).toMatchObject({ tag: "PreviewAutomationTargetNotEditableError" });
   });
 
   it("returns from a click once it opens a dialog", async () => {
@@ -244,6 +280,27 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     await expect(ServerBrowserPage.click(page, { locator })).rejects.toThrow(/stale/);
   });
 
+  it("keeps the page's refs when only a frame in it navigates, and revokes the frame's", async () => {
+    const frame = (label: string) => `<button>${label}</button>`;
+    await page.setContent(
+      `<button onclick="this.textContent='clicked'">continue</button><iframe srcdoc="${frame("ad")}"></iframe>`,
+    );
+    await page.frameLocator("iframe").getByRole("button").waitFor();
+    const first = (await takeSnapshot()).accessibilityTree;
+    const advert = buttonLocator(first, "ad");
+    await page.locator("iframe").evaluate((element, srcdoc) => {
+      (element as unknown as { srcdoc: string }).srcdoc = srcdoc;
+    }, frame("next ad"));
+    await page.frameLocator("iframe").getByRole("button", { name: "next ad" }).waitFor();
+    const second = (await takeSnapshot()).accessibilityTree;
+    expect(buttonLocator(second, "continue")).toBe(buttonLocator(first, "continue"));
+    // The frame counts its elements from one again, so the old ref would name the next advert.
+    expect(buttonLocator(second, "next ad")).not.toBe(advert);
+    await expect(ServerBrowserPage.click(page, { locator: advert })).rejects.toThrow(/stale/);
+    await ServerBrowserPage.click(page, { locator: buttonLocator(first, "continue") });
+    expect(await page.locator("button").textContent()).toBe("clicked");
+  });
+
   it("keeps unchanged DOM refs stable across observations", async () => {
     await page.setContent("<button onclick=\"this.textContent='clicked'\">continue</button>");
     const first = await takeSnapshot();
@@ -268,12 +325,155 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     );
   });
 
+  /** Shows a page with two lists, and presses in it as a person does. */
+  const showLists = async () => {
+    await cdp.send("Page.enable");
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: ServerBrowserPage.LIST_SCRIPT,
+      worldName: "lists",
+    });
+    await page.goto(
+      `data:text/html,${encodeURIComponent(`<style>#styled{appearance:none;color:white;background:navy}</style>
+      <select id="plain" style="position:absolute;left:20px;top:20px"><option>one<option>two<option>three</select>
+      <select id="styled" style="position:absolute;left:120px;top:20px"><option>one<option>two<option>two b</select>
+      <button style="position:absolute;left:0;top:60px;width:300px;height:200px" onclick="window.beneath=true">Pay</button>`)}`,
+    );
+    const { frameTree } = await cdp.send("Page.getFrameTree");
+    const { executionContextId } = await cdp.send("Page.createIsolatedWorld", {
+      frameId: frameTree.frame.id,
+      worldName: "lists",
+    });
+    const press = async (x: number, y: number) => {
+      await cdp.send("Runtime.evaluate", {
+        contextId: executionContextId,
+        expression: "personPresses()",
+      });
+      await page.mouse.click(x, y);
+    };
+    return press;
+  };
+
+  it("a person picks from a page's list with the mouse, and the page stays as it was", async () => {
+    const press = await showLists();
+    const look = (id: string) =>
+      page.evaluate(
+        `JSON.stringify([${id}.getBoundingClientRect(), getComputedStyle(${id}).appearance, ${id}.matches(":open")])`,
+      );
+    for (const id of ["plain", "styled"]) {
+      const closed = await look(id);
+      const list = page.locator(`#${id}`);
+      const { x, y, height } = (await list.boundingBox())!;
+      await press(x + 10, y + height / 2);
+      const two = (await list.locator("option").nth(1).boundingBox())!;
+      expect(two.y).toBeGreaterThan(y);
+      await press(two.x + 5, two.y + two.height / 2);
+      expect(await list.inputValue()).toBe("two");
+      await expect.poll(() => look(id)).toBe(closed);
+    }
+    // From one open list straight to another: that one opens and stays.
+    for (const [x, id] of [
+      [30, "plain"],
+      [130, "styled"],
+    ] as const) {
+      await press(x, 28);
+      const open = await page.evaluate(`(async () => {
+        for (let frame = 0; frame < 10; frame++) await new Promise(requestAnimationFrame);
+        return [...document.querySelectorAll("select:open")].map(({ id }) => id);
+      })()`);
+      expect(open).toEqual([id]);
+    }
+    expect(await page.evaluate("window.beneath")).toBeUndefined();
+  });
+
+  it("a person types a name with a space into an open list", async () => {
+    const press = await showLists();
+    await press(130, 28);
+    for (const key of ["T", "w", "o", "Space", "b", "Enter"]) await page.keyboard.press(key);
+    expect(await page.locator("#styled").inputValue()).toBe("two b");
+    // A space by itself picks what is marked.
+    await press(130, 28);
+    for (const key of ["ArrowUp", "Space"]) await page.keyboard.press(key);
+    expect(await page.locator("#styled").inputValue()).toBe("two");
+    // Opened with the keyboard it is Chromium's own list, which takes the name by itself.
+    await expect.poll(() => page.evaluate("document.adoptedStyleSheets.length")).toBe(0);
+    for (const key of ["Space", "T", "w", "o", "Space", "b", "Enter"])
+      await page.keyboard.press(key);
+    expect(await page.locator("#styled").inputValue()).toBe("two b");
+  });
+
+  describe("a tab of another size than the panel", () => {
+    // Zoomed out, zoomed in, and a tab the desktop app draws, whose size Playwright does not know.
+    const views = [
+      { name: "zoomed out", width: 1_600, height: 1_000, deviceScaleFactor: 1.6 },
+      { name: "zoomed in", width: 640, height: 400, deviceScaleFactor: 4 },
+      { name: "drawn by the desktop app", width: 700, height: 900, desktop: true },
+    ];
+    const show = async (view: (typeof views)[number]) => {
+      if (view.desktop) {
+        await context.close();
+        context = await browser.newContext({ viewport: null });
+        page = await context.newPage();
+        cdp = await context.newCDPSession(page);
+        const { windowId } = await cdp.send("Browser.getWindowForTarget");
+        const { width, height } = view;
+        await cdp.send("Browser.setWindowBounds", { windowId, bounds: { width, height } });
+        await page.waitForFunction("innerWidth === 700");
+      } else {
+        const { width, height, deviceScaleFactor = 1 } = view;
+        await cdp.send("Emulation.setDeviceMetricsOverride", {
+          width,
+          height,
+          deviceScaleFactor,
+          mobile: false,
+        });
+      }
+      await page.setContent(
+        `<body style="background:white"><div style="position:fixed;inset:0;border:8px solid rgb(255,0,0)"></div>
+        <button style="position:fixed;right:8px;bottom:8px;width:60px;height:40px" onclick="window.clicked=true">Go</button>`,
+      );
+      return (await page.evaluate("[innerWidth, innerHeight]")) as [number, number];
+    };
+
+    it.each(views)("$name: a screenshot shows all of it and nothing else", async (view) => {
+      const [width, height] = await show(view);
+      const { screenshot } = await takeSnapshot();
+      const picture = await browser.newPage();
+      const corners = (await picture.evaluate(`(async () => {
+        const image = new Image();
+        image.src = "data:image/png;base64,${screenshot.data}";
+        await image.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = image.width;
+        canvas.height = image.height;
+        const context = canvas.getContext("2d");
+        context.drawImage(image, 0, 0);
+        const at = (x, y) => [...context.getImageData(x, y, 1, 1).data].join();
+        return { width: image.width, height: image.height, first: at(1, 1), last: at(image.width - 2, image.height - 2) };
+      })()`)) as { width: number; height: number; first: string; last: string };
+      await picture.close();
+      expect(corners).toMatchObject({ first: "255,0,0,255", last: "255,0,0,255" });
+      expect(corners.width / corners.height).toBeCloseTo(width / height, 1);
+      expect(screenshot).toMatchObject({ width: corners.width, height: corners.height });
+    });
+
+    it.each(views)(
+      "$name: a point near its edge can be clicked, one past it cannot",
+      async (view) => {
+        const [width, height] = await show(view);
+        await ServerBrowserPage.click(page, { x: width - 20, y: height - 20 });
+        expect(await page.evaluate("window.clicked")).toBe(true);
+        await expect(ServerBrowserPage.click(page, { x: width + 1, y: 10 })).rejects.toThrow(
+          `outside the ${width}x${height} view`,
+        );
+      },
+    );
+  });
+
   it("can observe a page without capturing an image", async () => {
     await page.setContent('<h1>Account</h1><input aria-label="Name"><button>Save</button>');
     const result = await ServerBrowserPage.snapshot({
       page,
       cdp,
-      renderScale: 1,
       consoleEntries: [],
       networkEntries: [],
       actionTimeline: [],
@@ -304,7 +504,6 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
       const result = await ServerBrowserPage.snapshot({
         page,
         cdp,
-        renderScale: 1,
         consoleEntries: [],
         networkEntries: [],
         actionTimeline: [],
@@ -331,7 +530,6 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
         await ServerBrowserPage.snapshot({
           page: options.target ?? page,
           cdp: options.session ?? cdp,
-          renderScale: 1,
           consoleEntries: [],
           networkEntries: [],
           actionTimeline: [],
@@ -647,6 +845,51 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     expect(refCount(tree)).toBe(0);
   });
 
+  it("shows a drawing that is opened by itself, which has no body", async () => {
+    await page.goto(
+      `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"><title>Logo</title><a href="/shop"><text y="20">To the shop</text></a></svg>')}`,
+    );
+    const { accessibilityTree, screenshot } = await takeSnapshot();
+    expect(accessibilityTree).toContain("To the shop");
+    expect(screenshot.width).toBeGreaterThan(0);
+  });
+
+  it("shows the page around a frame whose server never answers", async () => {
+    const server = NodeHttp.createServer(() => {});
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = server.address() as { port: number };
+      await page.setContent(
+        '<button onclick="this.textContent=\'saved\'">Save</button><iframe srcdoc="<button>Near</button>"></iframe>',
+      );
+      await page.frameLocator("iframe").getByRole("button").waitFor();
+      await page.evaluate(`(() => {
+        const frame = document.createElement("iframe");
+        frame.src = "http://127.0.0.1:${port}/";
+        document.body.append(frame);
+      })()`);
+      const tree = await observeTree();
+      expect(tree).toContain('button "Near"');
+      await ServerBrowserPage.click(page, { locator: buttonLocator(tree, "Save") });
+      expect(await page.locator("button").textContent()).toBe("saved");
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+
+  it("withholds the tree when it shows a frame that did not answer before", async () => {
+    await page.setContent('<iframe srcdoc="<input type=password aria-label=Inner>"></iframe>');
+    await page.frameLocator("iframe").getByRole("textbox").fill("qxinner");
+    vi.spyOn(page.frames()[1]!, "evaluateHandle").mockImplementation(
+      () => new Promise<never>(() => {}),
+    );
+    const tree = await observeTree();
+    expect(tree).not.toMatch(/qx/);
+    expect(tree).toContain("password fields could not be checked");
+    expect(refCount(tree)).toBe(0);
+  });
+
   it("masks a short value only where it stands alone and keeps the tree's structure", async () => {
     await page.setContent(`
       <p>about ab tab</p>
@@ -700,6 +943,57 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     } finally {
       await desktop.close();
     }
+  });
+
+  it("gives a page of the desktop app a file of 50 MB", async () => {
+    const directory = tempDir("t3-desktop-upload-");
+    const film = NodePath.join(directory, "film.mp4");
+    NodeFS.writeFileSync(film, Buffer.alloc(50 * 1024 * 1024));
+    const desktop = await chromium.launchPersistentContext(NodePath.join(directory, "profile"), {
+      headless: true,
+      executablePath: chromiumExecutable!,
+      args: ["--remote-debugging-port=0"],
+    });
+    const contexts = new ServerBrowserContexts({
+      executable: async () => chromiumExecutable!,
+      profilesDir: NodePath.join(directory, "profiles"),
+    });
+    try {
+      const [port] = NodeFS.readFileSync(
+        NodePath.join(directory, "profile", "DevToolsActivePort"),
+        "utf8",
+      ).split("\n");
+      const tab = await contexts.connectDesktopPage(`http://127.0.0.1:${port}`);
+      try {
+        await tab.page.setContent('<input type="file">');
+        await ServerBrowserPage.setInputFiles(tab.page, { locator: "input", paths: [film] });
+        const read = await tab.page.locator("input").evaluate(async (element) => {
+          const file = (element as unknown as { files: ReadonlyArray<File> }).files[0]!;
+          return [file.name, (await file.arrayBuffer()).byteLength];
+        });
+        expect(read).toEqual(["film.mp4", 50 * 1024 * 1024]);
+      } finally {
+        await tab.browser.close();
+      }
+    } finally {
+      await contexts.close();
+      await desktop.close();
+    }
+  });
+
+  it("types into the focused field of a frame, as a card form has one", async () => {
+    const card = "<input aria-label=card>".replaceAll('"', "&quot;");
+    await page.setContent(
+      `<input aria-label="parent"><iframe srcdoc="<iframe srcdoc='${card}'></iframe>"></iframe>`,
+    );
+    const field = page.frameLocator("iframe").frameLocator("iframe").getByRole("textbox");
+    await field.click();
+    await ServerBrowserPage.type(page, { text: "4242" });
+    await ServerBrowserPage.type(page, { text: " 4242" });
+    expect(await field.inputValue()).toBe("4242 4242");
+    await ServerBrowserPage.type(page, { text: "1", clear: true });
+    expect(await field.inputValue()).toBe("1");
+    expect(await page.getByRole("textbox", { name: "parent" }).inputValue()).toBe("");
   });
 
   it("reports rejected typing without echoing field values", async () => {
@@ -792,6 +1086,19 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     expect(await page.locator("[contenteditable]").innerText()).toBe("hello\nworld");
     await ServerBrowserPage.type(page, { locator: "[contenteditable]", text: "\nnext" });
     expect(await page.locator("[contenteditable]").innerText()).toBe("hello\nworld\nnext");
+  });
+
+  it("accepts lines that an editor keeps as paragraphs, and Windows line breaks", async () => {
+    await page.setContent('<div contenteditable="true"><p>old</p></div><textarea></textarea>');
+    await ServerBrowserPage.type(page, {
+      locator: "[contenteditable]",
+      clear: true,
+      text: "hello\nworld",
+    });
+    expect(await page.locator("[contenteditable]").innerHTML()).toBe("<p>hello</p><p>world</p>");
+    await ServerBrowserPage.type(page, { locator: "textarea", clear: true, text: "a\r\nb" });
+    await ServerBrowserPage.type(page, { locator: "textarea", text: "\r\nc" });
+    expect(await page.locator("textarea").inputValue()).toBe("a\nb\nc");
   });
 
   it("does not type into another field when clearing moves focus", async () => {
@@ -986,6 +1293,14 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     expect(await ServerBrowserPage.evaluate(cdp, { expression: "1 + 1" }, 2_000)).toBe(2);
   });
 
+  it("runs an object once even when building it fails", async () => {
+    const run = (expression: string) => ServerBrowserPage.evaluate(cdp, { expression }, 2_000);
+    await expect(
+      run("{ runs: (window.runs = (window.runs ?? 0) + 1), parsed: JSON.parse('no') }"),
+    ).rejects.toThrow("SyntaxError");
+    expect(await run("window.runs")).toBe(1);
+  });
+
   it("runs scripts the way agents write them", async () => {
     await page.setContent('<title>Shop</title><button id="buy">Buy</button>');
     const run = (expression: string) => ServerBrowserPage.evaluate(cdp, { expression }, 2_000);
@@ -993,6 +1308,11 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     expect(await run("const found = await Promise.resolve([1]); found")).toEqual([1]);
     expect(await run("const found = [2]; found")).toEqual([2]);
     expect(await run("found")).toEqual([2]);
+    // An object, unless the braces hold statements.
+    expect(await run("{ title: document.title, one: 1 }")).toEqual({ title: "Shop", one: 1 });
+    expect(await run("{ title: document.title }")).toEqual({ title: "Shop" });
+    expect(await run("{ const two = 1 + 1; two }")).toBe(2);
+    expect(await run("{ window.count = (window.count ?? 0) + 1; }")).toBe(1);
     // As a function body, or as a function other browser tools would call.
     expect(await run("const { title } = document;\nreturn title")).toBe("Shop");
     expect(await run("() => document.title")).toBe("Shop");
@@ -1017,6 +1337,12 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     await expect(run("foo bar")).rejects.toThrow("SyntaxError: Unexpected identifier 'bar'");
     await expect(run("Promise.reject(new Error('no'))")).rejects.toThrow("Error: no");
     await expect(run("window")).rejects.toThrow("return only the fields you need");
+    // A page's own code often throws plain text or an object instead of an Error.
+    await expect(run("throw 'sold out'")).rejects.toThrow("Uncaught: sold out");
+    await expect(run("Promise.reject({ code: 7, message: 'sold out' })")).rejects.toThrow(
+      'Uncaught (in promise): {"code":7,"message":"sold out"}',
+    );
+    await expect(run("() => { throw 'late' }")).rejects.toThrow("Uncaught: late");
   });
 });
 
@@ -1089,4 +1415,64 @@ describe("server browser drag", () => {
       process.off("unhandledRejection", onUnhandled);
     }
   });
+});
+
+it("a recording that reaches its size limit ends there and keeps what it has", async () => {
+  const recorders: FakeRecorder[] = [];
+  class FakeRecorder {
+    static isTypeSupported = () => true;
+    readonly mimeType = "video/mp4";
+    readonly stream = { getTracks: () => [] };
+    state = "recording";
+    onstart = () => {};
+    onstop = () => {};
+    ondataavailable = (_event: { data: Blob }) => {};
+    constructor() {
+      recorders.push(this);
+    }
+    start() {
+      queueMicrotask(() => this.onstart());
+    }
+    record(bytes: number) {
+      this.ondataavailable({ data: new Blob([new Uint8Array(bytes)]) });
+    }
+    stop() {
+      this.state = "inactive";
+      this.record(100_000);
+      this.onstop();
+    }
+  }
+  const context = new Proxy({}, { get: () => () => {}, set: () => true });
+  const window: {
+    __t3Recorder?: {
+      frame(data: string, width: number): Promise<boolean>;
+      stop(): Promise<{ count: number; bytes: number; fullAfterMs: number | null }>;
+    };
+  } = {};
+  // The script runs in a page of its own, so its browser parts are stood in for.
+  new Function(
+    "window",
+    "document",
+    "MediaRecorder",
+    "createImageBitmap",
+    "Path2D",
+    ServerBrowserPage.recordingEncoderScript(2_000_000),
+  )(
+    window,
+    { createElement: () => ({ getContext: () => context, captureStream: () => ({}) }) },
+    FakeRecorder,
+    async () => ({ width: 640, height: 400, close: () => {} }),
+    function Path2D() {},
+  );
+  const recorder = window.__t3Recorder!;
+  expect(await recorder.frame("", 640)).toBe(true);
+  recorders[0]!.record(400_000);
+  recorders[0]!.record(400_000);
+  expect(await recorder.frame("", 640)).toBe(true);
+  recorders[0]!.record(500_000);
+  // The page is told to send no more frames.
+  expect(await recorder.frame("", 640)).toBe(false);
+  const { count, bytes, fullAfterMs } = await recorder.stop();
+  expect({ count, bytes }).toEqual({ count: 4, bytes: 1_400_000 });
+  expect(fullAfterMs).toBeTypeOf("number");
 });

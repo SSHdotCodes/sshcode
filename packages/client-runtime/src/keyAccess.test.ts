@@ -56,6 +56,11 @@ it("lists an approval of a key that is no default, so it can be revoked", () => 
   expect(activeKeyApprovals([key], 2)).toEqual([
     expect.objectContaining({ title: "Router", scope: "Chat", keys: "SIDE_ROUTER_KEY" }),
   ]);
+  const [permission] = key.projectPermissions!;
+  const untitled = { ...permission!, chat: { ...chat, title: "New thread" } };
+  expect(activeKeyApprovals([{ ...key, projectPermissions: [untitled] }], 2)[0]?.title).toBe(
+    "New chat",
+  );
 });
 
 it("revokes an approval of a Mac-managed default on the Mac", () => {

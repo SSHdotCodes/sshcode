@@ -80,21 +80,32 @@ function addScopedListener<Args extends ReadonlyArray<unknown>>(
   ).pipe(Effect.asVoid);
 }
 
-/** Ask an app window's page to flush its debounced stores before its window is destroyed. */
-export const flushRendererStorage = (window: Electron.BrowserWindow) =>
-  Effect.promise(async () => {
-    try {
-      if (window.isDestroyed() || window.webContents.isDestroyed()) return;
-      await window.webContents.executeJavaScript(
-        'window.dispatchEvent(new Event("t3code:flush-pending-storage"))',
-      );
-      if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
-        window.webContents.session.flushStorageData();
-      }
-    } catch {
-      // A crashed or closing renderer must not prevent the app from quitting.
-    }
-  }).pipe(Effect.timeoutOption(Duration.millis(750)), Effect.asVoid);
+/** Has a page save everything it still holds; ends once what it hands to `waitUntil` is saved. */
+const FLUSH_PAGE = `(async () => {
+  const saves = [];
+  const detail = { waitUntil: (save) => saves.push(save) };
+  window.dispatchEvent(new CustomEvent("t3code:flush-pending-storage", { detail }));
+  await Promise.allSettled(saves);
+})()`;
+
+/**
+ * Ask an app window's page to flush its debounced stores before its window is destroyed. What the
+ * page stored goes to disk also when a file it still saves, on a computer that is away, does not.
+ */
+export const flushRendererStorage = (window: Electron.BrowserWindow) => {
+  // A crashed or closing renderer must not prevent the app from quitting.
+  const attempt = (step: (page: Electron.WebContents) => unknown) =>
+    Effect.promise(async () => {
+      try {
+        if (window.isDestroyed() || window.webContents.isDestroyed()) return;
+        await step(window.webContents);
+      } catch {}
+    });
+  return attempt((page) => page.executeJavaScript(FLUSH_PAGE)).pipe(
+    Effect.timeoutOption(Duration.millis(750)),
+    Effect.andThen(attempt((page) => page.session.flushStorageData())),
+  );
+};
 
 /** Has the page of every app window write what it still holds. */
 export const flushWindowStorage = Effect.gen(function* () {

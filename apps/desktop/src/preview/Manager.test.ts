@@ -14,6 +14,7 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
+import * as PlatformError from "effect/PlatformError";
 import * as Stream from "effect/Stream";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
@@ -187,15 +188,16 @@ describe("previewWindowOpenAction", () => {
     );
   });
 
-  it("keeps a form POST with a body on the in-place path", () => {
-    // A new tab can only reopen the URL as a GET, which would drop the body.
+  it("gives a form POST a real window, which carries its body over", () => {
+    // A new tab or a load from here could only repeat the address: without the body, or with a
+    // wrong origin and every cookie of the target site.
     const postBody = { data: [], contentType: "application/x-www-form-urlencoded" };
     expect(
       PreviewManager.previewWindowOpenAction({
         ...details({ disposition: "foreground-tab" }),
         postBody,
       }),
-    ).toBe("navigate");
+    ).toBe("popup");
   });
 
   it("denies every scheme but the web instead of loading it in the tab", () => {
@@ -236,6 +238,7 @@ const {
   mkdir,
   previewSession,
   showItemInFolder,
+  showMessageBox,
   webviewSend,
   writeFile,
   writeClipboard,
@@ -251,13 +254,17 @@ const {
   mkdir: vi.fn((_path: string) => undefined),
   previewSession: { on: vi.fn() },
   showItemInFolder: vi.fn(),
+  showMessageBox: vi.fn<(options: Electron.MessageBoxOptions) => Promise<unknown>>(
+    async () => ({}),
+  ),
   webviewSend: vi.fn(),
   writeFile: vi.fn((_path: string, _data: Uint8Array) => undefined),
   writeClipboard: vi.fn(async () => undefined),
 }));
 
 vi.mock("electron", () => ({
-  BrowserWindow: browserWindowConstructor,
+  app: { getPath: () => "/downloads" },
+  BrowserWindow: Object.assign(browserWindowConstructor, { getFocusedWindow: () => null }),
   ClipboardItem: class {
     constructor(data: Record<string, unknown>) {
       clipboardItemConstructor(data);
@@ -266,6 +273,7 @@ vi.mock("electron", () => ({
   clipboard: {
     write: writeClipboard,
   },
+  dialog: { showMessageBox },
   nativeImage: {
     createFromPath,
   },
@@ -525,6 +533,7 @@ const makeFaviconWebContents = (options?: {
     on: vi.fn((event: string, listener: (...args: never[]) => void) => {
       listeners.set(event, listener);
     }),
+    once: vi.fn(),
     off,
     ipc: { on: vi.fn(), off: vi.fn() },
     send: webviewSend,
@@ -566,6 +575,10 @@ const settle = function* (until: () => boolean) {
   for (let attempt = 0; attempt < 30 && !until(); attempt++) {
     yield* Effect.promise(() => Promise.resolve());
   }
+};
+
+const settleAll = function* (until: () => boolean) {
+  for (let attempt = 0; attempt < 1_000 && !until(); attempt++) yield* Effect.yieldNow;
 };
 
 const makeTestPictureInPictureWindow = (loadURL: () => Promise<void> = async () => undefined) => {
@@ -619,6 +632,7 @@ describe("PreviewManager", () => {
     previewSession.on.mockClear();
     writeFile.mockClear();
     showItemInFolder.mockClear();
+    showMessageBox.mockClear();
     clipboardItemConstructor.mockClear();
     writeClipboard.mockClear();
     createFromPath.mockClear();
@@ -655,6 +669,74 @@ describe("PreviewManager", () => {
           { tabId: "tab_links", url: "https://github.com/issues/1", background: false },
           { tabId: "tab_links", url: "https://github.com/issues/2", background: true },
         ]);
+      }),
+    ),
+  );
+
+  effectIt.effect("a page nobody touches cannot go on opening windows and tabs", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const preview = makeFaviconWebContents();
+        const guest = preview.webContents as Electron.WebContents;
+        fromId.mockReturnValue(guest as never);
+        const tabs: Array<string> = [];
+        yield* manager.subscribeOpenLinks((event) => Effect.sync(() => void tabs.push(event.url)));
+        yield* manager.createTab("tab_storm");
+        yield* manager.registerWebview("tab_storm", 42);
+        const handler = vi.mocked(guest.setWindowOpenHandler).mock.lastCall![0];
+        const open = (disposition: "new-window" | "foreground-tab", times: number) =>
+          Array.from(
+            { length: times },
+            (_, index) =>
+              handler({
+                url: `https://ads.example/${index}`,
+                disposition,
+              } as Electron.HandlerDetails).action,
+          );
+        expect(open("new-window", 20).filter((action) => action === "allow")).toHaveLength(5);
+        open("foreground-tab", 20);
+        yield* Effect.yieldNow;
+        expect(tabs).toEqual([]);
+
+        const humanInput = vi
+          .mocked(guest.ipc.on)
+          .mock.calls.find(([channel]) => channel === "preview:human-input")![1];
+        humanInput({} as Electron.IpcMainEvent, { kind: "key", key: "Enter", code: "Enter" });
+        expect(open("new-window", 1)).toEqual(["allow"]);
+
+        // Clicks in another site's frame are not heard, so its links work again after a pause.
+        expect(open("new-window", 9).filter((action) => action === "allow")).toHaveLength(4);
+        const later = performance.now() + 6_000;
+        const clock = vi.spyOn(performance, "now").mockReturnValue(later);
+        const afterPause = open("new-window", 3);
+        clock.mockRestore();
+        expect(afterPause).toEqual(["allow", "deny", "deny"]);
+      }),
+    ),
+  );
+
+  effectIt.effect("a tab stays marked as a person's while they go on typing", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const preview = makeFaviconWebContents();
+        const guest = preview.webContents as Electron.WebContents;
+        fromId.mockReturnValue(guest as never);
+        const controllers: Array<string> = [];
+        yield* manager.createTab("tab_typing");
+        yield* manager.registerWebview("tab_typing", 42);
+        yield* manager.subscribeStateChanges((_tabId, state) =>
+          Effect.sync(() => void controllers.push(state.controller)),
+        );
+        const humanInput = vi
+          .mocked(guest.ipc.on)
+          .mock.calls.find(([channel]) => channel === "preview:human-input")![1];
+        for (let key = 0; key < 5; key += 1) {
+          humanInput({} as Electron.IpcMainEvent, { kind: "key", key: "a", code: "KeyA" });
+          yield* TestClock.adjust(500);
+        }
+        expect(controllers).not.toContain("none");
+        yield* TestClock.adjust(500);
+        expect(controllers.at(-1)).toBe("none");
       }),
     ),
   );
@@ -1007,6 +1089,59 @@ describe("PreviewManager", () => {
     ),
   );
 
+  effectIt.effect("shows the page of a guest that got to the typed address by itself", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const preview = makeFaviconWebContents({ url: "http://localhost:3200/" });
+        fromId.mockReturnValue(preview.webContents);
+        const states: PreviewManager.PreviewTabState[] = [];
+        yield* manager.subscribeStateChanges((_tabId, state) =>
+          Effect.sync(() => void states.push(state)),
+        );
+
+        yield* manager.navigate("tab_there", "localhost:3200");
+        yield* manager.registerWebview("tab_there", 42);
+
+        expect(preview.loadURL).not.toHaveBeenCalled();
+        expect(states.at(-1)?.navStatus).toMatchObject({ kind: "Success" });
+      }),
+    ),
+  );
+
+  effectIt.effect("reports a load that failed before the window claimed the guest", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const preview = makeFaviconWebContents({ url: "http://localhost:3200/" });
+        const guest = Object.assign(preview.webContents as Electron.WebContents, { once: vi.fn() });
+        fromId.mockReturnValue(guest);
+        const states: PreviewManager.PreviewTabState[] = [];
+        yield* manager.subscribeStateChanges((_tabId, state) =>
+          Effect.sync(() => void states.push(state)),
+        );
+        yield* manager.prepareWebview(guest);
+        const emit = (event: string, ...args: unknown[]) =>
+          preview.listeners.get(event)?.(...(args as never[]));
+        emit("did-fail-load", {}, -102, "ERR_CONNECTION_REFUSED", "http://localhost:3200/", true);
+        yield* manager.createTab("tab_down");
+        yield* manager.registerWebview("tab_down", 42);
+        expect(states.at(-1)?.navStatus).toMatchObject({
+          kind: "LoadFailed",
+          url: "http://localhost:3200/",
+          code: -102,
+        });
+        yield* manager.closeTab("tab_down");
+
+        // A load that starts afterwards counts again.
+        yield* manager.prepareWebview(guest);
+        emit("did-fail-load", {}, -102, "ERR_CONNECTION_REFUSED", "http://localhost:3200/", true);
+        emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+        yield* manager.createTab("tab_up");
+        yield* manager.registerWebview("tab_up", 42);
+        expect(states.at(-1)?.navStatus).toMatchObject({ kind: "Success" });
+      }),
+    ),
+  );
+
   effectIt.effect("detaches a destroyed webview instead of navigating it", () =>
     withManager((manager) =>
       Effect.gen(function* () {
@@ -1104,6 +1239,7 @@ describe("PreviewManager", () => {
       Effect.gen(function* () {
         const previous = makeFaviconWebContents();
         const replacement = makeFaviconWebContents({ url: "https://example.com/" });
+        replacement.setLoading(true);
         let current = previous.webContents;
         let startReplacementRegistration: () => void = () => void 0;
         const replacementReady = new Promise<void>((resolve) => {
@@ -2037,30 +2173,39 @@ describe("PreviewManager", () => {
     ),
   );
 
-  effectIt.effect("skips a guest destroyed while another guest's session opens", () =>
+  effectIt.effect("a page that hangs does not keep other tabs from being driven or closed", () =>
     withManager((manager) =>
       Effect.gen(function* () {
-        const slow = makeAttachingGuest(46);
-        let releaseSlow = () => {};
-        const slowCommand = new Promise<void>((resolve) => {
-          releaseSlow = resolve;
+        const hung = makeAttachingGuest(46);
+        hung.sendCommand.mockImplementation(() => new Promise(() => {}));
+        const other = makeAttachingGuest(47);
+        const guests = new Map([
+          [46, hung.wc],
+          [47, other.wc],
+        ]);
+        fromId.mockImplementation((id) => guests.get(id ?? 0) ?? null);
+
+        yield* manager.prepareWebview(hung.wc);
+        yield* manager.prepareWebview(other.wc);
+        yield* manager.createTab("tab_other");
+        yield* manager.registerWebview("tab_other", 47);
+        yield* manager.setColorScheme("tab_other", "dark");
+        expect(other.sendCommand).toHaveBeenCalledWith("Emulation.setEmulatedMedia", {
+          features: [{ name: "prefers-color-scheme", value: "dark" }],
         });
-        slow.sendCommand.mockImplementation(() => slowCommand);
-        const queued = makeAttachingGuest(47);
+        yield* manager.closeTab("tab_other");
+        expect(other.detach).toHaveBeenCalledTimes(1);
+      }).pipe(Effect.timeout("2 seconds"), TestClock.withLive, Effect.orDie),
+    ),
+  );
 
-        const slowFiber = yield* manager
-          .prepareWebview(slow.wc)
-          .pipe(Effect.forkChild({ startImmediately: true }));
-        const queuedFiber = yield* manager
-          .prepareWebview(queued.wc)
-          .pipe(Effect.forkChild({ startImmediately: true }));
-        queued.destroy();
-        releaseSlow();
-
-        expect(Exit.isSuccess(yield* Fiber.await(slowFiber))).toBe(true);
-        expect(Exit.isSuccess(yield* Fiber.await(queuedFiber))).toBe(true);
-        expect(slow.attach).toHaveBeenCalledTimes(1);
-        expect(queued.attach).not.toHaveBeenCalled();
+  effectIt.effect("skips a guest destroyed before its session opens", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const gone = makeAttachingGuest(47);
+        gone.destroy();
+        yield* manager.prepareWebview(gone.wc);
+        expect(gone.attach).not.toHaveBeenCalled();
       }),
     ),
   );
@@ -2719,6 +2864,44 @@ describe("PreviewManager", () => {
     ),
   );
 
+  effectIt.effect("a capture Chromium never finishes does not hold the tab", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const stalled = () => new Promise<TestCapturedPreviewImage>(() => {});
+        const capturePage = vi.fn(stalled);
+        fromId.mockReturnValue(makeTestPreviewWebContents(capturePage));
+        yield* manager.createTab("tab_stalled");
+        yield* manager.registerWebview("tab_stalled", 42);
+        const recording = yield* manager
+          .startRecording("tab_stalled")
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("3 seconds");
+        yield* Fiber.join(recording);
+        yield* manager.stopRecording("tab_stalled");
+
+        const { pictureInPictureWindow, send: sendFrame } = makeTestPictureInPictureWindow();
+        browserWindowConstructor.mockImplementation(function () {
+          return pictureInPictureWindow;
+        });
+        const opening = yield* manager
+          .openPictureInPicture("tab_stalled")
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("2 seconds");
+        yield* Fiber.join(opening);
+        expect(sendFrame).not.toHaveBeenCalled();
+
+        capturePage.mockImplementation(async () => ({
+          toJPEG: () => Buffer.from("frame"),
+          toBitmap: () => Buffer.from("pixels"),
+          getSize: () => ({ width: 1280, height: 720 }),
+        }));
+        yield* TestClock.adjust("2 seconds");
+        expect(sendFrame).toHaveBeenCalled();
+        yield* manager.closeTab("tab_stalled");
+      }),
+    ),
+  );
+
   effectIt.effect("does not commit failed starts and retries throttle restoration", () =>
     withManager((manager) =>
       Effect.gen(function* () {
@@ -3012,6 +3195,7 @@ describe("PreviewManager", () => {
         Object.assign(makeTestPreviewWebContents(capturePage, 42), {
           isDevToolsOpened: () => false,
           getUserAgent: () => "Electron",
+          loadURL: async () => undefined,
         }),
       );
       const manager = yield* PreviewManager.PreviewManager;
@@ -3021,6 +3205,8 @@ describe("PreviewManager", () => {
       yield* manager.registerWebview("tab_1", 42);
       // The debugger attaches in the background; the server hears it here.
       expect(yield* nextType).toBe("attached");
+      // Typing another address leaves the tab the server's.
+      yield* manager.navigate("tab_1", "https://example.com/next");
       yield* manager.closeTab("tab_1");
       expect(yield* nextType).toBe("detached");
     }).pipe(Effect.provide(managerLayer()), Effect.scoped),
@@ -4229,6 +4415,16 @@ describe("PreviewManager", () => {
         yield* Effect.yieldNow;
         expect(pick.pollUnsafe()).toBeUndefined();
 
+        // The page only changed its address, so its overlay is still open and will answer.
+        listeners.get("did-start-navigation")?.({
+          url: "https://example.com/#pricing",
+          isSameDocument: true,
+          isMainFrame: true,
+          frame: null,
+        });
+        yield* Effect.yieldNow;
+        expect(pick.pollUnsafe()).toBeUndefined();
+
         listeners.get("did-start-navigation")?.({
           url: "https://example.com/next",
           isSameDocument: false,
@@ -4618,6 +4814,127 @@ describe("PreviewManager", () => {
         expect(goBack).toHaveBeenCalledOnce();
       }),
     ),
+  );
+
+  /** A server tab's downloads, started by the person, that land in a made-up Downloads folder. */
+  const personDownloads = Effect.fn("personDownloads")(function* (
+    files: Map<string, string>,
+    copyFile: (from: string, to: string) => ReturnType<FileSystem.FileSystem["copyFile"]> = (
+      from,
+      to,
+    ) => Effect.sync(() => void files.set(to, files.get(from)!)),
+  ) {
+    const manager = yield* PreviewManager.PreviewManager.pipe(
+      Effect.provide(
+        Layer.effect(PreviewManager.PreviewManager, PreviewManager.make).pipe(
+          Layer.provide(
+            Layer.mock(DesktopBrowserHost.DesktopBrowserHost)({
+              placeDownload: () => "person",
+              announce: () => {},
+              attach: () => {},
+              detach: () => {},
+              humanStartedDownload: () => true,
+            }),
+          ),
+          Layer.provide(
+            FileSystem.layerNoop({
+              exists: (path) => Effect.yieldNow.pipe(Effect.map(() => files.has(path))),
+              copyFile,
+              remove: (path) => Effect.sync(() => void files.delete(path)),
+            }),
+          ),
+          Layer.provide(managerLayer()),
+        ),
+      ),
+    );
+    yield* manager.getBrowserSession();
+    const willDownload = previewSession.on.mock.lastCall![1] as (
+      event: unknown,
+      item: unknown,
+      source: unknown,
+    ) => void;
+    return (path: string) => {
+      let done = (_event: unknown, _state: string) => {};
+      willDownload(
+        {},
+        {
+          getSavePath: () => path,
+          getFilename: () => "report.csv",
+          once: (_name: string, listener: typeof done) => {
+            done = listener;
+          },
+        },
+        {},
+      );
+      return (state: "completed" | "interrupted" | "cancelled") => done({}, state);
+    };
+  });
+
+  effectIt.effect("saves the 101st download of one name, and two that end together", () =>
+    Effect.gen(function* () {
+      const files = new Map<string, string>([
+        ["/server/a", "first"],
+        ["/server/b", "second"],
+        ["/downloads/report.csv", "old"],
+        ...Array.from(
+          { length: 99 },
+          (_, index) => [`/downloads/report (${index + 1}).csv`, "old"] as const,
+        ),
+      ]);
+      const download = yield* personDownloads(files);
+      const finish = ["/server/a", "/server/b"].map(download);
+      for (const end of finish) end("completed");
+      yield* settleAll(() => !files.has("/server/a") && !files.has("/server/b"));
+
+      expect(files.get("/downloads/report (100).csv")).toBe("first");
+      expect(files.get("/downloads/report (101).csv")).toBe("second");
+      expect(showMessageBox).not.toHaveBeenCalled();
+    }).pipe(Effect.scoped),
+  );
+
+  effectIt.effect("says so when a download could not be put in Downloads, or broke off", () =>
+    Effect.gen(function* () {
+      const files = new Map([
+        ["/server/a", "first"],
+        ["/server/b", "second"],
+      ]);
+      const download = yield* personDownloads(files, (_from, to) =>
+        Effect.fail(
+          PlatformError.systemError({
+            _tag: "PermissionDenied",
+            module: "FileSystem",
+            method: "copyFile",
+            pathOrDescriptor: to,
+          }),
+        ),
+      );
+      let close = () => {};
+      showMessageBox.mockImplementation(
+        () => new Promise<void>((resolve) => void (close = resolve)),
+      );
+      // Two that fail together, as on a full disk, get one box.
+      for (const end of ["/server/a", "/server/b"].map(download)) end("completed");
+      yield* settleAll(() => showMessageBox.mock.calls.length > 0);
+      yield* settleAll(() => false);
+      expect(showMessageBox).toHaveBeenCalledOnce();
+      expect(showMessageBox.mock.lastCall![0]).toMatchObject({
+        message: "“report.csv” was not saved",
+        detail: expect.stringContaining("Downloads folder"),
+      });
+      close();
+      yield* Effect.promise(() => Promise.resolve());
+
+      const broken = download("/server/c");
+      const cancelled = download("/server/d");
+      yield* Effect.yieldNow;
+      // A person who cancels knows.
+      cancelled("cancelled");
+      broken("interrupted");
+      yield* settleAll(() => showMessageBox.mock.calls.length > 1);
+      expect(showMessageBox).toHaveBeenCalledTimes(2);
+      expect(showMessageBox.mock.lastCall![0]!.detail).toContain("broke off");
+      close();
+    }).pipe(Effect.scoped),
   );
 
   effectIt.effect("reveals only files inside the configured browser artifact directory", () =>

@@ -69,7 +69,7 @@ function validateStatus(
     return Effect.fail(
       new ConnectionBlockedError({
         reason: "configuration",
-        detail: "Relay returned status for a different environment.",
+        detail: "T3 Connect answered for another computer. Try again.",
       }),
     );
   }
@@ -81,7 +81,7 @@ function validateStatus(
     return Effect.fail(
       new ConnectionBlockedError({
         reason: "configuration",
-        detail: "Relay returned status for a different environment endpoint.",
+        detail: "T3 Connect answered for another address of this computer. Try again.",
       }),
     );
   }
@@ -92,7 +92,7 @@ function validateStatus(
     return Effect.fail(
       new ConnectionBlockedError({
         reason: "configuration",
-        detail: "Relay returned a descriptor for a different environment.",
+        detail: "T3 Connect answered for another computer. Try again.",
       }),
     );
   }

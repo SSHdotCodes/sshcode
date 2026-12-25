@@ -14,7 +14,12 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import { createMuseSdkHost, createMuseSdkHostEffect, type MuseSdkHost } from "./sdk.ts";
+import {
+  createMuseSdkHost,
+  createMuseSdkHostEffect,
+  museReadableParams,
+  type MuseSdkHost,
+} from "./sdk.ts";
 import { resolveMuseReasoningEffort } from "./modelCatalog.ts";
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 import { investigationUnsupported } from "@t3tools/provider-core/server/textGenerationOperations";
@@ -184,7 +189,7 @@ async function generateMuseText(
       "turn/start",
       {
         sessionId,
-        input: [{ type: "text", text: prompt }],
+        input: [{ type: "text", text: museReadableParams(prompt) }],
         ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       },
       { commandId: turnId },
@@ -214,7 +219,10 @@ export const makeMuseTextGeneration = Effect.fn("makeMuseTextGeneration")(functi
   }): Effect.fn.Return<S["Type"], TextGenerationError, S["DecodingServices"]> {
     const { operation } = input;
     if (!settings.enabled) {
-      return yield* new TextGenerationError({ operation, detail: "Muse Code is disabled." });
+      return yield* new TextGenerationError({
+        operation,
+        detail: "Muse Code is turned off. Turn it on in Settings › Providers.",
+      });
     }
     const selectedModel = input.modelSelection.model.trim();
     const models = yield* modelCatalog;
@@ -232,7 +240,12 @@ export const makeMuseTextGeneration = Effect.fn("makeMuseTextGeneration")(functi
     );
     const jsonSchema = yield* encodeJson(toJsonSchemaObject(input.outputSchema)).pipe(
       Effect.mapError(
-        (cause) => new TextGenerationError({ operation, detail: "Invalid output schema.", cause }),
+        (cause) =>
+          new TextGenerationError({
+            operation,
+            detail: "Muse Code could not be asked for this text. Try again.",
+            cause,
+          }),
       ),
     );
     const response = yield* Effect.gen(function* () {
@@ -270,7 +283,7 @@ export const makeMuseTextGeneration = Effect.fn("makeMuseTextGeneration")(functi
           new TextGenerationError({
             operation,
             detail:
-              "Muse Code text generation failed. Check Muse login and availability on this SSHCode server host.",
+              "Muse Code could not write this text. Check that it is installed and signed in on this computer.",
             cause,
           }),
       ),
@@ -278,7 +291,12 @@ export const makeMuseTextGeneration = Effect.fn("makeMuseTextGeneration")(functi
       Effect.flatMap(
         Option.match({
           onNone: () =>
-            Effect.fail(new TextGenerationError({ operation, detail: "Muse request timed out." })),
+            Effect.fail(
+              new TextGenerationError({
+                operation,
+                detail: "Muse Code took too long to answer. Try again.",
+              }),
+            ),
           onSome: Effect.succeed,
         }),
       ),
@@ -290,7 +308,7 @@ export const makeMuseTextGeneration = Effect.fn("makeMuseTextGeneration")(functi
         (cause) =>
           new TextGenerationError({
             operation,
-            detail: "Muse returned invalid structured output.",
+            detail: "Muse Code's answer could not be used. Try again.",
             cause,
           }),
       ),

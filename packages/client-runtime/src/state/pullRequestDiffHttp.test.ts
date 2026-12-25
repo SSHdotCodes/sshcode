@@ -1,4 +1,9 @@
-import { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  PullRequestOperationError,
+  PullRequestUnavailableError,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -114,6 +119,37 @@ describe("fetchEnvironmentPullRequestDiff", () => {
       expect(error.message).toBe(
         "The sign-in to this computer is no longer valid. Refresh the page or quit and reopen SSHCode.",
       );
+    }),
+  );
+
+  it.effect.each([
+    {
+      name: "a refusal by the host",
+      status: 502,
+      error: new PullRequestOperationError({ operation: "diff", detail: "Not found." }),
+    },
+    {
+      name: "a host nobody is signed in to",
+      status: 503,
+      error: new PullRequestUnavailableError({ reason: "cli-unauthenticated" }),
+    },
+  ])("passes on $name as the server worded it", ({ status, error }) =>
+    Effect.gen(function* () {
+      const fetchFn = (() =>
+        Promise.resolve(Response.json({ ...error }, { status }))) satisfies typeof fetch;
+
+      const failure = yield* fetchEnvironmentPullRequestDiff({
+        prepared: PREPARED,
+        signer: Option.none(),
+        diff: {
+          projectId: ProjectId.make("project-1"),
+          repository: "owner/repository",
+          number: 42,
+        },
+      }).pipe(Effect.provide(RpcHttp.layerRemoteHttpClient(fetchFn)), Effect.flip);
+
+      expect(failure._tag).toBe(error._tag);
+      expect(failure.message).toBe(error.message);
     }),
   );
 });

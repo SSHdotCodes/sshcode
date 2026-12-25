@@ -34,7 +34,7 @@ const overlays: ReadonlyArray<readonly [string, ReactNode]> = [
   [
     "side panel",
     <Sheet key="sheet" open>
-      <SheetPopup>{content}</SheetPopup>
+      <SheetPopup aria-label="Overlay">{content}</SheetPopup>
     </Sheet>,
   ],
   [
@@ -46,7 +46,7 @@ const overlays: ReadonlyArray<readonly [string, ReactNode]> = [
   [
     "popover",
     <Popover key="popover" open>
-      <PopoverPopup>{content}</PopoverPopup>
+      <PopoverPopup aria-label="Overlay">{content}</PopoverPopup>
     </Popover>,
   ],
   [
@@ -58,19 +58,19 @@ const overlays: ReadonlyArray<readonly [string, ReactNode]> = [
   [
     "combobox",
     <Combobox key="combobox" open items={[]}>
-      <ComboboxPopup>{content}</ComboboxPopup>
+      <ComboboxPopup aria-label="Options">{content}</ComboboxPopup>
     </Combobox>,
   ],
   [
     "dialog",
     <Dialog key="dialog" open>
-      <DialogPopup>{content}</DialogPopup>
+      <DialogPopup aria-label="Overlay">{content}</DialogPopup>
     </Dialog>,
   ],
   [
     "question",
     <AlertDialog key="alert" open>
-      <AlertDialogPopup>{content}</AlertDialogPopup>
+      <AlertDialogPopup aria-label="Overlay">{content}</AlertDialogPopup>
     </AlertDialog>,
   ],
 ];

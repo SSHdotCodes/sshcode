@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -133,4 +134,52 @@ it.effect("enables checkpoint_fullfsync in the shared persistence setup", () =>
     }>`PRAGMA checkpoint_fullfsync`;
     assert.equal(rows[0]?.checkpoint_fullfsync, 1);
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+// Linux names every open file of a process, also one without a name of its own.
+it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "saves a long step without a temporary file",
+  () => {
+    const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-sqlite-temp-"));
+    const dbPath = NodePath.join(tempDir, "state.sqlite");
+    const sqliteTemp = NodePath.join(tempDir, "sqlite-temp");
+    NodeFS.mkdirSync(sqliteTemp);
+    const openTempFiles = () =>
+      NodeFS.readdirSync("/proc/self/fd").filter((fd) => {
+        try {
+          return NodeFS.readlinkSync(`/proc/self/fd/${fd}`).startsWith(`${sqliteTemp}/`);
+        } catch {
+          return false;
+        }
+      });
+
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      // SQLite has one such folder for the whole process.
+      yield* sql.unsafe(`PRAGMA temp_store_directory = '${sqliteTemp}'`);
+      const save = (text: string) => sql`
+      INSERT INTO orchestration_v2_projection_turn_items (
+        turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json
+      ) VALUES (
+        'step', 'chat', 1, 'command_execution', 'running', '2026-01-01', ${text}
+      )
+      ON CONFLICT(turn_item_id) DO UPDATE SET payload_json = excluded.payload_json
+    `;
+      yield* save("a".repeat(1_000_000));
+      const during = yield* sql.withTransaction(
+        Effect.andThen(save("b".repeat(1_000_000)), Effect.sync(openTempFiles)),
+      );
+      assert.deepEqual(during, []);
+    }).pipe(
+      Effect.ensuring(
+        Effect.flatMap(SqlClient.SqlClient, (sql) => sql`PRAGMA temp_store_directory = ''`).pipe(
+          Effect.orDie,
+        ),
+      ),
+      Effect.provide(
+        SqlitePersistence.layerFromPath(dbPath).pipe(Layer.provide(NodeServices.layer)),
+      ),
+      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tempDir, { recursive: true, force: true }))),
+    );
+  },
 );

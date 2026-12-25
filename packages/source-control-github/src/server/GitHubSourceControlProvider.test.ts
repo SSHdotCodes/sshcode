@@ -1,4 +1,4 @@
-import { SourceControlProviderKind } from "@t3tools/contracts";
+import { GitCommandError, SourceControlProviderKind } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -235,6 +235,49 @@ describe("GitHubSourceControlProvider repository resolution", () => {
 describe("GitHubSourceControlProvider change request lookups by head", () => {
   const remotes = remotesOutput(["origin", "git@github.com:acme/web.git"]);
 
+  it.effect("names a renamed repository as the checkout does, and a fork as GitHub does", () => {
+    // GitHub follows the old name and answers with the new one.
+    const { layer } = harness({
+      remotes: remotesOutput(["origin", "git@github.com:Old-Acme/site.git"]),
+      api: {
+        graphql: ({ operation }) =>
+          Effect.succeed(
+            encodeJson({
+              data: {
+                repository:
+                  operation === "getPullRequest"
+                    ? { pullRequest: node(7, "feature/a") }
+                    : { h0: { nodes: [node(7, "feature/a"), node(8, "feature/a", "mona")] } },
+              },
+            }),
+          ),
+      },
+    });
+    return Effect.gen(function* () {
+      const gh = yield* GitHubSourceControlProvider.make;
+      const list = yield* gh
+        .listChangeRequests({
+          cwd: "/repo",
+          headSelector: "feature/a",
+          state: "open",
+          context: githubContext("github.com"),
+        })
+        .pipe(Effect.forkChild);
+      yield* TestClock.adjust("1 second");
+      const heads = (yield* Fiber.join(list)).map((pr) => [
+        pr.url,
+        pr.headRepositoryNameWithOwner,
+        pr.headRepositoryOwnerLogin,
+      ]);
+      assert.deepStrictEqual(heads, [
+        ["https://github.com/old-acme/site/pull/7", "old-acme/site", "old-acme"],
+        ["https://github.com/old-acme/site/pull/8", "mona/web", "mona"],
+      ]);
+      const read = yield* gh.getChangeRequest({ cwd: "/repo", reference: "7" });
+      assert.strictEqual(read.headRepositoryNameWithOwner, "old-acme/site");
+    }).pipe(Effect.provide(layer));
+  });
+
   it.effect("reads a background sweep's staggered heads in one GraphQL document", () => {
     const documents: Array<GitHubApi.GitHubGraphQlInput> = [];
     const { layer } = harness({
@@ -392,7 +435,7 @@ describe("GitHubSourceControlProvider change request lookups by head", () => {
       const limited = yield* read("limited");
       yield* TestClock.adjust("500 millis");
       const error = yield* Fiber.join(limited);
-      assert.include(error.detail, "rate limit exceeded");
+      assert.include(error.detail, "rate limit is reached");
       assert.propertyVal(error.cause, "retryAt", 123);
     }).pipe(Effect.provide(layer));
   });
@@ -455,6 +498,74 @@ describe("GitHubSourceControlProvider writes", () => {
         rest: (input) =>
           Effect.sync(() => {
             requests.push(input);
+            return restResponse({ number: 1, html_url: "https://github.com/acme/web/pull/1" }, 201);
+          }),
+      },
+    });
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const bodyFile = yield* fs.makeTempFileScoped({ suffix: ".md" });
+      yield* fs.writeFileString(bodyFile, "Body");
+      const gh = yield* GitHubSourceControlProvider.make;
+      const created = yield* gh.createChangeRequest({
+        cwd: "/repo",
+        baseRefName: "main",
+        headSelector: "me:feature",
+        title: "Title",
+        bodyFile,
+      });
+      assert.deepStrictEqual(created, { number: 1, url: "https://github.com/acme/web/pull/1" });
+      assert.strictEqual(requests[0]!.method, "POST");
+      assert.strictEqual(requests[0]!.path, "repos/acme/web/pulls");
+      // A user's own write, so the background's reserve is not held against it.
+      assert.strictEqual(requests[0]!.allowReserve, true);
+      assert.deepStrictEqual(requests[0]!.body, {
+        base: "main",
+        head: "me:feature",
+        title: "Title",
+        body: "Body",
+        maintainer_can_modify: true,
+      });
+    }).pipe(Effect.provide(Layer.merge(layer, NodeServices.layer)), Effect.scoped);
+  });
+
+  it.effect.each([
+    {
+      name: "a fork clone names its owner, since the pull request goes to the original",
+      remotes: remotesOutput(
+        ["origin", "git@github.com:me/web.git"],
+        ["upstream", "git@github.com:acme/web.git"],
+      ),
+      resolved: "",
+      path: "repos/acme/web/pulls",
+      head: "me:feature",
+    },
+    {
+      name: "a fork clone that targets itself keeps the bare branch",
+      remotes: remotesOutput(
+        ["origin", "git@github.com:me/web.git"],
+        ["upstream", "git@github.com:acme/web.git"],
+      ),
+      resolved: "remote.origin.gh-resolved base",
+      path: "repos/me/web/pulls",
+      head: "feature",
+    },
+    {
+      name: "an ordinary clone keeps the bare branch",
+      remotes: remotesOutput(["origin", "git@github.com:acme/web.git"]),
+      resolved: "",
+      path: "repos/acme/web/pulls",
+      head: "feature",
+    },
+  ])("opens a pull request from an unqualified branch: $name", (example) => {
+    const requests: Array<GitHubApi.GitHubRestInput> = [];
+    const { layer } = harness({
+      remotes: example.remotes,
+      resolved: example.resolved,
+      api: {
+        rest: (input) =>
+          Effect.sync(() => {
+            requests.push(input);
             return restResponse({ number: 1 }, 201);
           }),
       },
@@ -467,21 +578,12 @@ describe("GitHubSourceControlProvider writes", () => {
       yield* gh.createChangeRequest({
         cwd: "/repo",
         baseRefName: "main",
-        headSelector: "me:feature",
+        headSelector: "feature",
         title: "Title",
         bodyFile,
       });
-      assert.strictEqual(requests[0]!.method, "POST");
-      assert.strictEqual(requests[0]!.path, "repos/acme/web/pulls");
-      // A user's own write, so the background's reserve is not held against it.
-      assert.strictEqual(requests[0]!.allowReserve, true);
-      assert.deepStrictEqual(requests[0]!.body, {
-        base: "main",
-        head: "me:feature",
-        title: "Title",
-        body: "Body",
-        maintainer_can_modify: true,
-      });
+      assert.strictEqual(requests[0]!.path, example.path);
+      assert.strictEqual((requests[0]!.body as { head: string }).head, example.head);
     }).pipe(Effect.provide(Layer.merge(layer, NodeServices.layer)), Effect.scoped);
   });
 
@@ -676,10 +778,69 @@ describe("GitHubSourceControlProvider.checkoutChangeRequest", () => {
       const error = yield* gh
         .checkoutChangeRequest({ cwd: "/repo", reference: "5" })
         .pipe(Effect.flip);
-      assert.strictEqual(error.detail, "The pull request could not be checked out with git.");
+      assert.strictEqual(error.detail, "The pull request could not be checked out.");
       assert.notInclude(error.message, "secret-path");
     }).pipe(Effect.provide(layer));
   });
+
+  it.effect("says why Git could not check a pull request out", () => {
+    const { layer } = harness({
+      remotes: remotesOutput(["origin", "git@github.com:acme/web.git"]),
+      gitFailure: new GitCommandError({
+        operation: "x",
+        command: "git merge",
+        cwd: "/repo",
+        detail: "This branch and its remote both have new commits. Merge or rebase them first.",
+      }),
+      api: {
+        graphql: () =>
+          Effect.succeed(
+            encodeJson({ data: { repository: { pullRequest: node(5, "feature/x") } } }),
+          ),
+      },
+    });
+    return Effect.gen(function* () {
+      const gh = yield* GitHubSourceControlProvider.make;
+      const error = yield* gh
+        .checkoutChangeRequest({ cwd: "/repo", reference: "5" })
+        .pipe(Effect.flip);
+      assert.strictEqual(
+        error.detail,
+        "The pull request could not be checked out. This branch and its remote both have new commits. Merge or rebase them first.",
+      );
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect.each([
+    { copied: "after the rename", cloned: "acme/web", address: "acme/site" },
+    { copied: "before the rename", cloned: "acme/site", address: "acme/web" },
+  ])(
+    "checks out a pull request URL of a renamed repository, copied $copied",
+    ({ cloned, address }) => {
+      const { layer, git } = harness({
+        remotes: remotesOutput(["origin", `git@github.com:${cloned}.git`]),
+        api: {
+          graphql: () =>
+            Effect.succeed(
+              encodeJson({ data: { repository: { pullRequest: node(5, "feature/x") } } }),
+            ),
+          // GitHub answers the old name with the repository's name today.
+          rest: () => Effect.succeed(repository("acme/site")),
+        },
+      });
+      return Effect.gen(function* () {
+        const gh = yield* GitHubSourceControlProvider.make;
+        yield* gh.checkoutChangeRequest({
+          cwd: "/repo",
+          reference: `https://github.com/${address}/pull/5`,
+        });
+        assert.deepStrictEqual(git[0], [
+          "fetchRemoteTrackingBranch",
+          { cwd: "/repo", remoteName: "origin", remoteBranch: "feature/x" },
+        ]);
+      }).pipe(Effect.provide(layer));
+    },
+  );
 
   it.effect("refuses to check out a pull request URL from another repository", () => {
     const { layer, git } = harness({
@@ -689,6 +850,7 @@ describe("GitHubSourceControlProvider.checkoutChangeRequest", () => {
           Effect.succeed(
             encodeJson({ data: { repository: { pullRequest: node(5, "feature/x") } } }),
           ),
+        rest: (input) => Effect.succeed(repository(input.path.replace("repos/", ""))),
       },
     });
     return Effect.gen(function* () {
@@ -934,6 +1096,60 @@ it("reads every signed-in host from legacy gh auth status", () => {
   );
   assert.strictEqual(auth.accounts?.[1]?.environmentVariable, "GH_ENTERPRISE_TOKEN");
 });
+
+it.effect.each([
+  [
+    "2.46",
+    [
+      "github.com",
+      "  ✓ Logged in to github.com account work-bot (/home/me/.config/gh/hosts.yml)",
+      "  - Active account: false",
+      "  - Token: gho_************************************",
+      "",
+      "  ✓ Logged in to github.com account octocat (keyring)",
+      "  - Active account: true",
+    ],
+  ],
+  [
+    "2.23",
+    [
+      "github.com",
+      "  ✓ Logged in to github.com as octocat (/home/me/.config/gh/hosts.yml)",
+      "  ✓ Token: *******************",
+    ],
+  ],
+] as const)("knows who is signed in to gh %s, which has neither --json nor --active", ([, lines]) =>
+  Effect.gen(function* () {
+    const spec = yield* GitHubSourceControlProvider.makeDiscovery;
+    const item = yield* spec.probe("/repo");
+    assert.strictEqual(item.auth.status, "authenticated");
+    assert.deepStrictEqual(item.auth.account, Option.some("octocat"));
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        Layer.mock(GitHubApi.GitHubApi)({}),
+        Layer.succeed(HostProcess.Environment, {}),
+        TestSourceControlHost.layer({
+          process: {
+            run: ({ args }) => {
+              const flag = args.find((arg) => arg === "--json" || arg === "--active");
+              return Effect.succeed(
+                args[0] === "--version"
+                  ? processResult("gh version")
+                  : flag === undefined
+                    ? processResult(lines.join("\n"))
+                    : processResult("", {
+                        stderr: `unknown flag: ${flag}\n\nUsage:  gh auth status [flags]\n`,
+                        exitCode: ChildProcessSpawner.ExitCode(1),
+                      }),
+              );
+            },
+          },
+        }),
+      ),
+    ),
+  ),
+);
 
 it("reads EMU usernames containing underscores from legacy gh auth status", () => {
   const auth = GitHubSourceControlProvider.discovery.parseAuth(

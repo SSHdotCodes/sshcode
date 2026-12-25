@@ -291,7 +291,8 @@ const SettingsUpdate = Schema.Struct({
   patch: ServerSettingsPatch,
   providerInstanceMutation: Schema.optionalKey(ProviderInstanceMutation),
 });
-const decodeSettingsUpdate = Schema.decodeUnknownSync(SettingsUpdate);
+// The RPC layer has already read this payload. Reading it as wire data again fails on a duration.
+const decodeSettingsUpdate = Schema.decodeUnknownSync(Schema.toType(SettingsUpdate));
 
 const requiredScopesForSettingsUpdate = (payload: unknown) => {
   const input = decodeSettingsUpdate(payload);
@@ -307,14 +308,17 @@ const decodeProjectMutation = Schema.decodeUnknownSync(ProjectMutation);
 const decodeAssetCreateUrlInput = Schema.decodeUnknownSync(AssetCreateUrlInput);
 const decodeAssetCreateUrlsInput = Schema.decodeUnknownSync(AssetCreateUrlsInput);
 
-const assetUrlScope = (resource: AssetResource): AuthEnvironmentScope => {
+const assetUrlScopes = (resource: AssetResource): ReadonlyArray<AuthEnvironmentScope> => {
   if (resource._tag === "attachment" && isThreadPictureAssetId(resource.attachmentId))
-    return AuthOrchestrationOperateScope;
+    return [AuthOrchestrationOperateScope];
+  // Any file at all, wherever it is. The handler also asks for the owner's own login.
+  if (resource._tag === "media-file" && resource.save)
+    return [AuthFilesystemReadScope, AuthOrchestrationOperateScope];
   return resource._tag === "workspace-file" ||
     resource._tag === "media-file" ||
     resource._tag === "draft-workspace-file"
-    ? AuthFilesystemReadScope
-    : AuthOrchestrationReadScope;
+    ? [AuthFilesystemReadScope]
+    : [AuthOrchestrationReadScope];
 };
 
 export const requiredScopesForRpcCall = (
@@ -325,11 +329,20 @@ export const requiredScopesForRpcCall = (
     return [AuthEnvironmentMaintainScope, AuthDiagnosticsReadScope];
   }
   if (method === WS_METHODS.assetsCreateUrl) {
-    return [assetUrlScope(decodeAssetCreateUrlInput(payload).resource)];
+    return assetUrlScopes(decodeAssetCreateUrlInput(payload).resource);
   }
   // Everything asked for together needs every scope the parts need on their own.
   if (method === WS_METHODS.assetsCreateUrls) {
-    return [...new Set(decodeAssetCreateUrlsInput(payload).resources.map(assetUrlScope))];
+    return [...new Set(decodeAssetCreateUrlsInput(payload).resources.flatMap(assetUrlScopes))];
+  }
+  if (
+    method === ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds &&
+    typeof payload === "object" &&
+    payload !== null &&
+    "countLooseCommits" in payload &&
+    payload.countLooseCommits === true
+  ) {
+    return [AuthOrchestrationReadScope, AuthFilesystemReadScope];
   }
   if (method === WS_METHODS.serverUpdateSettings) return requiredScopesForSettingsUpdate(payload);
   if (method === WS_METHODS.projectsMutate) {

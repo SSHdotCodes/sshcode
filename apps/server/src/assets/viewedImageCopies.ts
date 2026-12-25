@@ -131,7 +131,8 @@ export async function keepViewedImageCopy(input: {
   return true;
 }
 
-const MARKDOWN_TARGET = /\]\(\s*(?:<([^>\n]+)>|([^)\s]+))/g;
+// A target without <> may hold parentheses in pairs, as "chart(1).png" does.
+const MARKDOWN_TARGET = /\]\(\s*(?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))/g;
 
 /**
  * The absolute image paths a reply links, as `![alt](/path.png)` or
@@ -143,7 +144,9 @@ export function linkedImagePaths(text: string, homeDirectory: string): ReadonlyA
     let target = (match[1] ?? match[2] ?? "").trim();
     if (target.startsWith("file://")) target = target.slice("file://".length);
     const fragment = target.indexOf("#");
-    if (fragment >= 0) target = target.slice(0, fragment);
+    // In "Chart #2.png" the # is part of the name, not the start of a fragment.
+    if (fragment >= 0 && isWorkspaceImagePreviewPath(target.slice(0, fragment)))
+      target = target.slice(0, fragment);
     if (target.startsWith("~/")) target = NodePath.join(homeDirectory, target.slice(2));
     if (!target.startsWith("/")) continue;
     if (target.includes("%")) {

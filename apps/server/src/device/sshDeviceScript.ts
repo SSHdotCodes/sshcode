@@ -74,7 +74,7 @@ const pidAlive = pid => {
   try { process.kill(pid, 0); return true; } catch (error) { return error?.code !== 'ESRCH'; }
 };
 const stopHub = async hub => {
-  if (!hub || hub.owner !== owner) return;
+  if (!hub || hub.owner !== owner || !(hub.pid > 1)) return;
   const command = run('ps', ['-ww', '-p', String(hub.pid), '-o', 'command=']).stdout || '';
   let realEntry = null;
   try { realEntry = fs.realpathSync(hub.entryPath); } catch {}

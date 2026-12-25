@@ -33,6 +33,26 @@ const isNonBlank = Schema.makeFilter((value: string) => value.trim().length > 0,
 });
 export const TrimmedNonEmptyString = TrimmedString.check(isNonBlank);
 
+function isAsciiWhitespace(code: number): boolean {
+  return (
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0d ||
+    code === 0x0b ||
+    code === 0x0c
+  );
+}
+
+/** Trims ASCII whitespace only, preserving Unicode whitespace (such as NBSP in git branch names). */
+export function trimAsciiWhitespace(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && isAsciiWhitespace(value.charCodeAt(start))) start++;
+  while (end > start && isAsciiWhitespace(value.charCodeAt(end - 1))) end--;
+  return end - start === value.length ? value : value.slice(start, end);
+}
+
 export const NonNegativeInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 export const PositiveInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
 export const PortSchema = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 }));
@@ -62,7 +82,8 @@ export type IsoDateTime = typeof IsoDateTime.Type;
 export const ForwardCompatibleOptional = <Value extends Schema.Top>(value: Value) => {
   const decodeValue = Schema.decodeUnknownOption(value as never);
   return Schema.optionalKey(
-    Schema.Unknown.pipe(
+    // The release's format check reads from this that only `value` is ever written.
+    Schema.Union([Schema.toEncoded(value), Schema.Unknown.annotate({ neverWritten: true })]).pipe(
       Schema.decodeTo(
         Schema.UndefinedOr(value),
         SchemaTransformation.transform<Value["Encoded"] | undefined, unknown>({
@@ -117,6 +138,26 @@ export const OmittedWhenNull = <Value extends Schema.Top>(value: Value) => {
     ),
   );
 };
+
+/**
+ * A word in stored data, or from a newer server, whose list grows over time. One an older version
+ * does not know reads as `standIn` rather than failing everything read together with it. Anything
+ * but a word still fails. Encoding is the plain encoding.
+ */
+export const StoredWord = <Words extends Schema.Codec<string | null>>(
+  words: Words,
+  standIn: Words["Type"],
+) =>
+  Schema.Union([
+    words,
+    // The mark tells the release's format check that no build writes this one.
+    Schema.String.annotate({ neverWritten: true }).pipe(
+      Schema.decodeTo(Schema.toType(words), {
+        decode: SchemaGetter.transform(() => standIn as Words["Encoded"]),
+        encode: SchemaGetter.forbidden(() => "Only known words are stored."),
+      }),
+    ),
+  ]) as unknown as Words;
 
 /**
  * Wire codec for a server→client value whose shape grows over time: a union
@@ -377,6 +418,12 @@ export type ClientWebDeployment = typeof ClientWebDeployment.Type;
 
 export const ClientConnectionMethod = Schema.Literals(["direct", "ssh", "relay", "unknown"]);
 export type ClientConnectionMethod = typeof ClientConnectionMethod.Type;
+
+/**
+ * One id per request, kept when the same request is sent again because its answer was lost: the
+ * server then does it once. A server that does not know the field does every request.
+ */
+export const ClientRequestId = Schema.optionalKey(Schema.String.check(Schema.isMaxLength(128)));
 
 export const ProviderItemId = makeEntityId("ProviderItemId");
 export type ProviderItemId = typeof ProviderItemId.Type;

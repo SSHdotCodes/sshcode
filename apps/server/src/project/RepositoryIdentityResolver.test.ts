@@ -130,6 +130,60 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
       expect(forgejo?.locator.remoteUrl).toBe(remoteUrl);
       expect(yield* resolver.resolve(rootPath)).toEqual(forgejo);
       expect(refinements).toBe(3);
+      remoteUrl = "https://x-access-token:made-up-token@github.com/T3Tools/t3code.git";
+      const withToken = yield* resolver.resolve(rootPath, { refresh: true });
+      expect(withToken?.locator.remoteUrl).toBe("https://github.com/T3Tools/t3code.git");
+      expect(withToken?.canonicalKey).toBe("github.com/t3tools/t3code");
+      remoteUrl = "https://git.example.com:8443/team/@scope/repo.git";
+      const portWithAt = yield* resolver.resolve(rootPath, { refresh: true });
+      expect(portWithAt?.locator.remoteUrl).toBe(
+        "https://git.example.com:8443/team/@scope/repo.git",
+      );
+      remoteUrl = "https://user:made-up-token@github.com/org/@scope/repo.git#token=frag-secret";
+      const credsAndPathAt = yield* resolver.resolve(rootPath, { refresh: true });
+      expect(credsAndPathAt?.locator.remoteUrl).toBe("https://github.com/org/@scope/repo.git");
+      for (const tricky of [
+        "https://user:sec/ret@github.com/T3Tools/t3code.git",
+        "https://user:sec#ret@github.com/T3Tools/t3code.git",
+        "https://user:1234/secret@github.com/T3Tools/t3code.git",
+      ]) {
+        remoteUrl = tricky;
+        const resolved = yield* resolver.resolve(rootPath, { refresh: true });
+        expect(resolved?.locator.remoteUrl).toBe("https://github.com/T3Tools/t3code.git");
+        expect(resolved?.canonicalKey).toBe("github.com/t3tools/t3code");
+      }
+      for (const [tricky, expected] of [
+        [
+          "https://alice.smith:1234/mysecret@localhost/team/repo.git",
+          "https://localhost/team/repo.git",
+        ],
+        [
+          "https://alice.smith:1234/mysecret@127.0.0.1:8443/team/repo.git",
+          "https://127.0.0.1:8443/team/repo.git",
+        ],
+        [
+          "https://alice.smith:1234/mysecret@[::1]:8443/team/repo.git",
+          "https://[::1]:8443/team/repo.git",
+        ],
+        ["https://alice.smith:1234/mysecret@gitbox/team/repo.git", "https://gitbox/team/repo.git"],
+        [
+          "ssh://git@github.com/T3Tools/t3code.git?token=query-secret#frag-secret",
+          "ssh://git@github.com/T3Tools/t3code.git",
+        ],
+      ] as const) {
+        remoteUrl = tricky;
+        const resolved = yield* resolver.resolve(rootPath, { refresh: true });
+        expect(resolved?.locator.remoteUrl).toBe(expected);
+        expect(resolved?.canonicalKey).not.toContain("secret");
+      }
+      remoteUrl = "ssh://git:made-up-secret@github.com/T3Tools/t3code.git";
+      const sshPass = yield* resolver.resolve(rootPath, { refresh: true });
+      expect(sshPass?.locator.remoteUrl).toBe("ssh://git@github.com/T3Tools/t3code.git");
+      expect(sshPass?.canonicalKey).toBe("github.com/t3tools/t3code");
+      remoteUrl = "ssh://git@github.com/T3Tools/t3code.git";
+      const sshPlain = yield* resolver.resolve(rootPath, { refresh: true });
+      expect(sshPlain?.locator.remoteUrl).toBe("ssh://git@github.com/T3Tools/t3code.git");
+      remoteUrl = "git@ssh.forge.test:team/repo.git";
       refinementFails = true;
       const unavailable = yield* resolver.resolve(rootPath, { refresh: true });
       expect(unavailable?.webUrl).toBeUndefined();

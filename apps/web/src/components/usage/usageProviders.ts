@@ -85,6 +85,24 @@ export const PROVIDER_PRESENTATION: Record<UsageProviderKind, UsageProviderPrese
   },
 };
 
+/**
+ * Whether the page's filter hides this program. Agents added from the registry share one driver,
+ * so each of them goes by its own registry id.
+ */
+export function isUsageProgramHidden(
+  hiddenProviders: ReadonlySet<UsageProviderKind>,
+  driver: ProviderDriverKind,
+  registryAgentId?: string | null,
+): boolean {
+  return [...hiddenProviders].some((provider) => {
+    const { driverKind, acpRegistryAgentId } = PROVIDER_PRESENTATION[provider];
+    return (
+      driverKind === driver &&
+      (acpRegistryAgentId === undefined || acpRegistryAgentId === registryAgentId)
+    );
+  });
+}
+
 /** Stable provider reading order across charts, summaries, tables, and hover rows. */
 export const PROVIDER_ORDER = Object.keys(PROVIDER_PRESENTATION) as UsageProviderKind[];
 

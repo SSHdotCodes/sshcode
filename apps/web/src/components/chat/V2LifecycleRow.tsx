@@ -25,6 +25,7 @@ import {
   useThreadShell,
 } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { SubagentTooltipContent } from "./SubagentTooltipContent";
 import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef, scopeProjectRef } from "@t3tools/client-runtime/environment";
@@ -38,6 +39,7 @@ import {
 import {
   forkPresentation,
   handoffModelLabel,
+  handoffSideLabel,
   interruptMarkerPresentation,
   modelSwitchLabel,
 } from "@t3tools/client-runtime/state/chat-dividers";
@@ -54,9 +56,11 @@ import {
   SUBAGENT_SPEED_LABELS,
   subagentSpeed,
   isResearchSubagent,
+  researchReport,
   researchReportPreview,
   researchSources,
   SUBAGENT_WAITS_ON_LEAD,
+  subagentNeedsYou,
 } from "@t3tools/client-runtime/state/subagent-display";
 import { subagentWaitsOn } from "@t3tools/client-runtime/state/threads";
 import { useOpenLink } from "../../browser/useOpenLink";
@@ -429,6 +433,9 @@ function SubagentTimelineLink(props: {
     (thread) => findProjectedSubagent(thread?.projection.subagents, props.subagentId) ?? null,
   );
   const threadId = props.threadId;
+  const privateLabel = usePrivacyLabel();
+  // The name its chat has in the sidebar and in the list beside the chat.
+  const title = threadId === null ? props.title : privateLabel("Chat", threadId, props.title);
   const openLink = useOpenLink(props.parentRef);
   const liveStatus = agent?.status ?? props.status;
   const pause = props.event
@@ -455,17 +462,23 @@ function SubagentTimelineLink(props: {
   const needsYou =
     threadId === null || props.event !== undefined
       ? null
-      : waitsOn === "approval" ||
-          asking.some((child) => child.id === threadId && child.hasPendingApprovals)
-        ? ("approval" as const)
-        : waitsOn === "user_input" || subagentChatsNeedingYou(asking).has(threadId)
-          ? ("input" as const)
-          : null;
-  const computer = useEnvironment(
+      : subagentNeedsYou(childShell?.source, {
+          approval: asking.some((child) => child.id === threadId && child.hasPendingApprovals),
+          any: subagentChatsNeedingYou(asking).has(threadId),
+        });
+  const awayOn =
     agent?.remote !== undefined && agent.remote.environmentId !== props.parentRef.environmentId
       ? agent.remote.environmentId
-      : null,
-  )?.label;
+      : null;
+  const otherComputer = useEnvironment(awayOn);
+  const computer =
+    otherComputer && privateLabel("Computer", otherComputer.environmentId, otherComputer.label);
+  // The accounts and models of the computer it runs on: ids repeat from one computer to the next.
+  const awayProviders = awayOn === null ? null : (otherComputer?.serverConfig?.providers ?? []);
+  const providers = awayProviders ?? props.providers;
+  const provider =
+    awayProviders?.find((candidate) => candidate.instanceId === props.providerInstanceId) ??
+    props.provider;
   const liveProgress = childShell?.source.liveProgress;
   const waitingLabel =
     childShell === null || liveStatus !== "running"
@@ -517,13 +530,15 @@ function SubagentTimelineLink(props: {
   const { modelLabel } = resolveSubagentMetadata({
     model,
     modelOptions: agent?.modelSelection?.options,
-    provider: props.provider,
+    provider,
   });
   const speed = subagentSpeed(agent?.modelSelection);
   const autoModel = currentAutoPick(agent?.autoModel, model);
   if (
     props.event === undefined &&
     pause === undefined &&
+    // Its card has no words for a question or an approval; the plain one does.
+    needsYou === null &&
     agent?.nativeType === IMAGE_GENERATOR_NATIVE_TYPE
   ) {
     const imagePaths = agent.imagePaths ?? [];
@@ -531,8 +546,8 @@ function SubagentTimelineLink(props: {
       <ImageGenerationCard
         model={model}
         driver={props.driver}
-        provider={props.provider}
-        title={props.title}
+        provider={provider}
+        title={title}
         status={liveStatus}
         imageCount={imagePaths.length}
         elapsed={<SubagentElapsed agent={timing} />}
@@ -572,6 +587,9 @@ function SubagentTimelineLink(props: {
   const tooltip = (
     <SubagentTimelineTooltip
       {...props}
+      provider={provider}
+      providers={providers}
+      childEnvironmentId={agent?.remote?.environmentId ?? props.parentRef.environmentId}
       elapsed={
         agent && !pause ? <AgentElapsed agent={projectedSubagentsToRuntime([agent])[0]!} /> : null
       }
@@ -586,20 +604,27 @@ function SubagentTimelineLink(props: {
   // A harness's own subagent has no chat here: it opens in place instead.
   const inline =
     threadId === null && props.event === undefined && agent?.origin === "provider_native"
-      ? { prompt: agent.prompt?.trim() || null, output: rawDetail || null }
+      ? { id: agent.id, prompt: agent.prompt?.trim() || null, output: rawDetail || null }
       : undefined;
   if (props.layout === "line") {
     return (
       <SubagentTeamRow
-        title={props.title}
+        title={title}
         line={line}
-        status={pause ? null : liveStatus}
+        status={pause ? null : (status ?? liveStatus)}
         statusLabel={statusLabel}
         model={model}
         driver={props.driver}
-        provider={props.provider}
+        provider={provider}
         facts={[...facts, autoModel ? AUTO_MODEL_LABEL : null].filter(Boolean).join(" · ")}
-        elapsed={pause ? null : <SubagentElapsed agent={timing} />}
+        elapsed={
+          // It may work again by now, and that clock is not the report's.
+          props.event && isActiveSubagentStatus(liveStatus) ? (
+            props.event.timestamp
+          ) : pause ? null : (
+            <SubagentElapsed agent={timing} />
+          )
+        }
         threadId={threadId}
         onOpenThread={props.onOpenThread}
         inline={inline}
@@ -617,7 +642,7 @@ function SubagentTimelineLink(props: {
     isResearchSubagent(agent)
   ) {
     const done = SETTLED_SUBAGENT_STATUSES.has(liveStatus);
-    const report = done && liveStatus !== "failed" ? (result ?? null) : null;
+    const report = researchReport(liveStatus, result);
     return (
       <div className="min-w-0">
         <div className="group/subagent-row flex min-w-0 items-center">
@@ -625,8 +650,8 @@ function SubagentTimelineLink(props: {
             <ResearchCard
               model={model}
               driver={props.driver}
-              provider={props.provider}
-              title={props.title}
+              provider={provider}
+              title={title}
               status={liveStatus}
               statusLabel={waitingLabel ?? subagentStatusLabel(liveStatus, true)}
               modelLabel={[
@@ -661,14 +686,14 @@ function SubagentTimelineLink(props: {
         <div className="min-w-0 flex-1">
           <SubagentCard
             model={model}
-            title={props.title}
+            title={title}
             status={status}
             statusLabel={statusLabel}
             usageLimitPause={pause}
             needsYou={needsYou !== null}
             detail={detail}
             driver={props.driver}
-            provider={props.provider}
+            provider={provider}
             modelLabel={
               // A past event keeps its own moment; only the live card reads what the app saw.
               [
@@ -713,6 +738,7 @@ export function CreatedChatTimelineLink(props: {
     createdChatShellAtom(scopeThreadRef(props.environmentId, props.item.targetThreadId)),
   );
   const chat = createdChatPresentation(props.item, shell);
+  const title = usePrivacyLabel()("Chat", props.item.targetThreadId, chat.title);
   const provider = props.providers.find(
     (candidate) => candidate.instanceId === chat.providerInstanceId,
   );
@@ -726,7 +752,7 @@ export function CreatedChatTimelineLink(props: {
   return (
     <SubagentCard
       model={chat.model}
-      title={chat.title}
+      title={title}
       status={chat.status}
       statusLabel={chat.statusLabel}
       detail={chat.detail ? plainDetail(chat.detail) : null}
@@ -755,7 +781,7 @@ export function CreatedChatTimelineLink(props: {
       itemType="thread_created"
     >
       <SubagentTooltipContent
-        title={chat.title}
+        title={title}
         model={chat.model}
         providerInstanceId={chat.providerInstanceId}
         origin="app_owned"
@@ -773,24 +799,37 @@ export function CreatedChatTimelineLink(props: {
 
 function SubagentTimelineTooltip(
   props: Parameters<typeof SubagentTimelineLink>[0] & {
+    /** The computer the subagent's own chat is on. */
+    childEnvironmentId: EnvironmentId;
     model: string | null;
     modelSelection: OrchestrationV2Subagent["modelSelection"];
     elapsed: ReactNode;
     autoModel: OrchestrationV2Subagent["autoModel"];
   },
 ) {
-  const environmentId = props.parentRef.environmentId;
-  const parent = useThreadShell(props.parentRef)?.source;
+  const { parentRef, childEnvironmentId } = props;
+  const privateLabel = usePrivacyLabel();
+  const parent = useThreadShell(parentRef)?.source;
   const child = useLinkedThreadShell(
-    props.threadId ? scopeThreadRef(environmentId, props.threadId) : null,
+    props.threadId ? scopeThreadRef(childEnvironmentId, props.threadId) : null,
   )?.source;
   const parentProject = useProject(
-    parent ? scopeProjectRef(environmentId, parent.projectId) : null,
+    parent ? scopeProjectRef(parentRef.environmentId, parent.projectId) : null,
   );
-  const childProject = useProject(child ? scopeProjectRef(environmentId, child.projectId) : null);
+  const childProject = useProject(
+    child ? scopeProjectRef(childEnvironmentId, child.projectId) : null,
+  );
   return (
     <SubagentTooltipContent
-      title={formatSubagentDisplayTitle(child?.title ?? props.title)}
+      title={
+        props.threadId === null
+          ? props.title
+          : privateLabel(
+              "Chat",
+              props.threadId,
+              formatSubagentDisplayTitle(child?.title ?? props.title),
+            )
+      }
       model={props.model}
       providerInstanceId={props.providerInstanceId}
       origin={props.origin}
@@ -847,8 +886,8 @@ export function HandoffRow(props: {
             >
               <HandoffEndpoint
                 providers={props.providers}
-                instanceId={endpoint.instanceId}
-                model={endpoint.model}
+                side={endpoint}
+                endpoints={props.endpoints}
               />
               {index < fromEndpoints.length - 1 ? (
                 <span aria-hidden="true" className="ml-0.5">
@@ -860,11 +899,7 @@ export function HandoffRow(props: {
           {fromEndpoints.length > 0 ? (
             <ArrowRightIcon aria-hidden="true" className="size-3 shrink-0" />
           ) : null}
-          <HandoffEndpoint
-            providers={props.providers}
-            instanceId={to.instanceId}
-            model={to.model}
-          />
+          <HandoffEndpoint providers={props.providers} side={to} endpoints={props.endpoints} />
           {props.pending && props.briefEnvironmentId !== undefined && leaving !== undefined ? (
             <HandoffBriefMenu
               environmentId={props.briefEnvironmentId}
@@ -890,14 +925,13 @@ export function HandoffRow(props: {
 
 function HandoffEndpoint(props: {
   readonly providers: ReadonlyArray<ServerProvider>;
-  readonly instanceId: ProviderInstanceId;
-  readonly model?: string | undefined;
+  readonly side: HandoffEndpoints["from"][number];
+  readonly endpoints: HandoffEndpoints;
 }) {
-  const entry = getProviderInstanceEntry(props.providers, props.instanceId);
-  const label = handoffModelLabel(props.providers, props.instanceId, props.model);
-  const labelColor = providerTextColor(
-    entry?.driverKind ?? ProviderDriverKind.make(props.instanceId),
-  );
+  const { instanceId, model } = props.side;
+  const entry = getProviderInstanceEntry(props.providers, instanceId);
+  const label = handoffSideLabel(props.providers, props.side, props.endpoints);
+  const labelColor = providerTextColor(entry?.driverKind ?? ProviderDriverKind.make(instanceId));
   return (
     <Tooltip>
       <TooltipTrigger
@@ -907,9 +941,9 @@ function HandoffEndpoint(props: {
             className="inline-flex min-w-0 items-center gap-1 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <ProviderInstanceIcon
-              model={props.model}
-              driverKind={entry?.driverKind ?? ProviderDriverKind.make(props.instanceId)}
-              displayName={entry?.displayName ?? props.instanceId}
+              model={model}
+              driverKind={entry?.driverKind ?? ProviderDriverKind.make(instanceId)}
+              displayName={entry?.displayName ?? instanceId}
               acpRegistryAgentId={entry?.acpRegistryAgentId}
               acpRegistryIconUrl={entry?.acpRegistryIconUrl}
               iconClassName="size-3"
@@ -924,7 +958,7 @@ function HandoffEndpoint(props: {
         }
       />
       <TooltipPopup>
-        {entry?.displayName ?? props.instanceId} · {label}
+        {entry?.displayName ?? instanceId} · {handoffModelLabel(props.providers, instanceId, model)}
       </TooltipPopup>
     </Tooltip>
   );

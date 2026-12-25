@@ -21,6 +21,13 @@ describe("shouldHandleAppLink", () => {
     "sshcode://new/add-project/destination?remoteUrl=https://attacker.example/repo.git",
     "sshcode://new/add-project/local?path=/tmp",
     "sshcode://threads/env-1/thread-1/git-confirm",
+    // The router reads all of these as the screens above.
+    "sshcode://new//add-project/destination?remoteUrl=https://attacker.example/repo.git",
+    "sshcode:////new/add-project/local",
+    "sshcode://new/%61dd-project/local",
+    "sshcode://threads//env-1/thread-1/git-confirm?confirmAction=commit_push&branchName=x",
+    "sshcode://threads/env%2F1/thread-1/%67it-confirm",
+    "sshcode://threads/%/thread-1",
   ])("rejects untrusted scheme or blocked internal action URL %s", (url) => {
     expect(shouldHandleAppLink(url)).toBe(false);
   });
@@ -36,6 +43,8 @@ describe("shouldHandleAppLink", () => {
 
   it.each([
     "sshcode://threads/env-1/thread-1",
+    "sshcode://threads/env-1/thread%3A1",
+    "sshcode://new?prompt=add-project",
     "sshcode://pair?pairingUrl=x",
     "sshcode-dev://settings/usage?tab=limits",
   ])("handles path-bearing URL %s", (url) => {

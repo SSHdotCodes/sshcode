@@ -140,7 +140,7 @@ function BreadcrumbMenuContent(props: {
         ) : entriesQuery.error && entriesQuery.data === null ? (
           <MenuItem closeOnClick={false} onClick={entriesQuery.refresh}>
             <RefreshIcon refreshing={entriesQuery.isPending} />
-            <span className="min-w-0 flex-1 truncate">Retry loading folder</span>
+            <span className="min-w-0 flex-1 truncate">Could not load. Try again</span>
           </MenuItem>
         ) : !directoryAvailable && !entriesTruncated ? (
           <MenuItem disabled>This folder is no longer available.</MenuItem>

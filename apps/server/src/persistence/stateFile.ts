@@ -2,6 +2,19 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import type * as PlatformError from "effect/PlatformError";
+import * as Schedule from "effect/Schedule";
+
+/**
+ * Reads a file again for a second when the disk or a lack of free file handles fails it, so that
+ * a bad moment is not taken for a lost file. A missing or forbidden one fails at once.
+ */
+export const readThroughBadMoment = <A>(read: Effect.Effect<A, PlatformError.PlatformError>) =>
+  Effect.retry(read, {
+    while: ({ reason }) => reason._tag === "Unknown" || reason._tag === "Busy",
+    times: 4,
+    schedule: Schedule.exponential("80 millis"),
+  });
 
 /**
  * Reads a small state file at the start of the server. Only a missing file means empty.
@@ -19,7 +32,7 @@ export const loadStateFile = Effect.fn("loadStateFile")(function* <A, E, R>(inpu
   readonly onSetAside?: () => void;
 }) {
   const fs = yield* FileSystem.FileSystem;
-  const contents = yield* fs.readFileString(input.filePath).pipe(
+  const contents = yield* readThroughBadMoment(fs.readFileString(input.filePath)).pipe(
     Effect.map(Option.some),
     Effect.catchIf(
       (error) => error.reason._tag === "NotFound",

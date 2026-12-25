@@ -153,7 +153,7 @@ import * as net from "node:net";
 const server = net.createServer((socket) => socket.end());
 let signals = 0;
 process.on("SIGTERM", () => {
-  fs.writeFileSync(process.argv[2], String(++signals));
+  fs.writeFileSync(process.argv[3], String(++signals));
   if (process.argv[1] !== "timeout" || signals > 1) server.close();
 });
 server.listen(0, "127.0.0.1", () => {
@@ -161,7 +161,15 @@ server.listen(0, "127.0.0.1", () => {
 });
 `,
                 mode,
+                // Only a process started as a server is stopped.
+                "serve",
                 signalPath,
+                // The launch script's own arguments, by which the stop script knows its server.
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
               ],
               { cwd: fixture, detached: false },
             ),

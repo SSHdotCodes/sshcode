@@ -1,9 +1,4 @@
-import {
-  ProviderDriverKind,
-  ProviderThreadId,
-  ProviderTurnId,
-  MessageId,
-} from "@t3tools/contracts";
+import { ProviderThreadId, ProviderTurnId, MessageId } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -42,60 +37,68 @@ const setup = (nudge: Effect.Effect<void> = Effect.void) =>
           handler = registered;
         }),
     };
-    const endedReplies: string[] = [];
+    const read: string[] = [];
     yield* queue.registerExtensions({
       runtime,
-      endReply: ({ sessionId }: { readonly sessionId: string }) =>
-        Effect.sync(() => void endedReplies.push(sessionId)),
+      steerRead: ({ messageId }: { readonly messageId: string }) =>
+        Effect.sync(() => void read.push(messageId)),
     } as unknown as AcpAdapterV2ExtensionContext);
     const settled = yield* Deferred.make<void>();
     const turnOver = { await: Deferred.await(settled), isDone: Deferred.isDone(settled) };
-    const steer = (text: string) =>
+    const steer = (text: string, toolRunning = false) =>
       queue.steer({
-        driver: ProviderDriverKind.make("acpRegistry"),
         runtime: runtime as never,
         sessionId: "session",
         text,
-        messageId: MessageId.make("message"),
+        messageId: MessageId.make(`message:${text}`),
         providerTurnId: ProviderTurnId.make("turn"),
         providerThreadId: ProviderThreadId.make("thread"),
+        toolRunning,
         turnOver,
       });
     const drain = () => handler!({ sessionId: "session" });
-    return { steer, drain, settled, nudges, endedReplies };
+    return { steer, drain, settled, nudges, read };
   });
 
 describe("ACP mid-turn queue", () => {
   it.effect("hands a steer to the agent's next drain after nudging it", () =>
     Effect.gen(function* () {
-      const { steer, drain, nudges, endedReplies } = yield* setup();
-      // A drain with nothing to hand over leaves the running reply alone.
+      const { steer, drain, nudges, read } = yield* setup();
       yield* drain();
-      assert.deepEqual(endedReplies, []);
-      const fiber = yield* steer("use tabs").pipe(Effect.forkChild);
-      yield* Effect.yieldNow;
+      yield* steer("use tabs");
       assert.deepEqual(nudges, [MID_TURN_SEND_NOW_METHOD]);
-      const drained = yield* drain();
-      assert.deepEqual(drained, {
+      assert.deepEqual(read, []);
+      assert.deepEqual(yield* drain(), {
         items: [{ content: [{ type: "text", text: "use tabs" }], displayText: "use tabs" }],
         hasQueuedPrompt: false,
       });
-      // The agent answers it in a new message.
-      assert.deepEqual(endedReplies, ["session"]);
-      yield* Fiber.join(fiber);
+      assert.deepEqual(read, ["message:use tabs"]);
       assert.deepEqual((yield* drain()).items, []);
+      assert.deepEqual(read, ["message:use tabs"]);
     }),
   );
 
-  it.effect("returns a steer the turn never took so the host queues it", () =>
+  it.effect("waits for a running tool instead of nudging, which would cancel the tool", () =>
     Effect.gen(function* () {
-      const { steer, drain, settled } = yield* setup();
-      const fiber = yield* steer("late").pipe(Effect.flip, Effect.forkChild);
-      yield* Effect.yieldNow;
+      const { steer, drain, nudges, read } = yield* setup();
+      yield* steer("after the build", true);
+      yield* TestClock.adjust("10 minutes");
+      assert.deepEqual(nudges, []);
+      assert.deepEqual(
+        (yield* drain()).items.map((item) => item.displayText),
+        ["after the build"],
+      );
+      assert.deepEqual(read, ["message:after the build"]);
+    }),
+  );
+
+  it.effect("keeps a steer its turn never took from a later turn: the chat has queued it", () =>
+    Effect.gen(function* () {
+      const { steer, drain, settled, read } = yield* setup();
+      yield* steer("late");
       yield* Deferred.succeed(settled, undefined);
-      const error = yield* Fiber.join(fiber);
-      assert.equal(error._tag, "ProviderAdapterSteerRunUnsupportedError");
       assert.deepEqual((yield* drain()).items, []);
+      assert.deepEqual(read, []);
     }),
   );
 
@@ -108,39 +111,6 @@ describe("ACP mid-turn queue", () => {
       const fiber = yield* steer("cancelled message").pipe(Effect.forkChild);
       yield* Deferred.await(nudged);
       yield* Fiber.interrupt(fiber);
-      assert.deepEqual((yield* drain()).items, []);
-    }),
-  );
-
-  it.effect("returns a steer dropped by a final drain while its nudge is pending", () =>
-    Effect.gen(function* () {
-      const nudged = yield* Deferred.make<void>();
-      const releaseNudge = yield* Deferred.make<void>();
-      const { steer, drain, settled } = yield* setup(
-        Deferred.succeed(nudged, undefined).pipe(Effect.andThen(Deferred.await(releaseNudge))),
-      );
-      const fiber = yield* steer("preserve this message").pipe(Effect.result, Effect.forkChild);
-      yield* Deferred.await(nudged);
-      yield* Deferred.succeed(settled, undefined);
-      assert.deepEqual((yield* drain()).items, []);
-      yield* Deferred.succeed(releaseNudge, undefined);
-      const result = yield* Fiber.join(fiber);
-      assert.equal(result._tag, "Failure");
-      if (result._tag === "Failure") {
-        assert.equal(result.failure._tag, "ProviderAdapterSteerRunUnsupportedError");
-      }
-      assert.deepEqual((yield* drain()).items, []);
-    }),
-  );
-
-  it.effect("hands back a steer a long tool kept the agent from taking, so none is lost", () =>
-    Effect.gen(function* () {
-      const { steer, drain } = yield* setup();
-      const fiber = yield* steer("after the build").pipe(Effect.flip, Effect.forkChild);
-      yield* TestClock.adjust("3 seconds");
-      const error = yield* Fiber.join(fiber);
-      assert.equal(error._tag, "ProviderAdapterSteerRunUnsupportedError");
-      // The host now sends it as the next message; the agent's later drain gets nothing.
       assert.deepEqual((yield* drain()).items, []);
     }),
   );

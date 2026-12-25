@@ -9,9 +9,13 @@ import type {
   MixedItem,
   MixedSearchResult,
   Result,
+  Score,
   SearchResult,
+  WatchEvent,
 } from "@ff-labs/fff-node";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as LayerMap from "effect/LayerMap";
@@ -27,6 +31,8 @@ import type {
 } from "@t3tools/contracts";
 import { isProjectFaviconPath } from "@t3tools/shared/projectFavicon";
 
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+
 // fff-node stays external to the CLI bundle because it dlopens a native
 // library. A static `import` of an external package is a hard error inside a
 // Node single-executable (only built-ins resolve there), so load it through
@@ -38,9 +44,16 @@ const loadFileFinder = () =>
 
 const WORKSPACE_INDEX_MAX_ENTRIES = 25_000;
 const WORKSPACE_INDEX_PAGE_SIZE = WORKSPACE_INDEX_MAX_ENTRIES + 2;
+/** The library gives scores for a page of up to this size. */
+const WORKSPACE_INDEX_SCORED_PAGE_SIZE = 200;
 const WORKSPACE_INDEX_SCAN_TIMEOUT = "15 seconds";
 const WORKSPACE_INDEX_SCAN_TIMEOUT_MS = 15_000;
-const WORKSPACE_INDEX_IDLE_TTL = "15 minutes";
+export const WORKSPACE_INDEX_IDLE_TTL = "15 minutes";
+/** The library takes in this many new files after a scan, and drops the rest without a word. */
+const WORKSPACE_INDEX_NEW_FILES_PER_SCAN = 1024;
+/** A read answers from the previous scan when the one that takes in missed changes takes longer. */
+const MISSED_CHANGES_WAIT = "2 seconds";
+const IGNORE_FILE = /[\\/]\.(?:git)?ignore$/;
 const CONTENT_SEARCH_TIME_BUDGET_MS = 250;
 const CONTENT_SEARCH_MAX_MATCHES_PER_FILE = 100;
 
@@ -122,10 +135,8 @@ export class WorkspaceSearchIndex extends Context.Service<
     readonly searchContents: (
       input: Omit<ProjectSearchContentsInput, "cwd">,
     ) => Effect.Effect<ProjectSearchContentsResult, WorkspaceSearchIndexSearchFailed>;
-    readonly refresh: () => Effect.Effect<
-      void,
-      WorkspaceSearchIndexRefreshFailed | WorkspaceSearchIndexScanTimedOut
-    >;
+    /** A scan that outlasts the wait goes on; until it is done, reads answer from the previous one. */
+    readonly refresh: () => Effect.Effect<void, WorkspaceSearchIndexRefreshFailed>;
   }
 >()("t3/workspace/WorkspaceSearchIndex") {}
 
@@ -142,9 +153,15 @@ function parentPathOf(input: string): string | undefined {
   return separatorIndex === -1 ? undefined : input.slice(0, separatorIndex);
 }
 
+/**
+ * A name of nothing but spaces cannot be sent: it would cost the whole answer. `.git` is a file in
+ * a linked worktree, and no more the project's than the folder it is elsewhere.
+ */
+const isUnlisted = (path: string) => /^(?:\s*|\.git)$/.test(path.slice(path.lastIndexOf("/") + 1));
+
 function toProjectEntry(item: MixedItem): ProjectEntry | null {
   const normalizedPath = trimDirectorySeparator(toPosixPath(item.item.relativePath));
-  if (!normalizedPath) {
+  if (isUnlisted(normalizedPath)) {
     return null;
   }
 
@@ -156,12 +173,36 @@ function toProjectEntry(item: MixedItem): ProjectEntry | null {
 
 function toFileEntry(item: FileItem): ProjectEntry | null {
   const normalizedPath = trimDirectorySeparator(toPosixPath(item.relativePath));
-  return normalizedPath ? { path: normalizedPath, kind: "file" } : null;
+  return isUnlisted(normalizedPath) ? null : { path: normalizedPath, kind: "file" };
 }
 
 function toDirectoryEntry(item: DirItem): ProjectEntry | null {
   const normalizedPath = trimDirectorySeparator(toPosixPath(item.relativePath));
-  return normalizedPath ? { path: normalizedPath, kind: "directory" } : null;
+  return isUnlisted(normalizedPath) ? null : { path: normalizedPath, kind: "directory" };
+}
+
+/**
+ * Many names fit a query equally well for the library, which leaves those in any order. The shortest
+ * name is the closest to what was typed: `ChatView.tsx` before `ChatView.logic.test.ts`.
+ */
+function shortestNameFirst<
+  Item,
+  R extends { readonly items: Item[]; readonly scores: ReadonlyArray<Score> },
+>(result: R, pathOf: (item: Item) => string): R {
+  const items = result.items
+    .map((item, index) => {
+      const path = trimDirectorySeparator(toPosixPath(pathOf(item)));
+      const nameLength = path.length - path.lastIndexOf("/") - 1;
+      const score = result.scores[index]?.total ?? 0;
+      return { item, score, nameLength, pathLength: path.length };
+    })
+    .toSorted(
+      (left, right) =>
+        right.score - left.score ||
+        left.nameLength - right.nameLength ||
+        left.pathLength - right.pathLength,
+    );
+  return { ...result, items: items.map(({ item }) => item) };
 }
 
 function mapFileSearchResult(
@@ -253,30 +294,79 @@ function isGrepFilterWord(token: string): boolean {
   return braces.includes(",") && /[A-Za-z]/.test(braces);
 }
 
-function caseInsensitiveRegexQuery(query: string): string {
+/** Where the text to find starts, after any filter words. Null for a query of filters alone. */
+function patternStart(query: string): RegExpExecArray | null {
   const words = [...query.matchAll(/\S+/g)];
   // A single folder name is a search for that literal path.
   const first = words[0];
   const lonePath = words.length === 1 && first && /^\/.*[^/]|^[^*!].*\/$/s.test(first[0]);
-  const pattern = lonePath ? first : words.find(([word]) => !isGrepFilterWord(word));
-  if (!pattern) return query;
-  // An escaped first character forces text in fff. Match zero of them.
-  const flag = isGrepFilterWord(`(?i)${pattern[0]}`) ? String.raw`\x00{0}(?i)` : "(?i)";
-  return `${query.slice(0, pattern.index)}${flag}${query.slice(pattern.index)}`;
+  return (lonePath ? first : words.find(([word]) => !isGrepFilterWord(word))) ?? null;
+}
+
+function regexQuery(query: string, caseSensitive: boolean): string {
+  const pattern = patternStart(query);
+  // fff drops the backslash of a word that starts with `\*`; a flag in front keeps it.
+  if (!pattern || (caseSensitive && !pattern[0].startsWith("\\*"))) return query;
+  const inline = caseSensitive ? "(?-i)" : "(?i)";
+  const flag = isGrepFilterWord(`${inline}${pattern[0]}`) ? FORCED_TEXT + inline : inline;
+  const regex = query.slice(pattern.index);
+  return `${query.slice(0, pattern.index)}${flag}${caseSensitive ? regex : foldBeyondAscii(regex)}`;
+}
+
+/** The letter in every case it has, those of one letter only: `ß` in capitals is two. */
+function caseForms(letter: string): string[] {
+  const forms = new Set([letter, letter.toLowerCase(), letter.toUpperCase()]);
+  if (forms.has("Σ")) forms.add("σ").add("ς");
+  return [...forms].filter((form) => [...form].length === 1);
+}
+
+/** fff's `(?i)` folds the letters A to Z alone. Leaves escapes and square brackets as they are. */
+function foldBeyondAscii(regex: string): string {
+  return regex.replace(
+    /\\[ -~]|\[(?:\\.|[^\]\\])*\]|\\?([^\0-\x7f])/gu,
+    (part, letter?: string) => {
+      const forms = letter === undefined ? [] : caseForms(letter);
+      return forms.length > 1 ? `(?:${forms.join("|")})` : part;
+    },
+  );
+}
+
+/** An escaped first character forces text in fff. Match zero of them. */
+const FORCED_TEXT = String.raw`\x00{0}`;
+
+/**
+ * The regex for `text` in any case, or null when plain search finds that by itself: fff takes only
+ * the letters A to Z in both cases, so `Übersicht` and `übersicht` would each miss the other.
+ */
+function anyCaseRegexQuery(text: string): string | null {
+  let beyondAscii = false;
+  const fold = (letter: string) => {
+    const forms = caseForms(letter);
+    if (forms.length === 1) return letter.replace(/[\\^$.*+?()[\]{}|]/, "\\$&");
+    if (letter > "\x7f") beyondAscii = true;
+    // fff's regexes refuse these letters between square brackets.
+    return `(?:${forms.join("|")})`;
+  };
+  const pattern = patternStart(text);
+  if (!pattern) return null;
+  const folded = Array.from(text.slice(pattern.index), fold).join("");
+  return beyondAscii ? `${text.slice(0, pattern.index)}${FORCED_TEXT}${folded}` : null;
 }
 
 function buildContentSearchQuery(input: Omit<ProjectSearchContentsInput, "cwd">): {
   readonly searchQuery: string;
   readonly regexMode: boolean;
 } {
-  if (input.caseSensitive) {
-    return { searchQuery: input.query, regexMode: input.useRegex };
+  if (input.useRegex) {
+    return { searchQuery: regexQuery(input.query, input.caseSensitive), regexMode: true };
   }
+  if (input.caseSensitive) return { searchQuery: input.query, regexMode: false };
+  const anyCase = anyCaseRegexQuery(input.query);
   // Plain mode relies on smart case: an all-lowercase needle matches
   // case-insensitively. Regex mode needs an explicit inline flag instead.
-  return input.useRegex
-    ? { searchQuery: caseInsensitiveRegexQuery(input.query), regexMode: true }
-    : { searchQuery: input.query.toLowerCase(), regexMode: false };
+  return anyCase === null
+    ? { searchQuery: input.query.toLowerCase(), regexMode: false }
+    : { searchQuery: anyCase, regexMode: true };
 }
 
 function mapContentMatchRanges(
@@ -330,6 +420,72 @@ function withDirectoryAncestors(entries: ReadonlyArray<ProjectEntry>): ProjectEn
     }
   }
   return [...entryByPath.values()];
+}
+
+const IGNORED_PATHS_REUSE_MS = 10_000;
+/** Each folder fff is told to skip costs it a millisecond or so in a very large project. */
+const IGNORED_FOLDER_FILTERS_MAX = 16;
+
+interface IgnoredPaths {
+  readonly paths: ReadonlySet<string>;
+  /** The outermost of the folders, as words fff reads before a query. Else they fill its pages. */
+  readonly filters: string;
+}
+
+const NOTHING_IGNORED: IgnoredPaths = { paths: new Set(), filters: "" };
+
+/**
+ * What Git ignores in a folder below the top of its repository. fff reads the `.gitignore` files in
+ * the folder it searches, not those above it, so a package would show all of `node_modules`.
+ */
+const listPathsIgnoredFromAbove = Effect.fn("WorkspaceSearchIndex.listPathsIgnoredFromAbove")(
+  function* (cwd: string) {
+    const vcsProcess = yield* VcsProcess.VcsProcess;
+    const git = (args: ReadonlyArray<string>) =>
+      vcsProcess
+        .run({
+          operation: "WorkspaceSearchIndex.listPathsIgnoredFromAbove",
+          command: "git",
+          args: ["-c", "core.fsmonitor=false", ...args],
+          cwd,
+          allowNonZeroExit: true,
+          timeoutMs: 10_000,
+          maxOutputBytes: 16 * 1024 * 1024,
+        })
+        .pipe(
+          Effect.map((result) =>
+            result.exitCode === 0 && !result.stdoutTruncated ? result.stdout : "",
+          ),
+          Effect.orElseSucceed(() => ""),
+        );
+    if ((yield* git(["rev-parse", "--show-prefix"])).trim() === "") return NOTHING_IGNORED;
+    // Git names nothing in a folder that is itself ignored, so there everything stays visible.
+    const ignored = yield* git([
+      "ls-files",
+      "--others",
+      "--ignored",
+      "--exclude-standard",
+      "--directory",
+      "-z",
+    ]);
+    const entries = ignored.split("\0").filter(Boolean);
+    const filters = entries
+      .filter((entry) => /^[^\s!*?[\]{}\\]+\/$/.test(entry))
+      .toSorted((left, right) => left.split("/").length - right.split("/").length)
+      .slice(0, IGNORED_FOLDER_FILTERS_MAX)
+      .map((folder) => `!${folder}** `)
+      .join("");
+    return { paths: new Set(entries.map(trimDirectorySeparator)), filters };
+  },
+);
+
+function isAtOrBelow(paths: ReadonlySet<string>, relativePath: string): boolean {
+  let candidate: string | undefined = trimDirectorySeparator(toPosixPath(relativePath));
+  while (candidate) {
+    if (paths.has(candidate)) return true;
+    candidate = parentPathOf(candidate);
+  }
+  return false;
 }
 
 const createFinder = Effect.fn("WorkspaceSearchIndex.createFinder")(function* (
@@ -390,6 +546,7 @@ const waitForIndexReady = Effect.fn("WorkspaceSearchIndex.waitForIndexReady")(fu
 export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   cwd: string,
   variant: WorkspaceSearchIndexVariant = "paths",
+  listIgnoredPaths: Effect.Effect<IgnoredPaths> = Effect.succeed(NOTHING_IGNORED),
 ) {
   const finder = yield* Effect.acquireRelease(createFinder(cwd, variant), (finder) =>
     Effect.try({
@@ -420,6 +577,34 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
 
   const hasIncompleteInitialScan = () => initialScanTimedOut && finder.isScanning();
 
+  // Goes up with each change the library may not have followed: files past its limit, and any
+  // change of the ignore rules but the first.
+  let missedChanges = 0;
+  let missedChangesScanned = 0;
+  let newFiles = 0;
+  const noteChanges = (events: ReadonlyArray<WatchEvent>) => {
+    for (const { kind, path } of events) {
+      if (kind === "created") newFiles++;
+      if (kind === "rescan" || IGNORE_FILE.test(path)) missedChanges++;
+    }
+    if (newFiles >= WORKSPACE_INDEX_NEW_FILES_PER_SCAN) missedChanges++;
+  };
+  let watching: boolean | undefined;
+  /**
+   * Refused until the library's own watcher is up, which can be a moment after the first scan.
+   * What changed in between is lost on it, so then a second scan is due.
+   */
+  const watch = Effect.suspend(() =>
+    watching
+      ? Effect.void
+      : Effect.try(() => {
+          const cameLate = watching === false;
+          watching = finder.watch(noteChanges).ok;
+          if (watching && cameLate) missedChanges++;
+        }).pipe(Effect.ignore),
+  );
+  yield* watch;
+
   const runSearch = Effect.fn("WorkspaceSearchIndex.runSearch")(function* <A>(
     query: string,
     pageSize: number,
@@ -448,9 +633,58 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     return result.value;
   });
 
-  const refresh: WorkspaceSearchIndex["Service"]["refresh"] = Effect.fn(
-    "WorkspaceSearchIndex.refresh",
-  )(function* () {
+  let lastIgnored: { readonly value: IgnoredPaths; readonly at: number } | undefined;
+  const currentIgnoredPaths = Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    if (lastIgnored === undefined || now - lastIgnored.at > IGNORED_PATHS_REUSE_MS)
+      lastIgnored = { value: yield* listIgnoredPaths, at: now };
+    return lastIgnored.value;
+  });
+
+  /** A search without the ignored paths. Takes a larger page while they crowd out the others. */
+  const runVisibleSearch = Effect.fnUntraced(function* <
+    Item,
+    R extends {
+      readonly items: Item[];
+      readonly scores: Score[];
+      readonly totalMatched: number;
+    },
+  >(
+    query: string,
+    pageSize: number,
+    wanted: number,
+    operation: "directorySearch" | "fileSearch" | "mixedSearch",
+    pathOf: (item: Item) => string,
+    execute: (query: string, pageSize: number) => Result<R>,
+  ) {
+    const ignored = yield* currentIgnoredPaths;
+    for (let size = pageSize; ; size = Math.min(size * 8, WORKSPACE_INDEX_PAGE_SIZE)) {
+      const result = yield* runSearch(query, size, operation, () =>
+        execute(`${ignored.filters}${query}`, size),
+      );
+      if (ignored.paths.size === 0) return result;
+      const kept = result.items.flatMap((item, index) =>
+        isAtOrBelow(ignored.paths, pathOf(item)) ? [] : [index],
+      );
+      if (
+        kept.length < wanted &&
+        result.items.length < result.totalMatched &&
+        size < WORKSPACE_INDEX_PAGE_SIZE
+      )
+        continue;
+      return {
+        ...result,
+        items: kept.map((index) => result.items[index]!),
+        scores: kept.flatMap((index) => result.scores[index] ?? []),
+        totalMatched: result.totalMatched - (result.items.length - kept.length),
+      };
+    }
+  });
+
+  const scanAgain = Effect.fn("WorkspaceSearchIndex.refresh")(function* () {
+    lastIgnored = undefined;
+    newFiles = 0;
+    const scanned = missedChanges;
     const result = yield* Effect.try({
       try: () => finder.scanFiles(),
       catch: (cause) =>
@@ -466,6 +700,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         reason: result.error,
       });
     }
+    missedChangesScanned = scanned;
     yield* waitForIndexReady(
       cwd,
       finder,
@@ -478,11 +713,55 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     );
   });
 
+  const refresh: WorkspaceSearchIndex["Service"]["refresh"] = () =>
+    scanAgain().pipe(Effect.catchTags({ WorkspaceSearchIndexScanTimedOut: () => Effect.void }));
+
+  const scope = yield* Effect.scope;
+  // A folder this large keeps the library's own following of changes, as each scan takes so long.
+  let tooLargeToScanAgain = initialScanTimedOut;
+  let takingIn: Deferred.Deferred<void> | undefined;
+  /** Runs before each read. */
+  const takeInMissedChanges = Effect.gen(function* () {
+    yield* watch;
+    if (takingIn === undefined) {
+      if (missedChanges === missedChangesScanned || tooLargeToScanAgain) return;
+      const answer = yield* Deferred.make<void>();
+      takingIn = answer;
+      yield* scanAgain().pipe(
+        Effect.catch((cause) => {
+          tooLargeToScanAgain = cause._tag === "WorkspaceSearchIndexScanTimedOut";
+          return Effect.logWarning("Failed to take missed changes into the search index", {
+            cwd,
+            cause,
+          });
+        }),
+        Effect.ensuring(
+          Effect.suspend(() => {
+            takingIn = undefined;
+            return Deferred.succeed(answer, undefined);
+          }),
+        ),
+        Effect.forkIn(scope),
+      );
+      yield* Effect.sleep(MISSED_CHANGES_WAIT).pipe(
+        Effect.andThen(Deferred.succeed(answer, undefined)),
+        Effect.forkIn(scope),
+      );
+    }
+    if (takingIn !== undefined) yield* Deferred.await(takingIn);
+  });
+
   const list: WorkspaceSearchIndex["Service"]["list"] = Effect.fn("WorkspaceSearchIndex.list")(
     function* () {
+      yield* takeInMissedChanges;
       const incompleteBeforeQuery = hasIncompleteInitialScan();
-      const result = yield* runSearch("", WORKSPACE_INDEX_PAGE_SIZE, "mixedSearch", () =>
-        finder.mixedSearch("", { pageSize: WORKSPACE_INDEX_PAGE_SIZE }),
+      const result = yield* runVisibleSearch(
+        "",
+        WORKSPACE_INDEX_PAGE_SIZE,
+        WORKSPACE_INDEX_PAGE_SIZE,
+        "mixedSearch",
+        ({ item }: MixedItem) => item.relativePath,
+        (text, size) => finder.mixedSearch(text, { pageSize: size }),
       );
       const mapped = mapMixedSearchResult(result, WORKSPACE_INDEX_MAX_ENTRIES);
       const sortedEntries = withDirectoryAncestors(mapped.entries).toSorted((left, right) =>
@@ -500,32 +779,64 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   const search: WorkspaceSearchIndex["Service"]["search"] = Effect.fn(
     "WorkspaceSearchIndex.search",
   )(function* (query, limit, kind, imageOnly) {
-    const pageSize = imageOnly ? WORKSPACE_INDEX_PAGE_SIZE : Math.max(1, limit + 1);
+    yield* takeInMissedChanges;
+    const ranked = query.length > 0 && !imageOnly && limit <= WORKSPACE_INDEX_SCORED_PAGE_SIZE;
+    const pageSize = ranked
+      ? WORKSPACE_INDEX_SCORED_PAGE_SIZE
+      : imageOnly
+        ? WORKSPACE_INDEX_PAGE_SIZE
+        : Math.max(1, limit + 1);
     const incompleteBeforeQuery = hasIncompleteInitialScan();
     if (kind === "file" || imageOnly) {
-      const result = yield* runSearch(query, pageSize, "fileSearch", () =>
-        finder.fileSearch(query, { pageSize }),
+      const result = yield* runVisibleSearch(
+        query,
+        pageSize,
+        limit + 1,
+        "fileSearch",
+        (item: FileItem) => item.relativePath,
+        (text, size) => finder.fileSearch(text, { pageSize: size }),
       );
-      const mapped = mapFileSearchResult(result, limit, imageOnly);
+      const mapped = mapFileSearchResult(
+        ranked ? shortestNameFirst(result, (item: FileItem) => item.relativePath) : result,
+        limit,
+        imageOnly,
+      );
       return { ...mapped, truncated: incompleteBeforeQuery || mapped.truncated };
     }
     if (kind === "directory") {
-      const result = yield* runSearch(query, pageSize, "directorySearch", () =>
-        finder.directorySearch(query, { pageSize }),
+      const result = yield* runVisibleSearch(
+        query,
+        pageSize,
+        limit + 1,
+        "directorySearch",
+        (item: DirItem) => item.relativePath,
+        (text, size) => finder.directorySearch(text, { pageSize: size }),
       );
-      const mapped = mapDirectorySearchResult(result, limit);
+      const mapped = mapDirectorySearchResult(
+        ranked ? shortestNameFirst(result, (item: DirItem) => item.relativePath) : result,
+        limit,
+      );
       return { ...mapped, truncated: incompleteBeforeQuery || mapped.truncated };
     }
-    const result = yield* runSearch(query, pageSize, "mixedSearch", () =>
-      finder.mixedSearch(query, { pageSize }),
+    const result = yield* runVisibleSearch(
+      query,
+      pageSize,
+      limit + 1,
+      "mixedSearch",
+      ({ item }: MixedItem) => item.relativePath,
+      (text, size) => finder.mixedSearch(text, { pageSize: size }),
     );
-    const mapped = mapMixedSearchResult(result, limit);
+    const mapped = mapMixedSearchResult(
+      ranked ? shortestNameFirst(result, ({ item }: MixedItem) => item.relativePath) : result,
+      limit,
+    );
     return { ...mapped, truncated: incompleteBeforeQuery || mapped.truncated };
   });
 
   const searchContents: WorkspaceSearchIndex["Service"]["searchContents"] = Effect.fn(
     "WorkspaceSearchIndex.searchContents",
   )(function* (input) {
+    yield* takeInMissedChanges;
     const { searchQuery, regexMode } = buildContentSearchQuery(input);
     const deadline = performance.now() + CONTENT_SEARCH_TIME_BUDGET_MS;
     // Grep cursors advance by file, so whole-word post-filtering needs enough
@@ -533,18 +844,25 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     const rawPageSize = input.wholeWord
       ? Math.max(input.limit, CONTENT_SEARCH_MAX_MATCHES_PER_FILE)
       : input.limit;
+    const maxMatchesPerFile = Math.min(CONTENT_SEARCH_MAX_MATCHES_PER_FILE, rawPageSize);
+    const matchesPerFile = new Map<string, number>();
+    let fileCutShort = false;
     const matches: Array<ProjectSearchContentsResult["matches"][number]> = [];
     let nextCursor: GrepCursor | null = null;
     let regexFallbackError: string | undefined;
+    const ignored = yield* currentIgnoredPaths;
+    // fff takes a query of one filter word alone for text. With others before it, it would filter.
+    const filters = isGrepFilterWord(/\S+/.exec(input.query)?.[0] ?? "") ? "" : ignored.filters;
 
     do {
       const remainingTimeBudgetMs = Math.max(1, Math.ceil(deadline - performance.now()));
       const result = yield* runSearch(input.query, input.limit, "grep", () =>
-        finder.grep(searchQuery, {
+        finder.grep(`${filters}${searchQuery}`, {
           mode: regexMode ? "regex" : "plain",
           smartCase: !input.caseSensitive && !regexMode,
           // A single dense file must not consume the whole result page.
-          maxMatchesPerFile: Math.min(CONTENT_SEARCH_MAX_MATCHES_PER_FILE, rawPageSize),
+          // One more than is shown tells whether there are more.
+          maxMatchesPerFile: maxMatchesPerFile + 1,
           pageSize: rawPageSize,
           cursor: nextCursor,
           timeBudgetMs: remainingTimeBudgetMs,
@@ -552,10 +870,17 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       );
 
       for (const match of result.items) {
+        if (isAtOrBelow(ignored.paths, match.relativePath)) continue;
+        const inFile = (matchesPerFile.get(match.relativePath) ?? 0) + 1;
+        matchesPerFile.set(match.relativePath, inFile);
+        if (inFile > maxMatchesPerFile) {
+          fileCutShort = true;
+          continue;
+        }
         const matchRanges = mapContentMatchRanges(match.lineContent, match.matchRanges).filter(
           (range) => !input.wholeWord || isWholeWordRange(match.lineContent, range),
         );
-        if (matchRanges.length === 0) continue;
+        if (matchRanges.length === 0 || isUnlisted(match.relativePath)) continue;
         matches.push({
           path: toPosixPath(match.relativePath),
           lineNumber: match.lineNumber,
@@ -569,7 +894,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
 
     return {
       matches: matches.slice(0, input.limit),
-      truncated: matches.length > input.limit || nextCursor !== null,
+      truncated: matches.length > input.limit || fileCutShort || nextCursor !== null,
       ...(regexFallbackError !== undefined ? { regexFallbackError } : {}),
     };
   });
@@ -583,20 +908,22 @@ export type WorkspaceSearchIndexVariant = (typeof WORKSPACE_SEARCH_INDEX_VARIANT
 /**
  * Composite LayerMap key so the lightweight path index and the on-demand
  * content-search index of the same workspace are separate resources with
- * independent lifecycles. "\n" cannot appear in a filesystem path.
+ * independent lifecycles. `folder` tells the folder now at `cwd` from one that
+ * was there before: an index keeps watching the folder it was made for. Only
+ * `cwd` can hold a "\n".
  */
-export const workspaceSearchIndexKey = (cwd: string, variant: WorkspaceSearchIndexVariant) =>
-  `${variant}\n${cwd}`;
+export const workspaceSearchIndexKey = (
+  cwd: string,
+  folder: string,
+  variant: WorkspaceSearchIndexVariant,
+) => `${variant}\n${folder}\n${cwd}`;
 
 function parseWorkspaceSearchIndexKey(key: string): {
   readonly cwd: string;
   readonly variant: WorkspaceSearchIndexVariant;
 } {
-  const separatorIndex = key.indexOf("\n");
-  return {
-    variant: key.slice(0, separatorIndex) as WorkspaceSearchIndexVariant,
-    cwd: key.slice(separatorIndex + 1),
-  };
+  const [variant, folder] = key.split("\n", 2) as [WorkspaceSearchIndexVariant, string];
+  return { variant, cwd: key.slice(variant.length + folder.length + 2) };
 }
 
 /**
@@ -609,7 +936,18 @@ function parseWorkspaceSearchIndexKey(key: string): {
  */
 export const layer = (key: string) => {
   const { cwd, variant } = parseWorkspaceSearchIndexKey(key);
-  return Layer.effect(WorkspaceSearchIndex, make(cwd, variant));
+  return Layer.effect(
+    WorkspaceSearchIndex,
+    Effect.flatMap(VcsProcess.VcsProcess, (vcsProcess) =>
+      make(
+        cwd,
+        variant,
+        listPathsIgnoredFromAbove(cwd).pipe(
+          Effect.provideService(VcsProcess.VcsProcess, vcsProcess),
+        ),
+      ),
+    ),
+  );
 };
 
 export class WorkspaceSearchIndexMap extends LayerMap.Service<WorkspaceSearchIndexMap>()(

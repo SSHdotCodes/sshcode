@@ -21,6 +21,20 @@ vi.mock("node:fs/promises", async (original) => {
   return { ...fs, statfs: disk.preview };
 });
 
+// Leaves the folder SQLite had for temporary files during VACUUM beside the database.
+const noteVacuumFolder = `{
+  const { DatabaseSync } = require("node:sqlite");
+  const exec = DatabaseSync.prototype.exec;
+  DatabaseSync.prototype.exec = function (sql) {
+    if (sql === "VACUUM") {
+      const row = this.prepare("PRAGMA temp_store_directory").get();
+      const { filename } = require("node:worker_threads").workerData;
+      require("node:fs").writeFileSync(filename + ".vacuum-folder", row?.temp_store_directory ?? "");
+    }
+    return exec.call(this, sql);
+  };
+}`;
+
 // Vitest's fs mock cannot reach the VACUUM worker. Install its independent disk
 // reading in the worker itself, leaving SQLite and both capacity checks intact.
 vi.mock("node:worker_threads", async (original) => {
@@ -28,7 +42,8 @@ vi.mock("node:worker_threads", async (original) => {
   class Worker extends threads.Worker {
     constructor(...[source, options]: ConstructorParameters<typeof threads.Worker>) {
       if (options?.eval && typeof source === "string") {
-        source = `require("node:fs").statfsSync = () => (${JSON.stringify(disk.worker())});\n${source}`;
+        source = `require("node:fs").statfsSync = () => (${JSON.stringify(disk.worker())});
+          ${noteVacuumFolder}\n${source}`;
       }
       super(source, options);
     }
@@ -64,6 +79,22 @@ it.live.each([false, true])(
         expect(yield* sql`PRAGMA integrity_check`).toEqual([{ integrity_check: "ok" }]);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: `${directory}/test.sqlite` })));
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.live("copies the database on the disk whose free space was checked", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "storage-db-owner's-" });
+    const filename = `${directory}/test.sqlite`;
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE history (body TEXT)`;
+      yield* reclaimDatabaseSpace;
+      expect(yield* fs.readFileString(`${filename}.vacuum-folder`)).toBe(directory);
+      // Everything else in the server keeps the system's folder.
+      expect(yield* sql`PRAGMA temp_store_directory`).toEqual([]);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
 it.live("refuses VACUUM with insufficient disk space before changing the database", () =>

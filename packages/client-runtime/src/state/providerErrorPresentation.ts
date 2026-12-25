@@ -51,5 +51,5 @@ export function providerFailureLabel(
 ): string {
   if (item.failure.class !== "usage_limit") return providerErrorPresentation(item).label;
   const limit = item.failure.summary ?? item.failure.message;
-  return resetTime ? `${limit} Retry after ${resetTime}.` : limit;
+  return resetTime ? `${limit} Try again after ${resetTime}.` : limit;
 }

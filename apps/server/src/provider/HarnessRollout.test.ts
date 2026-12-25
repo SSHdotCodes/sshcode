@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import { it, expect, vi } from "vite-plus/test";
 import * as DateTime from "effect/DateTime";
 import {
+  HarnessTimeoutError,
   HarnessUpdateDeferredError,
   installRelease,
   undoUpdate,
@@ -19,14 +20,17 @@ import type { ProviderInstallation } from "@t3tools/provider-core/server/mainten
 const versionOne = "2.0.0",
   versionTwo = "2.0.1";
 const signal = () => AbortSignal.timeout(12000);
-function mockHarness(version: string) {
+const chat = '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"one"}}';
+function mockHarness(version: string, opened = chat) {
   return `#!/bin/sh
 if [ "$1" = --version ];then echo ${version};exit;fi
 if [ "$1" = wait ];then echo ready;read -r _;echo ${version};exit;fi
-read -r msg
+while read -r msg;do
 case "$msg" in
  *initialize*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}';;
+ *session/new*) echo '${opened}';;
 esac
+done
 `;
 }
 async function installed(
@@ -169,19 +173,211 @@ it.runIf(NodePath.sep === "/")(
   "recovers an interrupted activation and refuses to replace an external edit",
   async () => {
     await installed(async (inst) => {
+      const broken: ProviderInstallation = {
+        ...inst,
+        check: async (file, version, abort) => {
+          if (version === versionTwo) throw new Error("does not start");
+          await inst.check(file, version, abort);
+        },
+      };
       const first = await installRelease(inst, versionOne, versionTwo, unexpected, signal());
       expect(first.phase).toBe("updated");
       const file = NodePath.join(inst.root, "demo.json");
       await NodeFSP.writeFile(file, JSON.stringify({ ...first, phase: "checking" }));
-      expect((await recoverUpdate(inst))?.phase).toBe("restored");
+      expect((await recoverUpdate(broken))?.phase).toBe("restored");
       // The original link is back but power failed before the receipt was saved.
       await NodeFSP.writeFile(file, JSON.stringify({ ...first, phase: "checking" }));
-      expect((await recoverUpdate(inst))?.phase).toBe("restored");
+      expect((await recoverUpdate(broken))?.phase).toBe("restored");
       const second = await installRelease(inst, versionOne, versionTwo, unexpected, signal());
       await NodeFSP.unlink(inst.entry);
       await NodeFSP.symlink("owner", inst.entry);
       await expect(undoUpdate(inst, second.id)).rejects.toThrow();
       expect(await NodeFSP.readlink(inst.entry)).toBe("owner");
+    });
+  },
+);
+
+it.runIf(NodePath.sep === "/")(
+  "settles an update that could be neither kept nor put back once the program works again",
+  async () => {
+    await installed(async (inst) => {
+      const old = await NodeFSP.readlink(inst.entry);
+      // Too busy for the new version's check and then for the old one's.
+      const busy: ProviderInstallation = {
+        ...inst,
+        check: async (file, version, abort) => {
+          if (file === inst.entry) throw new HarnessTimeoutError();
+          await inst.check(file, version, abort);
+        },
+      };
+      const stuck = await installRelease(busy, versionOne, versionTwo, unexpected, signal());
+      expect(stuck.phase).toBe("blocked");
+      // Still too busy: it stays as it is.
+      expect(await recoverUpdate(busy)).toEqual(stuck);
+      const settled = await recoverUpdate(inst);
+      expect(settled).toMatchObject({ phase: "failed", retryFetch: true, from: versionOne });
+      expect(await NodeFSP.readlink(inst.entry)).toBe(old);
+      const at = DateTime.makeUnsafe(settled!.at).epochMilliseconds;
+      expect(skipRelease(settled, versionTwo, at + 30 * 60_000)).toBe(false);
+      expect((await installRelease(inst, versionOne, versionTwo, unexpected, signal())).phase).toBe(
+        "updated",
+      );
+    });
+  },
+);
+
+for (const phase of ["checking", "blocked"] as const) {
+  it.runIf(NodePath.sep === "/")(
+    `forgets a ${phase} update once somebody installed the program anew`,
+    async () => {
+      await installed(async (inst) => {
+        const done = await installRelease(inst, versionOne, versionTwo, unexpected, signal());
+        const record = NodePath.join(inst.root, "demo.json");
+        await NodeFSP.writeFile(record, JSON.stringify({ ...done, phase }));
+        const own = NodePath.join(NodePath.dirname(inst.entry), "own");
+        await NodeFSP.writeFile(own, mockHarness("2.0.2"), { mode: 0o700 });
+        await NodeFSP.unlink(inst.entry);
+        await NodeFSP.symlink("own", inst.entry);
+        expect(await recoverUpdate(inst)).toBeUndefined();
+        expect(await lastUpdate(inst)).toBeUndefined();
+        expect(await NodeFSP.readlink(inst.entry)).toBe("own");
+        const next = await installRelease(inst, "2.0.2", "2.0.3", unexpected, signal());
+        expect(next.phase).toBe("updated");
+      });
+    },
+  );
+}
+
+it.runIf(NodePath.sep === "/")(
+  "holds nothing against a release that was cut off before its switch, or by a full disk",
+  async () => {
+    await installed(async (inst) => {
+      // A regular file, so its kept copy is the same file and can stand in for the one never replaced.
+      await NodeFSP.rename(NodePath.join(NodePath.dirname(inst.entry), "old"), inst.entry);
+      const done = await installRelease(inst, versionOne, versionTwo, unexpected, signal());
+      const kept = NodePath.join(inst.root, done.id + ".previous");
+      const again = NodePath.join(inst.root, "again");
+      await NodeFSP.link(kept, again);
+      await NodeFSP.rename(again, inst.entry);
+      const record = NodePath.join(inst.root, "demo.json");
+      await NodeFSP.writeFile(record, JSON.stringify({ ...done, phase: "checking" }));
+      const cut = await recoverUpdate(inst);
+      expect(cut?.phase).toBe("failed");
+      expect(skipRelease(cut, versionTwo, DateTime.toEpochMillis(DateTime.nowUnsafe()))).toBe(true);
+      const at = DateTime.makeUnsafe(cut!.at).epochMilliseconds;
+      expect(skipRelease(cut, versionTwo, at + 30 * 60_000)).toBe(false);
+
+      // The release is on and works, but its last note no longer fits.
+      const full: ProviderInstallation = {
+        ...inst,
+        restorePreferences: async () => {
+          await NodeFSP.chmod(inst.root, 0o500);
+        },
+      };
+      try {
+        await expect(
+          installRelease(full, versionOne, versionTwo, unexpected, signal()),
+        ).rejects.toThrow();
+      } finally {
+        await NodeFSP.chmod(inst.root, 0o700);
+      }
+      await inst.check(inst.entry, versionTwo, signal());
+      expect((await recoverUpdate(inst))?.phase).toBe("updated");
+    });
+  },
+);
+
+it.runIf(NodePath.sep === "/")(
+  "a server stopped while a release is fetched ends it without a trace, and starts it again",
+  async () => {
+    await installed(async (inst) => {
+      const stop = new AbortController();
+      const began = Promise.withResolvers<string>();
+      const endless: ProviderInstallation = {
+        ...inst,
+        stage: async (folder, _to, abort) => {
+          await NodeFSP.writeFile(NodePath.join(folder, "half"), "x");
+          began.resolve(folder);
+          return await new Promise<string>((_resolve, reject) =>
+            abort.addEventListener("abort", () => reject(new Error("python3 was stopped"))),
+          );
+        },
+      };
+      const install = installRelease(
+        endless,
+        versionOne,
+        versionTwo,
+        unexpected,
+        signal(),
+        stop.signal,
+      );
+      await began.promise;
+      stop.abort();
+      await expect(install).rejects.toBeInstanceOf(HarnessUpdateDeferredError);
+      expect(await lastUpdate(inst)).toBeUndefined();
+      expect(await NodeFSP.readdir(inst.root)).toEqual([]);
+      expect(await NodeFSP.readlink(inst.entry)).toBe("old");
+      const again = await installRelease(inst, versionOne, versionTwo, unexpected, signal());
+      expect(again.phase).toBe("updated");
+    });
+  },
+);
+
+it.runIf(NodePath.sep === "/")(
+  "a server stopped while a release that was switched on is checked keeps it, once its check passes",
+  async () => {
+    await installed(async (inst) => {
+      const stop = new AbortController();
+      const cut = (version: string): ProviderInstallation => ({
+        ...inst,
+        check: async (file, checked, abort) => {
+          if (file !== inst.entry || checked !== version) return inst.check(file, checked, abort);
+          stop.abort();
+          abort.throwIfAborted();
+        },
+      });
+      await expect(
+        installRelease(cut(versionTwo), versionOne, versionTwo, unexpected, signal(), stop.signal),
+      ).rejects.toBeInstanceOf(HarnessUpdateDeferredError);
+      expect((await lastUpdate(inst))?.phase).toBe("checking");
+      // A second stop during the next start's check changes nothing either.
+      await expect(recoverUpdate(cut(versionTwo), stop.signal)).rejects.toThrow();
+      const kept = await recoverUpdate(inst);
+      expect(kept).toMatchObject({ phase: "updated", from: versionOne, to: versionTwo });
+      await inst.check(inst.entry, versionTwo, signal());
+
+      // An Undo that was cut stays an Undo.
+      await expect(undoUpdate(cut(versionOne), kept!.id, stop.signal)).rejects.toThrow();
+      expect((await recoverUpdate(inst))?.phase).toBe("undone");
+      await inst.check(inst.entry, versionOne, signal());
+      expect(skipRelease(await lastUpdate(inst), versionTwo)).toBe(true);
+    });
+  },
+);
+
+it.runIf(NodePath.sep === "/")(
+  "a server stopped during a non-staged download keeps the backup so recovery retries the release",
+  async () => {
+    await installed(async (inst) => {
+      const { stage: _stage, ...direct } = inst;
+      const stop = new AbortController();
+      await expect(
+        installRelease(
+          direct,
+          versionOne,
+          versionTwo,
+          async () => {
+            stop.abort();
+            throw new Error("download aborted");
+          },
+          signal(),
+          stop.signal,
+        ),
+      ).rejects.toBeInstanceOf(HarnessUpdateDeferredError);
+      const recovered = await recoverUpdate(direct);
+      expect(recovered).toMatchObject({ phase: "failed", retryFetch: true });
+      const at = DateTime.makeUnsafe(recovered!.at).epochMilliseconds;
+      expect(skipRelease(recovered, versionTwo, at + 30 * 60_000)).toBe(false);
     });
   },
 );
@@ -200,7 +396,7 @@ it.runIf(NodePath.sep === "/")("keeps a regular launcher's inode intact for undo
 });
 
 it.runIf(NodePath.sep === "/")(
-  "retries a failed download only once, never in the same pass",
+  "retries a failed download after half an hour, then once a day, never in the same pass",
   async () => {
     await installed(async (inst) => {
       const download = {
@@ -216,7 +412,128 @@ it.runIf(NodePath.sep === "/")(
       expect(skipRelease(first, versionTwo, at + 30 * 60_000)).toBe(false);
       const second = await installRelease(download, versionOne, versionTwo, unexpected, signal());
       expect(skipRelease(second, versionTwo, at + 60 * 60_000)).toBe(true);
+      expect(skipRelease(second, versionTwo, at + 25 * 60 * 60_000)).toBe(false);
+      await installRelease(download, versionOne, versionTwo, unexpected, signal());
+      const third = await lastUpdate(download);
+      expect(skipRelease(third, versionTwo, at + 60 * 60_000)).toBe(true);
+      expect(skipRelease(third, versionTwo, at + 25 * 60 * 60_000)).toBe(false);
+      // The next release doesn't wait for that.
+      expect(skipRelease(third, "2.0.2", at)).toBe(false);
       await inst.check(inst.entry, versionOne, signal());
+    });
+  },
+);
+
+it.runIf(NodePath.sep === "/")(
+  "tries a release again that only ran out of time, and not one that failed its check",
+  async () => {
+    await installed(async (inst) => {
+      const old = await NodeFSP.readlink(inst.entry);
+      // Runs, but gives no answer before the time is over.
+      const silent: ProviderInstallation = {
+        ...inst,
+        stage: async (folder) => {
+          const file = NodePath.join(folder, "tool");
+          await NodeFSP.writeFile(file, "#!/bin/sh\nread -r _\nexec sleep 60\n", { mode: 0o700 });
+          return file;
+        },
+        check: (file, _version, abort) =>
+          verifyStartup("devin", file, AbortSignal.any([abort, AbortSignal.timeout(300)])),
+      };
+      const slow = await installRelease(silent, versionOne, versionTwo, unexpected, signal());
+      expect(slow.phase).toBe("failed");
+      expect(slow.reason).toContain("took too long");
+      const at = DateTime.makeUnsafe(slow.at).epochMilliseconds;
+      expect(skipRelease(slow, versionTwo, at + 30 * 60_000)).toBe(false);
+      expect(await NodeFSP.readlink(inst.entry)).toBe(old);
+
+      const broken: ProviderInstallation = {
+        ...inst,
+        check: () => verifyStartup("devin", "/usr/bin/false", signal()),
+      };
+      const refused = await installRelease(broken, versionOne, versionTwo, unexpected, signal());
+      expect(refused.phase).toBe("failed");
+      expect(skipRelease(refused, versionTwo, at + 25 * 60 * 60_000)).toBe(true);
+    });
+  },
+);
+
+it.runIf(NodePath.sep === "/")(
+  "retries a release whose post-swap check ran out of time after restoring the previous build",
+  async () => {
+    await installed(async (inst) => {
+      const old = await NodeFSP.readlink(inst.entry);
+      const slowAfterSwap: ProviderInstallation = {
+        ...inst,
+        check: async (file, version, abort) => {
+          if (file === inst.entry && version === versionTwo) {
+            throw new HarnessTimeoutError();
+          }
+          return inst.check(file, version, abort);
+        },
+      };
+      const first = await installRelease(
+        slowAfterSwap,
+        versionOne,
+        versionTwo,
+        unexpected,
+        signal(),
+      );
+      expect(first).toMatchObject({ phase: "failed", retryFetch: true });
+      expect(first.reason).toContain("took too long");
+      expect(await NodeFSP.readlink(inst.entry)).toBe(old);
+      const at = DateTime.makeUnsafe(first.at).epochMilliseconds;
+      expect(skipRelease(first, versionTwo, at)).toBe(true);
+      expect(skipRelease(first, versionTwo, at + 30 * 60_000)).toBe(false);
+      // A second timeout backs off to once a day.
+      const second = await installRelease(
+        slowAfterSwap,
+        versionOne,
+        versionTwo,
+        unexpected,
+        signal(),
+      );
+      expect(second).toMatchObject({ phase: "failed", retryFetch: true, again: true });
+      expect(skipRelease(second, versionTwo, at + 60 * 60_000)).toBe(true);
+      expect(skipRelease(second, versionTwo, at + 25 * 60 * 60_000)).toBe(false);
+    });
+  },
+);
+
+it.runIf(NodePath.sep === "/")(
+  "refuses a release that starts but can't open a chat, and takes one that only needs a sign-in",
+  async () => {
+    await installed(async (inst) => {
+      const answers = (error: object): ProviderInstallation => ({
+        ...inst,
+        stage: async (folder, to) => {
+          const file = NodePath.join(folder, "tool");
+          const opened = JSON.stringify({ jsonrpc: "2.0", id: 2, error });
+          await NodeFSP.writeFile(file, mockHarness(to, opened), { mode: 0o700 });
+          return file;
+        },
+      });
+      const old = await NodeFSP.readlink(inst.entry);
+      // What MiniMax answers when its database module is missing.
+      const half = answers({
+        code: -32603,
+        message: "Internal error",
+        data: { details: "Could not locate the bindings file." },
+      });
+      const refused = await installRelease(half, versionOne, versionTwo, unexpected, signal());
+      expect(refused.phase).toBe("failed");
+      expect(refused.reason).toBe("It can't open a chat: Could not locate the bindings file.");
+      expect(await NodeFSP.readlink(inst.entry)).toBe(old);
+
+      for (const [index, error] of [
+        { code: -32000, message: "log in to Muse before opening a session" },
+        { code: -32603, message: "Internal error", data: "Please sign in first" },
+      ].entries()) {
+        const next = "2.0." + (index + 2);
+        const from = index === 0 ? versionOne : "2.0.2";
+        const done = await installRelease(answers(error), from, next, unexpected, signal());
+        expect(done.phase).toBe("updated");
+      }
     });
   },
 );

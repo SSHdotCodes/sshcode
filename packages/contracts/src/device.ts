@@ -369,7 +369,7 @@ export class DeviceHostUnavailableError extends Schema.TaggedError<DeviceHostUna
   },
 ) {
   override get message(): string {
-    return `Device host ${this.hostId} is unavailable: ${this.reason}`;
+    return `The computer for this device is not available: ${this.reason}`;
   }
 }
 
@@ -382,7 +382,7 @@ export class DevicePlatformUnavailableError extends Schema.TaggedError<DevicePla
   },
 ) {
   override get message(): string {
-    return `${this.platform} devices are unavailable on host ${this.hostId}: ${this.reason}`;
+    return `${this.platform === "ios" ? "iOS" : "Android"} devices are not available on this computer: ${this.reason}`;
   }
 }
 
@@ -394,7 +394,7 @@ export class DeviceNotFoundError extends Schema.TaggedError<DeviceNotFoundError>
   },
 ) {
   override get message(): string {
-    return `Device ${this.deviceId} was not found on host ${this.hostId}.`;
+    return "This device is no longer there. Refresh the list.";
   }
 }
 
@@ -406,12 +406,11 @@ export class DeviceBootError extends Schema.TaggedError<DeviceBootError>()("Devi
 }) {
   override get message(): string {
     const explanation = {
-      disk_space: "There is not enough free disk space on the environment server.",
-      timeout: "The device did not become ready in time.",
-      launch_failed:
-        "The simulator or emulator could not start. Check its configuration on the environment server.",
+      disk_space: "There is not enough free disk space on that computer.",
+      timeout: "It was not ready in time.",
+      launch_failed: "Check its setup on that computer.",
     }[this.reason];
-    return `Device ${this.deviceId} failed to boot: ${explanation}`;
+    return `The device did not start. ${explanation}`;
   }
 }
 
@@ -432,13 +431,13 @@ export class DeviceOperationError extends Schema.TaggedError<DeviceOperationErro
 ) {
   override get message(): string {
     const explanation = {
-      command_failed: `The device command failed${this.exitCode === undefined ? "" : ` (exit code ${this.exitCode})`}.`,
-      request_failed: "Could not communicate with device support. Try refreshing devices.",
-      invalid_payload: "The device request could not be encoded.",
-      settings_failed: "Could not read or save device settings.",
-      hub_rejected: "The device hub could not complete the request.",
+      command_failed: `The device did not do this${this.exitCode === undefined ? "" : ` (error ${this.exitCode})`}. Try again.`,
+      request_failed: "The devices did not answer. Refresh the list, then try again.",
+      invalid_payload: "The device cannot take this input.",
+      settings_failed: "The device settings could not be read or saved. Try again.",
+      hub_rejected: "The device did not do this. Refresh the list, then try again.",
     }[this.reason];
-    return `Device ${this.operation} failed: ${explanation}`;
+    return explanation;
   }
 }
 
@@ -452,8 +451,8 @@ export class DeviceActionUnavailableError extends Schema.TaggedError<DeviceActio
 ) {
   override get message(): string {
     return this.reason === "helper_missing"
-      ? `Device ${this.operation} requires a helper missing from this install. Set up device support again.`
-      : `Device ${this.operation} is not supported on ${this.platform}.`;
+      ? "A part of device support is missing for this. Set up device support again in Settings."
+      : `${this.platform === "ios" ? "iOS" : "Android"} devices cannot do this.`;
   }
 }
 

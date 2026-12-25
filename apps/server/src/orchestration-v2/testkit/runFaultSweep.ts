@@ -25,6 +25,9 @@ import { faultScenarios } from "./faultScenarios.ts";
 import { actedScenarios, raceActions, raceScenarios } from "./raceScenarios.ts";
 import { type StorageFault, storageFaults } from "./SqliteFaultTap.ts";
 
+// The servers under test listen for these themselves and would keep a stopped run going.
+for (const signal of ["SIGINT", "SIGTERM"] as const)
+  process.prependListener(signal, () => process.exit(1));
 const [fault = "kill", only = "all", shard = "0/1", commit] = process.argv.slice(2);
 const [part = 0, parts = 1] = shard.split("/").map(Number);
 const pick = (index: number) =>

@@ -400,8 +400,15 @@ export const layer = McpToolAccess.toLayer(
             };
           }
           const commandId = yield* newCommandId();
+          const { defaultModelSelection, ...project } = input;
+          const projectId = ProjectId.make(commandId);
+          const created = yield* projects
+            .create({ ...project, workspaceRoot, commandId, projectId })
+            .pipe(Effect.mapError(projectFailure));
+          if (defaultModelSelection == null) return created;
+          // Creating a project records no model, as apps send one nobody chose. An agent chose this.
           return yield* projects
-            .create({ ...input, workspaceRoot, commandId, projectId: ProjectId.make(commandId) })
+            .update({ projectId, defaultModelSelection, commandId: yield* newCommandId() })
             .pipe(Effect.mapError(projectFailure));
         }),
       ),

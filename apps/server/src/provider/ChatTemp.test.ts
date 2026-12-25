@@ -129,6 +129,42 @@ describe("chat temp directories", () => {
     }),
   );
 
+  it.effect("closes folders others could read, and takes no needless step for the rest", () =>
+    Effect.gen(function* () {
+      const { service, root } = yield* fixture();
+      const directory = NodePath.join(root, ChatTemp.chatTempName("open"));
+      const mode = (path: string) => NodeFS.statSync(path).mode & 0o777;
+      NodeFS.mkdirSync(directory, { recursive: true });
+      for (const path of [root, directory]) NodeFS.chmodSync(path, 0o755);
+      yield* service.environment(input("open"));
+      expect([mode(root), mode(directory)]).toEqual([0o700, 0o700]);
+
+      const steps: Array<string> = [];
+      const names = ["lstat", "mkdir", "chmod"] as const;
+      const originals = names.map((name) => [name, NodeFS.promises[name]] as const);
+      const put = (next: ReadonlyArray<readonly [string, unknown]>) =>
+        Effect.sync(() => {
+          Object.assign(NodeFS.promises, Object.fromEntries(next));
+          NodeModule.syncBuiltinESMExports();
+        });
+      yield* Effect.acquireRelease(
+        put(
+          originals.map(([name, original]) => [
+            name,
+            (path: string, ...rest: ReadonlyArray<never>) => {
+              steps.push(`${name} ${path === root ? "root" : NodePath.basename(path)}`);
+              return Reflect.apply(original, undefined, [path, ...rest]);
+            },
+          ]),
+        ),
+        () => put(originals),
+      );
+      const fresh = yield* service.environment(input("fresh"));
+      expect(steps).toEqual(["lstat root", `mkdir ${ChatTemp.chatTempName("fresh")}`]);
+      expect(mode(fresh.TMPDIR!)).toBe(0o700);
+    }),
+  );
+
   it.effect("prepares one chat's folder while another chat's is still being made", () =>
     Effect.gen(function* () {
       const { service, root } = yield* fixture();

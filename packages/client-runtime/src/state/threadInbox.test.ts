@@ -155,7 +155,14 @@ describe("failureNeedsYou", () => {
   const soon = at("2026-06-01T13:00:00.000Z");
 
   it("asks until the chat is opened after the failure", () => {
-    expect(failureNeedsYou(failed({ lastVisitedAt: "2026-06-01T11:00:00.000Z" }), soon)).toBe(true);
+    const failure = failed({ lastVisitedAt: "2026-06-01T11:00:00.000Z" });
+    expect(failureNeedsYou(failure, soon)).toBe(true);
+    // The next try starts by itself.
+    const retrying = {
+      ...failure,
+      runtime: { ...failure.runtime!, retryAt: "2026-06-01T12:00:05.000Z" },
+    };
+    expect(failureNeedsYou(retrying, soon)).toBe(false);
     expect(failureNeedsYou(failed({ lastVisitedAt: "2026-06-01T12:00:01.000Z" }), soon)).toBe(
       false,
     );

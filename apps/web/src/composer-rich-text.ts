@@ -28,6 +28,12 @@ export const RICH_TEXT_DELIMITERS: Record<RichTextMark, string> = {
 const WORD_CHARACTER_BEFORE = /[\p{L}\p{M}\p{N}_]$/u;
 const WORD_CHARACTER_AFTER = /^[\p{L}\p{M}\p{N}_]/u;
 
+/** After `***`: a `**` that can only close, or one with a lone marker after it for the italic. */
+const BOLD_ENDS_FIRST = {
+  "*": /^[^*]*[^\s*]\*\*(?:\s|[^*]+\*(?!\*))/,
+  _: /^[^_]*[^\s_]__(?:\s|[^_]+_(?!_))/,
+};
+
 function pushSpan(spans: RichTextSpan[], text: string, marks: RichTextMark[]): void {
   if (!text) return;
   const last = spans[spans.length - 1];
@@ -86,6 +92,8 @@ export function parseInlineMarkdown(text: string): RichTextSpan[] {
     const wordBefore = WORD_CHARACTER_BEFORE.test(text.slice(Math.max(0, index - 2), index));
     const canClose = before !== "" && !/\s/.test(before) && (char !== "_" || !wordAfter);
     const canOpen = after !== "" && !/\s/.test(after) && (char !== "_" || !wordBefore);
+    // Styles on everything that the last marker of this run closed.
+    let ended: RichTextMark[] = [];
     while (index < end) {
       const top = stack.at(-1);
       // Inside italic, a double marker opens bold before closing the single
@@ -100,18 +108,42 @@ export function parseInlineMarkdown(text: string): RichTextSpan[] {
         !opensNestedBold &&
         canClose &&
         top &&
+        // Four markers in a row (`sk-ab****yz`) hold nothing to style and stay as typed.
+        top.spans.length > 0 &&
         text.startsWith(top.delimiter, index) &&
         index + top.delimiter.length <= end
       ) {
+        const { length } = top.delimiter;
+        const rest = end - index - length;
+        const under = stack.at(-2)?.delimiter;
+        const closesNext =
+          under !== undefined && rest >= under.length && text.startsWith(under, index);
+        // The same inside a mark (`**sk-ab****yz**`): closing it to open it again changes nothing.
+        if (canOpen && !closesNext && (length === 2 ? rest >= 2 : rest === 1)) {
+          pushSpan(current(), text.slice(index, index + 2 * length), []);
+          index += 2 * length;
+          continue;
+        }
         stack.pop();
         for (const span of top.spans) pushSpan(current(), span.text, [top.mark, ...span.marks]);
-        index += top.delimiter.length;
+        index += length;
+        ended = [
+          top.mark,
+          ...top.spans[0]!.marks.filter((mark) =>
+            top.spans.every((span) => span.marks.includes(mark)),
+          ),
+        ];
       } else if (canOpen && (char !== "~" || end - index >= 2)) {
-        const length = char === "~" || end - index >= 2 ? 2 : 1;
+        // Of `***`, the style that ends first is the inner one: `***a** b*` is bold in italic.
+        const boldEndsFirst =
+          end - index === 3 && BOLD_ENDS_FIRST[char === "*" ? "*" : "_"].test(text.slice(end));
+        const length = char === "~" || (end - index >= 2 && !boldEndsFirst) ? 2 : 1;
         const mark = char === "~" ? "strike" : length === 2 ? "bold" : "italic";
         // A mark cannot nest inside itself, including alternate delimiters.
         // This bounds the stack to the supported styles for arbitrary input.
-        if (stack.some((frame) => frame.mark === mark)) {
+        // Nor does one run end a style and start it again, as in `****-****-1`:
+        // the two parts would become one, and the markers between them be lost.
+        if (ended.includes(mark) || stack.some((frame) => frame.mark === mark)) {
           pushSpan(current(), text.slice(index, end), []);
           index = end;
           continue;

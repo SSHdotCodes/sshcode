@@ -402,7 +402,7 @@ it.live.each(unavailableCases)(
             failure.failure.message,
             {
               limited: "Usage limit",
-              disabled: "disabled for project",
+              disabled: "turned off for this project",
               "signed-out": "signed out",
             }[scenario],
           );

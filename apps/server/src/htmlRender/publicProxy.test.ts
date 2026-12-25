@@ -100,6 +100,17 @@ const domainTarget = (host: string, port: number) => {
 };
 
 describe("publicProxy", () => {
+  it.effect("refuses a name with a null byte instead of ending the server", () =>
+    Effect.gen(function* () {
+      const { code, socket } = yield* connectThrough(
+        yield* publicProxy,
+        domainTarget("example\0.com", 80),
+      );
+      expect(code).toBe(2);
+      socket.destroy();
+    }),
+  );
+
   it.effect("refuses loopback and private targets, by address or by name", () =>
     Effect.gen(function* () {
       const port = yield* publicProxy;

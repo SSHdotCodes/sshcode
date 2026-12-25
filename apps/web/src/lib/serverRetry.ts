@@ -6,9 +6,14 @@
 
 let unreachableSince: number | null = null;
 
+// How Chrome, Safari and Firefox word a request that got no answer. Any other TypeError is a
+// mistake in the app, which no later try fixes.
+const NO_ANSWER =
+  /failed to fetch|load failed|networkerror|dynamically imported module|importing a module script/i;
+
 /** Errors a later try can fix: the request reached no server, or not one that answered. */
 export function isServerUnreachableError(error: unknown): boolean {
-  if (error instanceof TypeError) return true;
+  if (error instanceof TypeError) return NO_ANSWER.test(error.message);
   return (
     typeof error === "object" &&
     error !== null &&

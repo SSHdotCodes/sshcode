@@ -201,7 +201,7 @@ export const checkAntigravityRelease = Effect.fn("checkAntigravityRelease")(func
         release.args[1] !== "--process-per-session"
       )
         return refuse(
-          `The ACP registry's Antigravity ${agent.version} is not Google's CLI build for this platform with a SHA-256. The current runtime is unchanged.`,
+          `The ACP registry's Antigravity ${agent.version} could not be checked as Google's own program for this computer (no matching SHA-256). The installed version stays.`,
         );
       // Google's updater must name this exact version and URL; its SHA-512 is checked too.
       const manifest = yield* read(
@@ -216,7 +216,7 @@ export const checkAntigravityRelease = Effect.fn("checkAntigravityRelease")(func
       if (vendor.version !== agent.version) return null;
       if (vendor.url !== release.archive || !/^[a-f0-9]{128}$/.test(vendor.sha512))
         return refuse(
-          `Google's updater names a different download or no SHA-512 for Antigravity ${agent.version}. The current runtime is unchanged.`,
+          `Google's own updater does not confirm the download of Antigravity ${agent.version} (SHA-512). The installed version stays.`,
         );
       return {
         version: agent.version,

@@ -102,6 +102,17 @@ export const boxTitles = {
   },
 };
 
+/** Drops the names and hand-given titles of chats that were deleted. */
+export function forgetBoxNames(threadIds: ReadonlyArray<string>) {
+  let renamed = false;
+  for (const threadId of threadIds) {
+    entries.delete(threadId);
+    wanted.delete(threadId);
+    if (titlesByHand.delete(threadId)) renamed = true;
+  }
+  if (renamed) onTitlesByHandChanged?.();
+}
+
 /**
  * The title a chat should take now, or null to keep its own. It must still carry the title
  * the model read, not be a subagent's or archived, and have stayed on the new topic: a

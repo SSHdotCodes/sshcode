@@ -23,14 +23,18 @@ import {
 } from "@t3tools/client-runtime/scheduled-message";
 import {
   createEmptyDraft,
+  createNewTaskDraft,
+  keepUnfinishedTask,
   scheduledTaskModelSelection,
   matchesScheduledTaskScope,
   scheduleFromDraft,
   taskToDraft,
+  missedRunLabel,
   scheduleLabel,
   relativeLabel,
+  pastLabel,
   onceLabel,
-  missingScheduledTaskFieldsMessage,
+  missingWebhookUrlText,
 } from "./scheduledTasksSettings.logic";
 
 describe("scheduled task labels", () => {
@@ -54,11 +58,38 @@ describe("scheduled task labels", () => {
     );
   });
 
+  it("adds the time here when the computer that runs it is in another time zone", () => {
+    const daily = { type: "fixed_time", timeOfDay: "09:00" } as const;
+    const here = (hour: number) => new Date(2026, 6, 2, hour, 0).toISOString();
+    expect(scheduleLabel(daily, "12-hour", here(9))).toBe("Daily at 9:00 AM");
+    expect(scheduleLabel(daily, "12-hour", here(6))).toBe("Daily at 9:00 AM (6:00 AM here)");
+    expect(scheduleLabel(daily, "24-hour", here(15))).toBe("Daily at 09:00 (15:00 here)");
+  });
+
+  it("says which run was missed and why", () => {
+    const now = new Date(2026, 11, 24, 11, 0).getTime();
+    expect(missedRunLabel({}, "12-hour", now)).toBeNull();
+    const missedRunAt = new Date(2026, 11, 24, 9, 0).toISOString();
+    expect(missedRunLabel({ missedRunAt }, "12-hour", now)).toBe(
+      "Missed Dec 24, 9:00 AM: the computer was off or asleep",
+    );
+  });
+
   it("dates a one-time task, with the year only when it isn't this one", () => {
     const runAt = new Date(2026, 11, 17, 12, 0).toISOString();
     const at = (year: number) => new Date(year, 11, 21).getTime();
     expect(onceLabel(runAt, "12-hour", at(2026))).toBe("Dec 17, 12:00 PM");
     expect(onceLabel(runAt, "12-hour", at(2027))).toBe("Dec 17, 2026, 12:00 PM");
+  });
+
+  it("does not promise a saved webhook task's URL after the next save", () => {
+    const webhook = { type: "webhook", signature: null, maxDeliveryAgeMinutes: null } as const;
+    expect(missingWebhookUrlText({ schedule: webhook })).toContain("may not see the URL");
+    // Not saved yet, or saved with a time so far: the URL does come with the save.
+    expect(missingWebhookUrlText(null)).toBe("The URL appears after you save.");
+    expect(missingWebhookUrlText({ schedule: { type: "interval", everyMs: 420_000 } })).toBe(
+      "The URL appears after you save.",
+    );
   });
 
   it("formats future and missing run times without importing settings components", () => {
@@ -68,11 +99,21 @@ describe("scheduled task labels", () => {
       expect(relativeLabel(null)).toBe("Not scheduled");
       expect(relativeLabel(new Date(now + 30_000).toISOString())).toBe("in under a minute");
       expect(relativeLabel(new Date(now + 300_000).toISOString())).toBe("in 5m");
+      // A task made 40 seconds into this minute that runs every 7 minutes.
+      expect(relativeLabel(new Date(now + 460_000).toISOString())).toBe("in 7m");
       expect(relativeLabel(new Date(now + 7_200_000).toISOString())).toBe("in 2h");
     } finally {
       clock.mockRestore();
     }
   });
+});
+
+it("never says that a run from this minute is still to come", () => {
+  // The page's clock stands at the start of the minute.
+  const nowMs = Date.parse("2026-12-24T22:24:00.000Z");
+  expect(pastLabel("2026-12-24T22:24:40.000Z", nowMs)).toBe("just now");
+  expect(pastLabel("2026-12-24T22:26:30.000Z", nowMs)).toBe("just now");
+  expect(pastLabel("2026-12-24T22:19:00.000Z", nowMs)).toBe("5m ago");
 });
 
 const laptopId = EnvironmentId.make("laptop");
@@ -298,6 +339,12 @@ describe("webhook scheduled tasks", () => {
   });
 });
 
+it("does not pick a time of its own when the time was cleared", () => {
+  const draft = createEmptyDraft("project");
+  expect(scheduleFromDraft(draft)).toMatchObject({ type: "fixed_time", timeOfDay: "09:00" });
+  expect(scheduleFromDraft({ ...draft, timeOfDay: "" })).toBeNull();
+});
+
 describe("scheduled task model defaults", () => {
   const instanceId = ProviderInstanceId.make("codex");
   const projectId = ProjectId.make("project");
@@ -479,16 +526,16 @@ describe("finished one-time tasks", () => {
   });
 });
 
-describe("missingScheduledTaskFieldsMessage", () => {
-  it("names only the missing fields, by their labels on the form", () => {
-    const filled = { name: "Nightly", prompt: "Run it", project: true, model: true };
-    expect(missingScheduledTaskFieldsMessage(filled)).toBeNull();
-    expect(missingScheduledTaskFieldsMessage({ ...filled, name: "  " })).toBe("Fill in Name.");
-    expect(missingScheduledTaskFieldsMessage({ ...filled, name: "", prompt: "" })).toBe(
-      "Fill in Name and Prompt.",
-    );
-    expect(
-      missingScheduledTaskFieldsMessage({ name: "", prompt: "", project: false, model: false }),
-    ).toBe("Fill in Name, Project, Prompt, and Model.");
+describe("a new task closed before it was saved", () => {
+  it("comes back with its name and prompt, on the project that is open then", () => {
+    keepUnfinishedTask({ ...createEmptyDraft("old"), title: "Nightly", prompt: "Read the logs" });
+    expect(createNewTaskDraft("open")).toMatchObject({
+      title: "Nightly",
+      prompt: "Read the logs",
+      projectId: "open",
+      editingId: null,
+    });
+    keepUnfinishedTask(null);
+    expect(createNewTaskDraft("open")).toMatchObject({ title: "", prompt: "" });
   });
 });

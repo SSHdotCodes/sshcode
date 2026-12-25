@@ -177,7 +177,7 @@ export const layer = Layer.effect(
                 Ref.set(
                   preflightErrorRef,
                   Option.some(
-                    "Another SSHCode server is using this distro's SSHCode home. Stop it, or pair with it instead.",
+                    "Another SSHCode server already runs in this distro. Stop it, or pair with it instead.",
                   ),
                 ),
               ),

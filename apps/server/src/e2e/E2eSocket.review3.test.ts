@@ -619,7 +619,9 @@ const openSession = (
     const readyFrame = yield* Effect.promise(() => raw.nextBinary(2_000));
     expect(readyFrame).toBeDefined();
     const ready = JSON.parse(
-      new TextDecoder().decode((yield* Effect.promise(() => transport.receiveRecord(readyFrame!))).data),
+      new TextDecoder().decode(
+        (yield* Effect.promise(() => transport.receiveRecord(readyFrame!))).data,
+      ),
     );
     expect(ready.t).toBe("ready");
     return { raw, transport, handshake };
@@ -627,7 +629,12 @@ const openSession = (
 
 const floodUntilBacklogged = (
   raw: Awaited<ReturnType<typeof openRawWs>>,
-  sendRecord: (record: { kind: number; flags: number; streamId: number; data: Uint8Array }) => Effect.Effect<void>,
+  sendRecord: (record: {
+    kind: number;
+    flags: number;
+    streamId: number;
+    data: Uint8Array;
+  }) => Effect.Effect<void>,
   writtenCount: () => number,
 ) =>
   Effect.gen(function* () {
@@ -695,7 +702,9 @@ it.live(
               kind: 3,
               flags: 1,
               streamId: 1 + i * 2,
-              data: encoder.encode(JSON.stringify({ m: "GET", p: `/api/assets/${i}`, h: [], ws: false })),
+              data: encoder.encode(
+                JSON.stringify({ m: "GET", p: `/api/assets/${i}`, h: [], ws: false }),
+              ),
             });
             yield* send({
               kind: 1,
@@ -784,7 +793,9 @@ it.live(
               kind: 3,
               flags: 1,
               streamId: 1 + i * 2,
-              data: encoder.encode(JSON.stringify({ m: "GET", p: `/api/assets/${i}`, h: [], ws: false })),
+              data: encoder.encode(
+                JSON.stringify({ m: "GET", p: `/api/assets/${i}`, h: [], ws: false }),
+              ),
             });
             yield* send({
               kind: 1,
@@ -881,7 +892,9 @@ it.live(
             kind: 3,
             flags: 0,
             streamId: 1,
-            data: encoder.encode(JSON.stringify({ m: "GET", p: "/api/preview/stream", h: [], ws: true })),
+            data: encoder.encode(
+              JSON.stringify({ m: "GET", p: "/api/preview/stream", h: [], ws: true }),
+            ),
           });
           yield* Deferred.await(channelReady);
           // Pause reading and feed both session credit (stream 0) and stream 1 credit.
@@ -950,7 +963,10 @@ it.live(
           expect(lastRecord.kind).toBe(1);
           expect(new TextDecoder().decode(lastRecord.data)).toBe("final-rpc-message");
           yield* Effect.promise(() =>
-            Promise.race([cleanClient.raw.closedDone, new Promise<void>((r) => setTimeout(r, 2_000))]),
+            Promise.race([
+              cleanClient.raw.closedDone,
+              new Promise<void>((r) => setTimeout(r, 2_000)),
+            ]),
           );
           expect(cleanClient.raw.isClosed()).toBe(true);
         } finally {
@@ -1067,9 +1083,7 @@ it.live(
             yield* Effect.promise(() =>
               handshake.writeMessage(
                 encoder.encode(
-                  JSON.stringify(
-                    payload3({ enroll: { label: "Real phone", kind: "ios" } }),
-                  ),
+                  JSON.stringify(payload3({ enroll: { label: "Real phone", kind: "ios" } })),
                 ),
               ),
             ),

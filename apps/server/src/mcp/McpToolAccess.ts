@@ -3,6 +3,7 @@ import {
   type OrchestratorMcpThreadReference,
   type ProviderInteractionMode,
   type RuntimeMode,
+  type ThreadLink,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Ref from "effect/Ref";
@@ -17,9 +18,11 @@ import {
 } from "../orchestration-v2/DispatchModeLimit.ts";
 import {
   LINK_PEER_WRITE_DENIED,
+  LINK_REMOTE_SEND_ONLY,
   LINK_SUBAGENT_DENIED,
-  linkById,
-  remoteLinkIdOf,
+  looksLikeRemoteLink,
+  remoteLinkNamed,
+  unknownLinkMessage,
 } from "../orchestration-v2/ThreadLinks.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { resolveInteractionMode, resolveRuntimeMode } from "./delegationModes.ts";
@@ -261,7 +264,8 @@ export const writesWithCapability = <P, A, E, R>(handle: (params: P) => Effect.E
  */
 export const writesThreads = <P, A, E, R>(
   threads: (params: P) => ReadonlyArray<OrchestratorMcpThreadReference | undefined>,
-  handle: (params: P) => Effect.Effect<A, E, R>,
+  /** `remoteLink`: with `linkedPeerSend`, the caller's link to another computer the target names. */
+  handle: (params: P, remoteLink?: ThreadLink["id"]) => Effect.Effect<A, E, R>,
   options?: { readonly linkedPeerSend: true },
 ) =>
   declare((params: P) =>
@@ -271,28 +275,32 @@ export const writesThreads = <P, A, E, R>(
       // chat itself sends across it.
       const owner = yield* linkOwner(caller.threads, caller.caller);
       const peerSend = options?.linkedPeerSend === true && owner?.id === caller.caller?.id;
+      const holdsLinks = caller.caller !== undefined && owner?.id === caller.caller.id;
+      let remoteLink: ThreadLink["id"] | undefined;
       for (const threadReference of threads(params)) {
         if (threadReference === undefined || threadReference === caller.scope.thread?.threadId)
           continue;
         // A chat on another computer (`link:<uuid>`): only a send, by the chat holding that link.
-        const remoteLinkId = remoteLinkIdOf(threadReference);
-        if (remoteLinkId !== undefined) {
-          const holder = caller.caller !== undefined && owner?.id === caller.caller.id;
-          if (
-            options?.linkedPeerSend !== true ||
-            !holder ||
-            linkById(owner, remoteLinkId)?.remote === undefined
-          )
+        const named = remoteLinkNamed(owner, threadReference);
+        if (named !== undefined || looksLikeRemoteLink(threadReference)) {
+          if (options?.linkedPeerSend !== true || !holdsLinks || named === undefined)
             return yield* new OrchestratorMcpFailure({
               code: "capability_denied",
-              message: LINK_SUBAGENT_DENIED,
+              message:
+                caller.caller === undefined || (owner !== undefined && !holdsLinks)
+                  ? LINK_SUBAGENT_DENIED
+                  : named === undefined
+                    ? unknownLinkMessage(owner)
+                    : LINK_REMOTE_SEND_ONLY,
             });
+          remoteLink = named.id;
           continue;
         }
         const threadId = yield* resolveTaskThreadReference(
           caller.threads,
           caller.caller?.id,
           threadReference,
+          caller.scope.environmentId,
         );
         if (threadId === caller.scope.thread?.threadId) continue;
         // The peer's whole tree counts as the peer; the linked chat may only send to the peer.
@@ -326,7 +334,7 @@ export const writesThreads = <P, A, E, R>(
       // orchestrator checks again under the thread's lock and records its
       // refusal here, since handlers wrap dispatch errors their own way.
       const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
-      return yield* handle(params).pipe(
+      return yield* handle(params, remoteLink).pipe(
         Effect.provideService(DispatchModeLimit, {
           ...caller.limits,
           refused,

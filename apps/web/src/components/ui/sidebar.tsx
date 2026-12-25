@@ -394,6 +394,7 @@ function SidebarRail({
   const resolvedResizable = sidebarInstance?.resizable ?? null;
   const latestResizable = React.useRef(resolvedResizable);
   const canResize = resolvedResizable !== null && open;
+  const [spokenWidth, setSpokenWidth] = React.useState<number | null>(null);
   const railLabel = canResize ? "Resize Sidebar" : "Toggle Sidebar";
   const railTitle = canResize ? "Drag to resize sidebar" : "Toggle Sidebar";
   const resize = useResizeDrag<HTMLButtonElement>((event) => {
@@ -452,6 +453,7 @@ function SidebarRail({
       },
       finish(finalWidth, moved) {
         wrapper.style.setProperty("--sidebar-width", `${finalWidth}px`);
+        setSpokenWidth(finalWidth);
         suppressClickRef.current = moved;
         const options = latestResizable.current;
         if (options?.storageKey) {
@@ -527,7 +529,7 @@ function SidebarRail({
             aria-label={railLabel}
             className={cn(
               /* disable pointer events only when offcanvas sidebar is collapsed, that's when the rail sits over the native scrollbar on windows and linux. icon mode stays fully clickable. */
-              "-translate-x-1/2 group-data-[side=left]:-right-4 absolute inset-y-0 z-20 hidden w-4 after:absolute after:inset-y-0 after:left-1/2 after:w-[2px] hover:after:bg-sidebar-border group-data-[side=right]:left-0 sm:flex [[data-collapsible=offcanvas][data-state=collapsed]_&]:pointer-events-none",
+              "-translate-x-1/2 group-data-[side=left]:-right-4 absolute inset-y-0 z-20 hidden w-4 after:absolute after:inset-y-0 after:left-1/2 after:w-[2px] outline-none hover:after:bg-sidebar-border focus-visible:after:bg-ring group-data-[side=right]:left-0 sm:flex [[data-collapsible=offcanvas][data-state=collapsed]_&]:pointer-events-none",
               "[[data-panel-animations=true]_&]:motion-safe:transition-all [[data-panel-animations=true]_&]:[transition-duration:var(--panel-animation-duration)] [[data-panel-animations=true]_&]:ease-motion",
               "in-data-[side=left]:cursor-w-resize in-data-[side=right]:cursor-e-resize",
               "[[data-side=left][data-state=collapsed]_&]:cursor-e-resize [[data-side=right][data-state=collapsed]_&]:cursor-w-resize",
@@ -536,6 +538,17 @@ function SidebarRail({
               "[[data-side=right][data-collapsible=offcanvas]_&]:-left-2",
               className,
             )}
+            {...(canResize
+              ? {
+                  role: "separator",
+                  "aria-orientation": "vertical" as const,
+                  "aria-valuenow": Math.round(spokenWidth ?? 0),
+                  onFocus: (event: React.FocusEvent<HTMLButtonElement>) => {
+                    const sidebar = event.currentTarget.closest("[data-slot='sidebar-container']");
+                    if (sidebar) setSpokenWidth(sidebar.getBoundingClientRect().width);
+                  },
+                }
+              : {})}
             data-sidebar="rail"
             data-slot="sidebar-rail"
             onClick={handleClick}
@@ -560,7 +573,8 @@ function SidebarRail({
               if (!event.defaultPrevented) resize.onPointerUp(event);
             }}
             ref={railRef}
-            tabIndex={-1}
+            onKeyDown={canResize ? resize.onKeyDown : undefined}
+            tabIndex={canResize ? 0 : -1}
             type="button"
             {...props}
           />

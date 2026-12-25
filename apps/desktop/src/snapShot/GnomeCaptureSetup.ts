@@ -201,7 +201,7 @@ export class GnomeCaptureSetup {
       if (info.state?.value === 1)
         return {
           status: "enabled",
-          message: "The SSHCode extension is running. Active-window snapshots are available.",
+          message: "The capture extension is running. Active-window snapshots are available.",
         };
       if (info.state?.value === 3 || info.state?.value === 4)
         return {
@@ -213,7 +213,7 @@ export class GnomeCaptureSetup {
       return {
         status: "disabled",
         message:
-          "Enable the SSHCode extension to allow active-window snapshots. You can disable it here at any time.",
+          "Enable the capture extension to allow active-window snapshots. You can disable it here at any time.",
       };
     } catch (error) {
       return {

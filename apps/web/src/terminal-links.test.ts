@@ -117,6 +117,18 @@ describe("extractTerminalLinks", () => {
   });
 
   it.each([
+    ["src/app/(auth)/page.tsx(12,5): error TS2322: x", "src/app/(auth)/page.tsx:12:5"],
+    ["app/[id]/page.tsx:3:1 - error TS2322: x", "app/[id]/page.tsx:3:1"],
+    ["at Page (app/@modal/[...slug]/page.tsx:3:1)", "app/@modal/[...slug]/page.tsx:3:1"],
+    ["app/routes/posts.$postId.tsx:10:2", "app/routes/posts.$postId.tsx:10:2"],
+    ["Error in src/routes/+page.svelte:12:3", "src/routes/+page.svelte:12:3"],
+    ["modified:   docs/übung/a.md", "docs/übung/a.md"],
+    ["文件在src/a.ts中", "src/a.ts"],
+  ])("finds the whole path once in %s", (line, path) => {
+    expect(extractTerminalLinks(line).map((link) => link.text)).toEqual([path]);
+  });
+
+  it.each([
     [
       "/app/src/Program.cs(12,5): error CS1002: ; expected",
       "/app/src/Program.cs(12,5)",

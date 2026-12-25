@@ -12,6 +12,8 @@
 import {
   CommandId,
   type GitManagerServiceError,
+  type ProjectCreateNewInput,
+  type ProjectCreateNewResult,
   ProjectId,
   type ThreadId,
   VcsProcessSpawnError,
@@ -33,7 +35,9 @@ import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
+import { makePostedOnce } from "../postedOnce.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { GIT_NOT_INSTALLED, isGitNotInstalledError } from "../vcs/GitVcsDriverCore.ts";
 import * as ProjectService from "./ProjectService.ts";
 
 export class ScratchUnavailableError extends Schema.TaggedError<ScratchUnavailableError>()(
@@ -41,7 +45,7 @@ export class ScratchUnavailableError extends Schema.TaggedError<ScratchUnavailab
   {},
 ) {
   override get message(): string {
-    return "Threads without a project are not available on this environment.";
+    return "Chats without a project are not available on this computer.";
   }
 }
 
@@ -53,7 +57,7 @@ export class ScratchFolderError extends Schema.TaggedError<ScratchFolderError>()
   },
 ) {
   override get message(): string {
-    return "Failed to create the folder for threads without a project.";
+    return "The folder for chats without a project could not be created. Check that the disk is not full.";
   }
 }
 
@@ -65,7 +69,7 @@ export class ScratchProjectError extends Schema.TaggedError<ScratchProjectError>
   },
 ) {
   override get message(): string {
-    return "Failed to create the project for threads without a project.";
+    return "Chats without a project could not be set up. Try again.";
   }
 }
 
@@ -79,7 +83,7 @@ export class NamedProjectFolderError extends Schema.TaggedError<NamedProjectFold
   },
 ) {
   override get message(): string {
-    return "Failed to create the project folder.";
+    return "The folder for the project could not be created. Check that the disk is not full.";
   }
 }
 
@@ -91,7 +95,7 @@ export class NamedProjectCreateError extends Schema.TaggedError<NamedProjectCrea
   },
 ) {
   override get message(): string {
-    return "Failed to create the project.";
+    return "The project could not be created. Try again.";
   }
 }
 
@@ -126,15 +130,11 @@ export class ManagedProjectFolders extends Context.Service<
      * commit (no Git identity, a signing prompt) keeps the project and returns
      * why in `commitError`. The folder is removed when the create fails or is
      * cancelled before the project exists, never once another project owns it.
+     * A repeated `clientRequestId` answers with the project the first one made.
      */
-    readonly createNamedProject: (input: { readonly name: string }) => Effect.Effect<
-      {
-        readonly projectId: ProjectId;
-        readonly workspaceRoot: string;
-        readonly commitError?: string;
-      },
-      NamedProjectError
-    >;
+    readonly createNamedProject: (
+      input: ProjectCreateNewInput,
+    ) => Effect.Effect<ProjectCreateNewResult, NamedProjectError>;
   }
 >()("t3/project/ManagedProjectFolders") {}
 
@@ -445,7 +445,7 @@ const make = Effect.gen(function* () {
   });
 
   // git init, the starter files, and the first commit. Only the commit may
-  // fail softly; everything before it fails the create.
+  // fail softly, and git may be missing; anything else fails the create.
   const scaffoldRepository = Effect.fn("ManagedProjectFolders.scaffoldRepository")(function* (
     cwd: string,
     name: string,
@@ -454,18 +454,24 @@ const make = Effect.gen(function* () {
       (yield* git
         .readConfigValue(cwd, "init.defaultBranch")
         .pipe(Effect.orElseSucceed(() => null))) ?? "main";
-    yield* git.execute({
-      operation: "ManagedProjectFolders.init",
-      cwd,
-      args: ["init", `--initial-branch=${branch}`],
-      timeoutMs: 10_000,
-    });
+    const hasGit = yield* git
+      .execute({
+        operation: "ManagedProjectFolders.init",
+        cwd,
+        args: ["init", `--initial-branch=${branch}`],
+        timeoutMs: 10_000,
+      })
+      .pipe(
+        Effect.as(true),
+        Effect.catchIf(isGitNotInstalledError, () => Effect.succeed(false)),
+      );
     yield* fileSystem.writeFileString(path.join(cwd, "README.md"), namedProjectReadme(name));
     yield* fileSystem.makeDirectory(path.join(cwd, "assets"));
     yield* fileSystem.writeFileString(
       path.join(cwd, "assets", "icon.svg"),
       namedProjectIconSvg(name),
     );
+    if (!hasGit) return GIT_NOT_INSTALLED;
     // Named and forced so a global ignore rule (say `*.svg`) cannot drop one.
     yield* git.execute({
       operation: "ManagedProjectFolders.add",
@@ -513,17 +519,21 @@ const make = Effect.gen(function* () {
         workspaceRoot,
       })
       .pipe(
-        // A rejected create leaves the folder unused, so remove it. An
-        // interrupt can land after the create is committed, and a conflict
-        // means another project owns the folder, so it stays then; the owner
-        // is checked again first, since deleting another project's files is
-        // never acceptable.
-        Effect.tapError((error) =>
-          error._tag === "ProjectConflictError"
+        // A rejected or cancelled create leaves the folder unused, so remove it.
+        // A conflict means another project owns the folder, and a cancel can land
+        // after the create is committed, so it stays then; the owner (a deleted
+        // project too) is checked again first, since deleting another project's
+        // files is never acceptable.
+        Effect.onExit((exit) =>
+          Exit.isSuccess(exit) ||
+          Option.exists(
+            Cause.findErrorOption(exit.cause),
+            (error) => error._tag === "ProjectConflictError",
+          )
             ? Effect.void
-            : projects.getByWorkspaceRoot(workspaceRoot).pipe(
+            : projects.getByWorkspaceRoot(workspaceRoot, { includeDeleted: true }).pipe(
                 Effect.flatMap((owner) => (Option.isNone(owner) ? removeFolder : Effect.void)),
-                Effect.ignore,
+                Effect.ignoreCause,
               ),
         ),
         Effect.mapError((cause) => new NamedProjectCreateError({ workspaceRoot, cause })),
@@ -549,7 +559,10 @@ const make = Effect.gen(function* () {
       ),
     folderForThread,
     namedProjectsRoot,
-    createNamedProject,
+    createNamedProject: makePostedOnce<NamedProjectError, ProjectCreateNewResult>()(
+      "create",
+      createNamedProject,
+    ),
   });
 });
 

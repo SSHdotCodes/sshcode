@@ -86,7 +86,7 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
         if (parsed === null) {
           return yield* new TextGenerationError({
             operation,
-            detail: `${flavor.label} model '${modelSelection.model}' must use provider/model format.`,
+            detail: `The ${flavor.label} model '${modelSelection.model}' has no provider in its name. Pick another one in Settings.`,
           });
         }
         yield* connection.request({
@@ -113,7 +113,7 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
       if (!text) {
         return yield* new TextGenerationError({
           operation,
-          detail: `${flavor.label} returned empty output.`,
+          detail: `${flavor.label} gave an empty answer. Try again.`,
         });
       }
       return yield* TextGenerationOperations.decodeJsonReply(request, flavor.label, text);
@@ -123,7 +123,10 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
         Option.match({
           onNone: () =>
             Effect.fail(
-              new TextGenerationError({ operation, detail: `${flavor.label} request timed out.` }),
+              new TextGenerationError({
+                operation,
+                detail: `${flavor.label} took too long to answer. Try again.`,
+              }),
             ),
           onSome: (value) => Effect.succeed(value),
         }),
@@ -133,7 +136,7 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
           ? cause
           : new TextGenerationError({
               operation,
-              detail: `${flavor.label} text generation failed.`,
+              detail: `${flavor.label} could not write this text. Try again.`,
               cause,
             }),
       ),

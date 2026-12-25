@@ -5,6 +5,7 @@ import {
 import {
   EnvironmentId,
   MessageId,
+  ProviderDriverKind,
   ThreadId,
   TurnItemId,
   type OrchestrationV2ThreadProjection,
@@ -277,6 +278,35 @@ describe("mobile thread cache encoding", () => {
       expect(yield* decodeStoredThreadSnapshot(JSON.stringify(parsed)).pipe(Effect.isFailure)).toBe(
         true,
       );
+    }),
+  );
+
+  it.effect("reads the items agent programs make with the compiled decoder", () =>
+    Effect.gen(function* () {
+      const native = {
+        ...item,
+        nativeItemRef: {
+          driver: ProviderDriverKind.make("codex"),
+          nativeId: "call_1",
+          strength: "strong" as const,
+        },
+      };
+      const saved = {
+        ...stored,
+        snapshot: {
+          ...stored.snapshot,
+          projection: {
+            ...projection,
+            turnItems: [native],
+            visibleTurnItems: [{ ...projection.visibleTurnItems[0]!, item: native }],
+          },
+        },
+      };
+      const decoded = yield* decodeStoredThreadSnapshot(yield* encodeStoredThreadSnapshot(saved));
+      expect(decoded.snapshot).toEqual((yield* decodeLegacy(yield* encodeLegacy(saved))).snapshot);
+      const read = decoded.snapshot.projection.visibleTurnItems[0]!.item;
+      // Only the compiled decoder shares equal times. The schema takes four times as long.
+      expect(read.startedAt).toBe(read.updatedAt);
     }),
   );
 

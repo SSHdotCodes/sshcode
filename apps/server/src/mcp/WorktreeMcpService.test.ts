@@ -98,6 +98,9 @@ interface HarnessOptions {
   readonly currentBranch?: string | null;
   readonly notARepo?: boolean;
   readonly newWorktreesStartFromOrigin?: boolean;
+  readonly projectStartsFromOrigin?: boolean;
+  /** What origin knows: nothing at all, or the repository but not the base branch. */
+  readonly origin?: "missing" | "without-branch";
   readonly setupScript?: "started" | "no-script" | "fails" | "dies";
   readonly dispatchFails?: boolean;
   readonly dispatchDies?: boolean;
@@ -111,7 +114,14 @@ interface HarnessOptions {
   readonly projectReadFails?: boolean;
   readonly existingBranchWorktreePath?: string | null;
   readonly pathSemantics?: "win32" | "posix";
-  readonly createWorktreeFails?: boolean;
+  /** "after-claim": the folder and branch are there, as when the post-checkout hook fails. */
+  readonly createWorktreeFails?: boolean | "after-claim" | "branch-exists";
+  /** Where the new branch points when its worktree was never made; none was made when absent. */
+  readonly branchLeftAt?: string;
+  /** Branch created concurrently after the initial existence check (e.g. during fetchRemote). */
+  readonly branchAppearsDuringFetch?: string;
+  /** Git has made the folder, and the project's submodules never arrive. */
+  readonly submodulesHang?: Deferred.Deferred<void>;
   readonly fetchRemoteFails?: boolean;
   readonly resolveRemoteFails?: boolean;
   readonly removeWorktreeFails?: boolean;
@@ -135,13 +145,19 @@ const makeHarness = (options: HarnessOptions = {}) => {
       ),
     ),
   );
-  const listLocalBranchNames = vi.fn((_: string) =>
-    Effect.succeed(
+  let fetchedRemote = false;
+  let claimedBranch = false;
+  const listLocalBranchNames = vi.fn((_: string) => {
+    const base =
       options.existingBranchWorktreePath === undefined
         ? ["dev"]
-        : ["dev", "feature/taken", "feature/taken-idle"],
-    ),
-  );
+        : ["dev", "feature/taken", "feature/taken-idle"];
+    return Effect.succeed(
+      fetchedRemote && options.branchAppearsDuringFetch !== undefined
+        ? [...base, options.branchAppearsDuringFetch]
+        : base,
+    );
+  });
   const getThreadRecords = vi.fn((id: ThreadId) => {
     if (options.threadReadError === "dispatch") {
       return Effect.fail(
@@ -215,27 +231,63 @@ const makeHarness = (options: HarnessOptions = {}) => {
       : Effect.void,
   );
   const fetchRemote = vi.fn((_: unknown) =>
-    options.fetchRemoteFails ? (Effect.fail("simulated fetch failure") as never) : Effect.void,
+    options.fetchRemoteFails || options.origin === "missing"
+      ? (Effect.fail("simulated fetch failure") as never)
+      : Effect.sync(() => {
+          fetchedRemote = true;
+        }),
   );
   const resolveRemoteTrackingCommit = vi.fn((_: unknown) =>
-    options.resolveRemoteFails
+    options.resolveRemoteFails || options.origin !== undefined
       ? (Effect.fail("simulated remote resolve failure") as never)
       : Effect.succeed({ commitSha: "abc123", remoteRefName: "origin/dev" }),
   );
+  const resolveCommit = vi.fn((input: { readonly revision: string }) => {
+    if (!input.revision.startsWith("refs/heads/")) return Effect.succeed({ commitSha: "abc123" });
+    if (options.branchLeftAt !== undefined)
+      return Effect.succeed({ commitSha: options.branchLeftAt });
+    if (claimedBranch) return Effect.succeed({ commitSha: "abc123" });
+    return Effect.fail("simulated missing branch") as never;
+  });
   const createWorktree = vi.fn(
-    (input: { readonly newRefName?: string | undefined; readonly path: string | null }) =>
-      options.createWorktreeFails
-        ? (Effect.fail("simulated worktree creation failure") as never)
+    (
+      input: { readonly newRefName?: string | undefined; readonly path: string | null },
+      created?: Parameters<GitWorkflowService.GitWorkflowService["Service"]["createWorktree"]>[1],
+    ) => {
+      const claimed = Effect.suspend(() => {
+        claimedBranch = true;
+        return (
+          created?.progress?.onWorktreeClaimed?.(
+            input.path ?? `/worktrees/project/${input.newRefName}`,
+          ) ?? Effect.void
+        );
+      });
+      if (options.submodulesHang !== undefined)
+        return claimed.pipe(
+          Effect.andThen(Deferred.succeed(options.submodulesHang, undefined)),
+          Effect.andThen(Effect.never),
+        );
+      if (options.createWorktreeFails === "branch-exists") {
+        return Effect.fail(`fatal: a branch named '${input.newRefName}' already exists`) as never;
+      }
+      return options.createWorktreeFails
+        ? ((options.createWorktreeFails === "after-claim" ? claimed : Effect.void).pipe(
+            Effect.andThen(Effect.fail("simulated worktree creation failure")),
+          ) as never)
         : (options.createWorktreeGate ?? Effect.void).pipe(
             Effect.andThen(
-              Effect.succeed({
-                worktree: {
-                  path: input.path ?? `/worktrees/project/${input.newRefName}`,
-                  refName: input.newRefName ?? "detached",
-                },
+              Effect.sync(() => {
+                claimedBranch = true;
+                return {
+                  worktree: {
+                    path: input.path ?? `/worktrees/project/${input.newRefName}`,
+                    refName: input.newRefName ?? "detached",
+                  },
+                };
               }),
             ),
-          ),
+          );
+    },
   );
   const listRefs = vi.fn((input: { readonly query?: string | undefined }) =>
     Effect.succeed({
@@ -323,13 +375,22 @@ const makeHarness = (options: HarnessOptions = {}) => {
         } satisfies Partial<ProjectService.ProjectService["Service"]>),
         ServerSettings.layerTest({
           newWorktreesStartFromOrigin: options.newWorktreesStartFromOrigin ?? false,
+          ...(options.projectStartsFromOrigin === undefined
+            ? {}
+            : {
+                projectSettingsOverrides: {
+                  [projectId]: { newWorktreesStartFromOrigin: options.projectStartsFromOrigin },
+                },
+              }),
         }),
         Layer.mock(GitWorkflowService.GitWorkflowService)({
           listRefs,
           listLocalBranchNames,
           localStatus,
           fetchRemote,
+          remoteExists: () => Effect.succeed(options.origin !== "missing"),
           resolveRemoteTrackingCommit,
+          resolveCommit,
           createWorktree,
           removeWorktree,
           deleteLocalBranch,
@@ -408,13 +469,16 @@ describe("t3_worktree_handoff", () => {
       });
 
       expect(harness.fetchRemote).not.toHaveBeenCalled();
-      expect(harness.createWorktree).toHaveBeenCalledWith({
-        cwd: workspaceRoot,
-        refName: "dev",
-        newRefName: "feature/handoff",
-        baseRefName: "dev",
-        path: null,
-      });
+      expect(harness.createWorktree).toHaveBeenCalledWith(
+        {
+          cwd: workspaceRoot,
+          refName: "dev",
+          newRefName: "feature/handoff",
+          baseRefName: "dev",
+          path: null,
+        },
+        expect.anything(),
+      );
       expect(harness.dispatch).toHaveBeenCalledWith(
         expect.objectContaining({
           type: "thread.metadata.update",
@@ -530,13 +594,16 @@ describe("t3_worktree_handoff", () => {
         refName: "dev",
         fallbackRemoteName: "origin",
       });
-      expect(harness.createWorktree).toHaveBeenCalledWith({
-        cwd: workspaceRoot,
-        refName: "abc123",
-        newRefName: "feature/from-origin",
-        baseRefName: "dev",
-        path: "/custom/worktree/location",
-      });
+      expect(harness.createWorktree).toHaveBeenCalledWith(
+        {
+          cwd: workspaceRoot,
+          refName: "abc123",
+          newRefName: "feature/from-origin",
+          baseRefName: "dev",
+          path: "/custom/worktree/location",
+        },
+        expect.anything(),
+      );
       // localStatus is always consulted now (repo pre-check), but its branch
       // must not override the explicit baseRef.
       expect(harness.localStatus).toHaveBeenCalled();
@@ -553,6 +620,45 @@ describe("t3_worktree_handoff", () => {
       const result = yield* runHandoff(harness, { branch: "feature/settings-origin" });
       expect(result.startedFromOrigin).toBe(true);
       expect(harness.fetchRemote).toHaveBeenCalled();
+    });
+  });
+
+  it.effect.each(["missing", "without-branch"] as const)(
+    "starts from the local branch when the setting asks for an origin that is %s",
+    (origin) => {
+      const harness = makeHarness({ newWorktreesStartFromOrigin: true, origin });
+      return Effect.gen(function* () {
+        const result = yield* runHandoff(harness, { branch: "feature/local-only" });
+        expect(result.startedFromOrigin).toBe(false);
+        expect(harness.createWorktree).toHaveBeenCalledWith(
+          expect.objectContaining({ refName: "dev", baseRefName: "dev" }),
+          expect.anything(),
+        );
+      });
+    },
+  );
+
+  it.effect("fails when the agent itself asked for an origin the project does not have", () => {
+    const harness = makeHarness({ origin: "missing" });
+    return Effect.gen(function* () {
+      const exit = yield* Effect.exit(
+        runHandoff(harness, { branch: "feature/asked-origin", startFromOrigin: true }),
+      );
+      expectTypedFailure(exit, { _tag: "WorktreeMcpFailure", code: "operation_failed" });
+      expect(harness.createWorktree).not.toHaveBeenCalled();
+    });
+  });
+
+  it.effect("follows the project's own setting for startFromOrigin", () => {
+    const harness = makeHarness({
+      newWorktreesStartFromOrigin: true,
+      projectStartsFromOrigin: false,
+    });
+    return Effect.gen(function* () {
+      const result = yield* runHandoff(harness, { branch: "feature/project-setting" });
+      expect(result.startedFromOrigin).toBe(false);
+      expect(harness.fetchRemote).not.toHaveBeenCalled();
+      expect((yield* runStatus(harness)).defaultStartFromOrigin).toBe(false);
     });
   });
 
@@ -697,6 +803,105 @@ describe("t3_worktree_handoff", () => {
       expect(harness.removeWorktree).not.toHaveBeenCalled();
     });
   });
+
+  it.effect.each(["the project's checkout hook fails", "the call is cancelled"] as const)(
+    "leaves no folder or branch behind when %s after Git made them",
+    (how) =>
+      Effect.gen(function* () {
+        const submodulesHang = yield* Deferred.make<void>();
+        const harness = makeHarness(
+          how === "the call is cancelled"
+            ? { submodulesHang }
+            : { createWorktreeFails: "after-claim" },
+        );
+        const handoff = yield* Effect.forkChild(
+          runHandoff(harness, { branch: "feature/half-made" }),
+        );
+        if (how === "the call is cancelled") {
+          yield* Deferred.await(submodulesHang);
+          yield* Fiber.interrupt(handoff);
+        }
+        expect(Exit.isFailure(yield* Fiber.await(handoff))).toBe(true);
+        expect(harness.dispatch).not.toHaveBeenCalled();
+        expect(harness.removeWorktree).toHaveBeenCalledWith({
+          cwd: workspaceRoot,
+          path: "/worktrees/project/feature/half-made",
+          force: true,
+        });
+        expect(harness.deleteLocalBranch).toHaveBeenCalledWith({
+          cwd: workspaceRoot,
+          refName: "feature/half-made",
+          force: true,
+        });
+      }),
+  );
+
+  it.effect.each([
+    ["at its start", "abc123"],
+    ["at a commit of its own", "def456"],
+  ] as const)("a branch Git left %s without a worktree", ([, branchLeftAt]) =>
+    Effect.gen(function* () {
+      const harness = makeHarness({ createWorktreeFails: true, branchLeftAt });
+      const exit = yield* Effect.exit(
+        runHandoff(harness, { branch: "feature/path-taken", path: "/worktrees/taken" }),
+      );
+      expectTypedFailure(exit, { _tag: "WorktreeMcpFailure", code: "operation_failed" });
+      expect(harness.removeWorktree).not.toHaveBeenCalled();
+      // A second try needs the name again, but nobody's commits may go.
+      expect(harness.deleteLocalBranch.mock.calls).toEqual(
+        branchLeftAt === "abc123"
+          ? [[{ cwd: workspaceRoot, refName: "feature/path-taken", force: true }]]
+          : [],
+      );
+    }),
+  );
+
+  it.effect(
+    "never deletes a branch created concurrently during fetch or when Git reports it already exists",
+    () =>
+      Effect.gen(function* () {
+        const racedFetch = makeHarness({
+          branchAppearsDuringFetch: "feature/during-fetch",
+          branchLeftAt: "abc123",
+        });
+        const fetchExit = yield* Effect.exit(
+          runHandoff(racedFetch, {
+            branch: "feature/during-fetch",
+            startFromOrigin: true,
+          }),
+        );
+        expectTypedFailure(fetchExit, { _tag: "WorktreeMcpFailure", code: "invalid_request" });
+        expect(racedFetch.createWorktree).not.toHaveBeenCalled();
+        expect(racedFetch.deleteLocalBranch).not.toHaveBeenCalled();
+
+        const harness = makeHarness({
+          createWorktreeFails: "branch-exists",
+          branchLeftAt: "abc123",
+        });
+        const exit = yield* Effect.exit(
+          runHandoff(harness, { branch: "feature/raced", path: "/worktrees/raced" }),
+        );
+        expectTypedFailure(exit, { _tag: "WorktreeMcpFailure", code: "operation_failed" });
+        expect(harness.deleteLocalBranch).not.toHaveBeenCalled();
+      }),
+  );
+
+  it.effect(
+    "never deletes a claimed worktree's branch if a commit landed on it before cancel",
+    () =>
+      Effect.gen(function* () {
+        const submodulesHang = yield* Deferred.make<void>();
+        const harness = makeHarness({ submodulesHang, branchLeftAt: "def456" });
+        const handoff = yield* Effect.forkChild(
+          runHandoff(harness, { branch: "feature/committed-before-cancel" }),
+        );
+        yield* Deferred.await(submodulesHang);
+        yield* Fiber.interrupt(handoff);
+        expect(Exit.isFailure(yield* Fiber.await(handoff))).toBe(true);
+        expect(harness.removeWorktree).toHaveBeenCalled();
+        expect(harness.deleteLocalBranch).not.toHaveBeenCalled();
+      }),
+  );
 
   it.effect("maps an origin fetch failure to operation_failed", () => {
     const harness = makeHarness({ fetchRemoteFails: true });
@@ -867,6 +1072,7 @@ describe("t3_worktree_handoff", () => {
       expect(result.worktreePath).toBe("C:\\worktrees\\custom");
       expect(harness.createWorktree).toHaveBeenCalledWith(
         expect.objectContaining({ path: "C:\\worktrees\\custom" }),
+        expect.anything(),
       );
     });
   });

@@ -10,6 +10,7 @@ import {
   type HtmlRenderReference,
 } from "./htmlRender.ts";
 import { MCP_APP_OUTPUT_KEY, readMcpAppReference, type McpAppReference } from "./mcpApp.ts";
+import { memoizeText } from "./memoizeText.ts";
 import { resolveT3McpToolId } from "./t3McpToolPresentation.ts";
 
 const MAX_PARSED_BYTES = 16_384;
@@ -222,20 +223,17 @@ export function mcpAppFromToolItem(item: {
   return app !== undefined && item.toolName === `${app.server}.${app.tool}` ? app : undefined;
 }
 
-/** Recent answers; timelines re-derive on every chat switch and ask several times per row. */
-const outputFailureMemo = new Map<string, boolean>();
-const OUTPUT_FAILURE_MEMO_SIZE = 2_000;
+/** Timelines re-derive on every chat switch and ask several times per row. */
+const wholeOutputIndicatesFailure = memoizeText(scanOutputForFailure, 2_000, 4_000_000);
 
-/** Some providers report completion even when command output describes a failure. */
-export function toolOutputIndicatesFailure(text: string): boolean {
-  const known = outputFailureMemo.get(text);
-  if (known !== undefined) return known;
-  const failed = scanOutputForFailure(text);
-  if (outputFailureMemo.size >= OUTPUT_FAILURE_MEMO_SIZE) {
-    outputFailureMemo.delete(outputFailureMemo.keys().next().value!);
-  }
-  outputFailureMemo.set(text, failed);
-  return failed;
+/**
+ * Some providers report completion even when command output describes a failure. Looks at the
+ * first `maxChars` characters.
+ */
+export function toolOutputIndicatesFailure(text: string, maxChars = text.length): boolean {
+  return text.length > maxChars
+    ? scanOutputForFailure(text.slice(0, maxChars))
+    : wholeOutputIndicatesFailure(text);
 }
 
 function scanOutputForFailure(text: string): boolean {

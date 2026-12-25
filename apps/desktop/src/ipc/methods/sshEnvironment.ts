@@ -84,8 +84,8 @@ export class DesktopSshEnvironmentRequestError extends Data.TaggedError(
   readonly sshHttpStatus: number | null;
 }> {
   override get message() {
-    const prefix = this.sshHttpStatus === null ? "" : `[ssh_http:${this.sshHttpStatus}] `;
-    return `${prefix}SSH remote API request failed during ${this.operation}.`;
+    const status = this.sshHttpStatus === null ? "" : ` (error ${this.sshHttpStatus})`;
+    return `SSHCode on that computer did not answer over SSH as it should${status}. Try connecting again.`;
   }
 }
 

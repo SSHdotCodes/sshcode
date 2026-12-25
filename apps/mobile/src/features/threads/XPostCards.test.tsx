@@ -4,7 +4,8 @@ import { act, createContext, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
-const harness = vi.hoisted(() => ({ read: vi.fn(), width: 300 }));
+const harness = vi.hoisted(() => ({ read: vi.fn(), width: 300, phase: "connected" }));
+vi.mock("../../state/presentation", () => ({ useShownConnectionPhase: () => harness.phase }));
 vi.mock("react-native", () => ({
   View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   Pressable: ({
@@ -102,6 +103,18 @@ it("draws a card per linked post, fits the bubble and opens the post", async () 
   // A wide screen does not stretch the card.
   await draw("https://x.com/someone/status/7001", onOpen, 900);
   expect(host.querySelector("button")!.dataset.width).toBe("360");
+});
+
+it("draws the card of a chat that was opened offline once its computer is back", async () => {
+  harness.read.mockImplementation(async () =>
+    harness.phase === "connected" ? { _tag: "Success", value: card("7004") } : { _tag: "Failure" },
+  );
+  harness.phase = "offline";
+  await draw("https://x.com/someone/status/7004", vi.fn());
+  expect(host.querySelector("button")).toBeNull();
+  harness.phase = "connected";
+  await draw("https://x.com/someone/status/7004", vi.fn(), 301);
+  expect(host.querySelector("button")).not.toBeNull();
 });
 
 it("takes no room for plain messages or posts X will not show", async () => {

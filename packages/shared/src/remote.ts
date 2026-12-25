@@ -37,7 +37,7 @@ export class RemoteBackendUrlMissingError extends Schema.TaggedError<RemoteBacke
   {},
 ) {
   override get message(): string {
-    return "Enter a backend URL.";
+    return "Enter the address of the computer.";
   }
 }
 
@@ -53,7 +53,7 @@ export class RemotePairingUrlInvalidError extends Schema.TaggedError<RemotePairi
   override get message(): string {
     return this.serverKey === true
       ? "This pairing link's encryption key is damaged. Show a new pairing code on the Mac and scan or copy it again."
-      : "Pairing URL is invalid.";
+      : "This is not a pairing link. Copy the whole link.";
   }
 }
 
@@ -66,7 +66,7 @@ export class RemoteBackendUrlInvalidError extends Schema.TaggedError<RemoteBacke
   },
 ) {
   override get message(): string {
-    return "Backend URL is invalid.";
+    return "This is not an address SSHCode can use. Enter one like https://my-computer.example.";
   }
 }
 
@@ -75,7 +75,7 @@ export class RemotePairingTokenMissingError extends Schema.TaggedError<RemotePai
   { host: Schema.String },
 ) {
   override get message(): string {
-    return "Pairing URL is missing its token.";
+    return "This pairing link is not complete. Copy the whole link.";
   }
 }
 

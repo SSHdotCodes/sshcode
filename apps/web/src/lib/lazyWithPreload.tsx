@@ -2,6 +2,10 @@ import { type ComponentType, lazy, type ReactNode, Suspense, useState } from "re
 
 import { preloadChunk, trackRequiredChunkLoad } from "./chunkReloadGuard";
 
+/** `lazy` for a chunk that is asked for again while the server is away. */
+export const lazyChunk = <T extends ComponentType<any>>(load: () => Promise<{ default: T }>) =>
+  lazy(() => trackRequiredChunkLoad(load));
+
 /**
  * A component in its own chunk that renders straight away once `preload` has run, so a
  * dialog or panel fetched while the app was idle opens as if it had been there all along.

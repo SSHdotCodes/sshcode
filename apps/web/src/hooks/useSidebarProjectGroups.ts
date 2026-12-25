@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "./usePrivacyMode";
 import { useMemo, useState } from "react";
 
 import { orderItemsByPreferredIds, sortSidebarV2ProjectGroups } from "../components/Sidebar.logic";
@@ -32,9 +33,16 @@ export function useSidebarProjectGroups() {
       }),
     [projectOrder, projects],
   );
+  const privateLabel = usePrivacyLabel();
   const unsortedGroups = useMemo(() => {
     const labels = new Map(
-      environments.map((environment) => [environment.environmentId, environment.label] as const),
+      environments.map(
+        (environment) =>
+          [
+            environment.environmentId,
+            privateLabel("Computer", environment.environmentId, environment.label),
+          ] as const,
+      ),
     );
     return buildSidebarProjectSnapshots({
       projects: sortOrder === "manual" ? orderedProjects : projects,
@@ -43,7 +51,15 @@ export function useSidebarProjectGroups() {
       primaryEnvironmentId,
       resolveEnvironmentLabel: (environmentId) => labels.get(environmentId) ?? null,
     });
-  }, [environments, groupingSettings, orderedProjects, primaryEnvironmentId, projects, sortOrder]);
+  }, [
+    environments,
+    groupingSettings,
+    orderedProjects,
+    primaryEnvironmentId,
+    privateLabel,
+    projects,
+    sortOrder,
+  ]);
   // Chats sort the groups, but most of their updates leave the order as it is.
   const [keepGroups] = useState(() => createKeeper<typeof unsortedGroups>(arrayElementsEqual));
   return useMemo(

@@ -1,3 +1,5 @@
+import { selectHappeningNow } from "@t3tools/client-runtime/new-chat-dashboard";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import type { DesktopMenuBarStatus } from "@t3tools/contracts";
 import { usedPercentLabel } from "@t3tools/shared/usageLimits";
 
@@ -19,6 +21,28 @@ export interface MenuBarLimitInput {
   readonly limited?: boolean;
   /** A formatted reset time, or null when the provider reports none. */
   readonly resets: string | null;
+}
+
+/**
+ * The chats behind the menu-bar item, most-needed first: everything the sidebar counts under
+ * "Needs you", on every computer, then the chats still working. Failures follow the requests,
+ * newest first.
+ */
+export function menuBarChats(
+  threads: ReadonlyArray<EnvironmentThreadShell>,
+  options: Parameters<typeof selectHappeningNow>[1],
+): ReadonlyArray<MenuBarChatInput> {
+  const { entries } = selectHappeningNow(threads, options);
+  const failed = entries.filter((entry) => entry.thread.runtime?.status === "failed");
+  return [
+    ...entries.filter((entry) => !failed.includes(entry)),
+    ...failed.toSorted((left, right) => right.updatedAt.localeCompare(left.updatedAt)),
+  ].map(({ thread, needsYou }) => ({
+    environmentId: thread.environmentId,
+    threadId: thread.id,
+    title: thread.title,
+    needsYou,
+  }));
 }
 
 /** What the Mac menu-bar item shows. Chats and limits keep the order they arrive in. */

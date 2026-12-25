@@ -10,6 +10,7 @@ import { useProjects, useThreadShell } from "~/state/entities";
 import { usePullRequestLinking } from "~/hooks/usePullRequestLinking";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { Atom } from "effect/reactivity";
+import { useSplitChatPane } from "../chat/SplitChatPaneContext";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -44,12 +45,16 @@ interface LinkPullRequestDialogProps {
   onOpenChange: (open: boolean) => void;
 }
 
-/** Mounted once per chat view; shows the dialog for whichever thread asked for it. */
+/**
+ * Mounted once per chat view; shows the dialog for whichever thread asked for it. Of two chats
+ * side by side only the focused one shows it, since two dialogs hide each other.
+ */
 export function LinkPullRequestDialogHost() {
+  const pane = useSplitChatPane();
   const threadRef = useAtomValue(linkPullRequestDialogThreadAtom);
   const thread = useThreadShell(threadRef);
   const linking = usePullRequestLinking(threadRef?.environmentId);
-  if (threadRef === null || linking.mode === "unsupported") return null;
+  if (threadRef === null || linking.mode === "unsupported" || pane?.focused === false) return null;
   return (
     <LinkPullRequestDialog
       open

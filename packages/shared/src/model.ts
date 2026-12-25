@@ -554,6 +554,7 @@ export function normalizeCustomModelSlug(model: string | null | undefined): stri
 export interface CustomModelDefinition {
   readonly slug: string;
   readonly name: string;
+  /** Without `optionDescriptors` the model keeps its driver's own options. */
   readonly capabilities: ModelCapabilities | null;
 }
 
@@ -587,13 +588,7 @@ export function readCustomModelEntries(value: unknown): CustomModelDefinition[] 
       record.capabilities === undefined || record.capabilities === null
         ? null
         : Option.getOrNull(decodeCustomModelCapabilities(record.capabilities));
-    entries.push({
-      slug,
-      name,
-      capabilities: capabilities
-        ? createModelCapabilities({ optionDescriptors: capabilities.optionDescriptors ?? [] })
-        : null,
-    });
+    entries.push({ slug, name, capabilities });
   }
   return entries;
 }
@@ -603,15 +598,18 @@ export function readCustomModelEntries(value: unknown): CustomModelDefinition[] 
  * carries nothing custom, otherwise an entry with only the set fields.
  */
 export function toCustomModelSetting(entry: CustomModelDefinition): CustomModelSetting {
-  const descriptors = entry.capabilities?.optionDescriptors ?? [];
+  const { optionDescriptors = [], ...facts } = entry.capabilities ?? {};
+  const capabilities: ModelCapabilities = {
+    ...facts,
+    ...(optionDescriptors.length > 0 ? { optionDescriptors } : {}),
+  };
   const name = entry.name !== entry.slug ? entry.name : undefined;
-  if (!name && descriptors.length === 0) return entry.slug;
+  const hasCapabilities = Object.keys(capabilities).length > 0;
+  if (!name && !hasCapabilities) return entry.slug;
   return {
     slug: entry.slug,
     ...(name ? { name } : {}),
-    ...(descriptors.length > 0
-      ? { capabilities: createModelCapabilities({ optionDescriptors: descriptors }) }
-      : {}),
+    ...(hasCapabilities ? { capabilities } : {}),
   };
 }
 

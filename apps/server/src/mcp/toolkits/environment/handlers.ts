@@ -17,6 +17,8 @@ import * as Settings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { readCaller, refuseRestrictedCaller, unavailable } from "../../threadAccess.ts";
+import * as McpServerProblems from "../../mcpServerProblems.ts";
+import { enabledMcpServers } from "../../resolveAgentTools.ts";
 import { EnvironmentToolkit, McpServerManagementToolkit } from "./tools.ts";
 
 export function preferences(settings: ServerSettings) {
@@ -225,6 +227,22 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
   ),
 });
 
+/** Saved servers, with why chats would start without the one just saved. */
+const savedMcpServers = Effect.fn("EnvironmentToolkit.savedMcpServers")(function* (
+  servers: { readonly [name: string]: McpServerEntry },
+  name: McpServerName,
+  settings: ServerSettings,
+  projectId?: ProjectId,
+) {
+  const problems = yield* McpServerProblems.make;
+  const notLoaded = (yield* problems(
+    enabledMcpServers(settings, projectId ?? null, undefined).filter(
+      (server) => server.name === name,
+    ),
+  )).get(name);
+  return { ...mcpServersView(servers), ...(notLoaded === undefined ? {} : { notLoaded }) };
+});
+
 export const layerMcpServers = McpToolAccess.toLayer(McpServerManagementToolkit, {
   t3_mcp_servers_read: McpToolAccess.reads(({ projectId }) =>
     Effect.gen(function* () {
@@ -265,7 +283,10 @@ export const layerMcpServers = McpToolAccess.toLayer(McpServerManagementToolkit,
               }),
             )
             .pipe(Effect.mapError(unavailable));
-          return mcpServersView(saved.projectSettingsOverrides[projectId]?.mcpServers ?? {});
+          const own = saved.projectSettingsOverrides[projectId]?.mcpServers ?? {};
+          return server === null
+            ? mcpServersView(own)
+            : yield* savedMcpServers(own, name, saved, projectId);
         }
         const config = server === null ? null : yield* mcpServerConfig(server);
         const patch: { readonly [key in McpServerName]: McpServerConfig | null } = {
@@ -274,7 +295,9 @@ export const layerMcpServers = McpToolAccess.toLayer(McpServerManagementToolkit,
         const saved = yield* settings
           .updateSettings({ mcpServers: patch })
           .pipe(Effect.mapError(unavailable));
-        return mcpServersView(saved.mcpServers);
+        return server === null
+          ? mcpServersView(saved.mcpServers)
+          : yield* savedMcpServers(saved.mcpServers, name, saved);
       });
       return yield* scope.thread === undefined
         ? update

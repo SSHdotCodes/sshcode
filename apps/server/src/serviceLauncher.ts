@@ -427,7 +427,10 @@ async function discardDatabaseBackup(baseDir: string, updateId: string): Promise
 export async function readServiceState(filePath: string): Promise<ServiceState> {
   const contents = await NodeFSP.readFile(filePath, "utf8");
   const state = parseServiceState(contents);
-  if (state === undefined) throw new Error("Service state is invalid or unsupported.");
+  if (state === undefined)
+    throw new Error(
+      "The saved state of the SSHCode service could not be read. Install the service again.",
+    );
   return state;
 }
 
@@ -550,6 +553,13 @@ export class Launcher {
   }
 
   async run(): Promise<void> {
+    // A fresh launcher means servers are running again: any stop marker from
+    // a previous explicit stop is stale and must not make a future update
+    // handoff release its tunnel. Removed at once, so that a stop during
+    // startup, which may come any moment from here on, keeps its own marker.
+    try {
+      NodeFS.rmSync(stopMarkerPath(this.#baseDir), { force: true });
+    } catch {}
     const onSigterm = () => void this.stop("SIGTERM");
     const onSigint = () => void this.stop("SIGINT");
     process.once("SIGTERM", onSigterm);
@@ -649,8 +659,9 @@ export class Launcher {
       freeBytes(NodePath.dirname(resolvedDatabasePath)),
     ]);
     const free = Math.min(...available);
+    const megabytes = (bytes: number) => `${Math.floor(bytes / 1024 ** 2)} MB`;
     return free < MIN_SERVICE_START_FREE_BYTES
-      ? `SSHCode needs at least ${MIN_SERVICE_START_FREE_BYTES} bytes free before starting the server; ${free} bytes available.`
+      ? `SSHCode needs at least ${megabytes(MIN_SERVICE_START_FREE_BYTES)} of free disk space to start, and only ${megabytes(free)} is free.`
       : undefined;
   }
 
@@ -676,14 +687,11 @@ export class Launcher {
   }
 
   async #recover(): Promise<void> {
-    // A fresh launcher means servers are running again: any stop marker from
-    // a previous explicit stop is stale and must not make a future update
-    // handoff release its tunnel. A restart deferred by `sshcode update` is done
-    // no matter who restarted the service, but only once this launcher is
-    // the version the marker waits for: a launcher that came up between the
-    // CLI writing the marker and writing the new state still runs the old
-    // version, and the marker has to outlive it.
-    await NodeFSP.rm(stopMarkerPath(this.#baseDir), { force: true }).catch(() => undefined);
+    // A restart deferred by `sshcode update` is done no matter who restarted the
+    // service, but only once this launcher is the version the marker waits
+    // for: a launcher that came up between the CLI writing the marker and
+    // writing the new state still runs the old version, and the marker has to
+    // outlive it.
     const restartPending = restartPendingPath(this.#baseDir);
     const awaitedVersion = await NodeFSP.readFile(restartPending, "utf8").catch(() => undefined);
     if (awaitedVersion?.trim() === this.#state.activeVersion) {
@@ -737,7 +745,7 @@ export class Launcher {
     )
       return;
     if (!(await runtimeExists(this.#baseDir, version))) {
-      throw new Error(`Selected sshcode@${version} runtime is missing or incomplete.`);
+      throw new Error(`SSHCode ${version} is not completely installed. Try the update again.`);
     }
     if (this.#stopping) return;
     const paths = runtimePaths(this.#baseDir, version);
@@ -803,23 +811,23 @@ export class Launcher {
     const reject = (reason: string) =>
       sendMessage(child.process, { type: "update-rejected", reason });
     if (child.role !== "active") {
-      await reject("Only the active server can request an update.");
+      await reject("This computer is already being updated.");
       return;
     }
     if (child.version !== this.#state.activeVersion) {
-      await reject("The requesting server is not the selected active version.");
+      await reject("This computer is already being updated.");
       return;
     }
     if (this.#state.update?.status === "pending") {
-      await reject("Another server update is already pending.");
+      await reject("This computer is already being updated.");
       return;
     }
     if (!isExactServiceVersion(message.targetVersion)) {
-      await reject("The requested target is not an exact version.");
+      await reject("This is not a version of SSHCode.");
       return;
     }
     if (compareExactServiceVersions(message.targetVersion, child.version) <= 0) {
-      await reject("Remote updates must select a newer server version.");
+      await reject("This computer already has this version or a newer one.");
       return;
     }
     if (!NodePath.isAbsolute(message.dbPath)) {
@@ -827,7 +835,7 @@ export class Launcher {
       return;
     }
     if (!(await runtimeExists(this.#baseDir, message.targetVersion))) {
-      await reject("The requested target runtime is missing or incomplete.");
+      await reject("The downloaded version is not complete. Try again.");
       return;
     }
     // A check that cannot run refuses the update too: the alternative is
@@ -885,7 +893,7 @@ export class Launcher {
         await this.#returnToPrevious(pending, "rolled-back", "invalid-prepared", child);
         return;
       }
-      throw new Error("Trial child reported prepared for an unexpected update.");
+      throw new Error("The new version did not start as expected. Try the update again.");
     }
     this.#clearTimer();
     const committed = terminalUpdate({ pending, status: "committed" });
@@ -952,7 +960,7 @@ export class Launcher {
       )
     )
       return;
-    throw new Error(`Active child exited unexpectedly (${String(code ?? signal ?? "unknown")}).`);
+    throw new Error(`SSHCode's server stopped by itself (${String(code ?? signal ?? "unknown")}).`);
   }
 
   /**
@@ -991,16 +999,21 @@ export class Launcher {
       this.#child = null;
       await terminateChild(child.process);
     }
-    if (await this.#deferForDiskSpace(() => this.#returnToPrevious(pending, status, reason)))
-      return;
-    await restoreDatabaseBackup(this.#baseDir, pending);
     const outcome = terminalUpdate({ pending, status, reason });
     const next: ServiceState = {
       ...this.#state,
       activeVersion: pending.fromVersion,
       update: outcome,
     };
-    await writeServiceState(this.#statePath, next);
+    try {
+      // Tried on a full disk too: it is often the trial that filled it, and this frees that again.
+      await restoreDatabaseBackup(this.#baseDir, pending);
+      await writeServiceState(this.#statePath, next);
+    } catch (cause) {
+      if (await this.#deferForDiskSpace(() => this.#returnToPrevious(pending, status, reason)))
+        return;
+      throw cause;
+    }
     this.#state = next;
     await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
     await this.#startChild(next.activeVersion, "active", outcome);

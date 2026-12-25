@@ -164,6 +164,40 @@ it.effect("bounds the entire prompt and retains recent actionable text with its 
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("tells the lead how many updates did not fit, and which chats to read them in", () =>
+  Effect.gen(function* () {
+    const second = ThreadId.make("thread:second");
+    const report = (index: number, sender?: ThreadId) => ({
+      ...held(index, sender),
+      text: `Report ${index} ` + "x".repeat(7_000),
+    });
+    const three = [report(1), report(2, second), report(3)].reduce(addHeldMessage, []);
+    const combined = (yield* combineHeldMessages(parentId, three))!;
+    assert.isTrue(
+      combined.text.startsWith(
+        `Your subagents sent 3 updates while you were idle. The first is left out; read it in ${childId}.\n\nFrom "Agent ${second}"`,
+      ),
+    );
+    const five = [report(4, second), report(5)].reduce(addHeldMessage, three);
+    assert.include(
+      (yield* combineHeldMessages(parentId, five))!.text,
+      `sent 5 updates while you were idle. The first 3 are left out; read them in ${childId}, ${second}.`,
+    );
+    // One that fills the room alone still says what it pushed out.
+    const alone = addHeldMessage(
+      [{ ...held(1), senderTitle: "x".repeat(120), text: "x".repeat(8_000) }],
+      { ...held(2, second), senderTitle: "x".repeat(120), text: "y".repeat(8_000) },
+    );
+    assert.lengthOf(alone, 1);
+    const single = (yield* combineHeldMessages(parentId, alone))!;
+    assert.isTrue(
+      single.text.startsWith(`The first update is left out; read it in ${childId}.\n\nyyy`),
+    );
+    assert.equal(single.messageId, held(2).messageId);
+    assert.isAtMost(single.text.length, MAX_HELD_TEXT);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect(
   "distinguishes overlapping held batches and keeps single-message receipt identities",
   () =>

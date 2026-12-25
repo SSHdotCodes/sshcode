@@ -78,6 +78,7 @@ import {
 } from "@t3tools/provider-core/server/snapshotSettings";
 import {
   codexContinuationIdentity,
+  codexSignInCommand,
   CODEX_SQLITE_RECOVERY_GUIDANCE,
   materializeCodexShadowHome,
   mergeCodexEnvironment,
@@ -257,18 +258,24 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv, Path.Pat
               detail:
                 cause.detail === CODEX_SQLITE_RECOVERY_GUIDANCE
                   ? CODEX_SQLITE_RECOVERY_GUIDANCE
-                  : "Failed to build Codex orchestration adapter.",
+                  : "SSHCode could not set up Codex. It tries again by itself.",
               cause,
             }),
         ),
       );
 
       const signInHome =
-        homeLayout.effectiveHomePath ?? processEnv.CODEX_HOME ?? homeLayout.sharedHomePath;
+        homeLayout.effectiveHomePath ??
+        (processEnv.CODEX_HOME?.trim() || homeLayout.sharedHomePath);
       const statPaths = [
         pathService.join(signInHome, "auth.json"),
-        pathService.join(homeLayout.sharedHomePath, "config.toml"),
-        pathService.join(homeLayout.sharedHomePath, "AGENTS.md"),
+        // Without folders of its own, an instance reads the settings beside its sign-in.
+        ...["config.toml", "AGENTS.md"].map((name) =>
+          pathService.join(
+            homeLayout.effectiveHomePath === undefined ? signInHome : homeLayout.sharedHomePath,
+            name,
+          ),
+        ),
       ];
       // Bounded single-entry stat cache per instance: skips spawning `codex app-server`
       // on periodic checks when binary, auth, and config are unchanged and limits are fresh.
@@ -378,7 +385,7 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv, Path.Pat
             new ProviderDriverError({
               driver: DRIVER_KIND,
               instanceId,
-              detail: `Failed to build Codex snapshot: ${cause.message ?? String(cause)}`,
+              detail: `SSHCode could not set up Codex. It tries again by itself. (${cause.message ?? String(cause)})`,
               cause,
             }),
         ),
@@ -387,6 +394,7 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv, Path.Pat
         ...snapshot,
         refresh: Ref.set(bypassStatCacheRef, true).pipe(Effect.andThen(snapshot.refresh)),
       };
+      const signInCommand = yield* codexSignInCommand(signInHome);
       const textGeneration = yield* makeCodexTextGeneration(
         effectiveConfig,
         processEnv,
@@ -414,7 +422,7 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv, Path.Pat
                   new ProviderDriverError({
                     driver: DRIVER_KIND,
                     instanceId,
-                    detail: `Failed to probe Codex skills for '${cwd}'`,
+                    detail: "The Codex skills of this project could not be read. Try again.",
                     cause,
                   }),
               ),
@@ -453,7 +461,7 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv, Path.Pat
                 new ProviderDriverError({
                   driver: DRIVER_KIND,
                   instanceId,
-                  detail: "Codex could not redeem the reset credit.",
+                  detail: "Codex could not use the reset. Try again.",
                   cause,
                 }),
             ),
@@ -497,6 +505,7 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv, Path.Pat
           Effect.andThen(Ref.set(liveUsageLimitsRef, undefined)),
           Effect.andThen(snapshot.invalidate ?? Effect.void),
         ),
+        ...(processEnv.OPENAI_API_KEY?.trim() ? {} : { signInCommand }),
         snapshotForCwd,
         consumeResetCredit,
         orchestrationAdapter,

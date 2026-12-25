@@ -140,3 +140,26 @@ it.effect("holds a backup account back while the one it backs up has a week left
     assert.isUndefined(yield* pick([ultra, pro]));
   }),
 );
+
+it.effect(
+  "never balances onto a sibling account ruled out by owner preferences unless user-named",
+  () =>
+    Effect.gen(function* () {
+      const providers = [account("busy", 90), account("ruled_out", 0)];
+      assert.isUndefined(
+        yield* pick(providers, undefined, {
+          rulesOut: (_model, instanceId) => instanceId === "ruled_out",
+        }),
+      );
+      assert.equal(
+        yield* pick(
+          providers,
+          { model: opus, userNamedModel: true },
+          {
+            rulesOut: (_model, instanceId) => instanceId === "ruled_out",
+          },
+        ),
+        "ruled_out",
+      );
+    }),
+);

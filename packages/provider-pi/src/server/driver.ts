@@ -6,7 +6,6 @@
  * Pi state (sessions, settings, extensions, auth) lives in the user's own
  * `~/.pi/agent`, so continuation identity uses the default instance grouping.
  */
-import { type ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
 import { PiSettings, StepCodeSettings } from "../settings.ts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -53,6 +52,7 @@ import {
   type ServerProviderDraft,
 } from "@t3tools/provider-core/server/snapshotProbe";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
+import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import {
   makeCachedProviderMaintenanceResolution,
   makeManualOnlyProviderMaintenanceCapabilities,
@@ -81,23 +81,6 @@ export type PiDriverEnv =
   | HttpClient.HttpClient
   | ProviderLatestVersions.ProviderLatestVersions
   | Path.Path;
-
-const withInstanceIdentity =
-  (input: {
-    readonly instanceId: ProviderInstance["instanceId"];
-    readonly driverKind: ProviderDriverKind;
-    readonly displayName: string | undefined;
-    readonly accentColor: string | undefined;
-    readonly continuationGroupKey: string;
-  }) =>
-  (snapshot: ServerProviderDraft): ServerProvider => ({
-    ...snapshot,
-    instanceId: input.instanceId,
-    driver: input.driverKind,
-    ...(input.displayName ? { displayName: input.displayName } : {}),
-    ...(input.accentColor ? { accentColor: input.accentColor } : {}),
-    continuation: { groupKey: input.continuationGroupKey },
-  });
 
 function makePiDriver(
   flavor: PiFlavor,
@@ -186,7 +169,7 @@ function makePiDriver(
                 new ProviderDriverError({
                   driver: driverKind,
                   instanceId,
-                  detail: `Failed to build ${flavor.label} orchestration adapter.`,
+                  detail: `SSHCode could not set up ${flavor.label}. It tries again by itself.`,
                   cause,
                 }),
             ),
@@ -271,7 +254,9 @@ function makePiDriver(
                 }
               : yield* fileSystem.makeDirectory(probeCwd, { recursive: true }).pipe(
                   Effect.ignore,
-                  Effect.andThen(checkPiProviderStatus(effectiveConfig, processEnv, probeCwd, flavor)),
+                  Effect.andThen(
+                    checkPiProviderStatus(effectiveConfig, processEnv, probeCwd, flavor),
+                  ),
                   Effect.tap((freshDraft) =>
                     Effect.sync(() => {
                       if (
@@ -346,7 +331,7 @@ function makePiDriver(
               new ProviderDriverError({
                 driver: driverKind,
                 instanceId,
-                detail: `Failed to build ${flavor.label} snapshot.`,
+                detail: `SSHCode could not set up ${flavor.label}. It tries again by itself.`,
                 cause,
               }),
           ),
@@ -374,7 +359,7 @@ function makePiDriver(
                     new ProviderDriverError({
                       driver: driverKind,
                       instanceId,
-                      detail: "Failed to build Step Code sign-in.",
+                      detail: "The Step Code sign-in could not be set up. Try again.",
                       cause,
                     }),
                 ),
@@ -404,7 +389,7 @@ function makePiDriver(
                         new ProviderDriverError({
                           driver: driverKind,
                           instanceId,
-                          detail: `Failed to discover ${flavor.label} workspace commands.`,
+                          detail: `The ${flavor.label} commands of this project could not be read. Try again.`,
                           cause,
                         }),
                     ),

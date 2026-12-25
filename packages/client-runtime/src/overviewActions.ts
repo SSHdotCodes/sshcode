@@ -8,6 +8,7 @@ import {
   type OverviewActionOffer,
   type TurnItemId,
 } from "@t3tools/contracts";
+import { stoppableRunId } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Schema from "effect/Schema";
 
 import { failedRunContinuation, NEEDS_YOU_CONTINUE_TEXT } from "./needsYou.ts";
@@ -27,8 +28,13 @@ export interface OverviewOfferedAction extends OverviewActionOffer {
 
 export const OVERVIEW_DONE_ACTIONS_STORAGE_KEY = "t3code:overview-done-actions";
 
-const BUTTON_LABELS = { send: "Send", stop: "Stop", retry: "Retry", open: "Open" } as const;
-const RESULT_LABELS = { send: "Sent", stop: "Stopped", retry: "Retried", open: "Opened" } as const;
+const BUTTON_LABELS = { send: "Send", stop: "Stop", retry: "Try again", open: "Open" } as const;
+const RESULT_LABELS = {
+  send: "Sent",
+  stop: "Stopped",
+  retry: "Tried again",
+  open: "Opened",
+} as const;
 
 export function overviewActionCopy(offer: OverviewOfferedAction, done: boolean) {
   switch (offer.action) {
@@ -84,7 +90,7 @@ export function overviewActionCommand(
     `overview-action:${offer.id}${attempt === undefined ? "" : `:${attempt}`}`,
   );
   if (offer.action === "stop") {
-    return offer.runId !== undefined && shell.activeRunId === offer.runId
+    return offer.runId !== undefined && stoppableRunId(shell) === offer.runId
       ? { type: "stop", input: { commandId, threadId: shell.id, runId: offer.runId } }
       : null;
   }

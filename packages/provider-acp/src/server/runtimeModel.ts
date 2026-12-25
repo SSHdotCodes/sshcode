@@ -7,6 +7,7 @@ import * as Schema from "effect/Schema";
 import * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpSchemaV1 from "effect-acp/schema-v1";
 import {
+  commandFromToolTitle,
   deriveToolActivityPresentation,
   mergeToolActivityData,
 } from "@t3tools/shared/toolActivity";
@@ -227,6 +228,40 @@ export function applyAcpAgentTerminalUpdate(
   }
   return next;
 }
+
+/** Characters of output that all exited terminals of one session keep together. */
+const MAX_EXITED_TERMINAL_OUTPUT_CHARS = 2 * 1024 * 1024;
+
+/**
+ * An agent's own terminals by id. An exited one keeps its command and exit status for the whole
+ * session, but its output only while it is among the newest: the chat already has it.
+ */
+export const makeAcpAgentTerminals = (maxExitedChars = MAX_EXITED_TERMINAL_OUTPUT_CHARS) => {
+  const terminals = new Map<string, AcpAgentTerminalState>();
+  /** Exited terminals that still have output, oldest first, with its length. */
+  const exited = new Map<string, number>();
+  let exitedChars = 0;
+  return {
+    get: (key: string) => terminals.get(key),
+    update: (key: string, update: AcpAgentTerminalUpdate): AcpAgentTerminalState => {
+      const next = applyAcpAgentTerminalUpdate(terminals.get(key), update);
+      terminals.set(key, next);
+      exitedChars -= exited.get(key) ?? 0;
+      exited.delete(key);
+      if (next.exitStatus !== undefined && next.output.length > 0) {
+        exited.set(key, next.output.length);
+        exitedChars += next.output.length;
+      }
+      for (const [oldest, chars] of exited) {
+        if (exitedChars <= maxExitedChars || oldest === key) break;
+        exited.delete(oldest);
+        exitedChars -= chars;
+        terminals.set(oldest, { ...terminals.get(oldest)!, output: "", outputBytes: 0 });
+      }
+      return next;
+    },
+  };
+};
 
 export type AcpPlanUpdate =
   | {
@@ -569,14 +604,6 @@ function normalizeCommandValue(value: unknown): string | undefined {
   return parts.length > 0 ? parts.join(" ") : undefined;
 }
 
-function extractCommandFromTitle(title: string | undefined): string | undefined {
-  if (!title) {
-    return undefined;
-  }
-  const match = /`([^`]+)`/.exec(title);
-  return match?.[1]?.trim() || undefined;
-}
-
 function extractToolCallCommand(
   rawInput: unknown,
   title: string | undefined,
@@ -597,11 +624,11 @@ function extractToolCallCommand(
     }
   }
   // Titles like `Read \`src/a.ts\`` are not commands. Only execute tools
-  // fall back to a backtick or bare title.
+  // fall back to a title.
   if (kind !== "execute") {
     return undefined;
   }
-  return extractCommandFromTitle(title);
+  return commandFromToolTitle(title);
 }
 
 function filePathFromToolValue(value: unknown): string | undefined {
@@ -997,9 +1024,11 @@ function makeToolCallState(
         fallbackSummary: title ?? "Tool",
       })
     : undefined;
-  // An update carrying only output (Kimi CLI's final one) would title the call
-  // "Tool" and overwrite the title it already had when merged.
-  const titled = title !== undefined || kind !== undefined || command !== undefined;
+  // An update without a title of its own (Kimi CLI's and Mistral Vibe's final one, MiniMax
+  // Code's with the input) must not title the call "Tool" over the title it already had.
+  const titled =
+    title !== undefined ||
+    ((kind !== undefined || command !== undefined) && presentation?.summary !== "Tool");
   return {
     toolCallId,
     ...(kind ? { kind } : {}),
@@ -1198,7 +1227,29 @@ export function acpMcpDispatch(identity: AcpMcpToolCallIdentity, rawInput: unkno
 }
 
 /** Matches an invocation of T3's `acp-mcp-call` bridge fallback CLI. */
-const ACP_MCP_FALLBACK_CALL = /(?:^|[\s"'=])acp-mcp-call[\s"']+([A-Za-z0-9_.-]+)(?:\s+(.+?))?\s*$/u;
+const ACP_MCP_FALLBACK_CALL =
+  /(?:^|[\s"'=])acp-mcp-call[\s"']+([A-Za-z0-9_.-]+)(?:\s+('[^']*'|"(?:[^"\\]|\\[\s\S])*"|.+?))?\s*$/u;
+
+/** Quoted text and escaped characters: a `;` or `&&` in them is no part of the command line. */
+const SHELL_QUOTED = /\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"/gu;
+/** Programs that only read the call's answer further down a pipe. */
+const ANSWER_READER = /^\s*(?:jq|head|tail|cat|grep|wc|cut|python3? -m json\.tool)(?![\w-])/u;
+
+/** Whether a command line runs the fallback call alone, apart from a `cd` before it and readers after it. */
+function runsOnlyFallbackCall(before: string, after: string) {
+  // The quote left open belongs to a wrapper such as `bash -lc "cd … && …"`.
+  const earlier = before
+    .replace(SHELL_QUOTED, "")
+    .split(/[;&|\n]+/u)
+    .slice(0, -1);
+  const rest = after.replace(SHELL_QUOTED, "").replace(/\d?>&\d/gu, "");
+  const [, ...readers] = rest.split("|");
+  return (
+    earlier.every((part) => /^(?:[^'"]*['"])?\s*(?:cd\s[^'"]*)?$/u.test(part)) &&
+    !/[;&\n]/u.test(rest) &&
+    readers.every((part) => ANSWER_READER.test(part))
+  );
+}
 
 function acpMcpFallbackInput(value: string | undefined): Record<string, unknown> | undefined {
   if (value === undefined) return undefined;
@@ -1373,7 +1424,10 @@ export function extractMcpToolCallIdentity(
   ];
   for (const command of commands) {
     const match = ACP_MCP_FALLBACK_CALL.exec(command);
-    if (match?.[1] !== undefined) {
+    if (
+      match?.[1] !== undefined &&
+      runsOnlyFallbackCall(command.slice(0, match.index), match[2]?.trim() ?? "")
+    ) {
       // The acp-mcp-call CLI exists only as T3's bridge fallback, so the
       // server identity is T3's by construction.
       const input = acpMcpFallbackInput(match[2]);
@@ -1458,6 +1512,8 @@ export function parsePermissionRequest(
   const detail =
     paths ??
     command ??
+    // The presented title of a command without a known input field is only "Ran command".
+    (kind === "execute" ? params.toolCall.title?.trim() || undefined : undefined) ??
     toolCall?.title ??
     toolCall?.detail ??
     (typeof params.sessionId === "string" ? `Session ${params.sessionId}` : undefined);

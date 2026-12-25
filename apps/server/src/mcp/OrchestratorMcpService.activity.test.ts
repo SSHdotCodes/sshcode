@@ -30,6 +30,7 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { taskReference } from "../orchestration-v2/taskReference.ts";
 import type * as McpInvocationContext from "./McpInvocationContext.ts";
 import { liveThreadShell, idleThreadProjection } from "./McpToolAccess.testkit.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
@@ -726,7 +727,8 @@ it("a chat list for an unknown project says so instead of looking empty", async 
       .listThreads(makeScope(), { projectId: ProjectId.make("sshcode") })
       .pipe(Effect.flip);
     expect(unknown.message).toContain("Unknown project");
-    expect((yield* service.listThreads(makeScope(), { projectId: known })).threads).toEqual([]);
+    const empty = yield* service.listThreads(makeScope(), { projectId: known });
+    expect(empty.threads).toEqual([]);
   }).pipe(
     Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))),
     Effect.scoped,
@@ -735,6 +737,7 @@ it("a chat list for an unknown project says so instead of looking empty", async 
 });
 
 it("read and list expose pending work, omit empty state, and keep provider metadata private", async () => {
+  const delegated = "delegated-task:command%3Amcp%3Arequest%3Adelegate-task%3Areview";
   const tasks = [
     {
       taskId: "monitor:1",
@@ -745,6 +748,7 @@ it("read and list expose pending work, omit empty state, and keep provider metad
     { taskId: "command:1", kind: "command" as const },
     { taskId: "child:1", kind: "subagent" as const, childThreadId, parentTaskId: "private" },
     { taskId: "opaque:1", kind: "background_task" as const },
+    { taskId: `turn-item:${delegated}`, kind: "subagent" as const, childThreadId },
   ];
   let shell: OrchestrationV2ThreadShell = {
     ...liveThreadShell(parentThreadId, { activeRunId: null }),
@@ -792,6 +796,8 @@ it("read and list expose pending work, omit empty state, and keep provider metad
       { taskId: "command:1", kind: "command" },
       { taskId: "child:1", kind: "subagent", childThreadId },
       { taskId: "opaque:1", kind: "background_task" },
+      // The short id agents get from delegate_task, which task_status and task_cancel accept.
+      { taskId: taskReference(`node:${delegated}`), kind: "subagent", childThreadId },
     ];
     for (const result of [read.thread, list.threads[0]]) {
       expect(result?.status).toBe("waiting");

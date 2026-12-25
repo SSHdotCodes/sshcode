@@ -13,6 +13,7 @@ import {
   PullRequestProviderError,
   type ProviderRepositoryRef,
   type PullRequestProviderApi,
+  requireUnmovedHead,
 } from "@t3tools/source-control-core/server/PullRequestProvider";
 
 import * as GitCafeApi from "./GitCafeApi.ts";
@@ -433,6 +434,12 @@ export const make = Effect.gen(function* () {
   ) {
     const pull = yield* readPull("merge", input);
     if (pull.state === "merged") return;
+    yield* requireUnmovedHead({
+      provider: SourceControlProviderKind.make("gitcafe"),
+      operation: "merge",
+      expected: input.expectedHeadSha,
+      current: pull.headOid,
+    });
     if (pull.mergeRoute === "unsupported")
       return yield* failure("merge", "This GitCafe pull request has no supported merge route.");
     const base = yield* repositoryPath("merge", input);
@@ -775,6 +782,13 @@ export const make = Effect.gen(function* () {
       const pull = yield* readPull("submitReview", input);
       if (pull.headOid === null)
         return yield* failure("submitReview", "GitCafe has not reported the pull request's head.");
+      if (input.verdict === "approve")
+        yield* requireUnmovedHead({
+          provider: SourceControlProviderKind.make("gitcafe"),
+          operation: "submitReview",
+          expected: input.headSha,
+          current: pull.headOid,
+        });
       const path = yield* pullPath("submitReview", input);
       yield* read(
         "submitReview",

@@ -236,10 +236,12 @@ export function normalizePost(
       p.replyingToID ??
       record(p.parent).id_str,
   );
+  // Only the embed cuts long posts short; in a mirror's full text a closing "..." is the author's.
   const incomplete =
-    (source === "syndication" && Boolean(p.note_tweet) && !str(noteData.text)) ||
-    (article !== undefined && !articleText) ||
-    /(?:…|\.\.\.)\s*(?:https?:\/\/\S+)?$/.test(text);
+    (source === "syndication" &&
+      ((Boolean(p.note_tweet) && !str(noteData.text)) ||
+        /(?:…|\.\.\.)\s*(?:https?:\/\/\S+)?$/.test(text))) ||
+    (article !== undefined && !articleText);
   return {
     id,
     ...(parentId && /^[1-9]\d{0,24}$/.test(parentId) ? { parentId } : {}),

@@ -1,3 +1,4 @@
+import { privateNameNow } from "./usePrivacyMode";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import { availableScratchWorkspaceRoot } from "@t3tools/client-runtime/operations/projects";
@@ -230,9 +231,12 @@ export function useScratchProject() {
       if (known !== null) return known;
       // Right after a restart the machine may still be starting: wait for it.
       if (scratchWorkspaceRootFor(environmentId) === null) {
-        const label =
+        const label = privateNameNow(
+          "Computer",
+          environmentId,
           environments.find((entry) => entry.environmentId === environmentId)?.label ??
-          "this computer";
+            "this computer",
+        );
         let waitingToast: string | undefined;
         const waiting = setTimeout(() => {
           waitingToast = toastManager.add({ type: "loading", title: `Waiting for ${label}…` });

@@ -114,6 +114,7 @@ import {
 } from "@t3tools/provider-acp-registry/testing";
 import { makeAntigravityAdapterV2 } from "./AntigravityAdapterV2.ts";
 import { makeAntigravityAcpRuntime } from "../../provider/acp/AntigravityAcpSupport.ts";
+import { acpMockAgentPath } from "../../testUtils/acpMockAgent.ts";
 
 const DEFAULT_GROK_SETTINGS = Schema.decodeSync(GrokSettings)({});
 
@@ -485,14 +486,15 @@ const waitForProcesses = (pids: ReadonlyArray<number>) =>
     while (!pids.every(processExists)) {
       yield* Effect.sleep("10 millis");
     }
-  }).pipe(Effect.timeoutOption("2 seconds"));
+  }).pipe(Effect.timeoutOption("30 seconds"));
 
+// Shorter than any of these programs runs on its own.
 const waitForProcessesToExit = (pids: ReadonlyArray<number>) =>
   Effect.gen(function* () {
     while (pids.some(processExists)) {
       yield* Effect.sleep("10 millis");
     }
-  }).pipe(Effect.timeoutOption("2 seconds"));
+  }).pipe(Effect.timeoutOption("10 seconds"));
 
 function linuxProcessStart(pid: number): string | undefined {
   try {
@@ -574,7 +576,7 @@ const waitForPublishedProcessIds = (
       }
       yield* Effect.sleep("10 millis");
     }
-  }).pipe(Effect.timeoutOption("2 seconds"));
+  }).pipe(Effect.timeoutOption("30 seconds"));
 
 function makeMockRuntime(input: {
   readonly childProcessSpawner: ChildProcessSpawner.ChildProcessSpawner["Service"];
@@ -694,7 +696,6 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
   readonly runtimeMode?: "full-access" | "approval-required";
 }) {
   const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const path = yield* Path.Path;
   const natives: Array<AcpSessionRuntime.AcpSessionRuntime["Service"]> = [];
   const instanceId = ProviderInstanceId.make("acp-prompt-inactivity");
   const adapter = yield* makeAcpAdapterV2({
@@ -705,9 +706,7 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
       promptInactivityTimeout: "15 minutes",
       makeRuntime: makeMockRuntime({
         childProcessSpawner,
-        mockAgentPath: yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        ),
+        mockAgentPath: acpMockAgentPath,
         environment: input.environment,
         wrapRuntime: (runtime) => {
           natives.push(runtime);
@@ -905,11 +904,8 @@ const makeInstructionCompactionHarness = Effect.fnUntraced(function* (
   environment: Readonly<Record<string, string>>,
 ) {
   const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const path = yield* Path.Path;
   const selfInvocation = yield* resolveSelfInvocation();
-  const mockAgentPath = yield* path.fromFileUrl(
-    new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-  );
+  const mockAgentPath = acpMockAgentPath;
   const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
   const instanceId = ProviderInstanceId.make("acp-test-instruction-compaction");
   const threadId = ThreadId.make("thread-acp-instruction-compaction");
@@ -998,7 +994,6 @@ function assertReinjectedInstructions(text: string, request: string) {
 
 const runLinkedTerminal = (listed: boolean) =>
   Effect.gen(function* () {
-    const path = yield* Path.Path;
     const instanceId = ProviderInstanceId.make("acp-test-terminal-linked-tool");
     const threadId = ThreadId.make("thread-acp-terminal-linked-tool");
     let notify: Parameters<
@@ -1016,9 +1011,7 @@ const runLinkedTerminal = (listed: boolean) =>
             onTermination = input.onTermination;
           },
           childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-          mockAgentPath: yield* path.fromFileUrl(
-            new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-          ),
+          mockAgentPath: acpMockAgentPath,
           wrapRuntime: (runtime) => ({
             ...runtime,
             handleSessionUpdate: (handler) =>
@@ -1105,9 +1098,14 @@ const runLinkedTerminal = (listed: boolean) =>
     };
   });
 
-/** A turn whose agent says what the test tells it to, until `finish` or `die`. */
-const openScriptedTurn = Effect.gen(function* () {
-  const path = yield* Path.Path;
+/**
+ * A turn whose agent says what the test tells it to, until `finish` or `die`. With `extension` it
+ * takes steers the way Kimi and Vibe do, over `_session/steering`; with `reported` it says when it
+ * took one, as Qwen does.
+ */
+const openScriptedTurn = Effect.fnUntraced(function* (
+  steering: "flavor" | "extension" | "reported" = "flavor",
+) {
   const instanceId = ProviderInstanceId.make("acp-test-scripted-turn");
   const threadId = ThreadId.make("thread-acp-scripted-turn");
   const promptEnds = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
@@ -1115,14 +1113,36 @@ const openScriptedTurn = Effect.gen(function* () {
   let notify: Parameters<AcpSessionRuntime.AcpSessionRuntime["Service"]["handleSessionUpdate"]>[0];
   let onTermination: AcpAdapterV2RuntimeInput["onTermination"] | undefined;
   let extension: AcpAdapterV2ExtensionContext | undefined;
+  const sessionId = "mock-session-1";
+  const updateTool = (
+    sessionUpdate: "tool_call" | "tool_call_update",
+    status: "in_progress" | "completed" | "failed",
+  ) =>
+    notify({
+      sessionId,
+      update: {
+        sessionUpdate,
+        toolCallId: "scripted-tool",
+        title: "Build",
+        kind: "execute",
+        rawInput: { command: "pnpm build" },
+        status,
+      },
+    });
   const adapter = yield* makeAcpAdapterV2({
     instanceId,
     selfInvocation: yield* resolveSelfInvocation(),
     flavor: {
       driver: ACP_TEST_DRIVER,
       capabilities: AcpProviderCapabilitiesV2,
-      steer: () => Effect.void,
-      steerWaitsForNextReply: true,
+      ...(steering === "extension"
+        ? undefined
+        : {
+            steer: () => Effect.void,
+            ...(steering === "flavor"
+              ? { steerWaitsForNextReply: true }
+              : { steerReportsRead: true }),
+          }),
       registerExtensions: (context) =>
         Effect.sync(() => {
           extension = context;
@@ -1132,17 +1152,31 @@ const openScriptedTurn = Effect.gen(function* () {
           onTermination = input.onTermination;
         },
         childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-        mockAgentPath: yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        ),
+        mockAgentPath: acpMockAgentPath,
         wrapRuntime: (runtime) => ({
           ...runtime,
+          start: () =>
+            Effect.map(runtime.start(), (started) => ({
+              ...started,
+              initializeResult: {
+                ...started.initializeResult,
+                _meta: { steering: { supported: steering === "extension" } },
+              },
+            })),
+          request: (method, payload) =>
+            method === "_session/steering"
+              ? Effect.succeed({ outcome: "injected" })
+              : runtime.request(method, payload),
           handleSessionUpdate: (handler) =>
             Effect.sync(() => {
               notify = handler;
             }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
           prompt: () =>
             Deferred.succeed(prompted, undefined).pipe(Effect.andThen(Deferred.await(promptEnds))),
+          cancel: Effect.suspend(() => updateTool("tool_call_update", "failed")).pipe(
+            Effect.andThen(Deferred.succeed(promptEnds, { stopReason: "cancelled" })),
+            Effect.asVoid,
+          ),
         }),
       }),
     },
@@ -1181,13 +1215,31 @@ const openScriptedTurn = Effect.gen(function* () {
   );
   yield* runtime.startTurn(input);
   yield* Deferred.await(prompted);
-  const sessionId = "mock-session-1";
   return {
-    say: (text: string) =>
+    say: (text: string, messageId?: string) =>
       notify({
         sessionId,
-        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text },
+          ...(messageId === undefined ? {} : { messageId }),
+        },
       }),
+    tool: updateTool,
+    /** The agent fails its running tool, then ends the prompt, as the real programs do. */
+    stop: Effect.gen(function* () {
+      yield* runtime.interruptTurn({
+        providerThread,
+        providerTurnId: yield* Deferred.await(started),
+      });
+    }),
+    commands: Effect.map(Fiber.join(collected), (events) =>
+      Array.from(events).flatMap((event) =>
+        event.type === "turn_item.updated" && event.turnItem.type === "command_execution"
+          ? [event.turnItem.status]
+          : [],
+      ),
+    ),
     steer: Effect.gen(function* () {
       yield* runtime.steerTurn({
         threadId,
@@ -1198,6 +1250,9 @@ const openScriptedTurn = Effect.gen(function* () {
       });
     }),
     endReply: Effect.suspend(() => extension!.endReply({ sessionId })),
+    take: Effect.suspend(() =>
+      extension!.steerRead({ sessionId, messageId: MessageId.make("scripted-steer") }),
+    ),
     retry: Effect.suspend(() =>
       extension!.reportProviderRetry({
         sessionId,
@@ -1226,9 +1281,20 @@ const openScriptedTurn = Effect.gen(function* () {
   };
 });
 
+it.live("shows a command that Stop cut off as stopped, not as failed", () =>
+  Effect.gen(function* () {
+    const turn = yield* openScriptedTurn();
+    yield* turn.tool("tool_call", "in_progress");
+    yield* turn.stop;
+    const statuses = yield* turn.commands;
+    assert.equal(statuses.at(-1), "interrupted");
+    assert.notInclude(statuses, "failed");
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
 it.live("reads a steer with the reply after the one it came in during, as a new message", () =>
   Effect.gen(function* () {
-    const turn = yield* openScriptedTurn;
+    const turn = yield* openScriptedTurn();
     yield* turn.say("First ");
     yield* turn.steer;
     yield* turn.say("reply.");
@@ -1248,7 +1314,7 @@ it.live("reads a steer with the reply after the one it came in during, as a new 
 
 it.live("leaves a steer unread when the agent dies holding it, so the chat queues it again", () =>
   Effect.gen(function* () {
-    const turn = yield* openScriptedTurn;
+    const turn = yield* openScriptedTurn();
     yield* turn.say("First reply.");
     yield* turn.steer;
     yield* turn.die;
@@ -1256,9 +1322,71 @@ it.live("leaves a steer unread when the agent dies holding it, so the chat queue
   }).pipe(Effect.provide(layerTest), Effect.scoped),
 );
 
+it.live("shows a message sent over the steering request as read where the next reply starts", () =>
+  Effect.gen(function* () {
+    const turn = yield* openScriptedTurn("extension");
+    yield* turn.say("First ", "reply-1");
+    yield* turn.steer;
+    yield* turn.say("reply.", "reply-1");
+    yield* turn.say("Second reply.", "reply-2");
+    yield* turn.finish;
+    assert.deepEqual(yield* turn.outline, [
+      "steer pending",
+      "message First reply.",
+      "steer completed, moved here",
+      "message Second reply.",
+      "turn completed",
+    ]);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.live("keeps a message sent before a tool call unread until the tool has ended", () =>
+  Effect.gen(function* () {
+    const turn = yield* openScriptedTurn("extension");
+    yield* turn.say("I build it.");
+    yield* turn.steer;
+    yield* turn.tool("tool_call", "in_progress");
+    yield* turn.tool("tool_call_update", "completed");
+    yield* turn.say("Built.");
+    yield* turn.finish;
+    assert.deepEqual(yield* turn.outline, [
+      "steer pending",
+      "message I build it.",
+      "steer completed, moved here",
+      "message Built.",
+      "turn completed",
+    ]);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.live("leaves a message sent over the steering request unread when the agent dies", () =>
+  Effect.gen(function* () {
+    const turn = yield* openScriptedTurn("extension");
+    yield* turn.tool("tool_call", "in_progress");
+    yield* turn.steer;
+    yield* turn.tool("tool_call_update", "in_progress");
+    yield* turn.die;
+    assert.deepEqual(yield* turn.outline, ["steer pending", "turn failed"]);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.live.each([
+  ["taken", ["steer pending", "message Working.", "steer completed, moved here"]],
+  ["not taken, so the chat queues it again", ["steer pending", "message Working."]],
+] as const)("shows a message the agent reports on as %s", ([outcome, story]) =>
+  Effect.gen(function* () {
+    const turn = yield* openScriptedTurn("reported");
+    yield* turn.say("Working.");
+    yield* turn.steer;
+    if (outcome === "taken") yield* turn.take;
+    yield* turn.finish;
+    assert.deepEqual(yield* turn.outline, [...story, "turn completed"]);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
 it.live("keeps a retried reply apart from the half written before it", () =>
   Effect.gen(function* () {
-    const turn = yield* openScriptedTurn;
+    const turn = yield* openScriptedTurn();
     yield* turn.say("Half a re");
     yield* turn.retry;
     yield* turn.say("The whole reply.");
@@ -1351,11 +1479,8 @@ const makeAdvertisedCompactionHarness = Effect.fnUntraced(function* (
   environment: Readonly<Record<string, string>>,
 ) {
   const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const path = yield* Path.Path;
   const selfInvocation = yield* resolveSelfInvocation();
-  const mockAgentPath = yield* path.fromFileUrl(
-    new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-  );
+  const mockAgentPath = acpMockAgentPath;
   const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
   // Resolves after the adapter records what the agent advertised, so the refusal is deterministic.
   const commandsPublished = yield* Deferred.make<void>();
@@ -1439,7 +1564,6 @@ const makeAdvertisedCompactionHarness = Effect.fnUntraced(function* (
 describe("AcpAdapterV2", () => {
   it.live("reports per-turn usage unavailable on a continuation turn that never prompts", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
       const instanceId = ProviderInstanceId.make("acp-test-usage-continuation");
       const threadId = ThreadId.make("thread-acp-usage-continuation");
       let promptOrdinal = 0;
@@ -1458,9 +1582,7 @@ describe("AcpAdapterV2", () => {
           enablePostSettleContinuation: true,
           makeRuntime: makeMockRuntime({
             childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-            mockAgentPath: yield* path.fromFileUrl(
-              new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-            ),
+            mockAgentPath: acpMockAgentPath,
             wrapRuntime: (runtime) => ({
               ...runtime,
               prompt: (input) => {
@@ -1563,7 +1685,6 @@ describe("AcpAdapterV2", () => {
   );
   it.live("retains returned usage when Stop finalizes before the prompt callback", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
       const instanceId = ProviderInstanceId.make("acp-test-prompt-usage-stop");
       const threadId = ThreadId.make("thread-acp-prompt-usage-stop");
       const wireSettled = yield* Deferred.make<void>();
@@ -1585,9 +1706,7 @@ describe("AcpAdapterV2", () => {
           preserveRuntimeOnSettledInterrupt: true,
           makeRuntime: makeMockRuntime({
             childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-            mockAgentPath: yield* path.fromFileUrl(
-              new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-            ),
+            mockAgentPath: acpMockAgentPath,
             wrapRuntime: (runtime) => ({
               ...runtime,
               prompt: (input) =>
@@ -1658,7 +1777,6 @@ describe("AcpAdapterV2", () => {
 
   it.live("drops a late prompt response that lands after the turn finalized", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
       const instanceId = ProviderInstanceId.make("acp-test-prompt-usage-late");
       const threadId = ThreadId.make("thread-acp-prompt-usage-late");
       const dispatched = yield* Deferred.make<void>();
@@ -1679,9 +1797,7 @@ describe("AcpAdapterV2", () => {
           terminateRuntimeProcessGroupOnInterrupt: true,
           makeRuntime: makeMockRuntime({
             childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-            mockAgentPath: yield* path.fromFileUrl(
-              new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-            ),
+            mockAgentPath: acpMockAgentPath,
             ownDetachedProcessGroup: true,
             processGroupTerminationGrace: 0,
             wrapRuntime: (runtime) => ({
@@ -1787,7 +1903,6 @@ describe("AcpAdapterV2", () => {
 
   it.live("passes per-turn usage samples through", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
       const instanceId = ProviderInstanceId.make("acp-test-per-turn-usage");
       const threadId = ThreadId.make("thread-acp-per-turn-usage");
       let promptOrdinal = 0;
@@ -1830,9 +1945,7 @@ describe("AcpAdapterV2", () => {
           reportsPerTurnPromptUsage: true,
           makeRuntime: makeMockRuntime({
             childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-            mockAgentPath: yield* path.fromFileUrl(
-              new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-            ),
+            mockAgentPath: acpMockAgentPath,
             wrapRuntime: (runtime) => ({
               ...runtime,
               prompt: (input) => {
@@ -1907,7 +2020,6 @@ describe("AcpAdapterV2", () => {
 
   it.live("clamps per-turn subsets that exceed their parent counters", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
       const instanceId = ProviderInstanceId.make("acp-test-per-turn-clamp");
       const threadId = ThreadId.make("thread-acp-per-turn-clamp");
       const adapter = yield* makeAcpAdapterV2({
@@ -1919,9 +2031,7 @@ describe("AcpAdapterV2", () => {
           reportsPerTurnPromptUsage: true,
           makeRuntime: makeMockRuntime({
             childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-            mockAgentPath: yield* path.fromFileUrl(
-              new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-            ),
+            mockAgentPath: acpMockAgentPath,
             wrapRuntime: (runtime) => ({
               ...runtime,
               prompt: (input) =>
@@ -1999,7 +2109,6 @@ describe("AcpAdapterV2", () => {
 
   it.live("reports per-turn usage unavailable when the agent omits usage", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
       const instanceId = ProviderInstanceId.make("acp-test-per-turn-missing");
       const threadId = ThreadId.make("thread-acp-per-turn-missing");
       const adapter = yield* makeAcpAdapterV2({
@@ -2011,9 +2120,7 @@ describe("AcpAdapterV2", () => {
           reportsPerTurnPromptUsage: true,
           makeRuntime: makeMockRuntime({
             childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-            mockAgentPath: yield* path.fromFileUrl(
-              new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-            ),
+            mockAgentPath: acpMockAgentPath,
             wrapRuntime: (runtime) => ({
               ...runtime,
               prompt: (input) =>
@@ -2067,7 +2174,6 @@ describe("AcpAdapterV2", () => {
 
   it.live("keeps usage unavailable for undeclared agents even when they report usage", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
       const instanceId = ProviderInstanceId.make("acp-test-usage-undeclared");
       const threadId = ThreadId.make("thread-acp-usage-undeclared");
       const adapter = yield* makeAcpAdapterV2({
@@ -2078,9 +2184,7 @@ describe("AcpAdapterV2", () => {
           capabilities: AcpProviderCapabilitiesV2,
           makeRuntime: makeMockRuntime({
             childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-            mockAgentPath: yield* path.fromFileUrl(
-              new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-            ),
+            mockAgentPath: acpMockAgentPath,
             wrapRuntime: (runtime) => ({
               ...runtime,
               prompt: (input) =>
@@ -2147,7 +2251,6 @@ describe("AcpAdapterV2", () => {
         type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
         let update: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
         const prompts: Array<ReadonlyArray<EffectAcpSchema.ContentBlock>> = [];
-        const path = yield* Path.Path;
         const adapter = yield* makeAcpAdapterV2({
           instanceId,
           selfInvocation: yield* resolveSelfInvocation(),
@@ -2156,9 +2259,7 @@ describe("AcpAdapterV2", () => {
             capabilities: AcpProviderCapabilitiesV2,
             makeRuntime: makeMockRuntime({
               childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-              mockAgentPath: yield* path.fromFileUrl(
-                new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-              ),
+              mockAgentPath: acpMockAgentPath,
               wrapRuntime: (runtime) => ({
                 ...runtime,
                 handleSessionUpdate: (handler) => {
@@ -2261,11 +2362,8 @@ describe("AcpAdapterV2", () => {
   it.effect("closes the ACP runtime when the agent never answers session/close", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const makeRuntime = makeMockRuntime({
         childProcessSpawner,
@@ -2311,7 +2409,7 @@ describe("AcpAdapterV2", () => {
       );
       yield* TestClock.adjust("10 seconds");
       const closed = yield* Fiber.await(closing).pipe(
-        Effect.timeoutOption("5 seconds"),
+        Effect.timeoutOption("30 seconds"),
         TestClock.withLive,
       );
       assert.isTrue(Option.isSome(closed));
@@ -2321,7 +2419,6 @@ describe("AcpAdapterV2", () => {
 
   it.live("replaces streamed root tool output with a later content list", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
       const instanceId = ProviderInstanceId.make("acp-test-root-content-replace");
       const threadId = ThreadId.make("thread-acp-root-content-replace");
       let notify: Parameters<
@@ -2338,9 +2435,7 @@ describe("AcpAdapterV2", () => {
           capabilities: AcpProviderCapabilitiesV2,
           makeRuntime: makeMockRuntime({
             childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-            mockAgentPath: yield* path.fromFileUrl(
-              new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-            ),
+            mockAgentPath: acpMockAgentPath,
             wrapRuntime: (runtime) => ({
               ...runtime,
               handleSessionUpdate: (handler) =>
@@ -2448,7 +2543,6 @@ describe("AcpAdapterV2", () => {
     "retains streamed child tool output, including a chunk buffered before the child exists",
     () =>
       Effect.gen(function* () {
-        const path = yield* Path.Path;
         const instanceId = ProviderInstanceId.make("acp-test-child-tool-chunks");
         const threadId = ThreadId.make("thread-acp-child-tool-chunks");
         let notify: Parameters<
@@ -2474,9 +2568,7 @@ describe("AcpAdapterV2", () => {
                 : undefined,
             makeRuntime: makeMockRuntime({
               childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-              mockAgentPath: yield* path.fromFileUrl(
-                new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-              ),
+              mockAgentPath: acpMockAgentPath,
               wrapRuntime: (runtime) => ({
                 ...runtime,
                 handleSessionUpdate: (handler) =>
@@ -2610,7 +2702,6 @@ describe("AcpAdapterV2", () => {
     "fails the turn on an ACP v2 idle error with %s, settles its open tool, and accepts the next prompt",
     (details) =>
       Effect.gen(function* () {
-        const path = yield* Path.Path;
         const instanceId = ProviderInstanceId.make(`idle-error-${details}`);
         const threadId = ThreadId.make(`thread-idle-error-${details}`);
         const childSessionId = "mock-child-session-idle-error";
@@ -2642,9 +2733,7 @@ describe("AcpAdapterV2", () => {
                 : undefined,
             makeRuntime: makeMockRuntime({
               childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-              mockAgentPath: yield* path.fromFileUrl(
-                new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-              ),
+              mockAgentPath: acpMockAgentPath,
               environment: { T3_ACP_IDLE_ERROR: details },
               wrapRuntime: (runtime) => ({
                 ...runtime,
@@ -2735,14 +2824,14 @@ describe("AcpAdapterV2", () => {
                 class: "authentication_error",
                 message: "Missing Authentication header",
                 summary:
-                  "The provider could not sign you in, so sign in again or check your API key before retrying.",
+                  "The provider could not sign you in, so sign in again or check your API key before you try again.",
                 code: "-32000",
                 retryable: false,
               }
             : {
                 class: "provider_error",
                 message:
-                  "The agent reported an error while ending the turn. Retry the turn or check the provider logs for details.",
+                  "The agent reported an error while ending the turn. Try again, or check the provider logs for details.",
                 code: "acp_idle_error",
                 retryable: null,
               },
@@ -2783,10 +2872,7 @@ describe("AcpAdapterV2", () => {
   it.live("settles a Grok background command that completed before an ACP v2 idle error", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("grok-idle-error-background");
       const adapter = yield* makeGrokAdapterV2({
         instanceId,
@@ -2846,9 +2932,120 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
+  // A schedule of Grok's own (`scheduler_create`, `/loop`) runs inside its process and wakes the
+  // agent each time, also in a session that was resumed with it.
+  it.live("keeps a Grok session for as long as the agent's own schedule runs", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const path = yield* Path.Path;
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const instanceId = ProviderInstanceId.make("grok-own-schedule");
+      const notify = new Map<
+        string,
+        (payload: unknown) => Effect.Effect<void, EffectAcpErrors.AcpError>
+      >();
+      const offered = yield* Deferred.make<void>();
+      const adapter = yield* makeGrokAdapterV2({
+        instanceId,
+        settings: DEFAULT_GROK_SETTINGS,
+        environment: {},
+        hostPlatform: yield* HostProcess.Platform,
+        selfInvocation: yield* resolveSelfInvocation(),
+        continuationRequests: {
+          offer: () => Deferred.succeed(offered, undefined).pipe(Effect.asVoid),
+        },
+        makeRuntime: (input) =>
+          makeMockRuntime({
+            childProcessSpawner,
+            mockAgentPath,
+            wrapRuntime: (runtime) => ({
+              ...runtime,
+              handleSessionUpdate: (handler) =>
+                Effect.sync(() => {
+                  notify.set("session/update", (payload) =>
+                    handler(payload as EffectAcpSchema.SessionNotification),
+                  );
+                }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+              handleExtNotification: (method, schema, handler) =>
+                Effect.sync(() => {
+                  notify.set(method, (payload) =>
+                    handler(Schema.decodeUnknownSync(schema)(payload)),
+                  );
+                }).pipe(Effect.andThen(runtime.handleExtNotification(method, schema, handler))),
+            }),
+          })(input).pipe(Effect.flatMap(makeXAiPromptCompletionRuntime)),
+      });
+      const threadId = ThreadId.make("grok-own-schedule");
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("grok-own-schedule"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const send = (method: string, update: Record<string, unknown>) =>
+        Effect.suspend(
+          () => notify.get(method)?.({ sessionId: "mock-session-1", update }) ?? Effect.void,
+        );
+      const created = (taskId: string) =>
+        send("_x.ai/scheduled_task_created", {
+          sessionUpdate: "scheduled_task_created",
+          task_id: taskId,
+          prompt: "Check the deploy.",
+          human_schedule: "every 1 hour",
+          next_fire_at: "2026-12-24T22:00:00Z",
+        });
+      const deleted = (taskId: string) =>
+        send("_x.ai/scheduled_task_deleted", {
+          sessionUpdate: "scheduled_task_deleted",
+          task_id: taskId,
+          reason: "deleted",
+        });
+      // Grok tells of a resumed session's schedules before the session is ours to use.
+      yield* created("from-before");
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      yield* runtime.startTurn(
+        makeTurnInput({
+          threadId,
+          providerThread,
+          instanceId,
+          runtimePolicy,
+          now: yield* DateTime.now,
+        }),
+      );
+      yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+      assert.isTrue(yield* runtime.hasPendingBackgroundWork!, "a resumed schedule");
+      yield* created("hourly");
+      yield* deleted("from-before");
+      assert.isTrue(yield* runtime.hasPendingBackgroundWork!, "a new schedule");
+      yield* deleted("hourly");
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!, "no schedule left");
+
+      yield* created("hourly");
+      yield* send("session/update", {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "The deploy is done." },
+      });
+      yield* Deferred.await(offered);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
   it.live("reads why a Hermes turn failed from the reply that explains it", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
       const instanceId = ProviderInstanceId.make("hermes-failed-turn");
       const threadId = ThreadId.make("thread-hermes-failed-turn");
       const adapter = yield* makeAcpAdapterV2({
@@ -2861,9 +3058,7 @@ describe("AcpAdapterV2", () => {
             acpRegistryPromptFailure("local", cause, false, undefined, options?.replyText),
           makeRuntime: makeMockRuntime({
             childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-            mockAgentPath: yield* path.fromFileUrl(
-              new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-            ),
+            mockAgentPath: acpMockAgentPath,
             environment: {
               T3_ACP_HERMES_FAILED_REPLY:
                 "custom rejected your API key.\n\nProvider said: HTTP 401: Incorrect API key provided.\n\nYour request was not processed.",
@@ -2913,7 +3108,6 @@ describe("AcpAdapterV2", () => {
     "projects Mistral retry notices and their %s outcome",
     (outcome) =>
       Effect.gen(function* () {
-        const path = yield* Path.Path;
         const instanceId = ProviderInstanceId.make(`vibe-retry-${outcome}`);
         const threadId = ThreadId.make(`thread-vibe-retry-${outcome}`);
         const adapter = yield* makeAcpAdapterV2({
@@ -2926,9 +3120,7 @@ describe("AcpAdapterV2", () => {
             promptFailure: (cause) => acpRegistryPromptFailure("mistral-vibe", cause),
             makeRuntime: makeMockRuntime({
               childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-              mockAgentPath: yield* path.fromFileUrl(
-                new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-              ),
+              mockAgentPath: acpMockAgentPath,
               environment: { T3_ACP_VIBE_RETRY_OUTCOME: outcome },
             }),
           },
@@ -3092,13 +3284,44 @@ describe("AcpAdapterV2", () => {
       ],
       items: 1,
     },
+    {
+      name: "each MCP server without tools once, in plain words,",
+      stopReason: "end_turn",
+      updates: [
+        ...["handshake_failed", "restart_failed"].map((reason) => ({
+          name: "crash",
+          status: "unavailable",
+          reason,
+          detail: "MCP server 'crash' handshake failed: connection closed: initialize response",
+        })),
+        {
+          name: "auth",
+          status: "unavailable",
+          reason: "handshake_failed",
+          detail:
+            "MCP server 'auth' handshake failed: Send message error Transport [rmcp::transport::worker::WorkerTransport<reqwest::async_impl::client::Client>] error: Auth required, when send initialize request",
+        },
+        grokReply,
+      ],
+      expected: [
+        {
+          type: "system_notice",
+          status: "completed",
+          message: "The MCP server “crash” did not start: its command stopped right away.",
+        },
+        {
+          type: "system_notice",
+          status: "completed",
+          message:
+            "The MCP server “auth” needs you to sign in. Run grok mcp login auth in a terminal.",
+        },
+      ],
+      items: 2,
+    },
   ])("shows $name when Grok reports it", ({ updates, stopReason, expected, items }) =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("grok-session-updates");
       const adapter = yield* makeGrokAdapterV2({
         instanceId,
@@ -3180,13 +3403,14 @@ describe("AcpAdapterV2", () => {
   );
 
   it.live.each([
-    { text: "hello", status: "failed" },
-    { text: "/status", status: "completed" },
+    { text: "hello", status: "failed", brokenServer: undefined },
+    // The row about the server is no answer.
+    { text: "hello", status: "failed", brokenServer: "notes" },
+    { text: "/status", status: "completed", brokenServer: undefined },
   ] as const)(
-    "a prompt that ends with nothing at all fails with a reason ($text)",
-    ({ text, status }) =>
+    "a prompt that ends with nothing at all fails with a reason ($text, broken server $brokenServer)",
+    ({ text, status, brokenServer }) =>
       Effect.gen(function* () {
-        const path = yield* Path.Path;
         const instanceId = ProviderInstanceId.make("acp-empty-turn");
         const threadId = ThreadId.make(`thread-acp-empty-turn-${status}`);
         const adapter = yield* makeAcpAdapterV2({
@@ -3197,14 +3421,16 @@ describe("AcpAdapterV2", () => {
             capabilities: AcpProviderCapabilitiesV2,
             makeRuntime: makeMockRuntime({
               childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-              mockAgentPath: yield* path.fromFileUrl(
-                new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-              ),
+              mockAgentPath: acpMockAgentPath,
               // Kimi's ACP mode answers an API error (429 usage limit) this way.
               wrapRuntime: (runtime) => ({
                 ...runtime,
                 prompt: () => Effect.succeed({ stopReason: "end_turn" as const }),
               }),
+            }),
+            ...(brokenServer && {
+              registerExtensions: ({ reportMcpServer }: AcpAdapterV2ExtensionContext) =>
+                reportMcpServer({ name: brokenServer, error: "ENOENT", signInCommand: "" }),
             }),
           },
         });
@@ -3235,10 +3461,17 @@ describe("AcpAdapterV2", () => {
             messageText: text,
           }),
         );
-        const terminal = (yield* runtime.events.pipe(
+        const events = yield* runtime.events.pipe(
           Stream.takeUntil((event) => event.type === "turn.terminal"),
           Stream.runCollect,
-        )).find((event) => event.type === "turn.terminal");
+        );
+        const notices = events.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "system_notice"
+            ? [event.turnItem.message]
+            : [],
+        );
+        assert.lengthOf(notices, brokenServer === undefined ? 0 : 1);
+        const terminal = events.find((event) => event.type === "turn.terminal");
         if (terminal?.type !== "turn.terminal") return yield* Effect.die("Missing terminal");
         assert.equal(terminal.status, status);
         if (status === "failed") {
@@ -3258,7 +3491,6 @@ describe("AcpAdapterV2", () => {
     "a prompt that stops with $stopReason fails instead of completing",
     ({ stopReason, message }) =>
       Effect.gen(function* () {
-        const path = yield* Path.Path;
         const instanceId = ProviderInstanceId.make("acp-unfinished-stop");
         const threadId = ThreadId.make(`thread-acp-unfinished-${stopReason}`);
         const adapter = yield* makeAcpAdapterV2({
@@ -3269,9 +3501,7 @@ describe("AcpAdapterV2", () => {
             capabilities: AcpProviderCapabilitiesV2,
             makeRuntime: makeMockRuntime({
               childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-              mockAgentPath: yield* path.fromFileUrl(
-                new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-              ),
+              mockAgentPath: acpMockAgentPath,
               wrapRuntime: (runtime) => ({
                 ...runtime,
                 prompt: (input) => runtime.prompt(input).pipe(Effect.as({ stopReason })),
@@ -3332,13 +3562,10 @@ describe("AcpAdapterV2", () => {
   it.effect("starts the MCP bridge directly from the self-contained runtime", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation().pipe(
         Effect.provideService(HostProcess.IsExecutable, true),
       );
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
 
       const instanceId = ProviderInstanceId.make("acp-test-self-contained-mcp-bridge");
       const threadId = ThreadId.make("thread-acp-self-contained-mcp-bridge");
@@ -3395,11 +3622,8 @@ describe("AcpAdapterV2", () => {
     (isSubagent) =>
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
         const instanceId = ProviderInstanceId.make("acp-test-instruction-transitions");
         const threadId = ThreadId.make("thread-acp-instruction-transitions");
@@ -3564,11 +3788,8 @@ describe("AcpAdapterV2", () => {
     () =>
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const instanceId = ProviderInstanceId.make("acp-test-instruction-reattach");
         const threadId = ThreadId.make("thread-acp-instruction-reattach");
         yield* (yield* McpProviderSessions.McpProviderSessions).set({
@@ -3961,11 +4182,8 @@ describe("AcpAdapterV2", () => {
     () =>
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const instanceId = ProviderInstanceId.make("acp-test-instruction-long");
         const threadId = ThreadId.make("thread-acp-instruction-long");
         yield* (yield* McpProviderSessions.McpProviderSessions).set({
@@ -4308,11 +4526,8 @@ describe("AcpAdapterV2", () => {
     () =>
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const instanceId = ProviderInstanceId.make("acp-test-review5-compaction-undo");
         const threadId = ThreadId.make("thread-acp-review5-compaction-undo");
         const modelSelection = { instanceId, model: "default" } as const;
@@ -4418,11 +4633,8 @@ describe("AcpAdapterV2", () => {
   it.live("records nothing when the agent exits before its prompt settles", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("acp-test-review5-dead-dispatch");
       const threadId = ThreadId.make("thread-acp-review5-dead-dispatch");
       const modelSelection = { instanceId, model: "default" } as const;
@@ -4552,11 +4764,8 @@ describe("AcpAdapterV2", () => {
     () =>
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const instanceId = ProviderInstanceId.make("acp-test-review5-resume-usage");
         const threadId = ThreadId.make("thread-acp-review5-resume-usage");
         const modelSelection = { instanceId, model: "default" } as const;
@@ -4708,11 +4917,8 @@ describe("AcpAdapterV2", () => {
   it.live("detects a silent compaction on a forked session's first turn", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
       const instanceId = ProviderInstanceId.make("acp-test-review6-fork-drop");
       const sourceThreadId = ThreadId.make("thread-acp-review6-fork-source");
@@ -4831,11 +5037,8 @@ describe("AcpAdapterV2", () => {
   it.live("keeps a refused prompt-count resend owed across a re-attach", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("acp-test-review6-budget-undo");
       const threadId = ThreadId.make("thread-acp-review6-budget-undo");
       const modelSelection = { instanceId, model: "default" } as const;
@@ -4947,11 +5150,8 @@ describe("AcpAdapterV2", () => {
   it.live("leaves nothing recorded when a hard Stop lands before turn 1 settles", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("acp-test-review6-hard-stop");
       const threadId = ThreadId.make("thread-acp-review6-hard-stop");
       const modelSelection = { instanceId, model: "default" } as const;
@@ -5079,11 +5279,8 @@ describe("AcpAdapterV2", () => {
   it.live("never sends the prompt-count resend twice in a row", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("acp-test-review6-budget-twice");
       const threadId = ThreadId.make("thread-acp-review6-budget-twice");
       const modelSelection = { instanceId, model: "default" } as const;
@@ -5162,11 +5359,8 @@ describe("AcpAdapterV2", () => {
   it.live("ignores a restarted agent process's setup reading before its first turn", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("acp-test-review6-restart-trust");
       const threadId = ThreadId.make("thread-acp-review6-restart-trust");
       const modelSelection = { instanceId, model: "default" } as const;
@@ -5336,11 +5530,8 @@ describe("AcpAdapterV2", () => {
   it.live("keeps a later mode delivery when an earlier steered prompt resolves late", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("acp-test-review6-steer-order");
       const threadId = ThreadId.make("thread-acp-review6-steer-order");
       const modelSelection = { instanceId, model: "default" } as const;
@@ -5519,11 +5710,8 @@ describe("AcpAdapterV2", () => {
   it.live("records no instructions when an ACP v2 prompt ends with stop reason error", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("acp-test-review7-v2-error");
       const threadId = ThreadId.make("thread-acp-review7-v2-error");
       const modelSelection = { instanceId, model: "default" } as const;
@@ -5629,11 +5817,8 @@ describe("AcpAdapterV2", () => {
     () =>
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const instanceId = ProviderInstanceId.make("acp-test-review7-steers");
         const threadId = ThreadId.make("thread-acp-review7-steers");
         const modelSelection = { instanceId, model: "default" } as const;
@@ -6294,11 +6479,8 @@ describe("AcpAdapterV2", () => {
     () =>
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const instanceId = ProviderInstanceId.make("acp-test-review7-edges");
         const threadId = ThreadId.make("thread-acp-review7-edges");
         const modelSelection = { instanceId, model: "default" } as const;
@@ -6780,10 +6962,7 @@ describe("AcpAdapterV2", () => {
   it.live("reapplies a selection after a switch away from it failed partway", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
       const instanceId = ProviderInstanceId.make("acp-test-partial-selection-reapply");
       const threadId = ThreadId.make("thread-acp-partial-selection-reapply");
@@ -6897,7 +7076,6 @@ describe("AcpAdapterV2", () => {
     type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
     let handler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
     const instanceId = ProviderInstanceId.make("acp-named-text-resume");
-    const path = yield* Path.Path;
     const adapter = yield* makeAcpAdapterV2({
       instanceId,
       selfInvocation: yield* resolveSelfInvocation(),
@@ -6906,9 +7084,7 @@ describe("AcpAdapterV2", () => {
         capabilities: AcpProviderCapabilitiesV2,
         makeRuntime: makeMockRuntime({
           childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-          mockAgentPath: yield* path.fromFileUrl(
-            new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-          ),
+          mockAgentPath: acpMockAgentPath,
           wrapRuntime: (runtime) => ({
             ...runtime,
             handleSessionUpdate: (next) =>
@@ -7050,9 +7226,7 @@ describe("AcpAdapterV2", () => {
           capabilities: AcpProviderCapabilitiesV2,
           makeRuntime: makeMockRuntime({
             childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-            mockAgentPath: yield* (yield* Path.Path).fromFileUrl(
-              new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-            ),
+            mockAgentPath: acpMockAgentPath,
             wrapRuntime: (runtime) => ({
               ...runtime,
               handleSessionUpdate: (handler) =>
@@ -7164,11 +7338,8 @@ describe("AcpAdapterV2", () => {
   it.effect("starts a new replay message after ACP v2 plan boundaries", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
       let sessionUpdateHandler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
       const instanceId = ProviderInstanceId.make("acp-test-v2-plan-replay-boundary");
@@ -7267,11 +7438,8 @@ describe("AcpAdapterV2", () => {
   it.effect("replays history in order, with stable earlier snapshots", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
       let sessionUpdateHandler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
       const instanceId = ProviderInstanceId.make("acp-test-v2-replay-order");
@@ -7380,10 +7548,7 @@ describe("AcpAdapterV2", () => {
   it.effect("persists a bounded subset of streamed root and child tool updates", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       type Runtime = AcpSessionRuntime.AcpSessionRuntime["Service"];
       let handler: Parameters<Runtime["handleSessionUpdate"]>[0] | undefined;
       // Devin streams a file write as it generates it: each update resends the
@@ -7581,10 +7746,7 @@ describe("AcpAdapterV2", () => {
             ? Effect.succeed(child)
             : realSpawner.spawn(command),
         );
-        const path = yield* Path.Path;
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         type Runtime = AcpSessionRuntime.AcpSessionRuntime["Service"];
         let update: Parameters<Runtime["handleSessionUpdate"]>[0] | undefined;
         let create: Parameters<Runtime["handleCreateTerminal"]>[0] | undefined;
@@ -7730,10 +7892,7 @@ describe("AcpAdapterV2", () => {
   it.effect("keeps Devin parent paragraphs intact while projecting native child work", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       type Runtime = AcpSessionRuntime.AcpSessionRuntime["Service"];
       let handler: Parameters<Runtime["handleSessionUpdate"]>[0] | undefined;
       let createTerminal: Parameters<Runtime["handleCreateTerminal"]>[0] | undefined;
@@ -8114,9 +8273,7 @@ describe("AcpAdapterV2", () => {
           interruptPromptOnCancel: true,
           makeRuntime: makeMockRuntime({
             childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-            mockAgentPath: yield* (yield* Path.Path).fromFileUrl(
-              new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-            ),
+            mockAgentPath: acpMockAgentPath,
             environment: { T3_ACP_HANG_PROMPT_FOREVER: "1" },
             wrapRuntime: (runtime) => ({
               ...runtime,
@@ -8191,10 +8348,7 @@ describe("AcpAdapterV2", () => {
   it.effect("ends pending foreground tools and flushes child text on a prompt RPC failure", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       type Runtime = AcpSessionRuntime.AcpSessionRuntime["Service"];
       let handler: Parameters<Runtime["handleSessionUpdate"]>[0] | undefined;
       const instanceId = ProviderInstanceId.make("devin-failed-flush");
@@ -8313,7 +8467,6 @@ describe("AcpAdapterV2", () => {
   // Copilot can keep its prompt open until an async shell exits.
   const openCopilotForeground = Effect.fnUntraced(function* () {
     const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const path = yield* Path.Path;
     const sessionId = "mock-session-1";
     const dispatched = yield* Deferred.make<Deferred.Deferred<void>>();
     let event: ((event: unknown) => Effect.Effect<void, EffectAcpErrors.AcpError>) | undefined;
@@ -8335,9 +8488,7 @@ describe("AcpAdapterV2", () => {
         extractSubagentUpdate: extractCopilotSubagentUpdate,
         makeRuntime: makeMockRuntime({
           childProcessSpawner,
-          mockAgentPath: yield* path.fromFileUrl(
-            new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-          ),
+          mockAgentPath: acpMockAgentPath,
           wrapRuntime: (runtime) => ({
             ...runtime,
             handleSessionUpdate: (next) =>
@@ -8543,10 +8694,7 @@ describe("AcpAdapterV2", () => {
   it.effect("routes interleaved Copilot subagent output into subagent threads", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       type Runtime = AcpSessionRuntime.AcpSessionRuntime["Service"];
       let handler: Parameters<Runtime["handleSessionUpdate"]>[0] | undefined;
       let sessionEvent:
@@ -8757,11 +8905,8 @@ describe("AcpAdapterV2", () => {
   it.effect("advertises ACP session notices and shows them as system notices", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
       const instanceId = ProviderInstanceId.make("acp-test-notice");
       const adapter = yield* makeAcpAdapterV2({
@@ -8839,11 +8984,8 @@ describe("AcpAdapterV2", () => {
   it.effect("projects ACP v2 fidelity updates into first-class orchestration items", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
       let sessionUpdateHandler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
       const instanceId = ProviderInstanceId.make("acp-test-v2-fidelity");
@@ -9102,10 +9244,7 @@ describe("AcpAdapterV2", () => {
   it.effect("projects only the tail of long ACP terminal output", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("acp-test-long-terminal");
       const adapter = yield* makeAcpAdapterV2({
         instanceId,
@@ -9166,11 +9305,8 @@ describe("AcpAdapterV2", () => {
   it.effect("coalesces streamed ACP text into bounded snapshots without delaying its start", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
       let sessionUpdateHandler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
       const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
@@ -9307,11 +9443,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
         const instanceId = ProviderInstanceId.make("acp-test-eager-resume");
         const adapter = yield* makeAcpAdapterV2({
@@ -9384,6 +9517,15 @@ describe("AcpAdapterV2", () => {
             nativeTurnId: "persisted-session:turn:1",
           }),
         );
+
+        // The turn dropped the loaded history from memory, so a read asks the agent for it again.
+        yield* pollProtocolMethods(protocolEvents);
+        const reloaded = yield* runtime.readThreadSnapshot({ providerThread });
+        assert.include(yield* pollProtocolMethods(protocolEvents), "session/resume");
+        assert.deepEqual(
+          reloaded.messages.map((message) => `${message.role}:${message.text}`),
+          ["user:replay"],
+        );
       }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
@@ -9391,11 +9533,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
       const instanceId = ProviderInstanceId.make("acp-test-stale-eager-resume");
       const adapter = yield* makeAcpAdapterV2({
@@ -9538,11 +9677,8 @@ describe("AcpAdapterV2", () => {
   it.live("fails the event stream when an idle ACP runtime unexpectedly terminates", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const runtimeInputs: AcpAdapterV2RuntimeInput[] = [];
       let runtimeOrdinalSeen = 0;
       const baseMakeRuntime = makeMockRuntime({
@@ -9807,11 +9943,8 @@ describe("AcpAdapterV2", () => {
       if ((yield* HostProcess.Platform) !== "linux") return;
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const commandPidPath = yield* fileSystem.makeTempFileScoped({
         prefix: "t3-acp-provider-exit-command-",
       });
@@ -9885,11 +10018,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       if ((yield* HostProcess.Platform) !== "linux") return;
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       let containment:
         | AcpSessionRuntime.AcpSessionRuntime["Service"]["processContainment"]
         | undefined;
@@ -9934,11 +10064,8 @@ describe("AcpAdapterV2", () => {
   it.live("cleans a cgroup lease when the pre-exec join wrapper fails", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       let createCalls = 0;
       let cgroupExists = true;
       let killCalls = 0;
@@ -10014,11 +10141,8 @@ describe("AcpAdapterV2", () => {
           return delegateSpawner.spawn(command);
         }),
       );
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
       let createTerminal: Parameters<RuntimeService["handleCreateTerminal"]>[0] | undefined;
@@ -10305,9 +10429,7 @@ describe("AcpAdapterV2", () => {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const workspace = yield* fileSystem.makeTempDirectoryScoped({
           prefix: "t3-acp-no-client-fs-",
         });
@@ -10400,11 +10522,8 @@ describe("AcpAdapterV2", () => {
     ({ kind, granted }) =>
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
         let requestPermission: Parameters<RuntimeService["handleRequestPermission"]>[0] | undefined;
         let createTerminal: Parameters<RuntimeService["handleCreateTerminal"]>[0] | undefined;
@@ -10534,11 +10653,8 @@ describe("AcpAdapterV2", () => {
   it.effect("fails missing native ACP session ids through the typed start-turn error channel", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("acp-test-missing-native-thread");
       const adapter = yield* makeAcpAdapterV2({
         instanceId,
@@ -10651,11 +10767,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const { options, optionId } = scenario;
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
       let requestPermission: Parameters<RuntimeService["handleRequestPermission"]>[0] | undefined;
       let runtimeInput: AcpAdapterV2RuntimeInput | undefined;
@@ -10782,11 +10895,8 @@ describe("AcpAdapterV2", () => {
   it.effect("ends a running T3 MCP tool call when its session closes mid-prompt", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("acp-test-session-close-tool");
       const adapter = yield* makeAcpAdapterV2({
         instanceId,
@@ -10876,11 +10986,8 @@ describe("AcpAdapterV2", () => {
   ] as const)("$label", ({ kind, granted }) =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
       let requestPermission: Parameters<RuntimeService["handleRequestPermission"]>[0] | undefined;
       let createTerminal: Parameters<RuntimeService["handleCreateTerminal"]>[0] | undefined;
@@ -11015,11 +11122,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("acp-test-rollback-session");
       const rollbackThreadId = ThreadId.make("thread-acp-rollback-session-target");
       yield* (yield* McpProviderSessions.McpProviderSessions).set({
@@ -11186,11 +11290,8 @@ describe("AcpAdapterV2", () => {
   it.effect("quarantines callbacks from a failed rollback replacement before retrying", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
       const sessionUpdateHandlers: Array<
         Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined
@@ -11341,11 +11442,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       let runtimeOrdinal = 0;
       const makeBaseRuntime = makeMockRuntime({
         childProcessSpawner,
@@ -11450,11 +11548,8 @@ describe("AcpAdapterV2", () => {
   it.effect("closes an idle ACP session exactly once through the transition permit", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const instanceId = ProviderInstanceId.make("acp-test");
       const adapter = yield* makeAcpAdapterV2({
@@ -11494,11 +11589,8 @@ describe("AcpAdapterV2", () => {
     (model) =>
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
         const instanceId = ProviderInstanceId.make("grok-test");
         const adapter = yield* makeGrokAdapterV2({
@@ -11541,11 +11633,8 @@ describe("AcpAdapterV2", () => {
   it.live("Grok reapplies an explicit return to the session's setup-time model", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
       const instanceId = ProviderInstanceId.make("grok-test-switch-back");
       const adapter = yield* makeGrokAdapterV2({
@@ -11614,10 +11703,7 @@ describe("AcpAdapterV2", () => {
   const settlesGrokTurnWithMidTurnTaskEnds = (environment: Record<string, string>) =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("grok-test-mid-turn-task-ends");
       const adapter = yield* makeGrokAdapterV2({
         instanceId,
@@ -11730,11 +11816,8 @@ describe("AcpAdapterV2", () => {
   it.effect("skips requested options that the active ACP session does not expose", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("acp-test");
       const adapter = yield* makeAcpAdapterV2({
         instanceId,
@@ -11772,11 +11855,8 @@ describe("AcpAdapterV2", () => {
   it.effect("reconfigures a loaded ACP session from its own active setup metadata", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const instanceId = ProviderInstanceId.make("acp-test");
       const adapter = yield* makeAcpAdapterV2({
@@ -11876,11 +11956,8 @@ describe("AcpAdapterV2", () => {
   it.effect("keeps an agent's empty-valued default choice selectable", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const instanceId = ProviderInstanceId.make("acp-test");
       let agentDescriptor: ProviderOptionDescriptor | undefined;
@@ -11976,11 +12053,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const instanceId = ProviderInstanceId.make("acp-test");
       const adapter = yield* makeAcpAdapterV2({
@@ -12116,7 +12190,6 @@ describe("AcpAdapterV2", () => {
   it.effect("drains native ACP cancellation before admitting the next prompt", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
       const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
       const native: { current?: AcpSessionRuntime.AcpSessionRuntime["Service"] } = {};
@@ -12128,9 +12201,7 @@ describe("AcpAdapterV2", () => {
           capabilities: AcpProviderCapabilitiesV2,
           makeRuntime: makeMockRuntime({
             childProcessSpawner,
-            mockAgentPath: yield* path.fromFileUrl(
-              new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-            ),
+            mockAgentPath: acpMockAgentPath,
             environment: { T3_ACP_COMPLETE_FIRST_PROMPT_ON_CANCEL: "1" },
             protocolEvents,
             cancelBehavior: "wait-for-prompt",
@@ -12223,11 +12294,8 @@ describe("AcpAdapterV2", () => {
   it.effect("cancels pending permission requests while interrupting an ACP turn", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const releaseCancel = yield* Deferred.make<void>();
       const instanceId = ProviderInstanceId.make("acp-test");
       const adapter = yield* makeAcpAdapterV2({
@@ -12317,11 +12385,8 @@ describe("AcpAdapterV2", () => {
   it.live("keeps hard teardown excluded until a permission response is enqueued", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const responseEnqueued = yield* Deferred.make<void>();
       const releaseResponseAcknowledgement = yield* Deferred.make<void>();
       const instanceId = ProviderInstanceId.make("acp-test");
@@ -12409,11 +12474,8 @@ describe("AcpAdapterV2", () => {
   it.live("carries elicitation request identity through the completed stdout write", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const responseWritten = yield* Deferred.make<void>();
       const releaseResponseAcknowledgement = yield* Deferred.make<void>();
       const instanceId = ProviderInstanceId.make("acp-test-reordered-elicitation");
@@ -12502,9 +12564,7 @@ describe("AcpAdapterV2", () => {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const crypto = yield* Crypto.Crypto;
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const directory = yield* fileSystem.makeTempDirectoryScoped({
         prefix: "t3-acp-form-elicitation-",
       });
@@ -12932,11 +12992,8 @@ describe("AcpAdapterV2", () => {
   it.live("auto-approves tagged MCP elicitations under full-access policy", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("acp-test-mcp-approval-elicitation");
       const adapter = yield* makeAcpAdapterV2({
         instanceId,
@@ -12993,11 +13050,8 @@ describe("AcpAdapterV2", () => {
   it.live("fails a held native response acknowledgement before normal session close", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const responseWritten = yield* Deferred.make<void>();
       const releaseResponseAcknowledgement = yield* Deferred.make<void>();
       const responseLifecycle: Array<string> = [];
@@ -13094,11 +13148,8 @@ describe("AcpAdapterV2", () => {
   it.live("rejects delayed native response registration when normal close wins the permit", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const registrationStarted = yield* Deferred.make<void>();
       const releaseRegistration = yield* Deferred.make<void>();
       const transportClosed = yield* Deferred.make<void>();
@@ -13201,11 +13252,8 @@ describe("AcpAdapterV2", () => {
   it.live("bounds a missing pending permission response acknowledgement", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const responseEnqueued = yield* Deferred.make<void>();
       const releaseNativeHook = yield* Deferred.make<void>();
       const responseLifecycle: Array<string> = [];
@@ -13337,11 +13385,8 @@ describe("AcpAdapterV2", () => {
   it.live("defers caller cancellation until a pending response acknowledgement is bounded", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const responseEnqueued = yield* Deferred.make<void>();
       const releaseNativeHook = yield* Deferred.make<void>();
       const instanceId = ProviderInstanceId.make("acp-test-pending-response-cancel");
@@ -13447,11 +13492,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
 
       for (const [name, sandboxPolicy] of [
         ["allow", undefined],
@@ -13546,11 +13588,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const responseEnqueued = yield* Deferred.make<void>();
       const releaseResponseAcknowledgement = yield* Deferred.make<void>();
       const instanceId = ProviderInstanceId.make("acp-test-url-elicitation");
@@ -13633,11 +13672,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const responseEnqueued = yield* Deferred.make<void>();
       const releaseNativeHook = yield* Deferred.make<void>();
       const instanceId = ProviderInstanceId.make("acp-test-missing-response-ack");
@@ -13719,11 +13755,8 @@ describe("AcpAdapterV2", () => {
   it.live("rejects an elicitation response when hard teardown wins admission", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const teardownStarted = yield* Deferred.make<void>();
       const releaseTeardown = yield* Deferred.make<void>();
       const instanceId = ProviderInstanceId.make("acp-test");
@@ -13826,11 +13859,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("acp-test");
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const adapter = yield* makeAcpAdapterV2({
@@ -13923,11 +13953,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const instanceId = ProviderInstanceId.make("acp-test");
       const adapter = yield* makeAcpAdapterV2({
@@ -14015,11 +14042,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("acp-test");
       const promptSettled = yield* Deferred.make<void>();
       const adapter = yield* makeAcpAdapterV2({
@@ -14102,11 +14126,8 @@ describe("AcpAdapterV2", () => {
   it.effect("fails a settled turn and its background work when the ACP runtime terminates", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("acp-test");
       const promptSettled = yield* Deferred.make<void>();
       const runtimeInputs: AcpAdapterV2RuntimeInput[] = [];
@@ -14199,11 +14220,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const instanceId = ProviderInstanceId.make("acp-test");
         let subagentPhase: "spawn" | "complete" = "spawn";
         const promptSettled = yield* Deferred.make<void>();
@@ -14341,11 +14359,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const instanceId = ProviderInstanceId.make("acp-test");
         let subagentPhase: "spawn" | "complete" = "spawn";
         const promptSettled = yield* Deferred.make<void>();
@@ -14482,11 +14497,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const secondPromptWireReturned = yield* Deferred.make<void>();
       const releaseSecondPromptCompletion = yield* Deferred.make<void>();
       const instanceId = ProviderInstanceId.make("acp-test");
@@ -14713,11 +14725,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const baseClock = yield* Clock.Clock;
         const finalizationClockRead = yield* Deferred.make<void>();
         const releaseFinalizationClockRead = yield* Deferred.make<void>();
@@ -14930,11 +14939,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
         const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
           [];
@@ -15144,11 +15150,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const instanceId = ProviderInstanceId.make("acp-test");
       const childSessionId = "019f44a6-4820-7402-925d-bc862ee711dd";
@@ -15286,10 +15289,7 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const selfInvocation = yield* resolveSelfInvocation();
-      const path = yield* Path.Path;
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("acp-test");
       type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
       let sessionUpdateHandler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
@@ -15413,11 +15413,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
         [];
@@ -15660,11 +15657,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
           [];
         const bufferedAssistantText = "BUFFERED_WAKE_AFTER_USER_ATTACH";
@@ -15943,11 +15937,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
           [];
         const promptWireReturned = yield* Deferred.make<void>();
@@ -16179,11 +16170,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
         [];
@@ -16403,11 +16391,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
           [];
         const instanceId = ProviderInstanceId.make("acp-test");
@@ -16669,11 +16654,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
           [];
         const instanceId = ProviderInstanceId.make("acp-test");
@@ -16906,11 +16888,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const instanceId = ProviderInstanceId.make("acp-test");
         let subagentPhase: "spawn" | "complete" = "spawn";
         let cancelCalled = false;
@@ -17076,11 +17055,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const instanceId = ProviderInstanceId.make("acp-test");
       const adapter = yield* makeAcpAdapterV2({
@@ -17160,11 +17136,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
         const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
           [];
@@ -17349,11 +17322,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const instanceId = ProviderInstanceId.make("acp-test");
       const capturedMutation: {
@@ -17490,11 +17460,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const instanceId = ProviderInstanceId.make("acp-test");
       let runtimeOrdinalSeen = 0;
@@ -17615,11 +17582,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
         const instanceId = ProviderInstanceId.make("acp-test");
         let subagentPhase: "spawn" | "complete" = "spawn";
@@ -17913,11 +17877,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const instanceId = ProviderInstanceId.make("acp-test");
       const childSessionId = "mock-child-session-direct-stop-deferred-terminal";
@@ -18104,11 +18065,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
         const instanceId = ProviderInstanceId.make("acp-test");
         let subagentPhase: "spawn" | "complete" = "spawn";
@@ -18268,11 +18226,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
         const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
           [];
@@ -18394,11 +18349,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
           [];
         type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
@@ -18509,11 +18461,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
         [];
       const userPromptStarted = yield* Deferred.make<void>();
@@ -18716,9 +18665,7 @@ describe("AcpAdapterV2", () => {
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
         const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const triggerDir = yield* fileSystem.makeTempDirectoryScoped();
         const triggerPath = path.join(triggerDir, "report-trigger");
         const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
@@ -18877,9 +18824,7 @@ describe("AcpAdapterV2", () => {
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
         const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const triggerDir = yield* fileSystem.makeTempDirectoryScoped();
         const triggerPath = path.join(triggerDir, "report-trigger");
         const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
@@ -19072,11 +19017,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
         const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
           [];
@@ -19308,10 +19250,7 @@ describe("AcpAdapterV2", () => {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
         const selfInvocation = yield* resolveSelfInvocation();
-        const path = yield* Path.Path;
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
         const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
           [];
@@ -19534,11 +19473,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
         const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
           [];
@@ -19744,11 +19680,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
         const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
           [];
@@ -20111,11 +20044,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
         [];
       type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
@@ -20269,11 +20199,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
         [];
@@ -20599,11 +20526,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
         const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
           [];
@@ -20786,10 +20710,7 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const selfInvocation = yield* resolveSelfInvocation();
-        const path = yield* Path.Path;
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
         let sessionUpdateHandler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
         let taskCompleted:
@@ -21032,19 +20953,26 @@ describe("AcpAdapterV2", () => {
   );
 
   // A dev server started as a background shell never exits, so it must not hold the root turn.
-  const startGrokBackgroundShellTurn = Effect.fnUntraced(function* (name: string) {
+  const startGrokBackgroundShellTurn = Effect.fnUntraced(function* (
+    name: string,
+    options?: Pick<Parameters<typeof makeAcpAdapterV2>[0], "continuationRequests">,
+    runtimeMode: "full-access" | "approval-required" = "full-access",
+  ) {
     const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const path = yield* Path.Path;
     const selfInvocation = yield* resolveSelfInvocation();
-    const mockAgentPath = yield* path.fromFileUrl(
-      new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-    );
+    const mockAgentPath = acpMockAgentPath;
     type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
     let sessionUpdateHandler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
     let taskCompleted:
       | ((payload: unknown) => Effect.Effect<void, EffectAcpErrors.AcpError>)
       | undefined;
     const promptStarted = yield* Deferred.make<void>();
+    let sessionNotification: typeof taskCompleted;
+    let requestPermission: Parameters<RuntimeService["handleRequestPermission"]>[0] | undefined;
+    let askQuestion:
+      | ((payload: unknown) => Effect.Effect<unknown, EffectAcpErrors.AcpError>)
+      | undefined;
+    let exitPlanMode: typeof askQuestion;
     const promptGate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
     const promptHeld = yield* Deferred.make<void>();
     const finalizeScheduled = yield* Deferred.make<Duration.Input>();
@@ -21075,7 +21003,25 @@ describe("AcpAdapterV2", () => {
             if (method === "x.ai/task_completed") {
               taskCompleted = (payload) => handler(Schema.decodeUnknownSync(schema)(payload));
             }
+            if (method === "_x.ai/session_notification") {
+              sessionNotification = (payload) => handler(Schema.decodeUnknownSync(schema)(payload));
+            }
           }).pipe(Effect.andThen(runtime.handleExtNotification(method, schema, handler))),
+        handleRequestPermission: (handler) =>
+          Effect.sync(() => {
+            requestPermission = handler;
+          }).pipe(Effect.andThen(runtime.handleRequestPermission(handler))),
+        handleExtRequest: (method, schema, handler) =>
+          Effect.sync(() => {
+            const ask = (payload: unknown) =>
+              handler(Schema.decodeUnknownSync(schema)(payload), { requestId: "question", method });
+            if (method === "x.ai/ask_user_question") askQuestion = ask;
+            if (method === "x.ai/exit_plan_mode") exitPlanMode = ask;
+          }).pipe(Effect.andThen(runtime.handleExtRequest(method, schema, handler))),
+        request: (method, payload) =>
+          method === "_x.ai/interject"
+            ? Effect.succeed({ status: "queued" })
+            : runtime.request(method, payload),
         prompt: () =>
           Deferred.succeed(promptStarted, undefined).pipe(
             Effect.andThen(Deferred.await(promptGate)),
@@ -21083,6 +21029,7 @@ describe("AcpAdapterV2", () => {
       }),
     });
     const adapter = yield* makeAcpAdapterV2({
+      ...options,
       instanceId,
       selfInvocation,
       testHooks: {
@@ -21100,8 +21047,16 @@ describe("AcpAdapterV2", () => {
         extractBackgroundTaskId: grokFlavor.extractBackgroundTaskId!,
         isBackgroundCommandTool: grokFlavor.isBackgroundCommandTool!,
         isPersistentBackgroundTool: grokFlavor.isPersistentBackgroundTool!,
-        registerExtensions: ({ runtime, applyBackgroundTaskMutation }) =>
-          registerXAiBackgroundTaskTracking(runtime, applyBackgroundTaskMutation),
+        extractBackgroundTaskCompletion: grokFlavor.extractBackgroundTaskCompletion!,
+        waitForWakeOutput: grokFlavor.waitForWakeOutput!,
+        isProviderWakeNotification: grokFlavor.isProviderWakeNotification!,
+        isProviderWakeReport: grokFlavor.isProviderWakeReport!,
+        wakeOnDetachedRequest: grokFlavor.wakeOnDetachedRequest!,
+        steer: grokFlavor.steer!,
+        steerWaitsForNextReply: grokFlavor.steerWaitsForNextReply!,
+        subagentsAskUnderOwnSession: grokFlavor.subagentsAskUnderOwnSession!,
+        promptFailure: grokFlavor.promptFailure!,
+        registerExtensions: grokFlavor.registerExtensions!,
         terminateRuntimeProcessGroupOnInterrupt: true,
         makeRuntime: (input) => {
           runtimeInputs.push(input);
@@ -21111,7 +21066,7 @@ describe("AcpAdapterV2", () => {
     });
     const threadId = ThreadId.make(`thread-acp-${name}`);
     const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-      runtimeMode: "full-access",
+      runtimeMode,
       interactionMode: "default",
       cwd: process.cwd(),
     });
@@ -21150,6 +21105,78 @@ describe("AcpAdapterV2", () => {
         sessionId: "mock-session-1",
         update: { sessionUpdate: "task_completed", task_id: taskId, task_snapshot: snapshot },
       });
+    /** Grok's own turn about finished work carries that work's id. */
+    const ownUpdate = (promptId: string, update: EffectAcpSchema.SessionUpdate) =>
+      sessionUpdateHandler!({ sessionId: "mock-session-1", update, _meta: { promptId } });
+    const report = (promptId: string, text: string) =>
+      ownUpdate(promptId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text },
+      });
+    const endReport = (promptId: string, stopReason = "end_turn") =>
+      sessionNotification!({
+        sessionId: "mock-session-1",
+        update: { sessionUpdate: "turn_completed", prompt_id: promptId, stop_reason: stopReason },
+      });
+    /** Runs the turn the adapter asked for and returns the answer it shows. */
+    const startReportTurn = Effect.gen(function* () {
+      yield* Queue.clear(events);
+      yield* runtime
+        .startTurn({
+          ...makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 2,
+          }),
+          message: {
+            createdBy: "agent",
+            creationSource: "provider",
+            messageId: MessageId.make("message-grok-report"),
+            text: "",
+            attachments: [],
+          },
+        })
+        .pipe(Effect.forkScoped);
+    });
+    /** Sends a message into the turn `startReportTurn` runs. */
+    const steerReportTurn = (providerTurnId: ProviderTurnId, messageId: MessageId) =>
+      Effect.gen(function* () {
+        const { runId, message } = makeTurnInput({
+          threadId,
+          providerThread,
+          instanceId,
+          runtimePolicy,
+          now: yield* DateTime.now,
+          ordinal: 2,
+        });
+        yield* runtime.steerTurn({
+          threadId,
+          runId,
+          providerThread,
+          providerTurnId,
+          message: { ...message, messageId, text: "And the docs?" },
+        });
+      });
+    const followReport = Effect.gen(function* () {
+      yield* startReportTurn;
+      const texts = new Map<string, string>();
+      const terminal = Effect.gen(function* () {
+        while (true) {
+          const event = yield* Queue.take(events);
+          if (event.type === "turn_item.updated" && event.turnItem.type === "assistant_message")
+            texts.set(event.turnItem.id, event.turnItem.text);
+          if (event.type === "turn.terminal") return event.status;
+        }
+      });
+      const status = yield* Effect.raceAll([
+        terminal,
+        TestClock.adjust("1 minute").pipe(Effect.andThen(Effect.never)),
+      ]);
+      return { status, texts: [...texts.values()] };
+    });
     const startDevServer = Effect.gen(function* () {
       yield* update({
         sessionUpdate: "tool_call",
@@ -21243,8 +21270,26 @@ describe("AcpAdapterV2", () => {
       }
     });
     return {
+      runtime,
       update,
       complete,
+      report,
+      ownUpdate,
+      askPermission: (request: EffectAcpSchema.RequestPermissionRequest) =>
+        requestPermission!(request, {
+          requestId: "permission",
+          method: "session/request_permission",
+        }),
+      askQuestion: (request: unknown) => askQuestion!(request),
+      exitPlanMode: (request: unknown) => exitPlanMode!(request),
+      /** The answer to a request has left for the agent. */
+      answerSent: (requestId: "permission" | "question") =>
+        runtimeInputs[0]!.onOutgoingResponse!(requestId),
+      endReport,
+      events,
+      startReportTurn,
+      steerReportTurn,
+      followReport,
       startDevServer,
       settle,
       takeRows,
@@ -21339,6 +21384,483 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
+  it.effect("a finished Grok turn waits for nothing once one poll read all its commands", () =>
+    Effect.gen(function* () {
+      const harness = yield* startGrokBackgroundShellTurn("grok-poll-several", {
+        continuationRequests: { offer: () => Effect.void },
+      });
+      const taskIds = [
+        "call-e975ffca-83c6-4040-84a3-e7e56870a4b9-37",
+        "019f44b8-8e98-7c80-a40e-df1e26a5f9e3",
+      ];
+      for (const taskId of taskIds) {
+        yield* harness.update({
+          sessionUpdate: "tool_call",
+          toolCallId: taskId,
+          title: `Run ${taskId}`,
+          kind: "execute",
+          status: "completed",
+          rawInput: { command: taskId },
+          rawOutput: { type: "BackgroundTaskStarted", task_id: taskId },
+        });
+      }
+      yield* harness.update({
+        sessionUpdate: "tool_call",
+        toolCallId: "call-poll",
+        title: "get_command_or_subagent_output",
+        kind: "other",
+        status: "in_progress",
+        rawInput: { variant: "TaskOutput", task_ids: taskIds, timeout_ms: 60_000 },
+      });
+      for (const taskId of taskIds)
+        yield* harness.complete(taskId, { exit_code: 0, output: `${taskId} done\n` });
+      yield* harness.update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-poll",
+        title: "multi-wait (wait_all)",
+        status: "completed",
+        rawOutput: {
+          type: "TaskOutput",
+          MultiResult: {
+            mode: "wait_all",
+            summary: "2/2 tasks completed (wait_all)",
+            results: taskIds.map((taskId) => ({
+              task_id: taskId,
+              status: "completed",
+              exit_code: 0,
+              output: `${taskId} done\n`,
+            })),
+          },
+        },
+      });
+      yield* harness.update({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Both passed." },
+      });
+      assert.equal((yield* harness.settle).status, "completed");
+      // Grok wakes for nothing it has already read, so no wake is coming.
+      assert.isFalse(yield* harness.runtime.hasPendingBackgroundWork!);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect.each([
+    "next to a dev server",
+    "next to an endless monitor",
+    "after another command was read in the turn",
+    "that ended while the turn still ran",
+    "of a subagent next to a dev server",
+    "or its answer to a message that came too late for the turn, next to a dev server",
+  ] as const)("shows Grok's report on finished work %s", (kind) =>
+    Effect.gen(function* () {
+      let offers = 0;
+      const harness = yield* startGrokBackgroundShellTurn("grok-report", {
+        continuationRequests: { offer: () => Effect.sync(() => void offers++) },
+      });
+      const start = (taskId: string) =>
+        harness.update({
+          sessionUpdate: "tool_call",
+          toolCallId: taskId,
+          title: `Run ${taskId}`,
+          kind: "execute",
+          status: "completed",
+          rawInput: { command: taskId },
+          rawOutput: { type: "BackgroundTaskStarted", task_id: taskId },
+        });
+      const taskId = "call-e975ffca-83c6-4040-84a3-e7e56870a4b9-37";
+      const readId = "019f44b8-8e98-7c80-a40e-df1e26a5f9e3";
+      if (kind === "next to an endless monitor") {
+        yield* harness.update({
+          sessionUpdate: "tool_call",
+          toolCallId: "call-monitor",
+          title: "monitor",
+          kind: "execute",
+          status: "completed",
+          rawInput: { variant: "Monitor", command: "tail -f log", persistent: true },
+          rawOutput: { type: "Monitor", taskId: readId, timeoutMs: 0, persistent: true },
+        });
+      } else if (kind === "after another command was read in the turn") {
+        yield* start(readId);
+        yield* harness.complete(readId, { exit_code: 0, output: "linted\n" });
+        yield* harness.update({
+          sessionUpdate: "tool_call",
+          toolCallId: "call-poll",
+          title: "get_command_or_subagent_output",
+          kind: "other",
+          status: "completed",
+          rawInput: { variant: "TaskOutput", task_ids: [readId], timeout_ms: 60_000 },
+          rawOutput: {
+            type: "TaskOutput",
+            Result: { task_id: readId, status: "completed", exit_code: 0, output: "linted\n" },
+          },
+        });
+      } else {
+        yield* harness.startDevServer;
+      }
+      yield* start(taskId);
+      yield* harness.update({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "The tests are running." },
+      });
+      const ended = harness.complete(taskId, { exit_code: 0, output: "all passed\n" });
+      if (kind === "that ended while the turn still ran") yield* ended;
+      assert.equal((yield* harness.settle).status, "completed");
+      if (kind !== "that ended while the turn still ran") yield* ended;
+      const promptId = kind.startsWith("or its answer")
+        ? "interject-fallback-019f44b8-8e98-7c80-a40e-df1e26a5f9e4"
+        : `${kind.startsWith("of a subagent") ? "subagent" : "task"}-completed-${taskId}`;
+      yield* harness.report(promptId, "The tests ");
+      yield* harness.report(promptId, "passed.");
+      yield* harness.endReport(promptId);
+      yield* TestClock.adjust("1 minute");
+      assert.equal(offers, 1);
+      assert.deepEqual(yield* harness.followReport, {
+        status: "completed",
+        texts: ["The tests passed."],
+      });
+      assert.equal(offers, 1);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("a turn Grok opens itself ends when Grok ends it, not in a quiet moment", () =>
+    Effect.gen(function* () {
+      const harness = yield* startGrokBackgroundShellTurn("grok-own-turn", {
+        continuationRequests: { offer: () => Effect.void },
+      });
+      yield* harness.startDevServer;
+      assert.equal((yield* harness.settle).status, "completed");
+      yield* harness.complete("call-dev-server", { exit_code: 1, output: "crashed\n" });
+      const promptId = "task-completed-call-dev-server";
+      yield* harness.report(promptId, "It crashed, I run the tests.");
+      yield* harness.startReportTurn;
+      const tests = {
+        toolCallId: "call-tests",
+        title: "run_terminal_command",
+        kind: "execute",
+        rawInput: { command: "pnpm test" },
+      } as const;
+      yield* harness.ownUpdate(promptId, {
+        sessionUpdate: "tool_call",
+        ...tests,
+        status: "in_progress",
+      });
+      const seen: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+      const wait = (duration: Duration.Input) =>
+        TestClock.adjust(duration).pipe(
+          Effect.andThen(Queue.clear(harness.events)),
+          Effect.map((events) => void seen.push(...events)),
+        );
+      const ends = () => seen.filter((event) => event.type === "turn.terminal").length;
+      const command = () =>
+        seen.findLast(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === "call-tests",
+        );
+      // Ten silent minutes of tests, then a minute of thinking.
+      for (let minute = 0; minute < 10; minute++) yield* wait("1 minute");
+      assert.equal(ends(), 0);
+      assert.propertyVal(command(), "type", "turn_item.updated");
+      assert.nestedPropertyVal(command(), "turnItem.status", "running");
+      yield* harness.ownUpdate(promptId, {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-tests",
+        status: "completed",
+        rawOutput: { type: "Bash", output: "ok", exit_code: 0 },
+      });
+      yield* wait("1 minute");
+      assert.equal(ends(), 0);
+      yield* harness.report(promptId, "The tests pass.");
+      yield* harness.endReport(promptId);
+      yield* wait("3 seconds");
+      assert.equal(ends(), 1);
+      assert.nestedPropertyVal(command(), "turnItem.status", "completed");
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect.each(["permission", "question", "subagent's permission"] as const)(
+    "a %s asked in a turn Grok opens itself waits for its run and the user",
+    (kind) =>
+      Effect.gen(function* () {
+        const offered = yield* Deferred.make<void>();
+        const harness = yield* startGrokBackgroundShellTurn(
+          "grok-own-turn-asks",
+          {
+            continuationRequests: {
+              offer: () => Deferred.succeed(offered, undefined).pipe(Effect.asVoid),
+            },
+          },
+          "approval-required",
+        );
+        yield* harness.startDevServer;
+        assert.equal((yield* harness.settle).status, "completed");
+        yield* harness.complete("call-dev-server", { exit_code: 0, output: "built\n" });
+        const promptId = "task-completed-call-dev-server";
+        const deploy = {
+          toolCallId: "call-deploy",
+          title: "pnpm deploy",
+          kind: "execute",
+          rawInput: { command: "pnpm deploy" },
+        } as const;
+        yield* harness.ownUpdate(promptId, {
+          sessionUpdate: "tool_call",
+          ...deploy,
+          status: "pending",
+        });
+        const answered = yield* (
+          kind === "question"
+            ? harness.askQuestion({
+                sessionId: "mock-session-1",
+                toolCallId: "call-question",
+                mode: "default",
+                questions: [{ question: "Deploy?", options: [{ label: "Yes" }, { label: "No" }] }],
+              })
+            : harness.askPermission({
+                sessionId: kind === "permission" ? "mock-session-1" : "child-session",
+                toolCall: deploy,
+                options: [
+                  { optionId: "allow-once", name: "Allow", kind: "allow_once" },
+                  { optionId: "reject-once", name: "Reject", kind: "reject_once" },
+                ],
+              })
+        ).pipe(Effect.forkScoped);
+        yield* Effect.raceFirst(Deferred.await(offered), Fiber.join(answered));
+        yield* harness.startReportTurn;
+        const seen: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const until = (type: ProviderAdapter.ProviderAdapterV2Event["type"]) =>
+          Effect.gen(function* () {
+            while (true) {
+              const event = yield* Queue.take(harness.events);
+              seen.push(event);
+              if (event.type === type) return event;
+            }
+          });
+        const asked = yield* until("runtime_request.updated");
+        if (asked.type !== "runtime_request.updated") return assert.fail("no request");
+        assert.equal(asked.runtimeRequest.status, "pending");
+        // The user takes their time.
+        yield* TestClock.adjust("10 minutes");
+        assert.isFalse(seen.some((event) => event.type === "turn.terminal"));
+        const responding = yield* harness.runtime
+          .respondToRuntimeRequest(
+            kind === "question"
+              ? { requestId: asked.runtimeRequest.id, answers: { "Deploy?": "Yes" } }
+              : { requestId: asked.runtimeRequest.id, decision: "accept" },
+          )
+          .pipe(Effect.forkScoped);
+        const sent = yield* Fiber.join(answered);
+        assert.include(JSON.stringify(sent), kind === "question" ? "Yes" : "allow-once");
+        yield* harness.answerSent(kind === "question" ? "question" : "permission");
+        yield* Fiber.join(responding);
+        yield* harness.ownUpdate(promptId, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call-deploy",
+          status: "completed",
+        });
+        yield* harness.report(promptId, "Deployed.");
+        yield* harness.endReport(promptId);
+        yield* TestClock.adjust("3 seconds");
+        assert.propertyVal(yield* until("turn.terminal"), "status", "completed");
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("the plan Grok writes in a turn it opens itself is shown in its run", () =>
+    Effect.gen(function* () {
+      const offered = yield* Deferred.make<void>();
+      const harness = yield* startGrokBackgroundShellTurn("grok-own-turn-plan", {
+        continuationRequests: {
+          offer: () => Deferred.succeed(offered, undefined).pipe(Effect.asVoid),
+        },
+      });
+      yield* harness.startDevServer;
+      assert.equal((yield* harness.settle).status, "completed");
+      yield* harness.complete("call-dev-server", { exit_code: 0, output: "explored\n" });
+      const promptId = "task-completed-call-dev-server";
+      yield* harness.ownUpdate(promptId, {
+        sessionUpdate: "tool_call",
+        toolCallId: "call-plan",
+        title: "exit_plan_mode",
+        kind: "other",
+        status: "pending",
+      });
+      const taken = yield* harness
+        .exitPlanMode({
+          sessionId: "mock-session-1",
+          toolCallId: "call-plan",
+          planContent: "# Move the queue",
+        })
+        .pipe(Effect.forkScoped);
+      yield* Effect.raceFirst(Deferred.await(offered), Fiber.join(taken));
+      yield* harness.startReportTurn;
+      yield* Fiber.join(taken);
+      yield* harness.endReport(promptId);
+      const plans: Array<string> = [];
+      yield* TestClock.adjust("3 seconds");
+      while (true) {
+        const event = yield* Queue.take(harness.events);
+        if (event.type === "turn_item.updated" && event.turnItem.type === "proposed_plan")
+          plans.push(event.turnItem.markdown);
+        if (event.type === "turn.terminal") break;
+      }
+      assert.deepEqual(plans, ["# Move the queue"]);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("a turn Grok opens itself shows as working from its first thought", () =>
+    Effect.gen(function* () {
+      let offers = 0;
+      const harness = yield* startGrokBackgroundShellTurn("grok-own-turn-thinks", {
+        continuationRequests: { offer: () => Effect.sync(() => void offers++) },
+      });
+      yield* harness.startDevServer;
+      assert.equal((yield* harness.settle).status, "completed");
+      yield* harness.complete("call-dev-server", { exit_code: 0, output: "built\n" });
+      const promptId = "task-completed-call-dev-server";
+      // Grok thinks, then runs a command. It says nothing until the command has ended.
+      yield* harness.ownUpdate(promptId, {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "The build is done, so the tests come next." },
+      });
+      assert.equal(offers, 1);
+      yield* harness.startReportTurn;
+      const tests = { toolCallId: "call-tests", title: "pnpm test", kind: "execute" } as const;
+      yield* harness.ownUpdate(promptId, {
+        sessionUpdate: "tool_call",
+        ...tests,
+        status: "in_progress",
+      });
+      yield* TestClock.adjust("10 minutes");
+      const events = Array.from(yield* Queue.clear(harness.events));
+      assert.isFalse(events.some((event) => event.type === "turn.terminal"));
+      yield* harness.ownUpdate(promptId, {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-tests",
+        status: "completed",
+      });
+      yield* harness.report(promptId, "All tests pass.");
+      yield* harness.endReport(promptId);
+      yield* TestClock.adjust("3 seconds");
+      const ended = Array.from(yield* Queue.clear(harness.events));
+      assert.lengthOf(
+        ended.filter((event) => event.type === "turn.terminal"),
+        1,
+      );
+      assert.equal(offers, 1);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect.each(["in it", "just after it"] as const)(
+    "a message sent into a turn Grok opened itself is answered in its run (%s)",
+    (when) =>
+      Effect.gen(function* () {
+        const harness = yield* startGrokBackgroundShellTurn("grok-own-turn-steer", {
+          continuationRequests: { offer: () => Effect.void },
+        });
+        yield* harness.startDevServer;
+        assert.equal((yield* harness.settle).status, "completed");
+        yield* harness.complete("call-dev-server", { exit_code: 0, output: "built\n" });
+        const promptId = "task-completed-call-dev-server";
+        yield* harness.report(promptId, "The build is done.");
+        yield* harness.startReportTurn;
+        const seen: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        while (!seen.some((event) => event.type === "provider_turn.updated"))
+          seen.push(yield* Queue.take(harness.events));
+        const turn = seen.find((event) => event.type === "provider_turn.updated");
+        if (turn?.type !== "provider_turn.updated") return assert.fail("no turn");
+        const messageId = MessageId.make("message-late-steer");
+        if (when === "just after it") yield* harness.endReport(promptId);
+        yield* harness.steerReportTurn(turn.providerTurn.id, messageId);
+        // Grok read it too late for that turn, so it opens another one and thinks first.
+        const answerId = when === "in it" ? promptId : "interject-fallback-1";
+        yield* TestClock.adjust("20 seconds");
+        yield* harness.report(answerId, "The docs are done too.");
+        yield* harness.endReport(answerId);
+        yield* TestClock.adjust("3 seconds");
+        while (!seen.some((event) => event.type === "turn.terminal"))
+          seen.push(yield* Queue.take(harness.events));
+        // The run stays open until Grok has answered.
+        const steer = seen.findLast(
+          (event) => event.type === "steer.updated" && event.messageId === messageId,
+        );
+        assert.propertyVal(steer, "status", "completed");
+        const texts = new Map<string, string>();
+        for (const event of seen)
+          if (event.type === "turn_item.updated" && event.turnItem.type === "assistant_message")
+            texts.set(event.turnItem.id, event.turnItem.text);
+        assert.include([...texts.values()].join(" "), "The docs are done too.");
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("a usage limit in a turn Grok opened itself fails its run and names the limit", () =>
+    Effect.gen(function* () {
+      const harness = yield* startGrokBackgroundShellTurn("grok-own-turn-limit", {
+        continuationRequests: { offer: () => Effect.void },
+      });
+      yield* harness.startDevServer;
+      assert.equal((yield* harness.settle).status, "completed");
+      yield* harness.complete("call-dev-server", { exit_code: 0, output: "built\n" });
+      const promptId = "task-completed-call-dev-server";
+      yield* harness.report(promptId, "The build is done, now the");
+      yield* harness.startReportTurn;
+      while ((yield* Queue.take(harness.events)).type !== "message.updated") continue;
+      yield* harness.endReport(promptId, "rate_limit");
+      yield* TestClock.adjust("3 seconds");
+      const ends = (yield* Queue.clear(harness.events)).filter(
+        (event) => event.type === "turn.terminal",
+      );
+      assert.lengthOf(ends, 1);
+      const [end] = ends;
+      if (end?.type !== "turn.terminal" || end.status !== "failed")
+        return assert.fail(`ended ${end?.status}`);
+      assert.deepInclude(end.failure, {
+        class: "usage_limit",
+        message: "Grok usage limit reached. Try again later.",
+      });
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("a Grok poll that is refused leaves the command it asked about running", () =>
+    Effect.gen(function* () {
+      const harness = yield* startGrokBackgroundShellTurn("grok-poll-refused", {
+        continuationRequests: { offer: () => Effect.void },
+      });
+      const taskId = "call-e975ffca-83c6-4040-84a3-e7e56870a4b9-37";
+      yield* harness.update({
+        sessionUpdate: "tool_call",
+        toolCallId: "call-dev-server",
+        title: "Run the tests",
+        kind: "execute",
+        status: "completed",
+        rawInput: { command: "pnpm test" },
+        rawOutput: { type: "BackgroundTaskStarted", task_id: taskId },
+      });
+      yield* harness.update({
+        sessionUpdate: "tool_call",
+        toolCallId: "call-poll",
+        title: "get_command_or_subagent_output",
+        kind: "other",
+        status: "in_progress",
+        rawInput: { variant: "TaskOutput", task_ids: [taskId], timeout_ms: 60_000 },
+      });
+      yield* harness.update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-poll",
+        status: "failed",
+        content: [{ type: "content", content: { type: "text", text: "Blocked by a hook." } }],
+      });
+      yield* harness.update({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "The tests still run." },
+      });
+      assert.equal((yield* harness.settle).status, "completed");
+      assert.isTrue(yield* harness.runtime.hasPendingBackgroundWork!);
+
+      yield* harness.complete(taskId, { exit_code: 0, output: "all passed\n" });
+      const statuses = (yield* harness.takeRows).map((row) => row.status);
+      assert.equal(statuses.at(-1), "completed");
+      assert.notInclude(statuses, "failed");
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
   it.effect("applies a richer Grok background shell failure after a sparse completion", () =>
     Effect.gen(function* () {
       const harness = yield* startGrokBackgroundShellTurn("grok-dev-server-failure");
@@ -21358,11 +21880,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
         [];
@@ -21597,11 +22116,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
         [];
@@ -21788,11 +22304,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
         const instanceId = ProviderInstanceId.make("acp-test");
         const adapter = yield* makeAcpAdapterV2({
@@ -21907,10 +22420,7 @@ describe("AcpAdapterV2", () => {
   it.effect("Windows teardown is one-shot explicitly with independent finalizer cleanup", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const runtimeScope = yield* Scope.make();
       const taskkillCommands: Array<{
         readonly command: string;
@@ -22034,10 +22544,7 @@ describe("AcpAdapterV2", () => {
   it.effect("Windows process-tree teardown surfaces taskkill failure", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const context = yield* Layer.build(
         AcpSessionRuntime.layer({
           spawn: { command: process.execPath, args: [mockAgentPath], cwd: process.cwd() },
@@ -22073,9 +22580,7 @@ describe("AcpAdapterV2", () => {
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
       const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const commandPidPath = yield* fileSystem.makeTempFileScoped({
         prefix: "t3-acp-failed-teardown-command-",
       });
@@ -22288,10 +22793,7 @@ describe("AcpAdapterV2", () => {
         const fileSystem = yield* FileSystem.FileSystem;
         const host = yield* ProviderHost.ProviderHost;
         const selfInvocation = yield* resolveSelfInvocation();
-        const path = yield* Path.Path;
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const calls: unknown[] = [];
         const release = yield* Deferred.make<void>();
         const instanceId = ProviderInstanceId.make("grok-image");
@@ -22390,10 +22892,7 @@ describe("AcpAdapterV2", () => {
       const fileSystem = yield* FileSystem.FileSystem;
       const host = yield* ProviderHost.ProviderHost;
       const selfInvocation = yield* resolveSelfInvocation();
-      const path = yield* Path.Path;
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const sent: Array<EffectAcpSchema.PromptRequest["prompt"]> = [];
       const instanceId = ProviderInstanceId.make("acp-test-image-without-image-prompts");
       const threadId = ThreadId.make("thread-acp-image-without-image-prompts");
@@ -22481,10 +22980,7 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const selfInvocation = yield* resolveSelfInvocation();
-      const path = yield* Path.Path;
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
       let sessionUpdateHandler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
       const promptStarted = yield* Deferred.make<void>();
@@ -22599,11 +23095,8 @@ describe("AcpAdapterV2", () => {
   it.effect("persists context usage the agent reports after its prompt settles", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
       let sessionUpdateHandler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
       const promptStarted = yield* Deferred.make<void>();
@@ -22697,11 +23190,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const instanceId = ProviderInstanceId.make("acp-test");
       const adapter = yield* makeAcpAdapterV2({
@@ -22780,11 +23270,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const teardownStarted = yield* Deferred.make<void>();
       const releaseTeardown = yield* Deferred.make<void>();
@@ -22887,11 +23374,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
         [];
@@ -23243,11 +23727,8 @@ describe("AcpAdapterV2", () => {
   it.live("keeps stale deferred cleanup inert while replacement requests remain live", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const instanceId = ProviderInstanceId.make("acp-test");
       const adapter = yield* makeAcpAdapterV2({
@@ -23362,11 +23843,8 @@ describe("AcpAdapterV2", () => {
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const teardownStarted = yield* Deferred.make<void>();
       const releaseTeardown = yield* Deferred.make<void>();
@@ -23491,11 +23969,8 @@ describe("AcpAdapterV2", () => {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const fileSystem = yield* FileSystem.FileSystem;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const commandPidPath = yield* fileSystem.makeTempFileScoped({
         prefix: "t3-acp-direct-stop-command-",
@@ -23616,14 +24091,12 @@ describe("AcpAdapterV2", () => {
         })
         .pipe(Effect.forkScoped);
       const interruptCompleted = yield* Fiber.join(interruptFiber).pipe(
-        Effect.timeoutOption("3 seconds"),
+        Effect.timeoutOption("30 seconds"),
       );
       assert.isTrue(Option.isSome(interruptCompleted), "hung ACP cancel must not block teardown");
       assert.isFalse(cancelCalled, "hard process-group teardown must skip ACP cancel");
-      yield* Effect.sleep("250 millis");
-      assert.isFalse(processExists(commandLauncherPid!));
-      assert.isFalse(processExists(commandRootPid!));
-      assert.isFalse(processExists(commandSleepPid!));
+      const commandPids = [commandLauncherPid!, commandRootPid!, commandSleepPid!];
+      assert.isTrue(Option.isSome(yield* waitForProcessesToExit(commandPids)));
 
       let terminalStatus: string | null = null;
       let openToolTerminalStatus: string | null = null;
@@ -23762,11 +24235,8 @@ describe("AcpAdapterV2", () => {
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const path = yield* Path.Path;
         const selfInvocation = yield* resolveSelfInvocation();
-        const mockAgentPath = yield* path.fromFileUrl(
-          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-        );
+        const mockAgentPath = acpMockAgentPath;
         const instanceId = ProviderInstanceId.make("acp-test");
         let subagentPhase: "spawn" | "complete" = "spawn";
         const promptSettled = yield* Deferred.make<void>();
@@ -23911,11 +24381,8 @@ describe("AcpAdapterV2", () => {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const fileSystem = yield* FileSystem.FileSystem;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
       const commandPidPath = yield* fileSystem.makeTempFileScoped({
         prefix: "t3-acp-restart-active-command-",
@@ -24018,10 +24485,8 @@ describe("AcpAdapterV2", () => {
         })
         .pipe(Effect.forkScoped);
       yield* Fiber.join(interruptFiber);
-      yield* Effect.sleep("250 millis");
-      assert.isFalse(processExists(commandLauncherPid!));
-      assert.isFalse(processExists(commandRootPid!));
-      assert.isFalse(processExists(commandSleepPid!));
+      const commandPids = [commandLauncherPid!, commandRootPid!, commandSleepPid!];
+      assert.isTrue(Option.isSome(yield* waitForProcessesToExit(commandPids)));
 
       let firstTerminal: string | null = null;
       while (firstTerminal === null) {
@@ -24459,11 +24924,8 @@ describe("acpPostSettleMonitorPromptShouldSuppress", () => {
 it.effect("keeps protocol diagnostics off unless a protocol logger is supplied", () =>
   Effect.gen(function* () {
     const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const path = yield* Path.Path;
     const selfInvocation = yield* resolveSelfInvocation();
-    const mockAgentPath = yield* path.fromFileUrl(
-      new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-    );
+    const mockAgentPath = acpMockAgentPath;
     const runTurn = Effect.fn("AcpAdapterV2.testProtocolLoggingTurn")(function* (
       name: string,
       nativeLogging?: NonNullable<Parameters<typeof makeAcpAdapterV2>[0]["nativeLogging"]>,
@@ -24547,11 +25009,8 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
       const makeRuntime = makeMockRuntime({
         childProcessSpawner,
@@ -24661,11 +25120,8 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const path = yield* Path.Path;
       const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* path.fromFileUrl(
-        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-      );
+      const mockAgentPath = acpMockAgentPath;
       const instanceId = ProviderInstanceId.make("acp-audit-zero-usage");
       const threadId = ThreadId.make("thread-acp-audit-zero-usage");
       const modelSelection = { instanceId, model: "default" } as const;

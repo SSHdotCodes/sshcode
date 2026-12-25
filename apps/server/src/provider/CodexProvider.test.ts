@@ -307,6 +307,7 @@ const startProbe = Effect.fn("startProbe")(function* (
   resolvedLimits: { model_context_window?: number; model_auto_compact_token_limit?: number } = {
     model_auto_compact_token_limit: 450000,
   },
+  refused: Readonly<Record<string, { readonly code: number; readonly message: string }>> = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
   const homePath = yield* fs.makeTempDirectoryScoped();
@@ -355,6 +356,14 @@ const startProbe = Effect.fn("startProbe")(function* (
                 const signal = requests.get(request);
                 if (signal) yield* Deferred.succeed(signal, id);
                 if (hang.includes(request) || method === "account/read") return;
+                const error = refused[method];
+                if (error) {
+                  yield* Queue.offer(
+                    output,
+                    new TextEncoder().encode(`${JSON.stringify({ id, error })}\n`),
+                  );
+                  return;
+                }
                 if (method === "initialize") {
                   yield* reply(id, {
                     userAgent: "codex/0.163.0",
@@ -523,6 +532,41 @@ it.layer(NodeServices.layer)("Codex provider probe", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("says that Codex cannot read its settings, instead of ready", () =>
+    Effect.gen(function* () {
+      // What Codex 0.180 answers with an unclosed quote in config.toml. It still names the
+      // account and the models, and refuses every `thread/start`.
+      const place = '/home/me/.codex/config.toml:1:15: invalid basic string, expected `"`';
+      const probe = yield* startProbe([], undefined, undefined, undefined, {
+        "config/read": { code: -32603, message: `failed to read configuration layers: ${place}` },
+        "account/rateLimits/read": {
+          code: -32600,
+          message: `failed to load configuration: ${place}`,
+        },
+      });
+      yield* probe.authenticate;
+      const provider = yield* Fiber.join(probe.fiber);
+      assert.strictEqual(provider.status, "warning");
+      assert.strictEqual(provider.auth.status, "authenticated");
+      assert.strictEqual(
+        provider.message,
+        `Codex cannot read its settings and starts no chat until this is fixed: failed to read configuration layers: ${place}`,
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("stays ready with a Codex that does not know the settings request", () =>
+    Effect.gen(function* () {
+      const probe = yield* startProbe([], undefined, undefined, undefined, {
+        "config/read": { code: -32601, message: "Method not found: config/read" },
+      });
+      yield* probe.authenticate;
+      const provider = yield* Fiber.join(probe.fiber);
+      assert.strictEqual(provider.status, "ready");
+      assert.isUndefined(provider.message);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect.each(["late", "complete", "failed", "missing"] as const)(
     "reads portable skills from Codex after startup, %s event",
     (sync) =>
@@ -652,11 +696,40 @@ it.layer(NodeServices.layer)("Codex provider probe", (it) => {
       assert.strictEqual(provider.auth.status, "unknown");
       assert.strictEqual(
         provider.message,
-        "Timed out while checking Codex app-server provider status.",
+        "Codex took too long to answer. SSHCode checks it again by itself.",
       );
     }).pipe(Effect.scoped),
   );
 });
+
+it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "says in plain words that an old Codex needs an update",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const folder = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-old-codex-" });
+      // Codex 0.100.0 answers `initialize` without the fields newer versions send.
+      yield* fileSystem.writeFileString(
+        `${folder}/codex`,
+        `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "codex-cli 0.100.0"; exit 0; fi
+read -r line
+id=$(printf '%s' "$line" | sed 's/.*"id":\\([0-9]*\\).*/\\1/')
+printf '{"id":%s,"result":{"userAgent":"codex/0.100.0"}}\\n' "$id"
+cat >/dev/null
+`,
+      );
+      yield* fileSystem.chmod(`${folder}/codex`, 0o755);
+      const provider = yield* checkCodexProviderStatus(
+        decodeCodexSettings({ enabled: true, binaryPath: `${folder}/codex`, homePath: folder }),
+      );
+      assert.isTrue(provider.installed);
+      assert.strictEqual(provider.status, "error");
+      // With its version known, Settings can offer the update.
+      assert.strictEqual(provider.version, "0.100.0");
+      assert.match(provider.message ?? "", /^Codex 0\.100\.0 is too old for SSHCode\. Update it/);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
 function makeFakeCodexAppServers() {
   const helpers: Array<{

@@ -10,6 +10,7 @@
  */
 import {
   CommandId,
+  isTerminalRunStatus,
   MessageId,
   ModelManagerError,
   MODEL_MANAGER_THREAD_ID_PREFIX,
@@ -35,6 +36,7 @@ import * as ServerConfig from "../config.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadMessageIntake from "../orchestration-v2/ThreadMessageIntake.ts";
+import { makePostedOnce } from "../postedOnce.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -49,7 +51,6 @@ const PLAYBOOK_FILE = "PLAYBOOK.md";
 const THREAD_TITLE = "Models";
 /** Fast and careful enough for config edits; the first one Codex offers wins. */
 const MANAGER_MODELS = ["gpt-6.1-terra", "gpt-6-luna"] as const;
-const TERMINAL_RUN_STATUSES = new Set(["completed", "failed", "interrupted", "cancelled"]);
 
 const ManagerState = Schema.Struct({ threadId: ThreadId });
 const decodeState = Schema.decodeUnknownOption(Schema.fromJsonString(ManagerState));
@@ -177,20 +178,20 @@ export const layer = Layer.effect(
       }).pipe(Effect.mapError(() => fail("Couldn't turn that harness on in Settings.")));
 
     const reusableThread = (threadId: ThreadId) =>
-      threads.getThreadRecords(threadId, []).pipe(
-        Effect.map(({ thread }) =>
+      threads.getThreadRecords(threadId, ["runs"]).pipe(
+        Effect.map(({ thread, runs }) =>
           thread.archivedAt === null && thread.deletedAt === null
-            ? Option.some(thread)
+            ? Option.some({ thread, runs })
             : Option.none(),
         ),
         Effect.orElseSucceed(() => Option.none()),
       );
 
-    const newIds = Effect.gen(function* () {
-      const uuid = yield* crypto.randomUUIDv4().pipe(Effect.orDie);
+    const idsFor = Effect.fnUntraced(function* (input: ModelManagerRequest) {
+      const id = input.clientRequestId ?? (yield* crypto.randomUUIDv4().pipe(Effect.orDie));
       return {
-        commandId: CommandId.make(`${MODEL_MANAGER_THREAD_ID_PREFIX}${uuid}`),
-        messageId: MessageId.make(`models:${uuid}`),
+        commandId: CommandId.make(`${MODEL_MANAGER_THREAD_ID_PREFIX}${id}`),
+        messageId: MessageId.make(`models:${id}`),
       };
     });
 
@@ -213,15 +214,24 @@ export const layer = Layer.effect(
         .writeFileString(playbookPath, modelManagerPlaybook(all))
         .pipe(Effect.mapError(() => fail("Couldn't write the Models playbook.")));
       const text = managerMessage({ text: input.text, harness, playbookPath });
-      const { commandId, messageId } = yield* newIds;
+      const { commandId, messageId } = yield* idsFor(input);
 
       const existing = yield* Ref.get(managerThread);
-      const thread = existing === null ? Option.none() : yield* reusableThread(existing);
-      if (Option.isSome(thread)) {
+      const existingThread = existing === null ? Option.none() : yield* reusableThread(existing);
+      if (Option.isSome(existingThread)) {
+        const { thread, runs } = existingThread.value;
+        // Queued before the server restarted; `postedOnce` has forgotten it by now.
+        const queued = runs.find((run) => run.userMessageId === messageId);
+        if (queued !== undefined)
+          return {
+            threadId: thread.id,
+            delivery: queued.status === "queued" ? "queued" : "started",
+            runId: queued.id,
+          } as const;
         const sent = yield* ThreadMessageIntake.sendToThread({
-          projectId: thread.value.projectId,
+          projectId: thread.projectId,
           commandId,
-          threadId: thread.value.id,
+          threadId: thread.id,
           messageId,
           text,
           attachments: [],
@@ -234,7 +244,7 @@ export const layer = Layer.effect(
           Effect.mapError((error) => fail(`Couldn't send to the Models chat: ${error.message}`)),
         );
         return {
-          threadId: thread.value.id,
+          threadId: thread.id,
           delivery: sent.delivery === "queued" ? "queued" : "started",
           runId: sent.run.id,
         } as const;
@@ -283,8 +293,7 @@ export const layer = Layer.effect(
     yield* forkParked(
       Stream.runForEach(runEvents, (event) =>
         Effect.gen(function* () {
-          if (event.type !== "run.updated" || !TERMINAL_RUN_STATUSES.has(event.payload.status))
-            return;
+          if (event.type !== "run.updated" || !isTerminalRunStatus(event.payload.status)) return;
           if (event.payload.threadId !== (yield* Ref.get(managerThread))) return;
           yield* refreshAfterTurn;
         }),
@@ -293,6 +302,7 @@ export const layer = Layer.effect(
       ),
     );
 
-    return ModelManager.of({ request });
+    const postedOnce = makePostedOnce<ModelManagerError, ModelManagerReply>();
+    return ModelManager.of({ request: postedOnce("request", request) });
   }),
 );

@@ -9,7 +9,6 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
-import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -81,6 +80,7 @@ import {
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { detectSourceControlProviderFromRemoteUrl } from "@t3tools/shared/sourceControl";
 
+import { makePostedOnce } from "../postedOnce.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as PullRequestFilesViewed from "../persistence/PullRequestFilesViewed.ts";
@@ -171,6 +171,13 @@ const detailTimeToLive = (state: PullRequestState | undefined) =>
  * page and a watched pull request's change reaches its watch.
  */
 const CHECKS_CACHE_TTL = Duration.seconds(15);
+/**
+ * Every notice makes each open list and panel read the host again, and cuts off the read it still
+ * has running. Where many agents work, turns end faster than a list can be read, so the turns of
+ * this long share one notice. As long as a list counts as fresh: one notice costs the open pull
+ * requests page a dozen requests, and GitHub's hourly allowance is shared with the agents.
+ */
+const TURN_NOTICE_INTERVAL = LIST_CACHE_TTL;
 /** How long a repeated reported state is skipped, so a wrong one cannot hide a real change for long. */
 const REPORTED_STATE_DEDUPE_MS = 5 * 60 * 1_000;
 const DIFF_CACHE_TTL = Duration.seconds(60);
@@ -192,6 +199,12 @@ const DIFF_SWEEP_INTERVAL = Duration.minutes(1);
 const VIEWER_CACHE_TTL = Duration.minutes(10);
 const SEARCH_VISIBILITY_TTL = Duration.minutes(10);
 const STALE_DETAIL_WINDOW = Duration.minutes(10);
+/**
+ * How old a held detail may be and still answer at once. Nothing tells the client when the read
+ * behind such an answer lands, so this stays below the five minutes between an open page's reads;
+ * otherwise the page would always show the pull request as it was one read ago.
+ */
+const DETAIL_REUSE_WINDOW = Duration.minutes(2);
 const isPullRequestProviderError = Schema.is(PullRequestProviderError);
 const LIST_CACHE_CAPACITY = 64;
 const LIST_STATS_CACHE_CAPACITY = 32;
@@ -203,8 +216,6 @@ const canCacheDiff = (value: PullRequestDiffResult) =>
   value.patch.length * 2 <= MAX_CACHED_DIFF_PATCH_BYTES;
 const FILES_VIEWED_CACHE_CAPACITY = 128;
 const VIEWER_CACHE_CAPACITY = 32;
-/** Posts remembered by the id their client gave them. */
-const REMEMBERED_POSTS = 1_000;
 
 export type PullRequestError = PullRequestUnavailableError | PullRequestOperationError;
 
@@ -269,7 +280,14 @@ export class PullRequestService extends Context.Service<
       input: PullRequestReportStateInput,
     ) => Effect.Effect<void, PullRequestError>;
     readonly subscribeRefreshes: Stream.Stream<number>;
-    readonly refreshAfterTurn: (projectId: ProjectId) => Effect.Effect<void>;
+    /**
+     * Forgets what is remembered about a project's pull requests and tells the readers. Turns that
+     * end close together share one notice; `immediately` is for a push somebody is waiting on.
+     */
+    readonly refreshAfterTurn: (
+      projectId: ProjectId,
+      options?: { readonly immediately?: boolean },
+    ) => Effect.Effect<void>;
     readonly detail: (input: PullRequestRef) => Effect.Effect<PullRequestDetail, PullRequestError>;
     readonly preview: (
       input: PullRequestRef,
@@ -517,11 +535,20 @@ function listCursorAt(
   fetched: ReadonlyArray<ProviderChangeRequest>,
   deliveredCount: number,
 ): string {
-  const seenAt = [
+  const seenAt = new Set([
     ...(previous?.updatedBefore === boundary ? previous.seenAt : []),
     ...fetched.filter((item) => item.updatedAt === boundary).map((item) => item.number),
-  ];
-  return `${boundary}|${(previous?.delivered ?? 0) + deliveredCount}|${seenAt.join(",")}`;
+  ]);
+  return `${boundary}|${(previous?.delivered ?? 0) + deliveredCount}|${[...seenAt].join(",")}`;
+}
+
+/**
+ * How many rows to ask a host for. One that carries on by date answers first with the rows already
+ * sent at that instant; once those fill a slice, only a larger one gets past them.
+ */
+function sliceLimit(limit: number, cursors: ReadonlyArray<ListCursor | undefined>): number {
+  const seen = cursors.reduce((total, cursor) => total + (cursor?.seenAt.length ?? 0), 0);
+  return seen < limit ? limit : seen + limit;
 }
 
 /** A host that cannot be read at all, as opposed to one request that failed. */
@@ -787,7 +814,11 @@ export const make = Effect.gen(function* () {
   );
 
   // Share one bounded membership read per host and login across list scopes and clients.
-  const githubOrganizations = yield* Cache.makeWith<string, ReadonlyArray<string>>(
+  const githubOrganizations = yield* Cache.makeWith<
+    string,
+    ReadonlyArray<string>,
+    PullRequestProviderError
+  >(
     (key) => {
       const host = key.split("\n", 1)[0]!;
       return registry.get(GITHUB).pipe(
@@ -804,12 +835,16 @@ export const make = Effect.gen(function* () {
                     ...new Set(organizations.map((organization) => organization.toLowerCase())),
                   ].sort(),
                 ),
-                Effect.orElseSucceed(() => []),
               );
         }),
       );
     },
-    { capacity: VIEWER_CACHE_CAPACITY, timeToLive: () => VIEWER_CACHE_TTL },
+    {
+      capacity: VIEWER_CACHE_CAPACITY,
+      // A failed read is asked again with the next listing. Kept as "no organizations", it
+      // would leave their pull requests out of the list for as long as a real answer.
+      timeToLive: (exit) => (Exit.isSuccess(exit) ? VIEWER_CACHE_TTL : Duration.zero),
+    },
   );
 
   // Start with project ids so SQLite can seek by (project_id, updated_at). Read only paths
@@ -1493,6 +1528,20 @@ export const make = Effect.gen(function* () {
   const searchVisibleAt = new Map<string, number>();
   const searchVisibilityKey = (host: string, repository: string) =>
     `${host}\n${repository.trim().toLowerCase()}`;
+  // What a search answered with nothing for a repository that then had nothing itself either. Its
+  // silence is believed the next time, or each quiet repository would be asked again on its own
+  // with every refresh of every list. A turn in the project, or a refresh, asks it again.
+  const searchSilences = new Map<
+    string,
+    { readonly projectId: ProjectId | undefined; readonly at: number }
+  >();
+
+  /**
+   * What a renamed repository's checkout still calls it, by the name the host uses now. The
+   * account search answers under the new name and the project's own read under the old one, so
+   * without this one pull request is two rows.
+   */
+  const checkoutNames = new Map<string, string>();
 
   const repositoryOwner = (repository: string) => {
     const [owner, name] = repository.trim().toLowerCase().split("/", 2);
@@ -1570,6 +1619,7 @@ export const make = Effect.gen(function* () {
               ),
               ({ host, viewer }) =>
                 Cache.get(githubOrganizations, `${host}\n${viewer!.toLowerCase()}`).pipe(
+                  Effect.orElseSucceed((): ReadonlyArray<string> => []),
                   Effect.map((organizations) => [host, organizations] as const),
                 ),
               { concurrency: REPOSITORY_CONCURRENCY },
@@ -1701,7 +1751,7 @@ export const make = Effect.gen(function* () {
               state: input.state,
               involvement: repositoryInvolvement,
               viewer,
-              limit,
+              limit: sliceLimit(limit, [cursor]),
               // Each host matches this its own way, and one that cannot match text at all
               // answers unnarrowed rather than failing.
               query: input.query,
@@ -1741,19 +1791,22 @@ export const make = Effect.gen(function* () {
               }),
               // One unreachable repository must not blank the page. A host-level failure is
               // already reported through `providers`, so it degrades the same way here.
-              Effect.orElseSucceed((): RepositoryBatch => ({
-                key,
-                entries: [],
-                errors: [
-                  {
-                    projectId: project.projectId,
-                    projectTitle: project.projectTitle,
-                    message: `${project.repository} could not be read.`,
-                  },
-                ],
-                truncated: false,
-                nextCursor: null,
-              })),
+              Effect.catch((error) =>
+                Effect.succeed<RepositoryBatch>({
+                  key,
+                  entries: [],
+                  errors: [
+                    {
+                      projectId: project.projectId,
+                      projectTitle: project.projectTitle,
+                      message: `${project.repository} could not be read.`,
+                    },
+                  ],
+                  providerError: error,
+                  truncated: false,
+                  nextCursor: null,
+                }),
+              ),
             );
         }
       };
@@ -1784,7 +1837,7 @@ export const make = Effect.gen(function* () {
           state: input.state,
           involvement: repositoryInvolvement,
           viewer,
-          limit,
+          limit: sliceLimit(limit, chunk.map(cursorOf)),
           query: input.query,
           filters: input.filters,
           ...(cursor === undefined
@@ -1798,6 +1851,11 @@ export const make = Effect.gen(function* () {
               for (const [key, visibleAt] of searchVisibleAt) {
                 if (now - visibleAt > Duration.toMillis(SEARCH_VISIBILITY_TTL)) {
                   searchVisibleAt.delete(key);
+                }
+              }
+              for (const [key, silence] of searchSilences) {
+                if (now - silence.at > Duration.toMillis(SEARCH_VISIBILITY_TTL)) {
+                  searchSilences.delete(key);
                 }
               }
               for (const item of page.items) {
@@ -1838,7 +1896,23 @@ export const make = Effect.gen(function* () {
                     cursorOf(project) === undefined &&
                     !searchIsKnownVisible
                   ) {
-                    return readRepository(project);
+                    const question = JSON.stringify([
+                      searchVisibilityKey(project.host, project.repository),
+                      input.state,
+                      repositoryInvolvement,
+                      input.query ?? null,
+                      input.filters ?? null,
+                    ]);
+                    if (!searchSilences.has(question)) {
+                      return readRepository(project).pipe(
+                        Effect.tap((batch) =>
+                          Effect.sync(() => {
+                            if (batch.errors.length > 0 || batch.entries.length > 0) return;
+                            searchSilences.set(question, { projectId: project.projectId, at: now });
+                          }),
+                        ),
+                      );
+                    }
                   }
                   const cursorHere = cursorOf(project);
                   const items =
@@ -2012,11 +2086,8 @@ export const make = Effect.gen(function* () {
       }
       const batches = (yield* Effect.all(reads, { concurrency: REPOSITORY_CONCURRENCY })).flat();
 
-      if (
-        selected.length === 0 &&
-        batches.length > 0 &&
-        batches.every((batch) => batch.providerError !== undefined)
-      ) {
+      // With no answer at all, an empty list would claim that there are no pull requests.
+      if (batches.length > 0 && batches.every((batch) => batch.providerError !== undefined)) {
         const errors = batches.flatMap((batch) =>
           batch.providerError === undefined ? [] : [batch.providerError],
         );
@@ -2026,11 +2097,34 @@ export const make = Effect.gen(function* () {
         }
       }
 
+      // Both names lead to the same address, which is how a rename is noticed.
+      const checkoutRows = new Map(
+        batches.flatMap((batch) =>
+          batch.entries.flatMap((entry) =>
+            entry.projectId === undefined ? [] : [[entry.url, entry] as const],
+          ),
+        ),
+      );
+      const underCheckoutName = (entry: PullRequestListEntry): PullRequestListEntry => {
+        if (entry.projectId !== undefined) return entry;
+        const name = listCursorKey(entry.host, entry.repository);
+        const row = checkoutRows.get(entry.url);
+        const named = entry.url.toLowerCase().includes(`/${entry.repository.toLowerCase()}/`);
+        if (named && row?.number === entry.number) {
+          checkoutNames.set(name, listCursorKey(row.host, row.repository));
+        }
+        const project = localRoutes.get(checkoutNames.get(name) ?? "");
+        if (project === undefined) return entry;
+        const { projectId, projectTitle, repository } = project;
+        return { ...entry, projectId, projectTitle, repository };
+      };
+
       const nextCursors: Record<string, string> = {};
       const entries = new Map<string, PullRequestListEntry>();
       for (const batch of batches) {
         if (batch.nextCursor !== null) nextCursors[batch.key] = batch.nextCursor;
-        for (const entry of batch.entries) {
+        for (const found of batch.entries) {
+          const entry = underCheckoutName(found);
           const key = `${listCursorKey(entry.host, entry.repository)}#${entry.number}`;
           const previous = entries.get(key);
           entries.set(
@@ -2317,6 +2411,9 @@ export const make = Effect.gen(function* () {
             ...(changeRequest.autoMergeMethod === undefined
               ? {}
               : { autoMergeMethod: changeRequest.autoMergeMethod }),
+            ...(changeRequest.mergeQueueEnabled === undefined
+              ? {}
+              : { mergeQueueEnabled: changeRequest.mergeQueueEnabled }),
             ...(changeRequest.workflowApprovalsRequired === undefined
               ? {}
               : { workflowApprovalsRequired: changeRequest.workflowApprovalsRequired }),
@@ -2395,7 +2492,7 @@ export const make = Effect.gen(function* () {
             return Effect.fail(
               new PullRequestOperationError({
                 operation: "threadComments",
-                detail: "This host does not page review thread comments.",
+                detail: "Older comments of this conversation cannot be loaded from this host.",
               }),
             );
           }
@@ -2492,6 +2589,12 @@ export const make = Effect.gen(function* () {
           // change request, and dropping a 300-file diff on every checkbox is the whole cost of
           // the feature. Only this reader's own bookkeeping is forgotten.
           Effect.tap(() => Effect.sync(() => bumpFilesViewedEpoch(ref))),
+          // Refused for commits this server has not read yet, so the page has to get them now.
+          Effect.tapError((error) =>
+            error._tag === "PullRequestOperationError" && error.reason === "changed"
+              ? forgetRef(ref)
+              : Effect.void,
+          ),
         ),
       ),
     );
@@ -2517,7 +2620,7 @@ export const make = Effect.gen(function* () {
           return Effect.fail(
             new PullRequestOperationError({
               operation: "runAction",
-              detail: "This stack action is not supported or has no expected head revision.",
+              detail: "This stack cannot be changed this way. Reload it, then try again.",
             }),
           );
         }
@@ -2625,6 +2728,9 @@ export const make = Effect.gen(function* () {
                       ? {}
                       : { expectedStackHeads: input.expectedStackHeads }),
                     ...(input.mergeMethod === undefined ? {} : { mergeMethod: input.mergeMethod }),
+                    ...(input.expectedHeadSha === undefined
+                      ? {}
+                      : { expectedHeadSha: input.expectedHeadSha }),
                     ...(input.updateMethod === undefined
                       ? {}
                       : { updateMethod: input.updateMethod }),
@@ -2734,14 +2840,38 @@ export const make = Effect.gen(function* () {
             }),
           );
         }
-        return rewrite({
+        const target = {
           cwd: project.cwd,
           repository: project.repository,
           host: project.host,
           number: input.number,
+        };
+        const write = rewrite({
+          ...target,
           ...(input.title === undefined ? {} : { title: input.title }),
           ...(input.body === undefined ? {} : { body: input.body }),
-        }).pipe(Effect.mapError(toPullRequestError("update")));
+        });
+        if (input.body === undefined || input.expectedBody === undefined) {
+          return write.pipe(Effect.mapError(toPullRequestError("update")));
+        }
+        // GitHub keeps Windows line endings, which a text box takes out.
+        const plain = (text: string) => text.replaceAll("\r\n", "\n").trim();
+        const known = new Set([plain(input.expectedBody), plain(input.body)]);
+        return project.api.getChangeRequest(target).pipe(
+          Effect.mapError(toPullRequestError("update")),
+          Effect.flatMap(({ body }) =>
+            known.has(plain(body))
+              ? write.pipe(Effect.mapError(toPullRequestError("update")))
+              : Effect.fail(
+                  new PullRequestOperationError({
+                    operation: "update",
+                    reason: "changed",
+                    detail:
+                      "Someone changed the description while you were editing. Save again to replace it.",
+                  }),
+                ),
+          ),
+        );
       }),
     );
 
@@ -2821,6 +2951,7 @@ export const make = Effect.gen(function* () {
                 host: project.host,
                 number: input.number,
                 verdict: input.verdict,
+                ...(input.headSha === undefined ? {} : { headSha: input.headSha }),
                 body: input.body,
                 comments: input.comments,
               })
@@ -2893,7 +3024,7 @@ export const make = Effect.gen(function* () {
                 new PullRequestOperationError({
                   operation: "setThreadResolution",
                   detail:
-                    "You need write access on this repository, or to have opened this change request, to resolve a review conversation.",
+                    "You need write access on this repository, or to have opened this pull request, to resolve a review conversation.",
                 }),
               );
             }
@@ -3112,12 +3243,23 @@ export const make = Effect.gen(function* () {
           project,
         ]),
       );
-      const wanted = new Map<
-        string,
-        { readonly project: SupportedProject; readonly number: number }
-      >();
+      // The workspace lists a repository once, under one of the projects that hold it. A row of
+      // another of those projects is found by its repository instead.
+      const byRepository = new Map(
+        supported.map((project) => [listCursorKey(project.host, project.repository), project]),
+      );
+      interface WantedStat {
+        readonly project: SupportedProject;
+        readonly number: number;
+        readonly projectIds: Set<ProjectId | undefined>;
+      }
+      const wanted = new Map<string, WantedStat>();
       for (const ref of input.refs) {
-        const project = byProject.get(statProjectKey(ref.projectId, ref.repository));
+        const project =
+          byProject.get(statProjectKey(ref.projectId, ref.repository)) ??
+          (ref.host === undefined
+            ? undefined
+            : byRepository.get(listCursorKey(ref.host.toLowerCase(), ref.repository.trim())));
         // The repository travels through the client, so it is checked against the project's own
         // remote rather than being handed to a provider verbatim.
         if (
@@ -3127,9 +3269,15 @@ export const make = Effect.gen(function* () {
         ) {
           continue;
         }
-        wanted.set(`${project.cursorKey} ${ref.number}`, { project, number: ref.number });
+        const key = `${project.cursorKey} ${ref.number}`;
+        const held = wanted.get(key);
+        if (held === undefined) {
+          wanted.set(key, { project, number: ref.number, projectIds: new Set([ref.projectId]) });
+        } else {
+          held.projectIds.add(ref.projectId);
+        }
       }
-      const byHost = new Map<string, Array<{ project: SupportedProject; number: number }>>();
+      const byHost = new Map<string, Array<WantedStat>>();
       for (const entry of wanted.values()) {
         const held = byHost.get(entry.project.host);
         if (held === undefined) byHost.set(entry.project.host, [entry]);
@@ -3142,10 +3290,10 @@ export const make = Effect.gen(function* () {
           const readStats = first.project.api.listChangeRequestStats;
           if (readStats === undefined)
             return Effect.succeed<ReadonlyArray<PullRequestDiffStat>>([]);
-          const projectsByRepository = new Map(
+          const entriesByRepository = new Map(
             entries.map((entry) => [
               `${entry.project.repository.toLowerCase()} ${entry.number}`,
-              entry.project,
+              entry,
             ]),
           );
           return readStats({
@@ -3158,20 +3306,18 @@ export const make = Effect.gen(function* () {
           }).pipe(
             Effect.map((read) =>
               read.flatMap((stat): ReadonlyArray<PullRequestDiffStat> => {
-                const project = projectsByRepository.get(
+                const entry = entriesByRepository.get(
                   `${stat.repository.toLowerCase()} ${stat.number}`,
                 );
-                return project === undefined
+                return entry === undefined
                   ? []
-                  : [
-                      {
-                        projectId: project.projectId,
-                        repository: project.repository,
-                        number: stat.number,
-                        additions: stat.additions,
-                        deletions: stat.deletions,
-                      },
-                    ];
+                  : [...entry.projectIds].map((projectId) => ({
+                      projectId,
+                      repository: entry.project.repository,
+                      number: stat.number,
+                      additions: stat.additions,
+                      deletions: stat.deletions,
+                    }));
               }),
             ),
             // A row without its counts is a row the page already draws without them, so a host
@@ -3272,8 +3418,8 @@ export const make = Effect.gen(function* () {
     /**
      * A change request already read does not wait on the host again. `reuse` answers from
      * what we hold and spends nothing — title, author, and state barely move, and a linked
-     * thread already names the change request. `revalidate` answers the same way and
-     * refreshes behind it, so line counts and the rest can change in place.
+     * thread already names the change request. `revalidate` answers the same way for a recent
+     * value and refreshes behind it, so line counts and the rest can change in place.
      */
     const serveHeld = (
       key: string,
@@ -3283,7 +3429,11 @@ export const make = Effect.gen(function* () {
       const snapshot = held.get(key);
       if (snapshot === undefined) return read(key, effect);
       if (mode === "reuse") return Effect.succeed(snapshot.value);
-      return revalidate(read(key, effect)).pipe(Effect.as(snapshot.value));
+      return Effect.flatMap(Clock.currentTimeMillis, (now) =>
+        now - snapshot.at > Duration.toMillis(DETAIL_REUSE_WINDOW)
+          ? read(key, effect)
+          : revalidate(read(key, effect)).pipe(Effect.as(snapshot.value)),
+      );
     };
     return { peek: (key: string) => held.get(key)?.value, read, record, serveHeld };
   };
@@ -3307,6 +3457,8 @@ export const make = Effect.gen(function* () {
       ref.repository.toLowerCase(),
       ref.number,
     ]);
+  /** The pull request itself, whichever of the projects that hold its repository it is read in. */
+  const hostedScope = (ref: PullRequestRef) => refScope({ ...ref, projectId: undefined });
   /**
    * The project epoch a pull request was first read merged under. A merged pull request cannot
    * change again, so a turn in its project no longer moves its key; otherwise every reader showing
@@ -3319,7 +3471,7 @@ export const make = Effect.gen(function* () {
       mergedEpochs.get(scope) ??
         (ref.projectId === undefined ? undefined : projectEpochs.get(ref.projectId)) ??
         projectEpochFloor,
-      refEpochs.get(scope) ?? 0,
+      refEpochs.get(hostedScope(ref)) ?? 0,
     );
   };
   const noteMerged = (ref: PullRequestRef) => {
@@ -3375,20 +3527,24 @@ export const make = Effect.gen(function* () {
       if (oldest !== undefined) recentStats.delete(oldest);
     }
   };
-  const bumpEpoch = (epochs: Map<string, number>, ref: PullRequestRef) => {
-    const scope = refScope(ref);
+  const bumpEpoch = (epochs: Map<string, number>, scope: string) => {
     if (!epochs.has(scope) && epochs.size >= REF_EPOCH_CAPACITY) {
       const oldest = epochs.keys().next().value;
       if (oldest !== undefined) epochs.delete(oldest);
     }
     epochs.set(scope, ++epochCounter);
   };
-  const bumpRefEpoch = (ref: PullRequestRef) => bumpEpoch(refEpochs, ref);
+  const bumpRefEpoch = (ref: PullRequestRef) => bumpEpoch(refEpochs, hostedScope(ref));
+  /** Drops what is remembered about a pull request, both in memory and between restarts. */
+  const forgetRef = (ref: PullRequestRef) =>
+    readCache
+      .invalidate(hostedScope(ref))
+      .pipe(Effect.andThen(Effect.sync(() => bumpRefEpoch(ref))));
   // Its own scope, so a press forgets the reader's ticks and nothing else. The read's key
   // carries both epochs, which is what makes an ordinary refresh re-ask for these too.
   const filesViewedEpochs = new Map<string, number>();
   const filesViewedEpoch = (ref: PullRequestRef) => filesViewedEpochs.get(refScope(ref)) ?? 0;
-  const bumpFilesViewedEpoch = (ref: PullRequestRef) => bumpEpoch(filesViewedEpochs, ref);
+  const bumpFilesViewedEpoch = (ref: PullRequestRef) => bumpEpoch(filesViewedEpochs, refScope(ref));
 
   /** Bumped by a whole-workspace refresh, the one drop no single reference's epoch covers. */
   let everyFileRevisionEpoch = 0;
@@ -3458,7 +3614,7 @@ export const make = Effect.gen(function* () {
     );
     const payload = yield* readCache.get(key, encodedRead, [
       ...(input.projectId === undefined ? [] : [`project:${input.projectId}`]),
-      refScope(input),
+      hostedScope(input),
     ]);
     const decoded = yield* Schema.decodeEffect(codec)(payload).pipe(Effect.option);
     return Option.isSome(decoded) ? decoded.value : yield* lookup;
@@ -3985,22 +4141,17 @@ export const make = Effect.gen(function* () {
           );
     }
     if (reference !== undefined) {
-      yield* canonicalRef(reference).pipe(
-        Effect.flatMap((ref) =>
-          readCache
-            .invalidate(refScope(ref))
-            .pipe(Effect.andThen(Effect.sync(() => bumpRefEpoch(ref)))),
-        ),
-        Effect.ignore,
-      );
+      yield* canonicalRef(reference).pipe(Effect.flatMap(forgetRef), Effect.ignore);
     } else {
       listingsEpoch = ++epochCounter;
       everyFileRevisionEpoch = ++epochCounter;
       viewersByHost.clear();
+      searchSilences.clear();
       yield* Effect.all(
         [
           Cache.invalidateAll(viewerFlights),
           Cache.invalidateAll(githubHosts),
+          Cache.invalidateAll(githubOrganizations),
           Cache.invalidateAll(recentChatPaths),
         ],
         { discard: true },
@@ -4011,9 +4162,37 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  const refreshAfterTurn: PullRequestService["Service"]["refreshAfterTurn"] = (projectId) =>
+  let turnNoticeAt = -Infinity;
+  let turnNoticePending = false;
+  const noticeReaders = Effect.flatMap(Clock.currentTimeMillis, (now) => {
+    turnNoticeAt = now;
+    return SubscriptionRef.set(pullRequestRefreshes, listingsEpoch);
+  });
+  /** The first turn is told at once, and those that follow it soon by one notice after them. */
+  const noticeTurn = Effect.flatMap(Clock.currentTimeMillis, (now) => {
+    const interval = Duration.toMillis(TURN_NOTICE_INTERVAL);
+    // Never longer than the interval, also after the computer's clock was set back.
+    const wait = Math.min(turnNoticeAt + interval - now, interval);
+    if (wait <= 0) return noticeReaders;
+    if (!turnNoticePending) {
+      turnNoticePending = true;
+      const later = Effect.sleep(Duration.millis(wait)).pipe(
+        Effect.andThen(Effect.sync(() => (turnNoticePending = false))),
+        Effect.andThen(noticeReaders),
+      );
+      runFork(Effect.forkIn(later, scope));
+    }
+    return Effect.void;
+  });
+  const refreshAfterTurn: PullRequestService["Service"]["refreshAfterTurn"] = (
+    projectId,
+    options,
+  ) =>
     Effect.suspend(() => {
       listingsEpoch = ++epochCounter;
+      for (const [key, silence] of searchSilences) {
+        if (silence.projectId === projectId) searchSilences.delete(key);
+      }
       projectEpochs.delete(projectId);
       if (projectEpochs.size >= REF_EPOCH_CAPACITY) {
         const oldest = projectEpochs.keys().next().value;
@@ -4025,7 +4204,7 @@ export const make = Effect.gen(function* () {
       projectEpochs.set(projectId, listingsEpoch);
       return readCache
         .invalidate(`project:${projectId}`)
-        .pipe(Effect.andThen(SubscriptionRef.set(pullRequestRefreshes, listingsEpoch)));
+        .pipe(Effect.andThen(options?.immediately === true ? noticeReaders : noticeTurn));
     });
 
   // Invalidate before notifying every client so mounted readers immediately fetch the edit.
@@ -4036,56 +4215,21 @@ export const make = Effect.gen(function* () {
     (input) =>
       Effect.gen(function* () {
         const ref = yield* canonicalRef(input);
-        yield* readCache.invalidate(refScope(ref)).pipe(
+        yield* readCache.invalidate(hostedScope(ref)).pipe(
           Effect.andThen(method(input)),
-          Effect.ensuring(readCache.invalidate(refScope(ref))),
-          Effect.tap(() =>
-            Effect.sync(() => {
-              bumpRefEpoch(ref);
-              listingsEpoch = ++epochCounter;
-            }),
-          ),
+          // Refused or not: a refusal often means that the pull request is no longer as remembered.
+          Effect.ensuring(forgetRef(ref)),
         );
+        listingsEpoch = ++epochCounter;
         yield* SubscriptionRef.set(pullRequestRefreshes, listingsEpoch);
       });
-  const posts = new Map<string, Deferred.Deferred<void, PullRequestError>>();
-  /**
-   * Posts once per `clientRequestId`. A client whose connection broke on the way sends the same
-   * post again and gets what became of the first one, so that one is finished even though nobody
-   * waits for it any more. A refused post is forgotten: the next try is a new one. Kept in
-   * memory, so a restart of the server forgets it too.
-   */
-  const postedOnce =
-    <I extends { readonly clientRequestId?: string }>(
-      operation: string,
-      post: (input: I) => Effect.Effect<void, PullRequestError>,
-    ): ((input: I) => Effect.Effect<void, PullRequestError>) =>
-    (input) =>
-      Effect.suspend(() => {
-        if (input.clientRequestId === undefined) return post(input);
-        const key = `${operation}:${input.clientRequestId}`;
-        const earlier = posts.get(key);
-        if (earlier !== undefined) return Deferred.await(earlier);
-        const answer = Deferred.makeUnsafe<void, PullRequestError>();
-        const oldest = posts.size >= REMEMBERED_POSTS ? posts.keys().next().value : undefined;
-        if (oldest !== undefined) posts.delete(oldest);
-        posts.set(key, answer);
-        return post(input).pipe(
-          Effect.onExit((exit) => {
-            if (Exit.isFailure(exit)) posts.delete(key);
-            return Deferred.done(answer, exit);
-          }),
-          Effect.uninterruptible,
-        );
-      });
+  const postedOnce = makePostedOnce<PullRequestError>();
   const runActionAndInvalidate: PullRequestService["Service"]["runAction"] = Effect.fn(
     "PullRequestService.runActionAndInvalidate",
   )(function* (input) {
     const ref = yield* canonicalRef(input);
-    yield* readCache.invalidate(refScope(ref));
-    const repository = yield* runAction(input).pipe(
-      Effect.ensuring(readCache.invalidate(refScope(ref))),
-    );
+    yield* readCache.invalidate(hostedScope(ref));
+    const repository = yield* runAction(input).pipe(Effect.ensuring(forgetRef(ref)));
     bumpRefEpoch({ ...ref, repository });
     listingsEpoch = ++epochCounter;
     yield* SubscriptionRef.set(pullRequestRefreshes, listingsEpoch);
@@ -4158,7 +4302,7 @@ export const make = Effect.gen(function* () {
     diffFileContents,
     filesViewed: credentialCached(filesViewed),
     setFilesViewed,
-    runAction: runActionAndInvalidate,
+    runAction: postedOnce("runAction", runActionAndInvalidate),
     update: invalidatedByMutation(update),
     comment: postedOnce("comment", invalidatedByMutation(comment)),
     updateComment: invalidatedByMutation(updateComment),

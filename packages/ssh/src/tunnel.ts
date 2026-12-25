@@ -51,9 +51,11 @@ import {
   buildSshHostSpecEffect,
   collectProcessOutput,
   getLastNonEmptyOutputLine,
+  redactSshErrorOutput,
   remoteStateKey,
   resolveSshCommand,
   resolveSshTarget,
+  sshPromptHosts,
   runSshCommand,
   targetConnectionKey,
 } from "./command.ts";
@@ -87,6 +89,9 @@ const REMOTE_ARCHIVE_DOWNLOAD_SECONDS = 240;
 const REMOTE_ARCHIVE_LOCK_WAIT_SECONDS = 360;
 const REMOTE_ARCHIVE_LAUNCH_TIMEOUT_MS = 900_000;
 const REMOTE_REUSE_READY_TIMEOUT_MS = 2_000;
+// A server with agents at work saves their state before it ends, and holds its
+// home until then: a new one started earlier refuses to run.
+const REMOTE_REPLACE_STOP_SECONDS = 30;
 
 export interface RemoteT3RunnerOptions {
   /**
@@ -1008,6 +1013,63 @@ fi
 exec "$T3_RUNTIME_DIR/sshcode" "$@"
 `;
 
+// The file outlives a restart of the remote, and its number can then belong to any other program
+// of this user. That program must be neither waited for nor stopped. Check the full command line
+// against our managed server flags; only fall back to the file when neither ps nor /proc exists.
+const REMOTE_READ_PID_SCRIPT = `read_remote_pid() {
+  RECORDED_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+  case "$RECORDED_PID" in
+    ""|*[!0-9]*) return 0 ;;
+  esac
+  CMDLINE=""
+  if command -v ps >/dev/null 2>&1; then
+    CMDLINE="$(ps -ww -o args= -p "$RECORDED_PID" 2>/dev/null || true)"
+  fi
+  if [ -z "$CMDLINE" ] && [ -r "/proc/$RECORDED_PID/cmdline" ]; then
+    CMDLINE="$(tr '\\0' ' ' < "/proc/$RECORDED_PID/cmdline" 2>/dev/null || true)"
+  fi
+  if [ -z "$CMDLINE" ]; then
+    if ! command -v ps >/dev/null 2>&1 && [ ! -r "/proc/$$/cmdline" ]; then
+      printf '%s' "$RECORDED_PID"
+    fi
+    return 0
+  fi
+  case "$CMDLINE" in
+    *" serve --host 127.0.0.1 --port "*) printf '%s' "$RECORDED_PID" ;;
+  esac
+}`;
+
+// Every computer that connects to this account shares the runner. One with an older version leaves
+// a newer one's in place: replacing it would end that server and its agents, start an old server on
+// newer data, and be undone again when the other computer connects next.
+const REMOTE_NEWER_RUNNER_SCRIPT = `runner_is_newer() {
+  T3_OWN_VERSION=@@T3_ARCHIVE_VERSION@@
+  T3_RUNNER_VERSION="$(sed -n "s/^T3_ARCHIVE_VERSION='\\([^']*\\)'$/\\1/p" "$RUNNER_FILE" 2>/dev/null | head -n 1)"
+  [ -n "$T3_OWN_VERSION" ] && [ -n "$T3_RUNNER_VERSION" ] || return 1
+  # Semantic Versioning order: a preview comes before its release, and numbers count as numbers.
+  awk -v own="$T3_OWN_VERSION" -v other="$T3_RUNNER_VERSION" '
+    function newer(a, b,   x, y, n, m, i, xn, yn) {
+      n = split(a, x, "."); m = split(b, y, ".")
+      for (i = 1; i <= n && i <= m; i++) {
+        if (x[i] == y[i]) continue
+        xn = x[i] ~ /^[0-9]+$/; yn = y[i] ~ /^[0-9]+$/
+        if (xn && yn) return x[i] + 0 > y[i] + 0
+        if (xn || yn) return yn
+        return x[i] "" > y[i] ""
+      }
+      return n > m
+    }
+    BEGIN {
+      dash = index(own, "-"); ownPreview = dash ? substr(own, dash + 1) : ""
+      if (dash) own = substr(own, 1, dash - 1)
+      dash = index(other, "-"); otherPreview = dash ? substr(other, dash + 1) : ""
+      if (dash) other = substr(other, 1, dash - 1)
+      if (own != other) exit !newer(other, own)
+      if (ownPreview == "" || otherPreview == "") exit !(ownPreview != "" && otherPreview == "")
+      exit !newer(otherPreview, ownPreview)
+    }'
+}`;
+
 const REMOTE_LAUNCH_SCRIPT = `set -eu
 # sh -s executes complete commands as they arrive. Parse the entire launch before
 # running it, then exit without waiting for SSH to deliver EOF.
@@ -1023,11 +1085,16 @@ MANAGED_FILE="$STATE_DIR/managed"
 LOG_FILE="$STATE_DIR/server.log"
 RUNNER_FILE="$STATE_DIR/run-t3.sh"
 RUNNER_NEXT="$STATE_DIR/run-t3.next.$$"
-mkdir -p "$STATE_DIR"
+# The server prints an administrator's pairing code, which ends up in LOG_FILE. The mask stays in
+# here: the server would hand it to every file its agents make.
+(umask 077; mkdir -p "$STATE_DIR"; [ -e "$LOG_FILE" ] || : >"$LOG_FILE")
+chmod 700 "$STATE_DIR"
+chmod 600 "$LOG_FILE"
 cleanup_runner_next() {
   rm -f "$RUNNER_NEXT"
 }
 trap cleanup_runner_next EXIT
+@@T3_NEWER_RUNNER@@
 cat >"$RUNNER_NEXT" <<'SH'
 @@T3_RUNNER_SCRIPT@@
 SH
@@ -1035,18 +1102,23 @@ RUNNER_CHANGED=0
 if [ ! -f "$RUNNER_FILE" ] || ! cmp -s "$RUNNER_NEXT" "$RUNNER_FILE"; then
   RUNNER_CHANGED=1
 fi
-mv "$RUNNER_NEXT" "$RUNNER_FILE"
-chmod 700 "$RUNNER_FILE"
+chmod 700 "$RUNNER_NEXT"
 T3_ARCHIVE_MODE=@@T3_ARCHIVE_MODE@@
-if [ "$T3_ARCHIVE_MODE" = "1" ]; then
+if runner_is_newer && "$RUNNER_FILE" --version >/dev/null 2>&1; then
+  RUNNER_CHANGED=0
+  cp "$RUNNER_FILE" "$RUNNER_NEXT"
+elif [ "$T3_ARCHIVE_MODE" = "1" ]; then
   # The archive ships the helpers below inside the executable; the remote
   # needs no Node at all. Resolving the runner once here also downloads the
   # archive before the port and readiness probes rely on it.
-  "$RUNNER_FILE" --version >/dev/null
+  "$RUNNER_NEXT" --version >/dev/null
 elif ! ensure_remote_node_path; then
   printf 'Remote host is missing node on PATH. Install Node or configure a supported version manager for non-interactive shells.\\n' >&2
   exit 1
 fi
+# Only now: after a download that failed, the next launch must still see that
+# the runner changed, or it keeps the old server for good.
+mv "$RUNNER_NEXT" "$RUNNER_FILE"
 pick_port() {
   if [ "$T3_ARCHIVE_MODE" = "1" ]; then
     "$RUNNER_FILE" __ssh-helper pick-port "$PORT_FILE" "@@T3_DEFAULT_REMOTE_PORT@@" "@@T3_REMOTE_PORT_SCAN_WINDOW@@"
@@ -1067,8 +1139,9 @@ NODE
 }
 wait_for_pid_exit() {
   PID_TO_WAIT="$1"
+  WAIT_TENTHS="\${2:-20}"
   WAIT_COUNT=0
-  while kill -0 "$PID_TO_WAIT" 2>/dev/null && [ "$WAIT_COUNT" -lt 20 ]; do
+  while server_running "$PID_TO_WAIT" && [ "$WAIT_COUNT" -lt "$WAIT_TENTHS" ]; do
     WAIT_COUNT=$((WAIT_COUNT + 1))
     sleep 0.1
   done
@@ -1107,7 +1180,8 @@ try {
 }
 NODE
 }
-REMOTE_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+@@T3_READ_REMOTE_PID@@
+REMOTE_PID="$(read_remote_pid)"
 REMOTE_PORT="$(cat "$PORT_FILE" 2>/dev/null || true)"
 REMOTE_MANAGED="$(cat "$MANAGED_FILE" 2>/dev/null || true)"
 DEFAULT_RUNTIME_INFO="$(resolve_default_runtime_port 2>/dev/null || true)"
@@ -1146,7 +1220,7 @@ elif [ -n "$DEFAULT_REMOTE_PORT" ]; then
       REMOTE_MANAGED="external"
     fi
   else
-    REMOTE_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+    REMOTE_PID="$(read_remote_pid)"
     REMOTE_PORT="$(cat "$PORT_FILE" 2>/dev/null || true)"
     REMOTE_MANAGED="$(cat "$MANAGED_FILE" 2>/dev/null || true)"
   fi
@@ -1166,7 +1240,7 @@ elif [ -n "$REMOTE_PID" ] && [ -n "$REMOTE_PORT" ] && server_running "$REMOTE_PI
   # server. A changed runner is the update path and still replaces it.
   if [ "$RUNNER_CHANGED" -eq 1 ]; then
     kill "$REMOTE_PID" 2>/dev/null || true
-    wait_for_pid_exit "$REMOTE_PID"
+    wait_for_pid_exit "$REMOTE_PID" "@@T3_REPLACE_STOP_TENTHS@@"
     REMOTE_PID=""
     REMOTE_PORT=""
     REMOTE_MANAGED=""
@@ -1217,14 +1291,18 @@ STATE_DIR="$HOME/.sshcode/ssh-launch/@@T3_STATE_KEY@@"
 DEFAULT_SERVER_HOME="$HOME/.sshcode"
 RUNNER_FILE="$STATE_DIR/run-t3.sh"
 RUNNER_NEXT="$STATE_DIR/run-t3.next.$$"
-mkdir -p "$STATE_DIR"
+(umask 077; mkdir -p "$STATE_DIR")
+chmod 700 "$STATE_DIR"
 # A launch may be running the current runner; replace it whole, never rewrite it in place.
 trap 'rm -f "$RUNNER_NEXT"' EXIT
-cat >"$RUNNER_NEXT" <<'SH'
+@@T3_NEWER_RUNNER@@
+if ! runner_is_newer; then
+  cat >"$RUNNER_NEXT" <<'SH'
 @@T3_RUNNER_SCRIPT@@
 SH
-chmod 700 "$RUNNER_NEXT"
-mv "$RUNNER_NEXT" "$RUNNER_FILE"
+  chmod 700 "$RUNNER_NEXT"
+  mv "$RUNNER_NEXT" "$RUNNER_FILE"
+fi
 PAIRING_BASE_DIR="$DEFAULT_SERVER_HOME"
 "$RUNNER_FILE" auth pairing create --base-dir "$PAIRING_BASE_DIR" --json
 `;
@@ -1234,8 +1312,9 @@ STATE_DIR="$HOME/.sshcode/ssh-launch/@@T3_STATE_KEY@@"
 PID_FILE="$STATE_DIR/pid"
 PORT_FILE="$STATE_DIR/port"
 MANAGED_FILE="$STATE_DIR/managed"
+@@T3_READ_REMOTE_PID@@
 REMOTE_MANAGED="$(cat "$MANAGED_FILE" 2>/dev/null || true)"
-REMOTE_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+REMOTE_PID="$(read_remote_pid)"
 if [ "$REMOTE_MANAGED" != "external" ] && [ -n "$REMOTE_PID" ] && kill -0 "$REMOTE_PID" 2>/dev/null; then
   kill "$REMOTE_PID" 2>/dev/null || true
   WAIT_COUNT=0
@@ -1328,7 +1407,10 @@ export function buildRemoteT3RunnerScript(input?: RemoteT3RunnerOptions): string
   } catch (error) {
     throw new SshInvalidReleaseBaseUrlError({
       releaseBaseUrl: rawReleaseBaseUrl ?? "",
-      reason: error instanceof CliReleaseOriginError ? error.message : "Invalid release base URL.",
+      reason:
+        error instanceof CliReleaseOriginError
+          ? error.message
+          : "The download address is not valid.",
     });
   }
   const releaseOrigin = new URL(releaseBaseUrl).origin;
@@ -1444,17 +1526,27 @@ export function buildRemoteNodeEnvScript(input?: RemoteT3RunnerOptions): string 
   );
 }
 
+const buildNewerRunnerScript = (input?: RemoteT3RunnerOptions) =>
+  applyScriptPlaceholders(REMOTE_NEWER_RUNNER_SCRIPT, {
+    T3_ARCHIVE_VERSION: shellSingleQuote(
+      isNodeScriptRunner(input) ? "" : (input?.archiveVersion?.trim() ?? ""),
+    ),
+  });
+
 export function buildRemoteLaunchScript(input?: RemoteT3RunnerOptions): string {
   return applyScriptPlaceholders(REMOTE_LAUNCH_SCRIPT, {
     T3_ARCHIVE_MODE: isNodeScriptRunner(input) ? "0" : "1",
     T3_NODE_ENV_SCRIPT: buildRemoteNodeEnvScript(input),
+    T3_NEWER_RUNNER: buildNewerRunnerScript(input),
     T3_RUNNER_SCRIPT: stripTrailingNewlines(buildRemoteT3RunnerScript(input)),
+    T3_READ_REMOTE_PID: REMOTE_READ_PID_SCRIPT,
     T3_PICK_PORT_SCRIPT: stripTrailingNewlines(REMOTE_PICK_PORT_SCRIPT),
     T3_WAIT_READY_SCRIPT: stripTrailingNewlines(REMOTE_WAIT_READY_SCRIPT),
     T3_DEFAULT_REMOTE_PORT: String(DEFAULT_REMOTE_PORT),
     T3_REMOTE_PORT_SCAN_WINDOW: String(REMOTE_PORT_SCAN_WINDOW),
     T3_READY_TIMEOUT_MS: String(REMOTE_READY_TIMEOUT_MS),
     T3_REUSE_READY_TIMEOUT_MS: String(REMOTE_REUSE_READY_TIMEOUT_MS),
+    T3_REPLACE_STOP_TENTHS: String(REMOTE_REPLACE_STOP_SECONDS * 10),
     T3_READY_PROBE_TIMEOUT_MS: String(SSH_READY_PROBE_TIMEOUT_MS),
   });
 }
@@ -1462,6 +1554,7 @@ export function buildRemoteLaunchScript(input?: RemoteT3RunnerOptions): string {
 export function buildRemotePairingScript(stateKey: string, input?: RemoteT3RunnerOptions): string {
   return applyScriptPlaceholders(REMOTE_PAIRING_SCRIPT, {
     T3_STATE_KEY: stateKey,
+    T3_NEWER_RUNNER: buildNewerRunnerScript(input),
     T3_RUNNER_SCRIPT: stripTrailingNewlines(buildRemoteT3RunnerScript(input)),
   });
 }
@@ -1469,6 +1562,7 @@ export function buildRemotePairingScript(stateKey: string, input?: RemoteT3Runne
 export function buildRemoteStopScript(stateKey: string): string {
   return applyScriptPlaceholders(REMOTE_STOP_SCRIPT, {
     T3_STATE_KEY: stateKey,
+    T3_READ_REMOTE_PID: REMOTE_READ_PID_SCRIPT,
   });
 }
 
@@ -1519,6 +1613,7 @@ export const launchOrReuseRemoteServer = Effect.fn("ssh/tunnel.launchOrReuseRemo
     const result = yield* runSshCommand(target, {
       remoteCommandArgs: ["sh", "-l", "-s", "--", stateKey],
       stdin,
+      answer: /^\{"remotePort":.*\}$/m,
       timeoutMs: isNodeScriptRunner(runner)
         ? REMOTE_LAUNCH_TIMEOUT_MS
         : REMOTE_ARCHIVE_LAUNCH_TIMEOUT_MS,
@@ -1528,7 +1623,8 @@ export const launchOrReuseRemoteServer = Effect.fn("ssh/tunnel.launchOrReuseRemo
     });
     if (!getLastNonEmptyOutputLine(result.stdout)) {
       return yield* new SshLaunchError({
-        message: "SSH launch did not return a remote port.",
+        message:
+          "SSHCode was started on that computer, but its answer could not be read. Try connecting again.",
         stdout: result.stdout,
       });
     }
@@ -1536,7 +1632,8 @@ export const launchOrReuseRemoteServer = Effect.fn("ssh/tunnel.launchOrReuseRemo
       Effect.mapError(
         (cause) =>
           new SshLaunchError({
-            message: "SSH launch returned unparseable output.",
+            message:
+              "SSHCode was started on that computer, but its answer could not be read. Try connecting again.",
             stdout: result.stdout,
             cause,
           }),
@@ -1544,7 +1641,8 @@ export const launchOrReuseRemoteServer = Effect.fn("ssh/tunnel.launchOrReuseRemo
     );
     if (!Number.isInteger(parsed.remotePort)) {
       return yield* new SshLaunchError({
-        message: `SSH launch returned an invalid remote port: ${String(parsed.remotePort)}.`,
+        message:
+          "SSHCode was started on that computer, but its answer could not be read. Try connecting again.",
         stdout: result.stdout,
       });
     }
@@ -1593,24 +1691,27 @@ export const issueRemotePairingToken = Effect.fn("ssh/tunnel.issueRemotePairingT
   });
   if (!getLastNonEmptyOutputLine(result.stdout)) {
     return yield* new SshPairingError({
-      message: "SSH pairing did not return a credential.",
-      stdout: result.stdout,
+      message:
+        "That computer did not hand out a sign-in. Update SSHCode there, then try connecting again.",
+      stdout: redactSshErrorOutput(result.stdout),
     });
   }
   const parsed = yield* decodeRemotePairingOutput(result.stdout).pipe(
     Effect.mapError(
       (cause) =>
         new SshPairingError({
-          message: "SSH pairing returned unparseable output.",
-          stdout: result.stdout,
+          message:
+            "That computer did not hand out a sign-in. Update SSHCode there, then try connecting again.",
+          stdout: redactSshErrorOutput(result.stdout),
           cause,
         }),
     ),
   );
   if (parsed.credential.trim().length === 0) {
     return yield* new SshPairingError({
-      message: "SSH pairing command returned an invalid credential.",
-      stdout: result.stdout,
+      message:
+        "That computer did not hand out a sign-in. Update SSHCode there, then try connecting again.",
+      stdout: redactSshErrorOutput(result.stdout),
     });
   }
   yield* Effect.logDebug("ssh.remoteServer.pairingToken.created", {
@@ -1685,7 +1786,7 @@ export const waitForHttpReady = (input: {
         const kind = (cause as { readonly kind?: unknown }).kind;
         if (kind === "probe-timeout") {
           return new SshReadinessError({
-            message: `Backend readiness probe exceeded ${probeTimeoutMs}ms at ${requestUrl}.`,
+            message: "SSHCode on that computer did not answer in time. Try connecting again.",
             cause,
           });
         }
@@ -1696,13 +1797,13 @@ export const waitForHttpReady = (input: {
             readonly lastFailure: unknown;
           };
           return new SshReadinessError({
-            message: `Timed out waiting ${overall.timeoutMs}ms for backend readiness at ${overall.baseUrl}.`,
+            message: "SSHCode on that computer did not start in time. Try connecting again.",
             cause: overall.lastFailure,
           });
         }
       }
       return new SshReadinessError({
-        message: `Backend readiness probe failed at ${requestUrl}.`,
+        message: "SSHCode on that computer did not answer. Try connecting again.",
         cause,
       });
     },
@@ -1771,6 +1872,7 @@ const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: 
     ...(input.authOptions.interactiveAuth === undefined
       ? {}
       : { interactiveAuth: input.authOptions.interactiveAuth }),
+    expectedHosts: sshPromptHosts(input.resolvedTarget),
   }).pipe(
     Effect.provideService(Scope.Scope, input.scope),
     Effect.mapError(
@@ -1779,7 +1881,8 @@ const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: 
           command: ["ssh"],
           exitCode: null,
           stderr: "",
-          message: "Failed to prepare SSH authentication helpers.",
+          message:
+            "The SSH connection could not be prepared. Check that the disk is not full, then try again.",
           cause,
         }),
     ),
@@ -1803,7 +1906,7 @@ const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: 
     "-n",
     "-N",
     "-L",
-    `${input.localPort}:127.0.0.1:${input.remotePort}`,
+    `127.0.0.1:${input.localPort}:127.0.0.1:${input.remotePort}`,
     "--",
     hostSpec,
   ];
@@ -1841,7 +1944,7 @@ const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: 
             message:
               cause instanceof Error
                 ? cause.message
-                : `Failed to spawn SSH tunnel for ${input.resolvedTarget.alias}.`,
+                : `SSH could not be started for ${input.resolvedTarget.alias}. Check that it is installed.`,
             cause,
           }),
       ),
@@ -1878,7 +1981,7 @@ const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: 
           message:
             cause instanceof Error
               ? cause.message
-              : `Failed to monitor SSH tunnel for ${input.resolvedTarget.alias}.`,
+              : `The SSH connection to ${input.resolvedTarget.alias} was lost. Try again.`,
           cause,
         }),
     ),
@@ -1889,7 +1992,7 @@ const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: 
         stderr,
         message: normalizeSshErrorMessage(
           stderr,
-          `SSH tunnel exited unexpectedly for ${input.resolvedTarget.alias} (exit ${exitCode}).`,
+          `The SSH connection to ${input.resolvedTarget.alias} ended (error ${exitCode}). Try connecting again.`,
         ),
       });
       return Effect.logWarning("ssh.tunnel.process.exited", {
@@ -2137,7 +2240,7 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
   const checkTunnelAfterPairing = Effect.fnUntraced(function* (entry: SshTunnelEntry) {
     if (!(yield* entry.process.isRunning.pipe(Effect.orElseSucceed(() => false)))) {
       return yield* new SshReadinessError({
-        message: `SSH tunnel process for ${entry.httpBaseUrl} exited during pairing.`,
+        message: "The SSH connection ended while signing in. Try connecting again.",
       });
     }
   });
@@ -2336,7 +2439,7 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
                 Effect.flatMap((exitCode) =>
                   Effect.fail(
                     new SshReadinessError({
-                      message: `SSH tunnel process exited during readiness probe for ${entry.httpBaseUrl} (exit ${Number(exitCode)}).`,
+                      message: `The SSH connection ended (error ${Number(exitCode)}). Try connecting again.`,
                     }),
                   ),
                 ),
@@ -2345,7 +2448,7 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
           )
         : Exit.fail(
             new SshReadinessError({
-              message: `SSH tunnel process for ${entry.httpBaseUrl} is no longer running.`,
+              message: "The SSH connection ended. Try connecting again.",
             }),
           );
       if (Exit.isSuccess(readinessExit)) {

@@ -21,7 +21,7 @@ import {
   type Ref,
 } from "react";
 
-import { useKeptText } from "~/hooks/useKeptText";
+import { setKeptText, useKeptText } from "~/hooks/useKeptText";
 import { randomUUID } from "~/lib/utils";
 import { useEnvironmentQuery } from "~/state/query";
 import { serverEnvironment } from "~/state/server";
@@ -42,6 +42,7 @@ import {
   sideChatVisibleMessages,
   splitSideChatQuote,
 } from "./sideChat.logic";
+import { WorkingTimer } from "./WorkingTimer";
 
 /** One opening of a side chat, from the question until the panel closes. */
 export interface SideChatSession {
@@ -58,6 +59,11 @@ export interface SideChatSession {
 }
 
 const COMMAND_OPTIONS = { reportFailure: false, reportDefect: false } as const;
+const questionBox = (threadKey: string) => `side-chat:${threadKey}`;
+const dropFromBox = (threadKey: string, prompt: string) => {
+  const { question } = splitSideChatQuote(prompt);
+  setKeptText(questionBox(threadKey), (text) => (text === question ? "" : text));
+};
 
 /** Owns presentation only. Server snapshots survive dismissal, navigation and reloads. */
 export function useSideChat(threadRef: ScopedThreadRef, enabled = true) {
@@ -104,7 +110,12 @@ export function useSideChat(threadRef: ScopedThreadRef, enabled = true) {
       return;
     pendingRef.current = null;
     setPending(null);
-  }, [accepted, currentPending]);
+    if (currentPending.error !== null) {
+      // It went out after all, so it need not be asked again.
+      dropFromBox(threadKey, currentPending.question);
+      setQuoted(null);
+    }
+  }, [accepted, currentPending, threadKey]);
 
   const open = async (input: {
     readonly environmentId: EnvironmentId;
@@ -128,6 +139,7 @@ export function useSideChat(threadRef: ScopedThreadRef, enabled = true) {
     };
     pendingRef.current = next;
     setPending(next);
+    dropFromBox(threadKey, input.prompt);
     setHiddenSideChatId(null);
     setOpenThread(threadKey);
     const result = await openSideChat({
@@ -151,6 +163,10 @@ export function useSideChat(threadRef: ScopedThreadRef, enabled = true) {
       };
       pendingRef.current = failed;
       setPending(failed);
+      // Asking emptied the box. Put the question back, so it can be asked again as it was.
+      const { quote, question } = splitSideChatQuote(input.prompt);
+      setKeptText(questionBox(threadKey), (text) => text || question);
+      if (quote !== null) setQuoted({ threadKey, text: quote });
     }
   };
 
@@ -294,7 +310,7 @@ export function SideChatPanel(props: {
         }),
   );
   const sendSideChat = useAtomCommand(serverEnvironment.sendSideChat, COMMAND_OPTIONS);
-  const [draft, setDraft] = useKeptText(`side-chat:${props.threadKey}`);
+  const [draft, setDraft] = useKeptText(questionBox(props.threadKey));
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   const retryRef = useRef<{
@@ -442,7 +458,17 @@ export function SideChatPanel(props: {
       <div className="flex items-center gap-2 py-2 ps-3.5 pe-2 text-sm">
         <MessagesSquareIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
         <span className="font-medium text-foreground">{title}</span>
-        {busy ? <span className="text-muted-foreground">· Answering</span> : null}
+        {busy ? (
+          <span className="text-muted-foreground">
+            · Answering
+            {state?.askedAt === undefined ? null : (
+              <>
+                {" "}
+                <WorkingTimer createdAt={new Date(state.askedAt).toISOString()} />
+              </>
+            )}
+          </span>
+        ) : null}
         <PopoverClose
           render={
             <Button

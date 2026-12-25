@@ -50,11 +50,42 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
       const filePath = `${tempDir}/provider.json`;
       const provider = makeProvider(CODEX_DRIVER);
       yield* writeProviderStatusCache({ filePath, provider });
-      const oversized = { ...provider, message: "x".repeat(512 * 1024) };
+      const oversized = { ...provider, message: "x".repeat(4 * 1024 * 1024) };
       yield* writeProviderStatusCache({ filePath, provider: oversized });
       assert.deepStrictEqual(yield* readProviderStatusCache(filePath), provider);
       yield* fs.writeFileString(filePath, JSON.stringify(oversized));
       assert.isUndefined(yield* readProviderStatusCache(filePath));
+    }),
+  );
+
+  it.effect("saves the list of a program with two thousand models", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-provider-cache-many-" });
+      const filePath = `${tempDir}/opencode.json`;
+      const select = (id: string, options: ReadonlyArray<string>) => ({
+        id,
+        label: id,
+        type: "select" as const,
+        options: options.map((option) => ({ id: option, label: option })),
+      });
+      // The shape OpenCode's catalogue gets, with its usual choices.
+      const provider = makeProvider(OPENCODE_DRIVER, {
+        models: Array.from({ length: 2000 }, (_, index) => ({
+          slug: `openrouter/some-maker/some-model-name-${index}`,
+          name: `Some Model Name ${index}`,
+          subProvider: "OpenRouter",
+          isCustom: false,
+          capabilities: createModelCapabilities({
+            optionDescriptors: [
+              select("variant", ["none", "low", "medium", "high", "xhigh"]),
+              select("agent", ["build", "plan"]),
+            ],
+          }),
+        })),
+      });
+      yield* writeProviderStatusCache({ filePath, provider });
+      assert.strictEqual((yield* readProviderStatusCache(filePath))?.models.length, 2000);
     }),
   );
 

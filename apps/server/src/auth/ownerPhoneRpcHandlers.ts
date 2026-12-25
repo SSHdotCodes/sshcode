@@ -46,7 +46,7 @@ const encryptedOnlyErrorMessage = (error: Devices.DeviceStoreError): string => {
     case "no-encrypted-client":
       return "Open this computer on your phone once, then you can turn this on.";
     case "locked":
-      return "This computer can't read its encryption keys. Use Reset to make new keys.";
+      return "This computer can't read its encryption keys. Restart SSHCode on it. If that doesn't help, use Reset to make new keys.";
     default:
       return "Could not save this setting. Try again.";
   }

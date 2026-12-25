@@ -188,7 +188,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
             message:
               cause._tag === "ProviderSetupError" && cause.operation === "runtime"
                 ? cause.detail
-                : "Could not check Codex right now. Retry, or reconnect in provider settings.",
+                : "Codex could not be checked. Try again, or sign in again in Settings › Providers.",
           })),
         ),
       ),
@@ -212,7 +212,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         new ProviderDriverError({
           driver: DRIVER,
           instanceId,
-          detail: "Could not prepare managed Codex.",
+          detail: "SSHCode could not set up Codex. It tries again by itself.",
           cause,
         }),
     ),
@@ -249,7 +249,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         new ProviderDriverError({
           driver: DRIVER,
           instanceId,
-          detail: "Failed to build Codex orchestration adapter.",
+          detail: "SSHCode could not set up Codex. It tries again by itself.",
           cause,
         }),
     ),
@@ -270,11 +270,13 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
             ...(cause._tag === "TextGenerationError" && cause.reason
               ? { reason: cause.reason }
               : {}),
-            detail: "detail" in cause ? cause.detail : "Codex text generation failed.",
+            detail:
+              "detail" in cause ? cause.detail : "Codex could not write this text. Try again.",
           }),
       ),
     );
   const textGeneration: ProviderInstance["textGeneration"] = {
+    rewriteProse: (value) => protect("rewriteProse", nativeGeneration.rewriteProse!(value)),
     generateCommitMessage: (value) =>
       protect("generateCommitMessage", nativeGeneration.generateCommitMessage(value)),
     generatePrContent: (value) =>

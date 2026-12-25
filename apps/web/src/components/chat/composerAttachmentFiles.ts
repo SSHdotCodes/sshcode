@@ -5,8 +5,8 @@ import {
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
 } from "@t3tools/contracts";
 import {
-  clampFileAttachmentUploadBytes,
   fileAttachmentTooLargeMessage,
+  streamedFileUploadBytes,
 } from "@t3tools/client-runtime/state/attachments";
 
 import { GENERIC_MIME_TYPES, imageMimeType } from "@t3tools/shared/image";
@@ -14,7 +14,7 @@ import type { ComposerFileAttachment, ComposerImageAttachment } from "../../comp
 import { isHeicImageFile } from "../../lib/imageCompression";
 import { isVideoAttachment } from "../../types";
 
-type ComposerAttachmentFileKind = "image" | "file" | "unsupported-image";
+type ComposerAttachmentFileKind = "image" | "file";
 
 interface FileAttachmentCapabilityState {
   readonly attachmentUploadsCapabilityKnown: boolean;
@@ -56,6 +56,7 @@ export function normalizeComposerImageFileMimeType(file: File): File {
   });
 }
 
+/** A picture no model takes (SVG, TIFF, AVIF) goes along as a plain file the agent can open. */
 export function classifyComposerAttachmentFile(
   file: Pick<File, "name" | "type">,
 ): ComposerAttachmentFileKind {
@@ -65,10 +66,7 @@ export function classifyComposerAttachmentFile(
   if (inferImageMimeTypeForUnknownFile(file)) {
     return "image";
   }
-  if (!file.type.toLowerCase().startsWith("image/")) {
-    return "file";
-  }
-  return isProviderSendTurnSupportedImageMimeType(file.type) ? "image" : "unsupported-image";
+  return isProviderSendTurnSupportedImageMimeType(file.type) ? "image" : "file";
 }
 
 export function isPreviewableComposerVideo(
@@ -101,7 +99,7 @@ export function fileAttachmentStagingLimit(input: FileAttachmentCapabilityState)
   if (!input.supportsAttachmentUploads || input.maxFileAttachmentBytes === null) {
     return null;
   }
-  return clampFileAttachmentUploadBytes(input.maxFileAttachmentBytes);
+  return streamedFileUploadBytes(input.maxFileAttachmentBytes);
 }
 
 /** Why retained generic files cannot send with the current server config. */
@@ -178,7 +176,7 @@ export async function resolvePastedComposerFiles(
     error:
       unlinked === undefined
         ? null
-        : fileAttachmentTooLargeMessage(unlinked.name, PROVIDER_SEND_TURN_MAX_FILE_BYTES),
+        : `'${unlinked.name}' is too large to paste. Drag it into the message instead.`,
   };
 }
 
@@ -189,10 +187,11 @@ export function shouldHandleComposerAttachmentPaste(input: {
 }): boolean {
   if (input.bypassAutoAttachment && input.plainText.length > 0) return false;
   if (
-    input.files.some((file) => {
-      const classification = classifyComposerAttachmentFile(file);
-      return classification === "image" || classification === "unsupported-image";
-    })
+    input.files.some(
+      (file) =>
+        file.type.toLowerCase().startsWith("image/") ||
+        classifyComposerAttachmentFile(file) === "image",
+    )
   ) {
     return true;
   }

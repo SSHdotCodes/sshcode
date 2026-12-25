@@ -1,9 +1,11 @@
 import {
+  type BooleanProviderOptionDescriptor,
   type ModelCapabilities,
   ProviderDriverKind,
   type ProviderOptionDescriptor,
+  type SelectProviderOptionDescriptor,
 } from "@t3tools/contracts";
-import { type CustomModelDefinition, createModelCapabilities } from "@t3tools/shared/model";
+import type { CustomModelDefinition } from "@t3tools/shared/model";
 
 /** Editable mirror of a `ProviderOptionChoice`. `key` is only a React key. */
 export interface EditorChoice {
@@ -23,12 +25,19 @@ export interface EditorDescriptor {
   readonly choices: ReadonlyArray<EditorChoice>;
   readonly currentBooleanValue?: boolean | undefined;
   readonly description?: string | undefined;
+  /** What a copied option means to the app. The editor has no control for these. */
+  readonly meaning?:
+    | Pick<SelectProviderOptionDescriptor, "role" | "acpSessionMode">
+    | Pick<BooleanProviderOptionDescriptor, "trainsOnContent">
+    | undefined;
 }
 
 export interface CustomModelDraft {
   readonly slug: string;
   readonly name: string;
   readonly descriptors: ReadonlyArray<EditorDescriptor>;
+  /** The model's context size and input types. The editor has no control for these. */
+  readonly facts?: Omit<ModelCapabilities, "optionDescriptors"> | undefined;
 }
 
 export interface DescriptorPreset {
@@ -151,6 +160,20 @@ export function emptyEditorChoice(): EditorChoice {
   return { key: newEditorKey(), id: "", label: "", isDefault: false };
 }
 
+function meaningOf(descriptor: ProviderOptionDescriptor): NonNullable<EditorDescriptor["meaning"]> {
+  if (descriptor.type === "boolean") {
+    return descriptor.trainsOnContent === undefined
+      ? {}
+      : { trainsOnContent: descriptor.trainsOnContent };
+  }
+  return {
+    ...(descriptor.role !== undefined ? { role: descriptor.role } : {}),
+    ...(descriptor.acpSessionMode !== undefined
+      ? { acpSessionMode: descriptor.acpSessionMode }
+      : {}),
+  };
+}
+
 /**
  * Prompt-injected choices (Claude's `ultrathink`) are delivered as prompt text
  * by built-in runtime profiles a custom entry does not have, so they are
@@ -176,6 +199,7 @@ function descriptorToEditor(descriptor: ProviderOptionDescriptor): EditorDescrip
     ...(descriptor.type === "boolean" && descriptor.currentValue !== undefined
       ? { currentBooleanValue: descriptor.currentValue }
       : {}),
+    meaning: meaningOf(descriptor),
     choices: choices.map((option) => ({
       key: newEditorKey(),
       id: option.id,
@@ -187,10 +211,12 @@ function descriptorToEditor(descriptor: ProviderOptionDescriptor): EditorDescrip
 }
 
 export function draftFromDefinition(entry: CustomModelDefinition): CustomModelDraft {
+  const { optionDescriptors = [], ...facts } = entry.capabilities ?? {};
   return {
     slug: entry.slug,
     name: entry.name === entry.slug ? "" : entry.name,
-    descriptors: (entry.capabilities?.optionDescriptors ?? []).map(descriptorToEditor),
+    descriptors: optionDescriptors.map(descriptorToEditor),
+    facts,
   };
 }
 
@@ -246,6 +272,7 @@ export function definitionFromDraft(draft: CustomModelDraft): CustomModelDefinit
         ...(descriptor.currentBooleanValue !== undefined
           ? { currentValue: descriptor.currentBooleanValue }
           : {}),
+        ...descriptor.meaning,
       };
     }
     const options = descriptor.choices.map((choice) => ({
@@ -262,13 +289,17 @@ export function definitionFromDraft(draft: CustomModelDraft): CustomModelDefinit
       ...(descriptor.description !== undefined ? { description: descriptor.description } : {}),
       options,
       ...(currentValue ? { currentValue } : {}),
+      ...descriptor.meaning,
     };
   });
   const name = draft.name.trim();
+  const capabilities: ModelCapabilities = {
+    ...draft.facts,
+    ...(descriptors.length > 0 ? { optionDescriptors: descriptors } : {}),
+  };
   return {
     slug: draft.slug,
     name: name || draft.slug,
-    capabilities:
-      descriptors.length > 0 ? createModelCapabilities({ optionDescriptors: descriptors }) : null,
+    capabilities: Object.keys(capabilities).length > 0 ? capabilities : null,
   };
 }

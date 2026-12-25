@@ -7,6 +7,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  agentToSetUpInWelcome,
   getOnboardingProviderState,
   resolveAgentSetupRows,
   resolveOnboardingProviderInstallCommand,
@@ -27,6 +28,48 @@ const readyCodex: ServerProvider = {
   slashCommands: [],
   skills: [],
 };
+
+describe("agentToSetUpInWelcome", () => {
+  const missingCodex: ServerProvider = { ...readyCodex, installed: false, status: "error" };
+  const signedOutClaude: ServerProvider = {
+    ...readyCodex,
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    driver: ProviderDriverKind.make("claudeAgent"),
+    status: "error",
+    auth: { status: "unauthenticated" },
+  };
+  const disabledCursor: ServerProvider = {
+    ...missingCodex,
+    instanceId: ProviderInstanceId.make("cursor"),
+    driver: ProviderDriverKind.make("cursor"),
+    enabled: false,
+    status: "disabled",
+    setup: { canAuthenticate: true, canInstall: false },
+  };
+
+  it("offers the agent that only needs a sign-in before one that must be installed", () => {
+    expect(agentToSetUpInWelcome([disabledCursor, missingCodex, signedOutClaude])).toBe(
+      signedOutClaude,
+    );
+    expect(agentToSetUpInWelcome([disabledCursor, missingCodex])).toBe(missingCodex);
+  });
+
+  it("offers nothing the welcome steps have no card or button for", () => {
+    expect(agentToSetUpInWelcome([disabledCursor, readyCodex])).toBeUndefined();
+    expect(agentToSetUpInWelcome(null)).toBeUndefined();
+    // Their single Claude card stands for the account that works, not for a second one.
+    const work = { ...signedOutClaude, instanceId: ProviderInstanceId.make("claude_work") };
+    const readyClaude: ServerProvider = {
+      ...signedOutClaude,
+      status: "ready",
+      auth: { status: "authenticated" },
+    };
+    expect(agentToSetUpInWelcome([readyClaude, work], work.instanceId)).toBeUndefined();
+    expect(agentToSetUpInWelcome([signedOutClaude], signedOutClaude.instanceId)).toBe(
+      signedOutClaude,
+    );
+  });
+});
 
 describe("getOnboardingProviderState", () => {
   it("treats an enabled Codex provider with ready status and unknown authentication as ready", () => {
@@ -53,6 +96,14 @@ describe("getOnboardingProviderState", () => {
     ).toBe("attention");
   });
 
+  it("keeps checking until the server has an answer", () => {
+    const pending = { ...readyCodex, refreshing: true, status: "warning" as const };
+    expect(getOnboardingProviderState(pending)).toBe("checking");
+    expect(getOnboardingProviderState({ ...pending, status: "error", message: "Failed." })).toBe(
+      "attention",
+    );
+  });
+
   it("offers sign-in only when the server reports an authentication failure", () => {
     expect(
       getOnboardingProviderState({
@@ -62,6 +113,15 @@ describe("getOnboardingProviderState", () => {
       }),
     ).toBe("signIn");
     expect(getOnboardingProviderState({ ...readyCodex, status: "error" })).toBe("attention");
+    // Broken is not turned off: "Turn it on" would not help.
+    expect(
+      getOnboardingProviderState({
+        ...readyCodex,
+        enabled: false,
+        status: "disabled",
+        availability: "unavailable",
+      }),
+    ).toBe("attention");
     expect(getOnboardingProviderState({ ...readyCodex, status: "warning" })).toBe("attention");
   });
 

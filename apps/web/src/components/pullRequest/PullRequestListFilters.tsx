@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { Spinner } from "~/components/ui/spinner";
 import type {
   EnvironmentId,
@@ -7,6 +8,7 @@ import type {
   PullRequestListState,
   SourceControlProviderKind,
 } from "@t3tools/contracts";
+import { pullRequestAuthorFilterValue, resolvePullRequestAuthorFilter } from "@t3tools/contracts";
 import {
   CircleCheckIcon,
   CircleDashedIcon,
@@ -260,7 +262,8 @@ function PullRequestAuthorFilter({
 }) {
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
-  const login = value?.toLowerCase() ?? "";
+  const shown = value === undefined ? undefined : resolvePullRequestAuthorFilter(value, null);
+  const login = shown?.toLowerCase() ?? "";
   const selected = options.find((option) => option.actor.login.toLowerCase() === login);
   const visible = [
     ...(selected ? [selected] : []),
@@ -272,14 +275,18 @@ function PullRequestAuthorFilter({
           option.actor.name?.toLowerCase().includes(needle)),
     ),
   ].slice(0, 10);
-  const select = (next: string) => next.toLowerCase() !== login && onChange(next || undefined);
+  const select = (next: string) => {
+    if (next.toLowerCase() === login) return;
+    const actor = options.find((option) => option.actor.login === next)?.actor;
+    onChange((actor ? pullRequestAuthorFilterValue(actor) : next) || undefined);
+  };
   return (
     <MenuSub>
       <MenuSubTrigger>
         <UserRoundIcon aria-hidden className="size-3.5" />
         <span className="flex-1">Author</span>
         <span className="min-w-0 max-w-32 truncate text-xs text-muted-foreground">
-          {value ?? "Anyone"}
+          {shown ?? "Anyone"}
         </span>
       </MenuSubTrigger>
       <MenuSubPopup>
@@ -301,7 +308,7 @@ function PullRequestAuthorFilter({
             />
           </InputGroup>
         </div>
-        <MenuRadioGroup value={selected?.actor.login ?? value ?? ""} onValueChange={select}>
+        <MenuRadioGroup value={selected?.actor.login ?? shown ?? ""} onValueChange={select}>
           <MenuRadioItem value="">
             <span className="flex min-w-0 items-center gap-2">
               <LayersIcon aria-hidden className="size-3.5" />
@@ -458,6 +465,7 @@ export function PullRequestFiltersMenu({
   /** The environment comes with the project id, since picking a row picks a specific server's copy of it. */
   onProject: (projectId: ProjectId | undefined, environmentId: EnvironmentId | undefined) => void;
 }) {
+  const privateLabel = usePrivacyLabel();
   const selectedLabels = (filters.labels ?? []).flatMap((group) => group);
   const filterCount = [
     state !== "open",
@@ -495,7 +503,7 @@ export function PullRequestFiltersMenu({
       )
       .map((project) => ({
         value: pullRequestProjectKey(project),
-        label: project.title,
+        label: privateLabel("Project", project.id, project.title),
         Icon: FolderGit2Icon,
         project,
         ...(unavailable.has(pullRequestProjectKey(project))

@@ -57,6 +57,8 @@ import {
   type ServerProvider,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { schemaErrorFields } from "@t3tools/shared/schemaJson";
+import * as Cause from "effect/Cause";
 import * as Queue from "effect/Queue";
 import * as Semaphore from "effect/Semaphore";
 import * as Context from "effect/Context";
@@ -200,9 +202,11 @@ const buildEntry = <R>(input: {
   readonly rawInstanceId: string;
   readonly entry: ProviderInstanceConfig;
   readonly admissionLock: Semaphore.Semaphore;
+  /** What the clients see now, when this entry was not available before either. */
+  readonly shown: ServerProvider | undefined;
 }): Effect.Effect<
   | { readonly kind: "live"; readonly live: LiveEntry }
-  | { readonly kind: "unavailable"; readonly snapshot: ServerProvider },
+  | { readonly kind: "unavailable"; readonly snapshot: ServerProvider; readonly retry?: true },
   never,
   R | Crypto.Crypto
 > =>
@@ -217,7 +221,7 @@ const buildEntry = <R>(input: {
           instanceId,
           displayName: entry.displayName,
           accentColor: entry.accentColor,
-          reason: `Driver '${entry.driver}' is not registered in this build.`,
+          reason: `This version of SSHCode does not know the provider '${entry.driver}'. Update SSHCode to use it.`,
         }),
       };
     }
@@ -226,11 +230,11 @@ const buildEntry = <R>(input: {
     const decodeResult = yield* decoder(entry.config ?? driver.defaultConfig()).pipe(Effect.result);
     if (decodeResult._tag === "Failure") {
       const issue = decodeResult.failure;
-      const detail = issue.message ?? String(issue);
+      const fields = schemaErrorFields(Cause.fail(issue));
       yield* Effect.logError("Failed to decode provider instance config", {
         instanceId: rawInstanceId,
         driver: entry.driver,
-        detail,
+        detail: issue.message ?? String(issue),
       });
       return {
         kind: "unavailable" as const,
@@ -239,7 +243,7 @@ const buildEntry = <R>(input: {
           instanceId,
           displayName: entry.displayName,
           accentColor: entry.accentColor,
-          reason: `Invalid config for instance '${rawInstanceId}': ${detail}`,
+          reason: `Some settings of this account are missing or wrong${fields && ` (${fields})`}. Correct them, or add the account again.`,
         }),
       };
     }
@@ -264,20 +268,26 @@ const buildEntry = <R>(input: {
       })
       .pipe(Effect.provideService(Scope.Scope, childScope), Effect.result);
     if (createResult._tag === "Failure") {
-      yield* Effect.logError("Failed to create provider instance", {
-        instanceId: rawInstanceId,
-        driver: entry.driver,
-        detail: createResult.failure.detail,
-      });
+      const reason = createResult.failure.detail;
       yield* Scope.close(childScope, Exit.void).pipe(Effect.ignore);
+      const again = input.shown?.unavailableReason === reason;
+      if (!again)
+        yield* Effect.logError("Failed to create provider instance", {
+          instanceId: rawInstanceId,
+          driver: entry.driver,
+          detail: createResult.failure.detail,
+        });
       return {
         kind: "unavailable" as const,
+        retry: true as const,
         snapshot: yield* buildUnavailableProviderSnapshot({
           driverKind: entry.driver,
           instanceId,
           displayName: entry.displayName,
           accentColor: entry.accentColor,
-          reason: `Driver '${entry.driver}' failed to create instance: ${createResult.failure.detail}`,
+          reason,
+          // The same trouble as before is no news for the clients.
+          ...(again && input.shown ? { checkedAt: input.shown.checkedAt } : {}),
         }),
       };
     }
@@ -352,6 +362,7 @@ const makeReconcile = <R>(input: {
   readonly parentScope: Scope.Scope;
   readonly deferSessions: boolean;
   readonly retry: Queue.Queue<void>;
+  readonly retryFailed: Queue.Queue<void>;
   readonly admissionLock: Semaphore.Semaphore;
 }): ((configMap: ProviderInstanceConfigMap) => Effect.Effect<void, never, R | Crypto.Crypto>) => {
   const { state, driversById, parentScope } = input;
@@ -407,11 +418,9 @@ const makeReconcile = <R>(input: {
       const builtUnavailable = new Map<ProviderInstanceId, ServerProvider>();
       let orderChanged = false;
       const previousOrder = [...previousEntries.keys()];
-      const nextOrder: Array<ProviderInstanceId> = [];
 
       for (const [rawInstanceId, entry] of nextRaw) {
         const instanceId = ProviderInstanceId.make(rawInstanceId);
-        nextOrder.push(instanceId);
 
         const existing = previousEntries.get(instanceId);
         if (existing !== undefined && !replacedIds.has(instanceId)) {
@@ -427,14 +436,17 @@ const makeReconcile = <R>(input: {
           instanceId,
           rawInstanceId,
           entry,
+          shown: previousUnavailable.get(instanceId),
         });
         if (result.kind === "live") {
           builtEntries.set(instanceId, result.live);
         } else {
           builtUnavailable.set(instanceId, result.snapshot);
+          if (result.retry) yield* Queue.offer(input.retryFailed, undefined);
         }
       }
 
+      const nextOrder = [...builtEntries.keys()];
       if (previousOrder.length === nextOrder.length) {
         for (let i = 0; i < previousOrder.length; i++) {
           if (previousOrder[i] !== nextOrder[i]) {
@@ -521,12 +533,14 @@ export const makeProviderInstanceRegistry = <R>(input: {
     const semaphore = yield* Semaphore.make(1);
     let pending = input.configMap;
     const retry = yield* Queue.sliding<void>(1);
+    const retryFailed = yield* Queue.sliding<void>(1);
     const reconcileWithR = makeReconcile({
       state,
       driversById,
       parentScope,
       deferSessions: false,
       retry,
+      retryFailed,
       admissionLock: semaphore,
     });
     const reconcile: ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutatorShape["reconcile"] =
@@ -537,17 +551,23 @@ export const makeProviderInstanceRegistry = <R>(input: {
             yield* reconcileWithR(configMap).pipe(Effect.provideContext(driverContext));
           }),
         );
-    // Retry only a deferred revision, always with the most recent config.
-    yield* Queue.take(retry).pipe(
-      Effect.andThen(Effect.sleep("5 seconds")),
-      Effect.andThen(
-        semaphore.withPermits(1)(
-          Effect.suspend(() => reconcileWithR(pending).pipe(Effect.provideContext(driverContext))),
+    // Always with the most recent config.
+    const retryAfter = (requests: Queue.Queue<void>, delay: "5 seconds" | "1 minute") =>
+      Queue.take(requests).pipe(
+        Effect.andThen(Effect.sleep(delay)),
+        Effect.andThen(
+          semaphore.withPermits(1)(
+            Effect.suspend(() =>
+              reconcileWithR(pending).pipe(Effect.provideContext(driverContext)),
+            ),
+          ),
         ),
-      ),
-      Effect.forever,
-      Effect.forkScoped,
-    );
+        Effect.forever,
+        Effect.forkScoped,
+      );
+    yield* retryAfter(retry, "5 seconds");
+    // A full disk or a folder somebody has since repaired must not cost the account until a restart.
+    yield* retryAfter(retryFailed, "1 minute");
 
     // Hydrate the initial configMap synchronously so callers can read
     // `listInstances` immediately after this effect completes.

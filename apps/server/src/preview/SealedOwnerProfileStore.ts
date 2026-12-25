@@ -191,6 +191,7 @@ export interface SealedOwnerProfileStore {
     state: SealedProfileState,
     seq?: number,
   ) => Promise<SaveSnapshotResult>;
+  /** A small file beside the snapshot. More cookies than it holds rewrite the snapshot instead. */
   readonly saveCookies: (
     profileId: string,
     cookies: ReadonlyArray<SealedProfileCookie>,
@@ -384,9 +385,19 @@ const hasLossyEncodedObject = (node: unknown, depth = 0): boolean => {
   return false;
 };
 
+/**
+ * Playwright writes down neither `0` nor `""`, so a record kept under such a key comes without
+ * it. Restoring that record fails, and with it every later start of the whole profile.
+ */
+const hasLostKey = (store: SealedProfileIndexedDBStore, record: SealedProfileIndexedDBRecord) =>
+  store.keyPath === undefined && store.keyPathArray === undefined
+    ? record.key === undefined && record.keyEncoded === undefined
+    : record.value === undefined && record.valueEncoded === undefined;
+
 export const isLossyIndexedDbDatabase = (db: SealedProfileIndexedDBDatabase): boolean => {
   for (const store of db.stores) {
     for (const record of store.records) {
+      if (hasLostKey(store, record)) return true;
       if (record.keyEncoded !== undefined && hasLossyEncodedObject(record.keyEncoded)) return true;
       if (record.valueEncoded !== undefined && hasLossyEncodedObject(record.valueEncoded)) {
         return true;
@@ -684,7 +695,8 @@ const parseEnvelope = (
     !iv ||
     !tag ||
     typeof parsed.ct !== "string" ||
-    !/^[A-Za-z0-9_-]+$/.test(parsed.ct)
+    // Never `/^[...]+$/` here: it throws on a profile over 4 MB, see base64BodyEnd.
+    /[^A-Za-z0-9_-]/.test(parsed.ct)
   ) {
     throw new OwnerProfileStorageError("corrupt_profile", "Invalid sealed browser profile.");
   }
@@ -1136,7 +1148,7 @@ export const createSealedOwnerProfileStore = (
   const missingKeyError = () =>
     new OwnerProfileStorageError(
       "missing_key",
-      "Owner browser profile encryption key is missing from the OS secret service. Unlock or restore the OS keyring, or clear this profile in Settings > Browser Profiles to start fresh.",
+      "Owner browser profile encryption key is missing from the OS secret service. Unlock or restore the OS keyring, or clear this profile in Settings > Browser & devices to start fresh.",
     );
 
   const ensureRootKey = (allowCreate: boolean): Promise<Buffer> => {
@@ -1302,7 +1314,7 @@ export const createSealedOwnerProfileStore = (
       .digest("hex");
   };
 
-  return {
+  const store: SealedOwnerProfileStore = {
     load: async (profileId) => {
       assertProfileId(profileId);
       await ensurePrivateDirectory(profilesDir);
@@ -1446,12 +1458,14 @@ export const createSealedOwnerProfileStore = (
         updatedAt: now(),
         cookies: sanitizePersistentCookies(cookies, now()),
       };
-      const envelope = encryptPayload(
-        rootKey,
-        COOKIE_DELTA_PURPOSE,
-        profileId,
-        JSON.stringify(payload),
-      );
+      const plaintext = JSON.stringify(payload);
+      if (sealedEnvelopeBytes(Buffer.byteLength(plaintext, "utf8")) > maxCookieDeltaBytes) {
+        const saved = await store.load(profileId);
+        if (saved.sealedExists && seq <= saved.seq) return;
+        await store.save(profileId, { cookies, origins: saved.state.origins }, seq);
+        return;
+      }
+      const envelope = encryptPayload(rootKey, COOKIE_DELTA_PURPOSE, profileId, plaintext);
       const targetPath = sealedCookieDeltaFilePath(profilesDir, profileId);
       await writeAtomicPrivateFile(sealedDir, targetPath, envelope, maxCookieDeltaBytes);
     },
@@ -1530,4 +1544,5 @@ export const createSealedOwnerProfileStore = (
       pendingRootKey = null;
     },
   };
+  return store;
 };

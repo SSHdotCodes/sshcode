@@ -245,8 +245,12 @@ const make = Effect.gen(function* () {
     return lease;
   });
 
-  /** Register interruptible work before it starts; stop never needs the native-operation semaphore. */
-  const runNative = <T, A>(
+  /**
+   * Register interruptible work before it starts; stop never needs the native-operation semaphore.
+   * Work that uses the control of an app takes that control with it when it is cancelled. Reading
+   * the status or the list of apps does not: the control belongs to another agent.
+   */
+  const runNative = <T extends Lease | void, A>(
     validate: Effect.Effect<T, ComputerUseError>,
     operation: (value: T) => Effect.Effect<A, ComputerUseError>,
     complete: (result: A, value: T) => Effect.Effect<A, ComputerUseError> = (result) =>
@@ -274,7 +278,7 @@ const make = Effect.gen(function* () {
               Effect.onInterrupt(() =>
                 lock.withPermits(1)(
                   Effect.gen(function* () {
-                    if (registration.generation === generation) {
+                    if (registration.value && registration.generation === generation) {
                       revoke();
                       yield* publish();
                       yield* wakeTimer();
@@ -296,9 +300,11 @@ const make = Effect.gen(function* () {
                   return yield* new ComputerUseError({ reason: "cancelled" });
                 if (Exit.isFailure(result)) {
                   if (Cause.hasInterrupts(result.cause)) {
-                    revoke();
-                    yield* publish();
-                    yield* wakeTimer();
+                    if (registration.value) {
+                      revoke();
+                      yield* publish();
+                      yield* wakeTimer();
+                    }
                     return yield* new ComputerUseError({ reason: "cancelled" });
                   }
                   return yield* result;
@@ -428,7 +434,17 @@ const make = Effect.gen(function* () {
     actor: ComputerUseActor,
     leaseId: string,
     operation: (value: Lease) => Effect.Effect<A, ComputerUseError>,
-  ) => runNative(validateLease(actor, leaseId), operation);
+  ) =>
+    runNative(validateLease(actor, leaseId), operation, (result) =>
+      // Idle time counts from the end: typing alone can take most of it.
+      Clock.currentTimeMillis.pipe(
+        Effect.tap((now) => {
+          if (lease !== null) lease = { ...lease, expiresAt: now + LEASE_IDLE_MS };
+          return wakeTimer();
+        }),
+        Effect.as(result),
+      ),
+    );
 
   yield* changes.pipe(
     Stream.runForEach((value) => reconcile(value.computerUse)),

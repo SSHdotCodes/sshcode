@@ -1,12 +1,20 @@
 import { expect, it } from "vite-plus/test";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { Tool } from "effect/ai";
 
-import { toolInputRepairer } from "./repairToolInput.ts";
+import { toolInputReader } from "./repairToolInput.ts";
+import { CardToolkit } from "./toolkits/cards/tools.ts";
 import { DelegateTaskTool, OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
+import { PendingRequestToolkit, ThreadSearchToolkit } from "./toolkits/thread/tools.ts";
+import { XPostToolkit } from "./toolkits/xPost/tools.ts";
 
 const tools = OrchestratorToolkit.tools;
+const toolInputRepairer = (tool: Tool.Any) => {
+  const read = toolInputReader(tool);
+  return (sent: unknown) => read(sent).input;
+};
 const delegate = toolInputRepairer(DelegateTaskTool);
 const read = toolInputRepairer(tools.t3_thread_read);
 const evaluate = toolInputRepairer(PreviewToolkit.tools.preview_evaluate);
@@ -66,17 +74,116 @@ it.each([
     { post: '{"kind":"Claim","text":"mine","files":"src/a.ts"}' },
     { post: { kind: "claim", text: "mine", files: ["src/a.ts"] } },
   ],
-  // A script on its own lines, and the argument names of other browser tools.
-  [evaluate, { expression: "\n  document.title\n" }, { expression: "document.title" }],
+  // The argument names of other browser tools.
   [evaluate, { function: "() => 1" }, { expression: "() => 1" }],
   [act, { action: "click", ref: "ab12-e3" }, { action: "click", locator: "ab12-e3" }],
-  [
-    toolInputRepairer(PreviewToolkit.tools.preview_open),
-    { url: "http://localhost:3000/ " },
-    { url: "http://localhost:3000/" },
-  ],
 ])("repairs what the schema would reject: %#", (repair, sent, expected) => {
   expect(repair(sent)).toEqual(expected);
+});
+
+const allTools: Readonly<Record<string, Tool.Any>> = {
+  ...tools,
+  ...PreviewToolkit.tools,
+  ...CardToolkit.tools,
+  ...XPostToolkit.tools,
+  ...PendingRequestToolkit.tools,
+  ...ThreadSearchToolkit.tools,
+};
+
+const decoders = Object.fromEntries(
+  Object.entries(allTools).map(([name, tool]) => [
+    name,
+    Schema.decodeUnknownOption(tool.parametersSchema as Schema.Codec<unknown, unknown>),
+  ]),
+);
+
+/** What an agent that has only seen other programs' tools sends, and the call it means. */
+it.each<[string, unknown, unknown]>([
+  // Names from another tool of ours, from an answer, or from another program's subagent tool.
+  ["delegate_task", { description: "t", prompt: "p" }, { task: "p", title: "t" }],
+  ["delegate_task", { task: "p", description: "t" }, { task: "p", title: "t" }],
+  ["delegate_task", { task: "p", run_in_background: true }, { task: "p", mode: "async" }],
+  ["delegate_task", { task: "p", worktree: true }, { task: "p", isolation: "worktree" }],
+  ["t3_thread_read", { taskId: "t", nextPosition: 9 }, { threadId: "t", afterPosition: 9 }],
+  ["task_status", { threadId: "t", timeoutMs: 5 }, { taskId: "t", waitForChangeMs: 5 }],
+  ["task_status", { team: true, cursor: 12 }, { team: 12 }],
+  ["t3_thread_list", { status: "running" }, { statuses: ["running"] }],
+  ["t3_thread_search", { search: "blue door" }, { query: "blue door" }],
+  ["scheduled_task_runs", { scheduledTaskId: "s" }, { id: "s" }],
+  ["schedule_task", { id: "s", enabled: false }, { scheduledTaskId: "s", enabled: false }],
+  // A field sent beside the object it belongs in.
+  [
+    "delegate_task",
+    { task: "p", provider: "claude", model: "m" },
+    { task: "p", target: { providerInstanceId: "claude", model: "m" } },
+  ],
+  [
+    "create_threads",
+    { threads: [{ message: "p", model: "m" }] },
+    { threads: [{ prompt: "p", target: { model: "m" } }] },
+  ],
+  ["preview_navigate", { port: 3000 }, { target: { kind: "environment-port", port: 3000 } }],
+  // An entry without its list, and a word for an entry with one thing to say.
+  [
+    "ask_user",
+    { question: "Which?", options: ["a", "b"] },
+    { questions: [{ question: "Which?", options: [{ label: "a" }, { label: "b" }] }] },
+  ],
+  [
+    "council",
+    { prompt: "q", models: ["a", "b"] },
+    { question: "q", members: [{ model: "a" }, { model: "b" }] },
+  ],
+  // One of several kinds of schedule.
+  [
+    "schedule_task",
+    { prompt: "p", schedule: { type: "interval", everyMs: "3600000" } },
+    { prompt: "p", schedule: { type: "interval", everyMs: 3_600_000 } },
+  ],
+  [
+    "schedule_task",
+    { prompt: "p", schedule: { type: "weekly", time: "09:00", days: ["Mon", "friday"] } },
+    { prompt: "p", schedule: { type: "fixed_time", timeOfDay: "09:00", weekdays: [1, 5] } },
+  ],
+  [
+    "schedule_task",
+    { prompt: "p", schedule: { runAt: "2027-01-15T14:30:00-05:00" } },
+    { prompt: "p", schedule: { type: "once", runAt: "2027-01-15T19:30:00.000Z" } },
+  ],
+  // Actions with another name.
+  [
+    "preview_act",
+    { action: "fill", locator: "e1", text: "x" },
+    { action: "type", clear: true, locator: "e1", text: "x" },
+  ],
+  ["preview_resize", { width: 800, height: 600 }, { mode: "freeform", width: 800, height: 600 }],
+  ["preview_dialog", { action: "dismiss" }, { accept: false }],
+])("reads %s %j", (name, sent, meant) => {
+  const tool = allTools[name]!;
+  expect(toolInputReader(tool)(sent)).toEqual({ input: meant });
+  expect(Option.isSome(decoders[name]!(meant))).toBe(true);
+});
+
+it("names what a call sent in vain, once, with what is taken there", () => {
+  const note = (name: string, sent: unknown) => toolInputReader(allTools[name]!)(sent).note;
+  expect(note("search_x", { query: "x", since: "2027", max: 5 })).toBe(
+    "Not an argument: since, max. search_x takes query, deep.",
+  );
+  const option = { label: "a", value: "1" };
+  expect(note("ask_user", { questions: [{ question: "q", options: [option, option] }] })).toBe(
+    "Not an argument: value. ask_user.questions.options takes label, description, image.",
+  );
+  // Answers by question id, and what agent programs add for themselves.
+  expect(
+    note("t3_pending_request_respond", { threadId: "t", requestId: "r", answers: { q: "a" } }),
+  ).toBeUndefined();
+  expect(note("task_status", { taskId: "t", toolSummary: "Looking", _meta: {} })).toBeUndefined();
+});
+
+it("leaves a card as it was sent, because the app draws it from that", () => {
+  const card = toolInputReader(allTools.show_card!);
+  expect(card({ Title: "a" }).input).toEqual({ Title: "a" });
+  expect(card({ title: "a", text: "b" }).note).toContain("Not an argument: text.");
 });
 
 it("leaves input alone when it is valid or its meaning is not certain", () => {
@@ -89,6 +196,23 @@ it("leaves input alone when it is valid or its meaning is not certain", () => {
     [evaluate, { expression: "1", script: "2" }],
     [act, { action: "type", text: " spaced ", locator: "#a", ref: "ab12-e3" }],
     [delegate, undefined],
+    [delegate, { task: "x", prompt: "y" }],
+    [delegate, { task: "x", target: { model: "a" }, model: "b" }],
+    [toolInputRepairer(tools.schedule_task), { prompt: "x", schedule: { every: "hour" } }],
+    // A date that does not exist must not become one that does.
+    [
+      toolInputRepairer(tools.schedule_task),
+      { prompt: "x", schedule: { type: "once", runAt: "2027-02-31T14:30:00Z" } },
+    ],
+    [
+      toolInputRepairer(tools.schedule_task),
+      { prompt: "x", schedule: { type: "once", runAt: "2027-02-31T14:30:00-05:00" } },
+    ],
+    // A time without its zone is not ours to guess.
+    [
+      toolInputRepairer(tools.schedule_task),
+      { prompt: "x", schedule: { type: "once", runAt: "2027-01-15T14:30:00" } },
+    ],
   ] as const)
     expect(repair(input)).toEqual(input);
 });

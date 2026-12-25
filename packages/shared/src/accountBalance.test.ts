@@ -20,6 +20,7 @@ import {
   accountSwitchTip,
   newSessionAccountKeys,
   pickAccountForNewSession,
+  usageLimitModelIds,
   usageWindowsForModel,
 } from "./accountBalance.ts";
 
@@ -144,6 +145,42 @@ describe("usageWindowsForModel", () => {
     expect(usageWindowsForModel(provider, "mistral-medium-3.5").map((window) => window.id)).toEqual(
       ["vibe"],
     );
+  });
+
+  it("counts Mistral's weekly limit against every model of the plan", () => {
+    const provider = account("mistral-vibe", [
+      { ...weekly(100, 72), id: "vibe_week", label: "Vibe & Studio · Weekly" },
+    ]);
+    expect(usageWindowsForModel(provider, "mistral-medium-3.5")).toHaveLength(1);
+    // Out for all of it, so no list of models.
+    expect(usageLimitModelIds(provider, "mistral-medium-3.5", NOW)).toBeUndefined();
+  });
+
+  it("holds each of Cursor's two pools against its own models only", () => {
+    const models = ["composer-3", "claude-opus-5-6", "gpt-6.3-astra"].map((slug) => ({
+      slug,
+      name: slug,
+      isCustom: false,
+      capabilities: null,
+    }));
+    const pools = (cursor: number, others: number) =>
+      account(
+        "cursor",
+        [
+          { ...weekly(cursor, 72), id: "autoPercentUsed", kind: "monthly", label: "Cursor Models" },
+          { ...weekly(others, 72), id: "apiPercentUsed", kind: "monthly", label: "Other Models" },
+        ],
+        { models },
+      );
+    const ids = (model: string) =>
+      usageWindowsForModel(pools(100, 20), model).map((window) => window.id);
+    expect(ids("composer-3")).toEqual(["autoPercentUsed"]);
+    expect(ids("claude-opus-5-6")).toEqual(["apiPercentUsed"]);
+    expect(accountStandingForModel(pools(100, 20), "claude-opus-5-6", NOW).state).toBe("open");
+    expect(usageLimitModelIds(pools(20, 100), "claude-opus-5-6", NOW)).toEqual([
+      "claude-opus-5-6",
+      "gpt-6.3-astra",
+    ]);
   });
 
   it("counts an older reading's windows but not a reading that failed with none", () => {
@@ -688,16 +725,23 @@ describe("what holds an account back", () => {
   });
 
   it("does not call trouble with the account a usage limit", () => {
-    const troubled = (kind: NonNullable<ServerProvider["recentFailure"]>["kind"]) =>
+    const troubled = (
+      kind: NonNullable<ServerProvider["recentFailure"]>["kind"],
+      keyRefused?: boolean,
+    ) =>
       account("one", [weekly(10, 48)], {
         recentFailure: {
           kind,
+          ...(keyRefused ? { keyRefused } : {}),
           message: "Refused.",
           occurredAt: inHours(-0.1),
           resetAt: inHours(1),
         },
       });
     expect(reason([troubled("authentication_error"), other], "one")).toBe("Max 1 is signed out");
+    expect(reason([troubled("authentication_error", true), other], "one")).toBe(
+      "Max 1's API key was refused",
+    );
     expect(reason([troubled("billing_error"), other], "one")).toBe("Max 1 has a billing problem");
     expect(reason([troubled("subscription_error"), other], "one")).toBe(
       "Max 1's plan was turned down by the provider",
@@ -1162,6 +1206,36 @@ describe("with the work running on each account", () => {
       { now: NOW, nameOf: (id) => names[id] ?? id },
     );
     expect(tip).toBeNull();
+  });
+
+  it("starts new chats on the one main account until it runs out, however empty its backup is", () => {
+    const backup = {
+      ...account("two", [weekly(10, 100)]),
+      backupFor: account("one", []).instanceId,
+    };
+    const at = (used: number) => pick([account("one", [weekly(used, 100)]), backup], "one", opus);
+    expect(at(50)?.instanceId).toBe("one");
+    expect(at(100)?.instanceId).toBe("two");
+    // Picked by hand it stays.
+    expect(pick([account("one", [weekly(50, 100)]), backup], "two", opus)?.instanceId).toBe("two");
+    // A list of accounts says the same whichever one it asks about.
+    for (const instanceId of [account("one", []).instanceId, backup.instanceId]) {
+      expect(
+        pickAccountForNewSession(
+          [account("one", [weekly(50, 100)]), backup],
+          { instanceId, model: opus },
+          { now: NOW, preferAsked: false },
+        )?.instanceId,
+      ).toBe("one");
+    }
+    // It refuses work although its reading shows room.
+    expect(
+      pickAccountForNewSession(
+        [account("one", [weekly(50, 100)]), backup],
+        { instanceId: account("one", []).instanceId, model: opus },
+        { now: NOW, askedRefuses: true },
+      )?.instanceId,
+    ).toBe("two");
   });
 
   it("prefers a fresh open account over one that only looks empty because its reading is old", () => {

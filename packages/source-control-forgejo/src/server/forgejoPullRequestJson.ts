@@ -12,6 +12,7 @@ import type {
 } from "@t3tools/contracts";
 import type { ProviderChangeRequest } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { dedupeChecks } from "@t3tools/source-control-core/server/pullRequestChecks";
+import { forgejoHeadBranch } from "./forgejoPullRequests.ts";
 
 export const ForgejoUser = Schema.Struct({
   login: Schema.String,
@@ -34,6 +35,7 @@ export const ForgejoRepository = Schema.Struct({
   allow_rebase_update: Schema.optional(Schema.Boolean),
 });
 const Branch = Schema.Struct({
+  label: Schema.optional(Schema.NullOr(Schema.String)),
   ref: Schema.String,
   sha: Schema.String,
   repo: Schema.NullOr(ForgejoRepository),
@@ -76,6 +78,8 @@ export const ForgejoReview = Schema.Struct({
   user: Schema.NullOr(ForgejoUser),
   state: Schema.String,
   submitted_at: Schema.String,
+  /** A verdict somebody took back. Forgejo keeps its state as it was given. */
+  dismissed: Schema.optional(Schema.Boolean),
   html_url: Schema.optional(Schema.String),
   comments_count: Schema.Int,
 });
@@ -130,7 +134,7 @@ export function forgejoChangeRequest(pr: typeof ForgejoPullRequest.Type) {
     title: pr.title,
     url: pr.html_url,
     author: forgejoActor(pr.user),
-    headBranch: pr.head.ref,
+    headBranch: forgejoHeadBranch(pr.head),
     baseBranch: pr.base.ref,
     headRepositoryNameWithOwner: pr.head.repo?.full_name ?? null,
     state: pr.merged ? "merged" : pr.state === "closed" ? "closed" : "open",
@@ -171,11 +175,13 @@ export function forgejoReview(review: typeof ForgejoReview.Type): PullRequestCom
     url: review.html_url || null,
     path: null,
     reviewState:
-      review.state === "REQUEST_CHANGES"
-        ? "CHANGES_REQUESTED"
-        : review.state === "COMMENT"
-          ? "COMMENTED"
-          : review.state,
+      review.state === "COMMENT"
+        ? "COMMENTED"
+        : review.dismissed === true
+          ? "DISMISSED"
+          : review.state === "REQUEST_CHANGES"
+            ? "CHANGES_REQUESTED"
+            : review.state,
   };
 }
 
@@ -224,7 +230,12 @@ export function forgejoChecks(
             ? "success"
             : status.status === "failure" || status.status === "error"
               ? "failure"
-              : "pending",
+              : // Forgejo Actions reports a job whose condition was not met as skipped.
+                status.status === "skipped"
+                ? "skipped"
+                : status.status === "warning"
+                  ? "neutral"
+                  : "pending",
       },
     })),
   );

@@ -8,12 +8,14 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { NodeWS } from "@effect/platform-node-shared/NodeSocket";
 import { describe, expect, it } from "@effect/vitest";
 import { LINK_LIMITS, type LinkFactsFrame, type LinkFrame } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
@@ -22,6 +24,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import {
   LINK_OUTBOUND_BUFFER_HIGH_WATER_BYTES,
+  LinkDialError,
   LinkSocketSendError,
   makeLiveLinkDialerTransport,
   wrapNodeWebSocket,
@@ -2522,6 +2525,255 @@ describe("LinkSocket protocol & persistence negative tests (§6.6-6.9, §7, §10
         expect(postFlushResult.delivery).toBe("sent");
         yield* Deferred.await(postFlushDelivered);
         expect(hostDelivered[26]).toBe("after-flush");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, linksOn)),
+      ),
+  );
+
+  it.effect("a message written while the line comes back stays behind the ones that waited", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const runtime = yield* makeLinkRuntime({
+        stateDir: yield* fs.makeTempDirectoryScoped({ prefix: "link-order-" }),
+        transport: makeLiveLinkDialerTransport({ addressChecker: async () => undefined }),
+        messageSeam: { onMessage: () => Effect.succeed("delivered" as const) },
+      }).pipe(
+        Effect.provideService(ServerSecretStore.ServerSecretStore, makeMemorySecretStore().service),
+      );
+      const attach = (socket: ReturnType<typeof makeInMemoryWirePair>["a"]["socket"]) =>
+        runtime.attachHostSocket({ linkId: "link-order", socket, initialState: "active" });
+      const before = makeInMemoryWirePair();
+      yield* attach(before.a.socket);
+      yield* before.b.socket.close(1006, "gone");
+      const back = makeInMemoryWirePair();
+      const messages: Array<string> = [];
+      const both = yield* Deferred.make<void>();
+      back.b.socket.onMessage((data) => {
+        const frame = JSON.parse(String(data)) as { readonly t: string; readonly text?: string };
+        if (frame.t === "msg" && messages.push(frame.text!) === 2)
+          Deferred.doneUnsafe(both, Effect.void);
+      });
+      yield* runtime.sendMessage("link-order", "first");
+      yield* attach(back.a.socket);
+      // The socket is there; the other computer has not said hello yet.
+      expect((yield* runtime.sendMessage("link-order", "second")).delivery).toBe("queued");
+      yield* back.b.socket.send(
+        JSON.stringify({
+          t: "hello",
+          proto: "sshcode-link",
+          versions: [1],
+          caps: [],
+          build: "test",
+        }),
+      );
+      yield* Deferred.await(both);
+      expect(messages).toEqual(["first", "second"]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, linksOn)),
+    ),
+  );
+
+  it.effect("a host that was killed shows its links offline until the other computer is back", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "link-killed-host-" });
+      // What a killed host leaves: the link as it was while connected.
+      NodeFS.writeFileSync(
+        NodePath.join(stateDir, "link-remote.json"),
+        JSON.stringify({
+          version: 1,
+          links: {
+            "link-killed": {
+              linkId: "link-killed",
+              role: "host",
+              state: "active",
+              createdAt: 0,
+              lastSeenAt: 0,
+              peerCaps: ["msg/1", "facts/1"],
+              outbox: [],
+              seenMessageIds: [],
+              counters: {
+                msgWindowTimestamps: [],
+                msgDayTimestamps: [],
+                fileMinTimestamps: [],
+                fileDayTimestamps: [],
+              },
+            },
+          },
+        }),
+        { mode: 0o600 },
+      );
+      yield* TestClock.adjust("1 hour");
+      const runtime = yield* makeLinkRuntime({
+        stateDir,
+        transport: makeLiveLinkDialerTransport({ addressChecker: async () => undefined }),
+        messageSeam: { onMessage: () => Effect.succeed("delivered" as const) },
+      }).pipe(
+        Effect.provideService(ServerSecretStore.ServerSecretStore, makeMemorySecretStore().service),
+      );
+      // Offline since it was last heard from, not since this start.
+      expect((yield* runtime.getLink("link-killed"))?.offlineSince).toBe(0);
+      expect((yield* runtime.sendMessage("link-killed", "hi", "m-1")).delivery).toBe("queued");
+      // Everything the sender was told arrives stays; the one there is no room for says so.
+      for (let index = 2; index <= LINK_LIMITS.outboxMessages; index++)
+        yield* runtime.sendMessage("link-killed", "hi", `m-${index}`);
+      expect(yield* Effect.flip(runtime.sendMessage("link-killed", "hi", "m-51"))).toMatchObject({
+        reason: "outbox-full",
+      });
+      expect((yield* runtime.sendMessage("link-killed", "hi", "m-1")).delivery).toBe("queued");
+      expect((yield* runtime.getLink("link-killed"))?.outbox.map(({ id }) => id)).toEqual(
+        Array.from({ length: LINK_LIMITS.outboxMessages }, (_, index) => `m-${index + 1}`),
+      );
+      yield* runtime.attachHostSocket({
+        linkId: "link-killed",
+        socket: makeInMemoryWirePair().a.socket,
+        initialState: "active",
+      });
+      expect((yield* runtime.getLink("link-killed"))?.offlineSince).toBeUndefined();
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, linksOn)),
+    ),
+  );
+
+  it.effect(
+    "a disk that takes nothing for a moment fails the message, not the links; an unlink holds anyway",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "link-full-disk-" });
+        const secrets = makeMemorySecretStore();
+        const disk = { full: false };
+        const pairs = {
+          kept: makeInMemoryWirePair(),
+          gone: makeInMemoryWirePair(),
+        };
+        const makeRuntime = makeLinkRuntime({
+          stateDir,
+          counterFlushIntervalMs: 60_000,
+          transport: makeLiveLinkDialerTransport({ addressChecker: async () => undefined }),
+          messageSeam: { onMessage: () => Effect.succeed("delivered" as const) },
+        }).pipe(
+          Effect.provideService(ServerSecretStore.ServerSecretStore, secrets.service),
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            writeFileString: (file, text, options) =>
+              disk.full
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "WriteZero",
+                      module: "FileSystem",
+                      method: "writeFileString",
+                      pathOrDescriptor: file,
+                      description: "ENOSPC: no space left on device",
+                    }),
+                  )
+                : fs.writeFileString(file, text, options),
+          }),
+        );
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const runtime = yield* makeRuntime;
+            for (const linkId of ["kept", "gone"] as const)
+              yield* runtime.attachHostSocket({
+                linkId,
+                socket: pairs[linkId].a.socket,
+                initialState: "active",
+              });
+
+            disk.full = true;
+            const refused = yield* runtime
+              .sendMessage("kept", "not saved", "m-1")
+              .pipe(Effect.flip);
+            expect(refused._tag).toBe("LinkRemoteStoreError");
+            yield* runtime.unlink("gone").pipe(Effect.ignore);
+            expect((yield* runtime.getLink("gone"))?.state).toBe("ended");
+            // Nothing half done: the refused message is not kept behind the sender's back.
+            expect((yield* runtime.getLink("kept"))?.outbox).toEqual([]);
+            expect(yield* runtime.isConnected("kept")).toBe(true);
+            expect(yield* runtime.isConnected("gone")).toBe(false);
+
+            disk.full = false;
+            yield* runtime.sendMessage("kept", "saved", "m-2");
+          }),
+        );
+        // The unlink reached the file once there was room.
+        const again = yield* makeRuntime;
+        expect((yield* again.getLink("gone"))?.state).toBe("ended");
+        expect((yield* again.getLink("kept"))?.outbox.map(({ id }) => id)).toEqual(["m-2"]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, linksOn)),
+      ),
+  );
+
+  it.effect(
+    "an offline computer is asked again within a minute, and at once when a chat needs it",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "link-redial-" });
+        const dials: Array<number> = [];
+        const offline = yield* Deferred.make<void>();
+        const runtime = yield* makeLinkRuntime({
+          stateDir,
+          counterFlushIntervalMs: 0,
+          transport: {
+            redeemInvite: () => Effect.succeed({ accessToken: "redial-token", matchCode: "4321" }),
+            openSocket: () =>
+              Clock.currentTimeMillis.pipe(
+                Effect.tap((now) => Effect.sync(() => dials.push(now))),
+                Effect.andThen(
+                  Effect.fail(new LinkDialError({ reason: "network", message: "Asleep" })),
+                ),
+              ),
+          },
+          messageSeam: {
+            onMessage: () => Effect.succeed("delivered" as const),
+            onLinkStateChanged: (_id, link) =>
+              link.offlineSince === undefined
+                ? Effect.void
+                : Deferred.succeed(offline, undefined).pipe(Effect.asVoid),
+          },
+        }).pipe(
+          Effect.provideService(
+            ServerSecretStore.ServerSecretStore,
+            makeMemorySecretStore().service,
+          ),
+        );
+        yield* runtime.acceptInvite({
+          linkId: "link-redial",
+          inviteUrl: `https://${TEST_HOST_NAME}/link#v=1&s=invite-secret-redial`,
+          localFacts: DIALER_FACTS,
+        });
+        const longestGap = () => Math.max(...dials.slice(1).map((at, index) => at - dials[index]!));
+
+        yield* Deferred.await(offline);
+
+        // The other laptop is closed for the evening.
+        for (let step = 0; step < 6 * 60; step += 1) yield* TestClock.adjust("10 seconds");
+        expect(longestGap()).toBeLessThanOrEqual(60_000);
+
+        // A message, or a look into its folder, doesn't wait for the next minute.
+        yield* TestClock.adjust("2 seconds");
+        let before = dials.length;
+        yield* runtime.sendMessage("link-redial", "Are you there?");
+        yield* TestClock.adjust("1 second");
+        expect(dials.length).toBe(before + 1);
+        yield* TestClock.adjust("2 seconds");
+        before = dials.length;
+        yield* runtime.sendFileRequest("link-redial", { op: "list", args: {} });
+        yield* TestClock.adjust("1 second");
+        expect(dials.length).toBe(before + 1);
+
+        // One that stays away is asked less often.
+        yield* TestClock.adjust("2 days");
+        dials.length = 0;
+        for (let step = 0; step < 60; step += 1) yield* TestClock.adjust("1 minute");
+        expect(dials.length).toBeLessThanOrEqual(60 / 3);
+        expect(dials.length).toBeGreaterThanOrEqual(60 / 5 - 1);
       }).pipe(
         Effect.scoped,
         Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, linksOn)),

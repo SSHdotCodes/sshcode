@@ -16,13 +16,9 @@ import {
   type ThreadAutoModel,
 } from "@t3tools/contracts";
 import { startableHarnesses } from "@t3tools/shared/harnessDefaults";
-import {
-  formatModelSlugName,
-  isReasoningOptionId,
-  isReasoningSelectDescriptor,
-} from "@t3tools/shared/model";
+import { isReasoningOptionId, isReasoningSelectDescriptor } from "@t3tools/shared/model";
 
-import { composerModelName, retainedModelDisplay } from "./composerModelDisplay.ts";
+import { composerModelName, goneModelName, retainedModelDisplay } from "./composerModelDisplay.ts";
 import { scoreModelPickerSearch } from "./modelSearch.ts";
 
 export const AUTO_MODEL_LABEL = "Auto";
@@ -46,7 +42,7 @@ export function autoModelAvailable(
 
 /**
  * Whether Auto heads every model list. Off, a search for it finds it, and its star keeps it in
- * Favorites. The build for a friend sets this to true; it is the only line that differs.
+ * Favorites. A build that brings its own model picker can switch it on.
  */
 export const AUTO_MODEL_ALWAYS_LISTED: boolean = false;
 
@@ -109,7 +105,7 @@ function autoRouteName(route: AutoModelRoute, providers: AutoModelProviders): st
   return composerModelName(
     autoRouteModel(route, providers) ??
       retainedModelDisplay(route.instanceId, route.model) ?? {
-        name: formatModelSlugName(route.model),
+        name: goneModelName(route.model),
       },
   );
 }

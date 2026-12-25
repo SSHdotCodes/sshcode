@@ -39,8 +39,8 @@ export function DeviceHostUpdates({
               </p>
               {failed ? (
                 <p className="mt-1 text-muted-foreground">
-                  Check the host connection and network access, then retry. Your device settings are
-                  saved.
+                  Check the host connection and network access, then try again. Your device settings
+                  are saved.
                 </p>
               ) : null}
             </div>
@@ -56,7 +56,7 @@ export function DeviceHostUpdates({
                   );
                 }}
               >
-                {pending === host.id ? "Retrying…" : "Retry"}
+                {pending === host.id ? "Trying again…" : "Try again"}
               </Button>
             ) : null}
           </div>

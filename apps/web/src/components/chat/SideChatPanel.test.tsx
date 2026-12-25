@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { RegistryContext } from "@effect/atom-react";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { EnvironmentId, SideChatId, ThreadId, type SideChatState } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
@@ -31,6 +31,9 @@ vi.mock("~/state/use-atom-command", () => ({
 }));
 vi.mock("../ChatMarkdown", () => ({ default: () => null }));
 
+import { useComposerDraftStore } from "../../composerDraftStore";
+import { keptTextTarget } from "../../hooks/useKeptText";
+import { sideChatPromptAbout } from "./sideChat.logic";
 import { useSideChat } from "./SideChatPanel";
 
 const threadRef = scopeThreadRef(EnvironmentId.make("environment"), ThreadId.make("thread"));
@@ -199,6 +202,42 @@ it("releases an interrupted opening without an echo and retries the same questio
   expect(harness.calls[1]?.input.messageId).toBe(harness.calls[0]?.input.messageId);
   await act(async () => harness.resolve!(AsyncResult.success(complete)));
   expect(current.busy).toBe(false);
+});
+
+it("puts a first question that did not go out back in its box, with what it was about", async () => {
+  const box = () =>
+    useComposerDraftStore.getState().getComposerDraft(keptTextTarget(`side-chat:${threadKey}`))
+      ?.prompt ?? "";
+  const threadKey = scopedThreadKey(threadRef);
+  mount();
+  const input = {
+    environmentId: threadRef.environmentId,
+    threadRef,
+    kind: "btw" as const,
+    prompt: sideChatPromptAbout("two\nlines", "What does this mean?"),
+  };
+  act(() => {
+    void current.open(input);
+  });
+  await act(async () => harness.resolve!(AsyncResult.failure(Cause.interrupt())));
+  expect(box()).toBe("What does this mean?");
+  expect(current.quote).toBe("two\nlines");
+  expect(sideChatPromptAbout(current.quote, box())).toBe(input.prompt);
+
+  // Only the answer was lost: the question is there, so the box is free for the next one.
+  act(() =>
+    registry.set(
+      stateAtom,
+      AsyncResult.success({
+        ...complete,
+        messages: [
+          { ...complete.messages[0]!, id: harness.calls[0]!.input.messageId, text: input.prompt },
+        ],
+      }),
+    ),
+  );
+  expect(box()).toBe("");
+  expect(current.quote).toBeNull();
 });
 
 it("does not subscribe to sideChat.subscribe when disabled", () => {

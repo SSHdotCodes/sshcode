@@ -27,6 +27,7 @@ import * as Schema from "effect/Schema";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import { rememberSteerNotes } from "./steerNotes.ts";
 
 const yieldToRuntime = Effect.yieldNow.pipe(
   Effect.andThen(
@@ -68,6 +69,7 @@ export interface ProviderTurnControlServiceV2Shape {
     readonly providerSessionId: ProviderSessionId;
     readonly providerThreadId: ProviderThreadId;
     readonly providerTurnId: ProviderTurnId;
+    readonly cancelsWakes?: boolean;
   }) => Effect.Effect<
     void | ProviderAdapter.ProviderAdapterV2SubagentOutcome,
     ProviderTurnControlError
@@ -238,6 +240,7 @@ export const layer: Layer.Layer<
             providerThread: loaded.providerThread,
             providerTurnId: loaded.providerTurn.id,
             requestRuntimeRestart: true,
+            ...(input.cancelsWakes === true ? { cancelsWakes: true } : {}),
           });
           // Give native terminal ingestion time to finish before the Stop
           // follow-up repairs a run whose provider no longer reports on it.
@@ -441,18 +444,30 @@ export const layer: Layer.Layer<
               },
             })
             .pipe(
-              Effect.tap(() =>
-                (awareness.length === 0 && editNote === undefined) || Option.isNone(eventSink)
-                  ? Effect.void
-                  : eventSink.value
-                      .acknowledgeThreadLink({
-                        threadId: input.threadId,
-                        receipts: awareness.map(({ linkId, key }) => ({ linkId, key })),
-                        messageId: message.id,
-                        ...(editNote === undefined ? {} : { linkedEditNoteId: editNote.editId }),
-                      })
-                      .pipe(Effect.ignore),
-              ),
+              Effect.tap(() => {
+                if ((awareness.length === 0 && editNote === undefined) || Option.isNone(eventSink))
+                  return Effect.void;
+                const notes = {
+                  threadId: input.threadId,
+                  receipts: awareness.map(({ linkId, key }) => ({ linkId, key })),
+                  // Not the message's own id: unread, it may start a turn that tells them again.
+                  messageId: MessageId.make(`steer:${message.id}`),
+                };
+                rememberSteerNotes({
+                  runId: run.id,
+                  steerId: message.id,
+                  notes: {
+                    ...notes,
+                    ...(editNote === undefined ? {} : { linkedEditNote: editNote }),
+                  },
+                });
+                return eventSink.value
+                  .acknowledgeThreadLink({
+                    ...notes,
+                    ...(editNote === undefined ? {} : { linkedEditNoteId: editNote.editId }),
+                  })
+                  .pipe(Effect.ignore);
+              }),
               Effect.catch((cause) =>
                 Effect.gen(function* () {
                   const current = yield* projections.getProviderControlContext(

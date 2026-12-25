@@ -189,6 +189,8 @@ export class MobilePreferencesSaveError extends Schema.TaggedError<MobilePrefere
 interface PreferencesFallback {
   readonly payload: string;
   readonly updatedAt: number;
+  /** Changes made while the stored preferences could not be read; the rest is in the database. */
+  readonly partial: boolean;
   readonly preferences: Preferences;
 }
 
@@ -619,7 +621,12 @@ export const make = Effect.fn("MobilePreferencesStore.make")(function* () {
     const preferences = parsePayload(parsed.payload);
     return preferences === null
       ? null
-      : { payload: parsed.payload, updatedAt: parsed.updatedAt, preferences };
+      : {
+          payload: parsed.payload,
+          updatedAt: parsed.updatedAt,
+          partial: "partial" in parsed && parsed.partial === true,
+          preferences,
+        };
   };
 
   const encode = Effect.fn("MobilePreferencesStore.encode")(function* (
@@ -640,9 +647,19 @@ export const make = Effect.fn("MobilePreferencesStore.make")(function* () {
   const saveJson = Effect.fn("MobilePreferencesStore.saveJson")(function* (
     payload: string,
     updatedAt?: number,
+    partial = false,
   ) {
     const timestamp = updatedAt ?? (yield* nextUpdatedAt);
     yield* Ref.update(lastUpdatedAt, (last) => Math.max(last, timestamp));
+    if (partial) {
+      const changes = yield* encode(PREFERENCES_FALLBACK_KEY, {
+        payload,
+        updatedAt: timestamp,
+        partial,
+      });
+      yield* secureStorage.setItem(PREFERENCES_FALLBACK_KEY, changes);
+      return;
+    }
     const databaseResult = yield* Effect.result(database.savePreferencesJson(payload, timestamp));
     if (databaseResult._tag === "Failure") {
       yield* Effect.logWarning("Database unavailable; saving preferences to secure storage.").pipe(
@@ -703,9 +720,13 @@ export const make = Effect.fn("MobilePreferencesStore.make")(function* () {
 
     let parsed: Preferences | null = null;
     if (fallbackIsNewer) {
-      parsed = fallback.preferences;
+      const merged = fallback.partial && storedPreferences !== null;
+      parsed = merged ? { ...storedPreferences, ...fallback.preferences } : fallback.preferences;
       yield* Ref.update(lastUpdatedAt, (last) => Math.max(last, fallback.updatedAt));
-      if (databaseAvailable) yield* saveJson(fallback.payload, fallback.updatedAt);
+      if (databaseAvailable) {
+        const payload = merged ? yield* encode(PREFERENCES_KEY, parsed) : fallback.payload;
+        yield* saveJson(payload, fallback.updatedAt);
+      }
     } else if (storedPreferences !== null && Option.isSome(storedJson)) {
       parsed = storedPreferences;
       yield* Ref.update(lastUpdatedAt, (last) => Math.max(last, storedJson.value.updatedAt));
@@ -742,25 +763,31 @@ export const make = Effect.fn("MobilePreferencesStore.make")(function* () {
 
     const sanitized = parsed === null ? {} : sanitizePreferences(parsed);
     updateBootSnapshot({ preferences: toBootSnapshotPreferences(sanitized) });
-    return sanitized;
+    return {
+      preferences: sanitized,
+      partial: !databaseAvailable && (parsed === null || (fallbackIsNewer && fallback.partial)),
+    };
   });
 
   const load = lock
     .withPermits(1)(loadUnlocked)
-    .pipe(Effect.mapError((cause) => new MobilePreferencesLoadError({ cause })));
+    .pipe(
+      Effect.map((loaded) => loaded.preferences),
+      Effect.mapError((cause) => new MobilePreferencesLoadError({ cause })),
+    );
 
   const update = Effect.fn("MobilePreferencesStore.update")((transform) =>
     lock
       .withPermits(1)(
         Effect.gen(function* () {
-          const current = yield* loadUnlocked;
+          const { preferences: current, partial } = yield* loadUnlocked;
           const patch = yield* Effect.try({
             try: () => transform(current),
             catch: (cause) => new MobilePreferencesSaveError({ cause }),
           });
           const next: Preferences = { ...current, ...patch };
           const payload = yield* encode(PREFERENCES_KEY, next);
-          yield* saveJson(payload);
+          yield* saveJson(payload, undefined, partial);
           updateBootSnapshot({ preferences: toBootSnapshotPreferences(next) });
           return next;
         }),

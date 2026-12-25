@@ -176,9 +176,10 @@ describe("DesktopShellEnvironment", () => {
         const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-shell-env-" });
         const shell = `${directory}/shell`;
         // Called as `shell -ilc <command>`; the program keeps the shell's output open.
+        // It names every folder itself: what it inherits differs between computers.
         yield* fileSystem.writeFileString(
           shell,
-          '#!/bin/sh\nPATH="/from/startup-file:$PATH"\nexport PATH\nsleep 30 &\neval "$2"\n',
+          '#!/bin/sh\nPATH="/from/startup-file:/usr/bin:/bin"\nexport PATH\nsleep 30 &\neval "$2"\n',
         );
         yield* fileSystem.chmod(shell, 0o755);
         const env: NodeJS.ProcessEnv = { SHELL: shell, PATH: "/usr/bin:/bin" };

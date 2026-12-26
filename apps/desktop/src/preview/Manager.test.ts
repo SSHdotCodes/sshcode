@@ -2003,6 +2003,7 @@ describe("PreviewManager", () => {
     );
     const detachListeners = new Set<() => void>();
     let chromiumDetaches = 0;
+    const isAttached = () => attach.mock.calls.length > detach.mock.calls.length + chromiumDetaches;
     let destroyed = false;
     const wc = {
       id,
@@ -2031,7 +2032,7 @@ describe("PreviewManager", () => {
       setIgnoreMenuShortcuts: vi.fn(),
       setWindowOpenHandler: vi.fn(),
       debugger: {
-        isAttached: () => attach.mock.calls.length > detach.mock.calls.length + chromiumDetaches,
+        isAttached,
         attach,
         detach,
         sendCommand,
@@ -2045,9 +2046,12 @@ describe("PreviewManager", () => {
     };
     /** Chromium dropping the debugger without a detach() call. */
     const chromiumDetach = () => {
-      chromiumDetaches += 1;
-      // Snapshot like an EventEmitter, so a listener added during emit waits for the next one.
-      for (const listener of Array.from(detachListeners)) listener();
+      // Chromium goes on until no session is left, so one opened by a listener is dropped too.
+      for (let rounds = 0; isAttached() && rounds < 50; rounds += 1) {
+        chromiumDetaches += 1;
+        // Snapshot like an EventEmitter, so a listener added during emit waits for the next one.
+        for (const listener of Array.from(detachListeners)) listener();
+      }
     };
     return {
       wc: wc as unknown as Electron.WebContents,
@@ -2062,6 +2066,8 @@ describe("PreviewManager", () => {
       },
     };
   };
+
+  const nextTurn = Effect.promise(() => new Promise<void>((done) => setImmediate(done)));
 
   effectIt.effect("sets the opaque base as soon as a guest attaches", () =>
     withManager((manager) =>
@@ -2139,8 +2145,8 @@ describe("PreviewManager", () => {
         expect(guest.attach).toHaveBeenCalledTimes(1);
 
         guest.chromiumDetach();
-        yield* Effect.yieldNow;
-        yield* Effect.yieldNow;
+        yield* nextTurn;
+        yield* nextTurn;
         expect(guest.attach).toHaveBeenCalledTimes(2);
       }),
     ),
@@ -2156,19 +2162,41 @@ describe("PreviewManager", () => {
         const [oldListener] = guest.detachListeners();
         expect(oldListener).toBeDefined();
         guest.chromiumDetach();
-        yield* Effect.yieldNow;
-        yield* Effect.yieldNow;
+        yield* nextTurn;
+        yield* nextTurn;
         expect(guest.attach).toHaveBeenCalledTimes(2);
 
         oldListener!();
-        yield* Effect.yieldNow;
-        yield* Effect.yieldNow;
+        yield* nextTurn;
+        yield* nextTurn;
         expect(guest.detach).not.toHaveBeenCalled();
         expect(guest.attach).toHaveBeenCalledTimes(2);
         yield* manager.setColorScheme("tab_stale_detach", "dark");
         expect(guest.sendCommand).toHaveBeenCalledWith("Emulation.setEmulatedMedia", {
           features: [{ name: "prefers-color-scheme", value: "dark" }],
         });
+      }),
+    ),
+  );
+
+  effectIt.effect("a page Chromium is tearing down is not attached again", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const guest = makeAttachingGuest(51);
+        fromId.mockReturnValue(guest.wc);
+        yield* manager.createTab("tab_torn_down");
+        yield* manager.registerWebview("tab_torn_down", 51);
+        yield* Effect.yieldNow;
+        expect(guest.attach).toHaveBeenCalledTimes(1);
+
+        // The debugger goes first; only then does the guest count as destroyed.
+        guest.chromiumDetach();
+        yield* Effect.promise(() => Promise.resolve());
+        expect(guest.attach).toHaveBeenCalledTimes(1);
+        guest.destroy();
+        yield* nextTurn;
+        yield* nextTurn;
+        expect(guest.attach).toHaveBeenCalledTimes(1);
       }),
     ),
   );

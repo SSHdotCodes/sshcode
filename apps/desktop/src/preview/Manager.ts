@@ -2569,6 +2569,12 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       }
     }).pipe(Effect.ignore);
 
+  /** After the native call that is running now. A microtask would still be inside it. */
+  const nextMainTurn = Effect.callback<void>((resume) => {
+    const turn = setImmediate(() => resume(Effect.void));
+    return Effect.sync(() => clearImmediate(turn));
+  });
+
   // Only the session that saw the detach is replaced: by the time the event is
   // handled the guest may already hold a newer one, which must stay.
   const recoverDetachedControlSession = Effect.fn("PreviewManager.recoverDetachedControlSession")(
@@ -2585,6 +2591,10 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       );
       if (!removed) return;
       yield* releaseControlSession(detached);
+      // Chromium drops the debugger in the middle of tearing a guest down, and goes
+      // on until no session is left. A session opened inside that same turn is
+      // dropped at once, for ever, and `isDestroyed()` is not true yet.
+      yield* nextMainTurn;
       if (wc.isDestroyed()) return;
       const tabId = yield* tabIdForWebContents(wc.id);
       if (tabId === null) return;

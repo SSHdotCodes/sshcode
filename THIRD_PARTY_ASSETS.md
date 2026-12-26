@@ -18,6 +18,7 @@ a release that claims to be fully open (see the notes).
 | Apple mark                                                                                 | `apps/web/src/components/Icons.tsx`                                                        | Simple Icons, CC0-1.0 (Apple's trademark)                                             |
 | Session box stickers                                                                       | `apps/web/public/session-boxes`, `apps/mobile/assets/session-boxes`                        | Generated for this project with Qwen-Image (Apache-2.0 model); no third-party artwork |
 | SSHCode icons, marks and disk image art (the S at a prompt cursor)                         | `assets/`, `apps/desktop/resources/dmg`, `apps/mobile/assets`, `AppMark.tsx` (web, mobile) | Made for this project; MIT like the code                                              |
+| README landscape and app pictures                                                          | `docs/pictures`                                                                            | Made for this project; MIT like the code                                              |
 
 The notices the apps show come from [`third-party-licenses.config.json`](third-party-licenses.config.json).
 

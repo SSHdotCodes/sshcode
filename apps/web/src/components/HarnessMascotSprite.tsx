@@ -1,7 +1,9 @@
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   createHarnessMascotPlayer,
+  harnessMascotRun,
   harnessMascotVariants,
+  HARNESS_MASCOTS,
   resolveHarnessMascotPosterFrame,
   type HarnessMascotId,
   type HarnessMascotState,
@@ -15,6 +17,9 @@ type MascotFrame = ReturnType<typeof resolveHarnessMascotPosterFrame>;
 const clockTime = ({ elapsed, since }: { elapsed: number; since: number | null }) =>
   elapsed + (since === null ? 0 : performance.now() - since);
 
+/** Running mascots move their legs faster than the strolling ones the sheets are timed for. */
+const RUN_PACE = 1.6;
+
 /** Where the decoded sheet stands to show one of its frames. */
 const sheetPlace = (columns: number, index: number, spriteSize: number) =>
   `translate3d(${-(index % columns) * spriteSize}px, ${-Math.floor(index / columns) * spriteSize}px, 0)`;
@@ -24,7 +29,12 @@ const sheetPlace = (columns: number, index: number, spriteSize: number) =>
  * the sheet by itself: placed by a timer, every frame of a mascot made the main thread draw the
  * whole window again, twelve times a second for as long as the mascot was in view.
  */
-function playSheet(sheet: HTMLElement, frame: MascotFrame, spriteSize: number, playedMs: number) {
+function playSheet(
+  sheet: HTMLElement,
+  frame: Pick<MascotFrame, "columns" | "durations" | "repeats">,
+  spriteSize: number,
+  playedMs: number,
+) {
   const { columns, durations } = frame;
   const total = durations.reduce((sum, ms) => sum + ms, 0);
   let before = 0;
@@ -46,6 +56,82 @@ function playSheet(sheet: HTMLElement, frame: MascotFrame, spriteSize: number, p
   });
   animation.currentTime = playedMs;
   return animation;
+}
+
+type MascotSheet = Pick<MascotFrame, "columns" | "rows" | "file"> & {
+  readonly darkFile?: string | undefined;
+};
+
+export const mascotSheetUrl = (
+  { file, darkFile }: Pick<MascotSheet, "file" | "darkFile">,
+  dark: boolean,
+) => `/mascots/${(dark && darkFile) || file}`;
+
+/** The largest size up to `size` at which each of a pixel drawing's squares fills whole pixels. */
+function sharpSpriteSize(size: number, pixelSize: number | null) {
+  if (!pixelSize) return size;
+  const density = window.devicePixelRatio || 1;
+  return (Math.max(1, Math.floor((size * density) / pixelSize)) * pixelSize) / density;
+}
+
+const sheetPicture = (
+  sheet: MascotSheet,
+  spriteSize: number,
+  pixelArt: boolean,
+  dark: boolean,
+) => ({
+  width: sheet.columns * spriteSize,
+  height: sheet.rows * spriteSize,
+  backgroundImage: `url(${mascotSheetUrl(sheet, dark)})`,
+  backgroundSize: "100% 100%",
+  backgroundRepeat: "no-repeat",
+  imageRendering: pixelArt ? ("pixelated" as const) : ("auto" as const),
+});
+
+/** The mascot running to the right on the spot for `ms`. Its animations must be loaded. */
+export function MascotRunner({
+  id,
+  size,
+  ms,
+}: {
+  readonly id: HarnessMascotId;
+  readonly size: number;
+  readonly ms: number;
+}) {
+  const dark = useResolvedTheme() === "dark";
+  const sheet = useRef<HTMLSpanElement>(null);
+  const { animation, mirrored } = harnessMascotRun(id);
+  const { pixelArt } = HARNESS_MASCOTS[id];
+  const spriteSize = sharpSpriteSize(size, pixelArt ? animation.pixelSize : null);
+  useLayoutEffect(() => {
+    if (sheet.current === null) return;
+    const cycle = animation.durations.reduce((sum, frameMs) => sum + frameMs, 0);
+    const run = playSheet(
+      sheet.current,
+      { ...animation, repeats: Math.ceil((ms * RUN_PACE) / cycle) },
+      spriteSize,
+      0,
+    );
+    run.playbackRate = RUN_PACE;
+    return () => run.cancel();
+  }, [animation, ms, spriteSize]);
+  return (
+    <span
+      className="block overflow-hidden"
+      data-mascot-runner={id}
+      style={{
+        width: spriteSize,
+        height: spriteSize,
+        transform: mirrored ? "scaleX(-1)" : undefined,
+      }}
+    >
+      <span
+        ref={sheet}
+        className="block will-change-transform"
+        style={sheetPicture(animation, spriteSize, pixelArt, dark)}
+      />
+    </span>
+  );
 }
 
 export function MascotSprite({
@@ -83,7 +169,7 @@ export function MascotSprite({
       ...harnessMascotVariants(id, state),
       ...harnessMascotVariants(id, "idle"),
     ]) {
-      new Image().src = `/mascots/${(dark && animation.darkFile) || animation.file}`;
+      new Image().src = mascotSheetUrl(animation, dark);
     }
   }, [id, state, still, dark]);
   useEffect(() => {
@@ -128,11 +214,7 @@ export function MascotSprite({
   }, [id, state, still, player, completedTurnMs]);
   const displayed = still ? resolveHarnessMascotPosterFrame(id, state) : shown.frame;
   const density = window.devicePixelRatio || 1;
-  const spriteSize =
-    pixelArt && displayed.pixelSize
-      ? (Math.max(1, Math.floor((size * density) / displayed.pixelSize)) * displayed.pixelSize) /
-        density
-      : size;
+  const spriteSize = sharpSpriteSize(size, pixelArt ? displayed.pixelSize : null);
   const inset = Math.round(((size - spriteSize) / 2) * density) / density;
   useLayoutEffect(() => {
     const { frame, playsSince } = shown;
@@ -181,13 +263,8 @@ export function MascotSprite({
             position: "absolute",
             left: 0,
             top: 0,
-            width: displayed.columns * spriteSize,
-            height: displayed.rows * spriteSize,
             transform: sheetPlace(displayed.columns, displayed.index, spriteSize),
-            backgroundImage: `url(/mascots/${(dark && displayed.darkFile) || displayed.file})`,
-            backgroundSize: "100% 100%",
-            backgroundRepeat: "no-repeat",
-            imageRendering: pixelArt ? "pixelated" : "auto",
+            ...sheetPicture(displayed, spriteSize, pixelArt, dark),
             willChange: still ? "auto" : "transform",
           }}
         />

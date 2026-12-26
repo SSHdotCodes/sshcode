@@ -16,6 +16,7 @@ import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { IntervalSecondsField } from "./IntervalSecondsField";
 import { DiscordProfileSetting } from "../discord/DiscordProfile";
 import { useDesktopMascotPreference } from "../chat/DesktopMascot";
+import { useSwarmStampedePreference } from "../SwarmStampede";
 import { SettingsGroup } from "./SettingsGroup";
 import { SettingsAdvanced } from "./SettingsAdvanced";
 import { useScopedSettingsWriteAllowed } from "./useScopedSettings";
@@ -1021,6 +1022,7 @@ function BackgroundActivityAdvancedDialog({
 
 export function AppearanceSettingsPanel() {
   const desktopMascot = useDesktopMascotPreference();
+  const [swarmStampede, setSwarmStampede] = useSwarmStampedePreference();
   const {
     appearanceMode,
     refreshTheme,
@@ -1425,6 +1427,17 @@ export function AppearanceSettingsPanel() {
               checked={desktopMascot.enabled}
               onCheckedChange={desktopMascot.setEnabled}
               aria-label="Desktop pet"
+            />
+          }
+        />
+        <SettingsRow
+          {...searchableSetting("swarm-stampede")}
+          description="When an agent puts three or more subagents to work at once, their mascots shake the window and run across it."
+          control={
+            <Switch
+              checked={swarmStampede}
+              onCheckedChange={setSwarmStampede}
+              aria-label="Swarm stampede"
             />
           }
         />

@@ -1,0 +1,25 @@
+/* One crossing of the window each; the hops are as many as fit in it. */
+.runner {
+  animation: run var(--run-ms) linear var(--wait-ms) both;
+  will-change: transform;
+}
+
+.hop {
+  animation: hop 190ms ease-out var(--wait-ms) var(--hops) alternate both;
+  will-change: transform;
+}
+
+@keyframes run {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100vw);
+  }
+}
+
+@keyframes hop {
+  to {
+    transform: translateY(-14%);
+  }
+}

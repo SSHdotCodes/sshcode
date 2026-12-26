@@ -39,6 +39,10 @@
       "types": "./src/mascotMoments.ts",
       "default": "./src/mascotMoments.ts"
     },
+    "./mascot-swarm": {
+      "types": "./src/mascotSwarm.ts",
+      "default": "./src/mascotSwarm.ts"
+    },
     "./working-indicator-motion": {
       "types": "./src/workingIndicatorMotion.ts",
       "default": "./src/workingIndicatorMotion.ts"

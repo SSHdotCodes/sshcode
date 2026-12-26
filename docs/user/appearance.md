@@ -52,6 +52,10 @@ The main sidebar, right panel, and terminal drawer open and close immediately by
 in your operating system. Moving between threads always snaps to the selected thread's panel state
 without replaying its transitions.
 
+When the agent of an open chat puts three or more subagents to work at once, the window shakes and
+the mascots of their models run across it. Turn off **Swarm stampede** in **Settings → Appearance**
+to keep the window still. Reduced motion turns it off too.
+
 ## Harness themes
 
 On web and desktop, a chat can take on the look of the app behind its harness: Codex chats look like

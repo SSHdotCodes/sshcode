@@ -261,6 +261,44 @@ export function harnessMascotAnimation(
   return variants[variant] ?? variants[0];
 }
 
+type HarnessMascotRun = {
+  readonly state: HarnessMascotState;
+  readonly variant: string;
+  /** The drawing looks to the left. */
+  readonly mirrored?: true;
+};
+
+/** The animation that reads best as each pet running to the right. One without legs bounces. */
+const HARNESS_MASCOT_RUNS = {
+  claude: { state: "idle", variant: "CrabWalking" },
+  codex: { state: "idle", variant: "running-right" },
+  grok: { state: "greet", variant: "hop" },
+  muse: { state: "idle", variant: "running-right" },
+  cursor: { state: "done", variant: "dance" },
+  opencode: { state: "idle", variant: "running-right" },
+  pi: { state: "idle", variant: "running-right" },
+  kimi: { state: "done", variant: "dance" },
+  mistral: { state: "greet", variant: "hop" },
+  acp: { state: "idle", variant: "running-right" },
+  qwen: { state: "done", variant: "dance" },
+  deepseek: { state: "done", variant: "dance", mirrored: true },
+  gemini: { state: "done", variant: "dance" },
+  glm: { state: "done", variant: "dance" },
+  minimax: { state: "done", variant: "dance" },
+  devin: { state: "greet", variant: "default" },
+  // Its bicycle is always on the way.
+  step: { state: "working", variant: "default" },
+} as const satisfies Record<HarnessMascotId, HarnessMascotRun>;
+
+export function harnessMascotRun(id: HarnessMascotId) {
+  const { state, variant, mirrored }: HarnessMascotRun = HARNESS_MASCOT_RUNS[id];
+  const variants = harnessMascotVariants(id, state);
+  return {
+    animation: variants.find((animation) => animation.variant === variant) ?? variants[0],
+    mirrored: mirrored === true,
+  };
+}
+
 export function harnessMascotDuration(id: HarnessMascotId, state: HarnessMascotState, variant = 0) {
   return harnessMascotAnimation(id, state, variant).durations.reduce(
     (sum: number, duration) => sum + duration,

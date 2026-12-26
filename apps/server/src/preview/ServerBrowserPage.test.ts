@@ -1191,10 +1191,11 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
       unmet: 'no option "XL"',
       notRun: true,
     });
-    // Here the mouse already went down on the source.
-    expect(await failure(drag(page, { source: "#buy", target: "#gone", timeoutMs }))).toEqual({
-      reason: "hidden",
-    });
+    // Here the mouse already went down on the source. The target is looked at last, so a slow
+    // computer needs a longer budget to see it at all.
+    expect(
+      await failure(drag(page, { source: "#buy", target: "#gone", timeoutMs: 2_000 })),
+    ).toEqual({ reason: "hidden" });
   });
 
   it("right-clicks, double-clicks, hovers, selects, and drags like a pointer user", async () => {

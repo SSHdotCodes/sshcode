@@ -157,20 +157,32 @@ describe("hideSecretsFromReaders", () => {
   });
 
   it("stays linear on long repeated flags, settings, and assignments", () => {
-    const start = performance.now();
-    const cases: ReadonlyArray<readonly [string, (text: string) => string]> = [
-      [`aws ssm ${"--value a ".repeat(10_000)}--secret-string ${secret}`, hideSecretsFromReaders],
-      [`aws ssm ${"--value a ".repeat(10_000)}--secret-string ${secret}`, sanitizeProcessCommand],
-      [`${"password:".repeat(25_000)} password: ${secret}`, hideSecretsFromReaders],
-      [`${"token=".repeat(10_000)} API_KEY=${secret}`, hideSecretsFromReaders],
-      [`${"secret=id=".repeat(10_000)} API_KEY=${secret}`, sanitizeDiagnosticText],
+    const cases: ReadonlyArray<
+      readonly [part: string, count: number, end: string, hide: (text: string) => string]
+    > = [
+      ["--value a ", 10_000, "--secret-string", hideSecretsFromReaders],
+      ["--value a ", 10_000, "--secret-string", sanitizeProcessCommand],
+      ["password:", 25_000, " password:", hideSecretsFromReaders],
+      ["token=", 10_000, " API_KEY=", hideSecretsFromReaders],
+      ["secret=id=", 10_000, " API_KEY=", sanitizeDiagnosticText],
     ];
-    for (const [text, hide] of cases) {
-      const shown = hide(text);
-      expect(shown).not.toContain(secret);
-      expect(shown).toContain("[REDACTED]");
+    for (const [part, count, end, hide] of cases) {
+      const fastest = (size: number) => {
+        const text = `aws ssm ${part.repeat(size)}${end}${end.endsWith("=") ? "" : " "}${secret}`;
+        return Math.min(
+          ...[1, 2, 3].map(() => {
+            const start = performance.now();
+            const shown = hide(text);
+            const took = performance.now() - start;
+            expect(shown).not.toContain(secret);
+            expect(shown).toContain("[REDACTED]");
+            return took;
+          }),
+        );
+      };
+      // Four times the text may not take sixteen times as long, on a slow computer either.
+      expect(fastest(count), part).toBeLessThan(10 * fastest(count / 4) + 50);
     }
-    expect(performance.now() - start).toBeLessThan(1_000);
   });
 
   it("keeps shell redirections after sensitive flags so here-string secrets are hidden", () => {

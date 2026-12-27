@@ -622,6 +622,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["mascot clawd codex grok jolly companion animation"],
   },
   {
+    id: "swarm-stampede",
+    title: "Swarm stampede",
+    to: "/settings/appearance",
+    searchTerms: ["mascot pet subagents team shake window run motion animation"],
+  },
+  {
     id: "panel-animations",
     title: "Panel animations",
     to: "/settings/appearance",

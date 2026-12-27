@@ -769,6 +769,7 @@ import {
   type EditQueuedRunRequest,
 } from "./chat/QueuedRunsControl";
 import { useLinkedThreadPullRequest } from "./ThreadStatusIndicators";
+import { SwarmStampede } from "./SwarmStampede";
 import type { ComposerBannerStackEntry, ComposerBannerStackItem } from "./chat/ComposerBannerStack";
 import { LiveProgressPanel } from "./chat/LiveProgress";
 import { TeamBoardDialog } from "./chat/TeamBoard";
@@ -14739,6 +14740,14 @@ export default function ChatView(props: ChatViewProps) {
               data-empty-chat={displayedTimeline.entries.length === 0 ? "true" : undefined}
               style={{ containerType: "inline-size" }}
             >
+              {chatBot === undefined ? (
+                <SwarmStampede
+                  key={`swarm:${routeThreadKey}`}
+                  environmentId={environmentId}
+                  startedHere={startedHere}
+                  subagents={threadStatus === "live" ? serverProjection?.subagents : undefined}
+                />
+              ) : null}
               {!isDraftHeroState &&
               displayedTimeline.entries.length > 0 &&
               chatBot === undefined ? (

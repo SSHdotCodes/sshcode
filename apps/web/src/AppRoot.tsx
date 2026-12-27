@@ -4,6 +4,7 @@ import { useEffect } from "react";
 import { BrowserProfileReporter } from "./browser/BrowserProfileReporter";
 import { ElectronBrowserHost } from "./browser/ElectronBrowserHost";
 import { QuitHoldOverlay } from "./components/QuitHoldOverlay";
+import { SwarmStampedeHost } from "./components/SwarmStampede";
 import { closeOpenMenus } from "./components/ui/menu";
 import { AppAtomRegistryProvider } from "./rpc/atomRegistry";
 import type { AppRouter } from "./router";
@@ -22,6 +23,7 @@ export function AppRoot({ router }: { readonly router: AppRouter }) {
       <ElectronBrowserHost />
       <BrowserProfileReporter />
       <QuitHoldOverlay />
+      <SwarmStampedeHost />
     </AppAtomRegistryProvider>
   );
 }

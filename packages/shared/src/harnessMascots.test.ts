@@ -14,6 +14,7 @@ import {
   harnessMascotDuration,
   harnessMascotForDriver,
   harnessMascotForModel,
+  harnessMascotRun,
   harnessMascotTurnState,
   resolveHarnessMascotFrame,
   resolveHarnessMascotPosterFrame,
@@ -24,6 +25,15 @@ const states = ["idle", "greet", "working", "waiting", "done", "failed", "idea"]
 beforeAll(() => Promise.all(mascotIds.map(loadHarnessMascotAnimations)));
 
 describe("harness mascots", () => {
+  it("runs every pet on its own sheets, turned to where it is going", () => {
+    const runs = mascotIds.map((id) => [id, harnessMascotRun(id)] as const);
+    for (const [id, { animation }] of runs) expect(animation.file.startsWith(`${id}-`)).toBe(true);
+    // A sheet the generator renames falls back to the default pose.
+    expect(runs.filter(([, run]) => run.animation.variant === "default").map(([id]) => id)).toEqual(
+      ["devin", "step"],
+    );
+    expect(runs.filter(([, run]) => run.mirrored).map(([id]) => id)).toEqual(["deepseek"]);
+  });
   it("gives every shipped driver a pet independently of harness themes", () => {
     expect(harnessMascotForDriver("claudeAgent")?.name).toBe("Clawd");
     expect(harnessMascotForDriver("codex")?.name).toBe("Byte");
